@@ -31,15 +31,15 @@ use cairn_core::internal::resource_support::affordance::affordance_from_spec;
 use cairn_core::internal::resource_support::affordance::affordance_spec_for_kind;
 use cairn_core::internal::resource_support::paging::{sql_limit, sql_offset, ReadLimits};
 use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core::internal::resource_support::sql_schema::quote_identifier;
 use cairn_core::internal::resource_support::sql_values::enter_query_only;
 use cairn_core::internal::resource_support::sql_values::render_sql_value;
 use cairn_core::internal::resource_support::sql_values::sql_value_to_json;
 use cairn_core::internal::resource_support::sql_values::DB_SQL_DEFAULT_LIMIT;
 use cairn_core::internal::resource_support::sql_values::DB_SQL_MAX_LIMIT;
 use cairn_core::internal::resource_support::values::RenderedResource;
-use cairn_core::internal::storage::{DbResult, LocalDb};
-use cairn_core::internal::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
+use cairn_core_base::storage::{DbResult, LocalDb};
+use cairn_core_base::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
+use cairn_core_base::threads::db_schema::quote_identifier;
 
 /// Markdown cells longer than this are cut on a model's read; `format=json`
 /// carries full values. A read from code has no context to protect, so its
@@ -881,7 +881,7 @@ pub(crate) async fn resolve_row_patch(
         .map_err(|error| {
             format!(
                 "Reading {row_uri} failed: {}",
-                cairn_core::threads::db_store::sanitize_error(error)
+                cairn_core_base::threads::store::sanitize_error(error)
             )
         })?;
     let Some(row) = fetched.rows.first() else {
@@ -954,7 +954,7 @@ async fn resolve_row_text_patch(
         .map_err(|error| {
             format!(
                 "Reading {row_uri} failed: {}",
-                cairn_core::threads::db_store::sanitize_error(error)
+                cairn_core_base::threads::store::sanitize_error(error)
             )
         })?;
     let Some(row) = fetched.rows.first() else {

@@ -25,12 +25,12 @@ use crate::callback::types::McpCallbackRequest;
 use crate::models::TurnState;
 use crate::models::{ExecutionSnapshot, Fence, TurnYieldReason};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_common::authorization::AuthorityLifetimeKind;
 use cairn_common::identity::{
     AppearanceSnapshot, AppearanceTransport, PrincipalPosition, PrincipalRef,
 };
 use cairn_common::ids;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 use crate::runs::host_wait_successor::{
@@ -869,7 +869,7 @@ impl QueueMoveAsk {
 
     pub(crate) async fn file_conn(
         &self,
-        conn: &crate::storage::TrackedConnection,
+        conn: &cairn_core_base::storage::TrackedConnection,
         now: i64,
     ) -> Result<String, DbError> {
         let Self {
@@ -1143,7 +1143,7 @@ async fn emit_permission_attention(
         origin: None,
         callback_id: None,
     };
-    let Ok(ctx) = crate::callback::run_context::lookup_run(&orch.db.local, &request).await else {
+    let Ok(ctx) = cairn_core_base::run_context::lookup_run(&orch.db.local, &request).await else {
         return;
     };
     if let (Some(issue_id), Some(issue_number), Some(node)) = (
@@ -1158,7 +1158,7 @@ async fn emit_permission_attention(
         // asking job's own home, so a sub-agent task's (at any depth) resolves
         // under its task path (issue #143). Fall back to the node URI only when
         // the job has no home yet.
-        let home = crate::jobs::queries::home_uri_for_job(&orch.db.local, &ctx.job_id)
+        let home = cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, &ctx.job_id)
             .await
             .ok()
             .flatten()
@@ -1995,7 +1995,7 @@ impl CrossingDetail {
             || descriptor_grant(&self.descriptor).is_some_and(|(path, _)| {
                 deny_read
                     .iter()
-                    .any(|denied| crate::services::sandbox::paths_overlap(&path, denied))
+                    .any(|denied| cairn_core_base::services::sandbox::paths_overlap(&path, denied))
             })
     }
 
@@ -2004,7 +2004,7 @@ impl CrossingDetail {
     /// builds no policy, so its crossing arrives here.
     fn cairn_state_reached(&self) -> Option<std::path::PathBuf> {
         crate::authorization::fence::descriptor_grant(&self.descriptor)
-            .and_then(|(path, _)| crate::services::sandbox::cairn_state_reached_by(&path))
+            .and_then(|(path, _)| cairn_core_base::services::sandbox::cairn_state_reached_by(&path))
     }
 }
 
@@ -2055,7 +2055,7 @@ impl PermissionResponseResume {
 ///
 /// Turning off an agent's containment fence is a capability expansion, and it is
 /// the one that subsumes every other. `Fence::Allow` means
-/// [`sandbox_applies`](crate::services::sandbox::sandbox_applies) is false, so
+/// [`sandbox_applies`](cairn_core_base::services::sandbox::sandbox_applies) is false, so
 /// no sandbox policy is built at all: after this call the same live agent's next
 /// shell item runs unconfined, no kernel denial is produced, and every refusal
 /// keyed on a denial -- including the one protecting the desktop operator
@@ -2328,7 +2328,7 @@ async fn resolve_permission_request_impl(
     // The resume mechanics (store_tool_result_event_with_turn / continue_job_impl)
     // already self-route by run/job, so threading this handle covers the rest.
     let owning_db =
-        crate::execution::routing::owning_db_for_permission_request(&orch.db, request_id)
+        cairn_core_base::routing::owning_db_for_permission_request(&orch.db, request_id)
             .await
             .map_err(|e| format!("Permission request not found: {}", e))?;
     let record = get_permission_request_record(&owning_db, request_id)
@@ -3082,7 +3082,7 @@ async fn lookup_permission_request_for_node(
                 )));
             }
 
-            let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
+            let job_id = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
                 conn,
                 &project_key,
                 number,
@@ -4011,7 +4011,7 @@ async fn apply_approved_queue_move(
         return Err("The stored move does not name a project queue.".into());
     };
     let project_db = orch.db.for_project(&project).await;
-    let project_id = crate::callback::run_context::project_id_by_key(&project_db, &project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(&project_db, &project).await?;
     // Another thread's entry moves as that thread's slice, so the protection
     // check confirms under the queue lock that it is still the owner's; the
     // provenance stays the asking run.
@@ -4212,7 +4212,7 @@ async fn has_pending_permission_request(db: &LocalDb, run_id: &str) -> DbResult<
 #[cfg(test)]
 #[tokio::test]
 async fn a_failed_pending_permission_lookup_is_not_a_negative_answer() {
-    let db = crate::storage::migrated_test_db("permission-lookup-error.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("permission-lookup-error.db").await;
     db.execute(
         "ALTER TABLE permission_requests RENAME TO inaccessible_permissions",
         (),
@@ -4291,7 +4291,7 @@ pub async fn permission_verification_facts(
     allow_all: bool,
     lifetime: AuthorityLifetimeKind,
 ) -> Result<PermissionVerificationFacts, String> {
-    let db = crate::execution::routing::owning_db_for_permission_request(&orch.db, request_id)
+    let db = cairn_core_base::routing::owning_db_for_permission_request(&orch.db, request_id)
         .await
         .map_err(|error| error.to_string())?;
     let record = get_permission_request_record(&db, request_id)
@@ -4312,7 +4312,7 @@ pub async fn permission_verification_facts(
         {
             return Err("The requesting agent is not in the execution snapshot".into());
         }
-        let node = crate::jobs::queries::home_uri_for_job(&db, &target.job_id)
+        let node = cairn_core_base::jobs::queries::home_uri_for_job(&db, &target.job_id)
             .await
             .map_err(|error| error.to_string())?
             .ok_or("The requesting agent has no node address")?;
@@ -5251,9 +5251,9 @@ fn build_codex_mcp_elicitation_response(
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
 
     pub async fn test_orchestrator() -> Orchestrator {
@@ -6121,7 +6121,7 @@ pub(crate) mod tests {
         }
     }
     fn agent_resource_answer(decision: PermissionDecision) -> PermissionAnswer {
-        let (actor, appearance) = crate::callback::run_context::AuthenticatedAgent {
+        let (actor, appearance) = cairn_core_base::run_context::AuthenticatedAgent {
             home: "cairn://p/prj/1/1/parent".to_string(),
             run_id: "run-parent".to_string(),
             job_id: "job-parent".to_string(),
@@ -6508,7 +6508,7 @@ pub(crate) mod tests {
                         answer = answer.with_actor("cairn://p/prj/1/1/parent");
                     }
                     "self" => {
-                        let agent = crate::callback::run_context::authenticated_agent_for_run(
+                        let agent = cairn_core_base::run_context::authenticated_agent_for_run(
                             &orch.db, "run-1",
                         )
                         .await
@@ -6530,7 +6530,7 @@ pub(crate) mod tests {
                         answer = agent_resource_answer(decision);
                     }
                     "forged-home" => {
-                        let agent = crate::callback::run_context::AuthenticatedAgent {
+                        let agent = cairn_core_base::run_context::AuthenticatedAgent {
                             home: "cairn://p/prj/1/1/other".to_string(),
                             run_id: "run-parent".to_string(),
                             job_id: "job-parent".to_string(),
@@ -6614,7 +6614,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn an_agent_cannot_allow_a_crossing_that_opens_the_sensitive_denylist() {
         use crate::authorization::fence::Crossing;
-        let key = crate::services::sandbox::default_deny_read()
+        let key = cairn_core_base::services::sandbox::default_deny_read()
             .into_iter()
             .next()
             .expect("the built-in denylist has entries")

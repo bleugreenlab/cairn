@@ -14,7 +14,7 @@
 //! paths themselves.
 
 use crate::common;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use serde_json::json;
 
@@ -71,7 +71,7 @@ async fn artifact_owner(db: &LocalDb, output_name: &str) -> Option<String> {
                 .await?;
             rows.next()
                 .await?
-                .map(|row| cairn_core::internal::storage::RowExt::opt_text(&row, 0))
+                .map(|row| cairn_core_base::storage::RowExt::opt_text(&row, 0))
                 .transpose()
         })
     })
@@ -92,7 +92,7 @@ async fn a_thread_task_writes_the_artifact_it_was_spawned_to_produce() {
     // The address under test is the one the task is actually handed: its home
     // URI is what every `cairn:~/` write it makes resolves to, so writing
     // anywhere else would prove nothing about the live failure.
-    let home = cairn_core::internal::jobs::queries::home_uri_for_job(&db, "j-task")
+    let home = cairn_core_base::jobs::queries::home_uri_for_job(&db, "j-task")
         .await
         .unwrap();
     assert_eq!(

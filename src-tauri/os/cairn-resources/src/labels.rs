@@ -4,8 +4,8 @@ use cairn_db::turso::params;
 use cairn_uri::build_label_uri;
 
 use super::common::{read_resource, storage_error};
-use cairn_core::internal::storage::{LocalDb, RowExt};
-use cairn_core::labels::crud::{get_label_conn, list_labels_conn, DEFAULT_WORKSPACE_ID};
+use cairn_core_base::labels::crud::{get_label_conn, list_labels_conn, DEFAULT_WORKSPACE_ID};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 async fn usage_count(conn: &cairn_db::storage::TrackedConnection, label_id: &str) -> i64 {
     match conn

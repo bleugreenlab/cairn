@@ -11,8 +11,8 @@ use crate::execution::checks::{
 use crate::execution::checks_main::first_parent_ancestry;
 use crate::execution::inputs::{ResolvedInputs, RustCompileProof, TreeBlobs, TreeSnapshot};
 use crate::execution::main_incidents_store::open_repair_for_observation;
-use crate::jj::{self, JjEnv};
-use crate::storage::LocalDb;
+use cairn_core_base::jj::{self, JjEnv};
+use cairn_core_base::storage::LocalDb;
 
 use super::{candidates, policy, Candidate};
 
@@ -526,8 +526,8 @@ note: function defined here
     /// A one-crate workspace whose `pages/read.rs` main recorded as broken.
     /// Returns the broken main commit.
     fn commit_broken_main(repo: &Path) -> String {
-        crate::jj::tests::init_project(repo);
-        let git = |args: &[&str]| crate::jj::tests::git_stdout(repo, args);
+        cairn_core_base::jj::tests::init_project(repo);
+        let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(repo, args);
         for (file, content) in [
             (
                 "src-tauri/Cargo.toml",
@@ -585,11 +585,11 @@ note: function defined here
 
     #[tokio::test]
     async fn the_sealed_review_tree_is_held_only_for_unmodified_main_compile_evidence() {
-        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let repo = project.path();
-        let git = |args: &[&str]| crate::jj::tests::git_stdout(repo, args);
+        let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(repo, args);
         let path = |rel: &str| repo.join(rel);
         let note = "src-tauri/os/cairn-core/src/mcp/api_client.rs";
         let base = commit_broken_main(repo);
@@ -604,8 +604,8 @@ note: function defined here
         let repaired = head_with("diagnostic-fix", note);
         let locked = head_with("lockfile-fix", "src-tauri/Cargo.lock");
         let crate_edit = head_with("other-crate-edit", "src-tauri/os/cairn-core/src/lib.rs");
-        let jj = crate::jj::environment(&bin, home.path());
-        let repo = crate::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let repo = cairn_core_base::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
         let db = LocalDb::open_migrated_for_test(home.path().join("compile-evaluation.db"))
             .await
             .unwrap();
@@ -836,23 +836,23 @@ note: function defined here
             PlannedCheckRequest,
         };
         use crate::execution::selection::{CheckPlan, CheckScope};
-        use crate::storage::RowExt;
         use cairn_config::project_source::ConfigRevision;
+        use cairn_core_base::storage::RowExt;
         use std::sync::{Arc, Mutex};
 
-        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let base = commit_broken_main(project.path());
-        let git = |args: &[&str]| crate::jj::tests::git_stdout(project.path(), args);
+        let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(project.path(), args);
         git(&["checkout", "-b", "review", &base]);
         std::fs::write(project.path().join("unrelated.txt"), "// edit").unwrap();
         git(&["add", "-A"]);
         git(&["commit", "-m", "review"]);
         let head = git(&["rev-parse", "HEAD"]).trim().to_string();
-        let jj = crate::jj::environment(&bin, home.path());
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
         let repository =
-            crate::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
+            cairn_core_base::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
 
         // The local executor is the only machine, so the host OS is the one
         // placeable platform and main's break was observed on it.
@@ -913,11 +913,12 @@ note: function defined here
         };
 
         let search = Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
+                .unwrap(),
         );
         let orch = crate::orchestrator::Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(db.clone(), search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -1201,15 +1202,15 @@ note: function defined here
             CheckFailureKind, CheckProducer, CheckRunCommit,
         };
         use crate::execution::selection::{CheckPlan, CheckScope};
-        use crate::storage::RowExt;
         use cairn_config::project_source::ConfigRevision;
+        use cairn_core_base::storage::RowExt;
         use std::sync::Arc;
 
-        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let base = commit_broken_main(project.path());
-        let git = |args: &[&str]| crate::jj::tests::git_stdout(project.path(), args);
+        let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(project.path(), args);
         git(&["checkout", "-b", "review", &base]);
         std::fs::write(project.path().join("unrelated.txt"), "// edit").unwrap();
         git(&["add", "-A"]);
@@ -1256,11 +1257,12 @@ note: function defined here
         .await
         .unwrap();
         let search = Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
+                .unwrap(),
         );
         let orch = crate::orchestrator::Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(db.clone(), search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -1431,11 +1433,11 @@ note: function defined here
         use super::super::store;
         use std::sync::Arc;
 
-        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let base = commit_broken_main(project.path());
-        let git = |args: &[&str]| crate::jj::tests::git_stdout(project.path(), args);
+        let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(project.path(), args);
         let commit_on_base = |branch: &str, file: &str| {
             git(&["checkout", "-b", branch, &base]);
             std::fs::write(project.path().join(file), "// edit").unwrap();
@@ -1486,20 +1488,21 @@ note: function defined here
         .await
         .unwrap();
         let search = Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
+                .unwrap(),
         );
         let orch = crate::orchestrator::Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(db.clone(), search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(bin.clone())
         .build();
 
-        let jj = crate::jj::environment(&bin, home.path());
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
         let repository =
-            crate::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
+            cairn_core_base::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
         let gate = super::super::ReviewCompileGate {
             db: db.clone(),
             project: "p".into(),
@@ -1866,15 +1869,15 @@ error: script \"test:rust:full\" exited with code 101
         use crate::execution::checks::{
             CheckConsumer, CheckFailureKind, CompileTarget, StoredCompileEvidence,
         };
-        use crate::storage::RowExt;
+        use cairn_core_base::storage::RowExt;
         use std::sync::Arc;
 
-        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let repo = project.path();
-        crate::jj::tests::init_project(repo);
-        let git = |args: &[&str]| crate::jj::tests::git_stdout(repo, args);
+        cairn_core_base::jj::tests::init_project(repo);
+        let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(repo, args);
         let write = |file: &str, content: &str| {
             let file = repo.join(file);
             std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -1974,18 +1977,20 @@ error: script \"test:rust:full\" exited with code 101
         .await
         .unwrap();
         let search = Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
+                .unwrap(),
         );
         let orch = crate::orchestrator::Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(db.clone(), search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(bin.clone())
         .build();
-        let jj = crate::jj::environment(&bin, home.path());
-        let repository = crate::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let repository =
+            cairn_core_base::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
 
         // The review rust-lint check exactly as this repository declares it.
         let checks = HashMap::from([(
@@ -2007,7 +2012,7 @@ error: script \"test:rust:full\" exited with code 101
             };
             let tree = TreeSnapshot::new(Some(&entries), &blobs);
             let inputs = ResolvedInputs::resolve(&checks, &HashMap::new(), &tree);
-            let changed = [crate::jj::GraphFileChange {
+            let changed = [cairn_core_base::jj::GraphFileChange {
                 path: changed.into(),
                 previous_path: None,
                 status: "modified".into(),
@@ -2459,15 +2464,15 @@ error: script \"test:rust:full\" exited with code 101
     #[tokio::test]
     async fn a_recheck_judges_a_hold_by_the_proof_that_admitted_it() {
         use super::super::store;
-        use crate::storage::RowExt;
+        use cairn_core_base::storage::RowExt;
         use std::sync::Arc;
 
         const TEST_COMMAND: &str = "cargo test --manifest-path src-tauri/Cargo.toml -p cairn-core";
-        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let broken = commit_broken_main(project.path());
-        let git = |args: &[&str]| crate::jj::tests::git_stdout(project.path(), args);
+        let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(project.path(), args);
         let commit_file = |file: &str| {
             std::fs::write(project.path().join(file), "// edit").unwrap();
             git(&["add", "-A"]);
@@ -2558,19 +2563,20 @@ error: script \"test:rust:full\" exited with code 101
         .await;
 
         let search = Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
+                .unwrap(),
         );
         let orch = crate::orchestrator::Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(db.clone(), search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
         .jj_binary_path(bin.clone())
         .build();
-        let jj = crate::jj::environment(&bin, home.path());
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
         let repository =
-            crate::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
+            cairn_core_base::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
         let tests_proof = LaneProof {
             platforms: BTreeSet::from(["linux".to_string()]),
             compile: RustCompileProof {

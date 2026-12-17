@@ -12071,6 +12071,10 @@ pub struct LearnedResourceEstimate {
 /// variants. An older peer can read both; death certification now determines
 /// when the executor may answer, independently of exit-event publication.
 ///
+/// cairn/8121 moves runner-owned storage, terminal data, and repository helpers
+/// below the engine. It does not change which requests the runner emits or how
+/// it reads executor replies; older peers see the same frames and meanings.
+///
 /// cairn/9277 does not move the number. ProcessEvent carries additive pipe,
 /// sequence and EOF evidence. An older runner ignores the optional field and
 /// receives the same text. An older executor sends text without framing, so a

@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use super::{ReplBinding, ReplExchange, ReplExchangeStatus, ReplOrigin};
 use crate::callback::repl_lang::ReplLang;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// Whether a REPL's current generation still has a live interpreter process.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -258,9 +258,9 @@ pub async fn begin(
         )
         .await?;
     }
-    load(db, job_id, slug)
-        .await?
-        .ok_or_else(|| crate::storage::DbError::Row(format!("REPL row vanished for '{slug}'")))
+    load(db, job_id, slug).await?.ok_or_else(|| {
+        cairn_core_base::storage::DbError::Row(format!("REPL row vanished for '{slug}'"))
+    })
 }
 
 /// Record that a *specific generation's* process is gone.

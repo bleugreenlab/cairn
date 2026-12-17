@@ -1,5 +1,5 @@
 use crate::models::{Check, MergeableState, PrCache, PrDataSummary, PrState};
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Project an accepted local bookmark into its open pull requests. Callers hold
@@ -124,7 +124,7 @@ mod publication_requirement_tests {
 
     #[tokio::test]
     async fn same_named_branch_in_another_project_does_not_require_publication() {
-        let db = crate::storage::migrated_test_db("publication-project-scope.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("publication-project-scope.db").await;
         for (workspace, project, key) in [("w-a", "p-a", "A"), ("w-b", "p-b", "B")] {
             db.execute(
                 "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES (?1, ?2, 1, 1)",
@@ -198,7 +198,7 @@ mod publication_requirement_tests {
     /// request and is never published by this rule: only a landing moves it.
     #[tokio::test]
     async fn a_base_that_open_pull_requests_target_requires_publication() {
-        let db = crate::storage::migrated_test_db("publication-base-branch.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("publication-base-branch.db").await;
         db.execute(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
              VALUES ('p', 'default', 'Project', 'P', '/repo/p', 'main', 1, 1)",

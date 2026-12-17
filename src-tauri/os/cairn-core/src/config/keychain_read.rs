@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 
 use crate::notifications::{ExpectedRelease, Hold, HoldSource};
-use crate::services::EventEmitter;
+use cairn_core_base::services::EventEmitter;
 
 type ReadResult = Result<Option<String>, String>;
 type Key = (String, String);
@@ -835,7 +835,7 @@ mod tests {
         let path = dir.path().join("health.json");
         let service = uuid::Uuid::new_v4().to_string();
         let reader = ReadService::new(4, TEST_BOUND, Some(path.clone()));
-        let emitter = Arc::new(crate::services::testing::CapturingEmitter::new());
+        let emitter = Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
         reader.state.lock().unwrap().emitter = Some(emitter.clone());
         let gate = mock_keychain::block_reads(&service, "private-account");
         assert!(short_read(&reader, &service, "private-account").is_err());

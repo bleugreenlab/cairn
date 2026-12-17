@@ -1,7 +1,7 @@
 use super::*;
 use crate::models::{CampSubject, CreateProject};
-use crate::services::Clock;
-use crate::storage::{migrated_test_db, RowExt};
+use cairn_core_base::services::Clock;
+use cairn_core_base::storage::{migrated_test_db, RowExt};
 
 struct FixedClock;
 impl Clock for FixedClock {
@@ -125,7 +125,8 @@ async fn boot_establishes_missing_base_camps_once() {
     bare_project(&local, "p-new", "fresh", &[("new-a", "a")]).await;
 
     let search = std::sync::Arc::new(
-        crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap(),
+        cairn_core_base::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+            .unwrap(),
     );
     let dbs = DbState::new(local.clone(), search);
     let report = bootstrap_base_camps(&dbs).await;
@@ -410,7 +411,7 @@ async fn a_camp_notice_is_one_row_and_one_receipt_per_thread_at_any_size() {
         let told = "SELECT COUNT(*) FROM messages WHERE content LIKE 'From camp base%'";
         assert_eq!(count(told).await, members);
 
-        crate::storage::recover_fact_log(&db, i64::MAX / 2, 0)
+        cairn_core_base::storage::recover_fact_log(&db, i64::MAX / 2, 0)
             .await
             .unwrap();
         crate::routes::drain_fact_log(&orch).await;

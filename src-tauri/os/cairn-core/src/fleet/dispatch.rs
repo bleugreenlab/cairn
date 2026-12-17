@@ -2693,7 +2693,7 @@ impl Fleet {
         orch: &Orchestrator,
         request: CellRequest,
         item: PureVerdictBatchItem,
-        run_context: Option<crate::callback::run_context::RunContext>,
+        run_context: Option<cairn_core_base::run_context::RunContext>,
         check_status_board: Option<crate::execution::checks::CheckStatusBoard>,
         seat: super::seat::CheckSeat,
     ) -> CoalescedDelivery {
@@ -2930,7 +2930,7 @@ impl Fleet {
             };
             let registration = async {
                 let db =
-                    crate::execution::routing::owning_db_for_project(&orch.db, &request.project_id)
+                    cairn_core_base::routing::owning_db_for_project(&orch.db, &request.project_id)
                         .await
                         .map_err(|error| error.to_string())?;
                 register_manual_check_publications(
@@ -3178,7 +3178,7 @@ impl Fleet {
         repository: &RepositoryLocator,
     ) -> ProcessSandboxMode {
         match fence {
-            Some(fence) if crate::services::sandbox::sandbox_applies(fence) => {
+            Some(fence) if cairn_core_base::services::sandbox::sandbox_applies(fence) => {
                 if runs_in_live_checkout(repository) {
                     ProcessSandboxMode::ReadOnlyCheckout
                 } else {
@@ -3323,7 +3323,10 @@ impl Fleet {
                 if let Some(declaration) = narrow_declaration.as_ref() {
                     prepared.batch_compile_closures =
                         Box::pin(super::narrow_compile::batch_compile_closures(
-                            crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+                            cairn_core_base::jj::environment(
+                                &orch.jj_binary_path,
+                                &orch.config_dir,
+                            ),
                             prepared.source_store.as_deref(),
                             &request.base_commit,
                             &batch.items,
@@ -3362,7 +3365,7 @@ impl Fleet {
         orch: &Orchestrator,
         request: CellRequest,
         items: Vec<ProcessBatchItem>,
-        run_context: Option<crate::callback::run_context::RunContext>,
+        run_context: Option<cairn_core_base::run_context::RunContext>,
         check_status_board: Option<crate::execution::checks::CheckStatusBoard>,
     ) -> ExecutedRequest {
         if request.mutation_policy != MutationPolicy::AllowDelta {
@@ -3538,7 +3541,7 @@ impl Fleet {
     fn publish_batch_output(
         &self,
         orch: &Orchestrator,
-        run_context: Option<&crate::callback::run_context::RunContext>,
+        run_context: Option<&cairn_core_base::run_context::RunContext>,
         check_status_board: Option<&crate::execution::checks::CheckStatusBoard>,
         stream_id: &str,
         payload: &str,
@@ -3860,12 +3863,15 @@ impl Fleet {
             });
         }
         let (local_repo_path, project_key) =
-            crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &request.project_id)
-                .await
-                .map_err(|error| CellOutcome::Unavailable {
-                    reason: CellUnavailableReason::ExecutorUnavailable,
-                    diagnostic: format!("resolve cell project key: {error}"),
-                })?;
+            cairn_core_base::projects::crud::resolve_local_repo_path_and_key(
+                &orch.db,
+                &request.project_id,
+            )
+            .await
+            .map_err(|error| CellOutcome::Unavailable {
+                reason: CellUnavailableReason::ExecutorUnavailable,
+                diagnostic: format!("resolve cell project key: {error}"),
+            })?;
         let project_path = local_repo_path.as_deref().or(match &request.repository {
             RepositoryLocator::ColocatedPath { absolute_path, .. }
             | RepositoryLocator::ExistingCheckout { absolute_path, .. } => {
@@ -3954,7 +3960,7 @@ impl Fleet {
             },
             object_plane: orch.object_plane.clone(),
             db: orch.db.local.clone(),
-            source_store: Some(crate::jj::project_store_dir(
+            source_store: Some(cairn_core_base::jj::project_store_dir(
                 &orch.config_dir,
                 Path::new(project_path),
             )),

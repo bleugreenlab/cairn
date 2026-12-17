@@ -8,9 +8,9 @@ use super::common::{
     visible_job_node_segment, ResourceJob, JOB_COLUMNS,
 };
 
-use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
 use cairn_core::issues::relations;
 use cairn_core::models::{ExecutionSnapshot, RecipeNodeType};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_uri::{build_issue_comment_uri, build_issue_uri, build_node_uri};
 
 /// Project the issue's stored resolution or a named current facet with its
@@ -329,7 +329,7 @@ pub(super) async fn read_issue_with_sections(
         };
     // The author's display name reads the private database's alias
     // registries, so it is resolved after the issue's read has released.
-    let created_by = cairn_core::identity::display::display_for(
+    let created_by = cairn_core_base::identity::display::display_for(
         local,
         authorship.as_ref().map(|value| &value.author),
         authorship.as_ref().map(|value| &value.appearance),
@@ -595,7 +595,7 @@ async fn render_issue_parts(
 ) -> Result<
     (
         String,
-        Option<cairn_core::issues::crud::IssueAuthorship>,
+        Option<cairn_core_base::issues::authorship::IssueAuthorship>,
         String,
         String,
         String,
@@ -644,7 +644,7 @@ async fn render_issue_parts(
     ) = match issue_rows.next().await {
         Ok(Some(row)) => {
             let parsed: DbResult<_> = (|| {
-                let authorship = cairn_core::issues::crud::decode_issue_authorship(
+                let authorship = cairn_core_base::issues::authorship::decode_issue_authorship(
                     row.opt_text(7)?,
                     row.opt_text(8)?,
                 )?;
@@ -673,7 +673,7 @@ async fn render_issue_parts(
     };
 
     let description = description.unwrap_or_default();
-    let labels = cairn_core::labels::attach::list_labels_for_issue(conn, &issue_id)
+    let labels = cairn_core_base::labels::attach::list_labels_for_issue(conn, &issue_id)
         .await
         .unwrap_or_default();
 
@@ -1290,7 +1290,7 @@ pub(super) async fn read_issue_comments(
         Ok(issue_id) => issue_id,
         Err(message) => return Err(message),
     };
-    let comments = match cairn_core::issues::comments::list(db, &issue_id).await {
+    let comments = match cairn_core_base::issues::comments::list(db, &issue_id).await {
         Ok(comments) => comments,
         Err(error) => return Err(format!("Failed to load comments: {error}")),
     };
@@ -1320,13 +1320,16 @@ pub(super) async fn read_issue_comment(
         Ok(issue_id) => issue_id,
         Err(message) => return Err(message),
     };
-    let comment =
-        match cairn_core::issues::comments::by_issue_seq(db, &issue_id, i64::from(comment_seq))
-            .await
-        {
-            Ok(comment) => comment,
-            Err(error) => return Err(format!("Failed to load comment: {error}")),
-        };
+    let comment = match cairn_core_base::issues::comments::by_issue_seq(
+        db,
+        &issue_id,
+        i64::from(comment_seq),
+    )
+    .await
+    {
+        Ok(comment) => comment,
+        Err(error) => return Err(format!("Failed to load comment: {error}")),
+    };
     match comment {
         Some(comment) => {
             let project_upper = cairn_uri::canonical_project(project_key);
@@ -1469,7 +1472,7 @@ pub(super) async fn read_issue_execution(
         .read(|conn| {
             let execution_id = execution_id.clone();
             Box::pin(async move {
-                Ok::<_, cairn_core::internal::storage::DbError>(
+                Ok::<_, cairn_core_base::storage::DbError>(
                     cairn_core::internal::execution::recipe_resolution::resolution_block(
                         conn,
                         &execution_id,

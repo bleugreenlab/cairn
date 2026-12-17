@@ -17,7 +17,7 @@ use cairn_db::turso::Value;
 pub(crate) use cairn_session::backends::claude_transcript_retention::*;
 
 use crate::sessions::queries::reopenable_close_reason;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// How many ids one lookup binds.
 pub(crate) const LOOKUP_BATCH: usize = 200;
@@ -194,7 +194,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_lookup_finds_confirmed_and_unconfirmed_sessions_and_live_children() {
-        let db = Arc::new(crate::storage::migrated_test_db("claude-retention-facts").await);
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("claude-retention-facts").await);
         // A: a rotation closure whose successor is closed without launching.
         session(
             &db,
@@ -276,7 +277,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_database_that_cannot_be_read_fails_the_whole_lookup() {
-        let good = Arc::new(crate::storage::migrated_test_db("claude-retention-good").await);
+        let good =
+            Arc::new(cairn_core_base::storage::migrated_test_db("claude-retention-good").await);
         session(
             &good,
             "s-a",
@@ -300,7 +302,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_lookup_seeks_every_table_it_reads() {
-        let db = crate::storage::migrated_test_db("claude-retention-plan").await;
+        let db = cairn_core_base::storage::migrated_test_db("claude-retention-plan").await;
         let sql = format!("EXPLAIN QUERY PLAN {}", facts_sql(3));
         let plan = db
             .read(move |conn| {

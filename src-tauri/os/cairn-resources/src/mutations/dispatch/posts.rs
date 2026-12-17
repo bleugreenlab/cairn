@@ -65,7 +65,7 @@ async fn identity(
     index: usize,
     item: &ChangeItem,
 ) -> ResourceMutationResult<(PrincipalRef, AppearanceSnapshot, String, String)> {
-    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| build_failure(index, item, error))?;
     let job_id = agent.job_id.clone();
@@ -88,7 +88,7 @@ async fn own_project_id(
     index: usize,
     item: &ChangeItem,
 ) -> ResourceMutationResult<String> {
-    cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, project)
+    cairn_core_base::run_context::project_id_by_key(&orch.db.local, project)
         .await
         .map_err(|error| build_failure(index, item, error))
 }

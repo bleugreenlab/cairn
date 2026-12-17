@@ -30,7 +30,7 @@ use crate::orchestrator::session::{
     SelectionMode,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_models::types::catalog::{
     OptionChoice, OptionKind, ProviderOptionDescriptor, ProviderOptionKey,
@@ -91,7 +91,7 @@ pub(crate) struct ClaudeLaunchCredential {
 /// it so a live process can be pushed the next one.
 pub(crate) fn claude_launch_credential(
     orch: &Orchestrator,
-    user: &crate::identity::UserIdentity,
+    user: &cairn_core_base::identity::UserIdentity,
 ) -> Result<ClaudeLaunchCredential, String> {
     use cairn_models::claude::api_key::{api_key_launch, prepare_api_key_home};
     const ANTHROPIC_PROVIDER: &str = "anthropic";
@@ -155,7 +155,7 @@ fn session_unresolvable_message(predates_api_key_home: bool) -> &'static str {
 /// entry reports, and the git identity its commits are authored with.
 fn claude_launch_env(
     run_id: &str,
-    user: &crate::identity::UserIdentity,
+    user: &cairn_core_base::identity::UserIdentity,
 ) -> BTreeMap<String, String> {
     BTreeMap::from([
         ("CAIRN_RUN_ID".to_string(), run_id.to_string()),
@@ -181,7 +181,8 @@ mod tests {
             WatchdogPhase,
         };
 
-        let db = Arc::new(crate::storage::migrated_test_db("claude-watchdog-lifecycle").await);
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("claude-watchdog-lifecycle").await);
         db.execute_script(
             "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
                VALUES ('session', 'chat', 'claude', 'open', 1, 1, 1);
@@ -666,8 +667,8 @@ mod account_reach_tests {
     /// [`fixture`], with an Anthropic API key configured beside the two
     /// subscription accounts when `api_key` is given.
     async fn fixture_with(name: &str, api_key: Option<&str>) -> Fixture {
-        use crate::identity::CredentialStoreExt;
-        let db = Arc::new(crate::storage::migrated_test_db(name).await);
+        use cairn_core_base::identity::CredentialStoreExt;
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
@@ -685,12 +686,15 @@ mod account_reach_tests {
         .await
         .unwrap();
         let root = tempfile::tempdir().unwrap().keep();
-        let state = Arc::new(crate::db::DbState::new(
+        let state = Arc::new(cairn_core_base::db::DbState::new(
             db.clone(),
-            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search.db")).unwrap()),
+            Arc::new(
+                cairn_core_base::storage::SearchIndex::open_or_create(root.join("search.db"))
+                    .unwrap(),
+            ),
         ));
         let store = crate::credentials::CredentialStore::from_user_identity(
-            &crate::identity::UserIdentity {
+            &cairn_core_base::identity::UserIdentity {
                 user_id: "u".to_string(),
                 email: "u@example.com".to_string(),
                 name: "U".to_string(),
@@ -702,7 +706,7 @@ mod account_reach_tests {
         );
         let orch = Orchestrator::builder(
             state,
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             root,
             crate::surface_testing::surface_ports(),
         )
@@ -1275,7 +1279,7 @@ fn rotate_depleted_account(
         })
         .flatten();
     let replacement = if let Some((replacement_id, _)) = replacement {
-        let repinned = crate::storage::run_db_blocking({
+        let repinned = cairn_core_base::storage::run_db_blocking({
             let db = run_db.clone();
             let session_id = target.session_id.clone();
             let expected_id = target.account_id.clone();
@@ -1293,7 +1297,7 @@ fn rotate_depleted_account(
         match repinned {
             Ok(true) => Some(replacement_id),
             // A concurrent repin won; report the durable winner.
-            Ok(false) => crate::storage::run_db_blocking({
+            Ok(false) => cairn_core_base::storage::run_db_blocking({
                 let db = run_db.clone();
                 let session_id = target.session_id.clone();
                 move || async move { crate::sessions::queries::get(&db, &session_id).await }
@@ -1405,7 +1409,7 @@ pub(crate) struct ClaudeOpenConfig {
     pub(crate) mcp: cairn_models::session::mcp::McpServer,
     /// Minted for `run_id`.
     pub(crate) mcp_bearer: Option<crate::callback::run_bearer::RunBearer>,
-    pub(crate) identity: Option<crate::identity::UserIdentity>,
+    pub(crate) identity: Option<cairn_core_base::identity::UserIdentity>,
     /// `None` for an interactive process, whose input arrives on stdin.
     pub(crate) one_shot_prompt: Option<String>,
     pub(crate) prompt_profile: crate::system_prompt::PromptProfile,
@@ -2357,7 +2361,7 @@ mod launch_contract_tests {
     use super::{claude_launch_env, sanitize_mcp_diagnostic, validate_claude_init};
     use crate::backends::SessionStart;
     use crate::credentials::ClaudeAuth;
-    use crate::identity::UserIdentity;
+    use cairn_core_base::identity::UserIdentity;
     use cairn_models::claude::api_key::api_key_launch;
     use cairn_models::interface::session::{
         ApprovalMode, ClaudeMode, ClaudeSpec, PlacedFile, ProviderSpec, SecretEnv, SessionSpec,
@@ -2797,11 +2801,11 @@ mod flush_pending_tests {
     };
     use crate::agent_process::process::{RunHandle, RunOccupancy};
     use crate::agent_process::stream::{ToolUseInfo, TranscriptEvent};
-    use crate::db::DbState;
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, RowExt, SearchIndex};
     use crate::transcripts::stream_store::open_stream;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
     use cairn_db::turso::params;
     use std::sync::Arc;
 
@@ -3532,7 +3536,7 @@ impl ClaudeBackend {
     #[allow(clippy::too_many_arguments)]
     fn reader_thread(
         orch: &Orchestrator,
-        emitter: &Arc<dyn crate::services::EventEmitter>,
+        emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
         run_id: &str,
         session_id: Option<String>,
         selected_model: Option<String>,
@@ -3922,7 +3926,7 @@ fn settle_active_run_as_crashed(
 
 pub fn claude_runtime(
     orch: &Orchestrator,
-    emitter: &Arc<dyn crate::services::EventEmitter>,
+    emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
     run_id: &str,
     session_id: Option<String>,
     run_db: Arc<LocalDb>,
@@ -3934,7 +3938,7 @@ pub fn claude_runtime(
 /// launch resumed an API-key conversation its home holds no transcript for.
 fn launched_claude_runtime(
     orch: &Orchestrator,
-    emitter: &Arc<dyn crate::services::EventEmitter>,
+    emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
     run_id: &str,
     session_id: Option<String>,
     run_db: Arc<LocalDb>,

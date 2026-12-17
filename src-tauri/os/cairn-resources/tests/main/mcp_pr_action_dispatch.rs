@@ -12,10 +12,10 @@ use std::sync::Arc;
 use crate::common::orchestrator;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::models::{
     ExecutionSnapshot, RecipeNode, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
 };
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use cairn_mcp::handlers::write::handle_write;
 use cairn_workflow::effects::{dag::reduce_dag, types::WorkflowEffect};
@@ -300,10 +300,9 @@ async fn insert_local_merge_request(db: &LocalDb, project_id: &str, issue_id: &s
 
 fn feature_head(fixture: &RetryFixture) -> Option<String> {
     let config = common::config_dir(&fixture.temp);
-    let jj = cairn_core::internal::jj::environment(&fixture.orch.jj_binary_path, &config);
-    let store =
-        cairn_core::internal::jj::project_store_dir(&config, &fixture.temp.path().join("repo"));
-    cairn_core::internal::jj::bookmark_commit(&jj, &store, "feature")
+    let jj = cairn_core_base::jj::environment(&fixture.orch.jj_binary_path, &config);
+    let store = cairn_core_base::jj::project_store_dir(&config, &fixture.temp.path().join("repo"));
+    cairn_core_base::jj::bookmark_commit(&jj, &store, "feature")
 }
 
 async fn close_state(db: &LocalDb) -> (String, String) {
@@ -667,12 +666,12 @@ impl RetryFixture {
     }
 
     fn repair_head(&self) {
-        let jj = cairn_core::internal::jj::environment(
+        let jj = cairn_core_base::jj::environment(
             &self.orch.jj_binary_path,
             &common::config_dir(&self.temp),
         );
         std::fs::write(self.workspace.join("repair.txt"), "repaired branch\n").unwrap();
-        cairn_core::internal::jj::seal(&jj, &self.workspace, "repair branch", None).unwrap();
+        cairn_core_base::jj::seal(&jj, &self.workspace, "repair branch", None).unwrap();
     }
 
     async fn assert_identity_and_status(&self, status: &str) {

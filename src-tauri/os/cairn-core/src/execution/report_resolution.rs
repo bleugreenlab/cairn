@@ -27,7 +27,7 @@
 
 use crate::models::{ExecutionSnapshot, RecipeNodeType};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
 /// How a `done` resolution came about. Stored as `issues.done_via`.
@@ -175,7 +175,7 @@ async fn canonical_execution_conn(
     conn: &TrackedConnection,
     issue_id: &str,
 ) -> DbResult<Option<String>> {
-    crate::storage::query_opt_text_conn(
+    cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM executions WHERE issue_id = ?1 AND lifecycle = 'canonical'
           ORDER BY seq DESC LIMIT 1",
@@ -460,7 +460,7 @@ pub async fn confirm_pending_report(
         report: None,
         error: Box::new(ConfirmError::Failed(error)),
     };
-    let db = crate::issues::crud::owning_db_for_issue(&orch.db, issue_id)
+    let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|error| failed(error.to_string()))?;
     let Some(report) = pending_report(&db, issue_id).await.map_err(failed)? else {
@@ -604,7 +604,7 @@ async fn disposition(db: &LocalDb, execution_id: &str) -> Result<Disposition, St
 /// a drain that queued on the guard instead would settle the same resolution
 /// once for each sweep that arrived while it ran.
 pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
     let issue_id = match disposition(&db, execution_id).await? {
@@ -612,7 +612,7 @@ pub async fn drain(orch: &Orchestrator, execution_id: &str) -> Result<(), String
         Disposition::Clear => return clear_intent(&db, execution_id).await,
         Disposition::Resolve(issue_id, _) => issue_id,
     };
-    let issue_db = crate::issues::crud::owning_db_for_issue(&orch.db, &issue_id)
+    let issue_db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, &issue_id)
         .await
         .map_err(|error| error.to_string())?;
     let Some(guard) = crate::issues::crud::try_lock_resolution(&issue_db, &issue_id) else {

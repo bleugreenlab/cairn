@@ -9,7 +9,7 @@ use super::common::NodeCoordinate;
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::ReadLimits;
-use cairn_core::internal::storage::{
+use cairn_core_base::storage::{
     FeedHome, FeedHomeKind, FeedPage, LocalDb, FEED_PAGE_DEFAULT, FEED_PAGE_MAX,
 };
 use cairn_uri::{build_home_feed_uri, NodeAddress};
@@ -41,15 +41,15 @@ pub async fn resolve_feed_home(
     // A post's scope is a `projects` row in the LOCAL database — posts are
     // workspace-private and do not sync — so the id a feed filters on must come
     // from the same database `create_post` stamped it from.
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(local, project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(local, project).await?;
     let (kind, id) = match (NodeAddress::new(number, exec_seq, node_id), task_name) {
         (NodeAddress::Thread { home }, None) => {
             let name = home.path();
-            let thread_id = cairn_core::threads::thread_id_by_home(routed, project, &home)
-                .await
-                .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?
-                .ok_or_else(|| format!("Thread '{name}' not found in {project}"))?;
+            let thread_id =
+                cairn_core_base::threads::address::thread_id_by_home(routed, project, &home)
+                    .await
+                    .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?
+                    .ok_or_else(|| format!("Thread '{name}' not found in {project}"))?;
             (FeedHomeKind::Thread, thread_id)
         }
         _ => {
@@ -71,7 +71,7 @@ pub async fn resolve_feed_home(
             format!("SELECT created_at FROM {table} WHERE id = ?1"),
             (id.clone(),),
             |row| {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.i64(0)
             },
         )
@@ -260,7 +260,7 @@ mod tests {
     /// A project holding one thread, one issue node, and a sub-agent task under
     /// that node — the three coordinates a feed can be addressed at.
     async fn fixture() -> LocalDb {
-        let db = cairn_core::internal::storage::migrated_test_db("feed-homes.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("feed-homes.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p-feed', 'default', 'Feed', 'fed', '/tmp/feed', 1, 1);
@@ -367,7 +367,7 @@ mod tests {
         assert_eq!(after, before);
         assert_eq!(
             db.acknowledge_feed(&after, &token).await.unwrap(),
-            cairn_core::internal::storage::FeedAck::Advanced { from: 0, to: 2 },
+            cairn_core_base::storage::FeedAck::Advanced { from: 0, to: 2 },
             "a token outlives the session that read it"
         );
         assert!(db

@@ -23,9 +23,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::storage::reclaim::{copy_selected, CopyProgress, ReclaimLimits};
-use crate::storage::retention::{is_thread_namespace, table_names};
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::reclaim::{copy_selected, CopyProgress, ReclaimLimits};
+use cairn_core_base::storage::retention::{is_thread_namespace, table_names};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The seed's database file, inside its directory.
 pub const SEED_DB: &str = "cairn.db";
@@ -755,8 +755,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::storage::retention::TABLE_RETENTION;
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::retention::TABLE_RETENTION;
+    use cairn_core_base::storage::RowExt;
 
     /// Every table either lineage creates has exactly one class, and no class
     /// names a table that no longer exists.

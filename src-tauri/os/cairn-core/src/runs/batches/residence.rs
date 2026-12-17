@@ -322,9 +322,9 @@ impl BatchResidence {
     /// asked for.
     pub async fn for_job_batch(
         orch: &Orchestrator,
-        db: Option<&crate::storage::LocalDb>,
+        db: Option<&cairn_core_base::storage::LocalDb>,
         logical_resolution: Option<&crate::runs::branch::BranchResolution>,
-        run_context: Option<&crate::callback::run_context::RunContext>,
+        run_context: Option<&cairn_core_base::run_context::RunContext>,
         selector: Option<&ExecutorSelector>,
         commit_present: bool,
     ) -> Result<Self, String> {
@@ -510,7 +510,7 @@ fn ran_on_text(
 /// recorded home.
 pub async fn home_facts(
     orch: &Orchestrator,
-    db: Option<&crate::storage::LocalDb>,
+    db: Option<&cairn_core_base::storage::LocalDb>,
     job_id: &str,
     home: Option<(&str, bool)>,
     constraints: HomeConstraints<'_>,
@@ -547,7 +547,7 @@ pub async fn home_facts(
 /// under a separate holder and share nothing with the job's run batches.
 async fn resident_processes(
     orch: &Orchestrator,
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Vec<String> {
     crate::fleet::residency::job_live_processes(orch, db, job_id, true).await

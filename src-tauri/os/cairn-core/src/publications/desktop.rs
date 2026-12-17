@@ -207,7 +207,7 @@ pub(crate) trait ReleaseEffects: Send + Sync {
         &self,
         tag: String,
         commit: String,
-    ) -> futures_util::future::BoxFuture<'_, Result<crate::jj::ReleaseTag, String>>;
+    ) -> futures_util::future::BoxFuture<'_, Result<cairn_core_base::jj::ReleaseTag, String>>;
     /// Tell the notify thread once per `key`: a replay of the same key (a
     /// re-queued run of the same accepted act) delivers nothing more.
     fn notify(
@@ -231,13 +231,13 @@ impl ReleaseEffects for FleetEffects {
         &self,
         tag: String,
         commit: String,
-    ) -> futures_util::future::BoxFuture<'_, Result<crate::jj::ReleaseTag, String>> {
-        let jj = crate::jj::environment(&self.orch.jj_binary_path, &self.orch.config_dir);
+    ) -> futures_util::future::BoxFuture<'_, Result<cairn_core_base::jj::ReleaseTag, String>> {
+        let jj = cairn_core_base::jj::environment(&self.orch.jj_binary_path, &self.orch.config_dir);
         let store = self.store.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let message = format!("Cairn {tag}");
-                crate::jj::push_release_tag(&jj, &store, &tag, &commit, &message)
+                cairn_core_base::jj::push_release_tag(&jj, &store, &tag, &commit, &message)
             })
             .await
             .map_err(|error| format!("the tag push panicked: {error}"))?
@@ -284,7 +284,7 @@ pub(super) async fn deliver_notice(
     urgency: DeliveryUrgency,
     key: &str,
 ) -> Result<(), String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     let uri = thread.to_string();
@@ -904,11 +904,11 @@ impl Release<'_> {
         .map_err(|error| error.to_string())?;
         let tag = format!("v{}", self.version());
         let (verdict, line) = match self.effects.tag(tag.clone(), self.commit.to_string()).await {
-            Ok(crate::jj::ReleaseTag::Pushed) => (
+            Ok(cairn_core_base::jj::ReleaseTag::Pushed) => (
                 LegVerdict::Succeeded,
                 format!("pushed {tag} at {} to origin", self.commit),
             ),
-            Ok(crate::jj::ReleaseTag::AlreadyThere) => (
+            Ok(cairn_core_base::jj::ReleaseTag::AlreadyThere) => (
                 LegVerdict::Succeeded,
                 format!("origin already holds {tag} at {}", self.commit),
             ),
@@ -1148,7 +1148,7 @@ mod tests {
     /// failing the same leg again) lands in the thread's session once.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_replayed_notice_is_delivered_once() {
-        let db = crate::storage::migrated_test_db("desktop-release-notice").await;
+        let db = cairn_core_base::storage::migrated_test_db("desktop-release-notice").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'Cairn', 'cairn', '/tmp/prj', 1, 1);

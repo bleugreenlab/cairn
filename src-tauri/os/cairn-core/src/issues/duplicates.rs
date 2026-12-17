@@ -12,7 +12,7 @@
 
 use std::collections::HashMap;
 
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::{params, Value};
 
@@ -223,7 +223,7 @@ async fn recorded_owner(
     issue_id: &str,
     generation: i64,
 ) -> DbResult<Option<String>> {
-    crate::storage::query_opt_text_conn(
+    cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT owner_issue_id FROM issue_duplicate_resolutions
           WHERE issue_id = ?1 AND resolution_generation = ?2",
@@ -254,7 +254,7 @@ async fn reaches(conn: &TrackedConnection, start: &str, target: &str) -> DbResul
 
 /// The issue `issue_id` is currently closed as a duplicate of.
 async fn current_owner(conn: &TrackedConnection, issue_id: &str) -> DbResult<Option<String>> {
-    crate::storage::query_opt_text_conn(
+    cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT r.owner_issue_id
            FROM issue_duplicate_resolutions r JOIN issues i ON i.id = r.issue_id

@@ -29,8 +29,8 @@ use cairn_db::turso::params;
 
 use super::holder::{holder_facts_conn, issue_facts_conn, thread_is_active_conn};
 use super::WORKSPACE_ID;
-use crate::callback::run_context::AuthenticatedAgent;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::run_context::AuthenticatedAgent;
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// What minted a delegated grant.
 pub const DELEGATION_ISSUER: &str = "thread_delegation";
@@ -424,7 +424,7 @@ mod tests {
     const OTHER_HOME: &str = "cairn://p/pk/other";
 
     async fn fixture(name: &str) -> Arc<LocalDb> {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p', 'default', 'P', 'pk', '/tmp/pk', 1, 1);
@@ -901,7 +901,7 @@ mod tests {
         .unwrap();
         crate::issues::crud::resolve(
             &db,
-            &crate::services::RealClock,
+            &cairn_core_base::services::RealClock,
             "i-child",
             crate::transitions::Resolution::Closed,
             "test-device",
@@ -915,7 +915,7 @@ mod tests {
         assert!(outcomes(&db, &grants[0].id)
             .await
             .contains(&"grant_lapsed".to_string()));
-        crate::issues::crud::unresolve(&db, &crate::services::RealClock, "i-child")
+        crate::issues::crud::unresolve(&db, &cairn_core_base::services::RealClock, "i-child")
             .await
             .unwrap();
         assert_eq!(

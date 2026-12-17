@@ -69,7 +69,7 @@ async fn resolve_records_the_issue_and_reopen_retires_it_but_keeps_its_calls() {
     .unwrap();
     crate::issues::crud::resolve(
         &db,
-        &crate::services::RealClock,
+        &cairn_core_base::services::RealClock,
         "open",
         Resolution::Merged,
         "device",
@@ -85,7 +85,7 @@ async fn resolve_records_the_issue_and_reopen_retires_it_but_keeps_its_calls() {
     )
     .await
     .unwrap();
-    crate::issues::crud::unresolve(&db, &crate::services::RealClock, "open")
+    crate::issues::crud::unresolve(&db, &cairn_core_base::services::RealClock, "open")
         .await
         .unwrap();
     assert_eq!(
@@ -102,7 +102,7 @@ async fn an_issue_entry_rolls_back_with_its_transaction() {
         .write(|conn| {
             Box::pin(async move {
                 record_issue(conn, "done", Resolution::Merged).await?;
-                Err::<(), _>(crate::storage::DbError::internal(
+                Err::<(), _>(cairn_core_base::storage::DbError::internal(
                     "the resolution write failed".to_string(),
                 ))
             })
@@ -378,11 +378,12 @@ impl CallbackPort for UnansweredTerminals {
 /// [`orchestrator`], with terminal settlement answered by [`UnansweredTerminals`].
 fn terminal_orchestrator(db: LocalDb, root: &Path) -> Orchestrator {
     let tripwires = crate::surface_testing::tripwires();
-    let search =
-        Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
+    let search = Arc::new(
+        cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+    );
     Orchestrator::builder(
-        Arc::new(crate::db::DbState::new(Arc::new(db), search)),
-        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+        Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search)),
+        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         root.to_path_buf(),
         crate::surface_ports::SurfacePorts {
             callbacks: Arc::new(UnansweredTerminals(tripwires.callbacks.clone())),
@@ -896,6 +897,8 @@ enum Noted {
     Here,
     /// The named function in the same file, its only production caller, does.
     By(&'static str),
+    /// The named function in another file owns the acquisition transaction.
+    ByAcrossFile(&'static str, &'static str),
     /// The row cannot be a resource of an owner resolved before it, and why.
     Never(&'static str),
 }
@@ -928,12 +931,15 @@ const SITES: &[Site] = &[
         noted: Noted::By("spawn_terminal_session"),
     },
     Site {
-        file: "cairn-core/src/execution_outputs/rolling.rs",
+        file: "cairn-core-base/src/execution_outputs/rolling.rs",
         function: "register_in",
-        noted: Noted::Here,
+        noted: Noted::ByAcrossFile(
+            "cairn-core/src/execution/resolution_cleanups.rs",
+            "register_output_capture",
+        ),
     },
     Site {
-        file: "cairn-core/src/execution_outputs.rs",
+        file: "cairn-core-base/src/execution_outputs.rs",
         function: "attach_in",
         noted: Noted::Never(
             "a capture record is attached to a terminal row in that row's own transaction \
@@ -1213,6 +1219,8 @@ fn every_settled_resource_insert_notes_its_owner() {
     let function = regex::Regex::new(r"\bfn\s+([A-Za-z_][A-Za-z0-9_]*)").unwrap();
     let mut used = vec![false; SITES.len()];
     let mut refused = Vec::new();
+    let mut noting_by_file = HashMap::new();
+    let mut cross_file = Vec::new();
     for (file, lines) in &sources {
         if test_modules.contains(file) {
             continue;
@@ -1232,7 +1240,10 @@ fn every_settled_resource_insert_notes_its_owner() {
             if let Some(name) = function.captures(line) {
                 current = name[1].to_string();
             }
-            if line.contains("resolution_cleanups::note") {
+            if line.contains("resolution_cleanups::note")
+                || (relative == "cairn-core/src/execution/resolution_cleanups.rs"
+                    && line.contains("note_acquisition_conn(conn, capture.job_id())"))
+            {
                 noting.insert(current.clone());
             }
             let window = lines[at..(at + 3).min(lines.len())].join(" ");
@@ -1262,6 +1273,10 @@ fn every_settled_resource_insert_notes_its_owner() {
             let noter = match SITES[index].noted {
                 Noted::Here => Some(function.as_str()),
                 Noted::By(caller) => Some(caller),
+                Noted::ByAcrossFile(file, caller) => {
+                    cross_file.push((relative.clone(), line, file, caller));
+                    None
+                }
                 Noted::Never(reason) => {
                     if reason.trim().is_empty() {
                         refused.push(format!(
@@ -1279,6 +1294,17 @@ fn every_settled_resource_insert_notes_its_owner() {
                     ));
                 }
             }
+        }
+        noting_by_file.insert(relative, noting);
+    }
+    for (source, line, file, caller) in cross_file {
+        if !noting_by_file
+            .get(file)
+            .is_some_and(|noting| noting.contains(caller))
+        {
+            refused.push(format!(
+                "{source}:{line} delegates acquisition to {file}::{caller}, which never calls resolution_cleanups::note_*"
+            ));
         }
     }
     for (site, used) in SITES.iter().zip(used) {

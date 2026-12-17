@@ -79,8 +79,8 @@ async fn resolve(
 async fn owning_db(
     orch: &Orchestrator,
     target: &ServiceRef,
-) -> Result<std::sync::Arc<cairn_core::internal::storage::LocalDb>, String> {
-    cairn_core::internal::execution::routing::owning_db_for_project(&orch.db, &target.project_id)
+) -> Result<std::sync::Arc<cairn_core_base::storage::LocalDb>, String> {
+    cairn_core_base::routing::owning_db_for_project(&orch.db, &target.project_id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -224,7 +224,7 @@ pub(crate) async fn read_thread_index(
 
 /// The newest stored version whose package is the one the service serves.
 async fn serving_version(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     owner: &ServiceOwner,
     service: &str,
     status: Option<&ServiceStatus>,

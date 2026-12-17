@@ -13,7 +13,7 @@
 //! whose vocabulary — through `handle_write` against a real database.
 
 use crate::common;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use serde_json::json;
 
 const PROJECT: &str = "hom";
@@ -31,7 +31,7 @@ async fn fixture() -> (
     let (temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     common::seed_authenticated_thread_run(&db, &format!("project-{PROJECT}"), PLACEHOLDER, &run)
         .await;
-    cairn_core::threads::db_store::use_test_path(
+    cairn_core_base::threads::store::use_test_path(
         &format!("thread-{run}"),
         temp.path().join("thread-store.db"),
     );
@@ -79,7 +79,7 @@ async fn thread_name(db: &LocalDb) -> String {
 /// The thread's written intent, or `None` while its intent row is unwritten.
 async fn written_intent(run: &str) -> Option<String> {
     let thread_id = format!("thread-{run}");
-    let store = cairn_core::threads::db_store::open(&thread_id)
+    let store = cairn_core_base::threads::store::open(&thread_id)
         .await
         .unwrap();
     store

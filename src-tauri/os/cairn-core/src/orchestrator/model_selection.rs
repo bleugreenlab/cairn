@@ -916,7 +916,7 @@ impl Orchestrator {
         let execution_id = execution_id.to_string();
         let recipe_node_id = recipe_node_id.to_string();
         let stored = run_db_blocking(move || async move {
-            let db = crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
+            let db = cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.read(move |conn| {
@@ -945,7 +945,7 @@ impl Orchestrator {
         let dbs = self.db.clone();
         let job_id = job_id.to_string();
         let stored = run_db_blocking(move || async move {
-            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.read(move |conn| {
@@ -1043,7 +1043,7 @@ impl Orchestrator {
         let dbs = self.db.clone();
         let job_id = job_id.to_string();
         run_db_blocking(move || async move {
-            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.write(move |conn| {

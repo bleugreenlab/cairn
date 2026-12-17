@@ -19,7 +19,7 @@ use crate::common;
 use std::sync::{Arc, Mutex};
 
 use cairn_core::internal::execution::jobs::{continue_job_impl, in_flight_launch_for_test};
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
 /// A job one step before the wake: an open session, a live run, and a head turn

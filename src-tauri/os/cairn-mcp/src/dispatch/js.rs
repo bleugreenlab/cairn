@@ -323,12 +323,10 @@ async fn execute_js_binding(
         Binding::Store | Binding::Load => {
             use cairn_db::storage::js_cell_state::{self, JsCellStateOwner};
             let checked = admit_js_child(orch, parent).await?;
-            let (run, db) = cairn_core::internal::callback::run_context::lookup_run_routed(
-                &orch.db,
-                checked.request(),
-            )
-            .await
-            .map_err(js_safe_text)?;
+            let (run, db) =
+                cairn_core_base::run_context::lookup_run_routed(&orch.db, checked.request())
+                    .await
+                    .map_err(js_safe_text)?;
             let owner = match run.thread_id {
                 Some(thread) => JsCellStateOwner::Thread(thread),
                 None if !run.job_id.is_empty() => JsCellStateOwner::Job(run.job_id),

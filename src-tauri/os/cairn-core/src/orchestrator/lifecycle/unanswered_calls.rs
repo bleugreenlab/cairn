@@ -26,9 +26,9 @@ use crate::runs::batches::settlement::{
     run_batch_lost_to_restart_text, run_batch_lost_with_process_text,
 };
 use crate::runs::tool_use_correlation::answered_or_actively_owned_ids;
-use crate::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
 use crate::transcripts::stream_store::{self, EventInsert};
 use cairn_common::ids;
+use cairn_core_base::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
 use cairn_session::agent_process::stream::{ToolUseInfo, TranscriptJson};
 use std::collections::{HashMap, HashSet};
 
@@ -1135,7 +1135,7 @@ fn pending_tool_results(
     run_db_blocking({
         let orch = orch.clone();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&orch.db, &run_id)
+            let db = cairn_core_base::routing::owning_db_for_run(&orch.db, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             let cause = match cause {
@@ -1242,7 +1242,7 @@ pub(crate) fn settle_unanswered_calls_unpublished(
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -1438,7 +1438,7 @@ pub(crate) fn set_aside_calls_open_at_turn_end(orch: &Orchestrator, run_id: &str
             let dbs = orch.db.clone();
             let (run_id, turn_id) = (run_id.to_string(), turn_id.to_string());
             move || async move {
-                let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+                let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                     .await
                     .map_err(|e| e.to_string())?;
                 open_call_names(&db, &run_id, &turn_id)

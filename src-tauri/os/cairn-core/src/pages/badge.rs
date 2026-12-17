@@ -162,7 +162,7 @@ pub(crate) async fn evaluate(
             .await,
         );
     }
-    let db = match crate::threads::db_store::open_existing(thread_id).await {
+    let db = match cairn_core_base::threads::store::open_existing(thread_id).await {
         Ok(Some(db)) => db,
         Ok(None) => {
             let why = format!(

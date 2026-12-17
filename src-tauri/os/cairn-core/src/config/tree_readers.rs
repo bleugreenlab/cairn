@@ -10,18 +10,18 @@ pub struct ObjectRepoTree {
 
 impl TreeReader for ObjectRepoTree {
     fn file_at(&self, commit: &str, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
-        crate::git::file_at_commit(self.repo.clone(), commit.to_string(), rel_path)
+        cairn_core_base::git::file_at_commit(self.repo.clone(), commit.to_string(), rel_path)
     }
 }
 
 pub struct JjStoreTree<'a> {
-    pub jj: &'a crate::jj::JjEnv,
+    pub jj: &'a cairn_core_base::jj::JjEnv,
     pub store: &'a Path,
 }
 
 impl TreeReader for JjStoreTree<'_> {
     fn file_at(&self, commit: &str, rel_path: &str) -> Result<Option<Vec<u8>>, String> {
-        crate::jj::text_at_revision(self.jj, self.store, commit, rel_path)
+        cairn_core_base::jj::text_at_revision(self.jj, self.store, commit, rel_path)
             .map(|text| text.map(String::into_bytes))
     }
 }

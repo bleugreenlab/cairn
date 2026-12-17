@@ -15,9 +15,9 @@ use cairn_core::execution::terminal_refs::TerminalOwner;
 use cairn_core::execution::terminal_refs::{lookup_terminal_for_wake, TerminalWakeRow};
 use cairn_core::execution::terminal_refs::{lookup_terminal_for_wake_by_session_id, StopOutcome};
 use cairn_core::execution::terminal_refs::{terminal_machine_name, terminal_runtime_secs};
-use cairn_core::internal::services::OutputRing;
-use cairn_core::internal::services::{ensure_submitted_line, LeaseTerminalBinding, PtySession};
-use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::services::OutputRing;
+use cairn_core_base::services::{ensure_submitted_line, LeaseTerminalBinding, PtySession};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
 use serde::Serialize;
@@ -27,7 +27,7 @@ use uuid::Uuid;
 
 use cairn_core::internal::orchestrator::Orchestrator;
 
-use cairn_core::execution_outputs::{announce_in_terminal, emit_terminal_data};
+use cairn_core_base::execution_outputs::{announce_in_terminal, emit_terminal_data};
 
 /// Why a subscribed terminal with no row at all ended. Rendered as the exit
 /// message's reason clause, so it is a lowercase clause with no full stop.
@@ -138,14 +138,14 @@ async fn retained_notice(
     orch: &Orchestrator,
     terminal_id: Option<&str>,
     terminal_uri: Option<&str>,
-) -> Option<cairn_core::execution_outputs::RetainedNotice> {
+) -> Option<cairn_core_base::execution_outputs::RetainedNotice> {
     let db = &orch.db.local;
     let record = match (terminal_id, terminal_uri) {
         (Some(terminal_id), _) => {
-            cairn_core::execution_outputs::load_for_terminal(db, terminal_id).await
+            cairn_core_base::execution_outputs::load_for_terminal(db, terminal_id).await
         }
         (None, Some(uri)) => {
-            cairn_core::execution_outputs::load_newest_for_terminal_uri(db, uri).await
+            cairn_core_base::execution_outputs::load_newest_for_terminal_uri(db, uri).await
         }
         (None, None) => Ok(None),
     };
@@ -400,7 +400,7 @@ async fn rollback_terminal_creation(
         }
     }
 
-    let binding = cairn_core::internal::services::LeaseTerminalBinding {
+    let binding = cairn_core_base::services::LeaseTerminalBinding {
         fence: fence.clone(),
         process_key: session_id.to_string(),
         process_generation: 0,
@@ -486,7 +486,7 @@ Cairn started it, so it has been left stopped.\r\n";
 /// shown it cannot stay up, and starting it a third time would only loop, so it
 /// stays stopped and says so where it stopped.
 fn terminal_should_recover(
-    pty_state: &cairn_core::internal::services::PtyState,
+    pty_state: &cairn_core_base::services::PtyState,
     executor_lost: bool,
     terminal_uri: &str,
 ) -> bool {
@@ -554,7 +554,12 @@ fn note_terminal_restart(
         terminal_machine_name(orch, session_id).as_deref(),
         rehomed_from,
     );
-    announce_in_terminal(orch, session_id, &notice);
+    announce_in_terminal(
+        &orch.pty_state,
+        &*orch.services.emitter,
+        session_id,
+        &notice,
+    );
 }
 
 /// The `job_terminals` predicate (binding `?1`) that selects an owner's rows,
@@ -657,14 +662,14 @@ async fn settle_terminal_as_lost(
 /// delivered before the loss stays readable. A capture the ordinary finalizer
 /// already ended is left as it is.
 async fn finalize_lost_capture(orch: &Orchestrator, terminal_id: &str, reason: &str) {
-    let end = cairn_core::execution_outputs::CaptureEnd {
+    let end = cairn_core_base::execution_outputs::CaptureEnd {
         exit_code: None,
         exit_reason: Some(reason.to_string()),
         summary: None,
     };
-    if let Err(error) = cairn_core::execution_outputs::finalize_terminal(
+    if let Err(error) = cairn_core_base::execution_outputs::finalize_terminal(
         &orch.db.local,
-        &cairn_core::execution_outputs::CaptureRoots::configured(orch),
+        &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
         terminal_id,
         None,
         end,
@@ -872,7 +877,7 @@ async fn restart_terminal_process(
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    cairn_core::internal::storage::DbError::Row(format!(
+                    cairn_core_base::storage::DbError::Row(format!(
                         "No terminal row is bound to lease {residency_holder}"
                     ))
                 })?;
@@ -1240,14 +1245,17 @@ async fn readopt_terminal_process(
     }
     // The same terminal continues, so its capture does too, with the gap the
     // runner's absence may have left stated on the record.
-    let output_id = match cairn_core::execution_outputs::load_for_terminal(&orch.db.local, &row.id)
-        .await
+    let output_id = match cairn_core_base::execution_outputs::load_for_terminal(
+        &orch.db.local,
+        &row.id,
+    )
+    .await
     {
         Ok(Some(record)) => {
-            if let Err(error) = cairn_core::execution_outputs::note_gap(
+            if let Err(error) = cairn_core_base::execution_outputs::note_gap(
                 &orch.db.local,
                 &record.id,
-                cairn_core::execution_outputs::READOPT_GAP_NOTE,
+                cairn_core_base::execution_outputs::READOPT_GAP_NOTE,
             )
             .await
             {
@@ -1257,20 +1265,22 @@ async fn readopt_terminal_process(
         }
         Ok(None) => {
             let capture = new_capture(&resource, &target);
-            match cairn_core::execution_outputs::attach_with_roots(
+            match cairn_core_base::execution_outputs::attach_with_roots(
                 &orch.db.local,
                 &row.id,
                 &capture,
-                cairn_core::execution_outputs::CaptureRoots::configured(orch),
+                cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
             )
             .await
             {
                 Ok(output_id) => {
                     if let Some(job_id) = target.job_id.as_deref() {
-                        cairn_core::execution_outputs::adopt_legacy_capture(
-                            orch,
-                            job_id,
-                            &target.slug,
+                        cairn_core_base::execution_outputs::adopt_legacy_capture(
+                            &orch.db.local,
+                            &cairn_core_base::execution_outputs::CaptureRoots::configured(
+                                &orch.config_dir,
+                            ),
+                            &cairn_core::scratch::legacy_terminal_log_path(job_id, &target.slug),
                             &output_id,
                         )
                         .await;
@@ -1289,7 +1299,14 @@ async fn readopt_terminal_process(
         }
     };
     let output_log = match output_id.as_deref() {
-        Some(id) => cairn_core::execution_outputs::TerminalLog::open_registered(orch, id).await,
+        Some(id) => {
+            cairn_core_base::execution_outputs::TerminalLog::open_registered(
+                orch.output_access(),
+                id,
+                orch.services.emitter.clone(),
+            )
+            .await
+        }
         None => None,
     };
     ensure_lifetime_subscription(orch);
@@ -1304,10 +1321,15 @@ async fn readopt_terminal_process(
         &fence,
         &parts,
         &row.command,
-        cairn_core::execution_outputs::StreamLedger::mid_stream(),
+        cairn_core_base::execution_outputs::StreamLedger::mid_stream(),
     )
     .await?;
-    announce_in_terminal(orch, &session_id, READOPTED_NOTICE);
+    announce_in_terminal(
+        &orch.pty_state,
+        &*orch.services.emitter,
+        &session_id,
+        READOPTED_NOTICE,
+    );
     let _ = orch.services.emitter.emit(
         "db-change",
         serde_json::json!({"table": "job_terminals", "action": "update"}),
@@ -1442,7 +1464,7 @@ fn terminal_owns_residency_lifetime(holder: &ResidencyHolder) -> bool {
 
 async fn release_terminal_process(
     orch: &Orchestrator,
-    binding: &cairn_core::internal::services::LeaseTerminalBinding,
+    binding: &cairn_core_base::services::LeaseTerminalBinding,
 ) -> Result<(), String> {
     let stop = orch
         .fleet
@@ -1575,7 +1597,7 @@ fn terminal_binding_from_cells(
     cell_epoch: u64,
     slug: Option<&str>,
     process_generation: Option<u64>,
-) -> Option<cairn_core::internal::services::LeaseTerminalBinding> {
+) -> Option<cairn_core_base::services::LeaseTerminalBinding> {
     cells.iter().find_map(|cell| {
         if cell.cell_epoch != cell_epoch {
             return None;
@@ -1617,7 +1639,7 @@ fn terminal_binding_from_cells(
                 matches.next().is_none().then(|| process_key.clone())
             })?;
         let process_generation = cell.occupancy.processes.get(&process_key)?.generation;
-        Some(cairn_core::internal::services::LeaseTerminalBinding {
+        Some(cairn_core_base::services::LeaseTerminalBinding {
             fence: ResidencyFence {
                 holder: residency.holder.clone(),
                 incarnation_id: residency.incarnation_id.clone(),
@@ -1702,7 +1724,7 @@ async fn persisted_terminal_binding_by_session(
     orch: &Orchestrator,
     session_id: &str,
     purpose: BindingPurpose,
-) -> Result<cairn_core::internal::services::LeaseTerminalBinding, TerminalBindingError> {
+) -> Result<cairn_core_base::services::LeaseTerminalBinding, TerminalBindingError> {
     let row = orch
         .db
         .local
@@ -1780,7 +1802,7 @@ async fn terminal_binding_by_session(
     orch: &Orchestrator,
     session_id: &str,
     purpose: BindingPurpose,
-) -> Result<cairn_core::internal::services::LeaseTerminalBinding, TerminalBindingError> {
+) -> Result<cairn_core_base::services::LeaseTerminalBinding, TerminalBindingError> {
     let session = orch
         .pty_state
         .sessions
@@ -1864,7 +1886,7 @@ pub async fn stop_terminal_by_session(
 ///
 /// Resolution is job → canonical home URI → the `terminal/<slug>` beneath it,
 /// which is literally the address an agent writes as `cairn:~/terminal/<slug>`.
-/// Both owners come out of [`cairn_core::jobs::queries::home_uri_for_job`] — an issue
+/// Both owners come out of [`cairn_core_base::jobs::queries::home_uri_for_job`] — an issue
 /// node, a sub-agent task, and a thread session alike — so the UI path and the
 /// agent path converge on one resource for one terminal instead of two ways of
 /// naming it.
@@ -1881,7 +1903,7 @@ pub(crate) async fn terminal_resource_for_job(
     job_id: &str,
     slug: String,
 ) -> Result<CairnResource, String> {
-    let home = cairn_core::jobs::queries::home_uri_for_job(db, job_id)
+    let home = cairn_core_base::jobs::queries::home_uri_for_job(db, job_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Job not found: {job_id}"))?;
@@ -1938,9 +1960,7 @@ pub(crate) async fn terminal_resource_for_project(
                 )
                 .await?;
             let row = rows.next().await?.ok_or_else(|| {
-                cairn_core::internal::storage::DbError::Row(format!(
-                    "Project not found: {project_id}"
-                ))
+                cairn_core_base::storage::DbError::Row(format!("Project not found: {project_id}"))
             })?;
             Ok(CairnResource::ProjectTerminal {
                 project: row.text(0)?,
@@ -2167,12 +2187,10 @@ async fn resolve_terminal_branch_tip(
     let jj_binary_path = orch.jj_binary_path.clone();
     let config_dir = orch.config_dir.clone();
     let tip = tokio::task::spawn_blocking(move || {
-        let jj = cairn_core::internal::jj::environment(&jj_binary_path, &config_dir);
-        let store = cairn_core::internal::jj::project_store_dir(
-            &config_dir,
-            std::path::Path::new(&repo_path),
-        );
-        cairn_core::internal::jj::bookmark_commit(&jj, &store, &branch).ok_or_else(|| {
+        let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
+        let store =
+            cairn_core_base::jj::project_store_dir(&config_dir, std::path::Path::new(&repo_path));
+        cairn_core_base::jj::bookmark_commit(&jj, &store, &branch).ok_or_else(|| {
             format!("agent terminal branch `{branch}` does not resolve to a committed head")
         })
     })
@@ -2373,12 +2391,12 @@ async fn resolve_terminal_resource_target(
                     let address = cairn_uri::build_node_terminal_uri(
                         &project, number, exec_seq, &node_id, &slug,
                     );
-                    let job_id = cairn_core::jobs::queries::job_id_for_node_coordinate_conn(
+                    let job_id = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
                         conn, &project, number, exec_seq, &node_id, None,
                     )
                     .await?
                     .ok_or_else(|| {
-                        cairn_core::internal::storage::DbError::Row(format!(
+                        cairn_core_base::storage::DbError::Row(format!(
                             "No job owns the terminal target {address}. {}",
                             cairn_core::internal::resource_support::node_owner::node_job_not_found_message(
                                 &project, number, exec_seq, &node_id
@@ -2402,7 +2420,7 @@ async fn resolve_terminal_resource_target(
                         )
                         .await?;
                     let row = rows.next().await?.ok_or_else(|| {
-                        cairn_core::internal::storage::DbError::Row(format!("No job found for id {job_id}"))
+                        cairn_core_base::storage::DbError::Row(format!("No job found for id {job_id}"))
                     })?;
                     Ok(TerminalResourceTarget {
                         slug,
@@ -2440,7 +2458,7 @@ async fn resolve_terminal_resource_target(
                     let address = cairn_uri::build_task_terminal_uri(
                         &project, number, exec_seq, &node_id, &task_name, &slug,
                     );
-                    let job_id = cairn_core::jobs::queries::job_id_for_node_coordinate_conn(
+                    let job_id = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
                         conn,
                         &project,
                         number,
@@ -2450,7 +2468,7 @@ async fn resolve_terminal_resource_target(
                     )
                     .await?
                     .ok_or_else(|| {
-                        cairn_core::internal::storage::DbError::Row(format!(
+                        cairn_core_base::storage::DbError::Row(format!(
                             "No job owns the terminal target {address}"
                         ))
                     })?;
@@ -2471,7 +2489,7 @@ async fn resolve_terminal_resource_target(
                         )
                         .await?;
                     let row = rows.next().await?.ok_or_else(|| {
-                        cairn_core::internal::storage::DbError::Row(format!("No job found for id {job_id}"))
+                        cairn_core_base::storage::DbError::Row(format!("No job found for id {job_id}"))
                     })?;
                     Ok(TerminalResourceTarget {
                         slug,
@@ -2507,7 +2525,7 @@ async fn resolve_terminal_resource_target(
                         )
                         .await?;
                     let row = rows.next().await?.ok_or_else(|| {
-                        cairn_core::internal::storage::DbError::Row(format!("No project found for key {project}"))
+                        cairn_core_base::storage::DbError::Row(format!("No project found for key {project}"))
                     })?;
                     Ok(TerminalResourceTarget {
                         slug,
@@ -2525,7 +2543,7 @@ async fn resolve_terminal_resource_target(
                         restart_policy: RestartPolicy::Auto,
                     })
                 }
-                _ => Err(cairn_core::internal::storage::DbError::Row(
+                _ => Err(cairn_core_base::storage::DbError::Row(
                     "Resource is not a terminal URI".to_string(),
                 )),
             }
@@ -2554,7 +2572,7 @@ async fn ensure_terminal_slug_available(
                 None => terminal_slug_live_for_project(conn, &project_id, &slug).await?,
             };
             if exists {
-                return Err(cairn_core::internal::storage::DbError::Row(format!(
+                return Err(cairn_core_base::storage::DbError::Row(format!(
                     "A running terminal already exists in this scope: {slug}"
                 )));
             }
@@ -2568,14 +2586,14 @@ async fn ensure_terminal_slug_available(
 fn new_capture(
     resource: &CairnResource,
     target: &TerminalResourceTarget,
-) -> cairn_core::execution_outputs::NewCapture {
-    cairn_core::execution_outputs::NewCapture {
+) -> cairn_core_base::execution_outputs::NewCapture {
+    cairn_core_base::execution_outputs::NewCapture {
         owner: cairn_uri::OutputOwner::for_terminal(resource)
             .expect("terminal capture has a terminal owner"),
         slug: target.slug.clone(),
         job_id: target.job_id.clone(),
         project_id: target.project_id.clone(),
-        basis: cairn_core::execution_outputs::ExpiryBasis::for_resource(resource),
+        basis: cairn_core_base::execution_outputs::ExpiryBasis::for_resource(resource),
     }
 }
 
@@ -2587,10 +2605,10 @@ async fn insert_terminal_resource(
     session_id: &str,
     command: &str,
     display: (Option<&str>, Option<&str>),
-    capture: &cairn_core::execution_outputs::NewCapture,
-    roots: cairn_core::execution_outputs::CaptureRoots,
+    capture: &cairn_core_base::execution_outputs::NewCapture,
+    roots: cairn_core_base::execution_outputs::CaptureRoots,
 ) -> DbResult<String> {
-    let _guard = cairn_core::execution_outputs::ownership_guard(&capture.owner.uri()).await;
+    let _guard = cairn_core_base::execution_outputs::ownership_guard(&capture.owner.uri()).await;
     let capture = capture.clone();
     let (title, description) = display;
     let title = title.map(ToOwned::to_owned);
@@ -2650,7 +2668,7 @@ async fn insert_terminal_resource(
                 )
                 .await?;
             if live.next().await?.is_some() {
-                return Err(cairn_core::internal::storage::DbError::Row(format!(
+                return Err(cairn_core_base::storage::DbError::Row(format!(
                     "A running terminal already exists in this scope: {slug}"
                 )));
             }
@@ -2697,7 +2715,7 @@ async fn insert_terminal_resource(
                 ],
             )
             .await?;
-            cairn_core::execution_outputs::attach_in(
+            cairn_core_base::execution_outputs::attach_in(
                 conn,
                 id.as_str(),
                 replaces.as_deref(),
@@ -2782,7 +2800,7 @@ async fn terminal_slug_live_for_job(
         )
         .await?;
     let row = rows.next().await?.ok_or_else(|| {
-        cairn_core::internal::storage::DbError::Row("missing terminal count".to_string())
+        cairn_core_base::storage::DbError::Row("missing terminal count".to_string())
     })?;
     Ok(row.i64(0)? > 0)
 }
@@ -2800,7 +2818,7 @@ async fn terminal_slug_live_for_project(
         )
         .await?;
     let row = rows.next().await?.ok_or_else(|| {
-        cairn_core::internal::storage::DbError::Row("missing terminal count".to_string())
+        cairn_core_base::storage::DbError::Row("missing terminal count".to_string())
     })?;
     Ok(row.i64(0)? > 0)
 }
@@ -2986,12 +3004,13 @@ where
     // Lifetime events are delivered from the runner's Tokio transport, where a
     // nested runtime would panic, so the finalizer crosses a real thread
     // boundary while keeping its synchronous exactly-once contract.
-    cairn_core::internal::storage::run_db_blocking(move || async move { Ok(fut.await) })
-        .unwrap_or_else(|error| {
-            Err(cairn_core::internal::storage::DbError::internal(format!(
+    cairn_core_base::storage::run_db_blocking(move || async move { Ok(fut.await) }).unwrap_or_else(
+        |error| {
+            Err(cairn_core_base::storage::DbError::internal(format!(
                 "terminal finalizer: {error}"
             )))
-        })
+        },
+    )
 }
 
 /// Context loaded while marking a terminal exited: the row's `created_at` (for
@@ -3156,7 +3175,7 @@ pub(crate) fn register_terminal_output_watcher(
             .map(|b| b.iter().copied().collect())
             .unwrap_or_default();
         let text = String::from_utf8_lossy(&bytes);
-        let scan = cairn_core::internal::services::scan_for_phrase("", &text, phrase);
+        let scan = cairn_core_base::services::scan_for_phrase("", &text, phrase);
         if scan.matched_excerpt.is_some() {
             return OutputWatchRegistration::AlreadyPresent {
                 excerpt: scan.matched_excerpt,
@@ -3172,7 +3191,7 @@ pub(crate) fn register_terminal_output_watcher(
             if guard.iter().any(|w| w.subscription_id == subscription_id) {
                 return OutputWatchRegistration::Registered;
             }
-            guard.push(cairn_core::internal::services::TerminalOutputWatcher {
+            guard.push(cairn_core_base::services::TerminalOutputWatcher {
                 subscription_id: subscription_id.to_string(),
                 job_id: job_id.to_string(),
                 phrase: phrase.to_string(),
@@ -3307,7 +3326,7 @@ pub(crate) async fn remove_exited_terminal(
 
 /// Remove a dead terminal session from the live PTY map without killing (the
 /// child has already exited). Idempotent: removing an absent session no-ops.
-fn remove_pty_session(pty_state: &cairn_core::internal::services::PtyState, session_id: &str) {
+fn remove_pty_session(pty_state: &cairn_core_base::services::PtyState, session_id: &str) {
     if let Ok(mut sessions) = pty_state.sessions.lock() {
         sessions.remove(session_id);
     }
@@ -3345,7 +3364,7 @@ fn finalize_terminal_session(
     // is told to read it.
     let record = match block_on_background_db(finalize_session_capture(
         orch.db.local.clone(),
-        cairn_core::execution_outputs::CaptureRoots::configured(orch),
+        cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
         session_id.to_string(),
         live_capture(orch, session_id),
         exit_code,
@@ -3407,7 +3426,7 @@ fn finalize_terminal_session(
         .map(|created| (chrono::Utc::now().timestamp() - created).max(0));
     let retained = record
         .as_ref()
-        .map(cairn_core::execution_outputs::RetainedNotice::from);
+        .map(cairn_core_base::execution_outputs::RetainedNotice::from);
 
     if let Err(error) = cairn_core::internal::orchestrator::wakes::route_terminal_exit(
         orch,
@@ -3442,7 +3461,7 @@ fn finalize_terminal_session(
 struct LiveCapture {
     terminal_id: String,
     id: String,
-    summary: cairn_core::execution_outputs::CaptureSummary,
+    summary: cairn_core_base::execution_outputs::CaptureSummary,
 }
 
 /// Use the ownership recorded when the writer opened, even after the
@@ -3488,7 +3507,7 @@ pub async fn finalize_exited_terminal_capture(
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Terminal {session_id} has no confirmed exit"))?;
     let Some(mut record) =
-        cairn_core::execution_outputs::load_for_session(&orch.db.local, session_id)
+        cairn_core_base::execution_outputs::load_for_session(&orch.db.local, session_id)
             .await
             .map_err(|error| error.to_string())?
     else {
@@ -3498,15 +3517,15 @@ pub async fn finalize_exited_terminal_capture(
         let summary = live_capture(orch, session_id)
             .filter(|live| live.id == record.id)
             .map(|live| live.summary);
-        if let Some(finalized) = cairn_core::execution_outputs::finalize_terminal(
+        if let Some(finalized) = cairn_core_base::execution_outputs::finalize_terminal(
             &orch.db.local,
-            &cairn_core::execution_outputs::CaptureRoots::configured(orch),
+            &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
             record
                 .terminal_id
                 .as_deref()
                 .expect("capture loaded by terminal session"),
             Some(&record.id),
-            cairn_core::execution_outputs::CaptureEnd {
+            cairn_core_base::execution_outputs::CaptureEnd {
                 exit_code: exit.0.map(|code| code as i32),
                 exit_reason: exit.1,
                 summary,
@@ -3518,7 +3537,7 @@ pub async fn finalize_exited_terminal_capture(
         {
             record = finalized;
         } else {
-            record = cairn_core::execution_outputs::load(&orch.db.local, &record.id)
+            record = cairn_core_base::execution_outputs::load(&orch.db.local, &record.id)
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| {
@@ -3537,17 +3556,17 @@ pub async fn finalize_exited_terminal_capture(
 
 async fn finalize_session_capture(
     db: Arc<LocalDb>,
-    roots: cairn_core::execution_outputs::CaptureRoots,
+    roots: cairn_core_base::execution_outputs::CaptureRoots,
     session_id: String,
     live: Option<LiveCapture>,
     exit_code: Option<i32>,
     exit_reason: Option<String>,
-) -> DbResult<Option<cairn_core::execution_outputs::OutputRecord>> {
+) -> DbResult<Option<cairn_core_base::execution_outputs::OutputRecord>> {
     let (terminal_id, id, summary) = if let Some(live) = live {
         (live.terminal_id, live.id, Some(live.summary))
     } else {
         let Some(record) =
-            cairn_core::execution_outputs::load_for_session(&db, &session_id).await?
+            cairn_core_base::execution_outputs::load_for_session(&db, &session_id).await?
         else {
             return Ok(None);
         };
@@ -3565,12 +3584,12 @@ async fn finalize_session_capture(
         .await?
         .flatten()
         .or(exit_reason);
-    let end = cairn_core::execution_outputs::CaptureEnd {
+    let end = cairn_core_base::execution_outputs::CaptureEnd {
         exit_code,
         exit_reason,
         summary,
     };
-    cairn_core::execution_outputs::finalize_terminal(
+    cairn_core_base::execution_outputs::finalize_terminal(
         &db,
         &roots,
         &terminal_id,
@@ -3923,8 +3942,8 @@ struct TerminalSessionParts {
     session: Arc<Mutex<PtySession>>,
     output_buffer: Arc<Mutex<OutputRing>>,
     last_output_at: Arc<Mutex<SystemTime>>,
-    output_watchers: Arc<Mutex<Vec<cairn_core::internal::services::TerminalOutputWatcher>>>,
-    terminal_log: Arc<Mutex<Option<cairn_core::execution_outputs::TerminalLog>>>,
+    output_watchers: Arc<Mutex<Vec<cairn_core_base::services::TerminalOutputWatcher>>>,
+    terminal_log: Arc<Mutex<Option<cairn_core_base::execution_outputs::TerminalLog>>>,
 }
 
 impl TerminalSessionParts {
@@ -3935,7 +3954,7 @@ impl TerminalSessionParts {
         fence: &ResidencyFence,
         session_id: &str,
         process_generation: u64,
-        output_log: Option<cairn_core::execution_outputs::TerminalLog>,
+        output_log: Option<cairn_core_base::execution_outputs::TerminalLog>,
     ) -> Self {
         let output_buffer = Arc::new(Mutex::new(OutputRing::default()));
         let last_output_at = Arc::new(Mutex::new(SystemTime::now()));
@@ -3944,12 +3963,12 @@ impl TerminalSessionParts {
         let session = Arc::new(Mutex::new(PtySession {
             master: None,
             writer: None,
-            lease: Some(cairn_core::internal::services::LeaseTerminalBinding {
+            lease: Some(cairn_core_base::services::LeaseTerminalBinding {
                 fence: fence.clone(),
                 process_key: session_id.to_string(),
                 process_generation,
             }),
-            child: Box::new(cairn_core::internal::services::RemoteTerminalChild),
+            child: Box::new(cairn_core_base::services::RemoteTerminalChild),
             output_buffer: Some(output_buffer.clone()),
             is_agent_spawned: true,
             last_output_at: Some(last_output_at.clone()),
@@ -4038,7 +4057,7 @@ async fn install_terminal_event_handler(
     fence: &ResidencyFence,
     parts: &TerminalSessionParts,
     command: &str,
-    stream: cairn_core::execution_outputs::StreamLedger,
+    stream: cairn_core_base::execution_outputs::StreamLedger,
 ) -> Result<(), String> {
     let detail_uri = resource.to_uri();
     if let Ok(persisted) = cairn_core::internal::orchestrator::wakes::list_terminal_output_watchers(
@@ -4049,7 +4068,7 @@ async fn install_terminal_event_handler(
     {
         if let Ok(mut watchers) = parts.output_watchers.lock() {
             for (subscription_id, job_id, phrase, terminal_uri) in persisted {
-                watchers.push(cairn_core::internal::services::TerminalOutputWatcher {
+                watchers.push(cairn_core_base::services::TerminalOutputWatcher {
                     subscription_id,
                     job_id,
                     phrase,
@@ -4267,7 +4286,7 @@ async fn install_terminal_event_handler(
                     policy_reason.as_deref(),
                 );
                 let release_orch = event_orch.clone();
-                let release_binding = cairn_core::internal::services::LeaseTerminalBinding {
+                let release_binding = cairn_core_base::services::LeaseTerminalBinding {
                     fence: event_fence.clone(),
                     process_key: event_sid.clone(),
                     process_generation: event.process_generation,
@@ -4285,9 +4304,9 @@ async fn install_terminal_event_handler(
                 still_open,
             } => {
                 let end = if still_open {
-                    cairn_core::execution_outputs::StreamEnd::StillOpen
+                    cairn_core_base::execution_outputs::StreamEnd::StillOpen
                 } else {
-                    cairn_core::execution_outputs::StreamEnd::Closed
+                    cairn_core_base::execution_outputs::StreamEnd::Closed
                 };
                 if let Ok(mut stream) = event_stream.lock() {
                     stream.end(sequence, end);
@@ -4382,7 +4401,7 @@ async fn spawn_terminal_session(
         &command,
         (title.as_deref(), description.as_deref()),
         &capture,
-        cairn_core::execution_outputs::CaptureRoots::configured(orch),
+        cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
     )
     .await
     {
@@ -4398,14 +4417,23 @@ async fn spawn_terminal_session(
     // A recovery restart of a terminal from before retained capture takes its
     // scratch log along, since it is the same terminal continuing.
     if let (Some(_), Some(job_id)) = (target.replaces.as_ref(), target.job_id.as_deref()) {
-        cairn_core::execution_outputs::adopt_legacy_capture(orch, job_id, &target.slug, &output_id)
-            .await;
+        cairn_core_base::execution_outputs::adopt_legacy_capture(
+            &orch.db.local,
+            &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
+            &cairn_core::scratch::legacy_terminal_log_path(job_id, &target.slug),
+            &output_id,
+        )
+        .await;
     }
     // The capture opens only once its record exists, so a start refused before
     // this point leaves no file behind. No event reaches the session before the
     // handler below is installed, so nothing delivered goes uncaptured.
-    let output_log =
-        cairn_core::execution_outputs::TerminalLog::open_registered(orch, &output_id).await;
+    let output_log = cairn_core_base::execution_outputs::TerminalLog::open_registered(
+        orch.output_access(),
+        &output_id,
+        orch.services.emitter.clone(),
+    )
+    .await;
     if let Ok(mut log) = parts.terminal_log.lock() {
         *log = output_log;
     }
@@ -4418,7 +4446,7 @@ async fn spawn_terminal_session(
         &fence,
         &parts,
         &command,
-        cairn_core::execution_outputs::StreamLedger::from_first_chunk(),
+        cairn_core_base::execution_outputs::StreamLedger::from_first_chunk(),
     )
     .await
     {
@@ -4661,7 +4689,7 @@ async fn persist_terminal_process_generation(
             ).await?
         };
         if updated != 1 {
-            return Err(cairn_core::internal::storage::DbError::Row(format!(
+            return Err(cairn_core_base::storage::DbError::Row(format!(
                 "terminal generation binding disappeared for slug {slug}"
             )));
         }
@@ -5091,11 +5119,11 @@ mod terminal_finalize_tests {
         OwnerDeathPolicy, PersistentCellLifecycle, PersistentCellState, RepositoryLocator,
         ResidencyFailureKind, ResidencyFootprint, ResidencyHolder, ResidencyPhase, ResidentProcess,
     };
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::fleet::Fleet;
-    use cairn_core::internal::services::testing::{CapturingEmitter, TestServicesBuilder};
-    use cairn_core::internal::storage::SearchIndex;
     use cairn_core::models::Fence;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
     use std::sync::Arc;
     use tempfile::tempdir;
@@ -5159,7 +5187,7 @@ mod terminal_finalize_tests {
     /// issue zero.
     #[tokio::test]
     async fn a_thread_session_resolves_its_own_terminal_target() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_thread_target.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_thread_target.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p-thr', 'default', 'Threads', 'thr', '/tmp/thr', 1, 1);
@@ -5204,7 +5232,7 @@ mod terminal_finalize_tests {
     /// not a missing node under issue zero.
     #[tokio::test]
     async fn a_dormant_threads_terminal_target_names_the_thread() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_thread_dormant.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_thread_dormant.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p-thr', 'default', 'Threads', 'thr', '/tmp/thr', 1, 1);
@@ -5236,7 +5264,7 @@ mod terminal_finalize_tests {
     /// terminal.
     #[tokio::test]
     async fn every_owner_of_a_pane_resolves_its_terminal_resource() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_resource_for_job.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_resource_for_job.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p-thr', 'default', 'Threads', 'thr', '/tmp/thr', 1, 1);
@@ -5333,7 +5361,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test]
     async fn ambient_job_terminal_acquisition_preserves_owner_and_uses_live_checkout_head() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_ambient_acquire.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_ambient_acquire.db").await;
         let orch = test_orchestrator(db);
         let checkout = tempdir().unwrap();
         let head = init_git_checkout(checkout.path());
@@ -5376,7 +5404,7 @@ mod terminal_finalize_tests {
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn managed_job_terminal_acquisition_declares_the_job_execution_home() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_managed_acquire.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_managed_acquire.db").await;
         let checkout = tempdir().unwrap();
         init_git_checkout(checkout.path());
         db.execute_script(format!(
@@ -5393,10 +5421,10 @@ mod terminal_finalize_tests {
         .await
         .unwrap();
         let orch = test_orchestrator(db);
-        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, checkout.path());
-        cairn_core::internal::jj::ensure_project_store(&jj, &store, checkout.path()).unwrap();
-        let expected = cairn_core::internal::jj::bookmark_commit(&jj, &store, "main").unwrap();
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, checkout.path());
+        cairn_core_base::jj::ensure_project_store(&jj, &store, checkout.path()).unwrap();
+        let expected = cairn_core_base::jj::bookmark_commit(&jj, &store, "main").unwrap();
         let target = lease_target(
             checkout.path(),
             Some("main".into()),
@@ -5443,7 +5471,7 @@ mod terminal_finalize_tests {
     /// shared.
     #[tokio::test]
     async fn every_surface_of_a_job_declares_the_same_execution_home() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_home_convergence.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_home_convergence.db").await;
         db.execute_script(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -5485,7 +5513,7 @@ mod terminal_finalize_tests {
 
     struct SharedCapturingEmitter(Arc<CapturingEmitter>);
 
-    impl cairn_core::internal::services::EventEmitter for SharedCapturingEmitter {
+    impl cairn_core_base::services::EventEmitter for SharedCapturingEmitter {
         fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String> {
             self.0.emit(event, payload)
         }
@@ -5645,8 +5673,7 @@ mod terminal_finalize_tests {
     async fn retained_capture_preserves_resolution_cause_from_terminal_row() {
         for reason in ["issue resolved: merged", "issue resolved: closed"] {
             let db = Arc::new(
-                cairn_core::internal::storage::migrated_test_db("capture-resolution-cause.db")
-                    .await,
+                cairn_core_base::storage::migrated_test_db("capture-resolution-cause.db").await,
             );
             seed(&db).await;
             db.execute(
@@ -5661,7 +5688,7 @@ mod terminal_finalize_tests {
             ).await.unwrap();
             let record = finalize_session_capture(
                 db,
-                cairn_core::execution_outputs::CaptureRoots::home_only(),
+                cairn_core_base::execution_outputs::CaptureRoots::home_only(),
                 "s1".into(),
                 None,
                 Some(143),
@@ -5740,8 +5767,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test]
     async fn shared_lease_restart_excludes_completed_one_shots() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_shared_restart_set.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_shared_restart_set.db").await;
         seed(&db).await;
         db.execute_script(
             "UPDATE job_terminals SET status = 'exited', residency_holder = 'job:j', residency_incarnation_id = 'inc', cell_epoch = 7 WHERE id = 't';
@@ -5890,8 +5916,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn omitted_terminal_shell_crosses_the_wire_as_spawn_side_intent() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_default_shell_intent.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_default_shell_intent.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Allow).await;
@@ -5936,7 +5961,7 @@ mod terminal_finalize_tests {
     /// observes the death of the lifetime process and that shell never died.
     #[tokio::test(flavor = "multi_thread")]
     async fn agent_terminal_binds_its_lifetime_process_to_the_command() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_mode_agent.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_mode_agent.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Allow).await;
@@ -5963,7 +5988,7 @@ mod terminal_finalize_tests {
     /// command and hands the human a live prompt back when it finishes.
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_terminal_keeps_the_shell_as_its_lifetime_process() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_mode_operator.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_mode_operator.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Allow).await;
@@ -5999,7 +6024,7 @@ mod terminal_finalize_tests {
     /// modes are the same bare shell and process exit stays the honest meaning.
     #[tokio::test(flavor = "multi_thread")]
     async fn commandless_terminal_spawns_a_bare_shell_in_either_mode() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_mode_bare.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_mode_bare.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Allow).await;
@@ -6027,7 +6052,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_honors_fence_allow_as_unconfined() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_policy_allow.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_policy_allow.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Allow).await;
@@ -6045,7 +6070,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_honors_fence_ask_as_worktree_confined() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_policy_ask.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_policy_ask.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Ask).await;
@@ -6070,7 +6095,7 @@ mod terminal_finalize_tests {
     /// touch, never what the live checkout may become.
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_keeps_branchless_live_checkout_read_only_under_ask() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_policy_readonly.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_policy_readonly.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Ask).await;
@@ -6119,7 +6144,7 @@ mod terminal_finalize_tests {
     /// operator credential boundary is not the dial's to lift.
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_leaves_the_live_checkout_unfenced_under_allow() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_policy_live_allow.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_policy_live_allow.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Allow).await;
@@ -6146,7 +6171,7 @@ mod terminal_finalize_tests {
     /// operator credential boundary.
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_without_a_run_behind_it_is_unfenced_but_floored() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_policy_no_run.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_policy_no_run.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Deny).await;
@@ -6175,8 +6200,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_runs_accepted_dev_command_unconfined_before_shell_start() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_policy_dev_unconfined.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_policy_dev_unconfined.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Ask).await;
@@ -6219,7 +6243,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_names_the_terminal_type_and_leaves_the_machine_to_the_executor() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_env_terminal_type.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_env_terminal_type.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Allow).await;
@@ -6279,8 +6303,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_spawn_leaves_shell_state_resolution_to_the_executor() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_policy_shell_state.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_policy_shell_state.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_terminal_fence(&orch, Fence::Ask).await;
@@ -6297,7 +6320,7 @@ mod terminal_finalize_tests {
             .sandbox_policy
             .expect("ask fence must carry a policy");
         assert!(
-            cairn_core::internal::services::sandbox::interactive_shell_state_dirs("/bin/sh")
+            cairn_core_base::services::sandbox::interactive_shell_state_dirs("/bin/sh")
                 .into_iter()
                 .all(|dir| !policy
                     .writable_extra
@@ -6760,8 +6783,8 @@ mod terminal_finalize_tests {
 
     async fn terminal_ownership_lifecycle_case(immediate_exit: bool) {
         for project_terminal in [false, true] {
-            let db = cairn_core::internal::storage::migrated_test_db("term_ownership_lifecycle.db")
-                .await;
+            let db =
+                cairn_core_base::storage::migrated_test_db("term_ownership_lifecycle.db").await;
             let orch = test_orchestrator(db);
             seed(&orch.db.local).await;
             let (mut target, mut fence) = test_terminal_target("ownership");
@@ -6892,7 +6915,7 @@ mod terminal_finalize_tests {
         use std::time::Duration;
         use tokio::sync::oneshot;
 
-        let db = cairn_core::internal::storage::migrated_test_db("workflow_redispatch.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("workflow_redispatch.db").await;
         let orch = test_orchestrator(db);
         let checkout = tempdir().unwrap();
         seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
@@ -7196,7 +7219,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn immediate_executor_exit_finalizes_the_preinserted_terminal_once() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_immediate_exit.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_immediate_exit.db").await;
         let (orch, emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("fast");
@@ -7237,8 +7260,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn start_failure_rolls_back_row_session_handler_and_retained_lease() {
         for project_terminal in [false, true] {
-            let db =
-                cairn_core::internal::storage::migrated_test_db("term_start_rollback.db").await;
+            let db = cairn_core_base::storage::migrated_test_db("term_start_rollback.db").await;
             let orch = test_orchestrator(db);
             seed(&orch.db.local).await;
             let (mut target, mut fence) = test_terminal_target("fast");
@@ -7299,8 +7321,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn missing_generation_binding_rolls_back_started_process_and_lease() {
         for project_terminal in [false, true] {
-            let db =
-                cairn_core::internal::storage::migrated_test_db("term_persist_rollback.db").await;
+            let db = cairn_core_base::storage::migrated_test_db("term_persist_rollback.db").await;
             let orch = test_orchestrator(db);
             seed(&orch.db.local).await;
             let (mut target, mut fence) = test_terminal_target("fast");
@@ -7360,9 +7381,9 @@ mod terminal_finalize_tests {
     async fn seed_managed_job_terminal_checkout(orch: &Orchestrator, checkout: &std::path::Path) {
         seed(&orch.db.local).await;
         init_git_checkout(checkout);
-        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, checkout);
-        cairn_core::internal::jj::ensure_project_store(&jj, &store, checkout).unwrap();
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, checkout);
+        cairn_core_base::jj::ensure_project_store(&jj, &store, checkout).unwrap();
         let cp = checkout.to_string_lossy().into_owned();
         orch.db
             .local
@@ -7392,7 +7413,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn create_job_terminal_acquires_refreshes_then_starts_in_order() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_create_order.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_create_order.db").await;
         let orch = test_orchestrator(db);
         let checkout = tempdir().unwrap();
         seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
@@ -7472,7 +7493,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn interactive_terminal_row_states_its_mode_before_its_process_exists() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_title_atomic.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_title_atomic.db").await;
         let orch = test_orchestrator(db);
         let checkout = tempdir().unwrap();
         seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
@@ -7522,7 +7543,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn restarted_operator_terminal_keeps_its_title_and_its_bare_shell() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_restart_title.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_restart_title.db").await;
         let orch = test_orchestrator(db);
         let checkout = tempdir().unwrap();
         seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
@@ -7598,7 +7619,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_restarted_terminal_still_names_the_run_that_created_it() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_restart_creator.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_restart_creator.db").await;
         let orch = test_orchestrator(db);
         let checkout = tempdir().unwrap();
         seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
@@ -7676,7 +7697,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_terminal_keeps_the_executor_it_was_created_with_across_a_restart() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_restart_selector.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_restart_selector.db").await;
         let orch = test_orchestrator(db);
         let checkout = tempdir().unwrap();
         seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
@@ -7737,8 +7758,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn create_job_terminal_fails_closed_without_spawning_on_refresh_failure() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_create_fail_closed.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_create_fail_closed.db").await;
         let orch = test_orchestrator(db);
         let checkout = tempdir().unwrap();
         seed_managed_job_terminal_checkout(&orch, checkout.path()).await;
@@ -7792,7 +7812,7 @@ mod terminal_finalize_tests {
 
     #[test]
     fn finalize_marks_exited_retains_tail_and_is_idempotent() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_finalize_a.db",
         ));
         let orch = test_orchestrator(db);
@@ -7863,7 +7883,7 @@ mod terminal_finalize_tests {
     /// `OutputPersisted`, leaving the one-shot subscription unconsumed.
     #[test]
     fn output_wake_reroutes_exit_observed_only_after_persist() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_output_reread.db",
         ));
         let orch = test_orchestrator(db);
@@ -7912,7 +7932,7 @@ mod terminal_finalize_tests {
     /// by the post-persist re-read, not left as a live `ExitSubscribed`.
     #[test]
     fn exit_wake_reroutes_exit_observed_only_after_persist() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_exit_reread.db",
         ));
         let orch = test_orchestrator(db);
@@ -7958,7 +7978,7 @@ mod terminal_finalize_tests {
     /// replay the exit fact rather than waiting for an event from a dead reader.
     #[test]
     fn startup_reconciles_subscribed_runner_local_terminal_exit() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_startup_exit_reconcile.db",
         ));
         let orch = test_orchestrator(db);
@@ -8019,7 +8039,7 @@ mod terminal_finalize_tests {
     /// that ownership split after a runner restart.
     #[test]
     fn startup_reconciles_subscribed_project_terminal_exit() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_project_startup_exit_reconcile.db",
         ));
         let orch = test_orchestrator(db);
@@ -8072,9 +8092,9 @@ mod terminal_finalize_tests {
     /// runtime did not interleave these transactions when measured.
     #[test]
     fn racing_creates_of_one_slug_never_delete_the_running_row() {
-        use cairn_core::internal::storage::RowExt;
-        let runtime = cairn_core::internal::storage::race_runtime();
-        let db = runtime.block_on(cairn_core::internal::storage::migrated_test_db(
+        use cairn_core_base::storage::RowExt;
+        let runtime = cairn_core_base::storage::race_runtime();
+        let db = runtime.block_on(cairn_core_base::storage::migrated_test_db(
             "term_slug_create_race.db",
         ));
         runtime.block_on(seed(&db));
@@ -8084,7 +8104,7 @@ mod terminal_finalize_tests {
             let capture = new_capture(&node_terminal_resource(&slug), &target);
             let (rt, db_ref, target_ref, capture_ref) = (&runtime, &db, &target, &capture);
             let created: Vec<String> =
-                cairn_core::internal::storage::race_on_threads(["a", "b"].map(|who| {
+                cairn_core_base::storage::race_on_threads(["a", "b"].map(|who| {
                     let session = format!("{slug}-{who}");
                     move || {
                         rt.block_on(insert_terminal_resource(
@@ -8094,7 +8114,7 @@ mod terminal_finalize_tests {
                             "sleep 100",
                             (None, None),
                             capture_ref,
-                            cairn_core::execution_outputs::CaptureRoots::home_only(),
+                            cairn_core_base::execution_outputs::CaptureRoots::home_only(),
                         ))
                         .map(|_| session)
                     }
@@ -8126,7 +8146,7 @@ mod terminal_finalize_tests {
     /// process. Creation runs this reconciliation before replacing the exited row.
     #[test]
     fn terminal_slug_reuse_retires_previous_incarnation_wake() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_slug_reuse_wake_reconcile.db",
         ));
         let orch = test_orchestrator(db);
@@ -8302,7 +8322,7 @@ mod terminal_finalize_tests {
     /// saying the terminal was lost, and a second startup must deliver nothing.
     #[test]
     fn startup_settles_absent_thread_terminal_wake_once() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_thread_absent_wake.db",
         ));
         let orch = test_orchestrator(db);
@@ -8370,7 +8390,7 @@ mod terminal_finalize_tests {
     /// so the first startup's backlog of weeks-old exits spends no turns.
     #[test]
     fn startup_settles_a_stale_thread_terminal_exit_passively() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_thread_stale_exit_wake.db",
         ));
         let orch = test_orchestrator(db);
@@ -8400,7 +8420,7 @@ mod terminal_finalize_tests {
     /// and an exit inside the staleness window wakes its subscriber.
     #[test]
     fn startup_settles_exited_thread_terminal_wake() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_thread_exited_wake.db",
         ));
         let orch = test_orchestrator(db);
@@ -8474,7 +8494,7 @@ mod terminal_finalize_tests {
     /// A restart that cannot start the terminal must instead leave it `exited`
     /// with the failure as its reason and deliver its exit wake once.
     async fn failed_recovery_restart_case(on_thread: bool, db_name: &str) {
-        let db = cairn_core::internal::storage::migrated_test_db(db_name).await;
+        let db = cairn_core_base::storage::migrated_test_db(db_name).await;
         let orch = test_orchestrator(db);
         let (job_id, resource, fence) = recoverable_terminal_owner(&orch, on_thread).await;
         let uri = resource.to_uri();
@@ -8541,8 +8561,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_restart_never_settles_a_live_replacement_under_its_slug() {
         let db =
-            cairn_core::internal::storage::migrated_test_db("term_failed_restart_live_peer.db")
-                .await;
+            cairn_core_base::storage::migrated_test_db("term_failed_restart_live_peer.db").await;
         let orch = test_orchestrator(db);
         let (job_id, resource, fence) = recoverable_terminal_owner(&orch, false).await;
         let uri = resource.to_uri();
@@ -8580,7 +8599,7 @@ mod terminal_finalize_tests {
     /// restart replaces, and the restarted process's exit delivers it once.
     #[tokio::test(flavor = "multi_thread")]
     async fn recovered_terminal_keeps_its_exit_wake_across_the_new_session() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_rearm_keeps_wake.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_rearm_keeps_wake.db").await;
         let orch = test_orchestrator(db);
         let (job_id, resource, fence) = recoverable_terminal_owner(&orch, false).await;
         let uri = resource.to_uri();
@@ -8669,7 +8688,7 @@ mod terminal_finalize_tests {
     /// the restarted process existed, leaving it with no subscriber.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovery_restart_does_not_retire_its_own_terminals_wake() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_rearm_own_wake.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_rearm_own_wake.db").await;
         let orch = test_orchestrator(db);
         let (job_id, resource, fence) = recoverable_terminal_owner(&orch, false).await;
         let uri = resource.to_uri();
@@ -8741,7 +8760,7 @@ mod terminal_finalize_tests {
 
     #[test]
     fn resolve_task_terminal_targets_child_job_and_scopes_slug_collisions() {
-        let db = block_on(cairn_core::internal::storage::migrated_test_db(
+        let db = block_on(cairn_core_base::storage::migrated_test_db(
             "term_resolve_task.db",
         ));
         let orch = test_orchestrator(db);
@@ -8786,13 +8805,13 @@ mod terminal_finalize_tests {
     /// fence denial.
     #[test]
     fn emit_terminal_data_tees_into_the_log() {
-        use cairn_core::internal::services::testing::CapturingEmitter;
+        use cairn_core_base::services::testing::CapturingEmitter;
 
-        let output_id = cairn_core::execution_outputs::mint_output_id();
+        let output_id = cairn_core_base::execution_outputs::mint_output_id();
         let emitter = CapturingEmitter::new();
         let buffer = Arc::new(Mutex::new(OutputRing::default()));
         let log = Arc::new(Mutex::new(Some(
-            cairn_core::execution_outputs::TerminalLog::open(&output_id),
+            cairn_core_base::execution_outputs::TerminalLog::open(&output_id),
         )));
 
         let denial = "\r\nDenied by agent fence policy (fence: deny): touch /etc/x\r\n";
@@ -8807,12 +8826,12 @@ mod terminal_finalize_tests {
         let buffered: Vec<u8> = buffer.lock().unwrap().iter().copied().collect();
         assert!(String::from_utf8_lossy(&buffered).contains("Denied by agent fence policy"));
         // ...and in the retained capture, so a post-exit read still shows it.
-        let logged = cairn_core::execution_outputs::read_capture(&output_id).unwrap();
+        let logged = cairn_core_base::execution_outputs::read_capture(&output_id).unwrap();
         assert!(
             String::from_utf8_lossy(&logged).contains("Denied by agent fence policy"),
             "synthetic fence message must persist to the capture"
         );
-        cairn_core::execution_outputs::remove_capture_file(&output_id);
+        cairn_core_base::execution_outputs::remove_capture_file(&output_id);
     }
 
     /// The disposition of an involuntarily stopped terminal, stated as one rule.
@@ -8822,7 +8841,7 @@ mod terminal_finalize_tests {
     /// own restart is left stopped rather than started forever.
     #[test]
     fn recovery_answers_an_executor_loss_once_and_then_leaves_the_terminal_stopped() {
-        let pty_state = cairn_core::internal::services::PtyState::default();
+        let pty_state = cairn_core_base::services::PtyState::default();
         let terminal = "cairn://p/cairn/1/1/builder/terminal/tests";
 
         // An ordinary exit is a terminal that finished, not one to start again.
@@ -8878,7 +8897,7 @@ mod terminal_finalize_tests {
         assert_eq!(
             exit_disposition(
                 true,
-                Some(Err(cairn_core::internal::storage::DbError::Row(
+                Some(Err(cairn_core_base::storage::DbError::Row(
                     "database is locked".into()
                 )))
             ),
@@ -9147,7 +9166,7 @@ mod terminal_finalize_tests {
     /// says the process really is gone, the terminal settles.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_stale_pre_start_snapshot_never_settles_a_live_terminal() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_stale_pre_start.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_stale_pre_start.db").await;
         let (orch, emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("tests");
@@ -9219,7 +9238,7 @@ mod terminal_finalize_tests {
     /// and the terminal settles with a typed reason that releases the wait.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_terminal_whose_executor_restarted_under_it_settles_as_process_lost() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_process_lost.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_process_lost.db").await;
         let (orch, emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("tests");
@@ -9331,7 +9350,7 @@ mod terminal_finalize_tests {
     /// advertised) proves nothing either.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_silent_live_terminal_is_never_settled() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_silent_live.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_silent_live.db").await;
         let (orch, emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("tests");
@@ -9374,7 +9393,7 @@ mod terminal_finalize_tests {
     /// only once it survives two snapshots received after it was first seen.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_released_lease_settles_only_after_fresh_snapshots_agree() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_lease_gone.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_lease_gone.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("tests");
@@ -9495,8 +9514,7 @@ mod terminal_finalize_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovering_terminal_whose_holder_re_epoched_settles_at_once_and_releases_its_waits()
     {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_recovering_re_epoched.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_recovering_re_epoched.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("proof2");
@@ -9552,7 +9570,7 @@ mod terminal_finalize_tests {
     /// with a reason that says so.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_recovering_terminal_nobody_re_advertised_keeps_the_window_then_settles() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_recovering_window.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_recovering_window.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("regate");
@@ -9639,7 +9657,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_inconclusive_auto_probe_waits_until_a_later_probe_proves_loss() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_auto_probe.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_auto_probe.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("watch");
@@ -9682,7 +9700,7 @@ mod terminal_finalize_tests {
     /// the reason and its last output still readable.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_never_terminal_whose_process_is_gone_settles_while_its_auto_sibling_restarts() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_never_gone.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_never_gone.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (watch, fence) = test_terminal_target("watch-7082");
@@ -9699,7 +9717,8 @@ mod terminal_finalize_tests {
             "never"
         );
         assert!(announce_in_terminal(
-            &orch,
+            &orch.pty_state,
+            &*orch.services.emitter,
             &proof_session,
             "round 3 of 5 proved\r\n"
         ));
@@ -9724,7 +9743,7 @@ mod terminal_finalize_tests {
         );
         // Its last output is kept in its retained record, which says the
         // capture is incomplete: the process was lost, not seen to exit.
-        let record = cairn_core::execution_outputs::load_newest_for_terminal_uri(
+        let record = cairn_core_base::execution_outputs::load_newest_for_terminal_uri(
             &orch.db.local,
             &cairn_uri::build_node_terminal_uri("p", 7, 2, "builder", "proof-7082"),
         )
@@ -9734,7 +9753,7 @@ mod terminal_finalize_tests {
         assert_eq!(record.capture, "incomplete");
         assert_eq!(record.exit_reason.as_deref(), proof.exit_reason.as_deref());
         let logged = String::from_utf8(
-            cairn_core::execution_outputs::read_capture(&record.id).unwrap_or_default(),
+            cairn_core_base::execution_outputs::read_capture(&record.id).unwrap_or_default(),
         )
         .unwrap();
         assert!(
@@ -9768,7 +9787,7 @@ mod terminal_finalize_tests {
     /// row.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exit_after_teardown_released_the_row_still_finalizes_its_capture() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_late_exit_capture.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_late_exit_capture.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("headless-green");
@@ -9777,12 +9796,14 @@ mod terminal_finalize_tests {
         executor.post();
         let uri = cairn_uri::build_node_terminal_uri("p", 7, 2, "builder", "headless-green");
         assert!(announce_in_terminal(
-            &orch,
+            &orch.pty_state,
+            &*orch.services.emitter,
             &session,
             "Compiling cairn-core\r\n"
         ));
         assert!(announce_in_terminal(
-            &orch,
+            &orch.pty_state,
+            &*orch.services.emitter,
             &session,
             "test result: FAILED. 3 failed\r\n"
         ));
@@ -9814,13 +9835,13 @@ mod terminal_finalize_tests {
         );
 
         let record =
-            cairn_core::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
+            cairn_core_base::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
                 .await
                 .unwrap()
                 .expect("the record outlives the row");
         assert_eq!(record.capture, "complete");
         assert_eq!(record.exit_code, Some(100));
-        let path = cairn_core::execution_outputs::CaptureRoots::configured(&orch)
+        let path = cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir)
             .record_path(&record)
             .unwrap();
         let captured = std::fs::read_to_string(path).unwrap();
@@ -9890,12 +9911,14 @@ mod terminal_finalize_tests {
     async fn settled_capture(
         orch: &Orchestrator,
         uri: &str,
-    ) -> cairn_core::execution_outputs::OutputRecord {
+    ) -> cairn_core_base::execution_outputs::OutputRecord {
         for _ in 0..100 {
-            if let Some(record) =
-                cairn_core::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, uri)
-                    .await
-                    .unwrap()
+            if let Some(record) = cairn_core_base::execution_outputs::load_newest_for_terminal_uri(
+                &orch.db.local,
+                uri,
+            )
+            .await
+            .unwrap()
             {
                 if !record.is_capturing() {
                     return record;
@@ -9906,19 +9929,22 @@ mod terminal_finalize_tests {
         panic!("the capture under {uri} never settled");
     }
 
-    fn captured_text(record: &cairn_core::execution_outputs::OutputRecord) -> String {
-        String::from_utf8_lossy(&cairn_core::execution_outputs::read_capture(&record.id).unwrap())
-            .into_owned()
+    fn captured_text(record: &cairn_core_base::execution_outputs::OutputRecord) -> String {
+        String::from_utf8_lossy(
+            &cairn_core_base::execution_outputs::read_capture(&record.id).unwrap(),
+        )
+        .into_owned()
     }
 
     async fn captured_text_at(orch: &Orchestrator, uri: &str) -> String {
         let Some(CairnResource::ExecutionOutput { owner }) = cairn_uri::parse_uri(uri) else {
             panic!("expected an execution output address: {uri}");
         };
-        let capture = cairn_core::execution_outputs::read_owner(orch, &owner, None)
-            .await
-            .unwrap()
-            .unwrap();
+        let capture =
+            cairn_core_base::execution_outputs::read_owner(orch.output_access(), &owner, None)
+                .await
+                .unwrap()
+                .unwrap();
         String::from_utf8(capture.bytes).unwrap()
     }
 
@@ -9927,7 +9953,7 @@ mod terminal_finalize_tests {
     /// and a chunk that straggles in after the exit changes nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exit_that_overtakes_the_end_of_output_is_never_recorded_complete() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_overtaken_exit.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_overtaken_exit.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("overtaken");
@@ -9968,7 +9994,7 @@ mod terminal_finalize_tests {
     /// not reported, and it is never recorded `incomplete` for that alone.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_executor_predating_the_output_end_leaves_completeness_unreported() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_unreported_end.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_unreported_end.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("older");
@@ -9999,7 +10025,7 @@ mod terminal_finalize_tests {
     /// still held open, carries that cause by name, not the overtaking one.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exit_at_the_drain_bound_names_the_output_still_open() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_drain_bound.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_drain_bound.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("held-open");
@@ -10047,8 +10073,7 @@ mod terminal_finalize_tests {
     /// issue's own nodes are not woken, by the attention layer's design.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_merge_teardown_of_a_live_terminal_keeps_its_final_output_at_the_notified_uri() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_merge_teardown_live.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_merge_teardown_live.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         orch.db
@@ -10135,7 +10160,7 @@ mod terminal_finalize_tests {
             "teardown retains the terminal until exit is proven"
         );
         let capturing =
-            cairn_core::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
+            cairn_core_base::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
                 .await
                 .unwrap()
                 .expect("the pending output is retained");
@@ -10159,7 +10184,7 @@ mod terminal_finalize_tests {
         let exited_at = record.exited_at.unwrap();
         assert_eq!(
             record.expires_at,
-            Some(exited_at.max(1000) + cairn_core::execution_outputs::RETENTION_SECS)
+            Some(exited_at.max(1000) + cairn_core_base::execution_outputs::RETENTION_SECS)
         );
 
         let notices: Vec<String> = orch
@@ -10190,7 +10215,7 @@ mod terminal_finalize_tests {
     /// nothing the old link still carried is taken from it.
     #[tokio::test(flavor = "multi_thread")]
     async fn chunks_lost_while_the_link_was_down_make_the_capture_incomplete() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_link_gap.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_link_gap.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("flaky");
@@ -10246,7 +10271,7 @@ mod terminal_finalize_tests {
     /// A chunk, an end or an exit delivered twice is captured and settled once.
     #[tokio::test(flavor = "multi_thread")]
     async fn events_delivered_twice_are_captured_once() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_duplicate_events.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_duplicate_events.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("echoed");
@@ -10276,7 +10301,7 @@ mod terminal_finalize_tests {
 
         assert_eq!(record.capture, "complete", "{:?}", record.capture_note);
         assert_eq!(captured_text(&record).matches("ONCE_SENTINEL").count(), 1);
-        let after = cairn_core::execution_outputs::load(&orch.db.local, &record.id)
+        let after = cairn_core_base::execution_outputs::load(&orch.db.local, &record.id)
             .await
             .unwrap()
             .unwrap();
@@ -10292,7 +10317,7 @@ mod terminal_finalize_tests {
     /// stream says.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_capture_the_disk_refused_is_never_recorded_complete() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_refused_capture.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_refused_capture.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("diskfull");
@@ -10306,11 +10331,11 @@ mod terminal_finalize_tests {
         // The capture's file becomes a directory, so reopening it fails the way
         // a full or read-only volume would.
         let output_id = live_capture(&orch, &session).unwrap().id;
-        let record = cairn_core::execution_outputs::load(&orch.db.local, &output_id)
+        let record = cairn_core_base::execution_outputs::load(&orch.db.local, &output_id)
             .await
             .unwrap()
             .unwrap();
-        let path = cairn_core::execution_outputs::CaptureRoots::configured(&orch)
+        let path = cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir)
             .record_path(&record)
             .unwrap();
         std::fs::remove_file(&path).unwrap();
@@ -10321,7 +10346,9 @@ mod terminal_finalize_tests {
             .output_log
             .clone()
             .unwrap();
-        *log.lock().unwrap() = Some(cairn_core::execution_outputs::TerminalLog::open(&output_id));
+        *log.lock().unwrap() = Some(cairn_core_base::execution_outputs::TerminalLog::open(
+            &output_id,
+        ));
 
         deliver(
             &orch,
@@ -10346,7 +10373,7 @@ mod terminal_finalize_tests {
     /// have a gap, since the runner heard nothing while it was down.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_terminal_re_adopted_after_a_runner_restart_keeps_one_record_through_its_exit() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_readopt_retained.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_readopt_retained.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (mut target, fence) = test_terminal_target("survivor");
@@ -10366,7 +10393,7 @@ mod terminal_finalize_tests {
             pty_chunk(1, "BEFORE_RESTART\r\n"),
         );
         let before =
-            cairn_core::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
+            cairn_core_base::execution_outputs::load_newest_for_terminal_uri(&orch.db.local, &uri)
                 .await
                 .unwrap()
                 .unwrap();
@@ -10410,7 +10437,7 @@ mod terminal_finalize_tests {
     /// recovery.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_never_terminal_that_survived_is_re_adopted_and_an_executor_loss_then_ends_it() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_never_alive.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_never_alive.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (mut proof, fence) = test_terminal_target("proof");
@@ -10520,7 +10547,7 @@ mod terminal_finalize_tests {
     }
 
     async fn readopted_relay_refusal(policy: RestartPolicy) {
-        let db = cairn_core::internal::storage::migrated_test_db("term_readopt_relay.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_readopt_relay.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let (mut proof, fence) = test_terminal_target("proof");
@@ -10607,8 +10634,7 @@ mod terminal_finalize_tests {
     /// row is left recovering where nothing will ever look at it again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_failed_rematerialisation_never_strands_its_sibling() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_rematerialise_siblings.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_rematerialise_siblings.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         let selector = cairn_core::internal::fleet::residency::persisted_resident_selector(Some(
@@ -10660,8 +10686,7 @@ mod terminal_finalize_tests {
     /// slug, the pinned settle leaves the replacement running and bound.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pinned_settle_never_touches_the_replacement_under_its_slug() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_settle_replacement.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_settle_replacement.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         orch.db
@@ -10703,7 +10728,7 @@ mod terminal_finalize_tests {
     /// clock as the first settle wrote them.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_repeated_settle_is_a_no_op() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_settle_twice.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_settle_twice.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         orch.db
@@ -10763,8 +10788,7 @@ mod terminal_finalize_tests {
     /// the row, so it is never refused, or rewritten, again.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_refused_restart_of_an_exited_bound_terminal_settles_it_once() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_refused_exited_bound.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_refused_exited_bound.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         orch.db
@@ -10821,8 +10845,7 @@ mod terminal_finalize_tests {
     /// selects it, and it keeps the reason it ended with.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_exited_unbound_terminal_keeps_its_reason_on_every_settle_path() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_settle_exited_unbound.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_settle_exited_unbound.db").await;
         let (orch, _emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         orch.db
@@ -11182,8 +11205,7 @@ mod terminal_finalize_tests {
     /// error, and a same-slug collision could never be cleared.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_an_exited_node_terminal_removes_it() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_delete_exited_node.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_delete_exited_node.db").await;
         let (orch, emitter) = test_orchestrator_with_emitter(db);
         seed(&orch.db.local).await;
         exit_seeded_node_terminal(&orch.db.local).await;
@@ -11211,8 +11233,7 @@ mod terminal_finalize_tests {
     /// hears how it actually ended, not that Cairn lost it.
     #[tokio::test(flavor = "multi_thread")]
     async fn removing_an_exited_terminal_settles_its_exit_waiter_with_the_real_exit() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_remove_settles_waiter.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_remove_settles_waiter.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         seed_live_turn(&orch.db.local).await;
@@ -11273,8 +11294,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_an_exited_project_terminal_removes_it() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_delete_exited_project.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_delete_exited_project.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         orch.db
@@ -11301,7 +11321,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn an_ended_terminal_stops_idempotently_and_reports_why_it_cannot_act() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_stop_ended.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_stop_ended.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         exit_seeded_node_terminal(&orch.db.local).await;
@@ -11321,7 +11341,7 @@ mod terminal_finalize_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_closing_terminal_succeeds_and_a_missing_one_is_not_found() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_delete_closing.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_delete_closing.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         orch.db
@@ -11356,7 +11376,7 @@ mod terminal_finalize_tests {
     /// second delete removes it.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_running_terminal_stops_it_and_a_second_delete_removes_it() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_delete_two_stage.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_delete_two_stage.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("dev");
@@ -11402,7 +11422,7 @@ mod terminal_finalize_tests {
     /// never find a running terminal.
     #[tokio::test(flavor = "multi_thread")]
     async fn closing_an_exited_terminal_tab_removes_its_row() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_close_exited_tab.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_close_exited_tab.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         exit_seeded_node_terminal(&orch.db.local).await;
@@ -11418,7 +11438,7 @@ mod terminal_finalize_tests {
     /// lookup must accept for the `closing` row the close leaves behind.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_recovering_terminal_closes_it_through_its_persisted_fence() {
-        let db = cairn_core::internal::storage::migrated_test_db("term_delete_recovering.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_delete_recovering.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         let (target, fence) = test_terminal_target("dev");
@@ -11478,8 +11498,7 @@ mod terminal_finalize_tests {
     /// `closing` and says the removal finishes when the executor returns.
     #[tokio::test(flavor = "multi_thread")]
     async fn deleting_a_recovering_terminal_whose_executor_is_away_leaves_it_closing() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("term_delete_recovering_away.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("term_delete_recovering_away.db").await;
         let orch = test_orchestrator(db);
         seed(&orch.db.local).await;
         orch.db

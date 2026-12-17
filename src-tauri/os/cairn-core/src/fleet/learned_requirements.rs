@@ -13,8 +13,8 @@
 //! that cannot fetch its dependencies, and `cairn://executors` shows it with
 //! its evidence.
 
-use crate::storage::{LocalDb, RowExt};
 use cairn_common::executor_protocol::ProjectCapability;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -216,7 +216,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_learned_requirement_survives_rebuilding_from_the_database() {
-        let db = Arc::new(crate::storage::migrated_test_db("learned-requirements.db").await);
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("learned-requirements.db").await);
         let learned = LearnedRequirements::default();
         // Learned before the store attached: memory holds it, and the attach
         // writes it through.

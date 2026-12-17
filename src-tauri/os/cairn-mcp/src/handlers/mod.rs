@@ -21,4 +21,4 @@ pub mod write;
 
 use cairn_core::internal::callback::types::parse_payload;
 
-pub(crate) use cairn_core::internal::git::unpublished_commit_message;
+pub(crate) use cairn_core_base::git::unpublished_commit_message;

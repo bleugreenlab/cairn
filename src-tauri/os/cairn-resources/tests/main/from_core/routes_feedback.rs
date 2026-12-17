@@ -2,18 +2,18 @@
 
 use cairn_common::protocol::DispatchOrigin;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
-use cairn_core::internal::services::testing::TestServicesBuilder;
-use cairn_core::internal::storage::route_feedback as feedback;
-use cairn_core::internal::storage::route_feedback::RouteFeedbackRow;
-use cairn_core::internal::storage::route_state;
-use cairn_core::internal::storage::LocalDb;
-use cairn_core::internal::storage::RowExt;
-use cairn_core::internal::storage::SearchIndex;
 use cairn_core::routes::feedback::testing::*;
 use cairn_core::routes::feedback::*;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::route_feedback as feedback;
+use cairn_core_base::storage::route_feedback::RouteFeedbackRow;
+use cairn_core_base::storage::route_state;
+use cairn_core_base::storage::LocalDb;
+use cairn_core_base::storage::RowExt;
+use cairn_core_base::storage::SearchIndex;
 use cairn_resources::testing::mutations::dispatch_resource_change;
 use serde_json::json;
 use serde_json::Value;
@@ -897,7 +897,7 @@ edges:
         )
         .await
         .unwrap();
-    let fact = cairn_core::internal::storage::get_fact(&orch.db.local, id)
+    let fact = cairn_core_base::storage::get_fact(&orch.db.local, id)
         .await
         .unwrap()
         .unwrap();
@@ -928,7 +928,7 @@ edges:
         1,
         "the real decision route asked the provider once"
     );
-    let journal = cairn_core::internal::storage::list_firings_for_fact(&orch.db.local, id)
+    let journal = cairn_core_base::storage::list_firings_for_fact(&orch.db.local, id)
         .await
         .unwrap();
     assert_eq!(journal.len(), 1);

@@ -53,8 +53,8 @@ use tokio::sync::watch;
 
 use crate::orchestrator::Orchestrator;
 use crate::security::broker::slot::storage_use::{StorageCause, StorageUse};
-use crate::storage::LocalDb;
 use cairn_common::authorization::StorageUsePurpose;
+use cairn_core_base::storage::LocalDb;
 
 /// The stream type, under the name callers outside the crate use.
 pub use cairn_db::storage::backups::BackupStream as BackupStreamName;
@@ -75,7 +75,7 @@ pub const STATE_DIR: &str = "backup-state";
 
 /// Whether the environment lets backups run.
 pub fn kill_switch_allows() -> bool {
-    crate::archival::switch_enabled(std::env::var(KILL_SWITCH_ENV).ok().as_deref())
+    cairn_core_base::archival::switch_enabled(std::env::var(KILL_SWITCH_ENV).ok().as_deref())
 }
 
 /// The sentence a refused manual pass carries when the switch is off.
@@ -240,7 +240,7 @@ impl JobContext {
         cancel: watch::Receiver<bool>,
     ) -> Result<Self, String> {
         let db = orch.db.local.clone();
-        let (bucket, prefix) = crate::object_storage::s3_bucket_prefix(settings)?
+        let (bucket, prefix) = cairn_core_base::object_storage::s3_bucket_prefix(settings)?
             .unwrap_or_else(|| (String::new(), String::new()));
         let archive = match &settings.backend {
             StorageBackendSettings::S3 { .. } => ArchiveLocation {

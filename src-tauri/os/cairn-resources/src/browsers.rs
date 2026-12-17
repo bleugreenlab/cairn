@@ -17,15 +17,15 @@ use cairn_uri::{
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
-use cairn_core::browser_network::{BrowserNetworkEntry, BrowserNetworkRecord, CapturedBody};
-use cairn_core::browsers::{
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::browser_network::{BrowserNetworkEntry, BrowserNetworkRecord, CapturedBody};
+use cairn_core_base::browsers::{
     capture_browser_png, ensure_open_browser, find_browser_by_scope_and_slug,
     find_most_recently_active_open_browser, get_browser, open_webview_for_read, BridgeFormat,
     BridgeRequest, BridgeResponse, BrowserCommand, BrowserScope, ConsoleEntry, InteractiveElement,
     JobBrowser, STATUS_OPEN,
 };
-use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// Default budget for an extract/interaction bridge round-trip with the page.
 /// A `waitFor` action passes a larger budget that must exceed its own timeout.
@@ -196,7 +196,7 @@ async fn find_node_job_id(
     exec_seq: i32,
     node_id: &str,
 ) -> DbResult<Option<String>> {
-    cairn_core::jobs::queries::job_id_for_node_coordinate_conn(
+    cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
         conn,
         project_key,
         issue_number,
@@ -215,7 +215,7 @@ async fn find_task_job_id(
     parent_node_id: &str,
     task_name: &str,
 ) -> DbResult<Option<String>> {
-    cairn_core::jobs::queries::job_id_for_node_coordinate_conn(
+    cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
         conn,
         project_key,
         issue_number,
@@ -345,10 +345,17 @@ pub(crate) async fn browser_bridge_roundtrip(
     request: &BridgeRequest,
     timeout: Duration,
 ) -> Result<BridgeResponse, String> {
-    cairn_core::browsers::dispatch_browser_bridge(orch, browser_id, request, timeout).await
+    cairn_core_base::browsers::dispatch_browser_bridge(
+        orch.browser_command_tx.as_ref(),
+        &orch.browser_bridge_responses,
+        browser_id,
+        request,
+        timeout,
+    )
+    .await
 }
 
-pub(crate) use cairn_core::browsers::await_browser_nav;
+pub(crate) use cairn_core_base::browsers::await_browser_nav;
 
 /// The host's reply to a [`BrowserCommand::ClearData`], parsed from the
 /// reqId-keyed payload string.
@@ -493,7 +500,14 @@ pub(crate) async fn render_browser_screenshot(
         header
     };
 
-    match capture_browser_png(orch, &browser.id, BRIDGE_TIMEOUT).await {
+    match capture_browser_png(
+        orch.browser_command_tx.as_ref(),
+        &orch.browser_bridge_responses,
+        &browser.id,
+        BRIDGE_TIMEOUT,
+    )
+    .await
+    {
         Ok(data) => Ok((header, Some(ImageBlock::inline("image/png", data)))),
         Err(error) => Err(format!(
             "{header}\n\n(Could not capture screenshot: {error})"
@@ -724,7 +738,8 @@ async fn open_for_read(orch: &Orchestrator, browser: &JobBrowser, ack_timeout: D
     orch.browser_network
         .activate(&browser.id, &browser.webview_label);
     open_webview_for_read(
-        orch,
+        orch.browser_command_tx.as_ref(),
+        &orch.browser_bridge_responses,
         &browser.id,
         &browser.webview_label,
         browser.url.clone(),
@@ -1548,7 +1563,7 @@ fn emit_browser_db_change(orch: &Orchestrator, action: &str) {
     }
 }
 
-fn format_browser_header(browser: &cairn_core::browsers::JobBrowser) -> String {
+fn format_browser_header(browser: &cairn_core_base::browsers::JobBrowser) -> String {
     let url = browser.url.as_deref().unwrap_or("(blank)");
     let title = browser.title.as_deref().unwrap_or("(untitled)");
     format!(
@@ -1561,13 +1576,13 @@ fn format_browser_header(browser: &cairn_core::browsers::JobBrowser) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::browsers::{
+    use cairn_core::internal::orchestrator::OrchestratorBuilder;
+    use cairn_core_base::browsers::{
         insert_browser, BrowserNavEvent, BrowserScope, JobBrowser, NavPhase,
     };
-    use cairn_core::internal::db::DbState;
-    use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     async fn orch_with_db() -> (Orchestrator, tempfile::TempDir) {
@@ -1656,7 +1671,7 @@ mod tests {
         let mut browser = JobBrowser::new(&scope, slug, None, last_active);
         browser.last_active_at = Some(last_active);
         if !open {
-            browser.status = cairn_core::browsers::STATUS_CLOSED.to_string();
+            browser.status = cairn_core_base::browsers::STATUS_CLOSED.to_string();
             browser.closed_at = Some(last_active);
         }
         insert_browser(&orch.db.local, browser).await.unwrap();
@@ -1937,7 +1952,13 @@ mod tests {
                 let _ = responses.send((request_id, payload));
             }
         });
-        let result = capture_browser_png(&orch, "bid", Duration::from_secs(2)).await;
+        let result = capture_browser_png(
+            orch.browser_command_tx.as_ref(),
+            &orch.browser_bridge_responses,
+            "bid",
+            Duration::from_secs(2),
+        )
+        .await;
         assert_eq!(result.unwrap(), "UE5HX0RBVEE=");
     }
 
@@ -1953,9 +1974,14 @@ mod tests {
                 let _ = responses.send((request_id, payload));
             }
         });
-        let err = capture_browser_png(&orch, "bid", Duration::from_secs(2))
-            .await
-            .unwrap_err();
+        let err = capture_browser_png(
+            orch.browser_command_tx.as_ref(),
+            &orch.browser_bridge_responses,
+            "bid",
+            Duration::from_secs(2),
+        )
+        .await
+        .unwrap_err();
         assert!(err.contains("no live webview"), "{err}");
     }
 
@@ -1966,9 +1992,14 @@ mod tests {
         cairn_common::task::spawn(async move {
             let _ = rx.recv().await;
         });
-        capture_browser_png(&orch, "bid", Duration::from_millis(80))
-            .await
-            .unwrap_err();
+        capture_browser_png(
+            orch.browser_command_tx.as_ref(),
+            &orch.browser_bridge_responses,
+            "bid",
+            Duration::from_millis(80),
+        )
+        .await
+        .unwrap_err();
     }
 
     #[tokio::test]

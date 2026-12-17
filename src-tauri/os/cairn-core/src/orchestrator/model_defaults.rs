@@ -389,11 +389,11 @@ pub mod testing {
 mod tests {
     pub use super::testing::*;
     use super::*;
-    use crate::db::DbState;
     use crate::models::UpdateSettings;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use cairn_models::subscription::testing::TempHomes;
     use std::sync::Arc;
     #[test]

@@ -3,11 +3,13 @@
 //! The journal commits before filing. A failed issue/comment transaction leaves
 //! an inspectable, replayable intent; check-observation retention cannot erase it.
 
-use crate::issues::crud::{IssueAuthorship, IssueCreationContext};
-use crate::issues::{comments, crud, relations};
+use crate::issues::crud::IssueCreationContext;
+use crate::issues::{crud, relations};
 use crate::models::CreateIssue;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_common::ids;
+use cairn_core_base::issues::authorship::IssueAuthorship;
+use cairn_core_base::issues::comments;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
@@ -65,7 +67,8 @@ pub(super) async fn ingest(
     authorship: IssueAuthorship,
     now: i64,
 ) -> DbResult<Vec<IncidentLink>> {
-    let (author, appearance) = crud::encode_issue_authorship(&authorship)?;
+    let (author, appearance) =
+        cairn_core_base::issues::authorship::encode_issue_authorship(&authorship)?;
     let project_id = project_id.to_string();
     let intents = drafts
         .iter()
@@ -305,7 +308,8 @@ pub(crate) struct FixStamp {
 
 impl FixStamp {
     fn json(&self) -> DbResult<String> {
-        let (author, appearance) = crud::encode_issue_authorship(&self.authorship)?;
+        let (author, appearance) =
+            cairn_core_base::issues::authorship::encode_issue_authorship(&self.authorship)?;
         let value = |json: &str| {
             serde_json::from_str::<serde_json::Value>(json)
                 .map_err(|error| DbError::internal(error.to_string()))
@@ -361,7 +365,7 @@ pub(crate) async fn set_fix_links_conn(
             )));
         }
     }
-    let project = crate::storage::query_opt_text_conn(
+    let project = cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT project_id FROM issues WHERE id = ?1",
         params![incident_issue_id],
@@ -689,7 +693,7 @@ pub(super) async fn filed_compile_observations(
                 if issues_by_observation.is_empty() {
                     return Ok(Vec::new());
                 }
-                let Some(project_key) = crate::storage::query_opt_text_conn(
+                let Some(project_key) = cairn_core_base::storage::query_opt_text_conn(
                     conn,
                     "SELECT lower(key) FROM projects WHERE id=?1",
                     params![project.as_str()],
@@ -979,8 +983,11 @@ async fn file_conn(
     }
     let draft: IncidentDraft = serde_json::from_str(&row.text(0)?)
         .map_err(|e| DbError::Row(format!("unreadable incident intent: {e}")))?;
-    let authorship = crud::decode_issue_authorship(row.opt_text(1)?, row.opt_text(2)?)?
-        .ok_or_else(|| DbError::Row("incident intent has no authorship".into()))?;
+    let authorship = cairn_core_base::issues::authorship::decode_issue_authorship(
+        row.opt_text(1)?,
+        row.opt_text(2)?,
+    )?
+    .ok_or_else(|| DbError::Row("incident intent has no authorship".into()))?;
     drop(rows);
 
     let (mut target, generation) =
@@ -1186,7 +1193,8 @@ mod tests {
     }
 
     fn author() -> IssueAuthorship {
-        crud::installation_machine_authorship("test-device", 1).unwrap()
+        cairn_core_base::issues::authorship::installation_machine_authorship("test-device", 1)
+            .unwrap()
     }
 
     fn draft(fingerprint: &str, event: &str) -> IncidentDraft {
@@ -1590,7 +1598,10 @@ mod rate_tests {
                 })
                 .collect()
         };
-        let author = || crud::installation_machine_authorship("machine", 1).unwrap();
+        let author = || {
+            cairn_core_base::issues::authorship::installation_machine_authorship("machine", 1)
+                .unwrap()
+        };
         let (a, b) = tokio::join!(
             ingest(&db, "p", drafts("host-a"), author(), 2),
             ingest(&db, "p", drafts("host-b"), author(), 2)
@@ -1628,7 +1639,10 @@ mod boundary_tests {
              INSERT INTO issues(id,project_id,number,title,status,progress,attention,created_at,updated_at)
              VALUES('external','other',1,'Existing','backlog','backlog','none',1,1);",
         ).await.unwrap();
-        let author = || crud::installation_machine_authorship("machine", 1).unwrap();
+        let author = || {
+            cairn_core_base::issues::authorship::installation_machine_authorship("machine", 1)
+                .unwrap()
+        };
         let draft = |fingerprint: String, event: &str| IncidentDraft {
             fingerprint,
             identity: "test".into(),
@@ -1718,7 +1732,10 @@ mod boundary_tests {
             observation_id: Some("already-retained-away".into()),
             observed_at: None,
         };
-        let author = || crud::installation_machine_authorship("machine", 1).unwrap();
+        let author = || {
+            cairn_core_base::issues::authorship::installation_machine_authorship("machine", 1)
+                .unwrap()
+        };
         ingest(&db, "p", vec![draft("first")], author(), 2)
             .await
             .unwrap();
@@ -1926,7 +1943,9 @@ mod retry_tests {
             observation_id: None,
             observed_at: None,
         };
-        let author = crud::installation_machine_authorship("machine", 1).unwrap();
+        let author =
+            cairn_core_base::issues::authorship::installation_machine_authorship("machine", 1)
+                .unwrap();
         let result = ingest(
             &db,
             "p",
@@ -1959,7 +1978,10 @@ mod retry_tests {
                 bad
             })
             .collect();
-        let author = || crud::installation_machine_authorship("machine", 1).unwrap();
+        let author = || {
+            cairn_core_base::issues::authorship::installation_machine_authorship("machine", 1)
+                .unwrap()
+        };
         assert!(ingest(&db, "p", bad, author(), 3).await.is_err());
         assert!(
             ingest(&db, "p", vec![draft("z-unblocked", None)], author(), 4)

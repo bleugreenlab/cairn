@@ -16,10 +16,10 @@ use sha2::{Digest, Sha256};
 
 use super::gc::{self, GcState, STRAY_AGE_MS};
 use super::*;
-use crate::db::DbState;
 use crate::orchestrator::OrchestratorBuilder;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::{LocalDb, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 
 const DAY_MS: i64 = 86_400_000;
 
@@ -44,8 +44,8 @@ async fn fixture_with(store: BucketBlobStore) -> Orchestrator {
         root,
         crate::surface_testing::surface_ports(),
     )
+    .bucket_store(Some(Arc::new(store)))
     .build();
-    assert!(orch.db.set_bucket_store(Arc::new(store)));
     for statement in [
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','W',1,1)",
         "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('project','workspace','P','project','/tmp/buckets',1,1)",
@@ -1059,7 +1059,7 @@ async fn staging_is_the_only_writable_key_and_strays_are_reaped() {
 /// verifying.
 #[tokio::test]
 async fn blob_cache_eviction_never_touches_bucket_bytes() {
-    use crate::storage::content_store::ContentStore;
+    use cairn_core_base::storage::content_store::ContentStore;
     let home = tempfile::tempdir().unwrap();
     let home = home.path().canonicalize().unwrap();
     let orch = fixture_with(BucketBlobStore::local(&home)).await;

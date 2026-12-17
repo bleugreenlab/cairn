@@ -4,9 +4,9 @@ use std::collections::HashMap;
 
 use crate::models::{Post, PostComment};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
 use cairn_common::identity::display::PrincipalAliases;
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_uri::build_project_posts_uri;
 
 /// What one rendering pass resolves before it renders anything: how principals
@@ -42,7 +42,7 @@ impl PostContext {
             HashMap::new()
         };
         Self {
-            aliases: crate::identity::display::principal_aliases(db).await,
+            aliases: cairn_core_base::identity::display::principal_aliases(db).await,
             project_keys,
             camps: crate::posts::camps_for_posts(orch, db, posts)
                 .await

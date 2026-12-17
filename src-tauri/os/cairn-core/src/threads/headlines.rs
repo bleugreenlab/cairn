@@ -27,7 +27,7 @@ use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 use serde::Serialize;
 
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The reader key the cursor is stored under: the literal the system already
 /// attributes operator authorship to, until an operator principal id exists.
@@ -85,7 +85,7 @@ impl HeadlineCursor {
     }
 }
 
-fn cursor_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<HeadlineCursor> {
+fn cursor_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<HeadlineCursor> {
     Ok(HeadlineCursor {
         seen_through_id: row.i64(0)?,
         seen_at: row.i64(1)?,
@@ -370,7 +370,7 @@ async fn clamp_through(thread_id: &str, through: i64) -> Result<i64, String> {
             "seen.through must be a headline id (1 or more), not {through}"
         ));
     }
-    let newest = match super::db_store::open_existing(thread_id).await? {
+    let newest = match cairn_core_base::threads::store::open_existing(thread_id).await? {
         Some(store) => store
             .query_opt_i64("SELECT MAX(id) FROM headlines", ())
             .await
@@ -686,7 +686,7 @@ pub async fn warm_stores(dbs: Vec<std::sync::Arc<LocalDb>>) {
             }
         };
         for (id, project_id) in threads {
-            match super::db_store::open_existing(&id).await {
+            match cairn_core_base::threads::store::open_existing(&id).await {
                 Ok(Some(_)) => {
                     opened += 1;
                     // Boot computes each thread's next expiry from its store,
@@ -733,7 +733,7 @@ fn next_expiry() -> std::sync::MutexGuard<'static, std::collections::BTreeMap<St
 /// Recompute `thread_id`'s earliest live `until` from its store, and wake the
 /// gate sweep, whose sleep bound carries it.
 pub(crate) async fn rearm_thread(thread_id: &str, project_id: &str) {
-    let earliest = match super::db_store::open_existing(thread_id).await {
+    let earliest = match cairn_core_base::threads::store::open_existing(thread_id).await {
         Ok(Some(store)) => store
             .query_opt_text(format!("SELECT MIN(until) FROM headlines WHERE {LIVE}"), ())
             .await
@@ -794,8 +794,8 @@ type LiveRow = (i64, String, String, String, String);
 /// only warm stores, none open yet).
 async fn live_lines(thread_id: &str, open: StoreOpen) -> Result<Vec<LiveRow>, String> {
     let store = match open {
-        StoreOpen::Any => super::db_store::open_existing(thread_id).await?,
-        StoreOpen::Warm => super::db_store::open_cached(thread_id).await,
+        StoreOpen::Any => cairn_core_base::threads::store::open_existing(thread_id).await?,
+        StoreOpen::Warm => cairn_core_base::threads::store::open_cached(thread_id).await,
     };
     let Some(store) = store else {
         return Ok(Vec::new());

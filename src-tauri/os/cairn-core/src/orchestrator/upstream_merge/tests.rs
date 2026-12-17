@@ -27,9 +27,9 @@ fn only_a_readable_disabled_policy_lets_a_sync_land() {
 
 #[tokio::test]
 async fn upstream_sync_futures_stay_small() {
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     // This bounds future state, not total stack use. Each debug poll frame
     // pays about twice the sum of the child futures it awaits inline.
@@ -140,7 +140,8 @@ async fn upstream_sync_futures_stay_small() {
             None,
             None,
             None,
-            crate::issues::crud::installation_machine_authorship("installation", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship("installation", 1)
+                .unwrap(),
         ),
     );
 }

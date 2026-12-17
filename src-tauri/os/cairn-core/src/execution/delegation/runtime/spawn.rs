@@ -10,8 +10,8 @@ use crate::execution::jobs::{
 };
 use crate::models::AgentConfig;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
 use cairn_common::protocol::CallbackResponse;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_models::turn::SuspendKind;
 use serde::Serialize;
 use std::time::Duration;
@@ -352,7 +352,7 @@ pub async fn spawn_task_packets_within(
             "Authenticated delegated request is missing its run ID",
         );
     };
-    let db = match crate::execution::routing::owning_db_for_run(&orch.db, run_id).await {
+    let db = match cairn_core_base::routing::owning_db_for_run(&orch.db, run_id).await {
         Ok(db) => db,
         Err(error) => return TaskSpawnOutcome::refuse_all(count, error.to_string()),
     };
@@ -375,7 +375,7 @@ pub async fn spawn_task_packets_within(
         Err(e) => return TaskSpawnOutcome::refuse_all(count, e),
     };
     let execution_db =
-        match crate::execution::routing::owning_db_for_execution(&orch.db, &execution_id).await {
+        match cairn_core_base::routing::owning_db_for_execution(&orch.db, &execution_id).await {
             Ok(db) => db,
             Err(e) => return TaskSpawnOutcome::refuse_all(count, e.to_string()),
         };
@@ -511,7 +511,7 @@ pub async fn spawn_task_packets_within(
         spawned.push(SpawnedTask {
             index,
             job_id: task.job_id.clone(),
-            task_uri: crate::jobs::queries::home_uri_for_job(&execution_db, &task.job_id)
+            task_uri: cairn_core_base::jobs::queries::home_uri_for_job(&execution_db, &task.job_id)
                 .await
                 .ok()
                 .flatten(),
@@ -649,7 +649,7 @@ async fn classify_packet_launch(
             None => None,
         }
         .unwrap_or_else(|| format!("the job is {status}"));
-        let uri = crate::jobs::queries::home_uri_for_job(db, &job_id)
+        let uri = cairn_core_base::jobs::queries::home_uri_for_job(db, &job_id)
             .await
             .ok()
             .flatten()
@@ -678,7 +678,7 @@ async fn classify_packet_launch(
                 true,
             )
             .await;
-            let uri = crate::jobs::queries::home_uri_for_job(db, &job_id)
+            let uri = cairn_core_base::jobs::queries::home_uri_for_job(db, &job_id)
                 .await
                 .ok()
                 .flatten()
@@ -834,7 +834,7 @@ pub async fn spawn_call_packets(
     let Some(run_id) = input.run_id else {
         err!("Authenticated delegated request is missing its run ID".to_string());
     };
-    let db = match crate::execution::routing::owning_db_for_run(&orch.db, run_id).await {
+    let db = match cairn_core_base::routing::owning_db_for_run(&orch.db, run_id).await {
         Ok(db) => db,
         Err(error) => err!(error.to_string()),
     };
@@ -1041,7 +1041,7 @@ async fn background_call_response_with_memos(
     materialized: &[MaterializedTask],
     memo_bodies: &[String],
 ) -> CallbackResponse {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let mut lines = Vec::with_capacity(memo_bodies.len() + materialized.len());
@@ -1117,7 +1117,7 @@ async fn background_task_response(
     parent_ctx: &ParentRunContext,
     materialized: &[MaterializedTask],
 ) -> CallbackResponse {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let mut lines = Vec::with_capacity(materialized.len());
@@ -1270,7 +1270,7 @@ async fn wait_for_tasks_completion(
             // running. A turn the provider already ended would lose it.
             if let Some(anchor) = materialized[0].packet.parent_turn_id.as_deref() {
                 let parent_db =
-                    crate::execution::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
+                    cairn_core_base::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
                         .await
                         .unwrap_or_else(|_| orch.db.local.clone());
                 if !spawning_turn_receives_answer(&parent_db, &parent_ctx.job_id, anchor).await {
@@ -1396,12 +1396,14 @@ async fn task_homes(
     parent_ctx: &ParentRunContext,
     materialized: &[MaterializedTask],
 ) -> Vec<String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let mut homes = Vec::with_capacity(materialized.len());
     for task in materialized {
-        if let Ok(Some(home)) = crate::jobs::queries::home_uri_for_job(&db, &task.job_id).await {
+        if let Ok(Some(home)) =
+            cairn_core_base::jobs::queries::home_uri_for_job(&db, &task.job_id).await
+        {
             homes.push(home);
         }
     }
@@ -1460,7 +1462,7 @@ pub async fn spawn_workflow_packets(
     let Some(run_id) = input.run_id else {
         err!("Authenticated delegated request is missing its run ID".to_string());
     };
-    let db = match crate::execution::routing::owning_db_for_run(&orch.db, run_id).await {
+    let db = match cairn_core_base::routing::owning_db_for_run(&orch.db, run_id).await {
         Ok(db) => db,
         Err(error) => err!(error.to_string()),
     };
@@ -1570,7 +1572,7 @@ async fn build_tasks_response(
     parent_ctx: &ParentRunContext,
     materialized: &[MaterializedTask],
 ) -> CallbackResponse {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     if materialized.len() == 1 {
@@ -1657,7 +1659,7 @@ pub mod unstarted_child_testing {
         db_name: &str,
         executor: Arc<dyn EffectExecutor>,
     ) -> Orchestrator {
-        let db = crate::storage::migrated_test_db(db_name).await;
+        let db = cairn_core_base::storage::migrated_test_db(db_name).await;
         seed(&db, &[]).await;
         db.execute_script(
             "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
@@ -2932,11 +2934,11 @@ pub mod unstarted_child_tests {
 #[cfg_attr(not(test), allow(unused_imports, dead_code))]
 pub mod journal_replay_testing {
     use super::*;
-    use crate::db::DbState;
+    use cairn_core_base::db::DbState;
 
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, RowExt, SearchIndex};
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
     use std::sync::Arc;
 
     pub async fn orch_with_db() -> (Orchestrator, Arc<LocalDb>) {

@@ -31,7 +31,7 @@ use tokio::sync::mpsc;
 
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// When the first look at where the batch runs is taken.
 const FIRST_SAMPLE: Duration = Duration::from_secs(1);
@@ -265,7 +265,7 @@ pub enum StoredPayload {
 /// (`SinkKind::RunBatchPayload`): every reader, the batch page and a re-run
 /// alike, gets [`StoredPayload::Withheld`] for a quarantined row.
 pub async fn load_payload(db: &LocalDb, request_id: &str) -> Result<StoredPayload, String> {
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     use cairn_db::storage::quarantine::{quarantine, RUN_BATCH_PAYLOAD_SINK};
     if let Some(incident) = quarantine()
         .snapshot()
@@ -341,7 +341,7 @@ impl Ledger {
             incarnation: orch.fleet.runner_incarnation().map(str::to_owned),
             recorded,
         };
-        let db = match crate::callback::run_context::lookup_run_routed(&orch.db, request).await {
+        let db = match cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await {
             Ok((ctx, db)) => {
                 if let Err(error) =
                     insert(&db, &receipt, &ctx.job_id, &ctx.run_id, &ctx.project_id).await
@@ -671,7 +671,7 @@ pub async fn record_first_output_dispatch(
     db: &LocalDb,
     id: &str,
     granted_at_unix_ms: i64,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     db.execute(
         "UPDATE run_batch_requests SET first_process_dispatch_ms = ?2
          WHERE request_id = ?1 AND output_binding_complete IS NOT NULL
@@ -930,7 +930,7 @@ pub mod testing {
 pub(crate) mod tests {
 
     use super::*;
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
 
     #[tokio::test]
     async fn item_callbacks_record_the_first_start_without_a_machine_snapshot() {

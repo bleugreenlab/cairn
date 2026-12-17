@@ -20,7 +20,7 @@ use cairn_common::upstream_base::{UpstreamBase, UpstreamBaseUse};
 use cairn_db::storage::{requests, upstream_contributions};
 
 use crate::models::ContributionTarget;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// What a contribution round waits on before its branch can exist, and what
 /// every refused replay of a contribution branch says.

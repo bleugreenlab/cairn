@@ -9,10 +9,10 @@ use cairn_db::turso::params;
 use cairn_core::github::cli::OriginRepo;
 use cairn_core::internal::execution::actions::{extract_pr_details, find_implementation_context};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::GitClient;
-use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::merge_requests::port::PrOpened;
 use cairn_core::models::ActionRun;
+use cairn_core_base::services::GitClient;
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
 /// Handle a first-class PR node: open the PR with the same mechanics the legacy
 /// `create_pr` action used, link the `merge_requests` row to the producing
@@ -24,11 +24,8 @@ pub async fn handle_pr_node(
     action_run: &ActionRun,
     inputs: HashMap<String, serde_json::Value>,
 ) -> Result<PrOpened, String> {
-    let db = cairn_core::internal::execution::routing::owning_db_for_execution(
-        &orch.db,
-        &action_run.execution_id,
-    )
-    .await?;
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+        .await?;
     let implementation = find_implementation_context(orch, action_run).await?;
     let (title, body) = extract_pr_details(&inputs, orch, action_run).await?;
 
@@ -68,7 +65,7 @@ struct PrVcs {
     /// cwd for `gh`: the project checkout supplies remote configuration only.
     gh_cwd: PathBuf,
     /// The jj driver for the shared store.
-    jj: cairn_core::internal::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     /// The job's branch / jj bookmark name.
     branch: String,
     /// Cairn home, for locating the shared jj store of the project.
@@ -79,7 +76,7 @@ impl PrVcs {
     fn resolve(orch: &Orchestrator, repo_path: &str, branch: &str) -> Self {
         Self {
             gh_cwd: PathBuf::from(repo_path),
-            jj: cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+            jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
             branch: branch.to_string(),
             config_dir: orch.config_dir.clone(),
         }
@@ -88,7 +85,7 @@ impl PrVcs {
     /// Does the PR target have a usable `origin`? Checked in `gh_cwd` (the
     /// project checkout); the jj workspace itself has no remote.
     fn has_remote(&self) -> bool {
-        cairn_core::internal::git::has_remote(&self.gh_cwd)
+        cairn_core_base::git::has_remote(&self.gh_cwd)
     }
 
     /// Publish the runner-owned bookmark to origin from the shared store,
@@ -101,7 +98,7 @@ impl PrVcs {
     /// what was published, so a success here is a fact rather than an exit code.
     /// Answers the head it pushed (`None` without an `origin`).
     async fn publish(&self, orch: &Orchestrator) -> Result<Option<String>, String> {
-        let store = cairn_core::internal::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
+        let store = cairn_core_base::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
         cairn_core::internal::orchestrator::base_advance::publish_managed_branch_from_host(
             orch,
             &store,
@@ -118,7 +115,7 @@ impl PrVcs {
 
     /// Resolve the runner-owned logical bookmark recorded as the merge request head.
     async fn head_sha(&self) -> Result<String, String> {
-        let store = cairn_core::internal::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
+        let store = cairn_core_base::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
         cairn_vcs::resolve_coordinate(&store, &self.branch)
             .await
             .map_err(|error| error.to_string())
@@ -182,8 +179,8 @@ async fn resolve_effective_pr_base(
     // Read at the store's one settled operation, so the answer settles
     // nothing. A store that cannot answer leaves the base unknown, which is
     // never a reason to substitute the default branch.
-    let store = cairn_core::internal::jj::project_store_dir(&vcs.config_dir, vcs.gh_cwd.as_path());
-    if cairn_core::internal::jj::is_jj_dir(&store) {
+    let store = cairn_core_base::jj::project_store_dir(&vcs.config_dir, vcs.gh_cwd.as_path());
+    if cairn_core_base::jj::is_jj_dir(&store) {
         let unknown = |error: String| {
             format!(
                 "whether PR base branch `{recorded_base}` still exists is unknown ({error}); the \
@@ -191,7 +188,7 @@ async fn resolve_effective_pr_base(
             )
         };
         let pinned = vcs.jj.pin_settled_read(&store).map_err(unknown)?;
-        if cairn_core::internal::jj::bookmark_commit_checked(&pinned, &store, recorded_base)
+        if cairn_core_base::jj::bookmark_commit_checked(&pinned, &store, recorded_base)
             .map_err(unknown)?
             .is_some()
         {
@@ -203,11 +200,8 @@ async fn resolve_effective_pr_base(
         }
     }
 
-    match cairn_core::internal::git::live_origin_branch_exists(
-        git,
-        vcs.gh_cwd.as_path(),
-        recorded_base,
-    ) {
+    match cairn_core_base::git::live_origin_branch_exists(git, vcs.gh_cwd.as_path(), recorded_base)
+    {
         Ok(true) => Ok(EffectivePrBase {
             branch: recorded_base.to_string(),
             original: Some(recorded_base.to_string()),
@@ -289,7 +283,7 @@ async fn fire_pr_open_review(
 ) {
     // Serialize the initial projection with later owner commits and replay.
     // Otherwise a read before an advance could overwrite its newer PR head.
-    let store = cairn_core::internal::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
+    let store = cairn_core_base::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
     let guard = orch
         .acquire_jj_store_lock(
             &store,
@@ -345,7 +339,7 @@ pub async fn open_pr_for_job(
     title: &str,
     body: Option<&str>,
 ) -> Result<PrOpened, String> {
-    let repository = cairn_core::projects::crud::resolve_project_repository(
+    let repository = cairn_core_base::projects::crud::resolve_project_repository(
         &orch.db,
         project_id,
         &orch.config_dir,
@@ -367,7 +361,7 @@ pub async fn open_pr_for_job(
     let body = pr_body_with_effective_base_note(body, &effective_base);
     let now = chrono::Utc::now().timestamp() as i32;
     let store =
-        cairn_core::internal::jj::project_store_dir(&orch.config_dir, &repository.local_repo_path);
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository.local_repo_path);
     let record = MergeRequestRecord {
         producing_job_id,
         project_id,
@@ -731,15 +725,15 @@ async fn ensure_base_branch_on_origin(
     // A base the store does not hold is one origin already carries (the
     // effective base keeps only a base the store or origin holds), so there is
     // nothing to publish; a store that cannot answer is not that case.
-    let store = cairn_core::internal::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
-    if !cairn_core::internal::jj::is_jj_dir(&store) {
+    let store = cairn_core_base::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
+    if !cairn_core_base::jj::is_jj_dir(&store) {
         return Ok(());
     }
     let unknown = |error: String| {
         format!("could not tell whether PR base `{base_branch}` needs publishing: {error}")
     };
     let pinned = vcs.jj.pin_settled_read(&store).map_err(unknown)?;
-    if cairn_core::internal::jj::bookmark_commit_checked(&pinned, &store, base_branch)
+    if cairn_core_base::jj::bookmark_commit_checked(&pinned, &store, base_branch)
         .map_err(unknown)?
         .is_none()
     {
@@ -806,11 +800,7 @@ pub async fn pr_publish_input_revision(
     let Some(parent) = action_run.parent_job_id.as_deref() else {
         return Ok(None);
     };
-    let db = cairn_core::internal::execution::routing::owning_db_for_action_run(
-        &orch.db,
-        &action_run.id,
-    )
-    .await?;
+    let db = cairn_core_base::routing::owning_db_for_action_run(&orch.db, &action_run.id).await?;
     let artifact = db.query_all(
         "SELECT id, version FROM artifacts WHERE job_id = ?1 AND artifact_type = 'create-pr' ORDER BY version DESC, updated_at DESC, id DESC LIMIT 1",
         (parent.to_owned(),),
@@ -1142,7 +1132,7 @@ async fn write_merge_request_row(
 /// A merge request set open for `job_id` at `now`: its PR entry opens, and the
 /// job's artifact reviews end, the PR's own lifecycle being its approval.
 async fn merge_request_opened_conn(
-    conn: &cairn_core::internal::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     mr_id: &str,
     job_id: &str,
     now: i64,
@@ -1154,7 +1144,7 @@ async fn merge_request_opened_conn(
 }
 
 async fn validate_merge_request_job(
-    conn: &cairn_core::internal::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     project_id: &str,
     source_branch: &str,
@@ -1206,7 +1196,7 @@ async fn set_mr_head_sha(db: &LocalDb, job_id: &str, head_sha: &str) -> Result<(
 mod tests {
     use super::*;
     use cairn_core::internal::execution::actions::testing::{lock_orchestrator, test_db};
-    use cairn_core::internal::services::{testing::MockGitClient, GitOutput, RealGitClient};
+    use cairn_core_base::services::{testing::MockGitClient, GitOutput, RealGitClient};
     use std::process::Command as StdCommand;
 
     #[test]
@@ -1615,7 +1605,7 @@ mod tests {
         assert!(body.contains(".pin_settled_read(&store)"), "{body}");
         assert!(body.contains("bookmark_commit_checked(&pinned"), "{body}");
         assert!(
-            !body.contains("cairn_core::internal::jj::bookmark_commit(&vcs.jj"),
+            !body.contains("cairn_core_base::jj::bookmark_commit(&vcs.jj"),
             "{body}"
         );
     }
@@ -1650,7 +1640,7 @@ mod tests {
     fn test_pr_vcs_with_repo(repo: &Path) -> PrVcs {
         PrVcs {
             gh_cwd: repo.to_path_buf(),
-            jj: cairn_core::internal::jj::environment("jj", Path::new("/tmp/cairn")),
+            jj: cairn_core_base::jj::environment("jj", Path::new("/tmp/cairn")),
             branch: "agent/p-1-builder".to_string(),
             config_dir: PathBuf::from("/tmp/cairn"),
         }
@@ -1782,7 +1772,7 @@ mod tests {
         // reached it would panic — the store short-circuit must win.
         use std::path::Path;
 
-        use cairn_core::internal::jj::tests::jj_bin;
+        use cairn_core_base::jj::tests::jj_bin;
         fn git(repo: &Path, args: &[&str]) {
             let ok = cairn_core::internal::env::git()
                 .args(args)
@@ -1814,11 +1804,11 @@ mod tests {
 
         // Shared jj store + a coordinator workspace whose bookmark is sealed in
         // the store but never pushed to any origin.
-        let jj = cairn_core::internal::jj::environment(&bin, &config_dir);
-        let store_dir = cairn_core::internal::jj::project_store_dir(&config_dir, &project_repo);
-        cairn_core::internal::jj::ensure_project_store(&jj, &store_dir, &project_repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, &config_dir);
+        let store_dir = cairn_core_base::jj::project_store_dir(&config_dir, &project_repo);
+        cairn_core_base::jj::ensure_project_store(&jj, &store_dir, &project_repo).unwrap();
         let ws_path = temp.path().join("wt");
-        cairn_core::internal::jj::add_workspace(
+        cairn_core_base::jj::add_workspace(
             &jj,
             &store_dir,
             &ws_path,
@@ -1832,7 +1822,7 @@ mod tests {
         seed_project_with_default_branch(&db, "p-store", "main").await;
         let vcs = PrVcs {
             gh_cwd: project_repo.clone(),
-            jj: cairn_core::internal::jj::environment(&bin, &config_dir),
+            jj: cairn_core_base::jj::environment(&bin, &config_dir),
             branch: "agent/coord-integration".to_string(),
             config_dir: config_dir.clone(),
         };

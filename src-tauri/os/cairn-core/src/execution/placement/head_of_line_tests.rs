@@ -10,7 +10,7 @@ use cairn_db::storage::merge_queue::{
 use super::*;
 
 async fn fixture() -> LocalDb {
-    let db = crate::storage::migrated_test_db("head_of_line").await;
+    let db = cairn_core_base::storage::migrated_test_db("head_of_line").await;
     db.execute_script(
         "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
            VALUES('p','default','Cairn','cairn','/tmp/cairn',1,1);",

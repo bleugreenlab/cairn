@@ -344,7 +344,7 @@ mod tests {
     use super::*;
 
     async fn fixture() -> LocalDb {
-        let db = cairn_core::internal::storage::migrated_test_db("thread-resources.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("thread-resources.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p-threads', 'default', 'Threads', 'thr', '/tmp/threads', 1, 1);
@@ -363,10 +363,10 @@ mod tests {
     #[tokio::test]
     async fn endorsement_reply_reads_and_queue_agree_as_shares_change() {
         use cairn_core::internal::callback::types::McpCallbackRequest;
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
         async fn endorse(orch: &Orchestrator, id: &str, value: bool, reason: &str) -> String {
@@ -774,7 +774,7 @@ mod tests {
         // The session job is what a thread coordinate resolves to, and a task it
         // spawned resolves beneath it.
         assert_eq!(
-            cairn_core::jobs::queries::job_id_for_node_coordinate(
+            cairn_core_base::jobs::queries::job_id_for_node_coordinate(
                 &db,
                 "thr",
                 0,
@@ -788,7 +788,7 @@ mod tests {
             Some(job_id.as_str())
         );
         assert_eq!(
-            cairn_core::jobs::queries::job_id_for_node_coordinate(
+            cairn_core_base::jobs::queries::job_id_for_node_coordinate(
                 &db,
                 "thr",
                 0,

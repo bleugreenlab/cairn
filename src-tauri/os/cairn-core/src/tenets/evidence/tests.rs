@@ -18,10 +18,10 @@ use crate::models::decision::{
     OptionProbability, QuestionKind,
 };
 use crate::orchestrator::DecisionFailure;
-use crate::services::testing::CapturingEmitter;
-use crate::services::{Clock, EventEmitter};
-use crate::storage::{LocalDb, RowExt};
 use crate::transitions::Resolution;
+use cairn_core_base::services::testing::CapturingEmitter;
+use cairn_core_base::services::{Clock, EventEmitter};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 const A: &str = "device-a";
 const B: &str = "device-b";
@@ -39,7 +39,7 @@ impl Clock for FixedClock {
 }
 
 async fn fixture(name: &str) -> Arc<LocalDb> {
-    let db = crate::storage::migrated_test_db(name).await;
+    let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);

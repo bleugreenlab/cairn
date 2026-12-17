@@ -253,9 +253,9 @@ pub(crate) async fn entry(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::db::DbState;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     #[tokio::test]

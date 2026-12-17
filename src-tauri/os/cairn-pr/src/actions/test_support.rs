@@ -1,24 +1,22 @@
 //! Shared `#[cfg(test)]` fixtures for the `actions` submodule tests: a migrated
 //! in-memory DB, a test `Orchestrator`, and merge-request seed helpers.
 
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{
-    CapturingEmitter, MockGitClient, TestServicesBuilder,
-};
-use cairn_core::internal::storage::{LocalDb, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{CapturingEmitter, MockGitClient, TestServicesBuilder};
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use std::sync::Arc;
 
 pub(super) async fn migrated_db() -> LocalDb {
-    cairn_core::internal::storage::migrated_test_db("reconcile-test.db").await
+    cairn_core_base::storage::migrated_test_db("reconcile-test.db").await
 }
 
 /// The service builder takes an emitter by value; the test also needs to read
 /// what was emitted, so it keeps a handle and hands the builder this shim.
 struct SharedEmitter(Arc<CapturingEmitter>);
 
-impl cairn_core::internal::services::EventEmitter for SharedEmitter {
+impl cairn_core_base::services::EventEmitter for SharedEmitter {
     fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String> {
         self.0.emit(event, payload)
     }

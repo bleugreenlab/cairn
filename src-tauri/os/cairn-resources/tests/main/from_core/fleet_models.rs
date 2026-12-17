@@ -23,7 +23,7 @@ mod host {
         phase, profile, sparks_db, FakeHeads, DSV4F, QWEN, SP1, SP2,
     };
     use cairn_core::internal::orchestrator::inference_control::Heads;
-    use cairn_core::internal::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
     use cairn_inference::DeploymentId;
 
     const GIB: u64 = 1 << 30;
@@ -81,11 +81,11 @@ mod host {
         use cairn_models::interface::{ModelScope, Models};
         use cairn_models::types::catalog::{ModelAvailability, ProviderModelCatalog, VerbKind};
 
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::inference::load_inventory;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
 
         cairn_common::scratch::testing::pin_private_root();
         let root = tempfile::tempdir().unwrap();

@@ -35,8 +35,8 @@ use super::AcceptedRequestContext;
 use crate::github::cli::{OriginRepo, UpstreamRepo};
 use crate::models::ContributionTarget;
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
 use crate::upstream_contributions::github::{self, ReadError, UpstreamPr};
+use cairn_core_base::storage::LocalDb;
 
 pub use crate::models::contribution_filing::KIND;
 pub const ACTOR: &str = "github.contribution";
@@ -136,17 +136,18 @@ pub(crate) async fn freeze_update(
             return Err("upstream_contribution requires act:\"update\"; nothing was filed".into())
         }
     }
-    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
-    let job = crate::jobs::queries::get_job(&orch.db.local, &agent.job_id)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
+    let job = cairn_core_base::jobs::queries::get_job(&orch.db.local, &agent.job_id)
         .await
         .map_err(|error| error.to_string())?;
     let execution_id = match (&job.execution_id, &job.parent_job_id) {
         (Some(execution), None) => execution.clone(),
         _ => return Err(NOT_STEWARD.into()),
     };
-    let snapshot = crate::jobs::queries::load_execution_snapshot(&orch.db.local, &execution_id)
-        .await
-        .map_err(|error| error.to_string())?;
+    let snapshot =
+        cairn_core_base::jobs::queries::load_execution_snapshot(&orch.db.local, &execution_id)
+            .await
+            .map_err(|error| error.to_string())?;
     let contribution = snapshot.contribution.ok_or(NOT_STEWARD)?;
     let branch = job
         .branch
@@ -154,7 +155,7 @@ pub(crate) async fn freeze_update(
         .ok_or("this job has no branch whose head could be pushed; nothing was filed")?;
     // The early refusal: nothing is filed for a head the latest review has not
     // approved. Facts and recheck bind the head and run the same gate again.
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &job.project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &job.project_id)
         .await
         .map_err(|error| error.to_string())?;
     let store = store_for(orch, &db, &job.project_id).await?;
@@ -201,13 +202,13 @@ pub(crate) struct Repo {
 
 /// The database holding the project's contribution rows.
 pub(crate) async fn db(orch: &Orchestrator, filing: &Filing) -> Result<Arc<LocalDb>, String> {
-    crate::execution::routing::owning_db_for_project(&orch.db, &filing.project_id)
+    cairn_core_base::routing::owning_db_for_project(&orch.db, &filing.project_id)
         .await
         .map_err(|error| error.to_string())
 }
 
 async fn project(db: &LocalDb, project_id: &str) -> Result<crate::db_records::DbProject, String> {
-    crate::projects::crud::get_db(db, project_id)
+    cairn_core_base::projects::crud::get_db(db, project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| "the project this request belongs to no longer exists".to_string())
@@ -220,7 +221,7 @@ pub(crate) async fn store_for(
     project_id: &str,
 ) -> Result<PathBuf, String> {
     let project = project(db, project_id).await?;
-    Ok(crate::jj::project_store_dir(
+    Ok(cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         Path::new(&project.repo_path),
     ))
@@ -242,7 +243,7 @@ pub(crate) async fn repo(orch: &Orchestrator, filing: &Filing) -> Result<Repo, S
         ));
     }
     let checkout = PathBuf::from(&project.repo_path);
-    let store = crate::jj::project_store_dir(&orch.config_dir, &checkout);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &checkout);
     let read = checkout.clone();
     let origin = blocking("origin lookup", move || {
         OriginRepo::of_checkout(&read).map(|origin| origin.full_name())
@@ -349,7 +350,7 @@ pub(crate) async fn fetch_tip(
     let branch = filing.contribution.head_ref.clone();
     crate::orchestrator::base_branch_sync::with_fetch_lock(orch, &repo.store, || {
         blocking("fork fetch", move || {
-            crate::jj::fetch_contribution_observation(&store, &id, &branch)
+            cairn_core_base::jj::fetch_contribution_observation(&store, &id, &branch)
         })
     })
     .await

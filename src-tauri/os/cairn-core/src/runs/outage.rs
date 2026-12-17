@@ -1,7 +1,7 @@
 //! Attribution for orphaned work inherited from an earlier runner incarnation.
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 pub(crate) const RUNNER_OUTAGE_RECOVERY: &str = "runner_outage_recovery";
 

@@ -51,27 +51,26 @@ use super::resolution::{Landed, PrResolutionAttribution};
 use cairn_core::github::api;
 use cairn_core::github::credentials::{get_owner_repo, get_owner_repo_for_pr};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::merge_requests::context::{resolve_mr_context_for_job, PrNodeResolution};
+#[cfg(test)]
+use cairn_core::merge_requests::landing_journal::has_unsettled_landing;
 #[cfg(test)]
 use cairn_core::merge_requests::landing_journal::INTENT_SEQUENCE;
 pub(crate) use cairn_core::merge_requests::landing_journal::{
     begin_landing_publication, journal_accepted_publication, journal_publication_outcome,
-    Publication, PublicationShape,
-};
-#[cfg(test)]
-use cairn_core::merge_requests::landing_journal::{
-    has_unsettled_landing, parse_intent, PublicationDetail,
 };
 #[cfg(test)]
 pub(crate) use cairn_core::merge_requests::landing_journal::{
     journal_publication_intent, PublicationOutcome,
 };
-use cairn_core::merge_requests::landing_journal::{
-    pending_publications, OperatorRequestSubject, PendingPublication,
-};
+use cairn_core::merge_requests::landing_journal::{pending_publications, PendingPublication};
 use cairn_core::merge_requests::landing_journal::{recorded_landing, short, RecordedLanding};
 use cairn_core::security::broker::github::installation_authority;
+use cairn_core_base::landing::OperatorRequestSubject;
+#[cfg(test)]
+use cairn_core_base::landing::{parse_intent, PublicationDetail};
+pub(crate) use cairn_core_base::landing::{Publication, PublicationShape};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// How far below origin's tip the proof looks for the landing. A landing is
@@ -196,7 +195,7 @@ pub async fn settle_github_after_landing(
     orch: &Orchestrator,
     owner_id: &str,
 ) -> Result<GitHubSettlement, String> {
-    let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
         .await
         .map_err(|error| error.to_string())?;
     let context = resolve_mr_context_for_job(&db, owner_id).await?;
@@ -370,8 +369,8 @@ async fn local_publication_evidence(
     publication: &Publication,
 ) -> LandingEvidence {
     let store = super::default_landing::Store {
-        jj: cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir),
-        path: cairn_core::internal::jj::project_store_dir(
+        jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        path: cairn_core_base::jj::project_store_dir(
             &orch.config_dir,
             std::path::Path::new(repo_path),
         ),
@@ -383,11 +382,11 @@ async fn local_publication_evidence(
             "recover local landing",
         )
         .await;
-    let _lease = match cairn_core::internal::jj::StoreObjectLease::for_store(&store.path) {
+    let _lease = match cairn_core_base::jj::StoreObjectLease::for_store(&store.path) {
         Ok(lease) => lease,
         Err(error) => return LandingEvidence::Unknown(error),
     };
-    let mut commit = match cairn_core::internal::jj::revset_commit_checked(
+    let mut commit = match cairn_core_base::jj::revset_commit_checked(
         &store.jj,
         &store.path,
         &format!("bookmarks(exact:{:?})", publication.target_branch),
@@ -595,8 +594,8 @@ async fn settle_publication(
             // that cannot be read defers the whole recovery with nothing moved.
             let (_reservation, context, store) =
                 reserve_landed_source(orch, db, &pending.job_id).await?;
-            let _lease = if cairn_core::internal::jj::is_jj_dir(&store) {
-                match cairn_core::internal::jj::StoreObjectLease::for_store(&store) {
+            let _lease = if cairn_core_base::jj::is_jj_dir(&store) {
+                match cairn_core_base::jj::StoreObjectLease::for_store(&store) {
                     Ok(lease) => Some(lease),
                     Err(error) => {
                         return Ok(LandingRecovery::Undetermined(format!("deferred: {error}")))
@@ -886,7 +885,7 @@ async fn recover_recorded_bookmarks(
     }
     let subject = cairn_core::merge_requests::context::LandingSubject::from(context);
     let store = super::default_landing::store_of(orch, &subject);
-    if !cairn_core::internal::jj::is_jj_dir(&store.path) {
+    if !cairn_core_base::jj::is_jj_dir(&store.path) {
         return Ok(());
     }
     let publication = &pending.publication;
@@ -901,7 +900,7 @@ async fn recover_recorded_bookmarks(
             cairn_core::internal::orchestrator::STORE_LOCK_TIMEOUT,
         )
         .await?;
-    let _lease = cairn_core::internal::jj::StoreObjectLease::for_store(&store.path)?;
+    let _lease = cairn_core_base::jj::StoreObjectLease::for_store(&store.path)?;
     let _resolution = match context.issue_id.as_deref() {
         Some(issue) => Some(cairn_core::issues::crud::lock_resolution(db, issue).await),
         None => None,
@@ -949,7 +948,7 @@ async fn recover_recorded_bookmarks(
             ),
         ] {
             let current =
-                cairn_core::internal::jj::read_local_branch_state(&store.path, branch)?.bookmark;
+                cairn_core_base::jj::read_local_branch_state(&store.path, branch)?.bookmark;
             let moving = current.as_deref() == Some(before) && before != after;
             let installed = if moving {
                 moves.push((branch, before, after));
@@ -966,7 +965,7 @@ async fn recover_recorded_bookmarks(
             };
             heads.extend(named.map(|head| (branch, head.to_string())));
             if !moving && branch == publication.target_branch && current.as_deref() != Some(after) {
-                let contains = cairn_core::internal::jj::revset_commit_checked(
+                let contains = cairn_core_base::jj::revset_commit_checked(
                     &store.jj,
                     &store.path,
                     &format!("{after} & ::bookmarks(exact:{branch:?})"),
@@ -1025,7 +1024,7 @@ async fn reserve_landed_source(
 > {
     let context =
         cairn_core::merge_requests::context::resolve_merge_mr_context_for_job(db, owner_id).await?;
-    let store = cairn_core::internal::jj::project_store_dir(
+    let store = cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         std::path::Path::new(&context.mr.repo_path),
     );
@@ -1110,12 +1109,11 @@ fn recovered_source<'a>(
     store: &std::path::Path,
     publication: &'a Publication,
 ) -> Result<&'a str, String> {
-    if !cairn_core::internal::jj::is_jj_dir(store) {
+    if !cairn_core_base::jj::is_jj_dir(store) {
         return Ok(&publication.source_after);
     }
     let current =
-        cairn_core::internal::jj::read_local_branch_state(store, &publication.source_branch)?
-            .bookmark;
+        cairn_core_base::jj::read_local_branch_state(store, &publication.source_branch)?.bookmark;
     Ok(
         if current.as_deref() == Some(publication.source_before.as_str()) {
             &publication.source_before
@@ -1371,14 +1369,12 @@ mod tests {
     use cairn_core::execution::gates::vocabulary::{
         GateContext, GateFact, GateOutcome, IssueResolutionFact, PrStateFact,
     };
-    use cairn_core::internal::db::DbState;
-    use cairn_core::internal::services::testing::{
-        MockGitClient, MockHttpClient, TestServicesBuilder,
-    };
-    use cairn_core::internal::services::{HttpClient, HttpMethod, HttpResponse};
-    use cairn_core::internal::storage::SearchIndex;
     use cairn_core::models::PrState;
     use cairn_core::routes::TriggerClause;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
+    use cairn_core_base::services::{HttpClient, HttpMethod, HttpResponse};
+    use cairn_core_base::storage::SearchIndex;
     use std::future::Future;
     use std::pin::Pin;
     use std::sync::Arc;
@@ -1394,7 +1390,7 @@ mod tests {
 
     type Fut<'a> = Pin<
         Box<
-            dyn Future<Output = Result<HttpResponse, cairn_core::internal::services::HttpError>>
+            dyn Future<Output = Result<HttpResponse, cairn_core_base::services::HttpError>>
                 + Send
                 + 'a,
         >,
@@ -1555,7 +1551,7 @@ mod tests {
                 .unwrap();
             assert!(status.success(), "git {args:?}");
         }
-        let db = Arc::new(cairn_core::internal::storage::migrated_test_db(name).await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         db.execute(
             "INSERT INTO github_app (id, app_id, private_key, installation_id) VALUES ('default', 123, ?1, 999)",
             params![TEST_KEY],
@@ -1606,7 +1602,7 @@ mod tests {
             let runs = self.git_runs.clone();
             git.expect_run().times(0..).returning(move |_, args| {
                 runs.lock().unwrap().push(args);
-                Ok(cairn_core::internal::services::GitOutput {
+                Ok(cairn_core_base::services::GitOutput {
                     success: true,
                     stdout: String::new(),
                     stderr: String::new(),
@@ -1716,7 +1712,7 @@ mod tests {
     #[tokio::test]
     async fn a_definitive_publication_refusal_is_terminal_not_indeterminate() {
         use super::super::default_landing::Publish;
-        use cairn_core::internal::jj::LeasedPushError;
+        use cairn_core_base::jj::LeasedPushError;
         let fx = fixture("landing-credential-refused.db").await;
         let publication = publication();
         fx.journal_intent(&publication).await;
@@ -2241,10 +2237,8 @@ mod tests {
     async fn a_shared_execution_archives_the_owned_landing_and_packs_child_objects() {
         use cairn_core::execution::resolution_cleanups::testing::mark_tail_settled;
         use cairn_core::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
-        use cairn_core::internal::jj;
-        use cairn_core::merge_requests::landing_journal::{
-            recorded_node_landing_range, NodeLanding,
-        };
+        use cairn_core_base::jj;
+        use cairn_core_base::landing::{recorded_node_landing_range, NodeLanding};
 
         let Some(bin) = jj::testing::jj_bin() else {
             eprintln!("skipping landing archive: jj not resolvable");
@@ -2403,7 +2397,7 @@ mod tests {
             (), |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
         ).await.unwrap();
         assert_eq!(history, (base.clone(), landed.clone(), fx.job.into()));
-        let diff = |job| cairn_core::diff::node_base_tip_diff(db, job, &bin, &orch.config_dir);
+        let diff = |job| cairn_core_base::diff::node_base_tip_diff(db, job, &bin, &orch.config_dir);
         let child = diff(fx.job).await.unwrap().unwrap();
         assert_eq!(child.commits_ahead, 2);
         assert_eq!(
@@ -2873,8 +2867,7 @@ mod tests {
     /// an error; this pins the rest of the plan.
     #[tokio::test]
     async fn landed_source_statements_seek_their_indexes() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("landing-record-landed-plan.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("landing-record-landed-plan.db").await;
         let plan = |sql: &'static str, bind: Option<&str>| {
             let db = &db;
             let bind = bind.map(str::to_string);

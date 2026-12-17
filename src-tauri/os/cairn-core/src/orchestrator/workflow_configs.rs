@@ -25,11 +25,11 @@ use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use std::path::{Path, PathBuf};
 
 use crate::config::library_roots;
-use crate::config::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::workflows::{self as config_workflows, FileWorkflow, WorkflowBranchMode};
 use crate::config::{slugify, ConfigResult};
 use crate::models::{SaveWorkflowConfig, WorkflowConfig, WorkflowConfigDetail};
+use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
 
 use super::config_resource::InvalidConfig;
 use super::Orchestrator;
@@ -600,11 +600,11 @@ fn operator_staged_roots(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::project_config_store::ProjectConfigStore;
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::project_config_store::ProjectConfigStore;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
     use tempfile::tempdir;
 
@@ -623,7 +623,7 @@ mod tests {
         project_dir: &Path,
         config_source: &str,
     ) -> Orchestrator {
-        let local = Arc::new(crate::storage::migrated_test_db("wf-cfg-local.db").await);
+        let local = Arc::new(cairn_core_base::storage::migrated_test_db("wf-cfg-local.db").await);
         let repo = project_dir.to_string_lossy().to_string();
         local
             .execute(
@@ -888,7 +888,7 @@ mod tests {
         }
     }
 
-    fn store_head(config_dir: &Path) -> crate::config::project_config_store::WorkspaceSnapshot {
+    fn store_head(config_dir: &Path) -> cairn_core_base::project_config_store::WorkspaceSnapshot {
         ProjectConfigStore::open(config_dir, "proj1")
             .unwrap()
             .snapshot()

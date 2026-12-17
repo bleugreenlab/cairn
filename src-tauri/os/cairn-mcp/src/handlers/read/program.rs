@@ -182,12 +182,8 @@ pub async fn compose_program_read(
         .iter_mut()
         .map(|(_, images)| images_only(images))
         .collect();
-    cairn_core::internal::durable_content::images::promote_read_images(
-        orch,
-        request,
-        &mut segments,
-    )
-    .await;
+    cairn_core_base::durable_content::images::promote_read_images(&orch.db, request, &mut segments)
+        .await;
     for ((index, _), segment) in held.into_iter().zip(segments) {
         results[index].images = segment
             .images

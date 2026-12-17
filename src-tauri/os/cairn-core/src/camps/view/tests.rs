@@ -1,5 +1,5 @@
 use super::*;
-use crate::storage::migrated_test_db;
+use cairn_core_base::storage::migrated_test_db;
 use cairn_db::storage::camps::{create_camp_conn, NewCamp};
 
 async fn project(db: &LocalDb) {

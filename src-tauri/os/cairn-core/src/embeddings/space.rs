@@ -45,7 +45,7 @@ use super::turns::TurnProgress;
 use super::vibe_recompute::VibeAxesProgress;
 use super::worker::EmbedSender;
 use super::EmbedJob;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// The log target a purge is reported on.
 pub const SPACE_TARGET: &str = "embeddings::space";
@@ -584,7 +584,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn the_first_reconcile_on_a_fresh_install_records_the_space() {
-        let db = Arc::new(crate::storage::migrated_test_db("space-fresh.db").await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("space-fresh.db").await);
         let stub = Arc::new(StubEmbed::new("m1", 8));
         let (keeper, mut worker) = keeper(db.clone(), stub);
         assert_eq!(
@@ -614,7 +614,7 @@ pub(crate) mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_switch_at_the_same_width_purges_the_old_model_and_keeps_markers() {
         capture_log(SPACE_TARGET);
-        let db = Arc::new(crate::storage::migrated_test_db("space-switch.db").await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("space-switch.db").await);
         let stub = Arc::new(StubEmbed::new("m1", 1536));
         stub.set_space("a", "m1", 1536);
         let (keeper, mut worker) = keeper(db.clone(), stub.clone());
@@ -693,7 +693,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn an_unresolved_selection_touches_nothing() {
-        let db = Arc::new(crate::storage::migrated_test_db("space-unresolved.db").await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("space-unresolved.db").await);
         let stub = Arc::new(StubEmbed::new("m1", 1536));
         let (keeper, mut worker) = keeper(db.clone(), stub.clone());
         keeper.reconcile(Trigger::Startup).await.unwrap();
@@ -720,7 +720,7 @@ pub(crate) mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_width_change_alone_is_a_switch() {
-        let db = Arc::new(crate::storage::migrated_test_db("space-width.db").await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db("space-width.db").await);
         let stub = Arc::new(StubEmbed::new("m1", 1536));
         let (keeper, _worker) = keeper(db.clone(), stub.clone());
         keeper.reconcile(Trigger::Startup).await.unwrap();

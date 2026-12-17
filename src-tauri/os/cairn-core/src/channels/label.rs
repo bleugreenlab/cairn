@@ -16,7 +16,7 @@
 use cairn_uri::{encode_path_segment, parse_uri, CairnResource};
 
 use super::{bindings::BindingKind, ledger, ConversationAddress, ConversationProvider};
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 pub const CHANNELS_URI: &str = "cairn://channels";
 
@@ -372,7 +372,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_conversation_uri_resolves_through_its_binding() {
-        let db = crate::storage::migrated_test_db("channels-label-resolve.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("channels-label-resolve.db").await;
         for (conversation, target, kind, classes) in [
             ("discord:1/9", "cairn://p/cairn", BindingKind::Ambient, 8),
             (

@@ -31,7 +31,7 @@ use cairn_db::turso::params;
 use cairn_vcs::jj::{RecoveryCoordinates, RecoveryScope, RepairVerdict, StoreValidation};
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The budget class of the attempt that left a fence, as it is reported.
 pub(crate) const BUDGET_AUTOMATIC: &str = "automatic";
@@ -787,7 +787,9 @@ async fn merged_missing_heads(
                     row.opt_i64(3)?, row.i64(4)? != 0, row.i64(5)? != 0)),
             ).await.map_err(|error| error.to_string())?;
             for (repo, status, issue_status, at, base, live_run) in jobs {
-                if crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo)) != store {
+                if cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo))
+                    != store
+                {
                     continue;
                 }
                 lifecycle.job(
@@ -821,7 +823,9 @@ async fn merged_missing_heads(
                 .await
                 .map_err(|error| error.to_string())?;
             for (repo, status, github, issue, at, settled, base) in prs {
-                if crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo)) != store {
+                if cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo))
+                    != store
+                {
                     continue;
                 }
                 // Even an unpublished open PR holds the branch here.
@@ -1315,7 +1319,7 @@ async fn announce(
                     }
                 }
                 for issue_id in &owners {
-                    crate::issues::comments::insert_conn(
+                    cairn_core_base::issues::comments::insert_conn(
                         conn,
                         &cairn_common::ids::mint_child(issue_id),
                         issue_id,
@@ -1436,13 +1440,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn reporter_notice_uses_peer_identity_and_respects_its_mute() {
-        use crate::db::DbState;
         use crate::orchestrator::wakes::{mute, subscribe};
-        use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-        use crate::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+        use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
-        let db = Arc::new(crate::storage::migrated_test_db("jj-branch-recovery-sender.db").await);
+        let db = Arc::new(
+            cairn_core_base::storage::migrated_test_db("jj-branch-recovery-sender.db").await,
+        );
         let config_dir = tempfile::tempdir().unwrap();
         let state = Arc::new(DbState::new(
             db.clone(),

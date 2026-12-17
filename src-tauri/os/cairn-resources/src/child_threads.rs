@@ -334,7 +334,7 @@ async fn unread_headlines(
     seen_through: i64,
     now: &str,
 ) -> (Vec<(i64, String, String)>, usize) {
-    let Ok(Some(store)) = cairn_core::threads::db_store::open_existing(thread_id).await else {
+    let Ok(Some(store)) = cairn_core_base::threads::store::open_existing(thread_id).await else {
         return (Vec::new(), 0);
     };
     let rows = store

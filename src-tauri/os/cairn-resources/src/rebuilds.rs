@@ -1,7 +1,7 @@
 //! Portable read-only views of the runner-ingested, private rebuild ledger.
 use cairn_common::query::QueryParam;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::rebuilds::RebuildRecord;
 use cairn_uri::build_rebuild_uri;
 

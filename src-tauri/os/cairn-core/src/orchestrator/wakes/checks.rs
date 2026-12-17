@@ -179,7 +179,7 @@ pub(crate) async fn route_checks_settled_edge(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<(), String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| format!("{job_id}: no database ({error})"))?;
     let coords = match crate::execution::checks_turn_end::resolve_job_coords(&db, job_id).await {
@@ -230,7 +230,7 @@ pub(crate) async fn route_checks_settled_edges_for_issue(
     orch: &Orchestrator,
     issue_id: &str,
 ) -> Result<(), String> {
-    let db = match crate::issues::crud::owning_db_for_issue(&orch.db, issue_id).await {
+    let db = match cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id).await {
         Ok(db) => db,
         Err(error) => {
             log::warn!("checks-settled edges for resolved issue {issue_id}: no database ({error})");
@@ -242,7 +242,7 @@ pub(crate) async fn route_checks_settled_edges_for_issue(
             "SELECT id FROM jobs WHERE issue_id = ?1",
             (issue_id.to_string(),),
             |row| {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.text(0)
             },
         )
@@ -443,7 +443,7 @@ pub(crate) async fn route_handoff_checks(
 /// with the same conflict still standing, which a later evaluation tells them.
 pub(crate) async fn route_handoff_checks_edge(
     orch: &Orchestrator,
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     issue_uri: &str,
 ) {
@@ -853,7 +853,7 @@ pub async fn sweep_checks_settled_subscriptions(orch: &Orchestrator) -> ChecksWa
                 format!("%\"{FACT_KIND_CHECKS_SETTLED}\"%"),
             ),
             |row| {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.text(0)
             },
         )

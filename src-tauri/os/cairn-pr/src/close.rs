@@ -17,12 +17,12 @@ use cairn_core::internal::execution::teardown::{
 };
 use cairn_core::internal::issues::status::LiveJob;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::merge_requests::context::{
     db_error, load_mr_issue_id, resolve_merge_mr_context_for_job, resolve_mr_context_for_job,
 };
 use cairn_core::merge_requests::resolution::{PrNodeResolution, PrResolutionAttribution};
 use cairn_core::security::broker::github::installation_authority;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// The issue a close would resolve.
@@ -171,7 +171,7 @@ pub fn close_preview(assessment: Result<CloseRetirement, String>, subject: &str)
 /// issue's jobs (teardown retires each, never the project default or the PR's
 /// target), and the issue's live work as issue resolution enumerates it.
 pub async fn assess_close(orch: &Orchestrator, job_id: &str) -> Result<CloseRetirement, String> {
-    let db = cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let context = resolve_merge_mr_context_for_job(&db, job_id).await?;
@@ -206,23 +206,23 @@ pub async fn assess_close(orch: &Orchestrator, job_id: &str) -> Result<CloseReti
     names.retain(|name| {
         !name.is_empty() && *name != context.default_branch && *name != context.target_branch
     });
-    let store = cairn_core::internal::jj::project_store_dir(
+    let store = cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         std::path::Path::new(&context.mr.repo_path),
     );
-    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let target = context.target_branch.clone();
     retirement.branches = tokio::task::spawn_blocking(move || {
         // Without a branch store, teardown has nothing it may retire.
-        if !cairn_core::internal::jj::is_jj_dir(&store) {
+        if !cairn_core_base::jj::is_jj_dir(&store) {
             return Vec::new();
         }
         names
             .into_iter()
             .map(|name| {
-                let head = cairn_core::internal::jj::bookmark_commit(&jj, &store, &name);
+                let head = cairn_core_base::jj::bookmark_commit(&jj, &store, &name);
                 let unlanded = head.is_some()
-                    && !cairn_core::internal::jj::bookmark_landed_in(&jj, &store, &name, &target);
+                    && !cairn_core_base::jj::bookmark_landed_in(&jj, &store, &name, &target);
                 BranchAtStake {
                     name,
                     head,
@@ -305,7 +305,7 @@ pub async fn close_pr_with_assessment(
 
     // Route to the owning database (team replica or private DB); the PR's
     // `merge_requests` row lives there. GitHub credentials stay on the private DB.
-    let db = cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let mr_context = resolve_mr_context_for_job(&db, job_id).await?;

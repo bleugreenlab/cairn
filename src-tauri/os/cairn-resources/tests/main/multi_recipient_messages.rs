@@ -8,7 +8,7 @@ use crate::common;
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_mcp::dispatch::dispatch_tool;
 use cairn_mcp::handlers::issue_resources::handle_read_issue_resource;
 use cairn_mcp::handlers::write::handle_write;
@@ -121,7 +121,7 @@ async fn send(
 
 async fn count(db: &LocalDb, sql: &str) -> i64 {
     db.query_one(sql.to_string(), (), |row| {
-        cairn_core::internal::storage::RowExt::i64(row, 0)
+        cairn_core_base::storage::RowExt::i64(row, 0)
     })
     .await
     .unwrap()
@@ -141,7 +141,7 @@ async fn only_message_uri(db: &LocalDb) -> String {
         .query_one(
             "SELECT number FROM messages WHERE channel_type = 'direct'".to_string(),
             (),
-            |row| cairn_core::internal::storage::RowExt::i64(row, 0),
+            |row| cairn_core_base::storage::RowExt::i64(row, 0),
         )
         .await
         .unwrap();
@@ -156,8 +156,8 @@ async fn direct_pushes(db: &LocalDb) -> Vec<(String, String)> {
         (),
         |row| {
             Ok((
-                cairn_core::internal::storage::RowExt::text(row, 0)?,
-                cairn_core::internal::storage::RowExt::text(row, 1)?,
+                cairn_core_base::storage::RowExt::text(row, 0)?,
+                cairn_core_base::storage::RowExt::text(row, 1)?,
             ))
         },
     )
@@ -224,7 +224,7 @@ async fn one_append_to_three_addresses_stores_one_message_and_wakes_each_once() 
                 .to_string(),
             (),
             |row| {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 Ok((row.i64(0)?, row.text(1)?, row.text(2)?, row.text(3)?))
             },
         )

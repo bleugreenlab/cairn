@@ -1218,7 +1218,10 @@ impl SearchIndex {
 
     /// Register every source `other` has: a generation built to replace
     /// `other` indexes what it indexes.
-    pub fn inherit_external_sources(&self, other: &SearchIndex) {
+    pub fn inherit_sources(&self, other: &SearchIndex) {
+        if let Some(thread_rows) = other.thread_rows.get() {
+            self.set_thread_row_source(thread_rows.clone());
+        }
         for source in other.external_sources() {
             self.add_external_source(source);
         }

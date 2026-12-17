@@ -34,7 +34,7 @@
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// Where a detached batch stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -184,7 +184,7 @@ async fn with_owner_homes(db: &LocalDb, mut batches: Vec<DetachedBatch>) -> Vec<
     let mut homes: std::collections::HashMap<String, Option<String>> = Default::default();
     for batch in &mut batches {
         if !homes.contains_key(&batch.job_id) {
-            let home = crate::jobs::queries::home_uri_for_job(db, &batch.job_id)
+            let home = cairn_core_base::jobs::queries::home_uri_for_job(db, &batch.job_id)
                 .await
                 .ok()
                 .flatten();
@@ -487,7 +487,7 @@ pub(crate) async fn note_on_settlement(
                 {
                     if note.apply(settlement) {
                         let columns = ConditionColumns::of(&wait.condition, wait.deadline)
-                            .map_err(crate::storage::DbError::internal)?;
+                            .map_err(cairn_core_base::storage::DbError::internal)?;
                         if durable_suspend::store_columns_conn(c, &wait.id, &columns, wait.deadline)
                             .await?
                         {
@@ -505,8 +505,9 @@ pub(crate) async fn note_on_settlement(
                     .await?
                 }
                 SettlementNote::Cancelled(cancel) => {
-                    let json = serde_json::to_string(cancel)
-                        .map_err(|error| crate::storage::DbError::internal(error.to_string()))?;
+                    let json = serde_json::to_string(cancel).map_err(|error| {
+                        cairn_core_base::storage::DbError::internal(error.to_string())
+                    })?;
                     c.execute(
                         CANCELLED_ROW_SQL,
                         params![request_id.as_str(), json.as_str()],
@@ -1271,7 +1272,7 @@ pub(crate) async fn handle_for(orch: &Orchestrator, request_id: &str) -> String 
             )
             .await;
         if let Ok(Some((number, job_id))) = row {
-            let home = crate::jobs::queries::home_uri_for_job(&db, &job_id)
+            let home = cairn_core_base::jobs::queries::home_uri_for_job(&db, &job_id)
                 .await
                 .ok()
                 .flatten();
@@ -2285,7 +2286,7 @@ async fn finish(
                 None => return Ok(None),
             };
             drop(rows);
-            batch.owner_home = crate::jobs::queries::home_uri_for_job_conn(c, &batch.job_id)
+            batch.owner_home = cairn_core_base::jobs::queries::home_uri_for_job_conn(c, &batch.job_id)
                 .await
                 .ok()
                 .flatten();
@@ -2480,7 +2481,7 @@ pub(crate) async fn report_late(
                 };
                 drop(rows);
                 batch.owner_home =
-                    crate::jobs::queries::home_uri_for_job_conn(c, &batch.job_id)
+                    cairn_core_base::jobs::queries::home_uri_for_job_conn(c, &batch.job_id)
                         .await
                         .ok()
                         .flatten();
@@ -2541,7 +2542,7 @@ pub async fn settle_after_park(
     verdict: &str,
     output: &str,
 ) {
-    let commit = super::records::run_commit_sha(output);
+    let commit = cairn_core_base::git::commit_report::run_commit_sha(output);
     let settled = Finish::Parked {
         verdict,
         output,
@@ -2567,7 +2568,7 @@ pub async fn settle_and_deliver(
     verdict: &str,
     output: &str,
 ) -> bool {
-    let commit = super::records::run_commit_sha(output);
+    let commit = cairn_core_base::git::commit_report::run_commit_sha(output);
     let settled = Finish::Settled {
         verdict,
         output,
@@ -2596,7 +2597,7 @@ pub async fn settle_answered_inline(
     verdict: &str,
     output: &str,
 ) {
-    let commit = super::records::run_commit_sha(output);
+    let commit = cairn_core_base::git::commit_report::run_commit_sha(output);
     let settled = Finish::Settled {
         verdict,
         output,
@@ -2704,12 +2705,16 @@ pub mod testing {
 
     pub fn orch_with_db(db: std::sync::Arc<LocalDb>) -> Orchestrator {
         let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
-                .unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(
+                tempfile::tempdir().unwrap().keep(),
+            )
+            .unwrap(),
         );
         crate::orchestrator::OrchestratorBuilder::new(
-            std::sync::Arc::new(crate::db::DbState::new(db, search)),
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            std::sync::Arc::new(cairn_core_base::db::DbState::new(db, search)),
+            std::sync::Arc::new(
+                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+            ),
             tempfile::tempdir().unwrap().keep(),
             crate::surface_testing::surface_ports(),
         )
@@ -2717,7 +2722,7 @@ pub mod testing {
     }
 
     pub async fn db_with_job() -> LocalDb {
-        let db = crate::storage::migrated_test_db("detached.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("detached.db").await;
         for sql in [
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1)",
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES('p','w','P','p','/tmp',1,1)",
@@ -3124,7 +3129,7 @@ mod tests {
             let orch = orch_with_job().await;
             let db: &LocalDb = &orch.db.local;
             let repo = orch.config_dir.join("repo");
-            let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+            let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
             std::fs::create_dir_all(&store).unwrap();
             db.execute(
                 "UPDATE projects SET repo_path=?1 WHERE id='p'",

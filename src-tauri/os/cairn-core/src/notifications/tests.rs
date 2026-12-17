@@ -11,7 +11,7 @@ use super::*;
 
 #[tokio::test]
 async fn desktop_release_failure_stays_open_until_the_same_version_is_verified_public() {
-    let db = crate::storage::migrated_test_db("notif-release-failure").await;
+    let db = cairn_core_base::storage::migrated_test_db("notif-release-failure").await;
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES ('p', 'default', 'Cairn', 'cairn', '/tmp/prj', 1, 1);
@@ -160,9 +160,8 @@ fn the_wire_shape_is_camel_case_with_snake_case_kinds() {
 /// carries none.
 #[tokio::test]
 async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
-    use crate::threads::db_store;
     let dir = tempfile::tempdir().unwrap();
-    let db = crate::storage::migrated_test_db("notif-headline").await;
+    let db = cairn_core_base::storage::migrated_test_db("notif-headline").await;
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES ('p-nh', 'default', 'Headlines', 'nh', '/tmp/nh', 1, 1);
@@ -178,8 +177,10 @@ async fn a_pr_entry_carries_the_newest_headline_about_its_issue() {
     )
     .await
     .unwrap();
-    db_store::use_test_path("nh-thread", dir.path().join("nh-thread.db"));
-    let store = db_store::open("nh-thread").await.unwrap();
+    cairn_core_base::threads::store::use_test_path("nh-thread", dir.path().join("nh-thread.db"));
+    let store = cairn_core_base::threads::store::open("nh-thread")
+        .await
+        .unwrap();
     for (ts, line, link) in [
         (
             "2026-11-10T01:00:00Z",
@@ -300,7 +301,7 @@ fn a_hold_without_an_override_serializes_none_and_refuses_one() {
 /// approval, which is.
 #[tokio::test]
 async fn a_job_blocked_on_its_missing_output_is_not_an_entry() {
-    let db = crate::storage::migrated_test_db("notif-missing-output").await;
+    let db = cairn_core_base::storage::migrated_test_db("notif-missing-output").await;
     crate::execution::missing_output::testing::seed_blocked_planner(&db, "i4", 4, "j-plan", 500)
         .await;
     let derive = || async {
@@ -356,7 +357,7 @@ async fn a_job_blocked_on_its_missing_output_is_not_an_entry() {
 /// a withdrawal. A blocking question off the current turn is not listed.
 #[tokio::test]
 async fn a_threads_non_blocking_question_stays_open_across_turns_and_resolves_every_way() {
-    let db = crate::storage::migrated_test_db("notif-thread-question").await;
+    let db = cairn_core_base::storage::migrated_test_db("notif-thread-question").await;
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES ('p-tq', 'default', 'Q', 'tq', '/tmp/tq', 1, 1);

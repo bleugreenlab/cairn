@@ -225,7 +225,7 @@ pub fn after_check_in(orch: &Orchestrator, head: &AuthorizedExactHead, outcome: 
 
 /// The commit the project store's default bookmark holds.
 pub(crate) async fn default_tip(orch: &Orchestrator, project_id: &str) -> Result<String, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let (repo_path, default) = db
@@ -238,9 +238,10 @@ pub(crate) async fn default_tip(orch: &Orchestrator, project_id: &str) -> Result
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {project_id} does not exist"))?;
     let default = default.unwrap_or_else(|| "main".to_string());
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo_path));
-    tokio::task::spawn_blocking(move || crate::jj::bookmark_commit(&jj, &store, &default))
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo_path));
+    tokio::task::spawn_blocking(move || cairn_core_base::jj::bookmark_commit(&jj, &store, &default))
         .await
         .map_err(|error| format!("read the default bookmark: {error}"))?
         .ok_or_else(|| "the store has no default bookmark".to_string())
@@ -259,7 +260,7 @@ pub async fn withdraw(
     entry_id: &str,
     reason: WithdrawReason,
 ) -> Result<Withdrawal, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let now_ms = chrono::Utc::now().timestamp_millis();
@@ -306,14 +307,14 @@ pub async fn withdraw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
     use cairn_db::storage::merge_queue::{EntryState, EntryWait};
 
     const DISABLED: &str = r#"{"version":1,"state":"disabled"}"#;
     const ENABLED: &str = r#"{"version":1,"state":"enabled","approval_enrollment_id":"phone-1"}"#;
 
     async fn db(policy: &str, target: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db("merge-queue-check-in.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("merge-queue-check-in.db").await;
         db.execute(cairn_db::storage::TEST_PROJECT_SQL, ())
             .await
             .unwrap();

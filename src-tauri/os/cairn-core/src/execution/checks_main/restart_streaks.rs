@@ -175,7 +175,7 @@ pub(crate) fn render_cleared(streak: &RestartStreak, row: &CadenceRow) -> String
 const COLUMNS: &str = "project_id, check_name, platform, cancels_json, last_complete_commit, \
                        last_complete_ran_at_ms, announced_count";
 
-fn streak_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<RestartStreak> {
+fn streak_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<RestartStreak> {
     let last_complete = match (row.opt_text(4)?, row.opt_i64(5)?) {
         (Some(commit), Some(ran_at_ms)) => Some((commit, ran_at_ms)),
         _ => None,
@@ -473,10 +473,8 @@ pub(super) async fn at_boot(
     let boot = RestartStamp::current();
     let now = now_ms();
     for (project_id, interruption) in interrupted {
-        let project_db = match crate::execution::routing::owning_db_for_project(
-            &orch.db, project_id,
-        )
-        .await
+        let project_db = match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+            .await
         {
             Ok(db) => Some(db),
             Err(error) => {
@@ -528,7 +526,7 @@ pub(super) async fn refresh(orch: &Orchestrator, project_id: &str, check: &str, 
     let mut streak = streak;
     if streak.last_complete.is_none() {
         if let Ok(project_db) =
-            crate::execution::routing::owning_db_for_project(&orch.db, project_id).await
+            cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await
         {
             if let Ok(Some(found)) = last_complete(&project_db, project_id, check, platform).await {
                 streak.last_complete = Some(found);

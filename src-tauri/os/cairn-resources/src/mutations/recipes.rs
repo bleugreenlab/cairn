@@ -15,8 +15,8 @@ use cairn_core::config::recipes::{self as config_recipes, FileRecipe};
 use cairn_core::config::slugify;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::text_edits::text_replacement::TextReplacement;
 use cairn_core::models::RecipeFile;
+use cairn_core_base::text_edits::text_replacement::TextReplacement;
 
 fn recipe_file_exists(roots: &LibraryRoots, id: &str, layer: &Origin) -> bool {
     roots

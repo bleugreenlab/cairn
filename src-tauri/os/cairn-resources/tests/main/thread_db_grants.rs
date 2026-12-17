@@ -6,8 +6,8 @@
 
 use crate::common;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::issues::status::{update_status, ResolutionActor};
+use cairn_core_base::storage::LocalDb;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -61,7 +61,7 @@ async fn fixture() -> Fixture {
     let project_id = common::insert_project_with_repo(&db, PROJECT, &repo).await;
     let owner = unique_run();
     common::seed_authenticated_thread_run(&db, &project_id, THREAD, &owner).await;
-    cairn_core::threads::db_store::use_test_path(
+    cairn_core_base::threads::store::use_test_path(
         &format!("thread-{owner}"),
         temp.path().join(format!("{owner}.db")),
     );
@@ -149,7 +149,7 @@ fn refused(rendered: &str) -> String {
 }
 
 async fn home(fixture: &Fixture, job: &str) -> String {
-    cairn_core::internal::jobs::queries::home_uri_for_job(&fixture.db, job)
+    cairn_core_base::jobs::queries::home_uri_for_job(&fixture.db, job)
         .await
         .unwrap()
         .unwrap()

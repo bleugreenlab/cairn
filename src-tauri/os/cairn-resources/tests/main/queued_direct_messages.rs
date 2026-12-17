@@ -6,7 +6,7 @@ use crate::queued_direct_messages_fixtures::*;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::messages::send::append_direct_message;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::messages::db as msg_db;
+use cairn_core_base::messages as msg_db;
 use cairn_mcp::dispatch::dispatch_tool;
 use cairn_mcp::handlers::issue_resources::handle_read_issue_resource;
 use cairn_mcp::handlers::write::handle_write;

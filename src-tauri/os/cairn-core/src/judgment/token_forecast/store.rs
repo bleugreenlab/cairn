@@ -11,8 +11,8 @@ use cairn_db::turso::params;
 use super::calibration::{Calibration, CalibrationBin};
 use super::fit::{FitLabel, Refit, RefitVerdict, FIT_CODE_VERSION};
 use super::{ForecastStore, ScoreAnswer};
-use crate::services::Clock;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::services::Clock;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelStatus {

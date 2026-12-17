@@ -22,7 +22,7 @@ use super::{
     head_conn, int, live_bytes_conn, load_bucket_conn, load_live_bucket, now_ms, opt_text, text,
     Bucket, BucketActor, BucketError, BucketService, Head,
 };
-use crate::storage::{DbError, LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
 /// One `bucket_uploads` row.
 #[derive(Debug, Clone)]

@@ -5,7 +5,7 @@ use crate::agent_process::process::{JobPauseState, ProcessIdentity, ProcessTurnO
 use crate::execution::jobs::GoalReconciliation;
 use crate::models::{CodexRetryTerminal, RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{run_db_blocking, RowExt};
+use cairn_core_base::storage::{run_db_blocking, RowExt};
 
 use super::common::*;
 use super::review_push::{emit_for_turn_end, spawn_checks_settled_edge, spawn_turn_end_checks};
@@ -305,7 +305,7 @@ fn tail_still_owns_head(orch: &Orchestrator, job_id: &str, turn_id: Option<&str>
         let dbs = orch.db.clone();
         let (job_id, turn_id) = (job_id.to_string(), turn_id.to_string());
         move || async move {
-            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.query_opt_i64(
@@ -530,16 +530,20 @@ pub(crate) fn release_process_admission(orch: &Orchestrator, run_id: &str) -> bo
         let launch_key = claim.launch_key.clone();
         let workspace = workspace.clone();
         move || async move {
-            crate::storage::get_admission_request_by_launch_key(&db, &workspace, &launch_key)
-                .await
-                .map(|request| request.map(|request| request.resource_lane))
-                .map_err(|error| error.to_string())
+            cairn_core_base::storage::get_admission_request_by_launch_key(
+                &db,
+                &workspace,
+                &launch_key,
+            )
+            .await
+            .map(|request| request.map(|request| request.resource_lane))
+            .map_err(|error| error.to_string())
         }
     })
     .ok()
     .flatten();
     let result = run_db_blocking(move || async move {
-        crate::storage::finish_admission_by_launch_key(
+        cairn_core_base::storage::finish_admission_by_launch_key(
             &db,
             &claim.workspace_key,
             &claim.launch_key,
@@ -669,7 +673,7 @@ fn maybe_journal_call_result(orch: &Orchestrator, run_id: &str, job_id: Option<&
             // a Failure (replays as `null`), mirroring the `?wait` terminal mapping.
             // The call's artifact lives in the run's owning database (a team run in
             // its replica); route to it rather than assuming private.
-            let owning = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+            let owning = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .unwrap_or_else(|_| dbs.local.clone());
             // Scoped to the call's CONTRACTED return artifact (not any artifact
@@ -1017,7 +1021,7 @@ pub fn record_run_failure_if_active(
     run_db_blocking({
         let dbs = orch.db.clone();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             db.write(|conn| {
@@ -1055,7 +1059,7 @@ pub(super) fn record_codex_retry_terminal(
         cause.explanation(),
     );
     run_db_blocking(|| async {
-        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+        let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
             .await
             .map_err(|error| error.to_string())?;
         db.write(|conn| {
@@ -1096,11 +1100,11 @@ pub(super) fn record_codex_retry_terminal(
 
 /// Keep `cause` as the reason a still-active run is failing, before anything
 /// settles on its failure. The cause is made safe first
-/// ([`crate::security::sanitize::failure_cause`]): it reaches another agent's
+/// ([`cairn_core_base::security::sanitize::failure_cause`]): it reaches another agent's
 /// prompt. Written through [`record_run_failure_if_active`], so a run another
 /// owner already settled, or one that already carries a cause, keeps its own.
 pub fn record_run_cause_if_active(orch: &Orchestrator, run_id: &str, cause: &str) {
-    let Some(cause) = crate::security::sanitize::failure_cause(cause) else {
+    let Some(cause) = cairn_core_base::security::sanitize::failure_cause(cause) else {
         return;
     };
     if let Err(error) = record_run_failure_if_active(orch, run_id, None, &cause) {
@@ -1502,7 +1506,7 @@ fn settle_finalized_run(
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             cairn_workflow::transitions::run::settle_run(&db, &run_id, status)
@@ -1614,7 +1618,7 @@ fn finalize_run_inner(
             let dbs = orch.db.clone();
             let turn_id = turn_id.to_string();
             move || async move {
-                let db = crate::execution::routing::owning_db_for_turn(&dbs, &turn_id)
+                let db = cairn_core_base::routing::owning_db_for_turn(&dbs, &turn_id)
                     .await
                     .map_err(|error| error.to_string())?;
                 db.query_opt_text(
@@ -1987,7 +1991,7 @@ fn superseded_run_reason(orch: &Orchestrator, run_id: &str) -> Option<String> {
     let dbs = orch.db.clone();
     let run = run_id.to_string();
     let fence = run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_run(&dbs, &run)
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run)
             .await
             .map_err(|error| error.to_string())?;
         crate::execution::canonical::fence_for_run(&db, &run)
@@ -2058,7 +2062,7 @@ pub fn handle_session_crash(orch: &Orchestrator, run_id: &str) -> Option<DigestR
     let log_run_id = run_id.to_string();
     let query_run_id = run_id.to_string();
     let run_info = run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_run(&dbs, &query_run_id)
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &query_run_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {

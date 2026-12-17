@@ -64,10 +64,10 @@ fn summaries_preserve_exact_coordinates_caps_and_unknowns() {
 }
 
 async fn orchestrator(home: std::path::PathBuf) -> Orchestrator {
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
     let local = LocalDb::open_migrated_for_test(home.join("literal.db"))
         .await
@@ -117,7 +117,7 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
     let repo = tempfile::tempdir().unwrap();
     let orch = orchestrator(home.path().to_path_buf()).await;
     seed(&orch, repo.path()).await;
-    let store = cairn_core::internal::jj::project_store_dir(home.path(), repo.path());
+    let store = cairn_core_base::jj::project_store_dir(home.path(), repo.path());
     let issue = branch_summaries(&orch, &orch.db.local, "p", BranchSummaryScope::Issue(1)).await;
     assert_eq!(issue.matches("| 1 | `agent/literal`").count(), 1, "{issue}");
     let thread = branch_summaries(
@@ -276,5 +276,5 @@ async fn undeclared_job_bases_use_the_canonical_effective_project_default() {
         original,
         "default resolution stays read-only"
     );
-    assert!(!cairn_core::internal::jj::project_store_dir(home.path(), repo.path()).exists());
+    assert!(!cairn_core_base::jj::project_store_dir(home.path(), repo.path()).exists());
 }

@@ -30,9 +30,9 @@ use serde_json::Value;
 
 use super::{get_generation, pool_key, GenerationRow, RUNNING};
 use crate::callback::types::{ChangeItem, ChangeMode, ChangePayload, McpCallbackRequest};
-use crate::db::DbState;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::db::DbState;
+use cairn_core_base::storage::{LocalDb, RowExt};
 /// The mode of a generation run by an ordinary issue agent. Older rows ran
 /// the retired workflow; they still scope their issue, and open no door.
 const AGENT_MODE: &str = "agent";
@@ -239,14 +239,14 @@ async fn scope_for_marked_run(
     let generation = get_generation(&dbs.local, &marker.generation_id)
         .await?
         .ok_or_else(|| format!("generation {} has no record", marker.generation_id))?;
-    let db = crate::execution::routing::routing_db_for_id(dbs, run_id)
+    let db = cairn_core_base::routing::routing_db_for_id(dbs, run_id)
         .await
         .map_err(|error| error.to_string())?;
     let local = Arc::ptr_eq(&db, &dbs.local);
     let caller = match caller(&db, run_id, local).await? {
         Some(mut caller) => {
             if let Some(job_id) = &caller.job_id {
-                caller.home = crate::jobs::queries::home_uri_for_job(&db, job_id)
+                caller.home = cairn_core_base::jobs::queries::home_uri_for_job(&db, job_id)
                     .await
                     .map_err(|error| error.to_string())?
                     .map(|home| canonical(&home));
@@ -412,7 +412,7 @@ pub(crate) async fn mark_issue_runs_conn(
     conn: &cairn_db::storage::TrackedConnection,
     generation_id: &str,
     issue_id: &str,
-) -> crate::storage::DbResult<u64> {
+) -> cairn_core_base::storage::DbResult<u64> {
     Ok(conn
         .execute(
             "INSERT OR IGNORE INTO inference_generation_runs
@@ -701,7 +701,7 @@ pub const UNGUARDED_DRAFT: &str = "A generated draft is a new revision of its ge
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::storage::SearchIndex;
     use serde_json::json;
 
     pub const HOME: &str = "cairn://p/prj/9/1/agent";
@@ -800,7 +800,7 @@ pub mod testing {
     /// A real orchestrator over [`dbs`] with a running generation on issue 9,
     /// its runs stamped after boot so the ownership fence serves them.
     pub async fn scoped_orchestrator() -> crate::orchestrator::Orchestrator {
-        use crate::services::testing::TestServicesBuilder;
+        use cairn_core_base::services::testing::TestServicesBuilder;
 
         let dbs = dbs().await;
         with_generation(&dbs, generation(RUNNING)).await;
@@ -1353,7 +1353,7 @@ mod tests {
     async fn the_bound_run_reaches_its_doors_and_every_other_issue_job_is_held_to_reads() {
         let dbs = dbs().await;
         assert_eq!(
-            crate::jobs::queries::home_uri_for_job(&dbs.local, "j-agent")
+            cairn_core_base::jobs::queries::home_uri_for_job(&dbs.local, "j-agent")
                 .await
                 .unwrap()
                 .as_deref(),

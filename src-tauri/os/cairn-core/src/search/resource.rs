@@ -31,7 +31,7 @@ use crate::embeddings::turns::{elapsed_ms, Decline, ScoredTurn, SEMANTIC_DEADLIN
 use crate::models::{Excerpt, SearchContentType, SearchFilters};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Hits a ranked read returns by default, and at most.
 const DEFAULT_HITS: usize = 20;
@@ -355,8 +355,10 @@ pub(super) async fn project_by_key(db: &LocalDb, key: &str) -> Result<(String, S
                 let row = cairn_db::storage::address_lookup::PROJECT_BY_KEY
                     .fetch_one(conn, (canonical.as_str(),))
                     .await?;
-                row.map(|row| Ok::<_, crate::storage::DbError>((row.text(0)?, row.text(1)?)))
-                    .transpose()
+                row.map(|row| {
+                    Ok::<_, cairn_core_base::storage::DbError>((row.text(0)?, row.text(1)?))
+                })
+                .transpose()
             })
         })
         .await
@@ -371,7 +373,7 @@ async fn thread_by_home(
     home: &cairn_uri::ThreadHome,
 ) -> Result<String, String> {
     let name = home.path();
-    crate::threads::thread_id_in_project(db, project_id, home)
+    cairn_core_base::threads::address::thread_id_in_project(db, project_id, home)
         .await
         .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?
         .ok_or_else(|| format!("Thread '{name}' not found in project {project_key}"))
@@ -425,7 +427,7 @@ async fn resolve_scope(
                 })
             }
             None => {
-                let mut project_ids = crate::navigation::project_authority(db)
+                let mut project_ids = cairn_core_base::navigation::project_authority(db)
                     .await
                     .map_err(|error| format!("Failed to list projects: {error}"))?;
                 project_ids.push(String::new());
@@ -2299,7 +2301,7 @@ mod local_time_tests {
     /// provenance is its own, on the text path and the fused path alike.
     #[tokio::test]
     async fn artifact_provenance_is_per_artifact_on_both_read_paths() {
-        let db = crate::storage::migrated_test_db("search-artifact-versions.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("search-artifact-versions.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -2364,8 +2366,8 @@ mod local_time_tests {
     /// the phases it reached; when that write fails, the read still answers.
     #[tokio::test]
     async fn a_ranked_read_records_its_phases_and_survives_a_failed_record() {
-        use crate::db::DbState;
-        use crate::services::testing::TestServicesBuilder;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
         use std::sync::Arc;
 
         let config = tempfile::tempdir().unwrap();
@@ -2710,7 +2712,7 @@ mod local_time_tests {
         assert_eq!(at("dup"), at("owner") + 1);
 
         // Only a closure that still stands is read.
-        let db = crate::storage::migrated_test_db("search-duplicate-owners.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("search-duplicate-owners.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)

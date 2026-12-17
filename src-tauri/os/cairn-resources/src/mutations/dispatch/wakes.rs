@@ -1050,7 +1050,7 @@ pub(super) fn parse_schedule_create(
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
         .ok_or_else(|| build_failure(index, item, "payload.schedule.every is required"))?;
-    let every_ms = cairn_core::internal::duration::parse_duration_ms(every)
+    let every_ms = cairn_core_base::duration::parse_duration_ms(every)
         .and_then(|value| i64::try_from(value).map_err(|_| "duration too large".to_string()))
         .map_err(|error| build_failure(index, item, format!("invalid schedule every: {error}")))?;
     let reason = obj

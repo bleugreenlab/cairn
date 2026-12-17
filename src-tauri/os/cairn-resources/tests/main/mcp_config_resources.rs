@@ -18,7 +18,7 @@ use crate::common::register_project_library;
 use crate::common::resource_orchestrator_fixture;
 use crate::common::trust_project_library;
 use crate::common::untrusted_refusal;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;
 

@@ -17,7 +17,7 @@
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Record that the agent run `run_id` read version `version` of `job_id`'s
 /// `output_name` chain. A run that is not an authenticated agent run (the
@@ -30,8 +30,8 @@ pub async fn record_read(
     version: i64,
 ) -> Result<(), String> {
     let reader =
-        crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     record_read_for_job(&db, &reader.job_id, job_id, output_name, version).await
@@ -62,12 +62,12 @@ pub(crate) async fn record_read_for_job(
 
 /// [`record_read_for_job`] inside the caller's transaction.
 pub(crate) async fn record_read_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     reader_job_id: &str,
     job_id: &str,
     output_name: Option<&str>,
     version: i64,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     conn.execute(
         "INSERT INTO artifact_reads (reader_job_id, job_id, output_name, version, read_at)
          VALUES (?1, ?2, ?3, ?4, ?5)

@@ -29,7 +29,7 @@ use crate::models::{
     TriggerType,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Upper bound on a single loop sleep. Waking at the cap recomputes all next-fire
 /// times, so recipe create/edit/delete lands within a minute without a poke
@@ -670,7 +670,7 @@ async fn fire_scheduled_recipe(
         None,
         None,
         None,
-        crate::issues::crud::installation_machine_authorship(
+        cairn_core_base::issues::authorship::installation_machine_authorship(
             orch.anon_device_manager.device_id(),
             orch.services.clock.now(),
         )
@@ -920,10 +920,10 @@ edges:
         "---\nname: Build\ndescription: builds\ntools: mcp__cairn__read\nmodels: [md]\n---\nDo work.\n";
 
     fn orchestrator_with_config(db: LocalDb, config_dir: std::path::PathBuf) -> Orchestrator {
-        use crate::db::DbState;
         use crate::orchestrator::OrchestratorBuilder;
-        use crate::services::testing::TestServicesBuilder;
-        use crate::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
         let search =
@@ -947,7 +947,7 @@ edges:
     async fn adding_an_account_notifies_supply_changed() {
         use crate::credentials::{ApiProvider, ProviderAuth};
 
-        let db = crate::storage::migrated_test_db("scheduler-supply-changed.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("scheduler-supply-changed.db").await;
         let config_dir = tempfile::tempdir().unwrap().keep().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let orch = orchestrator_with_config(db, config_dir);
@@ -1013,7 +1013,7 @@ edges:
 
     #[tokio::test]
     async fn a_due_schedule_without_a_run_cannot_spin() {
-        let db = crate::storage::migrated_test_db("scheduler-no-run.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("scheduler-no-run.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -1067,7 +1067,7 @@ edges:
     /// the cross-project interval-dedupe collision.
     #[tokio::test]
     async fn last_scheduled_fire_is_scoped_per_project() {
-        let db = crate::storage::migrated_test_db("scheduler-dedupe.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("scheduler-dedupe.db").await;
         db.execute_script(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
@@ -1102,7 +1102,7 @@ edges:
     /// future so the same schedule never double-fires.
     #[tokio::test]
     async fn fire_creates_issue_and_schedule_execution() {
-        let db = crate::storage::migrated_test_db("scheduler-fire.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("scheduler-fire.db").await;
 
         let temp = tempfile::tempdir().unwrap();
         let root = temp.path();

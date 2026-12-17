@@ -8,6 +8,7 @@ repository = "https://github.com/bleugreenlab/cairn"
 homepage = "https://cairn.computer"
 
 [dependencies]
+cairn-core-base = { path = "../cairn-core-base" }
 # The engine, reached through its unstable host-facing facade.
 cairn-core = { path = "../cairn-core", features = ["internal-api"] }
 cairn-attention = { path = "../cairn-attention" }

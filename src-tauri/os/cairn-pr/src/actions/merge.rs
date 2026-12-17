@@ -38,7 +38,7 @@ async fn journal_merge_attempt_outcome(
     journal_merge_attempt_terminal(db, attempt, state, detail).await
 }
 
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::models::HumanBaseMergePolicyReadState;
 use cairn_db::turso::params;
 use std::path::Path;
@@ -117,7 +117,7 @@ pub async fn reconcile_after_merge(
     //    things over the shared store: in-flight SIBLINGS (branched FROM the
     //    integration branch) auto-rebase onto the advanced tip, and the workspace
     //    whose branch IS the integration branch (a Coordinator) has its `@`
-    //    re-parented onto the folded tip via `cairn_core::internal::jj::advance_workspace_onto` —
+    //    re-parented onto the folded tip via `cairn_core_base::jj::advance_workspace_onto` —
     //    the jj-native restoration of the old git "post-merge fast-forward of
     //    active worktrees". So there is no git worktree fast-forward step here.
 
@@ -453,7 +453,7 @@ async fn merge_pr_for_job_measured(
 ) -> Result<String, String> {
     // Until the landing starts; a refusal before then ends it on return.
     let gates = super::merge_metrics::time(super::merge_metrics::Phase::Gates);
-    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
@@ -574,7 +574,7 @@ async fn merge_pr_for_job_past_barrier(
     // Route to the owning database (team replica or private DB). The merge
     // request, its issue, and the producing job for a team execution all live in
     // the team replica; GitHub credentials stay on the private DB.
-    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
@@ -780,7 +780,7 @@ async fn merge_pr_for_job_past_barrier(
     // concurrently (which would mint divergent conflicted copies). The detached
     // downstream reconcile spawned later inside `resolve_pr_node` acquires the
     // same lock, after this guard drops — no nested acquisition.
-    let merge_store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    let merge_store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
     super::merge_metrics::route(
         match (
             merge_context.target_branch == resolved_default,
@@ -951,8 +951,8 @@ async fn merge_pr_for_job_past_barrier(
         ]);
     }
     {
-        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        if !cairn_core::internal::jj::bookmark_landed_in(
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        if !cairn_core_base::jj::bookmark_landed_in(
             &jj,
             &merge_store,
             &merge_context.source_branch,
@@ -1029,7 +1029,7 @@ async fn merge_pr_for_job_past_barrier(
         resolve_started.elapsed()
     );
     let lanes_paragraph = if replies_with_lanes {
-        let checks = cairn_core::jobs::queries::home_uri_for_job(&db, job_id)
+        let checks = cairn_core_base::jobs::queries::home_uri_for_job(&db, job_id)
             .await
             .ok()
             .flatten()
@@ -1228,9 +1228,9 @@ fn with_merge_notice(reply: String, notice: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::storage::RowExt;
     use cairn_core::merge_requests::context::MrContext;
     use cairn_core::merge_requests::testing::merge_journal_test_db;
+    use cairn_core_base::storage::RowExt;
 
     async fn journal_rows(
         db: &LocalDb,
@@ -1733,7 +1733,7 @@ mod tests {
 
     #[test]
     fn main_checkout_dirty_gate_allows_only_regenerable_lockfile_churn() {
-        use cairn_core::internal::services::testing::MockGitClient;
+        use cairn_core_base::services::testing::MockGitClient;
 
         let mut clean = MockGitClient::new();
         clean.expect_status().returning(|_| Ok(String::new()));

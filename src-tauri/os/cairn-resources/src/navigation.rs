@@ -1,6 +1,6 @@
 //! Exact transcript passages a navigation link names.
 
-use cairn_core::internal::db::DbState;
+use cairn_core_base::db::DbState;
 use cairn_db::turso::params;
 use serde::Serialize;
 
@@ -88,7 +88,7 @@ pub async fn resolve_navigation_passage(
         _ => return Err("URI does not address a supported transcript passage".into()),
     };
     let db = &dbs.local;
-    let projects = cairn_core::navigation::project_authority(db)
+    let projects = cairn_core_base::navigation::project_authority(db)
         .await
         .map_err(|e| e.to_string())?;
     let projects = serde_json::to_string(&projects).map_err(|e| e.to_string())?;
@@ -103,7 +103,7 @@ pub async fn resolve_navigation_passage(
     if found.is_none() {
         return Ok(None);
     }
-    let job = cairn_core::jobs::queries::job_id_for_node_coordinate(
+    let job = cairn_core_base::jobs::queries::job_id_for_node_coordinate(
         db,
         &project,
         number,
@@ -124,11 +124,11 @@ pub async fn resolve_navigation_passage(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     async fn state() -> DbState {
-        let local = Arc::new(cairn_core::internal::storage::migrated_test_db("navigation").await);
+        let local = Arc::new(cairn_core_base::storage::migrated_test_db("navigation").await);
         let index =
             Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
         DbState::new(local, index)

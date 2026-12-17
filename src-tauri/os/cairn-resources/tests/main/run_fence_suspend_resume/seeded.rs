@@ -28,9 +28,9 @@ use cairn_core::internal::authorization::permission::{
     await_permission_for_test, record_permission_response,
 };
 use cairn_core::internal::orchestrator::lifecycle::{stop_session, suspend_run_for_durable_wait};
-use cairn_core::internal::services::testing::MockChildProcess;
-use cairn_core::internal::services::ChildProcess;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::services::testing::MockChildProcess;
+use cairn_core_base::services::ChildProcess;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Options for the suspend/resume fixture.

@@ -52,23 +52,23 @@ pub async fn prepare_landing_source(
     reservation: &std::sync::Arc<crate::orchestrator::BranchReservation>,
 ) -> Result<PreparedBranch, SourceRefusal> {
     if let Some(sync) = merge_context.upstream_sync() {
-        if !crate::jj::is_request_branch(&merge_context.source_branch) {
+        if !cairn_core_base::jj::is_request_branch(&merge_context.source_branch) {
             return Err(SourceRefusal::Refused(format!(
                 "Refusing to land `{}`: an upstream sync lands only its own `{}` branch.",
                 merge_context.source_branch,
-                crate::jj::REQUEST_BRANCH_PREFIX
+                cairn_core_base::jj::REQUEST_BRANCH_PREFIX
             )));
         }
         return exact_sync_source(orch, merge_context, sync).await;
     }
-    if crate::jj::is_request_branch(&merge_context.source_branch) {
+    if cairn_core_base::jj::is_request_branch(&merge_context.source_branch) {
         return exact_landing_source(orch, merge_context).await;
     }
     if merge_context.is_operator_request() {
         return Err(SourceRefusal::Refused(format!(
             "Refusing to land `{}`: an operator request lands only its own `{}` branch.",
             merge_context.source_branch,
-            crate::jj::REQUEST_BRANCH_PREFIX
+            cairn_core_base::jj::REQUEST_BRANCH_PREFIX
         )));
     }
     let mut request = landing_preparation_request(owner_id, merge_context);
@@ -97,9 +97,9 @@ async fn exact_landing_source(
         ))
     };
     let store = super::transaction::store_of(orch, merge_context);
-    let head = crate::jj::bookmark_commit(&store.jj, &store.path, source)
+    let head = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, source)
         .ok_or_else(|| refused(format!("the store has no `{source}`")))?;
-    let tip = crate::jj::bookmark_commit(&store.jj, &store.path, target)
+    let tip = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target)
         .ok_or_else(|| refused(format!("the store has no `{target}`")))?;
     let shape = super::transaction::store_commit_shape(&store, &head).map_err(refused)?;
     if shape.parents != [tip.clone()] {
@@ -146,9 +146,9 @@ async fn exact_sync_source(
         ))
     };
     let store = super::transaction::store_of(orch, merge_context);
-    let head = crate::jj::bookmark_commit(&store.jj, &store.path, source)
+    let head = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, source)
         .ok_or_else(|| refused(format!("the store has no `{source}`")))?;
-    let tip = crate::jj::bookmark_commit(&store.jj, &store.path, target)
+    let tip = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target)
         .ok_or_else(|| refused(format!("the store has no `{target}`")))?;
     if head != sync.sealed {
         return Err(refused(format!(
@@ -165,8 +165,12 @@ async fn exact_sync_source(
     };
     if head == upstream_tip {
         let behind = head != tip
-            && crate::jj::revset_commit(&store.jj, &store.path, &format!("{tip} & ::{head}"))
-                .is_some();
+            && cairn_core_base::jj::revset_commit(
+                &store.jj,
+                &store.path,
+                &format!("{tip} & ::{head}"),
+            )
+            .is_some();
         if !behind {
             return Err(base_moved(format!("a history that does not contain {tip}")));
         }
@@ -182,16 +186,19 @@ async fn exact_sync_source(
                 )))
             }
         }
-        let trailer =
-            crate::jj::commit_carries_attempt_trailer(&store.path, &head, &sync.attempt_id)
-                .map_err(refused)?;
+        let trailer = cairn_core_base::jj::commit_carries_attempt_trailer(
+            &store.path,
+            &head,
+            &sync.attempt_id,
+        )
+        .map_err(refused)?;
         if !trailer {
             return Err(refused(format!(
                 "its commit {head} does not carry `{}`",
-                crate::jj::request_attempt_trailer(&sync.attempt_id)
+                cairn_core_base::jj::request_attempt_trailer(&sync.attempt_id)
             )));
         }
-        match crate::jj::upstream_merge_tree(&store.jj, &store.path, &tip, upstream_tip)
+        match cairn_core_base::jj::upstream_merge_tree(&store.jj, &store.path, &tip, upstream_tip)
             .map_err(refused)?
         {
             Ok(tree) if tree == shape.tree => {}
@@ -303,7 +310,7 @@ pub async fn prepared_landing_holds(
     prepared: &PreparedBranch,
     guard: &JjStoreGuard,
 ) -> Result<bool, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let Some(mr_id) = merge_context.merge_request_id() else {
@@ -371,7 +378,7 @@ pub async fn prepared_landing_holds(
 
 /// The prepared coordinate's own revalidation: `Ok(false)` when it moved.
 async fn holds_or_moved(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     guard: &JjStoreGuard,
     merge_context: &LandingSubject,
     prepared: &PreparedBranch,
@@ -397,7 +404,7 @@ pub struct ProspectiveMerge {
     pub operation: String,
     pub tree_hash: String,
     pub tree_entries: Vec<(String, String)>,
-    pub changed_files: Vec<crate::jj::GraphFileChange>,
+    pub changed_files: Vec<cairn_core_base::jj::GraphFileChange>,
 }
 
 /// Compute and index the exact landing without publishing a live operation.
@@ -411,17 +418,25 @@ pub async fn prospective_default_landing(
     source_tip: &str,
     guard: &JjStoreGuard,
     reservation: &crate::orchestrator::BranchReservation,
-    edits: &[crate::jj::LandingTreeEdit],
+    edits: &[cairn_core_base::jj::LandingTreeEdit],
     message: &str,
     merge_parent: Option<&str>,
 ) -> Result<ProspectiveMerge, String> {
     super::transaction::admit_landing_writers(orch, guard, reservation, merge_context).await?;
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&merge_context.repo_path));
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = cairn_core_base::jj::project_store_dir(
+        &orch.config_dir,
+        Path::new(&merge_context.repo_path),
+    );
     if method != "squash"
         && !matches!(
-            crate::jj::flatten_state(&jj, &store, target_tip, &merge_context.source_branch)?,
-            crate::jj::FlattenState::Clean
+            cairn_core_base::jj::flatten_state(
+                &jj,
+                &store,
+                target_tip,
+                &merge_context.source_branch
+            )?,
+            cairn_core_base::jj::FlattenState::Clean
         )
     {
         return Err(format!(
@@ -436,7 +451,7 @@ pub async fn prospective_default_landing(
             ),
         ));
     }
-    let candidate = crate::jj::compute_default_landing(
+    let candidate = cairn_core_base::jj::compute_default_landing(
         &jj,
         &store,
         &merge_context.source_branch,
@@ -444,16 +459,16 @@ pub async fn prospective_default_landing(
         target_tip,
         message,
         match (method, merge_parent) {
-            ("squash", _) => crate::jj::DetachedShape::Squash,
-            (_, Some(second)) => crate::jj::DetachedShape::MergeWith(second),
-            (_, None) => crate::jj::DetachedShape::Head,
+            ("squash", _) => cairn_core_base::jj::DetachedShape::Squash,
+            (_, Some(second)) => cairn_core_base::jj::DetachedShape::MergeWith(second),
+            (_, None) => cairn_core_base::jj::DetachedShape::Head,
         },
         edits,
     )?;
     let jj = jj.at_operation(&candidate.operation);
     let commit_id = candidate.commit;
-    let tree_hash = crate::jj::sealed_tree_hash_via_git(&jj, &store, &commit_id)?;
-    let tree_entries = crate::jj::tree_entries(&jj, &store, &commit_id)?;
+    let tree_hash = cairn_core_base::jj::sealed_tree_hash_via_git(&jj, &store, &commit_id)?;
+    let tree_entries = cairn_core_base::jj::tree_entries(&jj, &store, &commit_id)?;
     let patch = jj.run(
         &store,
         &[
@@ -474,6 +489,6 @@ pub async fn prospective_default_landing(
         operation: candidate.operation,
         tree_hash,
         tree_entries,
-        changed_files: crate::jj::parse_git_diff(&patch),
+        changed_files: cairn_core_base::jj::parse_git_diff(&patch),
     })
 }

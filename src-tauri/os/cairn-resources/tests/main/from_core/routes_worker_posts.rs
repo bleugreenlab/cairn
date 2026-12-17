@@ -225,7 +225,7 @@ async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
             .await
             .unwrap();
     let first = db.issue_feed_page(&home, Some(2)).await.unwrap();
-    let shown = |page: &cairn_core::internal::storage::FeedPage| {
+    let shown = |page: &cairn_core_base::storage::FeedPage| {
         page.posts.iter().map(|p| p.id).collect::<Vec<_>>()
     };
     assert_eq!(shown(&first), ids[..2]);
@@ -241,7 +241,7 @@ async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
         db.acknowledge_feed(&home, again.token.as_deref().unwrap())
             .await
             .unwrap(),
-        cairn_core::internal::storage::FeedAck::Advanced {
+        cairn_core_base::storage::FeedAck::Advanced {
             from: 0,
             to: ids[1]
         }

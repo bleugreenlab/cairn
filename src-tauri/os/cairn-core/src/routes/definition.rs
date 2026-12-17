@@ -711,8 +711,8 @@ fn validate_sink(
         if body.trim().is_empty() {
             return Err(format!("sink '{id}' body must not be blank"));
         }
-        for token in crate::text_template::tokens(body) {
-            let crate::text_template::Token::Placeholder { name, .. } = token else {
+        for token in cairn_core_base::text_template::tokens(body) {
+            let cairn_core_base::text_template::Token::Placeholder { name, .. } = token else {
                 continue;
             };
             let what = format!("sink '{id}' body");

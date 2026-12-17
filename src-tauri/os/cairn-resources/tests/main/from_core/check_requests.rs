@@ -12,7 +12,7 @@ async fn accept_and_settle_store_the_requesters_queue_activity() {
     use cairn_core::internal::execution::queue::testing::{
         assert_activity, seed_execution, seed_job, seed_project,
     };
-    let db = cairn_core::internal::storage::migrated_test_db("check-request-activity.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("check-request-activity.db").await;
     seed_project(&db).await;
     let orch = cairn_resources::testing::test_orchestrator(db);
     let db = orch.db.local.clone();
@@ -173,7 +173,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
         move || async move {
             let config_dir = home.path().to_path_buf();
             let local = std::sync::Arc::new(
-                cairn_core::internal::storage::LocalDb::open_migrated_for_test(
+                cairn_core_base::storage::LocalDb::open_migrated_for_test(
                     config_dir.join("checks.db"),
                 )
                 .await
@@ -192,18 +192,13 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
             .unwrap();
             cairn_core::projects::library_trust::trust_for_test(&local, "p").await;
             let search = std::sync::Arc::new(
-                cairn_core::internal::storage::SearchIndex::open_or_create(
-                    config_dir.join("search"),
-                )
-                .unwrap(),
+                cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
+                    .unwrap(),
             );
             let orch = Orchestrator::builder(
-                std::sync::Arc::new(cairn_core::internal::db::DbState::new(
-                    local.clone(),
-                    search,
-                )),
+                std::sync::Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
                 std::sync::Arc::new(
-                    cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
+                    cairn_core_base::services::testing::TestServicesBuilder::new().build(),
                 ),
                 config_dir.clone(),
                 cairn_core::surface_testing::surface_ports(),
@@ -279,7 +274,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
             );
             let ids = local
                 .query_all("SELECT id FROM check_requests", (), |row| {
-                    cairn_core::internal::storage::RowExt::text(row, 0)
+                    cairn_core_base::storage::RowExt::text(row, 0)
                 })
                 .await
                 .unwrap();
@@ -479,7 +474,7 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
     cairn_core::internal::stack_headroom::within_budget(
         "check replacement reply",
         move || async move {
-            use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+            use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
             let config = root.path().join("runner");
             std::fs::create_dir(&config).unwrap();
             let db = std::sync::Arc::new(
@@ -502,21 +497,23 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
             repo.to_string_lossy()
         )).await.unwrap();
             cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
-            let orch = Orchestrator::builder(
-                std::sync::Arc::new(cairn_core::internal::db::DbState::new(
-                    db.clone(),
+            let orch = std::sync::Arc::new(
+                Orchestrator::builder(
+                    std::sync::Arc::new(cairn_core_base::db::DbState::new(
+                        db.clone(),
+                        std::sync::Arc::new(
+                            SearchIndex::open_or_create(config.join("search")).unwrap(),
+                        ),
+                    )),
                     std::sync::Arc::new(
-                        SearchIndex::open_or_create(config.join("search")).unwrap(),
+                        cairn_core_base::services::testing::TestServicesBuilder::new().build(),
                     ),
-                )),
-                std::sync::Arc::new(
-                    cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
-                ),
-                config,
-                cairn_core::surface_testing::surface_ports(),
-            )
-            .jj_binary_path(bin)
-            .build();
+                    config,
+                    cairn_core::surface_testing::surface_ports(),
+                )
+                .jj_binary_path(bin)
+                .build(),
+            );
             orch.fleet
                 .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
             let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();

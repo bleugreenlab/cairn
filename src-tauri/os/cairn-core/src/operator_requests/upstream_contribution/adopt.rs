@@ -260,7 +260,7 @@ pub(crate) async fn dispatch(
             json!({
                 "phase": "adopt",
                 "tip": tip,
-                "observationRef": crate::jj::contribution_observation_ref(
+                "observationRef": cairn_core_base::jj::contribution_observation_ref(
                     &filing.contribution.contribution_id
                 ),
                 "continues": accepted.prior_branch_head,
@@ -288,7 +288,7 @@ async fn discard_observation(orch: &Orchestrator, filing: &Filing) {
     };
     let deleting = id.clone();
     if let Err(error) = super::blocking("observation cleanup", move || {
-        crate::jj::delete_contribution_observation(&store, &deleting)
+        cairn_core_base::jj::delete_contribution_observation(&store, &deleting)
     })
     .await
     {
@@ -298,11 +298,11 @@ async fn discard_observation(orch: &Orchestrator, filing: &Filing) {
 
 async fn observation_store(orch: &Orchestrator, filing: &Filing) -> Result<PathBuf, String> {
     let db = super::db(orch, filing).await?;
-    let project = crate::projects::crud::get_db(&db, &filing.project_id)
+    let project = cairn_core_base::projects::crud::get_db(&db, &filing.project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or("the project this request belongs to no longer exists")?;
-    Ok(crate::jj::project_store_dir(
+    Ok(cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         &PathBuf::from(&project.repo_path),
     ))
@@ -342,7 +342,8 @@ async fn verified(
 ) -> Result<(), String> {
     round_stands(orch, filing, false).await?;
     let repo = repo(orch, filing).await?;
-    let observation = crate::jj::contribution_observation_ref(&filing.contribution.contribution_id);
+    let observation =
+        cairn_core_base::jj::contribution_observation_ref(&filing.contribution.contribution_id);
     let checkout = repo.checkout.clone();
     let held = super::blocking("observation read", move || {
         super::git(

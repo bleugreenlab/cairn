@@ -26,7 +26,7 @@ use cairn_core::channels::{
     SentIds,
 };
 use cairn_core::internal::fleet::service_placement::ServiceLease;
-use cairn_core::internal::services::{ProcessSpawner, SpawnConfig};
+use cairn_core_base::services::{ProcessSpawner, SpawnConfig};
 
 const HEALTH_INTERVAL: Duration = Duration::from_secs(60);
 const PLACED_COMMAND_TIMEOUT: Duration = Duration::from_secs(30);

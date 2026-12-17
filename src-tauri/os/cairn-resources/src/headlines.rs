@@ -6,8 +6,8 @@
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::resource_support::paging::ReadLimits;
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::threads::headlines::{self, HeadlineFilter, MergedHeadline, MergedHeadlines};
+use cairn_core_base::storage::LocalDb;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;
@@ -88,8 +88,7 @@ pub(crate) async fn read_project_headlines(
     limits: ReadLimits,
 ) -> Result<String, String> {
     let query = parse_params(project, params, limits)?;
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(db, project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(db, project).await?;
     let project = cairn_uri::canonical_project(project);
     let merged = headlines::merged(db, &project_id, &query.filter).await?;
     if query.json {

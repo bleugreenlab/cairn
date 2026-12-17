@@ -13,7 +13,7 @@
 
 use std::time::Duration;
 
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 #[tokio::main(flavor = "current_thread")]
 async fn main() {

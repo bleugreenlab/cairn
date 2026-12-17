@@ -8,7 +8,7 @@ use cairn_core::internal::orchestrator::attention_push::stamp_delivered;
 use cairn_core::internal::orchestrator::attention_push::Wake;
 use cairn_core::internal::orchestrator::lifecycle::review_push_testing::*;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Who edits the child's plan: the parent coordinator's run, the builder's own
 /// run, or the desktop operator, whose request carries no run.
@@ -496,7 +496,7 @@ async fn auto_node_output_and_task_return_are_confirmed_and_never_reviewable() {
                 while let Some(row) = rows.next().await? {
                     flags.push(row.i64(0)?);
                 }
-                Ok::<_, cairn_core::internal::storage::DbError>(flags)
+                Ok::<_, cairn_core_base::storage::DbError>(flags)
             })
         })
         .await

@@ -30,7 +30,7 @@ use cairn_core::internal::orchestrator::base_advance::preparation::{
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::blocking::blocking_append_kind;
 use cairn_core::internal::resource_support::blocking::validate_blocking_group;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 use cairn_platform::stack::off_frame;
 
 use cairn_core::internal::callback::types::is_change_tool_name;
@@ -1307,7 +1307,7 @@ async fn handle_write_under_barrier(
         Ok(None) => return report,
         Err(unavailable) => return refused_raw_delivery(&request.payload, &unavailable.message()),
     };
-    let store = cairn_core::internal::git::worktree_vcs::resolve_store_lock(orch, request).await;
+    let store = cairn_core::internal::runs::branch::resolve_store_lock(orch, request).await;
     let guard = cairn_core::internal::orchestrator::acquire_store_lock(
         orch,
         store.as_deref(),
@@ -1349,7 +1349,7 @@ async fn handle_write_under_barrier(
 
 struct PreparedWrite {
     coordinate: PreparedBranch,
-    db: std::sync::Arc<cairn_core::internal::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
 }
 
 impl PreparedWrite {
@@ -1404,8 +1404,7 @@ async fn prepare_current_write(
     request: &McpCallbackRequest,
     write_call: Option<&replay::WriteCall>,
 ) -> Result<Option<PreparedWrite>, String> {
-    let (run, db) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (run, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
     let (branch, declared) = db
         .query_opt(
             "SELECT branch, base_branch FROM jobs WHERE id = ?1 AND project_id = ?2",
@@ -1730,8 +1729,10 @@ async fn handle_write_attempt(
         store_plan.is_some() || has_scratch,
     ) {
         if let Some(refusal) =
-            cairn_core::internal::callback::run_context::commit_posture_refusal(&orch.db, request)
-                .await
+            cairn_core::internal::callback::commit_admission::commit_posture_refusal(
+                &orch.db, request,
+            )
+            .await
         {
             return refusal;
         }
@@ -1868,7 +1869,7 @@ async fn handle_write_attempt(
                             {
                                 continue;
                             }
-                            if cairn_core::internal::git::file_targets::resolve_logical_file_target(
+                            if cairn_core_base::git::file_targets::resolve_logical_file_target(
                                 &item.target,
                             )
                             .is_ok()
@@ -1876,7 +1877,7 @@ async fn handle_write_attempt(
                                 continue;
                             }
                             let Ok(normalized) =
-                                cairn_core::internal::git::file_targets::normalize_change_target(
+                                cairn_core_base::git::file_targets::normalize_change_target(
                                     &item.target,
                                     true,
                                 )
@@ -1884,7 +1885,7 @@ async fn handle_write_attempt(
                                 continue; // invalid target — the apply path reports it
                             };
                             let Ok(full) =
-                                cairn_core::internal::git::file_targets::resolve_change_target(
+                                cairn_core_base::git::file_targets::resolve_change_target(
                                     residence,
                                     &normalized,
                                     true,
@@ -1903,7 +1904,7 @@ async fn handle_write_attempt(
                             // in-sandbox (parity with a shell write under `run`) and
                             // takes no prompt. Mark the escape so the apply path
                             // permits the absolute target, but don't raise the fence.
-                            if cairn_core::internal::git::file_targets::path_within_any(
+                            if cairn_core_base::git::file_targets::path_within_any(
                                 &full,
                                 &in_sandbox,
                             ) {
@@ -2204,7 +2205,7 @@ async fn handle_write_attempt(
             return replay::answer_file_replay(&orch.db.local, call, &payload.changes).await;
         }
         let write_store = if has_file_targets {
-            cairn_core::internal::git::worktree_vcs::resolve_store_lock(orch, request).await
+            cairn_core::internal::runs::branch::resolve_store_lock(orch, request).await
         } else {
             None
         };
@@ -3523,9 +3524,9 @@ async fn handle_write_attempt(
                 write_store_guard.as_ref(),
                 match revert_commit.as_ref() {
                     Some(commit) => {
-                        cairn_core::internal::jj::ProposedPublication::Revert(commit.clone())
+                        cairn_core_base::jj::ProposedPublication::Revert(commit.clone())
                     }
-                    None => cairn_core::internal::jj::ProposedPublication::Mutations(
+                    None => cairn_core_base::jj::ProposedPublication::Mutations(
                         logical_mutations.clone(),
                     ),
                 },
@@ -3879,12 +3880,9 @@ async fn handle_write_attempt(
             let check_summary: Option<String> = if let (true, Some(sealed_sha)) =
                 (had_file_change, sealed_sha.as_deref())
             {
-                let run_context = cairn_core::internal::callback::run_context::lookup_run(
-                    &orch.db.local,
-                    request,
-                )
-                .await
-                .ok();
+                let run_context = cairn_core_base::run_context::lookup_run(&orch.db.local, request)
+                    .await
+                    .ok();
                 // The wave is keyed by the call the ledger is keyed by, so
                 // the two never name different calls.
                 let tool_use_id = write_call
@@ -4359,11 +4357,12 @@ fn settle_deferred_pr_sync(applied: &mut [AppliedChange], index: usize, outcome:
 /// the scratch root, which a host spawn is granted as its `TMPDIR`. The rest of
 /// the scratch root is refused by the fence.
 fn in_sandbox_write_roots(residence: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut roots = cairn_core::internal::services::sandbox::default_direct_write_extra();
+    let mut roots = cairn_core_base::services::sandbox::default_direct_write_extra();
     // Strictly beneath the root: the root itself is no job's.
-    if residence.parent().is_some_and(
-        cairn_core::internal::services::sandbox::scratch_refusal::is_scratch_root_write,
-    ) {
+    if residence
+        .parent()
+        .is_some_and(cairn_core_base::services::sandbox::scratch_refusal::is_scratch_root_write)
+    {
         roots.push(residence.to_path_buf());
     }
     roots
@@ -4413,12 +4412,12 @@ mod pr_action_item_tests {
 #[cfg(test)]
 mod in_sandbox_write_tests {
     use super::in_sandbox_write_roots;
-    use cairn_core::internal::git::file_targets::path_within_any;
+    use cairn_core_base::git::file_targets::path_within_any;
 
     #[test]
     #[cfg(target_os = "macos")]
     fn metal_cache_absolute_targets_and_aliases_are_not_in_sandbox() {
-        let leaf = cairn_core::internal::services::sandbox::account_metal_cache_grant().unwrap();
+        let leaf = cairn_core_base::services::sandbox::account_metal_cache_grant().unwrap();
         let roots = in_sandbox_write_roots(std::path::Path::new("/project/wt"));
         let target = leaf.join("cairn-absent-classifier-test/deeper/data");
         assert!(!path_within_any(&target, &roots));
@@ -4453,11 +4452,11 @@ mod in_sandbox_write_tests {
         // A cwd that is the root itself, or no scratch dir at all, adds nothing.
         assert_eq!(
             in_sandbox_write_roots(&root),
-            cairn_core::internal::services::sandbox::default_direct_write_extra()
+            cairn_core_base::services::sandbox::default_direct_write_extra()
         );
         assert_eq!(
             in_sandbox_write_roots(std::path::Path::new("/project/live")),
-            cairn_core::internal::services::sandbox::default_direct_write_extra()
+            cairn_core_base::services::sandbox::default_direct_write_extra()
         );
     }
 }
@@ -5325,7 +5324,7 @@ pub fn library_planning_files(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
     let mut files = std::collections::BTreeMap::new();
-    let service = cairn_core::internal::git::object_read::ObjectReadService::new(
+    let service = cairn_core_base::git::object_read::ObjectReadService::new(
         resolution.object_repository_path.clone(),
         resolution.commit_id.clone(),
         cairn_config::project_source::PROJECT_DIR.into(),
@@ -5346,7 +5345,7 @@ pub fn library_planning_files(
         if files.contains_key(&path) {
             continue;
         }
-        if let Some(bytes) = cairn_core::internal::git::file_at_commit(
+        if let Some(bytes) = cairn_core_base::git::file_at_commit(
             resolution.object_repository_path.clone(),
             resolution.commit_id.clone(),
             &path,

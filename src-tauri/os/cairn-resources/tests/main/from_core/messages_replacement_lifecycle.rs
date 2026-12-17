@@ -484,7 +484,7 @@ const SUPERSEDING: &str = "revert the parser change instead";
 
 /// The installed operation `outcome` names.
 async fn operation_of(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job: &str,
     outcome: &cairn_core::messages::replacement::ReplaceOutcome,
 ) -> cairn_db::storage::message_replacements::ReplacementOperation {
@@ -672,7 +672,7 @@ async fn later_send_in_the_recovery_window(
     swallowed_starts: usize,
 ) -> (
     cairn_core::internal::orchestrator::Orchestrator,
-    std::sync::Arc<cairn_core::internal::storage::LocalDb>,
+    std::sync::Arc<cairn_core_base::storage::LocalDb>,
     impl Sized,
     Recorded<String>,
     Recorded<cairn_core::SessionStart>,

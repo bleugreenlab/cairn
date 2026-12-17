@@ -6,18 +6,18 @@
 //! and so must name the real renderer — which `storage` cannot, since it carries
 //! no upward edge into the callback surface (it will descend into `cairn-db`). Each test
 //! supplies the renderer to its database handle, then
-//! drives reconstruction through public `cairn_core::internal::storage` APIs. The
+//! drives reconstruction through public `cairn_core_base::storage` APIs. The
 //! renderer-agnostic reconstruction tests stay in
-//! `cairn_core::internal::storage::events::reconstruct`.
+//! `cairn_core_base::storage::events::reconstruct`.
 
 use super::archived_file_renderer;
-use cairn_core::internal::storage::event_fixture::render_targets;
+use cairn_core_base::storage::event_fixture::render_targets;
 
 fn expected_read(targets: &[(&str, &[u8])]) -> String {
     render_targets(archived_file_renderer(), targets)
 }
-use cairn_core::internal::storage::events::reconstruct::{reconstruct_events, STUB_PREFIX};
-use cairn_core::internal::storage::events::reconstruct_fixture::{
+use cairn_core_base::storage::events::reconstruct::{reconstruct_events, STUB_PREFIX};
+use cairn_core_base::storage::events::reconstruct_fixture::{
     build_fixture, migrated_db, read_event, seed_chain, tool_result,
 };
 
@@ -80,13 +80,13 @@ mod recorded_sha {
     //! archived read was rendered under (cairn/6792).
 
     use super::*;
-    use cairn_core::internal::storage::compress;
-    use cairn_core::internal::storage::event_fixture::hybrid_read_stub;
-    use cairn_core::internal::storage::events::encoding::ArchivedShape;
-    use cairn_core::internal::storage::events::reconstruct::{
+    use cairn_core::models::Event;
+    use cairn_core_base::storage::compress;
+    use cairn_core_base::storage::event_fixture::hybrid_read_stub;
+    use cairn_core_base::storage::events::encoding::ArchivedShape;
+    use cairn_core_base::storage::events::reconstruct::{
         reconstruct_events_reporting, section_placeholder, Reconstruction,
     };
-    use cairn_core::models::Event;
     use sha2::{Digest, Sha256};
 
     const TIP_A: &[u8] = b"ALPHA\nbeta\ngamma\ndelta\nepsilon\n";

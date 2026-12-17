@@ -5,9 +5,9 @@
 
 use crate::common;
 use crate::pr_actions_fixtures::*;
-use cairn_core::internal::jj;
-use cairn_core::internal::services::testing::{MockGitClient, MockHttpClient};
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::jj;
+use cairn_core_base::services::testing::{MockGitClient, MockHttpClient};
+use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_pr::actions;
 use std::process::Command;
@@ -122,7 +122,7 @@ async fn composed_public_merge(disable_cancel: bool) {
                 .current_dir(repo)
                 .output()
                 .map_err(|error| error.to_string())?;
-            Ok(cairn_core::internal::services::GitOutput {
+            Ok(cairn_core_base::services::GitOutput {
                 success: output.status.success(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -341,7 +341,7 @@ const ARCHIVE_EVENT: &str = r#"{"content":[{"type":"text","text":"Changed change
 const ARCHIVE_DIFF: &str = "cairn://p/archive/1/1/builder/diff?view=patch";
 
 async fn seed_landing_archive_job(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     repo: &std::path::Path,
 ) -> (String, String, String) {
     let project = create_project(db, "archive", repo.to_str().unwrap()).await;
@@ -488,7 +488,7 @@ async fn landed_archive_survives_public_landing_teardown() {
         .returning(move |_, _| {
             repair_entered.take().unwrap().send(()).unwrap();
             repair_blocked.recv().map_err(|error| error.to_string())?;
-            Ok(cairn_core::internal::services::GitOutput {
+            Ok(cairn_core_base::services::GitOutput {
                 success: true,
                 stdout: "refs/heads/main\n".to_string(),
                 stderr: String::new(),
@@ -588,7 +588,7 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
         .respond_to("/check-runs", check_runs_response())
         .respond_to(
             "/pulls/5",
-            cairn_core::internal::services::HttpResponse::new(
+            cairn_core_base::services::HttpResponse::new(
                 200,
                 serde_json::to_vec(&serde_json::json!({
                     "title": "External squash",
@@ -616,7 +616,7 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     git.expect_run()
         .withf(|_, args| args == &["symbolic-ref", "--quiet", "HEAD"])
         .returning(|_, _| {
-            Ok(cairn_core::internal::services::GitOutput {
+            Ok(cairn_core_base::services::GitOutput {
                 success: true,
                 stdout: "refs/heads/main\n".to_string(),
                 stderr: String::new(),
@@ -663,7 +663,7 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     )
     .await
     .unwrap();
-    let sweep = cairn_core::archival::sweep::run_archival_sweep(db)
+    let sweep = cairn_core_base::archival::sweep::run_archival_sweep(db)
         .await
         .unwrap();
     assert_eq!((sweep.executions, sweep.failed), (1, 0));
@@ -724,7 +724,7 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     assert_eq!(bookmark("main"), later);
     assert_landing_history(&orch, &base, &landed).await;
     let resolved =
-        cairn_core::diff::resolve_node_range(db, &job, &orch.jj_binary_path, &orch.config_dir)
+        cairn_core_base::diff::resolve_node_range(db, &job, &orch.jj_binary_path, &orch.config_dir)
             .await
             .unwrap()
             .unwrap();
@@ -752,8 +752,8 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
 }
 
 /// A merged pull request as GitHub reports it, carrying the merge commit.
-fn merged_pr_response(merge_commit: &str) -> cairn_core::internal::services::HttpResponse {
-    cairn_core::internal::services::HttpResponse::new(
+fn merged_pr_response(merge_commit: &str) -> cairn_core_base::services::HttpResponse {
+    cairn_core_base::services::HttpResponse::new(
         200,
         serde_json::to_vec(&serde_json::json!({
             "title": "My PR",

@@ -13,7 +13,7 @@ use super::derive::{entry, issue_resolved_at, JobPlace, PLACE_COLUMNS, PLACE_JOI
 use super::{
     NotificationKind, OperatorNotification, PermissionActionRequest, ProjectRef, RECENT_WINDOW_SECS,
 };
-use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::{params, Row};
 use std::collections::{HashMap, HashSet};
 

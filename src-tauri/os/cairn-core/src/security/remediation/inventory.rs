@@ -913,7 +913,7 @@ mod tests {
     /// and the read gate withholds it by that hash.
     #[tokio::test]
     async fn a_secret_in_a_store_held_segment_is_found_once_and_withheld() {
-        use crate::archival::rewrite::testsupport::{
+        use cairn_core_base::archival::testing::{
             archive, insert_event, load_events, migrated_test_db, seed_chain, system_prompt,
         };
         use cairn_db::storage::quarantine::{quarantine, QuarantineSet, ARCHIVAL_BLOB_SINK};

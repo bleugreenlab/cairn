@@ -10,9 +10,9 @@
 
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 
-use crate::callback::run_context::{self, AuthenticatedAgent};
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::run_context::{self, AuthenticatedAgent};
 
 use super::{now_ms, BucketError};
 
@@ -64,7 +64,7 @@ impl BucketActor {
         agent: &AuthenticatedAgent,
     ) -> Result<Self, BucketError> {
         let (principal, appearance) = agent.appearance(now_ms()).map_err(BucketError::Refused)?;
-        let db = crate::execution::routing::routing_db_for_id(&orch.db, &agent.run_id)
+        let db = cairn_core_base::routing::routing_db_for_id(&orch.db, &agent.run_id)
             .await
             .map_err(|error| BucketError::Unavailable(error.to_string()))?;
         let context = run_context::lookup_run_by_id(&db, &agent.run_id)

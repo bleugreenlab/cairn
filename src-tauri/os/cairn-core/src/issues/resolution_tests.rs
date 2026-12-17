@@ -5,11 +5,11 @@
 //! mock pid would have it signal an unrelated process.
 
 use crate::agent_process::process::RunHandle;
-use crate::db::DbState;
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-use crate::services::testing::TestServicesBuilder;
-use crate::services::ChildProcess;
-use crate::storage::SearchIndex;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::services::ChildProcess;
+use cairn_core_base::storage::SearchIndex;
 use std::io::{BufRead, Write};
 use std::process::{Child, ExitStatus};
 use std::sync::{Arc, Mutex};
@@ -154,7 +154,7 @@ pub(crate) fn job_sql(job: &str, parent: Option<&str>, status: &str, created_at:
 }
 
 pub(crate) async fn orchestrator_over(name: &str, sql: &str) -> Orchestrator {
-    let db = crate::storage::migrated_test_db(name).await;
+    let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(sql).await.unwrap();
     let search =
         Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
@@ -341,7 +341,7 @@ async fn wait_for_marks(orch: &Orchestrator, marks: Option<(bool, bool, bool)>) 
     false
 }
 
-fn resolution_db_changes(emitter: &crate::services::testing::CapturingEmitter) -> usize {
+fn resolution_db_changes(emitter: &cairn_core_base::services::testing::CapturingEmitter) -> usize {
     emitter
         .events_named("db-change")
         .iter()
@@ -349,9 +349,9 @@ fn resolution_db_changes(emitter: &crate::services::testing::CapturingEmitter) -
         .count()
 }
 
-struct SharedEmitter(Arc<crate::services::testing::CapturingEmitter>);
+struct SharedEmitter(Arc<cairn_core_base::services::testing::CapturingEmitter>);
 
-impl crate::services::EventEmitter for SharedEmitter {
+impl cairn_core_base::services::EventEmitter for SharedEmitter {
     fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String> {
         self.0.emit(event, payload)
     }
@@ -366,14 +366,14 @@ impl crate::services::EventEmitter for SharedEmitter {
 /// the cascade: the status patch and the terminal resolution itself.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_repeat_resolution_of_a_settled_issue_runs_no_cascade() {
-    let db = crate::storage::migrated_test_db("repeat-settled.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("repeat-settled.db").await;
     db.execute_script(format!(
         "{BASE_SQL}\n{}\nUPDATE runs SET status = 'exited' WHERE id = 'r-repeat-job';",
         job_sql("repeat-job", None, "complete", 1)
     ))
     .await
     .unwrap();
-    let emitter = Arc::new(crate::services::testing::CapturingEmitter::new());
+    let emitter = Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
     let search =
         Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
     let orch = OrchestratorBuilder::new(

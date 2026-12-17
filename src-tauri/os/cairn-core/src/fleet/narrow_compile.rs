@@ -227,7 +227,7 @@ pub(super) fn classify(
 /// when none selects packages or the workspace (and then nothing is read), when there is no
 /// store, or when the commit's tree cannot be read.
 pub(super) async fn batch_compile_closures(
-    jj: crate::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     store: Option<&Path>,
     commit: &str,
     items: &[ProcessBatchItem],
@@ -244,7 +244,7 @@ pub(super) async fn batch_compile_closures(
     let (items, declaration) = (items.to_vec(), declaration.clone());
     let classified = tokio::task::spawn_blocking(move || {
         let jj = crate::execution::checks::immutable_read_jj(&jj, &store, &[commit.as_str()])?;
-        let entries = crate::jj::tree_entries(&jj, &store, &commit)?;
+        let entries = cairn_core_base::jj::tree_entries(&jj, &store, &commit)?;
         let blobs = TreeBlobs {
             jj: &jj,
             repository: &store,

@@ -11,7 +11,7 @@ use turso_ast::{
 use turso_parser::parser::Parser;
 
 use super::{render_sql, Object, ObjectKind, Starter};
-use crate::threads::db_schema::{
+use cairn_core_base::threads::db_schema::{
     GRANT_WRITES, HEADLINES, HEADLINE_RETIRE, THREAD_MIGRATIONS, THREAD_RECORD,
 };
 

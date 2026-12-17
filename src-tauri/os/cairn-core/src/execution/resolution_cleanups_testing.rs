@@ -8,11 +8,11 @@ use std::sync::Arc;
 
 use cairn_db::storage::RowExt;
 
-use crate::db::DbState;
 use crate::orchestrator::Orchestrator;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::{LocalDb, SearchIndex};
 use crate::transitions::Resolution;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 
 /// The clock a pass is run at, in unix milliseconds.
 pub const NOW: i64 = 1_800_000_000_000;
@@ -33,7 +33,7 @@ const FIXTURE: &str = "
 /// `dependent` cut from `agent/done`) and a merged issue `done` (`done-job`
 /// and its delegated `child`).
 pub async fn fixture(name: &str) -> LocalDb {
-    let db = crate::storage::migrated_test_db(name).await;
+    let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(FIXTURE).await.unwrap();
     db
 }
@@ -103,7 +103,7 @@ pub struct IssueMarks {
 pub async fn issue_entry(
     db: &LocalDb,
     issue_id: &str,
-) -> crate::storage::DbResult<Option<IssueMarks>> {
+) -> cairn_core_base::storage::DbResult<Option<IssueMarks>> {
     Ok(super::issue_entry(db, issue_id)
         .await?
         .map(|entry| IssueMarks {
@@ -117,7 +117,7 @@ pub async fn mark_tail_settled(
     db: &LocalDb,
     issue_id: &str,
     generation: i64,
-) -> crate::storage::DbResult<bool> {
+) -> cairn_core_base::storage::DbResult<bool> {
     super::mark_tail_settled(db, issue_id, generation).await
 }
 
@@ -125,7 +125,7 @@ pub async fn mark_teardown_settled(
     db: &LocalDb,
     issue_id: &str,
     generation: i64,
-) -> crate::storage::DbResult<bool> {
+) -> cairn_core_base::storage::DbResult<bool> {
     super::mark_teardown_settled(db, issue_id, generation).await
 }
 
@@ -133,6 +133,6 @@ pub async fn mark_scratch_settled(
     db: &LocalDb,
     issue_id: &str,
     generation: i64,
-) -> crate::storage::DbResult<bool> {
+) -> cairn_core_base::storage::DbResult<bool> {
     super::mark_scratch_settled(db, issue_id, generation).await
 }

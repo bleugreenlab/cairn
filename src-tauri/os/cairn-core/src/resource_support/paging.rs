@@ -104,7 +104,7 @@ impl Paging {
     }
 }
 
-pub use crate::storage::sql_limit;
+pub use cairn_core_base::storage::sql_limit;
 
 /// A record offset as a SQL `OFFSET` binding; one past `i64::MAX` skips
 /// every row, as the requested offset would.

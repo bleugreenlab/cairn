@@ -15,6 +15,7 @@ members = [
   "os/cairn-common",
   "os/cairn-config",
   "os/cairn-core",
+  "os/cairn-core-base",
   "os/cairn-credentials",
   "os/cairn-db",
   "os/cairn-domain",

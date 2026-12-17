@@ -804,7 +804,7 @@ impl AgentBackend for CodexBackend {
     fn ordinary_placement(
         &self,
         orch: &Orchestrator,
-        identity: Option<&crate::identity::UserIdentity>,
+        identity: Option<&cairn_core_base::identity::UserIdentity>,
     ) -> Option<crate::backends::OrdinaryPlacement> {
         let host = self
             .runtime_launch_capability(&crate::backends::RuntimeLaunch {
@@ -1082,7 +1082,7 @@ fn acquire_shard(
             let pid = server_pid(&client);
             orch.run_bearers.record_root(root, pid);
             // Charged to its lane from here until its exit is confirmed.
-            let record = crate::storage::PoolServerRecord {
+            let record = cairn_core_base::storage::PoolServerRecord {
                 server_id: server_id.to_string(),
                 pool_key: pool_key_for_record.clone(),
                 pid,
@@ -1110,12 +1110,12 @@ fn acquire_shard(
 /// confirmed.
 fn record_started_server(
     orch: &Orchestrator,
-    record: crate::storage::PoolServerRecord,
+    record: cairn_core_base::storage::PoolServerRecord,
 ) -> Result<(), String> {
-    crate::storage::run_db_blocking({
+    cairn_core_base::storage::run_db_blocking({
         let db = orch.db.local.clone();
         move || async move {
-            crate::storage::record_pool_server(&db, &record)
+            cairn_core_base::storage::record_pool_server(&db, &record)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -1283,11 +1283,11 @@ pub(crate) fn reattach_pooled_session(
     // The session's admission now names the server it lives on, so the
     // lease charges that one and not the lost one.
     let concrete = super::pool::concrete_key(server.key(), server.id());
-    if let Err(error) = crate::storage::run_db_blocking({
+    if let Err(error) = cairn_core_base::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let run_id = run_id.clone();
         move || async move {
-            crate::storage::repoint_pooled_claim(&db, &run_id, &concrete)
+            cairn_core_base::storage::repoint_pooled_claim(&db, &run_id, &concrete)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -1350,11 +1350,11 @@ fn ordinary_start(orch: &Orchestrator, config: &SessionConfig) -> Result<Ordinar
     if let Some(ticket) = orch.codex_pool.take_admitted(&config.run_id) {
         return Ok(OrdinaryStart::Pooled(Some(ticket)));
     }
-    let admitted = crate::storage::run_db_blocking({
+    let admitted = cairn_core_base::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let run_id = config.run_id.clone();
         move || async move {
-            crate::storage::prepared_launch_capability_for_run(&db, &run_id)
+            cairn_core_base::storage::prepared_launch_capability_for_run(&db, &run_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -1696,10 +1696,10 @@ mod tests {
     use cairn_models::subscription::testing::RenewingCodex;
     use cairn_platform::services::process::RecordingProcessSpawner;
 
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     /// An orchestrator renewing Codex tokens through `subscriptions`, whose
     /// every process spawn is recorded.
@@ -1707,7 +1707,7 @@ mod tests {
         name: &str,
         subscriptions: RenewingCodex,
     ) -> (Orchestrator, RecordingProcessSpawner) {
-        let db = Arc::new(crate::storage::migrated_test_db(name).await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         let root = tempfile::tempdir().unwrap().keep();
         let state = Arc::new(DbState::new(
             db,
@@ -2712,8 +2712,8 @@ mod tests {
         orch: &Orchestrator,
         admitted: Option<&str>,
     ) -> (
-        crate::storage::AdmissionRequest,
-        crate::storage::PreparedOrdinaryLaunch,
+        cairn_core_base::storage::AdmissionRequest,
+        cairn_core_base::storage::PreparedOrdinaryLaunch,
     ) {
         admit_run_pool(orch, admitted).await;
         orch.db
@@ -2725,11 +2725,11 @@ mod tests {
             .await
             .unwrap();
         (
-            crate::storage::get_admission_request(&orch.db.local, "req-pool")
+            cairn_core_base::storage::get_admission_request(&orch.db.local, "req-pool")
                 .await
                 .unwrap()
                 .unwrap(),
-            crate::storage::get_prepared_ordinary_launch(&orch.db.local, "req-pool")
+            cairn_core_base::storage::get_prepared_ordinary_launch(&orch.db.local, "req-pool")
                 .await
                 .unwrap()
                 .unwrap(),
@@ -2766,19 +2766,20 @@ mod tests {
     /// socket. Its recorded route follows it.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_launch_whose_placement_changed_is_readmitted_before_it_starts() {
-        let start = |orch: &Orchestrator,
-                     lease: crate::storage::AdmissionRequest,
-                     snapshot: crate::storage::PreparedOrdinaryLaunch| {
-            let orch = orch.clone();
-            async move {
-                tokio::task::spawn_blocking(move || {
-                    crate::execution::jobs::start_leased_for_test(&orch, lease, snapshot, None)
-                })
-                .await
-                .unwrap()
-                .unwrap()
-            }
-        };
+        let start =
+            |orch: &Orchestrator,
+             lease: cairn_core_base::storage::AdmissionRequest,
+             snapshot: cairn_core_base::storage::PreparedOrdinaryLaunch| {
+                let orch = orch.clone();
+                async move {
+                    tokio::task::spawn_blocking(move || {
+                        crate::execution::jobs::start_leased_for_test(&orch, lease, snapshot, None)
+                    })
+                    .await
+                    .unwrap()
+                    .unwrap()
+                }
+            };
 
         // Admitted on an older release's key.
         let (orch, _requests, scripted) = pooled_fixture().await;
@@ -2937,9 +2938,9 @@ mod tests {
                 INSERT INTO runtime_admission_requests(request_id, workspace_key, resource_lane, launch_key, claim_json, priority, enqueue_seq, state, lease_owner, lease_generation, lease_expires_at, created_at, updated_at)\
                     VALUES('req-{n}', 'private-runtime', 'codex-session-process', 'ordinary:run-{n}', '{{\"residentProcessUnits\":1,\"serverInstanceKey\":\"{key}\",\"logicalStreamUnits\":1}}', 0, {n}, 'queued', NULL, 0, NULL, 1, 1);"
             )).await.unwrap();
-            crate::storage::persist_prepared_ordinary_launch(
+            cairn_core_base::storage::persist_prepared_ordinary_launch(
                 &orch.db.local,
-                crate::storage::PreparedOrdinaryLaunch {
+                cairn_core_base::storage::PreparedOrdinaryLaunch {
                     launch_branch: None,
                     resume_json: None,
                     request_id: format!("req-{n}"),
@@ -2950,7 +2951,7 @@ mod tests {
                     execution_id: String::new(),
                     prompt: format!("go {n}"),
                     reason: crate::models::TurnStartReason::FollowUp,
-                    session_start: crate::storage::PreparedSessionStart::New {
+                    session_start: cairn_core_base::storage::PreparedSessionStart::New {
                         session_id: format!("session-{n}"),
                     },
                     model: "gpt-5.4".into(),
@@ -2972,7 +2973,7 @@ mod tests {
                     .unwrap(),
                     provider_account_id: None,
                     identity_override: None,
-                    origin: crate::storage::LaunchOrigin::Background,
+                    origin: cairn_core_base::storage::LaunchOrigin::Background,
                     created_at: 1,
                 },
             )
@@ -3042,14 +3043,14 @@ mod tests {
                 "each claim names the server its thread is on"
             );
         }
-        crate::storage::enqueue_admission_request(
+        cairn_core_base::storage::enqueue_admission_request(
             &orch.db.local,
-            crate::storage::NewAdmissionRequest {
+            cairn_core_base::storage::NewAdmissionRequest {
                 request_id: "dedicated".into(),
                 workspace_key: "private-runtime".into(),
                 resource_lane: "codex-session-process".into(),
                 launch_key: "dedicated".into(),
-                resource_claim: crate::storage::RuntimeResourceClaim {
+                resource_claim: cairn_core_base::storage::RuntimeResourceClaim {
                     resident_process_units: 1,
                     server_instance_key: None,
                     logical_stream_units: 1,
@@ -3062,20 +3063,20 @@ mod tests {
         )
         .await
         .unwrap();
-        let decision = crate::storage::lease_next_admission_within(
+        let decision = cairn_core_base::storage::lease_next_admission_within(
             &orch.db.local,
             "private-runtime",
             "codex-session-process",
             "runner",
             10,
             300,
-            crate::storage::RuntimeResourceCapacity {
+            cairn_core_base::storage::RuntimeResourceCapacity {
                 resident_process_units: 2,
                 logical_stream_units: u32::MAX,
             },
             None,
             None,
-            crate::storage::MemoryPriority::Interactive,
+            cairn_core_base::storage::MemoryPriority::Interactive,
             None,
             None,
         )
@@ -3084,8 +3085,8 @@ mod tests {
         assert!(
             matches!(
                 decision,
-                crate::storage::LeaseDecision::Blocked {
-                    shortfall: crate::storage::LaneShortfall::Units { active: 2, .. },
+                cairn_core_base::storage::LeaseDecision::Blocked {
+                    shortfall: cairn_core_base::storage::LaneShortfall::Units { active: 2, .. },
                     ..
                 }
             ),
@@ -3140,14 +3141,14 @@ mod tests {
 
         // A process of its own waits under a ceiling of two units, and leases
         // under three: the two servers are charged one unit each.
-        crate::storage::enqueue_admission_request(
+        cairn_core_base::storage::enqueue_admission_request(
             &orch.db.local,
-            crate::storage::NewAdmissionRequest {
+            cairn_core_base::storage::NewAdmissionRequest {
                 request_id: "dedicated".into(),
                 workspace_key: "w".into(),
                 resource_lane: "codex-session-process".into(),
                 launch_key: "dedicated".into(),
-                resource_claim: crate::storage::RuntimeResourceClaim {
+                resource_claim: cairn_core_base::storage::RuntimeResourceClaim {
                     resident_process_units: 1,
                     server_instance_key: None,
                     logical_stream_units: 1,
@@ -3163,20 +3164,20 @@ mod tests {
         let lease = |units: u32| {
             let db = orch.db.local.clone();
             async move {
-                crate::storage::lease_next_admission_within(
+                cairn_core_base::storage::lease_next_admission_within(
                     &db,
                     "w",
                     "codex-session-process",
                     "runner",
                     10,
                     300,
-                    crate::storage::RuntimeResourceCapacity {
+                    cairn_core_base::storage::RuntimeResourceCapacity {
                         resident_process_units: units,
                         logical_stream_units: u32::MAX,
                     },
                     None,
                     None,
-                    crate::storage::MemoryPriority::Interactive,
+                    cairn_core_base::storage::MemoryPriority::Interactive,
                     None,
                     None,
                 )
@@ -3186,14 +3187,14 @@ mod tests {
         };
         assert!(matches!(
             lease(2).await,
-            crate::storage::LeaseDecision::Blocked {
-                shortfall: crate::storage::LaneShortfall::Units { active: 2, .. },
+            cairn_core_base::storage::LeaseDecision::Blocked {
+                shortfall: cairn_core_base::storage::LaneShortfall::Units { active: 2, .. },
                 ..
             }
         ));
         assert!(matches!(
             lease(3).await,
-            crate::storage::LeaseDecision::Leased(_)
+            cairn_core_base::storage::LeaseDecision::Leased(_)
         ));
 
         let mut timings: Vec<u128> = held.iter().map(|(_, _, took)| took.as_micros()).collect();
@@ -3207,7 +3208,7 @@ mod tests {
     /// A message replacement installed with `continuation`, whose successor
     /// is `run` on turn `turn-<id>`.
     async fn install_replacement(
-        db: &crate::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
         id: &str,
         run: &str,
         continuation: &crate::execution::jobs::replacement::ReplacementContinuation,

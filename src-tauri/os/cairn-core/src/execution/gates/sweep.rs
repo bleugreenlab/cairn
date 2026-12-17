@@ -65,7 +65,7 @@ use crate::messages::queued::DeliveryUrgency;
 use crate::models::ExecutionGate;
 use crate::orchestrator::Orchestrator;
 use crate::routes::TriggerClause;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 static NOTIFY: OnceLock<Mutex<Option<mpsc::UnboundedSender<()>>>> = OnceLock::new();
 
@@ -313,7 +313,7 @@ pub(crate) async fn evaluate_execution_at(
     execution_id: &str,
     now: i64,
 ) -> Result<Evaluation, String> {
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
     let wanted = execution_id.to_string();
@@ -355,7 +355,7 @@ async fn evaluate_held(
 /// the pass, however many are held. A gate patched after this read is decided
 /// against the gates as stored by `release_conn`, as for any stale list.
 async fn held_with_gates_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
 ) -> DbResult<Vec<(HeldExecution, Vec<ExecutionGate>)>> {
     let held = list_held_executions_conn(conn).await?;
     let ids: Vec<String> = held
@@ -602,7 +602,7 @@ pub async fn release(
     execution_id: &str,
     cause: ReleaseCause,
 ) -> Result<ReleaseOutcome, String> {
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
     release_in(orch, &db, execution_id, cause, orch.services.clock.now()).await
@@ -727,7 +727,7 @@ pub(crate) enum ConnRelease {
 /// too, so a patch and a release that overlap conflict and one retries
 /// against the other's committed result.
 pub(crate) async fn release_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     defaults: &dyn cairn_workflow::advancement::ProjectDefaultBranches,
     execution_id: &str,
     now: i64,
@@ -879,10 +879,10 @@ pub(crate) fn wake_message_id(domain: &str, id: &str) -> String {
 /// Whether the wake with this message id was already delivered. Check it in
 /// the same transaction as [`send_wake_conn`].
 pub(crate) async fn wake_already_sent_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     message_id: &str,
 ) -> DbResult<bool> {
-    Ok(crate::storage::query_opt_text_conn(
+    Ok(cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM messages WHERE id = ?1",
         params![message_id],
@@ -894,10 +894,10 @@ pub(crate) async fn wake_already_sent_conn(
 /// The run a wake to `recipient` addresses: its newest. `None` while the
 /// recipient has never run, which leaves the wake owed.
 pub(crate) async fn recipient_run_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     recipient: &str,
 ) -> DbResult<Option<String>> {
-    crate::storage::query_opt_text_conn(
+    cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
         params![recipient],
@@ -907,7 +907,7 @@ pub(crate) async fn recipient_run_conn(
 
 /// Insert the wake's message and its steering push.
 pub(crate) async fn send_wake_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     recipient: &str,
     recipient_run: &str,
     content: &str,
@@ -1064,7 +1064,7 @@ enum TenetRecipient {
 /// `None` when the tenet row is gone (its unanswered proposal was deleted with
 /// its thread), so the caller falls back to the filing thread.
 async fn tenet_proposer_session_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     clause: &TriggerClause,
 ) -> DbResult<Option<TenetRecipient>> {
     let Some(Ok((project, number))) = clause
@@ -1100,7 +1100,7 @@ async fn tenet_proposer_session_conn(
 /// its question back), so its exits are to ask again or to drop the work;
 /// releasing the execution around the operator is not offered.
 async fn foreclosure_message(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     execution: &HeldExecution,
     issue_id: &str,
     rendered: &str,
@@ -1203,15 +1203,15 @@ pub async fn next_gate_due_after(orch: &Orchestrator, now: i64) -> Option<i64> {
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
-    use crate::db::DbState;
     use crate::effects::types::WorkflowEffect;
+    use cairn_core_base::db::DbState;
 
     use crate::execution::filing::start_execution_from_collection;
     use crate::execution::recipe::LaunchIntent;
     use crate::orchestrator::OrchestratorBuilder;
 
-    use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-    use crate::storage::{RowExt, SearchIndex};
+    use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+    use cairn_core_base::storage::{RowExt, SearchIndex};
 
     use serde_json::Value;
 
@@ -1228,7 +1228,7 @@ pub mod testing {
     /// goes through the same launch path an agent's write does.
     pub async fn env(name: &str) -> Env {
         let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(crate::storage::migrated_test_db(name).await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         env_over(temp, db).await
     }
 
@@ -1403,7 +1403,7 @@ pub mod testing {
         let search = Arc::new(SearchIndex::open_or_create(root.join(search_dir)).unwrap());
         // Creation-time evaluation reads the services clock, so it is pinned to
         // the same instant every explicit sweep below is taken at.
-        let mut clock = crate::services::testing::MockClock::new();
+        let mut clock = cairn_core_base::services::testing::MockClock::new();
         clock.expect_now().returning(|| NOW);
         clock.expect_now_u64().returning(|| NOW as u64);
         let services = Arc::new(
@@ -1440,7 +1440,7 @@ pub(crate) mod tests {
     use crate::routes::FieldKind;
 
     use crate::execution::gates::vocabulary::BoxFuture;
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     use serde_json::{json, Value};
     fn merged_after(number: i32) -> Value {
         json!([{"fact": "issue_resolution", "issue": format!("cairn://p/prj/{number}"), "resolution": "merged"}])

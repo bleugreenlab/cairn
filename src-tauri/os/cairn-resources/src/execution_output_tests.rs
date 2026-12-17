@@ -338,9 +338,9 @@ fn compacted_text_says_where_it_begins() {
 /// on node `builder`, issue 1, of project `prj`, whose live run is `run-1`.
 mod through_the_store {
     use crate::read::produce_cairn_resource;
-    use cairn_core::execution_outputs as store;
     use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::orchestrator::Orchestrator;
+    use cairn_core_base::execution_outputs as store;
     use cairn_uri::OutputOwner;
 
     const ITEM: &str = "cairn://p/prj/1/1/builder/batches/7/items/0/output";
@@ -361,19 +361,32 @@ mod through_the_store {
         let orch = cairn_core::internal::runs::batches::testing::env().await;
         let owner = owner("prj", 0);
         assert_eq!(owner.uri(), ITEM);
-        let registration = store::BatchCapture::prepare(&orch, &owner, "p", "job-1");
+        let registration = store::BatchCapture::prepare(
+            &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
+            &owner,
+            "p",
+            "job-1",
+        );
         orch.db
             .local
             .write(move |conn| {
                 let registration = registration.clone();
-                Box::pin(async move { registration.register_in(conn).await })
+                Box::pin(async move {
+                    cairn_core::internal::execution::resolution_cleanups::register_output_capture(
+                        conn,
+                        &registration,
+                    )
+                    .await
+                })
             })
             .await
             .unwrap();
-        assert!(store::accept_batch_attempt(&orch, &owner, "a1")
-            .await
-            .unwrap());
-        store::append_batch(&orch, &owner, "a1", BYTES)
+        assert!(
+            store::accept_batch_attempt(orch.output_access(), &owner, "a1")
+                .await
+                .unwrap()
+        );
+        store::append_batch(orch.output_access(), &owner, "a1", BYTES)
             .await
             .unwrap();
         orch
@@ -443,7 +456,7 @@ mod through_the_store {
             summary: None,
         };
         assert!(
-            store::finish_batch(&orch, &owner("prj", 0), Some("a1"), end)
+            store::finish_batch(orch.output_access(), &owner("prj", 0), Some("a1"), end)
                 .await
                 .unwrap()
         );

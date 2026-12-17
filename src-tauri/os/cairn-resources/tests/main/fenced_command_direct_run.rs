@@ -29,7 +29,7 @@ async fn file(orch: &Orchestrator, cwd: &str, run_id: &str, payload: Value) -> S
     handle_write(orch, &filing(cwd, run_id, payload)).await
 }
 
-async fn requests_filed(db: &cairn_core::internal::storage::LocalDb) -> i64 {
+async fn requests_filed(db: &cairn_core_base::storage::LocalDb) -> i64 {
     count(db, "SELECT COUNT(*) FROM requests").await
 }
 
@@ -134,7 +134,7 @@ async fn wait_false_answers_with_the_batch_handle_at_once() {
 /// path refused it as unavailable here, either because the kind's consumer is
 /// not registered on this orchestrator or because the executor's credential
 /// floor is not measured refused. Only the filing path says either.
-async fn reached_filing(db: &cairn_core::internal::storage::LocalDb, report: &str) -> bool {
+async fn reached_filing(db: &cairn_core_base::storage::LocalDb, report: &str) -> bool {
     requests_filed(db).await == 1
         || report
             .to_lowercase()

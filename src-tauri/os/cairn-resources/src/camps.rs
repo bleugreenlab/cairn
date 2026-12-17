@@ -14,8 +14,8 @@ use serde_json::json;
 
 use cairn_core::camps::view::{self, CampSummary, MemberEntry};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::models::{CampKind, CampStatus};
+use cairn_core_base::storage::LocalDb;
 
 /// How many members a camp read lists before pointing at the member list.
 const MEMBERS_INLINE: usize = 12;
@@ -37,8 +37,7 @@ fn wants_json(params: &[QueryParam]) -> Result<bool, String> {
 
 /// The project row a camps read stands on.
 async fn project(db: &LocalDb, project_key: &str) -> Result<(String, String), String> {
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(db, project_key).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(db, project_key).await?;
     Ok((project_id, cairn_uri::canonical_project(project_key)))
 }
 
@@ -173,7 +172,7 @@ pub(crate) async fn read_camp(
     let mut posts = match &camp_row {
         Some(row) => local
             .list_posts(
-                cairn_core::internal::storage::PostScope::Camp(&row.id),
+                cairn_core_base::storage::PostScope::Camp(&row.id),
                 0,
                 Some(CONVERSATION_INLINE),
             )
@@ -181,7 +180,7 @@ pub(crate) async fn read_camp(
             .unwrap_or_default(),
         None => Vec::new(),
     };
-    cairn_core::identity::display::resolve_author_displays(local, &mut posts).await;
+    cairn_core_base::identity::display::resolve_author_displays(local, &mut posts).await;
     let mut lines: Vec<(i64, String)> = posts
         .iter()
         .map(|post| {
@@ -297,7 +296,7 @@ pub(crate) async fn camp_posts_page(
     super::posts::posts_page(
         &orch.db.local,
         Some(orch),
-        cairn_core::internal::storage::PostScope::Camp(&camp.id),
+        cairn_core_base::storage::PostScope::Camp(&camp.id),
         params,
         limits,
     )

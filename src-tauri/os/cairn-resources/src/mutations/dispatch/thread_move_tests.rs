@@ -11,7 +11,7 @@ use super::issue_mutation_tests::{
     apply, apply_as_run, change_item, exec_sql, seed_thread_session_run,
 };
 use super::*;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 use serde_json::json;
 
 const HARNESS: &str = "cairn://p/cairn/harness";
@@ -147,7 +147,7 @@ async fn a_move_keeps_the_threads_identity_and_bumps_all_three_rows() {
         Some(tree.child_id.clone()),
         "its issues stay its own"
     );
-    let store = cairn_core::threads::db_store::open(&tree.child_id)
+    let store = cairn_core_base::threads::store::open(&tree.child_id)
         .await
         .unwrap();
     assert_eq!(

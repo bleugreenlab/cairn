@@ -967,11 +967,11 @@ mod tests {
             std::future::ready(Ok::<_, GhError>(body.as_bytes().to_vec()))
         };
         let upstream = inspection::resolve_upstream_with(target.clone(), lookup).await;
-        let db = crate::storage::LocalDb::open_migrated_for_test(root.join("cairn.db"))
+        let db = cairn_core_base::storage::LocalDb::open_migrated_for_test(root.join("cairn.db"))
             .await
             .unwrap();
         struct Clock;
-        impl crate::services::Clock for Clock {
+        impl cairn_core_base::services::Clock for Clock {
             fn now(&self) -> i64 {
                 1
             }

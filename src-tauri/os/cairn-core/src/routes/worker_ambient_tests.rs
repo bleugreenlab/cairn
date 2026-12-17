@@ -4,7 +4,7 @@ use crate::channels::bindings::{BindingKind, MESSAGE_CLASS_AGENT_TEXT};
 use crate::channels::ledger::InboundRecord;
 use crate::channels::RouteSubmissionCapture;
 use crate::routes::{ChannelSubmission, Mint, Presence, RouteFact};
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 use cairn_uri::{build_project_uri, CairnResource};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -211,7 +211,7 @@ pub struct Routed {
 pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
     let mut capture = RouteSubmissionCapture::new("discord").await;
     let id = seed(orch, inbound).await;
-    let stored = crate::storage::get_fact(&orch.db.local, id)
+    let stored = cairn_core_base::storage::get_fact(&orch.db.local, id)
         .await
         .unwrap()
         .unwrap();
@@ -227,7 +227,7 @@ pub async fn route(orch: &Orchestrator, inbound: &Inbound<'_>) -> Routed {
         .into_iter()
         .filter(|submission| submission.route_id == ROUTE)
         .collect();
-    let row = crate::storage::get_fact(&orch.db.local, id)
+    let row = cairn_core_base::storage::get_fact(&orch.db.local, id)
         .await
         .unwrap()
         .unwrap();
@@ -265,8 +265,8 @@ pub async fn route_messages(orch: &Orchestrator) -> i64 {
         .unwrap()
         .unwrap_or_default()
 }
-pub async fn firings(orch: &Orchestrator) -> Vec<crate::storage::RouteFiringRecord> {
-    crate::storage::list_route_firings(&orch.db.local, "workspace", ROUTE, 100)
+pub async fn firings(orch: &Orchestrator) -> Vec<cairn_core_base::storage::RouteFiringRecord> {
+    cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", ROUTE, 100)
         .await
         .unwrap()
 }
@@ -312,7 +312,7 @@ async fn messages_outside_unaddressed_ambient_discord_do_not_fire_the_route() {
     }
     drain_fact_log(&orch).await;
     for id in rows {
-        let row = crate::storage::get_fact(&orch.db.local, id)
+        let row = cairn_core_base::storage::get_fact(&orch.db.local, id)
             .await
             .unwrap()
             .unwrap();

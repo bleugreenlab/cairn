@@ -118,11 +118,13 @@ use crate::execution::inputs::{
 use crate::execution::selection::{plan_checks, CheckPlan};
 use crate::execution::wire::CheckResourceIdentityInput;
 use crate::fleet::CellPriority;
-use crate::jj::{logical_changed_files, logical_tree_hash, tree_entries, GraphFileChange};
 use crate::orchestrator::{
     attention_push, Orchestrator, TurnEndCancel, TurnEndCancelReason, TurnEndSlot, TurnEndSuccessor,
 };
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::jj::{
+    logical_changed_files, logical_tree_hash, tree_entries, GraphFileChange,
+};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Internal batch input carrying newline-delimited changed paths to the executor,
 /// which materializes them and sets `CAIRN_CHECK_CHANGED_FILES` to the local path.
@@ -364,8 +366,8 @@ fn request_turn_end_attempt_inner(
     let attempt_id = cairn_common::ids::mint_child(job_id);
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
-    crate::storage::run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+    cairn_core_base::storage::run_db_blocking(move || async move {
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         db.write(move |conn| {
@@ -388,14 +390,14 @@ fn request_turn_end_attempt_inner(
                          WHERE job_id=?1 AND state='rearm_pending' LIMIT 1", (job.as_str(),)
                     ).await?;
                     if let Some(row) = pending.next().await? {
-                        use crate::storage::RowExt;
+                        use cairn_core_base::storage::RowExt;
                         // Announce the reserved ID without consuming demand.
                         // Only the winner of the in-memory slot may claim it.
                         return Ok(Some(row.text(0)?));
                     }
                 }
                 insert_turn_end_request(conn, &job, &id).await?;
-                Ok::<_, crate::storage::DbError>(Some(id))
+                Ok::<_, cairn_core_base::storage::DbError>(Some(id))
             })
         })
         .await
@@ -407,7 +409,7 @@ async fn insert_turn_end_request(
     conn: &cairn_db::storage::TrackedConnection,
     job: &str,
     id: &str,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     conn.execute(
         "INSERT INTO turn_end_check_attempts(id,job_id,state,reason,created_at,updated_at)
          VALUES (?1,?2,'requested',NULL,unixepoch()*1000,unixepoch()*1000)",
@@ -422,7 +424,7 @@ async fn point_idle_job_at_request(
     job: &str,
     id: &str,
     state: &str,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     let repointed = conn.execute(
         "UPDATE jobs SET turn_end_check_attempt_id=?1 WHERE id=?2
            AND NOT EXISTS (SELECT 1 FROM turn_end_check_attempts current
@@ -442,7 +444,7 @@ async fn point_idle_job_at_request(
 pub(crate) async fn request_checks_for_completed_turn(
     conn: &cairn_db::storage::TrackedConnection,
     turn: &str,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     let mut rows = conn
         .query(
             "SELECT j.id, j.recipe_node_id, j.execution_id
@@ -487,8 +489,8 @@ pub(crate) fn take_prepared_turn_end_attempt(
 ) -> Result<PreparedTurnEndAttempt, String> {
     let dbs = orch.db.clone();
     let (job, turn) = (job.to_string(), turn.to_string());
-    crate::storage::run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job)
+    cairn_core_base::storage::run_db_blocking(move || async move {
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job)
             .await
             .map_err(|e| e.to_string())?;
         db.write(move |conn| {
@@ -516,7 +518,7 @@ pub(crate) fn take_prepared_turn_end_attempt(
                     conn, &job, &turn, "claimed",
                 )
                 .await?;
-                Ok::<_, crate::storage::DbError>(PreparedTurnEndAttempt::Taken)
+                Ok::<_, cairn_core_base::storage::DbError>(PreparedTurnEndAttempt::Taken)
             })
         })
         .await
@@ -529,7 +531,7 @@ pub(crate) fn take_prepared_turn_end_attempt(
 async fn promote_prepared_turn_end_attempt(
     conn: &cairn_db::storage::TrackedConnection,
     job: &str,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     let mut rows = conn
         .query(
             "SELECT a.id, a.state FROM jobs j
@@ -879,8 +881,8 @@ pub fn transition_turn_end_attempt(
     if transition_faults::take(&job, &state) {
         return Err(format!("injected {state} write failure for attempt {id}"));
     }
-    crate::storage::run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job)
+    cairn_core_base::storage::run_db_blocking(move || async move {
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job)
             .await
             .map_err(|e| e.to_string())?;
         db.write(move |conn| { let job=job.clone(); let id=id.clone(); let state=state.clone(); let reason=reason.clone(); Box::pin(async move {
@@ -894,7 +896,7 @@ pub fn transition_turn_end_attempt(
                 ).await?;
                 if claimed.next().await?.is_some() {
                     return if state == "claimed" {
-                        Err(crate::storage::DbError::Row(format!(
+                        Err(cairn_core_base::storage::DbError::Row(format!(
                             "compile recovery attempt {id} for job {job} was already claimed"
                         )))
                     } else {
@@ -924,7 +926,7 @@ pub fn transition_turn_end_attempt(
                     }
                 }
             }
-            if changed != 1 { return Err(crate::storage::DbError::Row(format!("turn-end attempt {id} for job {job} was not found"))); }
+            if changed != 1 { return Err(cairn_core_base::storage::DbError::Row(format!("turn-end attempt {id} for job {job} was not found"))); }
             if matches!(state.as_str(), "completed" | "cache_covered") {
                 crate::execution::checks_base_compile::store::retire_superseded_conn(conn, &job, &id).await?;
             }
@@ -943,7 +945,7 @@ pub fn transition_turn_end_attempt(
                     promote_prepared_turn_end_attempt(conn, &job).await?;
                 }
             }
-            Ok::<_,crate::storage::DbError>(())
+            Ok::<_,cairn_core_base::storage::DbError>(())
         })}).await.map_err(|e|e.to_string())
     })
 }
@@ -969,8 +971,8 @@ pub fn abandon_turn_end_attempt(
     let job = job_id.to_string();
     let id = attempt_id.to_string();
     let reason = reason.to_string();
-    crate::storage::run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job)
+    cairn_core_base::storage::run_db_blocking(move || async move {
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job)
             .await
             .map_err(|e| e.to_string())?;
         db.write(move |conn| {
@@ -1364,7 +1366,7 @@ async fn recorded_wave_timing(db: &LocalDb, job_id: &str) -> Option<WaveTiming> 
                     test_ms: unsigned(lane.opt_i64(4)?),
                 });
             }
-            Ok::<_, crate::storage::DbError>(Some(timing))
+            Ok::<_, cairn_core_base::storage::DbError>(Some(timing))
         })
     })
     .await
@@ -1496,7 +1498,7 @@ pub(crate) async fn reconcile_turn_end_attempts_on_startup(orch: &Orchestrator) 
                 ).await?;
                 let _ = cairn_db::stored_status::jobs::set_turn_end_attempt_state_if_pointed(conn, job, id, "failed").await?;
             }
-            Ok::<_,crate::storage::DbError>(())
+            Ok::<_,cairn_core_base::storage::DbError>(())
         })).await { log::warn!("startup turn-end attempt reconciliation failed: {error}"); }
     }
 }
@@ -2090,7 +2092,7 @@ impl WaveWithdrawal {
 /// branch: an unreadable database says nothing about whether the issue resolved,
 /// and treating it as a withdrawal would silently drop the wave.
 pub(crate) async fn turn_end_launchability(orch: &Orchestrator, job_id: &str) -> WaveLaunchability {
-    let db = match crate::execution::routing::owning_db_for_job(&orch.db, job_id).await {
+    let db = match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
         Ok(db) => db,
         Err(error) => {
             log::warn!(
@@ -2158,7 +2160,7 @@ async fn issue_id_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
                     (job_id.as_str(),),
                 )
                 .await?;
-            crate::storage::next_opt_text(&mut rows, 0).await
+            cairn_core_base::storage::next_opt_text(&mut rows, 0).await
         })
     })
     .await
@@ -2546,7 +2548,7 @@ async fn run_turn_end_checks_inner(
     pin_bump_lanes: &mut Option<PinBumpLanesTask>,
 ) -> Result<TurnEndDisposition, String> {
     // 1. Resolve the node's durable branch coordinate and base anchors.
-    let owning_db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let owning_db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let Some(coords) = resolve_job_coords(&owning_db, job_id).await? else {
@@ -2574,8 +2576,8 @@ async fn run_turn_end_checks_inner(
         let config_dir = orch.config_dir.clone();
         let project_repo = repo_root.clone();
         tokio::task::spawn_blocking(move || {
-            let jj = crate::jj::environment(&jj_binary_path, &config_dir);
-            crate::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+            let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
+            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
         })
         .await
         .map_err(|error| format!("turn-end coordinate repository task failed: {error}"))??
@@ -2703,7 +2705,7 @@ async fn run_turn_end_checks_inner(
     }
 
     // 3. Resolve the DB that owns this job (used below to queue the results push).
-    let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -2714,7 +2716,7 @@ async fn run_turn_end_checks_inner(
     // runs pinned to an operation indexing them and can never settle a split
     // operation log the way a store loaded at its head would.
     let jj = match crate::execution::checks::immutable_read_jj(
-        &crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         &logical_repository,
         &[sealed_commit.as_str(), base.as_str()],
     ) {
@@ -4261,7 +4263,7 @@ pub async fn render_turn_end_checks_section(
     if let Some(retired) = crate::execution::checks_status::node_retirement(orch, job_id).await {
         let statuses = crate::execution::checks_status::node_check_statuses(orch, job_id).await;
         let mut section = format_retired_checks_section(&retired, statuses.as_deref());
-        if let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await {
+        if let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
             if let Ok(Some(evidence)) = db
                 .query_text(
                     "SELECT a.branch_advance_reason FROM jobs j
@@ -4297,8 +4299,8 @@ pub async fn render_turn_end_checks_section(
     let full_account = match detail {
         PlacementDetail::Full => None,
         PlacementDetail::Summary => {
-            match crate::execution::routing::owning_db_for_job(&orch.db, job_id).await {
-                Ok(db) => crate::jobs::queries::home_uri_for_job(&db, job_id)
+            match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
+                Ok(db) => cairn_core_base::jobs::queries::home_uri_for_job(&db, job_id)
                     .await
                     .ok()
                     .flatten()
@@ -4375,7 +4377,7 @@ async fn review_progress_header(orch: &Orchestrator, job_id: &str) -> String {
         Some(status) => wave_header(status, now_unix_ms()),
         None => latest_attempt_absence(orch, job_id).await,
     };
-    if let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await {
+    if let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
         if let Some(runtime) = runtime.as_ref() {
             match db.query_text(
                 "SELECT branch_advance_reason FROM turn_end_check_attempts WHERE id=?1 AND job_id=?2",
@@ -4402,7 +4404,7 @@ async fn review_progress_header(orch: &Orchestrator, job_id: &str) -> String {
         let phase = if !orch.turn_end_checks_in_flight(job_id) {
             ReviewWaitPhase::NoWave
         } else {
-            let attempt = match crate::execution::routing::owning_db_for_job(&orch.db, job_id).await
+            let attempt = match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await
             {
                 Ok(db) => current_turn_end_attempt(&db, job_id).await.ok().flatten(),
                 Err(_) => None,
@@ -4471,7 +4473,7 @@ async fn latest_attempt_absence(orch: &Orchestrator, job_id: &str) -> String {
             return "No review checks apply to this tree.".to_string();
         }
     }
-    let db = match crate::execution::routing::owning_db_for_job(&orch.db, job_id).await {
+    let db = match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
         Ok(db) => db,
         Err(error) => {
             return format!("No check results: the node's database is unreadable ({error}).")
@@ -5028,7 +5030,7 @@ pub(crate) async fn turn_end_durability_errors(
                 if let Some(json) = row.opt_text(1)? {
                     let mut wave_failures: Vec<ReviewDurabilityError> = serde_json::from_str(&json)
                         .map_err(|error| {
-                            crate::storage::DbError::Row(format!(
+                            cairn_core_base::storage::DbError::Row(format!(
                                 "review wave {attempt} has malformed durability errors: {error}"
                             ))
                         })?;
@@ -6159,7 +6161,7 @@ mod tests {
     }
 
     async fn launchability_orchestrator(issue_status: &str, job_status: &str) -> Orchestrator {
-        let db = crate::storage::migrated_test_db("turn-end-launchability.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("turn-end-launchability.db").await;
         db.execute_script(format!(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -6177,12 +6179,15 @@ mod tests {
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
         let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
         );
-        let db_state =
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search));
-        let services =
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build());
+        let db_state = std::sync::Arc::new(cairn_core_base::db::DbState::new(
+            std::sync::Arc::new(db),
+            search,
+        ));
+        let services = std::sync::Arc::new(
+            cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+        );
         crate::orchestrator::OrchestratorBuilder::new(
             db_state,
             services,
@@ -6680,7 +6685,7 @@ mod tests {
     /// `/checks` and in the attention ledger -- and must not be able to rouse.
     #[tokio::test]
     async fn a_superseded_recipients_red_verdict_is_recorded_but_cannot_rouse() {
-        let db = crate::storage::migrated_test_db("turn-check-superseded.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("turn-check-superseded.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -6743,7 +6748,7 @@ mod tests {
 
     #[tokio::test]
     async fn unchanged_persistent_red_creates_one_turn_checks_wake() {
-        let db = crate::storage::migrated_test_db("turn-check-delivery.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("turn-check-delivery.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -6816,7 +6821,7 @@ mod tests {
     async fn infrastructure_churn_beside_a_fixed_genuine_red_wakes_once() {
         use CheckFailureKind::{Capacity, Infrastructure, SpawnError};
 
-        let db = crate::storage::migrated_test_db("turn-check-infra-churn.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("turn-check-infra-churn.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -8304,7 +8309,7 @@ pinBumps:
     /// a moved signature, a recovered test and a full recovery each wake.
     #[tokio::test]
     async fn a_base_advance_with_the_same_failing_set_is_passive_and_any_change_wakes() {
-        let db = crate::storage::migrated_test_db("turn-check-news.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("turn-check-news.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -8434,7 +8439,7 @@ pinBumps:
     /// one arriving before the node read the first must not demote its wake.
     #[tokio::test]
     async fn an_unchanged_notice_keeps_an_unread_wake() {
-        let db = crate::storage::migrated_test_db("turn-check-unread.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("turn-check-unread.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -8471,7 +8476,7 @@ pinBumps:
         use crate::execution::checks_base_compile::store::{
             self, HoldEvidence, HoldKey, HoldOrigin,
         };
-        let db = crate::storage::migrated_test_db("turn-check-held.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("turn-check-held.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)

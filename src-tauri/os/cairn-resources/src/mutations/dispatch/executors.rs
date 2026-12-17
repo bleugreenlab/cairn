@@ -850,7 +850,7 @@ mod rename_tests {
 
         let root = tempfile::tempdir().unwrap();
         let jj_bin = resolve_jj().expect("provisioned real jj required");
-        let jj = cairn_core::internal::jj::environment(&jj_bin, &orch.config_dir);
+        let jj = cairn_core_base::jj::environment(&jj_bin, &orch.config_dir);
         let mut configs = Vec::new();
         for (key, checks) in [
             (
@@ -876,8 +876,8 @@ mod rename_tests {
             std::fs::write(&path, &yaml).unwrap();
             git(&repo, &["add", ".cairn/config.yaml"]);
             git(&repo, &["commit", "-qm", "declare checks"]);
-            let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, &repo);
-            cairn_core::internal::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+            let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
+            cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
             register_project(&orch, key, &repo).await;
             cairn_core::projects::library_trust::trust_for_test(&orch.db.local, key).await;
             configs.push((path, yaml));
@@ -1067,8 +1067,8 @@ mod machine_service_door_tests {
         .unwrap();
         std::fs::write(root.join("services/probe/service.yaml"), FLEET_PROBE).unwrap();
         cairn_packs::sync_one_pack(
-            &cairn_core::internal::services::RealGitClient,
-            &cairn_core::internal::services::RealFileSystem,
+            &cairn_core_base::services::RealGitClient,
+            &cairn_core_base::services::RealFileSystem,
             resources.path(),
             &orch.config_dir,
             "kit",

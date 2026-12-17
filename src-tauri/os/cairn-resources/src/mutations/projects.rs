@@ -23,14 +23,14 @@ use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::credentials::AccountOverrides;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
 use cairn_core::internal::orchestrator::{JjStoreGuard, Orchestrator};
-use cairn_core::internal::services::RealClock;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{CreateProject, CreateProjectConfigSource, TerminalCommand};
+use cairn_core::projects::crud;
 use cairn_core::projects::default_branch::{
     write_project_settings, ConfigDefault, DefaultBranchChange,
 };
-use cairn_core::projects::{crud, remote};
 use cairn_core::references::ProjectReference;
+use cairn_core_base::services::RealClock;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_uri::{parse_uri, CairnResource};
 
 /// The declaration a `checks` refusal tells the caller to commit.
@@ -366,9 +366,13 @@ pub(super) async fn apply_projects_create(
     // The project was created by this call, so no job can reference its
     // default yet and no installer can be reading it.
     if let Some(branch) = default_branch {
-        crud::seed_default_branch_db(&orch.db.local, &project.id, &branch)
-            .await
-            .map_err(|error| error.to_string())?;
+        cairn_core_base::projects::crud::seed_default_branch_db(
+            &orch.db.local,
+            &project.id,
+            &branch,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
     }
 
     cairn_core::projects::library_trust::refresh(&orch.db, principal).await?;
@@ -419,7 +423,7 @@ impl UpstreamLedgerPatch {
         principal: Option<&PrincipalRef>,
     ) -> Result<String, String> {
         use cairn_core::upstream_contributions::ledger;
-        let project = crud::get_db(db, id)
+        let project = cairn_core_base::projects::crud::get_db(db, id)
             .await
             .map_err(|error| error.to_string())?
             .ok_or("Project not found.")?;
@@ -487,7 +491,7 @@ pub(super) async fn apply_project_patch(
 
     if let Some(name) = opt_trimmed(payload, &["name"]) {
         if !dry_run {
-            crud::set_name_db(&db, &id, &name)
+            cairn_core_base::projects::crud::set_name_db(&db, &id, &name)
                 .await
                 .map_err(|error| error.to_string())?;
         }
@@ -496,14 +500,14 @@ pub(super) async fn apply_project_patch(
     if let Some(hidden) = payload.get("hidden") {
         let hidden = hidden.as_bool().ok_or("payload.hidden must be a boolean")?;
         if !dry_run {
-            crud::set_hidden_db(&db, &id, hidden)
+            cairn_core_base::projects::crud::set_hidden_db(&db, &id, hidden)
                 .await
                 .map_err(|error| error.to_string())?;
         }
         ops.push("hidden");
     }
     if let Some(tracking) = payload_bool_value(payload, "upstreamTracking")? {
-        let recorded = cairn_core::projects::crud::get_db(&db, &id)
+        let recorded = cairn_core_base::projects::crud::get_db(&db, &id)
             .await
             .map_err(|error| error.to_string())?
             .is_some_and(|project| project.upstream_full_name.is_some());
@@ -536,7 +540,7 @@ pub(super) async fn apply_project_patch(
     if let Some(remote_url) = opt_trimmed(payload, &["remoteUrl", "remote_url"]) {
         let branch = default_branch.clone().unwrap_or_else(|| "main".to_string());
         if !dry_run {
-            remote::attach_remote(
+            cairn_core_base::projects::remote::attach_remote(
                 orch.services.git.as_ref(),
                 Path::new(&repo_path),
                 &branch,
@@ -554,10 +558,8 @@ pub(super) async fn apply_project_patch(
             return Err("this project has no repository on this machine to prune".to_string());
         }
         if !dry_run {
-            let store = cairn_core::internal::jj::project_store_dir(
-                &orch.config_dir,
-                Path::new(&repo_path),
-            );
+            let store =
+                cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
             cairn_core::internal::vcs_maintenance::set_prune_confirmed(
                 &orch.db.local,
                 &id,
@@ -619,14 +621,14 @@ async fn apply_project_action(
     let destination = PathBuf::from(req_str(payload, &["path"], "path")?);
     resolve_project(orch, project_key).await?;
     if dry_run {
-        return cairn_core::projects::export::plan_summary(project_key, &destination).await;
+        return cairn_core_base::projects::export::plan_summary(project_key, &destination).await;
     }
     // Detached so the export runs to its manifest even if the request that
     // started it is dropped: an export of a large project outlives a socket
     // more often than not, and a half-written archive with no manifest is
     // exactly what this guards against.
     let key = project_key.to_string();
-    let task = cairn_common::task::spawn(cairn_core::projects::export::export_project(
+    let task = cairn_common::task::spawn(cairn_core_base::projects::export::export_project(
         orch.db.local.clone(),
         key.clone(),
         destination,
@@ -1432,8 +1434,8 @@ mod tests {
 
     #[tokio::test]
     async fn public_creation_selects_source_before_preflight_and_settings_publish() {
-        use cairn_core::config::project_config_store::ProjectConfigStore;
         use cairn_core::projects::default_branch::testing::git;
+        use cairn_core_base::project_config_store::ProjectConfigStore;
         let fixture = cairn_core::projects::default_branch::testing::unversioned_fixture().await;
         let orch = &fixture.orch;
         let repo = fixture._root.path().join("checkout");
@@ -1685,7 +1687,7 @@ mod tests {
 
     #[tokio::test]
     async fn workspace_settings_commit_all_policy_fields_and_preserve_checkout() {
-        use cairn_core::config::project_config_store::ProjectConfigStore;
+        use cairn_core_base::project_config_store::ProjectConfigStore;
         let fixture = cairn_core::projects::default_branch::testing::unversioned_fixture().await;
         let orch = &fixture.orch;
         let principal = PrincipalRef::Agent {
@@ -1848,7 +1850,7 @@ mod tests {
     #[tokio::test]
     async fn contribution_settings_follow_the_selected_source_without_registering_checks() {
         use cairn_config::project_settings::{checks_contract_from, load_project_settings_strict};
-        use cairn_core::config::project_config_store::{
+        use cairn_core_base::project_config_store::{
             ProjectConfigStore, StoreEffect, WorkspaceSnapshot,
         };
 

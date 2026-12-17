@@ -30,7 +30,7 @@ use crate::callback::types::{ChangeItem, ChangeMode};
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend::{self, Condition, Record};
 use crate::runs::tool_use_correlation::{claim_tool_use_id, Claim};
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// What a producer's `write` reads when its resume gate parks. The transcript
 /// mirrors this phrase (`suspensionHandoff.ts`) to keep the call in flight until
@@ -225,7 +225,7 @@ pub async fn admit(
     let refuse = |why: &str| {
         format!("`{output_name}` is a resume gate, and this write could not wait for its gate owner: {why}. Nothing was stored.")
     };
-    let (ctx, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request)
+    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
         .await
         .map_err(|_| refuse("a resume gate is written by its producer's own run"))?;
     if ctx.job_id != job_id {
@@ -574,7 +574,7 @@ pub async fn check_confirm_target(
     job_id: &str,
     name: &str,
 ) -> Result<(), String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let (owned_job, owned_name) = (job_id.to_string(), name.to_string());
@@ -625,7 +625,7 @@ pub(crate) async fn may_answer(
     sender_run: Option<&str>,
     operator: bool,
 ) -> bool {
-    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return false;
     };
     let owned = job_id.to_string();
@@ -667,10 +667,10 @@ pub(crate) fn answer_with_feedback(
     job_id: &str,
     message: &crate::messages::delivery::MessageRef,
 ) -> Option<crate::messages::delivery::NudgeOutcome> {
-    let db = crate::storage::run_db_blocking({
+    let db = cairn_core_base::storage::run_db_blocking({
         let (dbs, job_id) = (orch.db.clone(), job_id.to_string());
         move || async move {
-            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -686,7 +686,7 @@ pub(crate) fn answer_with_feedback(
     };
     // The answered version waits on no one now: its review closes, and the
     // issue's attention re-derives without the parked wait.
-    let closed = crate::storage::run_db_blocking({
+    let closed = cairn_core_base::storage::run_db_blocking({
         let db = db.clone();
         move || async move { close_answered_review(&db, &record).await }
     });
@@ -747,10 +747,10 @@ async fn close_answered_review(db: &LocalDb, record: &Record) -> Result<(), Stri
 /// answered. Returns the claimed wait and its answer, which the caller drives
 /// once the transaction commits; `None` for a terminal artifact.
 pub(crate) async fn claim_confirmed_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     artifact: &crate::models::Artifact,
-) -> crate::storage::DbResult<Option<(Record, String)>> {
+) -> cairn_core_base::storage::DbResult<Option<(Record, String)>> {
     let resumes = {
         let mut rows = conn
             .query(
@@ -767,7 +767,7 @@ pub(crate) async fn claim_confirmed_conn(
         return Ok(None);
     }
     let answered = || {
-        crate::storage::DbError::internal(format!(
+        cairn_core_base::storage::DbError::internal(format!(
             "Nothing is waiting on v{} any more: its producer was already answered, so it was not confirmed.",
             artifact.version
         ))
@@ -803,8 +803,7 @@ pub(crate) async fn claim_confirmed_conn(
 pub(crate) fn resume_confirmed(orch: &Orchestrator, record: Record, result: String) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
-        let db = match crate::execution::routing::owning_db_for_job(&orch.db, &record.job_id).await
-        {
+        let db = match cairn_core_base::routing::owning_db_for_job(&orch.db, &record.job_id).await {
             Ok(db) => db,
             Err(error) => {
                 log::warn!("resuming confirmed resume gate {}: {error}", record.id);

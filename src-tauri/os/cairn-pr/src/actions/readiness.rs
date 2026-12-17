@@ -333,7 +333,7 @@ pub async fn landing_readiness(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<LandingReadiness, String> {
-    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
@@ -398,10 +398,8 @@ pub async fn landing_readiness(
         match resolved_head {
             Some((branch, head)) if branch == *source => Some(head),
             _ => {
-                let store = cairn_core::internal::jj::project_store_dir(
-                    &orch.config_dir,
-                    Path::new(repo_path),
-                );
+                let store =
+                    cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(repo_path));
                 cairn_vcs::resolve_coordinate(&store, source).await.ok()
             }
         }
@@ -615,7 +613,7 @@ mod tests {
         let mut inputs = open_with(Vec::new());
         inputs.landing.as_mut().unwrap().main_checkout =
             Some(read_main_checkout_for_default_merge(
-                &cairn_core::internal::services::RealGitClient,
+                &cairn_core_base::services::RealGitClient,
                 checkout.path(),
                 "main",
             ));
@@ -648,7 +646,7 @@ mod tests {
         use crate::actions::test_support::{migrated_db, test_orchestrator};
         let orch = test_orchestrator(
             migrated_db().await,
-            cairn_core::internal::services::testing::MockGitClient::new(),
+            cairn_core_base::services::testing::MockGitClient::new(),
         );
         orch.db
             .local

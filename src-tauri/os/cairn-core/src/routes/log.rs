@@ -22,10 +22,10 @@ use serde_json::Value;
 
 use super::{FactRegistry, Presence, RouteFact, SourceSpec};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{FactRow, NewFact};
+use cairn_core_base::storage::{FactRow, NewFact};
 
 /// Longest stored scalar, matching the firing journal's snapshot bound.
-const MAX_STORED_CHARS: usize = crate::storage::SNAPSHOT_CHARS;
+const MAX_STORED_CHARS: usize = cairn_core_base::storage::SNAPSHOT_CHARS;
 /// Longest stored list.
 const MAX_STORED_LIST: usize = 64;
 /// Longest stored summary.
@@ -136,8 +136,9 @@ pub async fn mint(orch: &Orchestrator, mint: Mint<'_>) -> Result<Option<i64>, St
         .ok_or_else(|| format!("unknown fact source '{}'", mint.fact.source))?;
     let (origin_principal_json, origin_appearance_json) = match &mint.fact.origin {
         Some(origin) => {
-            let (principal, appearance) = crate::issues::crud::encode_issue_authorship(origin)
-                .map_err(|error| error.to_string())?;
+            let (principal, appearance) =
+                cairn_core_base::issues::authorship::encode_issue_authorship(origin)
+                    .map_err(|error| error.to_string())?;
             (Some(principal), Some(appearance))
         }
         None => (None, None),
@@ -175,7 +176,7 @@ pub async fn mint(orch: &Orchestrator, mint: Mint<'_>) -> Result<Option<i64>, St
             .or_else(super::current_provenance),
         minted_at: chrono::Utc::now().timestamp_millis(),
     };
-    let id = crate::storage::insert_fact(&orch.db.local, new, dedupe)
+    let id = cairn_core_base::storage::insert_fact(&orch.db.local, new, dedupe)
         .await
         .map_err(|error| error.to_string())?;
     if id.is_some() {
@@ -245,7 +246,7 @@ pub struct Hydrated {
 pub fn stored_fact(row: &FactRow) -> Result<RouteFact, String> {
     let fields: BTreeMap<String, Value> =
         serde_json::from_str(&row.fields_json).map_err(|error| error.to_string())?;
-    let origin = crate::issues::crud::decode_issue_authorship(
+    let origin = cairn_core_base::issues::authorship::decode_issue_authorship(
         row.origin_principal_json.clone(),
         row.origin_appearance_json.clone(),
     )

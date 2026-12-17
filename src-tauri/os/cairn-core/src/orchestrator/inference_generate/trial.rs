@@ -53,7 +53,7 @@ use crate::orchestrator::inference::load_inventory;
 use crate::orchestrator::inference_control::deployment_phases;
 use crate::orchestrator::inference_verify::{load_verifications, VerificationRow};
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// How often [`settle`] runs when nothing prompts it.
 pub const SWEEP_EVERY: Duration = Duration::from_secs(30);

@@ -33,10 +33,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::types::ItemOutcome;
-use cairn_core::attachments::{AttachmentProvenance, AttachmentScope, MAX_ATTACHMENT_BYTES};
-use cairn_core::internal::callback::run_context::RunContext;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::attachments::{AttachmentProvenance, AttachmentScope, MAX_ATTACHMENT_BYTES};
+use cairn_core_base::run_context::RunContext;
+use cairn_core_base::storage::LocalDb;
 
 /// A stored image named by its address, as `references` and `edit` take it.
 #[derive(Debug, Deserialize)]
@@ -159,7 +159,7 @@ impl Keep {
         let run = run_context.ok_or_else(|| {
             format!("{uri} keeps what it makes in the caller's conversation, so it needs a run: call it from an agent, or from a script inside one")
         })?;
-        let db = cairn_core::internal::execution::routing::routing_db_for_id(&orch.db, &run.run_id)
+        let db = cairn_core_base::routing::routing_db_for_id(&orch.db, &run.run_id)
             .await
             .map_err(|error| error.to_string())?;
         let scope = AttachmentScope::new(run.project_id.clone(), run.project_key.clone())
@@ -190,7 +190,7 @@ impl Keep {
                 self.project_key
             ));
         }
-        let fetched = cairn_core::attachments::fetch_attachment(
+        let fetched = cairn_core_base::attachments::fetch_attachment(
             &self.db,
             &self.project_id,
             &self.project_key,
@@ -212,8 +212,8 @@ impl Keep {
         bytes: Vec<u8>,
         file_name: &str,
         media_type: &str,
-    ) -> Result<cairn_core::attachments::StoredAttachment, String> {
-        cairn_core::attachments::store_attachment_bytes(
+    ) -> Result<cairn_core_base::attachments::StoredAttachment, String> {
+        cairn_core_base::attachments::store_attachment_bytes(
             &self.db,
             &self.scope,
             bytes,
@@ -547,7 +547,7 @@ pub(super) mod tests {
     async fn item(orch: &Orchestrator, in_run: bool, door: &str, args: Value) -> ItemOutcome {
         let context = match in_run {
             true => Some(
-                cairn_core::internal::callback::run_context::lookup_run_by_id(&orch.db.local, "r")
+                cairn_core_base::run_context::lookup_run_by_id(&orch.db.local, "r")
                     .await
                     .unwrap(),
             ),
@@ -573,7 +573,7 @@ pub(super) mod tests {
             | Some(CairnResource::ProjectAttachment { reference, .. }) => reference,
             other => panic!("'{uri}' is not a stored address: {other:?}"),
         };
-        cairn_core::attachments::fetch_attachment(&orch.db.local, "p", "prj", &reference)
+        cairn_core_base::attachments::fetch_attachment(&orch.db.local, "p", "prj", &reference)
             .await
             .unwrap()
             .bytes
@@ -739,10 +739,14 @@ pub(super) mod tests {
                 Some(CairnResource::ProjectAttachment { reference, .. }) => reference,
                 other => panic!("'{}' is not an attachment: {other:?}", reply.uri),
             };
-            let fetched =
-                cairn_core::attachments::fetch_attachment(&orch.db.local, "p", "prj", &reference)
-                    .await
-                    .unwrap();
+            let fetched = cairn_core_base::attachments::fetch_attachment(
+                &orch.db.local,
+                "p",
+                "prj",
+                &reference,
+            )
+            .await
+            .unwrap();
             assert_eq!(fetched.media_type, reply.media_type, "{format}");
         }
     }

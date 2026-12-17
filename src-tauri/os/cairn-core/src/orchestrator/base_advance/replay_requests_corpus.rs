@@ -22,7 +22,7 @@ struct Fixture {
     home: PathBuf,
     repo: PathBuf,
     workspaces: TempDir,
-    jj: crate::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
 }
 
@@ -34,9 +34,9 @@ fn fixture(bin: &str, with_branch: bool) -> (Fixture, PathBuf, Option<PathBuf>) 
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
     let workspaces = tempfile::tempdir().unwrap();
-    let jj = crate::jj::environment(bin, home.path());
+    let jj = cairn_core_base::jj::environment(bin, home.path());
     // Where an orchestrator configured at `home` looks for this repo's store.
-    let store = crate::jj::project_store_dir(home.path(), repo.path());
+    let store = cairn_core_base::jj::project_store_dir(home.path(), repo.path());
     let main_ws = workspaces.path().join("main-line");
     let branch_ws = with_branch.then(|| workspaces.path().join("replay"));
     cairn_vcs::jj::testing::VcsTemplate::get(
@@ -49,8 +49,8 @@ fn fixture(bin: &str, with_branch: bool) -> (Fixture, PathBuf, Option<PathBuf>) 
         1 + usize::from(with_branch),
         |jj, layout| {
             build_repository(&layout.repo);
-            crate::jj::ensure_project_store(jj, &layout.store, &layout.repo).unwrap();
-            crate::jj::add_workspace(
+            cairn_core_base::jj::ensure_project_store(jj, &layout.store, &layout.repo).unwrap();
+            cairn_core_base::jj::add_workspace(
                 jj,
                 &layout.store,
                 &layout.workspaces[0],
@@ -60,8 +60,15 @@ fn fixture(bin: &str, with_branch: bool) -> (Fixture, PathBuf, Option<PathBuf>) 
             )
             .unwrap();
             if let Some(branch_ws) = layout.workspaces.get(1) {
-                crate::jj::add_workspace(jj, &layout.store, branch_ws, BRANCH, "main", None)
-                    .unwrap();
+                cairn_core_base::jj::add_workspace(
+                    jj,
+                    &layout.store,
+                    branch_ws,
+                    BRANCH,
+                    "main",
+                    None,
+                )
+                .unwrap();
             }
         },
     )
@@ -129,7 +136,8 @@ fn build_repository(repo: &Path) {
 }
 
 fn text_at(fx: &Fixture, revision: &str, path: &str) -> String {
-    String::from_utf8(crate::jj::file_show(&fx.jj, &fx.store, revision, path).unwrap()).unwrap()
+    String::from_utf8(cairn_core_base::jj::file_show(&fx.jj, &fx.store, revision, path).unwrap())
+        .unwrap()
 }
 
 fn set_main(fx: &Fixture, revision: &str) {
@@ -161,9 +169,9 @@ struct Replay {
 /// pointed at both. `base_files` are committed to main before the branch is
 /// cut.
 async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> Replay {
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     // With no base files the branch is cut from the template's own `main`, so
     // its workspace comes with the template; otherwise it is cut after them.
@@ -172,11 +180,12 @@ async fn replay_harness(bin: &str, name: &str, base_files: &[(&str, &str)]) -> R
         let base = commit(&fx, &main_ws, MAIN_LINE, base_files, "base files");
         set_main(&fx, &base);
         let branch_ws = fx.workspaces.path().join("replay");
-        crate::jj::add_workspace(&fx.jj, &fx.store, &branch_ws, BRANCH, "main", None).unwrap();
+        cairn_core_base::jj::add_workspace(&fx.jj, &fx.store, &branch_ws, BRANCH, "main", None)
+            .unwrap();
         branch_ws
     });
 
-    let db = Arc::new(crate::storage::migrated_test_db(name).await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
     let repo = fx.repo.to_string_lossy().replace('\'', "''");
     db.execute_script(format!(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
@@ -224,7 +233,7 @@ fn commit(
 ) -> String {
     // A store-side operation since the last seal advanced the op log under
     // this workspace.
-    let _ = crate::jj::update_stale(&fx.jj, workspace);
+    let _ = cairn_core_base::jj::update_stale(&fx.jj, workspace);
     let write = || {
         for (path, content) in files {
             let target = workspace.join(path);
@@ -233,7 +242,7 @@ fn commit(
         }
     };
     write();
-    if let Err(error) = crate::jj::seal(&fx.jj, workspace, message, None) {
+    if let Err(error) = cairn_core_base::jj::seal(&fx.jj, workspace, message, None) {
         // A landed replay moved the bookmark past this workspace: commit on
         // the tip, as the agent's next write would.
         assert!(
@@ -244,13 +253,13 @@ fn commit(
             .run(workspace, &["new", bookmark], "start on the bookmark tip")
             .unwrap();
         write();
-        crate::jj::seal(&fx.jj, workspace, message, None).unwrap();
+        cairn_core_base::jj::seal(&fx.jj, workspace, message, None).unwrap();
     }
-    crate::jj::bookmark_commit(&fx.jj, &fx.store, bookmark).unwrap()
+    cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, bookmark).unwrap()
 }
 
 fn branch_tip(r: &Replay) -> String {
-    crate::jj::bookmark_commit(&r.fx.jj, &r.fx.store, BRANCH).unwrap()
+    cairn_core_base::jj::bookmark_commit(&r.fx.jj, &r.fx.store, BRANCH).unwrap()
 }
 
 /// The owner's commit demanding its current base: under lazy advance, what
@@ -285,7 +294,7 @@ async fn open_session(r: &Replay) -> Option<ConflictSession> {
 }
 
 fn carries(r: &Replay, commit: &str) -> bool {
-    crate::jj::branch_carries_commit(&r.fx.jj, &r.fx.store, BRANCH, commit)
+    cairn_core_base::jj::branch_carries_commit(&r.fx.jj, &r.fx.store, BRANCH, commit)
 }
 
 /// Scenario 1's shared start: the branch appends X, D1 appends A at the same
@@ -332,7 +341,7 @@ async fn same_spot_resolution(bin: &str, name: &str) -> (Replay, String, String)
 
 macro_rules! jj_or_skip {
     () => {
-        match crate::jj::tests::jj_bin() {
+        match cairn_core_base::jj::tests::jj_bin() {
             Some(bin) => bin,
             None => return,
         }
@@ -490,7 +499,10 @@ async fn a_refused_heal_is_its_own_condition_and_an_identical_repeat_is_refused(
         (recorded.head.as_str(), recorded.destination.as_str()),
         (resolved.as_str(), d1.as_str())
     );
-    assert_eq!(recorded.engine_version, crate::jj::REPLAY_ENGINE_VERSION);
+    assert_eq!(
+        recorded.engine_version,
+        cairn_core_base::jj::REPLAY_ENGINE_VERSION
+    );
     let refusal = &recorded.refusal;
     assert_eq!(refusal.healed_tip.as_deref(), Some(REFUSED_HEALED_TIP));
     assert_eq!(branch_tip(&r), resolved, "nothing was installed");
@@ -571,7 +583,7 @@ fn conflicting(session: &ConflictSession) -> Vec<&str> {
 }
 
 async fn set_merge_mode(r: &Replay) {
-    let main = crate::jj::bookmark_commit(&r.fx.jj, &r.fx.store, "main").unwrap();
+    let main = cairn_core_base::jj::bookmark_commit(&r.fx.jj, &r.fx.store, "main").unwrap();
     crate::orchestrator::catch_up::set(
         &r.db,
         crate::orchestrator::catch_up::SetCatchUpMode {
@@ -1000,7 +1012,7 @@ async fn hand_merge_with_an_extra_path(
     tip_f: &str,
 ) -> (Replay, String, Result<String, String>) {
     const F: &str = "publications.rs";
-    let bin = crate::jj::tests::jj_bin().expect("checked by the caller");
+    let bin = cairn_core_base::jj::tests::jj_bin().expect("checked by the caller");
     let r = replay_harness(&bin, name, &[(LIST, "head\n")]).await;
     set_merge_mode(&r).await;
     commit(

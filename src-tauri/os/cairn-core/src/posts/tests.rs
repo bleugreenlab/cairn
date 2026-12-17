@@ -4,11 +4,11 @@
 use super::*;
 use crate::models::CampSubject;
 use crate::routes::fixture::orchestrator;
-use crate::storage::{LocalDb, RowExt};
 use cairn_common::identity::{
     Address, AppearanceEvidence, AppearanceTransport, VerificationMethod, VerificationRecord,
     VerificationStatus, VerificationStrength,
 };
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::storage::camps::{create_camp_conn, NewCamp};
 
 fn author(

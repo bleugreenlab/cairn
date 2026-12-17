@@ -3,11 +3,11 @@
 //! `write` arrives here as a `ChangeItem` and takes a different arm.
 
 use super::*;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
-use cairn_core::internal::services::testing::{CapturingEmitter, TestServicesBuilder};
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::models::CreateThread;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_models::types::catalog::{claude_models, ProviderModelCatalog};
 use std::sync::Arc;
 
@@ -168,7 +168,7 @@ async fn a_parent_rename_announces_each_childs_moved_address() {
 
     // Only derived addresses moved: the children keep their ids, leaves and
     // statuses, and the closed one stays closed.
-    let archived = cairn_core::threads::crud::get(db, &archive.id)
+    let archived = cairn_core_base::threads::queries::get(db, &archive.id)
         .await
         .unwrap()
         .unwrap();
@@ -218,7 +218,7 @@ async fn thread_creation_resource_refuses_a_bad_model_without_persisting() {
         };
         let refusal = apply(&orch, &item).await.unwrap_err();
         assert!(refusal.error.contains(expected), "{}", refusal.error);
-        assert!(cairn_core::threads::crud::list(&orch.db.local, "p")
+        assert!(cairn_core_base::threads::queries::list(&orch.db.local, "p")
             .await
             .unwrap()
             .is_empty());
@@ -300,7 +300,7 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
         assert!(refused.contains("gemini-4-neon"), "{refused}");
     }
     assert!(
-        cairn_core::threads::crud::list(&orch.db.local, "p")
+        cairn_core_base::threads::queries::list(&orch.db.local, "p")
             .await
             .unwrap()
             .is_empty(),
@@ -777,7 +777,7 @@ async fn session_job_id(orch: &Orchestrator) -> String {
         .local
         .read(|conn| {
             Box::pin(async move {
-                cairn_core::threads::session_job_id_by_home_conn(
+                cairn_core_base::threads::address::session_job_id_by_home_conn(
                     conn,
                     "prj",
                     &cairn_uri::ThreadHome::top("roadmap"),
@@ -959,7 +959,7 @@ async fn patch_leaves_the_rest_of_the_thread_alone_when_only_the_model_moves() {
         .await
         .unwrap();
 
-    let thread = cairn_core::threads::crud::get(&orch.db.local, &thread_id)
+    let thread = cairn_core_base::threads::queries::get(&orch.db.local, &thread_id)
         .await
         .unwrap()
         .expect("the thread");
@@ -992,7 +992,7 @@ async fn closing_and_reopening_through_the_resource_matches_the_desktop_update()
     apply(&orch, &patch(serde_json::json!({ "status": "closed" })))
         .await
         .unwrap();
-    let via_resource = cairn_core::threads::crud::get(&orch.db.local, &thread_id)
+    let via_resource = cairn_core_base::threads::queries::get(&orch.db.local, &thread_id)
         .await
         .unwrap()
         .expect("the thread");
@@ -1050,7 +1050,7 @@ async fn a_closed_thread_is_still_addressable_by_name() {
         .expect("a closed thread resolves by name so it can be reopened");
 
     assert_eq!(
-        cairn_core::threads::crud::get(&orch.db.local, &thread_id)
+        cairn_core_base::threads::queries::get(&orch.db.local, &thread_id)
             .await
             .unwrap()
             .expect("the thread")
@@ -1071,7 +1071,7 @@ async fn an_unknown_status_is_refused_and_changes_nothing() {
     .await
     .expect_err("the vocabulary is exactly active and closed");
 
-    let thread = cairn_core::threads::crud::get(&orch.db.local, &thread_id)
+    let thread = cairn_core_base::threads::queries::get(&orch.db.local, &thread_id)
         .await
         .unwrap()
         .expect("the thread");
@@ -1304,7 +1304,7 @@ async fn only_the_desktop_operator_sets_a_placement_default_without_a_run() {
         )
         .await
         .expect_err("an unattributable writer cannot clear a default either");
-        let thread = cairn_core::threads::crud::get(&orch.db.local, &thread_id)
+        let thread = cairn_core_base::threads::queries::get(&orch.db.local, &thread_id)
             .await
             .unwrap()
             .expect("the thread still exists");
@@ -1383,7 +1383,7 @@ async fn a_refused_placement_default_applies_none_of_the_patch() {
         )
         .await
         .expect_err("an invalid default refuses the patch");
-        let thread = cairn_core::threads::crud::get(&orch.db.local, &thread_id)
+        let thread = cairn_core_base::threads::queries::get(&orch.db.local, &thread_id)
             .await
             .unwrap()
             .expect("the thread still exists");

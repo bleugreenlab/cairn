@@ -3,13 +3,13 @@
 
 pub(super) use super::requests::testing::passed_batch;
 use super::*;
-use crate::db::DbState;
-use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
 use crate::runs::branch::BranchResolution;
-use crate::services::testing::TestServicesBuilder;
 use crate::stack_headroom::within_budget;
-use crate::storage::SearchIndex;
 use cairn_common::executor_protocol::ExecutorMessage;
+use cairn_core_base::db::DbState;
+use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::SearchIndex;
 use tokio::sync::mpsc;
 
 pub(super) fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
@@ -132,10 +132,10 @@ async fn submission(
 ) {
     let config_dir = home.path().to_path_buf();
     let coordinates = {
-        let jj = crate::jj::environment(&bin, &config_dir);
+        let jj = cairn_core_base::jj::environment(&bin, &config_dir);
         let (config_dir, repo) = (config_dir.clone(), repo.clone());
         tokio::task::spawn_blocking(move || {
-            crate::jj::coordinate_repository(&jj, &config_dir, &repo)
+            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &repo)
         })
         .await
         .unwrap()
@@ -162,15 +162,17 @@ async fn submission(
         }
     crate::projects::library_trust::trust_for_test(&local, "proj").await;
     let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
-    let orch = Orchestrator::builder(
-        Arc::new(DbState::new(Arc::new(local), search)),
-        Arc::new(TestServicesBuilder::new().build()),
-        config_dir.clone(),
-        crate::surface_testing::surface_ports(),
-    )
-    .fixture_compute_budgets()
-    .jj_binary_path(bin.clone())
-    .build();
+    let orch = Arc::new(
+        Orchestrator::builder(
+            Arc::new(DbState::new(Arc::new(local), search)),
+            Arc::new(TestServicesBuilder::new().build()),
+            config_dir.clone(),
+            crate::surface_testing::surface_ports(),
+        )
+        .fixture_compute_budgets()
+        .jj_binary_path(bin.clone())
+        .build(),
+    );
 
     let (sender, mut executor) = mpsc::unbounded_channel();
     let generation = orch.fleet.attach_announced_executor(sender);

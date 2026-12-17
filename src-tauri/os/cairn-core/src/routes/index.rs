@@ -230,7 +230,7 @@ impl TriggerIndex {
 
     pub(crate) async fn threads(
         &self,
-        db: &crate::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
     ) -> Result<Arc<ThreadConsumers>, String> {
         // The freshness check runs once per row, so it reads the subscription
         // table alone; the project join runs only when the cache is rebuilt. A
@@ -243,8 +243,8 @@ impl TriggerIndex {
                 (),
                 |row| {
                     Ok((
-                        crate::storage::RowExt::text(row, 0)?,
-                        crate::storage::RowExt::text(row, 1)?,
+                        cairn_core_base::storage::RowExt::text(row, 0)?,
+                        cairn_core_base::storage::RowExt::text(row, 1)?,
                     ))
                 },
             )
@@ -270,10 +270,10 @@ impl TriggerIndex {
                 (),
                 |row| {
                     Ok((
-                        crate::storage::RowExt::text(row, 0)?,
-                        crate::storage::RowExt::opt_text(row, 1)?,
-                        crate::storage::RowExt::opt_text(row, 2)?,
-                        crate::storage::RowExt::text(row, 3)?,
+                        cairn_core_base::storage::RowExt::text(row, 0)?,
+                        cairn_core_base::storage::RowExt::opt_text(row, 1)?,
+                        cairn_core_base::storage::RowExt::opt_text(row, 2)?,
+                        cairn_core_base::storage::RowExt::text(row, 3)?,
                     ))
                 },
             )

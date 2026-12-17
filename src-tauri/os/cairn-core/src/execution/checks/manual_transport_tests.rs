@@ -1,5 +1,5 @@
 use super::*;
-use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
+use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 
 const WIRE_FILE: &str = "src-tauri/cairn-exec/src/lib.rs";
 
@@ -24,7 +24,7 @@ fn commit_owned_policy_selects_new_paths_falls_back_and_fails_closed() {
     let repo = project.path();
     init_project(repo);
     crate::config::trust_for_test(repo, "PA");
-    let jj = crate::jj::environment(&bin, home.path());
+    let jj = cairn_core_base::jj::environment(&bin, home.path());
     let missing = git_stdout(repo, &["rev-parse", "HEAD"]);
     let changes = [
         GraphFileChange {
@@ -107,7 +107,7 @@ fn executor_bundle_ignores_replaced_base_blobs() {
     let repo = project.path();
     init_project(repo);
     crate::config::trust_for_test(repo, "PA");
-    let jj = crate::jj::environment(&bin, home.path());
+    let jj = cairn_core_base::jj::environment(&bin, home.path());
     let base = commit(
         repo,
         &[
@@ -350,7 +350,7 @@ async fn a_branch_rust_lint_lane_reads_rust_lint_rows_only() {
         "branch",
     );
 
-    let db = Arc::new(crate::storage::migrated_test_db("rust-lint-baseline.db").await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("rust-lint-baseline.db").await);
     db.execute_script(
         "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('project-a', 'default', 'Project A', 'PA', '/tmp/project-a', 1, 1);",
@@ -454,7 +454,8 @@ async fn a_branch_lint_lane_carries_its_fork_points_recorded_findings() {
     git(repo, &["checkout", "-q", "main"]);
     commit(repo, &[("src/later.tsx", "x\n")], "main moves on");
 
-    let db = Arc::new(crate::storage::migrated_test_db("lint-baseline-transport.db").await);
+    let db =
+        Arc::new(cairn_core_base::storage::migrated_test_db("lint-baseline-transport.db").await);
     db.execute_script(
         "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('project-a', 'default', 'Project A', 'PA', '/tmp/project-a', 1, 1);",
@@ -521,7 +522,7 @@ async fn a_lint_run_of_the_base_itself_ships_the_own_base_document() {
     init_project(repo);
     crate::config::trust_for_test(repo, "PA");
     let head = commit(repo, &[(".cairn/config.yaml", LINT_CONFIG)], "main");
-    let db = Arc::new(crate::storage::migrated_test_db("lint-baseline-self.db").await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("lint-baseline-self.db").await);
 
     let env = base_relative_transport(
         &bin,
@@ -630,7 +631,7 @@ async fn a_lint_lane_ships_its_bases_set_under_one_measurement_key() {
     git(repo, &["checkout", "-q", "-b", "feature"]);
     let head = commit(repo, &[("src/Queue.tsx", "Date.now();\n")], "child");
 
-    let db = Arc::new(crate::storage::migrated_test_db("lint-baseline-key.db").await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("lint-baseline-key.db").await);
     db.execute_script(
         "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('project-a', 'default', 'Project A', 'PA', '/tmp/project-a', 1, 1);",
@@ -711,7 +712,7 @@ async fn unresolvable_integration_target_refuses() {
 /// database it is handed: the owning one, which for a team job is its replica.
 #[tokio::test]
 async fn run_row_carries_a_stacked_childs_integration_target() {
-    let db = crate::storage::migrated_test_db("manual-run-row.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("manual-run-row.db").await;
     for statement in [
         "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('ws','w',1,1)",
         "INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)

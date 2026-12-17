@@ -13,7 +13,7 @@ use std::sync::Arc;
 use cairn_attention::wakes::StableRecipient;
 use cairn_uri::CairnResource;
 
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// What one addressed URI reaches.
 pub(crate) enum Addressed {
@@ -31,7 +31,10 @@ pub(crate) enum Addressed {
 }
 
 /// What `uri` reaches now.
-pub(crate) async fn addressed(dbs: &crate::db::DbState, uri: &str) -> Result<Addressed, String> {
+pub(crate) async fn addressed(
+    dbs: &cairn_core_base::db::DbState,
+    uri: &str,
+) -> Result<Addressed, String> {
     let Some(resource) = cairn_uri::parse_uri(uri) else {
         return Ok(Addressed::Nothing);
     };
@@ -42,7 +45,7 @@ pub(crate) async fn addressed(dbs: &crate::db::DbState, uri: &str) -> Result<Add
         }),
         CairnResource::ProjectCamp { project, slug } => {
             let db = dbs.for_project(project).await;
-            let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
+            let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
             let slug = slug.clone();
             let camp = db
                 .read(move |conn| {
@@ -132,7 +135,7 @@ async fn home_job_for_resource(
             exec_seq,
             node_id,
         } => {
-            crate::jobs::queries::job_id_for_node_coordinate(
+            cairn_core_base::jobs::queries::job_id_for_node_coordinate(
                 db, project, *number, *exec_seq, node_id, None,
             )
             .await
@@ -144,7 +147,7 @@ async fn home_job_for_resource(
             node_id,
             task_name,
         } => {
-            crate::jobs::queries::job_id_for_node_coordinate(
+            cairn_core_base::jobs::queries::job_id_for_node_coordinate(
                 db,
                 project,
                 *number,
@@ -167,11 +170,16 @@ async fn home_job_for_resource(
                 Box::pin(async move {
                     match task {
                         None => {
-                            crate::threads::session_job_id_by_home_conn(conn, &project, &home).await
+                            cairn_core_base::threads::address::session_job_id_by_home_conn(
+                                conn, &project, &home,
+                            )
+                            .await
                         }
                         Some(task) => {
-                            crate::threads::task_job_id_by_home_conn(conn, &project, &home, &task)
-                                .await
+                            cairn_core_base::threads::address::task_job_id_by_home_conn(
+                                conn, &project, &home, &task,
+                            )
+                            .await
                         }
                     }
                 })
@@ -190,7 +198,7 @@ mod tests {
     /// the child's own session; its parent's resolves to the parent's.
     #[tokio::test]
     async fn a_child_threads_address_is_its_own_home() {
-        let db = crate::storage::migrated_test_db("addressed-child.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("addressed-child.db").await;
         db.execute_batch(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','Cairn','cairn','/tmp/cairn',1,1);

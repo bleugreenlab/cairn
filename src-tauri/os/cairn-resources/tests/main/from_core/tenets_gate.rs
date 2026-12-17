@@ -2,17 +2,17 @@
 
 use cairn_common::identity::PrincipalRef;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::execution::gates::sweep::sweep_at;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_core::internal::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::tenets::Answer;
 use cairn_core::tenets::Answered;
 use cairn_core::tenets::Proposal;
 use cairn_core::tenets::Proposer;
 use cairn_core::tenets::TenetOrigin;
 use cairn_core::tenets::Verdict;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -39,7 +39,7 @@ struct Env {
 /// coordinator on issue 9, and its live children 1..=3.
 async fn env(name: &str) -> Env {
     let temp = tempfile::tempdir().unwrap();
-    let db = Arc::new(cairn_core::internal::storage::migrated_test_db(name).await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
     let config_dir = temp.path().join("config");
     let project_dir = temp.path().join("project");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
@@ -83,7 +83,7 @@ async fn env(name: &str) -> Env {
     db.execute_script(&seed).await.unwrap();
 
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
-    let mut clock = cairn_core::internal::services::testing::MockClock::new();
+    let mut clock = cairn_core_base::services::testing::MockClock::new();
     clock.expect_now().returning(|| NOW);
     clock.expect_now_u64().returning(|| NOW as u64);
     let services = Arc::new(

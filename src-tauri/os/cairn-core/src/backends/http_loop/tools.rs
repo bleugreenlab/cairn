@@ -9,7 +9,7 @@ use super::TurnToolCall;
 use crate::backends::SessionConfig;
 use crate::callback::dispatch_types::DispatchOutput;
 use crate::orchestrator::Orchestrator;
-use crate::storage::run_db_blocking;
+use cairn_core_base::storage::run_db_blocking;
 use serde_json::Value;
 
 /// The outcome of classifying a model-emitted tool call: either a verb and

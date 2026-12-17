@@ -8,7 +8,7 @@
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::lifecycle::{failure_summary, PreviewFailure};
 
@@ -62,11 +62,11 @@ const COLUMNS: &str = "id, project_id, branch, issue_id, job_id, commit_id, runn
      runner_commit, backend_key, state, failure_attribution, failure, routes, vite_port, \
      runner_port, url, seed_built_at, started_at, ready_at, stopped_at, stop_reason, touched_at, failure_log";
 
-fn read_record(row: &cairn_db::turso::Row) -> crate::storage::DbResult<PreviewRecord> {
-    let opt_u64 = |index| -> crate::storage::DbResult<Option<u64>> {
+fn read_record(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<PreviewRecord> {
+    let opt_u64 = |index| -> cairn_core_base::storage::DbResult<Option<u64>> {
         Ok(row.opt_i64(index)?.map(|value| value.max(0) as u64))
     };
-    let opt_port = |index| -> crate::storage::DbResult<Option<u16>> {
+    let opt_port = |index| -> cairn_core_base::storage::DbResult<Option<u16>> {
         Ok(row
             .opt_i64(index)?
             .and_then(|value| u16::try_from(value).ok()))

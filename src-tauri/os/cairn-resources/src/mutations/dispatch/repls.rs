@@ -156,7 +156,7 @@ async fn create_repl(
     // A REPL is created by (and keyed to) the node's own agent. Its controller
     // uses the job scratch residence while the interpreter runs in an executor
     // held cell at the resolved logical coordinate.
-    let ctx = cairn_core::internal::callback::run_context::lookup_run(&orch.db.local, request)
+    let ctx = cairn_core_base::run_context::lookup_run(&orch.db.local, request)
         .await
         .map_err(|_| {
             "A REPL can only be created by the node's own agent (no run context found).".to_string()

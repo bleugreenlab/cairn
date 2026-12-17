@@ -18,8 +18,8 @@ use serde_json::Value;
 
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core::internal::storage::{FactFilter, FactRow, FactScope, FactWake, RouteFiringRecord};
 use cairn_core::routes::FactRegistry;
+use cairn_core_base::storage::{FactFilter, FactRow, FactScope, FactWake, RouteFiringRecord};
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
@@ -218,8 +218,8 @@ async fn project_keys(orch: &Orchestrator) -> HashMap<String, String> {
         .local
         .query_all("SELECT id, key FROM projects", (), |row| {
             Ok((
-                cairn_core::internal::storage::RowExt::text(row, 0)?,
-                cairn_core::internal::storage::RowExt::text(row, 1)?,
+                cairn_core_base::storage::RowExt::text(row, 0)?,
+                cairn_core_base::storage::RowExt::text(row, 1)?,
             ))
         })
         .await
@@ -281,7 +281,7 @@ async fn coalesced_wakes(orch: &Orchestrator, rows: &[FactRow]) -> HashMap<i64, 
         .collect();
     ids.sort_unstable();
     ids.dedup();
-    cairn_core::internal::storage::get_fact_wakes(&orch.db.local, &ids)
+    cairn_core_base::storage::get_fact_wakes(&orch.db.local, &ids)
         .await
         .unwrap_or_default()
         .into_iter()
@@ -411,7 +411,7 @@ fn routes_segment(
 }
 
 async fn firings_for(orch: &Orchestrator, row: &FactRow) -> Vec<RouteFiringRecord> {
-    cairn_core::internal::storage::list_firings_for_fact(&orch.db.local, row.id)
+    cairn_core_base::storage::list_firings_for_fact(&orch.db.local, row.id)
         .await
         .unwrap_or_default()
 }
@@ -458,10 +458,10 @@ pub(crate) async fn list_page(
     };
     let mut scan_note = None;
     let rows = match &query.matcher {
-        None => cairn_core::internal::storage::list_facts(
+        None => cairn_core_base::storage::list_facts(
             &orch.db.local,
             filter(
-                cairn_core::internal::storage::sql_limit(query.limit),
+                cairn_core_base::storage::sql_limit(query.limit),
                 query.offset,
             ),
         )
@@ -474,7 +474,7 @@ pub(crate) async fn list_page(
             let mut skipped = 0;
             let mut scanned = 0;
             'scan: while query.scan_rows.is_none_or(|rows| scanned < rows) {
-                let page = cairn_core::internal::storage::list_facts(
+                let page = cairn_core_base::storage::list_facts(
                     &orch.db.local,
                     filter(MATCH_SCAN_PAGE, scanned),
                 )
@@ -616,7 +616,7 @@ pub async fn member(
         Some(project) => format!("Event not found: {}", build_project_event_uri(project, id)),
         None => format!("Event not found: {}", build_workspace_event_uri(id)),
     };
-    let row = match cairn_core::internal::storage::get_fact(&orch.db.local, id).await {
+    let row = match cairn_core_base::storage::get_fact(&orch.db.local, id).await {
         Ok(Some(row)) => row,
         Ok(None) => return Err(not_found()),
         Err(error) => return Err(error.to_string()),
@@ -709,14 +709,12 @@ pub async fn member(
         "\n## Routes\n\n{}\n",
         routes_segment(&keys, &row, &firings)
     ));
-    let filter = cairn_core::internal::storage::route_feedback::RouteFeedbackFilter {
+    let filter = cairn_core_base::storage::route_feedback::RouteFeedbackFilter {
         project_key: row.project_id.as_ref().and_then(|id| keys.get(id)).cloned(),
         event_id: Some(row.id),
         ..Default::default()
     };
-    match cairn_core::internal::storage::route_feedback::list(&orch.db.local, &filter, 0, None)
-        .await
-    {
+    match cairn_core_base::storage::route_feedback::list(&orch.db.local, &filter, 0, None).await {
         Ok(rows) if !rows.is_empty() => {
             out.push_str("\n### Feedback\n");
             for feedback in &rows {
@@ -780,7 +778,7 @@ const FEEDBACK_OUTCOMES: [&str; 6] = [
     "refused",
     "unanswerable",
     "failed",
-    cairn_core::internal::storage::route_feedback::OUTCOME_UNRECORDED,
+    cairn_core_base::storage::route_feedback::OUTCOME_UNRECORDED,
 ];
 
 /// The read's filter and page, or the sentence refusing a query value.
@@ -789,7 +787,7 @@ pub(crate) fn feedback_query(
     params: &[QueryParam],
     limits: cairn_core::internal::resource_support::paging::ReadLimits,
 ) -> Result<FeedbackQuery, String> {
-    use cairn_core::internal::storage::route_feedback::{Engagement, RouteFeedbackFilter};
+    use cairn_core_base::storage::route_feedback::{Engagement, RouteFeedbackFilter};
     let mut filter = RouteFeedbackFilter {
         project_key: Some(project.to_string()),
         ..Default::default()
@@ -901,7 +899,7 @@ pub(crate) fn feedback_query(
 /// A label-set read: its filter, its page (`limit` `None` is every row), and
 /// why the page's `limit` differs from the one asked for, when it does.
 pub(crate) struct FeedbackQuery {
-    pub(crate) filter: cairn_core::internal::storage::route_feedback::RouteFeedbackFilter,
+    pub(crate) filter: cairn_core_base::storage::route_feedback::RouteFeedbackFilter,
     pub(crate) offset: i64,
     pub(crate) limit: Option<usize>,
     pub(crate) limit_note: Option<String>,
@@ -915,7 +913,7 @@ fn utc(seconds: i64) -> String {
 
 /// One label-set row as the read renders it.
 pub(crate) fn render_feedback_row(
-    row: &cairn_core::internal::storage::route_feedback::RouteFeedbackRow,
+    row: &cairn_core_base::storage::route_feedback::RouteFeedbackRow,
 ) -> String {
     let event = cairn_core::routes::fact_row_uri(Some(&row.project_key), row.event_id);
     let recipient = row.recipient_thread.as_deref().unwrap_or("(refused side)");
@@ -1009,8 +1007,8 @@ pub(crate) async fn feedback_page(
     } = feedback_query(project, params, limits)?;
     let db = &orch.db.local;
     let (counts, rows) = match (
-        cairn_core::internal::storage::route_feedback::counts(db, &filter).await,
-        cairn_core::internal::storage::route_feedback::list(db, &filter, offset, limit).await,
+        cairn_core_base::storage::route_feedback::counts(db, &filter).await,
+        cairn_core_base::storage::route_feedback::list(db, &filter, offset, limit).await,
     ) {
         (Ok(counts), Ok(rows)) => (counts, rows),
         (Err(error), _) | (_, Err(error)) => {
@@ -1217,7 +1215,7 @@ mod tests {
             .query_all(
                 "SELECT id FROM fact_log WHERE source = 'ingress' AND wakes_json LIKE '%watcher%' ORDER BY id DESC",
                 (),
-                |row| cairn_core::internal::storage::RowExt::i64(row, 0),
+                |row| cairn_core_base::storage::RowExt::i64(row, 0),
             )
             .await
             .unwrap();
@@ -1253,9 +1251,9 @@ mod tests {
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = orchestrator(temp.path(), &[]).await;
         let identity = "cairn://p/cairn/ui:event:7";
-        let id = cairn_core::internal::storage::insert_fact(
+        let id = cairn_core_base::storage::insert_fact(
             &db,
-            cairn_core::internal::storage::NewFact {
+            cairn_core_base::storage::NewFact {
                 project_id: Some("p".into()),
                 source: "thread_stream".into(),
                 identity: identity.into(),
@@ -1270,7 +1268,7 @@ mod tests {
                 route_provenance: None,
                 minted_at: 1_700_000_000_000,
             },
-            cairn_core::internal::storage::LogDedupe::Unique,
+            cairn_core_base::storage::LogDedupe::Unique,
         )
         .await
         .unwrap()

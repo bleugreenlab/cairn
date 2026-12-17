@@ -128,7 +128,7 @@ async fn publication_uri(
     orch: &Orchestrator,
     publication: &cairn_db::storage::publications::Publication,
 ) -> Result<String, String> {
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     let project_id = &publication.project_id;
     let unreadable = |error: String| {
         format!(
@@ -136,7 +136,7 @@ async fn publication_uri(
             publication.id
         )
     };
-    let project_key = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let project_key = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| unreadable(error.to_string()))?
         .query_opt(

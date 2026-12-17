@@ -26,16 +26,16 @@ use crate::pr_actions_fixtures::{
 };
 use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, ProcessBatchItemOutcome};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{MockHttpClient, TestServicesBuilder};
-use cairn_core::internal::services::{RealGitClient, TransportKind};
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::merge_requests::resolution::PrResolutionAttribution;
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeFile, RecipeNode, RecipeNodeType,
     RecipeSnapshot, TriggerContext, TriggerType,
 };
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{MockHttpClient, TestServicesBuilder};
+use cairn_core_base::services::{RealGitClient, TransportKind};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::storage::pr_submissions::{self, Submission};
 use cairn_db::turso::params;
 use cairn_pr::actions::create_pr::prose_edit_seam;
@@ -367,9 +367,8 @@ impl Fixture {
     /// Commit `content` to `file` on the builder's branch; the new head.
     async fn commit(&self, orch: &Orchestrator, file: &str, content: &str) -> String {
         std::fs::write(self.workspace.join(file), content).unwrap();
-        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &self.config_dir);
-        cairn_core::internal::jj::seal(&jj, &self.workspace, &format!("edit {file}"), None)
-            .unwrap();
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &self.config_dir);
+        cairn_core_base::jj::seal(&jj, &self.workspace, &format!("edit {file}"), None).unwrap();
         logical_head(orch).await
     }
 }
@@ -548,7 +547,7 @@ async fn write_at_h1(f: &Fixture, orch: &Orchestrator) -> (String, String) {
 /// managed-branch funnel and record the pull request it opened. Answers the
 /// head origin holds.
 async fn push_and_open(f: &Fixture, orch: &Orchestrator) -> String {
-    let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, &f.repo);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &f.repo);
     let pushed = cairn_core::internal::orchestrator::base_advance::publish_managed_branch_head(
         orch,
         &store,
@@ -1717,7 +1716,7 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
     )
     .await
     .unwrap();
-    let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, &f.repo);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &f.repo);
     let require_approval = |head: String| {
         let (db, store, project) = (f.db.clone(), store.clone(), f.project_id.clone());
         async move {

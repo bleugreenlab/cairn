@@ -34,8 +34,8 @@ use cairn_models::types::catalog::{self, ServedVerb, CLAUDE_FAMILY_BACKEND};
 use cairn_models::types::pool::ProviderPoolSnapshot;
 
 use super::Orchestrator;
-use crate::db::DbState;
-use crate::storage::RowExt;
+use cairn_core_base::db::DbState;
+use cairn_core_base::storage::RowExt;
 
 /// The cairn-models facet's launch side as this orchestrator uses it.
 ///
@@ -108,7 +108,7 @@ impl ModelRuntime {
     /// The implementations that reach providers, with sessions run as
     /// children of this runner from the CLIs `managed` installs.
     pub(crate) fn local(
-        process: Arc<dyn crate::services::ProcessSpawner>,
+        process: Arc<dyn cairn_core_base::services::ProcessSpawner>,
         managed: ManagedTools,
     ) -> Self {
         Self {
@@ -459,7 +459,7 @@ struct RunFacts {
 }
 
 async fn run_facts(dbs: &DbState, run_id: &str) -> Result<RunFacts, String> {
-    let db = crate::execution::routing::owning_db_for_run(dbs, run_id)
+    let db = cairn_core_base::routing::owning_db_for_run(dbs, run_id)
         .await
         .map_err(|error| error.to_string())?;
     let owned = run_id.to_string();
@@ -485,7 +485,7 @@ async fn run_facts(dbs: &DbState, run_id: &str) -> Result<RunFacts, String> {
         return Ok(RunFacts::default());
     };
     let node_uri = match job_id {
-        Some(job_id) => crate::jobs::queries::home_uri_for_job(&db, &job_id)
+        Some(job_id) => cairn_core_base::jobs::queries::home_uri_for_job(&db, &job_id)
             .await
             .ok()
             .flatten(),
@@ -835,11 +835,11 @@ pub mod testing {
     use crate::credentials::{
         ApiProvider, CustomModelPolicy, CustomProtocol, CustomSampling, ProviderAuth,
     };
-    use crate::db::DbState;
     use crate::models::UpdateSettings;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use cairn_models::types::catalog::{claude_models, DiscoveredModel, ProviderModelCatalog};
     use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
     use std::sync::Arc;

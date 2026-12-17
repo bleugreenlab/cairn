@@ -1,6 +1,6 @@
 //! Fail-closed policy evaluation shared by every base-branch landing.
 
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::models::{HumanBaseMergePolicyReadState, HumanBaseMergePolicyState};
 
 /// What the provably-human base-merge policy decides for one merge.

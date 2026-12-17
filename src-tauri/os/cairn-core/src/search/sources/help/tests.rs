@@ -5,7 +5,7 @@ use cairn_uri::{parse_uri, CairnResource, ResourceKind};
 use super::*;
 use crate::models::SearchFilters;
 use crate::search::resource::Names;
-use crate::storage::{RowExt, SearchIndex};
+use cairn_core_base::storage::{RowExt, SearchIndex};
 
 fn help_only() -> Option<SearchFilters> {
     Some(SearchFilters {
@@ -34,7 +34,7 @@ async fn addresses(db: &LocalDb, index: &SearchIndex, query: &str) -> Vec<String
 
 #[tokio::test]
 async fn a_rebuild_indexes_every_help_page_and_a_hit_opens_its_kind() {
-    let db = crate::storage::migrated_test_db("search-help-rebuild.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("search-help-rebuild.db").await;
     let (_dir, index) = index_with_help().await;
     index.rebuild(&db).await.unwrap();
     let found = addresses(&db, &index, "Thread database row").await;
@@ -86,7 +86,7 @@ fn shared_filter_keys_are_on_the_general_page_only() {
 
 #[tokio::test]
 async fn the_sweep_queues_one_resync_until_the_pages_change() {
-    let db = crate::storage::migrated_test_db("search-help-sweep.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("search-help-sweep.db").await;
     let (_dir, index) = index_with_help().await;
     let pending = || async {
         db.query_all(
@@ -150,7 +150,9 @@ async fn a_source_that_fails_once_is_retried_not_lost() {
             _keys: Option<&[String]>,
         ) -> DbResult<Vec<ExternalDoc>> {
             if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                return Err(crate::storage::DbError::Search("store busy".to_string()));
+                return Err(cairn_core_base::storage::DbError::Search(
+                    "store busy".to_string(),
+                ));
             }
             Ok(vec![ExternalDoc {
                 content_type: SearchContentType::Help,
@@ -161,7 +163,7 @@ async fn a_source_that_fails_once_is_retried_not_lost() {
             }])
         }
     }
-    let db = crate::storage::migrated_test_db("search-help-flaky.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("search-help-flaky.db").await;
     let (_dir, index) = index_with_help().await;
     index.add_external_source(Arc::new(FailsOnce(Default::default())));
     let resync = |source_table: &'static str| ExternalEntry {
@@ -234,7 +236,7 @@ async fn a_resync_drops_pages_the_build_no_longer_has() {
             }])
         }
     }
-    let db = crate::storage::migrated_test_db("search-help-resync.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("search-help-resync.db").await;
     let dir = tempfile::tempdir().unwrap();
     let index = SearchIndex::open_or_create(dir.path()).unwrap();
     index.add_external_source(Arc::new(Retired));

@@ -12,7 +12,7 @@ use super::requests::{Request, RequestId, RequestState};
 use super::rules::{Pin, Preference};
 use super::settings::Ms;
 use crate::fleet::pools::PoolKey;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// How long an answered request is kept as demand history and on the page.
 pub const ANSWERED_KEPT_MS: Ms = 7 * 24 * 3_600_000;
@@ -232,7 +232,7 @@ pub async fn insert_request(
                 )
                 .await?;
             let row = rows.next().await?.ok_or_else(|| {
-                crate::storage::DbError::Row("INSERT ... RETURNING id returned no row".into())
+                cairn_core_base::storage::DbError::Row("INSERT ... RETURNING id returned no row".into())
             })?;
             row.i64(0)
         })
@@ -417,7 +417,7 @@ pub async fn save_preference(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{migrated_test_db, plan_has_sort, query_plan};
+    use cairn_core_base::storage::{migrated_test_db, plan_has_sort, query_plan};
 
     const DECIDE: &str = "d-decide";
 

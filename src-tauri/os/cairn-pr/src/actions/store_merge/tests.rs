@@ -4,15 +4,15 @@ use crate::actions::test_support::migrated_db;
 use cairn_core::internal::orchestrator::base_advance::preparation::PreparationPurpose;
 use cairn_core::internal::orchestrator::base_advance::preparation::PreparedBranch;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{MockGitClient, TestServicesBuilder};
-use cairn_core::internal::storage::{LocalDb, SearchIndex};
 use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext, MrContext};
+use cairn_core_base::services::testing::{MockGitClient, TestServicesBuilder};
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
-use cairn_core::internal::jj::tests::jj_bin;
+use cairn_core_base::jj::tests::jj_bin;
 
 fn git(repo: &Path, args: &[&str]) {
     assert!(
@@ -116,7 +116,7 @@ struct MergeFixture {
     _wts: TempDir,
     _origin: TempDir,
     orch: Orchestrator,
-    jj: cairn_core::internal::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
     origin_path: PathBuf,
     int: &'static str,
@@ -131,7 +131,7 @@ async fn setup_clean_merge(bin: &str) -> MergeFixture {
 /// landing whose follow-ups read or repair the project checkout.
 async fn setup_clean_merge_with_git(
     bin: &str,
-    git_client: impl cairn_core::internal::services::GitClient + 'static,
+    git_client: impl cairn_core_base::services::GitClient + 'static,
 ) -> MergeFixture {
     setup_clean_merge_seeded(bin, git_client, &[]).await
 }
@@ -139,7 +139,7 @@ async fn setup_clean_merge_with_git(
 /// [`setup_clean_merge_with_git`] whose base commit also holds `files`.
 async fn setup_clean_merge_seeded(
     bin: &str,
-    git_client: impl cairn_core::internal::services::GitClient + 'static,
+    git_client: impl cairn_core_base::services::GitClient + 'static,
     files: &[(&str, &str)],
 ) -> MergeFixture {
     let home_root = tempfile::tempdir().unwrap();
@@ -160,7 +160,7 @@ async fn setup_clean_merge_seeded(
     std::fs::create_dir_all(&config_dir).unwrap();
     let db = migrated_db().await;
     let orch = {
-        use cairn_core::internal::db::DbState;
+        use cairn_core_base::db::DbState;
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().with_git(git_client).build());
@@ -174,24 +174,23 @@ async fn setup_clean_merge_seeded(
         .jj_binary_path(bin.to_string())
         .build()
     };
-    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let repo_path = proj.path().to_string_lossy().into_owned();
-    let store =
-        cairn_core::internal::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
-    cairn_core::internal::jj::ensure_project_store(&jj, &store, proj.path()).unwrap();
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    cairn_core_base::jj::ensure_project_store(&jj, &store, proj.path()).unwrap();
 
     // Coordinator integration branch, published to origin at its pre-conflict tip.
     let int = "agent/PROJ-1-coordinator-0";
     let ws_coord = wts.path().join("coord");
-    cairn_core::internal::jj::add_workspace(&jj, &store, &ws_coord, int, "main", None).unwrap();
-    cairn_core::internal::jj::tests::push_bookmark_to_origin(&jj, &store, int);
+    cairn_core_base::jj::add_workspace(&jj, &store, &ws_coord, int, "main", None).unwrap();
+    cairn_core_base::jj::tests::push_bookmark_to_origin(&jj, &store, int);
 
     // A child forked from `main` that edits shared.rs.
     let source = "agent/PROJ-2-builder-0";
     let ws_child = wts.path().join("child");
-    cairn_core::internal::jj::add_workspace(&jj, &store, &ws_child, source, "main", None).unwrap();
+    cairn_core_base::jj::add_workspace(&jj, &store, &ws_child, source, "main", None).unwrap();
     std::fs::write(ws_child.join("shared.rs"), "child-edit\n").unwrap();
-    cairn_core::internal::jj::seal(&jj, &ws_child, "child edits shared", None).unwrap();
+    cairn_core_base::jj::seal(&jj, &ws_child, "child edits shared", None).unwrap();
 
     seed_branch_jobs(
         &orch.db.local,
@@ -272,7 +271,7 @@ async fn a_landing_without_an_override_prepares_under_the_production_budget() {
     let config_dir = home.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let orch = {
-        use cairn_core::internal::db::DbState;
+        use cairn_core_base::db::DbState;
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(migrated_db().await), search));
         let services = Arc::new(TestServicesBuilder::new().build());
@@ -308,13 +307,13 @@ async fn a_landing_without_an_override_prepares_under_the_production_budget() {
     assert_eq!(request.compute_budget(), None);
     assert_eq!(
         orch.automatic_compute_budget(),
-        cairn_core::internal::jj::BACKGROUND_RECONCILE_BUDGET
+        cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET
     );
     assert_eq!(request.purpose(), PreparationPurpose::OwnerMerge);
     assert_eq!(request.target_override(), Some(ctx.target_branch.as_str()));
     assert_ne!(
         cairn_core::internal::orchestrator::FIXTURE_COMPUTE_BUDGET,
-        cairn_core::internal::jj::BACKGROUND_RECONCILE_BUDGET,
+        cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET,
         "the fixture's budget is an override, not the production bound"
     );
 }
@@ -323,10 +322,10 @@ async fn a_landing_without_an_override_prepares_under_the_production_budget() {
 /// new tip of `bookmark`.
 fn seal_in(fx: &MergeFixture, name: &str, bookmark: &str, file: &str, content: &str) -> String {
     let workspace = fx._wts.path().join(name);
-    let _ = cairn_core::internal::jj::update_stale(&fx.jj, &workspace);
+    let _ = cairn_core_base::jj::update_stale(&fx.jj, &workspace);
     std::fs::write(workspace.join(file), content).unwrap();
-    cairn_core::internal::jj::seal(&fx.jj, &workspace, &format!("edit {file}"), None).unwrap();
-    cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, bookmark).unwrap()
+    cairn_core_base::jj::seal(&fx.jj, &workspace, &format!("edit {file}"), None).unwrap();
+    cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, bookmark).unwrap()
 }
 
 /// Advance `main` in the store through a workspace of its own.
@@ -334,7 +333,7 @@ fn advance_main(fx: &MergeFixture, file: &str, content: &str) -> String {
     let line = "agent/main-line";
     let workspace = fx._wts.path().join("main-line");
     if !workspace.exists() {
-        cairn_core::internal::jj::add_workspace(&fx.jj, &fx.store, &workspace, line, "main", None)
+        cairn_core_base::jj::add_workspace(&fx.jj, &fx.store, &workspace, line, "main", None)
             .unwrap();
     }
     let tip = seal_in(fx, "main-line", line, file, content);
@@ -442,7 +441,7 @@ async fn a_prepared_landing_stops_holding_when_its_source_or_target_moves() {
     .unwrap();
     assert_eq!(
         again.base_commit,
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).unwrap(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).unwrap(),
         "preparing again takes the moved target"
     );
     assert!(holds(&again).await);
@@ -457,13 +456,8 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
     let fx = setup_clean_merge(&bin).await;
     let origin_before = git_stdout(&fx.origin_path, &["rev-parse", "main"]);
     let original_head =
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch)
-            .unwrap();
-    cairn_core::internal::jj::tests::push_bookmark_to_origin(
-        &fx.jj,
-        &fx.store,
-        &fx.ctx.source_branch,
-    );
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch).unwrap();
+    cairn_core_base::jj::tests::push_bookmark_to_origin(&fx.jj, &fx.store, &fx.ctx.source_branch);
     fx.orch
         .db
         .local
@@ -570,7 +564,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         "the landing leaves its own pull request on the consumed head, not the squash"
     );
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
         Some(commit.as_str()),
         "the squash re-points the source bookmark onto the landing commit"
     );
@@ -635,7 +629,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         "attempt-publication-1:1:executing"
     );
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
         Some(commit.as_str())
     );
     assert_eq!(
@@ -645,7 +639,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
     );
     for (file, content) in [("incoming.rs", "incoming\n"), ("shared.rs", "child-edit\n")] {
         assert_eq!(
-            cairn_core::internal::jj::text_at_revision(&fx.jj, &fx.store, &commit, file)
+            cairn_core_base::jj::text_at_revision(&fx.jj, &fx.store, &commit, file)
                 .unwrap()
                 .as_deref(),
             Some(content),
@@ -716,7 +710,7 @@ async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_o
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge(&bin).await;
     let ctx = remote_default_context(&fx).await;
-    let target = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let target = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), target);
 
     let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
@@ -733,7 +727,7 @@ async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_o
                 .await
                 .unwrap()
                 .unwrap();
-            let main = cairn_core::internal::jj::bookmark_commit(&jj, &store, "main");
+            let main = cairn_core_base::jj::bookmark_commit(&jj, &store, "main");
             let lock_free = orch
                 .acquire_jj_store_lock_with_timeout(
                     &store,
@@ -792,11 +786,11 @@ async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_o
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
     assert_eq!(parents_of(&fx, &commit), vec![target]);
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
         Some(commit.as_str())
     );
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
         Some(commit.as_str()),
         "the source moves with the target, so the landing contains it"
     );
@@ -840,7 +834,7 @@ async fn measured_landing(
 /// the store looks as it does after its first landing. A freshly created store
 /// holds origin's copy only as an untracked import. Returns the commit.
 fn record_origin_main(fx: &MergeFixture) -> String {
-    let main = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let main = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     cairn_vcs::record_origin_bookmarks(
         &fx.store,
         &[cairn_vcs::OriginRecord {
@@ -973,7 +967,7 @@ async fn a_landing_without_a_recorded_origin_target_fetches_first() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge(&bin).await;
     let ctx = remote_default_context(&fx).await;
-    let main = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let main = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     assert_eq!(
         cairn_vcs::recorded_origin_bookmark(&fx.store, "main").unwrap(),
         (Some(main), false),
@@ -1096,9 +1090,9 @@ async fn a_landing_onto_a_target_owing_an_unknown_acceptance_is_refused_before_a
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge(&bin).await;
     let ctx = remote_default_context(&fx).await;
-    let target = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let target = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let source =
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).unwrap();
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).unwrap();
     let owed = owe(&fx, "main", "unknown", &"1".repeat(40), &"2".repeat(40)).await;
 
     let refused = crate::actions::default_landing::land_on_default(
@@ -1118,7 +1112,7 @@ async fn a_landing_onto_a_target_owing_an_unknown_acceptance_is_refused_before_a
         "the refusal names the debt: {refused}"
     );
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
         Some(target.as_str()),
         "the store's target did not move"
     );
@@ -1128,7 +1122,7 @@ async fn a_landing_onto_a_target_owing_an_unknown_acceptance_is_refused_before_a
         "nothing was pushed"
     );
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
         Some(source.as_str()),
         "the source was not prepared or folded either"
     );
@@ -1169,7 +1163,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
         .await;
     let store = store_of(&fx.orch, &LandingSubject::from(&fx.ctx));
     let before = cairn_vcs::read_local_bookmark_view(&fx.store).unwrap();
-    let git_dir = cairn_core::internal::jj::store_git_dir(&fx.store).unwrap();
+    let git_dir = cairn_core_base::jj::store_git_dir(&fx.store).unwrap();
     // Detached computation retains its new objects under refs/jj/keep;
     // every other Git ref must remain unchanged before installation.
     let live_refs = || {
@@ -1187,11 +1181,11 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
     let refs_before = live_refs();
     for method in ["merge", "squash"] {
         let edits = [
-            cairn_core::internal::jj::LandingTreeEdit::Rename {
+            cairn_core_base::jj::LandingTreeEdit::Rename {
                 from: "shared.rs".into(),
                 to: "bound.rs".into(),
             },
-            cairn_core::internal::jj::LandingTreeEdit::Rewrite {
+            cairn_core_base::jj::LandingTreeEdit::Rewrite {
                 path: "bound.rs".into(),
                 content: "fn bound() {}\n".into(),
             },
@@ -1229,7 +1223,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
         );
         let read = fx.jj.at_operation(&prospect.operation);
         assert_eq!(
-            cairn_core::internal::jj::text_at_revision(
+            cairn_core_base::jj::text_at_revision(
                 &read,
                 &fx.store,
                 &prospect.commit_id,
@@ -1238,7 +1232,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
             .unwrap(),
             Some("fn bound() {}\n".into()),
         );
-        assert!(cairn_core::internal::jj::text_at_revision(
+        assert!(cairn_core_base::jj::text_at_revision(
             &read,
             &fx.store,
             &prospect.commit_id,
@@ -1265,7 +1259,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
                     .unwrap();
             assert!(journal_events(&fx).await.contains(":executing"));
             assert_eq!(
-                cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.target_branch),
+                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.target_branch),
                 Some(prepared.base_commit.clone()),
             );
             advance_landing_bookmarks(
@@ -1285,11 +1279,11 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
             )
             .unwrap();
             assert_eq!(
-                cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.target_branch),
+                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.target_branch),
                 Some(prospect.commit_id.clone()),
             );
             assert_eq!(
-                cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch),
+                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch),
                 Some(prospect.commit_id),
             );
             drop(published);
@@ -1437,7 +1431,7 @@ async fn a_ui_change_lands_on_the_default_branch_whatever_its_preview_says() {
             .clone()
             .expect("the fold names its commit");
         assert_eq!(
-            cairn_core::internal::jj::text_at_revision(&fx.jj, &fx.store, &commit, "src/App.tsx")
+            cairn_core_base::jj::text_at_revision(&fx.jj, &fx.store, &commit, "src/App.tsx")
                 .unwrap()
                 .as_deref(),
             Some("export default 1;\n"),
@@ -1457,7 +1451,7 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
         let mut ctx = fx.ctx.clone();
         ctx.mr.is_local = true;
         let db = fx.orch.db.local.clone();
-        let before = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int);
+        let before = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, fx.int);
         // A submission-gated agent merge pinned to a head the branch is not
         // at is refused once preparation reads the source, landing nothing.
         let refused = crate::actions::child_landing::land_on_integration(
@@ -1476,7 +1470,7 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
             "{state:?}: {refused}"
         );
         assert_eq!(
-            cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int),
+            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, fx.int),
             before,
             "{state:?}: the refused landing moved nothing"
         );
@@ -1490,7 +1484,7 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
             .clone()
             .expect("the landing names its commit");
         assert_eq!(
-            cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).as_deref(),
+            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).as_deref(),
             Some(commit.as_str()),
             "{state:?}"
         );

@@ -10,7 +10,7 @@ use crate::orchestrator::{
     attention_push::{direct_push_key, push_fingerprinted_conn, Boundary},
     Orchestrator,
 };
-use crate::storage::{DbError, DbResult, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, RowExt};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -252,7 +252,7 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
         // reviewer's address in the body as well.
         let content = format!("{content}\n\n[Reviewer]({reviewer_uri})");
         let comment_id = cairn_common::ids::mint_child(&issue);
-        crate::issues::comments::insert_conn(
+        cairn_core_base::issues::comments::insert_conn(
             conn,
             &comment_id,
             &issue,
@@ -292,10 +292,10 @@ async fn node_uri(conn: &TrackedConnection, job: &str) -> DbResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     async fn execution() -> LocalDb {
-        let db = crate::storage::migrated_test_db("review_verdict_delivery").await;
+        let db = cairn_core_base::storage::migrated_test_db("review_verdict_delivery").await;
         db.execute_script(
             "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
                VALUES('p','default','P','proj','/tmp/p',1,1);

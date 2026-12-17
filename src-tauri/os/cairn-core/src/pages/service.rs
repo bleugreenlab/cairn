@@ -227,7 +227,7 @@ pub async fn page_service(
         Ok(mut value) => {
             // The service's answer becomes the page's data, and through a
             // headless render, model-visible text.
-            let policy = crate::security::redaction_policy(&orch.config_dir);
+            let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
             crate::security::Sanitizer::structural(&policy).json(&mut value);
             let bytes = serde_json::to_vec(&value).map_or(0, |bytes| bytes.len());
             if bytes > MAX_ANSWER_BYTES {

@@ -5,23 +5,23 @@
 
 use crate::common;
 use cairn_core::credentials::{ClaudeAuth, CredentialStore};
-use cairn_core::identity::{CredentialStoreExt, UserIdentity};
 use cairn_core::internal::agent_process::process::AgentProcessState;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::attention_push::list_pending;
 use cairn_core::internal::orchestrator::lifecycle::{evaluate_review_readiness, finalize_run};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{
-    MockGitClient, RecordingProcessSpawner, TestServicesBuilder,
-};
-use cairn_core::internal::services::GitOutput;
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::models::{
     AgentNodeConfig, ArtifactNodeConfig, ConfirmPolicy, ExecutionSnapshot, IssueStatus,
     NodePosition, RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeSnapshot,
     RecipeTrigger, RunStatus, TriggerContext, TriggerType,
 };
+use cairn_core_base::db::DbState;
+use cairn_core_base::identity::{CredentialStoreExt, UserIdentity};
+use cairn_core_base::services::testing::{
+    MockGitClient, RecordingProcessSpawner, TestServicesBuilder,
+};
+use cairn_core_base::services::GitOutput;
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

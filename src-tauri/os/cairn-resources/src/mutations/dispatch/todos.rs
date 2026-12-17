@@ -140,7 +140,7 @@ pub(super) async fn dispatch(
 
 async fn refresh_codex_goal_after_todo_write(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) {
     let objective = match cairn_core::todos::goal_objective_for_job(db, job_id).await {

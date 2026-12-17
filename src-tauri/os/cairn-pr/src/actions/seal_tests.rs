@@ -2,11 +2,11 @@
 use super::create_pr::prose_edit_seam;
 use super::resolution::POST_MERGE_DRAFT_CHAIN;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
-use cairn_core::internal::services::{HttpClient, HttpMethod, HttpResponse};
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
+use cairn_core_base::services::{HttpClient, HttpMethod, HttpResponse};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use std::future::Future;
 use std::pin::Pin;
@@ -17,9 +17,7 @@ pub const NODE: &str = "cairn://p/seal/1/1/builder";
 pub const SNAPSHOT: &str = r#"{"recipe":{"id":"recipe-1","name":"R","description":null,"trigger":"manual","nodes":[],"edges":[]},"agents":{},"skills":{},"triggerContext":{"issueId":"issue-seal","projectId":"proj-seal","triggerType":"manual"},"createdAt":1}"#;
 type Fut<'a> = Pin<
     Box<
-        dyn Future<Output = Result<HttpResponse, cairn_core::internal::services::HttpError>>
-            + Send
-            + 'a,
+        dyn Future<Output = Result<HttpResponse, cairn_core_base::services::HttpError>> + Send + 'a,
     >,
 >;
 #[derive(Clone)]
@@ -167,7 +165,7 @@ pub struct Fixture {
 }
 pub async fn fixture(name: &str) -> Fixture {
     let repo = tempfile::tempdir().unwrap();
-    let db = Arc::new(cairn_core::internal::storage::migrated_test_db(name).await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
     db.execute(
         "INSERT INTO github_app (id, app_id, private_key, installation_id) VALUES ('default', 123, ?1, 999)",
         params![TEST_KEY],
@@ -211,7 +209,7 @@ impl Fixture {
             .times(0..)
             .returning(|_| Ok(String::new()));
         git.expect_run().times(0..).returning(|_, _| {
-            Ok(cairn_core::internal::services::GitOutput {
+            Ok(cairn_core_base::services::GitOutput {
                 success: true,
                 stdout: String::new(),
                 stderr: String::new(),
@@ -425,7 +423,7 @@ async fn an_external_base_advance_observes_a_merge_without_a_reader() {
 pub fn unreachable() -> GitHub {
     GitHub(Arc::new(MockHttpClient::new().fail_to(
         "api.github.com",
-        cairn_core::internal::services::TransportKind::NoRoute,
+        cairn_core_base::services::TransportKind::NoRoute,
         RAW_TRANSPORT_ERROR,
     )))
 }

@@ -34,7 +34,7 @@ use cairn_mcp::handlers::search::GrepPayload;
 use cairn_models::continuation::DigestOptions;
 use futures_util::future::BoxFuture;
 
-use cairn_core::internal::storage::{LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{LocalDb, RowExt, TrackedConnection};
 
 /// One short read that resolves a node's job and runs `rows`' statements
 /// against it on the same connection, returning the job and what `rows` read.
@@ -650,7 +650,7 @@ const ARCHIVED_ACTIVITY_SQL: &str = "
 /// exception, by design: it reads only hot rows, so an archived node shows its
 /// counts without one.
 ///
-/// [`archived_run_sql`]: cairn_core::internal::storage::events::history::archived_run_sql
+/// [`archived_run_sql`]: cairn_core_base::storage::events::history::archived_run_sql
 async fn load_node_activity(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -797,14 +797,14 @@ async fn dormant_thread_collection(
     else {
         return Ok(None);
     };
-    if cairn_core::threads::thread_id_by_home(db, project_key, &home)
+    if cairn_core_base::threads::address::thread_id_by_home(db, project_key, &home)
         .await
         .map_err(|error| error.to_string())?
         .is_none()
     {
         return Ok(None);
     }
-    let session = cairn_core::jobs::queries::job_id_for_node_coordinate(
+    let session = cairn_core_base::jobs::queries::job_id_for_node_coordinate(
         db,
         project_key,
         number,
@@ -932,7 +932,7 @@ pub(super) async fn read_node_batches(
         Err(error) => return Err(error),
     };
     let label = task_name.unwrap_or(node_name);
-    let home = match cairn_core::jobs::queries::home_uri_for_job(db, &job_id).await {
+    let home = match cairn_core_base::jobs::queries::home_uri_for_job(db, &job_id).await {
         Ok(Some(home)) => home,
         Ok(None) => return Err("Could not resolve this job's batch home.".to_string()),
         Err(error) => return Err(format!("Could not resolve this job's batch home: {error}")),
@@ -1215,7 +1215,7 @@ async fn batch_page(
         Ok(None) if in_ledger => {
             render_batch(orch, project_key, home, (request_id, shown), false).await
         }
-        Ok(Some(batch)) => Err(match cairn_core::jobs::queries::home_uri_for_job(db, &batch.job_id).await {
+        Ok(Some(batch)) => Err(match cairn_core_base::jobs::queries::home_uri_for_job(db, &batch.job_id).await {
             Ok(Some(owner)) => format!(
                 "Run batch {shown} belongs to a different job. Read `{owner}/batches/{}`. This collection lists only batches owned by `{home}`, not its tasks.",
                 detached::batch_segment(batch.number, &batch.request_id)
@@ -2190,7 +2190,7 @@ async fn load_question_rows(
     filter: &str,
     value: &str,
 ) -> Vec<NodeQuestionRow> {
-    let home = cairn_core::jobs::queries::home_uri_for_job_conn(conn, job_id)
+    let home = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id)
         .await
         .ok()
         .flatten();
@@ -2393,15 +2393,14 @@ pub(crate) async fn question_view(
             .find(|q| q.segment == question.segment)
         }
         QuestionRef::Prompt(prompt_id) => {
-            let db =
-                cairn_core::internal::execution::routing::owning_db_for_prompt(&orch.db, prompt_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let db = cairn_core_base::routing::owning_db_for_prompt(&orch.db, prompt_id)
+                .await
+                .map_err(|error| error.to_string())?;
             let prompt = prompt_id.to_string();
             db.read(move |conn| {
                 let prompt = prompt.clone();
                 Box::pin(async move {
-                    let job = cairn_core::internal::storage::query_opt_text_conn(
+                    let job = cairn_core_base::storage::query_opt_text_conn(
                         conn,
                         "SELECT r.job_id FROM prompts p JOIN runs r ON r.id = p.run_id WHERE p.id = ?1",
                         cairn_db::turso::params![prompt.as_str()],
@@ -3344,7 +3343,7 @@ pub(super) async fn read_node(
             Ok(observer) => observer,
             Err(error) => return Err(format!("Failed to read node '{node_name}': {error}")),
         };
-    let archived = cairn_core::internal::storage::events::history::archived_run_sql(db, "r.id");
+    let archived = cairn_core_base::storage::events::history::archived_run_sql(db, "r.id");
     let read = read_resource(db, move |conn| {
         let observer = observer.clone();
         let archived = archived.clone();
@@ -3419,11 +3418,11 @@ pub(super) async fn read_node(
 
     let hold = cairn_core::messages::delivery::describe_hold(db, &job.id).await;
     let has_run = job.status == "running"
-        && cairn_core::jobs::queries::latest_run_id_for_job(db, &job.id)
+        && cairn_core_base::jobs::queries::latest_run_id_for_job(db, &job.id)
             .await
             .is_some();
     let never_launched = !has_run
-        && cairn_core::jobs::queries::claim_predates_boot(
+        && cairn_core_base::jobs::queries::claim_predates_boot(
             &job.status,
             job.started_at.map(i64::from),
             orch.boot_at,
@@ -3467,15 +3466,13 @@ pub(super) async fn read_node(
         output.push_str(&wait.describe());
         output.push_str(".\n\n");
     } else if job.status == "pending" && job.started_at.is_none() {
-        use cairn_core::jobs::queries::PendingDispatch;
+        use cairn_core_base::jobs::queries::PendingDispatch;
         let pending = if job.delegated {
             PendingDispatch::Delegated
         } else {
             PendingDispatch::AfterRecipe
         };
-        output.push_str(&cairn_core::jobs::queries::pending_dispatch_description(
-            pending,
-        ));
+        output.push_str(&cairn_core_base::jobs::queries::pending_dispatch_description(pending));
         output.push_str(".\n\n");
     }
     if let Some(launch) = launch.as_deref() {
@@ -3493,7 +3490,7 @@ pub(super) async fn read_node(
         output.push_str("\n\n");
     }
     if never_launched {
-        output.push_str(cairn_core::jobs::queries::NEVER_LAUNCHED_DESCRIPTION);
+        output.push_str(cairn_core_base::jobs::queries::NEVER_LAUNCHED_DESCRIPTION);
         output.push_str("\n\n");
     } else if job.status == "running"
         && !has_run
@@ -3501,7 +3498,7 @@ pub(super) async fn read_node(
         && preparation.is_none()
         && admission_wait.is_none()
     {
-        output.push_str(cairn_core::jobs::queries::PREPARING_DESCRIPTION);
+        output.push_str(cairn_core_base::jobs::queries::PREPARING_DESCRIPTION);
         output.push_str("\n\n");
     }
     // A call that settled but whose result never made it back reads like a
@@ -3833,9 +3830,7 @@ async fn render_pr_publish_history(
     if node.node_type != cairn_core::models::RecipeNodeType::Pr {
         return Ok(None);
     }
-    let db =
-        cairn_core::internal::execution::routing::owning_db_for_action_run(&orch.db, action_run_id)
-            .await?;
+    let db = cairn_core_base::routing::owning_db_for_action_run(&orch.db, action_run_id).await?;
     let attempts = list_publish_attempts(&db, action_run_id).await?;
     let mut output = String::from("## Publication attempts\n\n");
     for attempt in &attempts {
@@ -4285,8 +4280,7 @@ pub(super) async fn load_node_chat_turn(
     turn_seq: i32,
 ) -> Result<Vec<EventRow>, String> {
     let label = node_name.to_owned();
-    let hot_only =
-        cairn_core::internal::storage::events::history::HistoryReader::new(db).is_hot_only();
+    let hot_only = cairn_core_base::storage::events::history::HistoryReader::new(db).is_hot_only();
     let read = read_node_rows(
         db,
         project_key,
@@ -5000,7 +4994,7 @@ pub(super) async fn read_task(
     if let Some(park) =
         cairn_core::internal::execution::delegation::latest_park(db, &task_job.id).await
     {
-        let home = cairn_core::jobs::queries::home_uri_for_job(db, &task_job.id)
+        let home = cairn_core_base::jobs::queries::home_uri_for_job(db, &task_job.id)
             .await
             .ok()
             .flatten();
@@ -5011,22 +5005,20 @@ pub(super) async fn read_task(
         output.push_str(&wait.describe());
         output.push_str(".\n\n");
     } else if let Some(parent_segment) = parent_segment {
-        use cairn_core::jobs::queries::PendingDispatch;
+        use cairn_core_base::jobs::queries::PendingDispatch;
         let pending = if task_job.delegated {
             PendingDispatch::Delegated
         } else {
             PendingDispatch::AfterParent(&parent_segment)
         };
-        output.push_str(&cairn_core::jobs::queries::pending_dispatch_description(
-            pending,
-        ));
+        output.push_str(&cairn_core_base::jobs::queries::pending_dispatch_description(pending));
         output.push_str(".\n\n");
     } else if task_job.status == "running"
-        && cairn_core::jobs::queries::latest_run_id_for_job(db, &task_job.id)
+        && cairn_core_base::jobs::queries::latest_run_id_for_job(db, &task_job.id)
             .await
             .is_none()
     {
-        output.push_str(cairn_core::jobs::queries::PREPARING_DESCRIPTION);
+        output.push_str(cairn_core_base::jobs::queries::PREPARING_DESCRIPTION);
         output.push_str("\n\n");
     }
 
@@ -5258,8 +5250,7 @@ pub(super) async fn load_task_chat_turn(
     task_name: &str,
     turn_seq: i32,
 ) -> Result<Vec<EventRow>, String> {
-    let hot_only =
-        cairn_core::internal::storage::events::history::HistoryReader::new(db).is_hot_only();
+    let hot_only = cairn_core_base::storage::events::history::HistoryReader::new(db).is_hot_only();
     let read = read_task_rows(
         db,
         project_key,
@@ -5530,8 +5521,7 @@ pub(super) async fn read_node_chat_event(
     run_seq: i32,
     event_seq: i32,
 ) -> Result<String, String> {
-    let hot_only =
-        cairn_core::internal::storage::events::history::HistoryReader::new(db).is_hot_only();
+    let hot_only = cairn_core_base::storage::events::history::HistoryReader::new(db).is_hot_only();
     let read = read_node_rows(
         db,
         project_key,
@@ -5566,7 +5556,7 @@ pub(super) async fn read_node_chat_event(
 #[cfg(test)]
 mod task_permission_tests {
     use super::{read_question, read_questions, read_task_permission, read_task_permissions};
-    use cairn_core::internal::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     async fn test_db() -> LocalDb {
         let temp = tempfile::tempdir().unwrap();
@@ -5714,7 +5704,7 @@ mod task_permission_tests {
 #[cfg(test)]
 mod coordinated_child_wakes_tests {
     use super::read_node_wakes;
-    use cairn_core::internal::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     async fn test_db() -> LocalDb {
         let temp = tempfile::tempdir().unwrap();
@@ -5936,10 +5926,10 @@ mod artifact_render_tests {
 #[cfg(test)]
 mod wait_artifact_tests {
     use super::{terminal_call_body, wait_for_task_artifact, CALL_WAIT_FAILED};
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     async fn orch_with_db() -> (Orchestrator, Arc<LocalDb>) {
@@ -6124,8 +6114,7 @@ pub(super) async fn read_task_chat_event(
     run_seq: i32,
     event_seq: i32,
 ) -> Result<String, String> {
-    let hot_only =
-        cairn_core::internal::storage::events::history::HistoryReader::new(db).is_hot_only();
+    let hot_only = cairn_core_base::storage::events::history::HistoryReader::new(db).is_hot_only();
     let read = read_task_rows(
         db,
         project_key,
@@ -6222,7 +6211,7 @@ mod gated_artifact_tests {
 #[cfg(test)]
 mod history_parity_tests {
     use super::*;
-    use cairn_core::internal::storage::history_pack::testing::{
+    use cairn_core_base::storage::history_pack::testing::{
         evict_all, publish_for_test, read_both, seed_fixture_execution,
     };
 
@@ -6261,17 +6250,16 @@ mod history_parity_tests {
     /// assistant line is hot-only by design, so it is the one part that goes.
     #[tokio::test]
     async fn an_archived_node_keeps_its_activity_section() {
-        use cairn_core::internal::storage::history_pack::testing::{
+        use cairn_core_base::storage::history_pack::testing::{
             archive_for_test, resolve_fixture_issue,
         };
 
-        let db = cairn_core::internal::storage::migrated_test_db("node-activity-archived").await;
+        let db = cairn_core_base::storage::migrated_test_db("node-activity-archived").await;
         seed_fixture_execution(&db, "node-activity-archived").await;
         resolve_fixture_issue(&db, 1).await;
         publish_for_test(&db, "exec-1").await;
         let activity = || async {
-            let archived =
-                cairn_core::internal::storage::events::history::archived_run_sql(&db, "r.id");
+            let archived = cairn_core_base::storage::events::history::archived_run_sql(&db, "r.id");
             db.read(move |conn| {
                 let archived = archived.clone();
                 Box::pin(async move { Ok(load_node_activity(conn, "job-1", &archived).await) })
@@ -6314,12 +6302,10 @@ mod history_parity_tests {
 
     #[tokio::test]
     async fn turn_session_runlists_keep_job_indexed_plans() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("node-session-runlist-plans").await;
+        let db = cairn_core_base::storage::migrated_test_db("node-session-runlist-plans").await;
         let primary = primary_session_turns_sql();
         for sql in [FIRST_JOB_SESSION, primary.as_str()] {
-            let plan =
-                cairn_core::internal::storage::query_plan(&db, sql, vec!["job".into()]).await;
+            let plan = cairn_core_base::storage::query_plan(&db, sql, vec!["job".into()]).await;
             assert!(
                 plan.contains("SEARCH runs") && plan.contains("job_id"),
                 "{plan}"
@@ -6330,7 +6316,7 @@ mod history_parity_tests {
 
     #[tokio::test]
     async fn node_and_task_turn_detail_keep_the_resolving_checkout() {
-        let db = cairn_core::internal::storage::migrated_test_db("node-hot-checkouts").await;
+        let db = cairn_core_base::storage::migrated_test_db("node-hot-checkouts").await;
         seed_fixture_execution(&db, "node-hot-checkouts").await;
         seed_node_and_task(&db).await;
         for cataloged in [false, true] {
@@ -6402,7 +6388,7 @@ mod history_parity_tests {
 
     #[tokio::test]
     async fn every_transcript_resource_reads_the_same_through_a_pack() {
-        let db = cairn_core::internal::storage::migrated_test_db("resource-parity.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("resource-parity.db").await;
         let events = seed_fixture_execution(&db, "resource-parity").await;
         seed_node_and_task(&db).await;
         // Compare storage paths, not wall-clock readings that can cross a minute.
@@ -6535,7 +6521,7 @@ mod history_parity_tests {
 
 #[cfg(test)]
 mod stopped_work_tests {
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
 
     async fn durable(
         env: &cairn_core::internal::execution::gates::sweep::testing::Env,
@@ -6757,8 +6743,8 @@ mod stopped_work_tests {
 
 #[cfg(test)]
 mod failed_projection_tests {
-    async fn emitted_work(db: &cairn_core::internal::storage::LocalDb) -> (i64, i64, i64) {
-        use cairn_core::internal::storage::RowExt;
+    async fn emitted_work(db: &cairn_core_base::storage::LocalDb) -> (i64, i64, i64) {
+        use cairn_core_base::storage::RowExt;
         db.query_one(
             "SELECT (SELECT COUNT(*) FROM messages),
                     (SELECT COUNT(*) FROM attention_pushes),

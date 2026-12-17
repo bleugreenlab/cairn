@@ -25,7 +25,7 @@ async fn require_own_artifact_chain(
     node_id: &str,
     name: &str,
 ) -> Result<(), String> {
-    let db = cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let (owned_job_id, owned_name) = (job_id.to_string(), name.to_string());
@@ -258,11 +258,9 @@ pub(super) async fn dispatch(
                 let created_by = if request.is_desktop_operator() {
                     Some("operator".to_string())
                 } else {
-                    cairn_core::internal::callback::run_context::lookup_home_uri_routed(
-                        &orch.db, request,
-                    )
-                    .await
-                    .ok()
+                    cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
+                        .await
+                        .ok()
                 };
                 cairn_core::internal::execution::gates::ask_conditions::defer(
                     orch,

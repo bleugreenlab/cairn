@@ -72,7 +72,7 @@ use cairn_db::turso::params;
 
 use super::preparation::{OUTCOME_EXPORT_PENDING, OUTCOME_EXPORT_SUPERSEDED};
 use crate::orchestrator::{Orchestrator, StoreLockClass};
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// How often the upkeep loop runs.
 pub(crate) const UPKEEP_INTERVAL: Duration = Duration::from_secs(30);

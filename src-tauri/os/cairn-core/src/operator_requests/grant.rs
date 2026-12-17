@@ -33,7 +33,7 @@ use serde_json::{json, Map, Value};
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
 use super::AcceptedRequestContext;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, RowExt};
+use cairn_core_base::storage::{DbError, RowExt};
 
 pub(crate) const ACTOR: &str = "harness.grants";
 const KIND: &str = "grant";
@@ -232,7 +232,7 @@ pub(crate) async fn freeze(
         .iter()
         .map(parse_reach)
         .collect::<Result<Vec<_>, _>>()?;
-    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
     let resolution = crate::runs::branch::resolve_current_for_read(orch, request).await?;
     let project_id = resolution.project_id;
     let project_key = project_key(orch, &project_id).await?;

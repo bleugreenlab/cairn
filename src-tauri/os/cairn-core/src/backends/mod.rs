@@ -220,7 +220,7 @@ pub struct SessionConfig {
     pub(crate) bidirectional: bool,
     /// Pre-resolved identity for this session (includes project overrides).
     /// If set, backends use this instead of calling `orch.get_identity()`.
-    pub(crate) identity: Option<crate::identity::UserIdentity>,
+    pub(crate) identity: Option<cairn_core_base::identity::UserIdentity>,
     /// Durable account pin resolved before backend launch. This is metadata,
     /// never a credential, and records which auth was frozen into the process.
     pub(crate) account_id: Option<String>,
@@ -483,7 +483,7 @@ pub trait AgentBackend: Send + Sync {
     fn ordinary_placement(
         &self,
         _orch: &Orchestrator,
-        _identity: Option<&crate::identity::UserIdentity>,
+        _identity: Option<&cairn_core_base::identity::UserIdentity>,
     ) -> Option<OrdinaryPlacement> {
         None
     }

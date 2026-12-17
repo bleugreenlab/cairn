@@ -15,7 +15,7 @@ use cairn_common::ids;
 use cairn_db::turso::params;
 
 use super::{ServiceOwner, SERVICE_AGENT_CONFIG, SERVICE_START_MODE};
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 fn now() -> i64 {
     chrono::Utc::now().timestamp()

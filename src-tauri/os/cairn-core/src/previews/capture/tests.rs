@@ -1,9 +1,9 @@
 use super::*;
-use crate::browsers::{BrowserNavEvent, NavPhase};
-use crate::db::DbState;
-use crate::services::testing::TestServicesBuilder;
-use crate::services::RealGitClient;
-use crate::storage::SearchIndex;
+use cairn_core_base::browsers::{BrowserNavEvent, NavPhase};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::services::RealGitClient;
+use cairn_core_base::storage::SearchIndex;
 use std::process::Command;
 
 /// A 1x1 PNG, as the desktop's snapshot would answer.
@@ -179,7 +179,7 @@ fn capture_runs_first_is_skipped_at_an_unchanged_hash_and_reruns_when_it_changes
 #[test]
 fn the_ui_tree_hash_moves_with_the_frontend_only() {
     let repo = repo();
-    let store = crate::storage::ObjectStore::new(repo.path(), None).unwrap();
+    let store = cairn_core_base::storage::ObjectStore::new(repo.path(), None).unwrap();
     let hash = |commit: &str| select::ui_tree_hash(&store, commit).unwrap();
     let base = git(repo.path(), &["rev-parse", "HEAD"]);
     let backend = commit(repo.path(), "src-tauri/lib.rs", "fn main() {}\n");
@@ -203,7 +203,7 @@ fn the_ui_tree_hash_moves_with_the_frontend_only() {
 /// route order, and a route added since the last pass is not yet captured.
 #[tokio::test]
 async fn the_latest_pass_is_the_branch_s_captures() {
-    let db = crate::storage::migrated_test_db("preview-captures.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("preview-captures.db").await;
     project(&db, Path::new("/repo")).await;
     let routes = vec![route("/", "home"), route("/p/proj/i/1", "issue")];
     let pass = |hash: &str, at: u64| CapturePass {
@@ -292,7 +292,7 @@ async fn the_latest_pass_is_the_branch_s_captures() {
 #[tokio::test]
 async fn the_ready_hook_captures_once_per_ui_tree_hash() {
     let repo = repo();
-    let db = crate::storage::migrated_test_db("preview-capture-hook.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("preview-capture-hook.db").await;
     project(&db, repo.path()).await;
     let (tx, commands) = tokio::sync::mpsc::unbounded_channel();
     let (orch, _config) = orchestrator(db, Some(tx));
@@ -377,7 +377,7 @@ async fn the_ready_hook_captures_once_per_ui_tree_hash() {
 #[tokio::test]
 async fn a_headless_runner_records_nothing() {
     let repo = repo();
-    let db = crate::storage::migrated_test_db("preview-capture-headless.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("preview-capture-headless.db").await;
     project(&db, repo.path()).await;
     let (mut orch, _config) = orchestrator(db, None);
     let head = git(repo.path(), &["rev-parse", "HEAD"]);

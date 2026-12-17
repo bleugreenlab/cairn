@@ -4,13 +4,15 @@
 //! snapshot the desktop announces from.
 
 use super::Orchestrator;
-use crate::services::host_network::{Connectivity, EpisodeTransition, RouteEvidence, LOCAL_HOST};
-use crate::storage::host_network::{
+use cairn_core_base::services::host_network::{
+    Connectivity, EpisodeTransition, RouteEvidence, LOCAL_HOST,
+};
+use cairn_core_base::storage::host_network::{
     acknowledge_host_network_notice, begin_host_network_episode, end_host_network_episode,
     host_network_waiting_count, latest_host_network_episode, open_host_network_episode,
     record_host_network_gap, HostNetworkNotice,
 };
-use crate::storage::{DbResult, HostOfflineHold};
+use cairn_core_base::storage::{DbResult, HostOfflineHold};
 use serde::Serialize;
 
 /// Published with a fresh [`HostNetworkSnapshot`] on every change.
@@ -76,14 +78,14 @@ pub async fn snapshot(orch: &Orchestrator) -> DbResult<HostNetworkSnapshot> {
 
 /// Claim delivery of `notice` for one desktop window (`client`). Only the
 /// window holding the claim shows it; see
-/// [`crate::storage::host_network::claim_host_network_notice`].
+/// [`cairn_core_base::storage::host_network::claim_host_network_notice`].
 pub async fn claim(
     orch: &Orchestrator,
     episode_id: &str,
     notice: HostNetworkNotice,
     client: &str,
 ) -> DbResult<bool> {
-    crate::storage::host_network::claim_host_network_notice(
+    cairn_core_base::storage::host_network::claim_host_network_notice(
         &orch.db.local,
         episode_id,
         notice,
@@ -158,7 +160,7 @@ pub(crate) async fn reconcile_on_startup(orch: &Orchestrator, confirm_after: std
                 since: open.started_at,
             };
             orch.host_network.with_tracker(|tracker| {
-                *tracker = crate::services::host_network::EpisodeTracker::resuming(hold)
+                *tracker = cairn_core_base::services::host_network::EpisodeTracker::resuming(hold)
             });
             if evidence == RouteEvidence::UsableRoute {
                 apply(orch, &evidence, now).await;
@@ -271,7 +273,7 @@ pub(crate) fn spawn(orch: &Orchestrator) {
     let task_orch = orch.clone();
     orch.spawn_detached(async move {
         let orch = task_orch;
-        reconcile_on_startup(&orch, crate::services::host_network::OUTAGE_POLL).await;
+        reconcile_on_startup(&orch, cairn_core_base::services::host_network::OUTAGE_POLL).await;
         let mut last = None;
         loop {
             tokio::time::sleep(orch.host_network.next_poll()).await;
@@ -296,13 +298,14 @@ mod tests {
 
     async fn fixture(name: &str) -> Orchestrator {
         use std::sync::Arc;
-        let db = Arc::new(crate::storage::migrated_test_db(&format!("{name}.db")).await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db(&format!("{name}.db")).await);
         let root = tempfile::tempdir().unwrap().keep();
-        let search =
-            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
+        let search = Arc::new(
+            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+        );
         Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(db, search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::db::DbState::new(db, search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             root.join("config"),
             crate::surface_testing::surface_ports(),
         )
@@ -362,11 +365,13 @@ mod tests {
             .await
             .unwrap();
         let scripted = |evidence: RouteEvidence| {
-            std::sync::Arc::new(crate::services::host_network::HostNetwork::new(Box::new(
-                crate::services::host_network::ScriptedRouteObserver(std::sync::Mutex::new(
-                    [evidence].into(),
-                )),
-            )))
+            std::sync::Arc::new(cairn_core_base::services::host_network::HostNetwork::new(
+                Box::new(
+                    cairn_core_base::services::host_network::ScriptedRouteObserver(
+                        std::sync::Mutex::new([evidence].into()),
+                    ),
+                ),
+            ))
         };
         let mut held = orch.clone();
         held.host_network = scripted(RouteEvidence::Unknown("denied".into()));
@@ -403,11 +408,13 @@ mod tests {
     async fn a_fresh_offline_boot_is_confirmed_before_reconciliation_completes() {
         let orch = fixture("host-network-fresh-boot").await;
         let scripted = |evidence: Vec<RouteEvidence>| {
-            std::sync::Arc::new(crate::services::host_network::HostNetwork::new(Box::new(
-                crate::services::host_network::ScriptedRouteObserver(std::sync::Mutex::new(
-                    evidence.into(),
-                )),
-            )))
+            std::sync::Arc::new(cairn_core_base::services::host_network::HostNetwork::new(
+                Box::new(
+                    cairn_core_base::services::host_network::ScriptedRouteObserver(
+                        std::sync::Mutex::new(evidence.into()),
+                    ),
+                ),
+            ))
         };
         let mut offline = orch.clone();
         offline.host_network = scripted(vec![RouteEvidence::NoRoute, RouteEvidence::NoRoute]);

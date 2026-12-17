@@ -36,7 +36,7 @@ use crate::config::project_settings::{
     ApprovedCommandSpec, ApprovedCommandThen, REHEARSE_MAIN,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 use crate::config::project_source::{resolve as resolve_project_config, Revision, CONFIG_REL_PATH};
 use crate::config::project_source_context::ProjectSourceContext;
@@ -58,7 +58,7 @@ pub(crate) async fn landing_policy(
     if project_id.trim().is_empty() {
         return Err(format!("Declared command '{command_name}' is unavailable: the canonical target project's human_base_merge_policy cannot be identified"));
     }
-    let db = crate::execution::routing::routing_db_for_id(&orch.db, project_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     let policy =
@@ -173,7 +173,7 @@ async fn default_tip_in(
     config: &ProjectSourceContext,
 ) -> Result<DefaultTip, String> {
     let project_id = config.project_id.as_str();
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let stored_default = db
@@ -198,9 +198,9 @@ async fn default_tip_in(
         Some(&config.source()),
         stored_default.as_deref(),
     );
-    let store = crate::jj::project_store_dir(&orch.config_dir, &config.checkout);
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let tip = crate::jj::bookmark_commit_checked(&jj, &store, &branch)?
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &config.checkout);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let tip = cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &branch)?
         .ok_or_else(|| format!("the default branch `{branch}` is not in the project's store"))?;
     Ok(DefaultTip { store, branch, tip })
 }
@@ -211,7 +211,7 @@ async fn config_source(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<ProjectSourceContext, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     ProjectSourceContext::load_in(&db, &orch.config_dir, project_id)
@@ -226,7 +226,7 @@ async fn config_source(
 /// pinned HEAD for a workspace-held one.
 fn declaration_at(
     config: &ProjectSourceContext,
-    jj: &crate::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
     commit: &str,
     name: &str,
@@ -276,13 +276,13 @@ pub(crate) fn declaration_digest(spec: &ApprovedCommandSpec) -> Result<String, S
 
 /// The string at top-level `key` of the JSON file `path` at `commit`.
 fn json_key_at(
-    jj: &crate::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
     commit: &str,
     path: &str,
     key: &str,
 ) -> Result<String, String> {
-    let text = crate::jj::text_at_revision(jj, store, commit, path)?
+    let text = cairn_core_base::jj::text_at_revision(jj, store, commit, path)?
         .ok_or_else(|| format!("{path} does not exist at {}", short(commit)))?;
     let value: serde_json::Value = serde_json::from_str(&text)
         .map_err(|error| format!("{path} at {} is not JSON: {error}", short(commit)))?;
@@ -534,13 +534,13 @@ pub(crate) async fn freeze(
     request: &CallbackRequest,
     target: DeclaredCommandTarget,
 ) -> Result<FencedCommandAct, String> {
-    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
     let project_id = crate::runs::branch::resolve_current_for_read(orch, request)
         .await?
         .project_id;
     let config = config_source(orch, &project_id).await?;
     let tip = default_tip_in(orch, &config).await?;
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let spec = declaration_at(&config, &jj, &tip.store, &tip.tip, &target.declared)?;
     let mut resolved = resolve(
         &target.declared,
@@ -709,12 +709,12 @@ pub(crate) fn sealed_message(subject: &str, act_sha: &str, attempt_id: &str) -> 
     format!(
         "{subject}\n\n{}\n{}\n",
         act_trailer(act_sha),
-        crate::jj::request_attempt_trailer(attempt_id)
+        cairn_core_base::jj::request_attempt_trailer(attempt_id)
     )
 }
 
 fn store_git(store: &Path, args: &[&str]) -> Result<std::process::Output, String> {
-    let git_dir = crate::jj::store_git_dir(store)
+    let git_dir = cairn_core_base::jj::store_git_dir(store)
         .ok_or_else(|| format!("resolve the backing repository of {}", store.display()))?;
     crate::env::git()
         .arg(format!("--git-dir={}", git_dir.display()))
@@ -829,7 +829,7 @@ pub(crate) fn sealed_reads_resolved(
     sealed: &str,
     declared: &DeclaredAct,
 ) -> Result<(), String> {
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     for param in &declared.params {
         if let Some(current) = &param.current {
             let now = json_key_at(&jj, store, sealed, &current.path, &current.json_key)?;
@@ -902,7 +902,7 @@ pub(crate) async fn recheck(
             return Ok(Standing::Adopted(commit));
         }
     }
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     digest_unchanged(&config, &jj, &tip, declared)?;
     if declared.lands.is_some() {
         current_unchanged(declared, &|path, key| {
@@ -916,7 +916,7 @@ pub(crate) async fn recheck(
 /// The declaration at `tip` is still the one `declared` bound.
 fn digest_unchanged(
     config: &ProjectSourceContext,
-    jj: &crate::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     tip: &DefaultTip,
     declared: &DeclaredAct,
 ) -> Result<(), String> {
@@ -939,7 +939,7 @@ pub(crate) async fn declaration_unchanged(
 ) -> Result<(), String> {
     let config = config_source(orch, &act.project_id).await?;
     let tip = default_tip_in(orch, &config).await?;
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     digest_unchanged(&config, &jj, &tip, declared)
 }
 
@@ -1527,7 +1527,7 @@ mod tests {
     /// at the tip that moved on since, through the project's real store.
     #[test]
     fn the_snapshot_version_is_read_at_the_given_commit_not_the_tip() {
-        let Some(bin) = crate::jj::tests::jj_bin() else {
+        let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
             return;
         };
         let home = tempfile::tempdir().unwrap();
@@ -1549,9 +1549,9 @@ mod tests {
         let snapshot = commit_version("0.14.0");
         let tip = commit_version("0.14.1");
 
-        let jj = crate::jj::environment(&bin, home.path());
-        let store = crate::jj::project_store_dir(home.path(), repo);
-        crate::jj::ensure_project_store(&jj, &store, repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let store = cairn_core_base::jj::project_store_dir(home.path(), repo);
+        cairn_core_base::jj::ensure_project_store(&jj, &store, repo).unwrap();
 
         assert_eq!(manifest_version_at(&store, &snapshot).unwrap(), "0.14.0");
         assert_eq!(manifest_version_at(&store, &tip).unwrap(), "0.14.1");

@@ -17,7 +17,7 @@
 //!   this host: an execution started or released this boot whose advance this
 //!   process carries, a durable `advance_dag` outbox entry a restart replays,
 //!   or a `running` claim advancement made this boot
-//!   ([`crate::jobs::queries::claim_predates_boot`]) that prepares it.
+//!   ([`cairn_core_base::jobs::queries::claim_predates_boot`]) that prepares it.
 //! - **A run row that still reads live.** On its own this is not liveness: with
 //!   no process behind it, liveness is unknown since that row's last update.
 //!
@@ -29,7 +29,7 @@ use std::sync::{Arc, Mutex, Weak};
 
 use crate::agent_process::process::AgentProcessState as ProcessState;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Whether the provider behind a job's session is alive, as this host can tell.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -160,7 +160,7 @@ pub struct WorkObserver {
 /// A live, non-owning source for projections whose rebuild outlives a request.
 /// It observes afresh on every read without keeping the runner or its caches alive.
 pub(crate) struct WorkObserverSource {
-    db: Weak<crate::db::DbState>,
+    db: Weak<cairn_core_base::db::DbState>,
     processes: Weak<ProcessState>,
     claims: Weak<Mutex<HashMap<String, String>>>,
     boot_at: i64,
@@ -168,7 +168,7 @@ pub(crate) struct WorkObserverSource {
 
 impl WorkObserverSource {
     pub(crate) fn new(
-        db: Weak<crate::db::DbState>,
+        db: Weak<cairn_core_base::db::DbState>,
         processes: Weak<ProcessState>,
         claims: Weak<Mutex<HashMap<String, String>>>,
         boot_at: i64,
@@ -204,7 +204,8 @@ impl WorkObserverSource {
             .local
             .read(|conn| {
                 Box::pin(async move {
-                    let admitted = crate::storage::pending_launch_run_ids_conn(conn).await?;
+                    let admitted =
+                        cairn_core_base::storage::pending_launch_run_ids_conn(conn).await?;
                     let mut rows = conn.query(ADVANCING_EXECUTIONS_SQL, ()).await?;
                     let mut advancing = HashSet::new();
                     while let Some(row) = rows.next().await? {
@@ -256,9 +257,9 @@ impl WorkObserver {
     /// cannot prove a caller dead.
     pub async fn job_conn(
         &self,
-        conn: &crate::storage::TrackedConnection,
+        conn: &cairn_core_base::storage::TrackedConnection,
         job_id: &str,
-    ) -> crate::storage::DbResult<Liveness> {
+    ) -> cairn_core_base::storage::DbResult<Liveness> {
         let mut rows = conn
             .query(
                 "SELECT j.current_session_id, j.status, j.started_at, j.execution_id,
@@ -334,7 +335,7 @@ impl WorkObserver {
     /// - `running`: a claim advancement recorded this boot (`claimed_at` at or
     ///   after the boot) whose launch has not ended without a turn. A claim
     ///   with no recorded time is no evidence of this boot's launch.
-    ///   ([`crate::jobs::queries::claim_predates_boot`] reads the other side of
+    ///   ([`cairn_core_base::jobs::queries::claim_predates_boot`] reads the other side of
     ///   the same line for display, where a missing time reads as preparing.)
     ///
     /// A predecessor host's claim, a failed launch, a pending node behind

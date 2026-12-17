@@ -23,7 +23,7 @@ use cairn_core::internal::execution::check_placement::CheckPlacementOverride;
 use cairn_core::internal::execution::checks::requests::{self, CheckRequestSpec};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_uri::CairnResource;
 use serde::Deserialize;
 
@@ -174,7 +174,7 @@ async fn file(
     let suites = payload.suites().map_err(fail)?;
     let placement = payload.placement().map_err(fail)?;
     let db = orch.db.for_project(project).await;
-    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .map_err(fail)?;
     let subject =
@@ -393,7 +393,7 @@ async fn cancel(
         }
     }
     let db = orch.db.for_project(project).await;
-    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .map_err(fail)?;
     let request_db = requests::request_db(orch, &project_id)

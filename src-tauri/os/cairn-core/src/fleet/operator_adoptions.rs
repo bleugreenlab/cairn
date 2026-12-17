@@ -9,8 +9,8 @@
 //! landing (`recover_lands`) rather than a cell.
 use super::*;
 use crate::operator_requests::fenced_command::{GrantMarker, GrantRecord};
-use crate::storage::RowExt;
 use cairn_common::requests::RequestKind;
+use cairn_core_base::storage::RowExt;
 use cairn_db::storage::requests as store;
 
 #[derive(Default)]
@@ -746,7 +746,7 @@ impl Fleet {
     #[cfg(any(target_os = "macos", test))]
     pub(crate) async fn relaunch_held_acts(
         &self,
-        db: &crate::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
     ) -> Result<Vec<RelaunchHeldAct>, String> {
         self.relaunch_held_acts_on(db, COLOCATED_EXECUTOR_ID).await
     }
@@ -755,7 +755,7 @@ impl Fleet {
     #[cfg(any(target_os = "macos", test))]
     pub(crate) async fn relaunch_held_acts_on(
         &self,
-        db: &crate::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
         executor_id: &str,
     ) -> Result<Vec<RelaunchHeldAct>, String> {
         let admitted = self
@@ -1064,7 +1064,7 @@ pub(crate) fn relaunch_held_acts(
 /// not an empty registry: retry while the existing boot gate stays closed.
 pub(super) async fn preload(
     state: &Arc<Mutex<OperatorAdoptions>>,
-    db: &Arc<crate::storage::LocalDb>,
+    db: &Arc<cairn_core_base::storage::LocalDb>,
 ) {
     loop {
         let loaded = async {
@@ -1079,7 +1079,7 @@ pub(super) async fn preload(
                 "SELECT enrolled_endpoint_id FROM executor_enrollments WHERE device_kind='executor' AND revoked_at IS NOT NULL",
                 (), |row| row.text(0),
             ).await?;
-            Ok::<_, crate::storage::DbError>((attempts, granted, revoked))
+            Ok::<_, cairn_core_base::storage::DbError>((attempts, granted, revoked))
         }.await;
         match loaded {
             Ok((attempts, granted, revoked)) => {

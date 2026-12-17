@@ -4,7 +4,7 @@
 use std::future::Future;
 use std::path::Path;
 
-use crate::jj::StoreObjectLease;
+use cairn_core_base::jj::StoreObjectLease;
 use tokio::sync::{Mutex, MutexGuard};
 
 const PREFIX: &str = "refs/cairn/operator-requests/";
@@ -233,7 +233,7 @@ mod tests {
         git(repo, &["branch", "-D", "filing"]).unwrap();
         git(repo, &["reflog", "expire", "--expire=now", "--all"]).unwrap();
         let reclaim = || {
-            crate::jj::reclaim_unreachable_objects(
+            cairn_core_base::jj::reclaim_unreachable_objects(
                 &repo.join(".git"),
                 SystemTime::now() + Duration::from_secs(60),
                 Duration::ZERO,

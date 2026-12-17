@@ -40,7 +40,7 @@ use crate::backends::codex::pool::{LostAttachment, ServerLossCause};
 use crate::backends::codex::{AttemptGate, Reattached};
 use crate::models::TurnEndReason;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{run_db_blocking, RowExt};
+use cairn_core_base::storage::{run_db_blocking, RowExt};
 
 use super::common::{job_id_for_run, settle_turn_interruption, FailureOwner};
 use super::unanswered_calls::{open_call_names, settle_unanswered_calls, InterruptCause};
@@ -296,7 +296,7 @@ fn settle_interrupted_turn(orch: &Orchestrator, run_id: &str) -> Interrupted {
         let run_id = run_id.to_string();
         let turn_id = turn_id.clone();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
             open_call_names(&db, &run_id, &turn_id)
@@ -370,7 +370,7 @@ fn continue_once(
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.query_opt(

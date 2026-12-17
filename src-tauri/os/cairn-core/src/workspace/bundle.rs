@@ -10,8 +10,8 @@ use std::path::Path;
 /// Preserve desktop-automation opt-in when converting fleet selections. An
 /// offered pack is not installed by the ordinary startup sync.
 pub(crate) fn migrate_desktop_automation(
-    git: &dyn crate::services::GitClient,
-    fs: &dyn crate::services::FileSystem,
+    git: &dyn cairn_core_base::services::GitClient,
+    fs: &dyn cairn_core_base::services::FileSystem,
     config_dir: &Path,
 ) -> Result<Option<Vec<String>>, String> {
     use crate::config::{pack, settings};
@@ -52,8 +52,8 @@ pub mod testing {
 mod tests {
     pub use super::testing::*;
     use super::*;
-    use crate::services::{FileSystem, GitClient, RealFileSystem, RealGitClient};
     use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
+    use cairn_core_base::services::{FileSystem, GitClient, RealFileSystem, RealGitClient};
     const LEGACY_BUNDLE_SYNC_MARKER: &str = ".bundle-sync";
     use std::collections::BTreeMap;
     use std::path::PathBuf;

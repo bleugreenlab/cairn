@@ -1274,7 +1274,7 @@ fn tree_texts(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     if !root.is_dir() {
         return Ok(out);
     }
-    for file in cairn_core::internal::services::guarded_tree_files(root)? {
+    for file in cairn_core_base::services::guarded_tree_files(root)? {
         if pack::is_os_metadata_path(&file.relative_path) {
             continue;
         }

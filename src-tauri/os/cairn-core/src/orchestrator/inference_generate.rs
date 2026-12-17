@@ -32,7 +32,7 @@ use super::Orchestrator;
 use crate::fleet::pools::Pool;
 
 pub mod scope;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The operator's own answers a generated draft's origin records.
 mod answers;
@@ -617,7 +617,7 @@ const COLUMNS: &str = "id, project_id, issue_id, job_id, node_uri, model, pool, 
      profile_revision, profile_surface_digest, profile_verification_id, verification_id, \
      cleanup_pending, profile_confirmed_at";
 
-fn generation_of(row: &cairn_db::turso::Row) -> crate::storage::DbResult<GenerationRow> {
+fn generation_of(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<GenerationRow> {
     Ok(GenerationRow {
         id: row.text(0)?,
         project_id: row.text(1)?,
@@ -716,11 +716,11 @@ pub async fn insert_generation(db: &LocalDb, row: &GenerationRow) -> Result<(), 
 
 /// [`insert_generation`] inside the caller's transaction.
 pub(crate) async fn insert_generation_in(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     row: &GenerationRow,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     let hardware = serde_json::to_string(&row.hardware)
-        .map_err(|error| crate::storage::DbError::Row(error.to_string()))?;
+        .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))?;
     let outcome = row.outcome.as_ref().map(Value::to_string);
     conn.execute(
         &format!(
@@ -1106,7 +1106,7 @@ async fn write_generated_held(
                 ],
             ).await?;
             if changed != 1 {
-                return Err(crate::storage::DbError::Row("generation changed while writing its draft".into()));
+                return Err(cairn_core_base::storage::DbError::Row("generation changed while writing its draft".into()));
             }
             conn.execute(
                 "UPDATE inference_generated_profiles SET active = 0
@@ -1118,7 +1118,7 @@ async fn write_generated_held(
                 (profile_id.as_str(),),
             ).await?;
             let owner = owners.next().await?.map(|row| {
-                Ok::<_, crate::storage::DbError>((row.text(0)?, row.i64(1)? != 0))
+                Ok::<_, cairn_core_base::storage::DbError>((row.text(0)?, row.i64(1)? != 0))
             }).transpose()?;
             drop(owners);
             if let Some((old_generation, active)) = owner.filter(|(owner, _)| owner != &generation_id && !replaces_target) {
@@ -1142,7 +1142,7 @@ async fn write_generated_held(
                 let running = claims.next().await?.is_some();
                 drop(claims);
                 if active || !terminal || present || running {
-                    return Err(crate::storage::DbError::Row("profile belongs to another generation".into()));
+                    return Err(cairn_core_base::storage::DbError::Row("profile belongs to another generation".into()));
                 }
             }
             let owned = conn.execute(
@@ -1157,7 +1157,7 @@ async fn write_generated_held(
                 ],
             ).await?;
             if owned != 1 {
-                return Err(crate::storage::DbError::Row("profile belongs to another generation".into()));
+                return Err(cairn_core_base::storage::DbError::Row("profile belongs to another generation".into()));
             }
             summary::record_rationale_in(conn, &generation_id, revision, rationale.as_deref(), at).await?;
             super::inference::save_rows_in(conn, changes, at, Some(&generation_id)).await
@@ -1683,7 +1683,7 @@ requirements:
 
     #[tokio::test]
     async fn a_replacement_claims_only_its_exact_target_at_the_first_accepted_write() {
-        let db = crate::storage::migrated_test_db("generation-replacement-door").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-replacement-door").await;
         let target = replacement_fixture(&db).await;
         assert_eq!(saved_body(&db).await, target.body);
         let refusal = write_generated(&db, REPLACEMENT_HOME, "new-job", &write("another"))
@@ -1755,7 +1755,7 @@ requirements:
 
     #[tokio::test]
     async fn a_replacement_refuses_edit_and_undo_even_if_bytes_and_clock_match_its_capture() {
-        let db = crate::storage::migrated_test_db("generation-replacement-stale").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-replacement-stale").await;
         let target = replacement_fixture(&db).await;
         let original =
             load_inventory(&db).await.unwrap().profiles[&InferenceProfileId::from("a")].clone();
@@ -1802,7 +1802,8 @@ requirements:
     #[tokio::test]
     async fn a_refused_inventory_write_rolls_back_replacement_ownership_and_can_retry_its_capture()
     {
-        let db = crate::storage::migrated_test_db("generation-replacement-rollback").await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("generation-replacement-rollback").await;
         let target = replacement_fixture(&db).await;
         db.execute(
             "CREATE TRIGGER refuse_replacement BEFORE UPDATE ON inference_profiles
@@ -1840,7 +1841,7 @@ requirements:
     #[tokio::test]
     async fn a_failed_draft_id_refuses_import_but_a_fresh_import_is_startable() {
         use crate::orchestrator::inference_import::{persist, Candidate};
-        let db = crate::storage::migrated_test_db("generation-reserved-import").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-reserved-import").await;
         registered(&db).await;
         insert_generation(&db, &generation("old", "old-job"))
             .await
@@ -1884,7 +1885,7 @@ requirements:
     #[tokio::test]
     async fn a_deleted_generated_id_is_refused_inside_the_inventory_save_transaction() {
         use crate::orchestrator::inference::{delete_profile, diff_rows, save_rows};
-        let db = crate::storage::migrated_test_db("generation-reserved-save").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-reserved-save").await;
         registered(&db).await;
         insert_generation(&db, &generation("old", "old-job"))
             .await
@@ -1909,7 +1910,7 @@ requirements:
 
     #[tokio::test]
     async fn a_removed_profile_id_is_reusable_only_after_its_generation_ends() {
-        let db = crate::storage::migrated_test_db("generation-reuse-cleaned-id").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-reuse-cleaned-id").await;
         registered(&db).await;
         let home = "cairn://p/prj/9/1/wf";
         insert_generation(&db, &generation("old", "old-job"))
@@ -1950,7 +1951,7 @@ requirements:
 
     #[tokio::test]
     async fn editing_and_undoing_a_draft_does_not_restore_its_profile() {
-        let db = crate::storage::migrated_test_db("generation-edit-undo-consent").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-edit-undo-consent").await;
         registered(&db).await;
         insert_generation(&db, &generation("g", "job"))
             .await
@@ -1999,7 +2000,8 @@ requirements:
 
     #[tokio::test]
     async fn legacy_workflows_cannot_submit_candidates_or_count_submissions() {
-        let db = crate::storage::migrated_test_db("generation-legacy-write-refused").await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("generation-legacy-write-refused").await;
         let mut legacy = generation("legacy", "old-workflow");
         legacy.mode = "workflow".into();
         legacy.execution_id = None;
@@ -2021,7 +2023,7 @@ requirements:
 
     #[tokio::test]
     async fn refused_submissions_are_counted_and_never_end_the_generation() {
-        let db = crate::storage::migrated_test_db("generation-refused-counted").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-refused-counted").await;
         insert_generation(&db, &generation("g", "job"))
             .await
             .unwrap();
@@ -2044,7 +2046,7 @@ requirements:
 
     #[tokio::test]
     async fn concurrent_submissions_are_each_counted_once() {
-        let db = crate::storage::migrated_test_db("generation-concurrent-count").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-concurrent-count").await;
         insert_generation(&db, &generation("g", "job"))
             .await
             .unwrap();
@@ -2061,7 +2063,7 @@ requirements:
 
     #[tokio::test]
     async fn a_fourth_and_fifth_accepted_candidate_are_each_a_new_revision() {
-        let db = crate::storage::migrated_test_db("generation-fifth-candidate").await;
+        let db = cairn_core_base::storage::migrated_test_db("generation-fifth-candidate").await;
         registered(&db).await;
         let mut row = generation("g", "job");
         row.mode = "agent".into();
@@ -2104,7 +2106,7 @@ requirements:
 
     #[tokio::test]
     async fn a_generated_write_is_stamped_from_its_caller_and_only_its_agent_writes_one() {
-        let db = crate::storage::migrated_test_db("inference-generate-write").await;
+        let db = cairn_core_base::storage::migrated_test_db("inference-generate-write").await;
         registered(&db).await;
         let refusal = write_generated(&db, "cairn://p/prj/9/1/wf", "j-none", &write("a"))
             .await
@@ -2185,7 +2187,7 @@ requirements:
 
     #[tokio::test]
     async fn a_generated_write_is_refused_with_its_problems_and_never_takes_another_profile() {
-        let db = crate::storage::migrated_test_db("inference-generate-refused").await;
+        let db = cairn_core_base::storage::migrated_test_db("inference-generate-refused").await;
         registered(&db).await;
         insert_generation(&db, &generation("g1", "j-wf"))
             .await
@@ -2230,7 +2232,7 @@ requirements:
 
     #[tokio::test]
     async fn a_generated_draft_reaches_no_host_device_and_checks_out_no_source() {
-        let db = crate::storage::migrated_test_db("inference-generate-host").await;
+        let db = cairn_core_base::storage::migrated_test_db("inference-generate-host").await;
         registered(&db).await;
         insert_generation(&db, &generation("g1", "j-wf"))
             .await

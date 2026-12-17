@@ -40,9 +40,9 @@ use serde_json::{json, Value};
 use crate::orchestrator::Orchestrator;
 use crate::runs::branch::{commit_revision, not_reachable_on_main};
 use crate::security::Sanitizer;
-use crate::storage::RowExt;
 use crate::threads::headlines;
 use cairn_common::adjustment::Adjustment;
+use cairn_core_base::storage::RowExt;
 pub use operator_origin::{InvokeAuthority, OperatorOrigin};
 use registry::{ActorFacts, ConsumerReport, RequestConsumer};
 
@@ -343,7 +343,7 @@ async fn operator_filing_origin(
     operator: &OperatorOrigin,
     issue_id: &str,
 ) -> Result<Origin, String> {
-    let db = crate::execution::routing::routing_db_for_id(&orch.db, issue_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, issue_id)
         .await
         .map_err(|error| error.to_string())?;
     let issue_id = issue_id.to_string();
@@ -379,7 +379,7 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
     if request.row_write_origin().is_some() {
         return Err("Operator requests must be filed by an authenticated issue or thread run, not a page or service".into());
     }
-    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
     let parsed = parse_uri(&agent.home);
     let service_home = match parsed.as_ref().and_then(cairn_uri::thread_home_path) {
         Some((_, _, path)) => path.first().is_some_and(|part| part == "services"),
@@ -388,7 +388,7 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
     if service_home {
         return Err("Services cannot file operator requests as a thread".into());
     }
-    let (ctx, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
     if matches!(ctx.agent_config_id.as_deref(), Some("service" | "action")) {
         return Err("Services cannot file operator requests as a thread".into());
     }
@@ -404,9 +404,9 @@ async fn origin(orch: &Orchestrator, request: &CallbackRequest) -> Result<Origin
                 return Ok((uri, owner, None));
             }
             let thread = lineage::owning_thread_conn(conn, &job_id).await?
-                .ok_or_else(|| crate::storage::DbError::Row("Only an authenticated issue or thread run can file an operator request".into()))?;
+                .ok_or_else(|| cairn_core_base::storage::DbError::Row("Only an authenticated issue or thread run can file an operator request".into()))?;
             let (project, home) = lineage::home_for_thread_conn(conn, &thread.thread_id).await?
-                .ok_or_else(|| crate::storage::DbError::Row("Request thread is unavailable".into()))?;
+                .ok_or_else(|| cairn_core_base::storage::DbError::Row("Request thread is unavailable".into()))?;
             let uri = cairn_uri::build_thread_uri(&project, &home);
             Ok((uri.clone(), uri, Some(thread.thread_id)))
         })
@@ -1000,7 +1000,7 @@ pub struct WithdrawalResult {
 }
 
 async fn issue_parent(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project: &str,
     number: i32,
 ) -> Result<Option<(String, String)>, String> {

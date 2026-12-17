@@ -337,8 +337,8 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("services/probe/service.yaml"), manifest).unwrap();
         cairn_packs::sync_one_pack(
-            &crate::services::RealGitClient,
-            &crate::services::RealFileSystem,
+            &cairn_core_base::services::RealGitClient,
+            &cairn_core_base::services::RealFileSystem,
             &resources,
             &home,
             "kit",
@@ -378,15 +378,16 @@ mod tests {
         let (home, resources) = installed_pack(dir.path(), AXON);
         let mut lock = cairn_packs::lock::read_lock(&home, "kit").unwrap();
         lock.items.retain(|item| item.kind != PackItemKind::Service);
-        cairn_packs::lock::write_lock(&crate::services::RealFileSystem, &home, &lock).unwrap();
+        cairn_packs::lock::write_lock(&cairn_core_base::services::RealFileSystem, &home, &lock)
+            .unwrap();
 
         let declared = declared_machine_service(&home, &key()).expect("declared from the bundle");
         assert!(declared.refusal.is_none());
         assert!(declared.package.is_ok());
 
         cairn_packs::sync_one_pack(
-            &crate::services::RealGitClient,
-            &crate::services::RealFileSystem,
+            &cairn_core_base::services::RealGitClient,
+            &cairn_core_base::services::RealFileSystem,
             &resources,
             &home,
             "kit",
@@ -409,7 +410,8 @@ mod tests {
         let (home, _) = installed_pack(dir.path(), AXON);
         let mut lock = cairn_packs::lock::read_lock(&home, "kit").unwrap();
         lock.source = cairn_packs::PackSource::local("elsewhere".to_string());
-        cairn_packs::lock::write_lock(&crate::services::RealFileSystem, &home, &lock).unwrap();
+        cairn_packs::lock::write_lock(&cairn_core_base::services::RealFileSystem, &home, &lock)
+            .unwrap();
         assert!(declared_machine_service(&home, &key()).is_none());
     }
 
@@ -428,8 +430,8 @@ mod tests {
         )
         .unwrap();
         cairn_packs::sync_one_pack(
-            &crate::services::RealGitClient,
-            &crate::services::RealFileSystem,
+            &cairn_core_base::services::RealGitClient,
+            &cairn_core_base::services::RealFileSystem,
             &resources,
             &home,
             "kit",

@@ -11,14 +11,14 @@
 //! folded.
 
 use super::*;
-use crate::db::DbState;
-use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
 use crate::runs::branch::BranchResolution;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::SearchIndex;
 use cairn_common::executor_protocol::{
     CellExecutionMeta, ExecutorMessage, ProcessBatchItemOutcome, TrackedModificationEvidence,
 };
+use cairn_core_base::db::DbState;
+use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::SearchIndex;
 use std::path::PathBuf;
 use std::time::Duration;
 use tokio::sync::mpsc;
@@ -497,7 +497,7 @@ async fn observations(db: &LocalDb) -> BTreeMap<String, (Vec<String>, String)> {
                 entry.0.push(row.text(1)?);
                 entry.1 = row.text(2)?;
             }
-            Ok::<_, crate::storage::DbError>(found)
+            Ok::<_, cairn_core_base::storage::DbError>(found)
         })
     })
     .await
@@ -543,10 +543,10 @@ async fn project(bin: &str, job: &str, contract: &str) -> Project {
 
     let config_dir = home.path().to_path_buf();
     let coordinates = {
-        let jj = crate::jj::environment(bin, &config_dir);
+        let jj = cairn_core_base::jj::environment(bin, &config_dir);
         let (config_dir, repo) = (config_dir.clone(), repo.clone());
         tokio::task::spawn_blocking(move || {
-            crate::jj::coordinate_repository(&jj, &config_dir, &repo)
+            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &repo)
         })
         .await
         .unwrap()

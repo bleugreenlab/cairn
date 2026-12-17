@@ -370,8 +370,7 @@ pub(crate) async fn authorize_sign_in(
     authority: &AuthorityRequest,
 ) -> Result<SignInInitiator, String> {
     let event_id = authorize_account_change(orch, request, authority).await?;
-    let agent =
-        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
     let (principal, appearance) = agent.appearance(orch.services.clock.now())?;
     SignInInitiator::attributed(principal, appearance, event_id)
 }

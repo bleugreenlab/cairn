@@ -3,7 +3,7 @@
 use super::Orchestrator;
 use crate::messages::delivery::{delivery_refusal, system_direct_once_push_key};
 use crate::messages::queued::DeliveryUrgency;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::RowExt;
 use cairn_db::turso::params;
 
@@ -341,7 +341,7 @@ pub async fn begin(db: &LocalDb, project_id: &str, branch: &str) -> Result<i64, 
                      ON CONFLICT(project_id,branch) DO UPDATE SET sequence=sequence+1 RETURNING sequence",
                     params![project, branch],
                 ).await?;
-                rows.next().await?.ok_or_else(|| crate::storage::DbError::Row("missing observation ticket".into()))?.i64(0)
+                rows.next().await?.ok_or_else(|| cairn_core_base::storage::DbError::Row("missing observation ticket".into()))?.i64(0)
             })
         }
     }).await.map_err(|e| e.to_string())
@@ -352,7 +352,7 @@ async fn claim(
     project_id: &str,
     branch: &str,
     ticket: i64,
-) -> crate::storage::DbResult<bool> {
+) -> cairn_core_base::storage::DbResult<bool> {
     Ok(conn.execute(
         "UPDATE branch_conflict_clock SET applied=?3 WHERE project_id=?1 AND branch=?2 AND applied<=?3",
         params![project_id, branch, ticket],
@@ -502,7 +502,7 @@ async fn close_episode_conn(
     project: &str,
     branch: &str,
     clean_pair: Option<(&str, &str)>,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     let (source, base) = clean_pair
         .map(|(source, base)| (Some(source), Some(base)))
         .unwrap_or_default();

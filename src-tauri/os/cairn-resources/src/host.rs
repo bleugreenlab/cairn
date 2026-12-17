@@ -21,7 +21,7 @@ use cairn_core::internal::resource_support::values::{
     ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceTargetHash,
     SeedPolicy, ThreadSeed,
 };
-use cairn_core::internal::storage::{AdHocRead, DbResult, LocalDb};
+use cairn_core_base::storage::{AdHocRead, DbResult, LocalDb};
 
 /// The resource surface as the engine reaches it in production.
 pub struct ResourcesHost;

@@ -67,10 +67,8 @@ async fn actor(
         );
     }
     let run_id = run_id.unwrap();
-    let agent =
-        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
-    let (run, _) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
+    let (run, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
     if run.project_key != target.project_key {
         return Err(format!(
             "a service is acted on from its own project; this run belongs to {}",
@@ -104,12 +102,9 @@ async fn require_owner(
     else {
         return Ok(());
     };
-    let db = cairn_core::internal::execution::routing::owning_db_for_project(
-        &orch.db,
-        &target.project_id,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &target.project_id)
+        .await
+        .map_err(|error| error.to_string())?;
     if thread_store::is_owners_job(&db, thread_id, job_id).await? {
         Ok(())
     } else {
@@ -123,7 +118,7 @@ async fn require_owner(
 
 fn report_value(value: &serde_json::Value, orch: &Orchestrator) -> String {
     // A service's answer is untrusted output that becomes model-visible here.
-    let policy = cairn_core::security::redaction_policy(&orch.config_dir);
+    let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
     let mut value = value.clone();
     cairn_core::security::Sanitizer::structural(&policy).json(&mut value);
     let mut text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string());
@@ -375,12 +370,9 @@ pub(super) async fn dispatch(
             let writer = thread_store::ServiceWriter {
                 job_id: actor.job_id.clone().unwrap_or_default(),
             };
-            let db = cairn_core::internal::execution::routing::owning_db_for_project(
-                &orch.db,
-                &target.project_id,
-            )
-            .await
-            .map_err(|error| build_failure(index, item, error.to_string()))?;
+            let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &target.project_id)
+                .await
+                .map_err(|error| build_failure(index, item, error.to_string()))?;
             let written = thread_store::write(
                 &db,
                 &target.project_id,

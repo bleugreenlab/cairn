@@ -38,21 +38,16 @@ pub(crate) async fn finish_late(
     }
     // Copied once, under the snapshot's own lock, before any await.
     let snapshot = delivery.snapshot();
-    let (run, db) = match cairn_core::internal::callback::run_context::lookup_run_routed(
-        &orch.db, request,
-    )
-    .await
-    {
+    let (run, db) = match cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await {
         Ok(found) => found,
         Err(error) => {
             log::warn!("a write outlived its answer but its run could not be read, so no notice was queued: {error}");
             return;
         }
     };
-    let home =
-        cairn_core::internal::callback::run_context::lookup_home_uri_by_run_id(&db, &run.run_id)
-            .await
-            .ok();
+    let home = cairn_core_base::run_context::lookup_home_uri_by_run_id(&db, &run.run_id)
+        .await
+        .ok();
     let address = outcome_address(request, &snapshot, home.as_deref());
     let call_key = address
         .as_ref()
@@ -285,7 +280,7 @@ mod late_notice_tests {
     use cairn_core::internal::callback::delivery::DropAction;
     use cairn_core::internal::callback::dispatch_types::DispatchOutput;
     use cairn_core::internal::security::{Crossing, ObservedSafe};
-    use cairn_core::internal::storage::{LocalDb, RowExt};
+    use cairn_core_base::storage::{LocalDb, RowExt};
 
     const NODE: &str = "cairn://p/prj/2/1/builder";
     const REPORT: &str = r#"{"applied":[{"index":0,"target":"cairn:~/todos","mode":"append","kind":"resource","summary":"todo late-marker"}]}"#;
@@ -293,7 +288,7 @@ mod late_notice_tests {
     /// A builder job on issue 2 with one run, and the settled ledger row of
     /// its write `toolu_late`, aliased `cb-late`.
     async fn orch() -> (Orchestrator, tempfile::TempDir) {
-        let db = cairn_core::internal::storage::migrated_test_db("write-late-notice.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("write-late-notice.db").await;
         for sql in [
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)".to_string(),
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)".to_string(),
@@ -307,16 +302,15 @@ mod late_notice_tests {
         }
         let dir = tempfile::tempdir().unwrap();
         let index = std::sync::Arc::new(
-            cairn_core::internal::storage::SearchIndex::open_or_create(dir.path().join("idx"))
-                .unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(dir.path().join("idx")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            std::sync::Arc::new(cairn_core::internal::db::DbState::new(
+            std::sync::Arc::new(cairn_core_base::db::DbState::new(
                 std::sync::Arc::new(db),
                 index,
             )),
             std::sync::Arc::new(
-                cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
+                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
             ),
             dir.path().to_path_buf(),
             cairn_core::surface_testing::surface_ports(),

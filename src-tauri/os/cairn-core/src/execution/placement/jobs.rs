@@ -7,10 +7,8 @@ use super::{
 };
 use crate::deadline::Deadline;
 use crate::execution::queue::{self, PlacementSnapshot};
-use crate::{
-    orchestrator::{DecisionAccounting, Orchestrator},
-    storage::{LocalDb, RowExt},
-};
+use crate::orchestrator::{DecisionAccounting, Orchestrator};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -1004,7 +1002,7 @@ mod tests {
             "{owner_plan}"
         );
         assert!(
-            !owner_plan.contains("SCAN ") && !crate::storage::plan_has_sort(&owner_plan),
+            !owner_plan.contains("SCAN ") && !cairn_core_base::storage::plan_has_sort(&owner_plan),
             "{owner_plan}"
         );
         db.execute("INSERT INTO run_queue(execution_id,issue_id,rank,added_at,owner_key) VALUES('ghost','ghost',1,1,?1)",
@@ -1059,7 +1057,7 @@ mod tests {
             "{seek}"
         );
         assert!(
-            !seek.contains("SCAN ") && !crate::storage::plan_has_sort(&seek),
+            !seek.contains("SCAN ") && !cairn_core_base::storage::plan_has_sort(&seek),
             "{seek}"
         );
         // Returning membership can request the same unapplied version again,
@@ -1106,12 +1104,12 @@ mod tests {
             "{cache_plan}"
         );
         assert!(
-            !cache_plan.contains("SCAN ") && !crate::storage::plan_has_sort(&cache_plan),
+            !cache_plan.contains("SCAN ") && !cairn_core_base::storage::plan_has_sort(&cache_plan),
             "{cache_plan}"
         );
         assert!(plan.contains("idx_queue_placements_job"), "{plan}");
         assert!(
-            !plan.contains("SCAN ") && !crate::storage::plan_has_sort(&plan),
+            !plan.contains("SCAN ") && !cairn_core_base::storage::plan_has_sort(&plan),
             "{plan}"
         );
     }

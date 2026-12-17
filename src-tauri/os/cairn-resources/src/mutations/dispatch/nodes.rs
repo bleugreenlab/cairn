@@ -138,9 +138,10 @@ pub(super) async fn dispatch(
                         // the pending successor, cascade-stop children, and recompute
                         // to a steerable state. A genuinely terminal job has nothing
                         // to stop.
-                        let job = cairn_core::jobs::queries::get_job(&orch.db.local, &owner_id)
-                            .await
-                            .map_err(|error| build_failure(index, item, error.to_string()))?;
+                        let job =
+                            cairn_core_base::jobs::queries::get_job(&orch.db.local, &owner_id)
+                                .await
+                                .map_err(|error| build_failure(index, item, error.to_string()))?;
                         if job.status.is_terminal() {
                             format!("node {node_id} has no active run to stop")
                         } else if dry_run {

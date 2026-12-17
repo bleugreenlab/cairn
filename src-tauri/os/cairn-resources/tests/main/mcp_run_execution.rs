@@ -8,11 +8,11 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::TestServicesBuilder;
-use cairn_core::internal::services::RealProcessSpawner;
-use cairn_core::internal::storage::{LocalDb, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::services::RealProcessSpawner;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use cairn_mcp::handlers::run::handle_run;
 use serde_json::{json, Value};
@@ -564,7 +564,7 @@ async fn repl_answers_when_a_registered_secret_begins_with_a_newline() {
 #[tokio::test]
 async fn repl_typescript_rejects_deps() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
-    use cairn_core::internal::callback::run_context::RunContext;
+    use cairn_core_base::run_context::RunContext;
     use cairn_mcp::repl;
 
     let run_id = "run-repl-ts-deps";
@@ -606,9 +606,9 @@ async fn repl_typescript_rejects_deps() {
 // test can assert on the `repl-exchange` / `repl-state` events the funnel emits.
 async fn setup_with_emitter(
     run_id: &str,
-    emitter: Arc<cairn_core::internal::services::testing::CapturingEmitter>,
+    emitter: Arc<cairn_core_base::services::testing::CapturingEmitter>,
 ) -> (TempDir, Arc<LocalDb>, Orchestrator, String) {
-    use cairn_core::internal::services::Services;
+    use cairn_core_base::services::Services;
 
     let (temp, db) = common::migrated_db().await;
     let project_repo = temp.path().join("project");
@@ -659,7 +659,7 @@ async fn setup_with_emitter(
 async fn repl_funnel_records_history_and_emits_events() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
     use cairn_core::internal::execution::repl::{ReplExchangeStatus, ReplOrigin};
-    use cairn_core::internal::services::testing::CapturingEmitter;
+    use cairn_core_base::services::testing::CapturingEmitter;
     use cairn_mcp::repl;
     use cairn_mcp::repl::send::send_recorded;
     use cairn_mcp::repl_host;
@@ -779,7 +779,7 @@ async fn repl_funnel_records_history_and_emits_events() {
 /// A settled exchange row for the durable-lifecycle tests, written the way the
 /// send funnel writes one: inserted pending, then updated in place.
 async fn seed_exchange(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     repl_id: &str,
     generation: i64,
     seq: u64,
@@ -1373,7 +1373,7 @@ async fn repl_registry_guards_close_recreate_during_inflight() {
 async fn repl_funnel_dead_session_unregisters_and_emits_exited() {
     use cairn_core::internal::callback::repl_lang::ReplLang;
     use cairn_core::internal::execution::repl::{ReplExchangeStatus, ReplOrigin};
-    use cairn_core::internal::services::testing::CapturingEmitter;
+    use cairn_core_base::services::testing::CapturingEmitter;
     use cairn_mcp::repl;
     use cairn_mcp::repl::send::send_recorded;
 
@@ -1472,8 +1472,8 @@ mod callback_surface {
     use crate::mcp_run_execution_fixtures::*;
     use cairn_core::internal::agent_process::process::RunHandle;
     use cairn_core::internal::orchestrator::Orchestrator;
-    use cairn_core::internal::storage::{LocalDb, RowExt};
     use cairn_core::models::Fence;
+    use cairn_core_base::storage::{LocalDb, RowExt};
     use cairn_db::turso::params;
     use cairn_mcp::handlers::run::handle_run;
     use serde_json::json;
@@ -1729,9 +1729,9 @@ mod callback_surface {
             .await
             .unwrap()
             .unwrap();
-        let scope = cairn_core::attachments::AttachmentScope::new(&project_id, "RHG");
+        let scope = cairn_core_base::attachments::AttachmentScope::new(&project_id, "RHG");
         let data = base64::engine::general_purpose::STANDARD.encode(b"\x89PNG\r\n\x1a\nfixture");
-        let image = cairn_core::attachments::store_image_base64(&db, &scope, &data)
+        let image = cairn_core_base::attachments::store_image_base64(&db, &scope, &data)
             .await
             .unwrap();
         let code = r#"
@@ -2373,7 +2373,7 @@ mod callback_surface {
     }
 
     fn point_thread_store_at_fixture(db: &LocalDb, thread_id: &str) {
-        cairn_core::threads::db_store::use_test_path(
+        cairn_core_base::threads::store::use_test_path(
             thread_id,
             db.path()
                 .parent()

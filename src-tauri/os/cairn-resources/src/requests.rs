@@ -907,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn stored_collection_and_member_read_keep_filters_and_raw_facts() {
         use cairn_db::storage::requests::{file_request, refresh_facts, NormalizedRequest};
-        let db = cairn_core::internal::storage::migrated_test_db("compact-requests.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("compact-requests.db").await;
         let orch = crate::test_support::test_orchestrator(db);
         let fixture = profile_request();
         let profile = "(version 1)\n(deny file-write* (subpath \"/private/profile-canary\"))\n";

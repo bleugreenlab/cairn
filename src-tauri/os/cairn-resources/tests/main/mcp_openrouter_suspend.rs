@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use crate::common::orchestrator;
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_mcp::handlers::write::handle_write;
 use cairn_models::turn::SuspendKind;

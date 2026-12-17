@@ -13,11 +13,12 @@ use super::{
 use crate::{
     deadline::Deadline,
     embeddings::{self, Corpus, VectorKey},
-    execution::{queue, routing},
+    execution::queue,
     models::decision::{DecisionAnswer, DecisionOption, DecisionQuestion, OptionProbability},
     orchestrator::{DecisionAccounting, DecisionBudget, Orchestrator},
-    storage::{LocalDb, RowExt},
 };
+use cairn_core_base::routing;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -834,7 +835,7 @@ async fn remember(
                 },
             );
             cairn_common::task::to_completion(async move {
-                crate::issues::comments::create(&db, clock.as_ref(), comment).await
+                cairn_core_base::issues::comments::create(&db, clock.as_ref(), comment).await
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -1377,7 +1378,7 @@ mod tests {
                 "{plan}"
             );
             assert!(
-                !plan.contains("SCAN ") && !crate::storage::plan_has_sort(&plan),
+                !plan.contains("SCAN ") && !cairn_core_base::storage::plan_has_sort(&plan),
                 "{plan}"
             );
         }
@@ -1781,7 +1782,7 @@ mod tests {
         .unwrap();
         let mut timed = orch.clone();
         let clock_now = Arc::new(std::sync::atomic::AtomicI64::new(now));
-        let mut clock = crate::services::testing::MockClock::new();
+        let mut clock = cairn_core_base::services::testing::MockClock::new();
         let n = clock_now.clone();
         clock.expect_now().returning(move || n.load(SeqCst));
         let n = clock_now.clone();

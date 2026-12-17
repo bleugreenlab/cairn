@@ -4,7 +4,7 @@
 
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{run_db_blocking, DbError};
+use cairn_core_base::storage::{run_db_blocking, DbError};
 
 fn transition_error(
     entity: &'static str,
@@ -70,7 +70,7 @@ pub(super) fn settle_turn_outcome(
     let change = run_db_blocking({
         let dbs = orch.db.clone();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_turn(&dbs, &turn_id)
+            let db = cairn_core_base::routing::owning_db_for_turn(&dbs, &turn_id)
                 .await
                 .map_err(|e| e.to_string())?;
             db.write(|conn| {
@@ -86,7 +86,7 @@ pub(super) fn settle_turn_outcome(
                             (turn_id.as_str(),),
                         )
                         .await?;
-                    let current_str = crate::storage::next_text(&mut rows, 0).await?;
+                    let current_str = cairn_core_base::storage::next_text(&mut rows, 0).await?;
                     let Some(current_str) = current_str else {
                         return Err(db_internal(transition_error(
                             "turn",
@@ -210,7 +210,7 @@ pub(super) fn settle_turn_interruption(
     let change = run_db_blocking({
         let dbs = orch.db.clone();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_turn(&dbs, &turn_id)
+            let db = cairn_core_base::routing::owning_db_for_turn(&dbs, &turn_id)
                 .await
                 .map_err(|e| e.to_string())?;
             db.write(|conn| {
@@ -225,7 +225,7 @@ pub(super) fn settle_turn_interruption(
                             (turn_id.as_str(),),
                         )
                         .await?;
-                    let current_str = crate::storage::next_text(&mut rows, 0).await?;
+                    let current_str = cairn_core_base::storage::next_text(&mut rows, 0).await?;
                     let Some(current_str) = current_str else {
                         return Err(db_internal(transition_error(
                             "turn",
@@ -323,7 +323,7 @@ pub(super) fn transition_owned_run(
     let dbs = orch.db.clone();
     let emitter = orch.services.emitter.clone();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
             .await
             .map_err(|e| e.to_string())?;
         crate::transitions::transition_run(&db, &run_id, to, &*emitter)
@@ -342,7 +342,7 @@ pub(crate) fn set_exit_reason(
     run_db_blocking({
         let dbs = orch.db.clone();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             db.write(|conn| {
@@ -388,15 +388,17 @@ pub(super) fn blocking_text_lookup(
     let dbs = orch.db.clone();
     let key = key.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::routing_db_for_id(&dbs, &key)
+        let db = cairn_core_base::routing::routing_db_for_id(&dbs, &key)
             .await
             .map_err(|e| e.to_string())?;
         db.read(move |conn| {
             Box::pin(async move {
                 let mut rows = conn.query(query, (key.as_str(),)).await?;
                 match column {
-                    TextColumn::Required => crate::storage::next_text(&mut rows, 0).await,
-                    TextColumn::Optional => crate::storage::next_opt_text(&mut rows, 0).await,
+                    TextColumn::Required => cairn_core_base::storage::next_text(&mut rows, 0).await,
+                    TextColumn::Optional => {
+                        cairn_core_base::storage::next_opt_text(&mut rows, 0).await
+                    }
                 }
             })
         })

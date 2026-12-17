@@ -28,9 +28,9 @@ use super::fenced_command_acceptance::{accept_as, act, device_owner, filed_with}
 use super::*;
 use crate::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
 use crate::issues::status::{resolve_terminal, StopFailure};
-use crate::jj::tests::{git, git_stdout, init_project};
 use crate::node_scratch::owner::{self, ScratchOwner};
 use crate::transitions::Resolution;
+use cairn_core_base::jj::tests::{git, git_stdout, init_project};
 use fenced_command::consumer::ScratchRefusal;
 
 const NODE: &str = "cairn://p/project/1/1/builder";
@@ -288,7 +288,7 @@ impl Queued {
         })
         .await
         .unwrap();
-        crate::jj::reclaim_unreachable_objects(
+        cairn_core_base::jj::reclaim_unreachable_objects(
             &self.repo.join(".git"),
             SystemTime::now() + Duration::from_secs(60),
             Duration::ZERO,

@@ -46,7 +46,7 @@ use std::sync::Arc;
 use cairn_core::internal::orchestrator::base_advance::preparation::PreparedBranch;
 use cairn_core::internal::orchestrator::landing::bind;
 use cairn_core::internal::orchestrator::{BranchReservation, JjStoreGuard, Orchestrator};
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 use super::default_landing::{
     admit_landing_writers, advance_landing_bookmarks, coordinate_moved, judge_origin_target,
@@ -113,14 +113,13 @@ pub(super) async fn land_on_integration(
         // Maintenance reclaims nothing this attempt reads, validates or
         // publishes until it settles. It does not outlive the process: the
         // landing pin is what recovery keeps after an unknown outcome.
-        let _objects = cairn_core::internal::jj::StoreObjectLease::for_store(&store.path).map_err(
-            |error| {
+        let _objects =
+            cairn_core_base::jj::StoreObjectLease::for_store(&store.path).map_err(|error| {
                 format!(
                 "Refusing to merge `{source}` into `{target}`: the store's Git repository could \
                  not be resolved ({error}). Nothing changed."
             )
-            },
-        )?;
+            })?;
         let prospect = {
             let wait = super::merge_metrics::time(super::merge_metrics::Phase::LockWait);
             let guard = orch
@@ -244,18 +243,18 @@ async fn origin_integration(
     }
     let taken = judge_origin_target(orch, store, merge_context, reservation).await?;
     match taken.judged {
-        cairn_core::internal::jj::OriginFastForward::Current { .. }
-        | cairn_core::internal::jj::OriginFastForward::Advanced { .. }
-        | cairn_core::internal::jj::OriginFastForward::Settled { .. } => Ok(OriginIntegration {
+        cairn_core_base::jj::OriginFastForward::Current { .. }
+        | cairn_core_base::jj::OriginFastForward::Advanced { .. }
+        | cairn_core_base::jj::OriginFastForward::Settled { .. } => Ok(OriginIntegration {
             origin: taken.origin,
             rewrites: false,
         }),
-        cairn_core::internal::jj::OriginFastForward::Superseded { .. }
-        | cairn_core::internal::jj::OriginFastForward::Diverged { .. } => Ok(OriginIntegration {
+        cairn_core_base::jj::OriginFastForward::Superseded { .. }
+        | cairn_core_base::jj::OriginFastForward::Diverged { .. } => Ok(OriginIntegration {
             origin: taken.origin,
             rewrites: true,
         }),
-        cairn_core::internal::jj::OriginFastForward::NoBookmark => Err(origin_target_refusal(
+        cairn_core_base::jj::OriginFastForward::NoBookmark => Err(origin_target_refusal(
             merge_context,
             format!("the store has no `{target}`"),
         )),
@@ -276,7 +275,7 @@ async fn rewrite_evidence(
     orch: &Orchestrator,
     store: &Store,
     merge_context: &LandingSubject,
-) -> Result<Vec<cairn_core::internal::jj::AcceptedAdvanceDrops>, String> {
+) -> Result<Vec<cairn_core_base::jj::AcceptedAdvanceDrops>, String> {
     let (project, target) = (
         merge_context.project_id.as_str(),
         merge_context.target_branch.as_str(),
@@ -288,7 +287,7 @@ async fn rewrite_evidence(
              never rewritten"
         )));
     }
-    let db = cairn_core::execution::routing::owning_db_for_project(&orch.db, project)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project)
         .await
         .map_err(|error| refuse(format!("the project's database is unavailable: {error}")))?;
     if cairn_core::internal::orchestrator::base_advance::preparation::live_branch_owner(
@@ -315,7 +314,7 @@ async fn rewrite_evidence(
     Ok(claims
         .into_iter()
         .map(
-            |(head_after, dropped_commit_ids)| cairn_core::internal::jj::AcceptedAdvanceDrops {
+            |(head_after, dropped_commit_ids)| cairn_core_base::jj::AcceptedAdvanceDrops {
                 head_after,
                 dropped_commit_ids,
             },
@@ -333,12 +332,9 @@ fn fast_forward_prospect(
     prepared: &PreparedBranch,
 ) -> Result<ProspectiveMerge, String> {
     let (head, base) = (prepared.head_after.as_str(), prepared.base_commit.as_str());
-    let descends = cairn_core::internal::jj::revset_commit(
-        &store.jj,
-        &store.path,
-        &format!("{base} & ::{head}"),
-    )
-    .is_some();
+    let descends =
+        cairn_core_base::jj::revset_commit(&store.jj, &store.path, &format!("{base} & ::{head}"))
+            .is_some();
     if !descends {
         return Err(format!(
             "Refusing to merge `{}`: its prepared head {head} does not descend from `{}` at \
@@ -364,13 +360,9 @@ fn fast_forward_prospect(
         target_tip: base.to_string(),
         commit_id: head.to_string(),
         operation: cairn_vcs::operation_indexing(&store.path, &[head, base])?,
-        tree_hash: cairn_core::internal::jj::sealed_tree_hash_via_git(
-            &store.jj,
-            &store.path,
-            head,
-        )?,
-        tree_entries: cairn_core::internal::jj::tree_entries(&store.jj, &store.path, head)?,
-        changed_files: cairn_core::internal::jj::parse_git_diff(&patch),
+        tree_hash: cairn_core_base::jj::sealed_tree_hash_via_git(&store.jj, &store.path, head)?,
+        tree_entries: cairn_core_base::jj::tree_entries(&store.jj, &store.path, head)?,
+        changed_files: cairn_core_base::jj::parse_git_diff(&patch),
     })
 }
 
@@ -492,12 +484,10 @@ async fn land_if_unchanged(
     let Some(origin_target) = origin_target else {
         // The store is the only copy: the integration branch moves to the
         // prepared head, and only from the prepared target.
-        let db = cairn_core::execution::routing::owning_db_for_project(
-            &orch.db,
-            &merge_context.project_id,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let db =
+            cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+                .await
+                .map_err(|error| error.to_string())?;
         let published = super::landing_record::begin_landing_publication(
             &db,
             journal,
@@ -539,7 +529,7 @@ async fn land_if_unchanged(
     // lease: the landing replaces exactly that, and refuses if anyone pushed
     // to the pull request head since.
     let source_origin = guard.blocking_phase("read the recorded source on origin", || {
-        cairn_core::internal::jj::revset_commit_checked(
+        cairn_core_base::jj::revset_commit_checked(
             &store.jj,
             &store.path,
             &format!("remote_bookmarks(exact:{source:?}, remote=exact:\"origin\")"),

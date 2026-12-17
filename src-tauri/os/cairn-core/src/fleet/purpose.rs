@@ -87,7 +87,7 @@ use super::{
     Fleet, FleetConfig, FleetSnapshot, PlacementStop, PURPOSE_OWES_DEATH,
     RETIREMENT_CONFIRMATION_BUDGET,
 };
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The question a dispatched work item answers.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -1420,7 +1420,7 @@ impl Fleet {
     /// equally an account from after the granting process stopped. A failed read is reported
     /// and admission proceeds, because blocking every attestation forever on an
     /// unreadable table would be worse than the overlap it might permit.
-    pub(crate) fn attach_purpose_debt_journal(&self, db: Arc<crate::storage::LocalDb>) {
+    pub(crate) fn attach_purpose_debt_journal(&self, db: Arc<cairn_core_base::storage::LocalDb>) {
         let (sender, mut changes) = mpsc::unbounded_channel();
         self.purposes.lock().unwrap().attach_journal(sender);
         self.purpose_debts_loaded.0.send_replace(false);
@@ -2744,7 +2744,7 @@ mod tests {
     /// rows, with their causes and confirmations intact.
     #[tokio::test]
     async fn the_journal_round_trips_through_the_database() {
-        let db = crate::storage::migrated_test_db("purpose_debt_journal.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("purpose_debt_journal.db").await;
         let (mut registry, mut journal) = journaled();
         registry.admit(key(), request("settled"), 10);
         registry.dispatched(&request("settled"), "machine-a", 1, 11);

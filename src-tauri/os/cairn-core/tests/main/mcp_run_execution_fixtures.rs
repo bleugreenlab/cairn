@@ -13,15 +13,15 @@ use std::time::{Duration, Instant};
 
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::TestServicesBuilder;
-use cairn_core::internal::services::RealProcessSpawner;
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeSnapshot, RecipeTrigger, TriggerContext,
     TriggerType,
 };
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::services::RealProcessSpawner;
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use serde_json::{json, Value};
 use tempfile::TempDir;
@@ -336,11 +336,8 @@ pub(crate) fn run_text(result: &str) -> String {
 }
 
 // Build a REPL run context matching a job seeded by `seed_run`.
-pub(crate) fn repl_ctx(
-    run_id: &str,
-    _cwd: &str,
-) -> cairn_core::internal::callback::run_context::RunContext {
-    cairn_core::internal::callback::run_context::RunContext {
+pub(crate) fn repl_ctx(run_id: &str, _cwd: &str) -> cairn_core_base::run_context::RunContext {
+    cairn_core_base::run_context::RunContext {
         run_id: run_id.to_string(),
         job_id: format!("job-{run_id}"),
         exec_seq: Some(1),

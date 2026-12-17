@@ -1065,12 +1065,12 @@ fn event_matches(event: &ResidentProcessEvent, fence: &ResidencyFence) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
     use cairn_common::executor_protocol::{
         DeclineReason, ExecutorMessage, OfferSummary, ResidencyRuntimeConfig, LOCAL_EXECUTOR_NAME,
     };
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use cairn_exec::blocking::offload;
     use cairn_exec::{ExecutorRuntime, Fleet as ExecutorPool};
     use std::path::PathBuf;

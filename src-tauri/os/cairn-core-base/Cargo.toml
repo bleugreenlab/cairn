@@ -1,0 +1,66 @@
+[package]
+name = "cairn-core-base"
+version.workspace = true
+edition = "2021"
+description = "Data and infrastructure below the Cairn engine"
+license = "BUSL-1.1"
+repository = "https://github.com/bleugreenlab/cairn"
+homepage = "https://cairn.computer"
+
+[dependencies]
+cairn-attention = { path = "../cairn-attention" }
+cairn-domain = { path = "../cairn-domain" }
+rand = "0.8"
+chacha20poly1305 = "0.10"
+cairn-config = { path = "../cairn-config" }
+url = "2"
+bytes = "1"
+futures-util = "0.3"
+async-trait = "0.1"
+sha2 = "0.10"
+cairn-storage = { path = "../cairn-storage" }
+tempfile = "3"
+base64 = "0.22"
+hostname = "0.4"
+cairn-models = { path = "../cairn-models" }
+thiserror = "2"
+cairn-symbols = { path = "../cairn-symbols" }
+ignore = "0.4"
+tracing = "0.1"
+cairn-codec = { path = "../cairn-codec" }
+cairn-tls = { path = "../cairn-tls" }
+cairn-sandbox = { path = "../cairn-sandbox" }
+cairn-uri = { path = "../cairn-uri" }
+log = "0.4"
+portable-pty = "0.8"
+mockall = { version = "0.13", optional = true }
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+uuid = { version = "1.0", features = ["v4"] }
+regex = "1"
+chrono = "0.4"
+cairn-vcs = { path = "../cairn-vcs" }
+cairn-platform = { path = "../cairn-platform" }
+cairn-common = { path = "../cairn-common" }
+serde_json = "1.0"
+cairn-db = { path = "../cairn-db" }
+
+serde = { version = "1.0", features = ["derive"] }
+tokio = { version = "1", features = ["rt", "sync", "time", "macros"] }
+
+[dev-dependencies]
+cairn-storage = { path = "../cairn-storage", features = ["test-utils"] }
+cairn-session = { path = "../cairn-session" }
+cairn-common = { path = "../cairn-common", features = ["test-utils"] }
+cairn-codec = { path = "../cairn-codec", features = ["test-utils"] }
+serial_test = "3"
+mockall = "0.13"
+cairn-platform = { path = "../cairn-platform", features = ["test-utils"] }
+cairn-vcs = { path = "../cairn-vcs", features = ["test-utils"] }
+cairn-db = { path = "../cairn-db", features = ["test-utils"] }
+tokio = { version = "1", features = ["macros", "test-util"] }
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1.1", features = ["fs"] }
+
+[features]
+test-utils = ["dep:mockall", "cairn-platform/test-utils", "cairn-db/test-utils", "cairn-codec/test-utils", "cairn-storage/test-utils", "cairn-vcs/test-utils"]

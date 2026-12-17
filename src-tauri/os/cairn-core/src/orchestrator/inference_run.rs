@@ -59,7 +59,7 @@ use super::Orchestrator;
 use crate::fleet::models::requests::{Request, RequestState, Wait};
 use crate::fleet::models::{self, store::load_pins};
 use crate::fleet::pools::PoolKey;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Who a run's ordinary request is for.
 pub fn requester(run: i64) -> String {
@@ -105,7 +105,7 @@ const COLUMNS: &str = "id, model, pool_id, project_id, requested_by, generation_
      deployment_id, request_id, verification_id, outcome, reason, created_at, updated_at, finished_at, \
      source";
 
-fn row_of(row: &cairn_db::turso::Row) -> crate::storage::DbResult<RunRow> {
+fn row_of(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<RunRow> {
     Ok(RunRow {
         id: row.i64(0)?,
         model: row.text(1)?,
@@ -263,7 +263,7 @@ pub async fn claim(
             let id = match inserted.next().await? {
                 Some(row) => row.i64(0)?,
                 None => {
-                    return Err(crate::storage::DbError::Row(
+                    return Err(cairn_core_base::storage::DbError::Row(
                         "the run's row was not inserted".into(),
                     ))
                 }
@@ -706,7 +706,7 @@ async fn pending_prompts(orch: &Orchestrator, job_id: &str) -> Vec<Pending> {
     if job_id.is_empty() {
         return Vec::new();
     }
-    let Ok(owning) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(owning) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return Vec::new();
     };
     owning
@@ -1899,7 +1899,7 @@ mod tests {
     }
     #[tokio::test]
     async fn a_repeated_or_concurrent_start_returns_the_one_unfinished_run() {
-        let db = crate::storage::migrated_test_db("inference-run-claim").await;
+        let db = cairn_core_base::storage::migrated_test_db("inference-run-claim").await;
         let (a, b) = tokio::join!(
             claim(&db, "org/Model", "box", Some("p"), "operator", 1, None),
             claim(&db, "org/Model", "box", Some("p"), "operator", 1, None),
@@ -1953,7 +1953,7 @@ mod tests {
     }
     #[tokio::test(flavor = "multi_thread")]
     async fn reconcilers_racing_for_a_runs_request_make_exactly_one() {
-        let db = crate::storage::migrated_test_db("inference-run-one-request").await;
+        let db = cairn_core_base::storage::migrated_test_db("inference-run-one-request").await;
         let (run, _) = claim(&db, "org/Model", "box", None, "operator", 1, None)
             .await
             .unwrap();

@@ -14,7 +14,7 @@
 
 use cairn_db::turso::params;
 
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// A persisted, generation-independent era: a contiguous span of a thread's
 /// turn blocks, folded once. Identity and span are immutable; only
@@ -160,7 +160,7 @@ mod tests {
 
     #[tokio::test]
     async fn eras_persist_and_fetch_newest_first() {
-        let db = crate::storage::migrated_test_db("thread-eras.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("thread-eras.db").await;
         seed_job(&db).await;
         insert_era(&db, 1, "generated").await;
         insert_era(&db, 2, "fallback").await;
@@ -180,7 +180,7 @@ mod tests {
 
     #[tokio::test]
     async fn era_children_resolve_in_stable_order() {
-        let db = crate::storage::migrated_test_db("thread-era-children.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("thread-era-children.db").await;
         seed_job(&db).await;
         insert_era(&db, 1, "fallback").await;
         db.execute_script(

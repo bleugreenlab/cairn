@@ -6,8 +6,8 @@ use cairn_common::executor_protocol::{EnrolledRemote, ExecutorHealthStatus, Exec
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::projects::codemap::{self, CodeMap, CodeMapFile};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::common::{lookup_project_by_key, read_resource};
 use cairn_core::internal::resource_support::paging::ReadLimits;

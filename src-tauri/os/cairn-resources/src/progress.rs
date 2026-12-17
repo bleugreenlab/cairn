@@ -8,8 +8,8 @@
 
 use cairn_common::query::QueryParam;
 
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::workflow_progress::{self, ProgressEntry};
+use cairn_core_base::storage::LocalDb;
 
 pub(super) async fn read_node_progress(
     db: &LocalDb,

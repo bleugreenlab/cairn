@@ -9,10 +9,10 @@ use cairn_common::query::QueryParam;
 use cairn_uri::{build_project_tenets_uri, build_thread_uri};
 
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::tenets::{
     RevisionState, TenetFilter, TenetRevision, TenetStatus, TenetView, Verdict,
 };
+use cairn_core_base::storage::LocalDb;
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
@@ -34,7 +34,7 @@ fn wants_json(params: &[QueryParam]) -> Result<bool, String> {
 }
 
 async fn project_id(db: &LocalDb, project_key: &str) -> Result<String, String> {
-    cairn_core::internal::callback::run_context::project_id_by_key(db, project_key).await
+    cairn_core_base::run_context::project_id_by_key(db, project_key).await
 }
 
 /// The verdict line, with its answerer and time always beside it.
@@ -539,7 +539,7 @@ pub async fn read_judgement(
             .query_opt(
                 "SELECT id FROM issues WHERE project_id = ?1 AND number = ?2",
                 (project_id.clone(), issue_number as i64),
-                |row| cairn_core::internal::storage::RowExt::text(row, 0),
+                |row| cairn_core_base::storage::RowExt::text(row, 0),
             )
             .await
             .map_err(|error| error.to_string())?

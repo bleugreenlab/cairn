@@ -5,61 +5,21 @@
 //! a broker session (`security::broker::slot::storage_use::StorageUse`) for
 //! one purpose and cause, so every request it sends was signed through the
 //! slot's standing grant and journaled under that operation. Named apart from
-//! `crate::storage`, which is the local database.
+//! `cairn_core_base::storage`, which is the local database.
 use std::sync::Arc;
 
 use cairn_common::authorization::StorageUsePurpose;
 use cairn_config::storage::{StorageBackendSettings, StorageSettings};
 use cairn_storage::backend::BlobBackend;
-use cairn_storage::s3::{S3Backend, S3Options};
+use cairn_storage::s3::S3Backend;
 
 pub use crate::security::broker::slot::storage_use::StorageCause;
 use crate::security::broker::slot::storage_use::{ArchiveSigner, StorageUse};
-use crate::security::broker::slot::{s3_binding, s3_origin, S3Target, SlotS3Binding};
-use crate::storage::LocalDb;
-
-/// Where `settings` send S3 requests, or `None` for local storage.
-fn s3_target(settings: &StorageSettings) -> Result<Option<S3Target>, String> {
-    let StorageBackendSettings::S3 {
-        endpoint,
-        region,
-        bucket,
-        path_style,
-        ..
-    } = &settings.backend
-    else {
-        return Ok(None);
-    };
-    Ok(Some(S3Target {
-        endpoint: url::Url::parse(endpoint)
-            .map_err(|_| "invalid storage.backend.endpoint".to_string())?,
-        bucket: bucket.clone(),
-        region: region.clone(),
-        path_style: *path_style,
-    }))
-}
-
-/// The origin the configured backend's requests actually go to, which is the
-/// audience its slot must be granted for: the endpoint's for path-style
-/// buckets, the bucket's own host for virtual-hosted ones.
-pub fn request_origin(settings: &StorageSettings) -> Result<Option<String>, String> {
-    s3_target(settings)?
-        .map(|target| s3_origin(&target).map(|origin| origin.to_string()))
-        .transpose()
-}
-
-/// The S3 backend `settings` configure, or `None` for local storage. Nothing
-/// is looked up, granted or unsealed until a request is signed.
-/// The configured S3 backend's bucket and normalized key prefix (`""` or
-/// `"a/b/"`), or `None` for local storage.
-pub fn s3_bucket_prefix(settings: &StorageSettings) -> Result<Option<(String, String)>, String> {
-    let StorageBackendSettings::S3 { bucket, prefix, .. } = &settings.backend else {
-        return Ok(None);
-    };
-    let prefix = cairn_storage::keys::normalize_prefix(prefix.as_deref().unwrap_or(""))
-        .map_err(|_| "invalid storage.backend.prefix".to_string())?;
-    Ok(Some((bucket.clone(), prefix)))
-}
+use crate::security::broker::slot::{s3_binding, SlotS3Binding};
+use cairn_core_base::object_storage::{
+    request_origin, s3_bucket_prefix, s3_target, signed_s3_backend, BackendCheck, S3Target,
+};
+use cairn_core_base::storage::LocalDb;
 
 /// The slot binding `settings` configure, with where it sends, or `None` for
 /// local storage.
@@ -73,21 +33,6 @@ pub async fn s3_binding_for(
         return Ok(None);
     };
     Ok(Some((s3_binding(db, credentials, &target).await?, target)))
-}
-
-fn backend_over(
-    target: S3Target,
-    signer: Arc<dyn cairn_storage::signing::S3RequestSigner>,
-) -> Result<S3Backend, String> {
-    S3Backend::new(
-        target.endpoint,
-        target.bucket,
-        target.region,
-        target.path_style,
-        signer,
-        S3Options::default(),
-    )
-    .map_err(|error| error.to_string())
 }
 
 /// An S3 backend signing through one operation's session.
@@ -111,7 +56,7 @@ pub async fn s3_backend(
     };
     let session = binding.session(purpose, cause);
     Ok(Some(SessionBackend {
-        backend: backend_over(target, session.clone())?,
+        backend: signed_s3_backend(target, session.clone())?,
         binding,
         session,
     }))
@@ -129,21 +74,7 @@ pub async fn archive_backend(
         return Ok(None);
     };
     let signer = ArchiveSigner::new(binding, cause);
-    Ok(Some((backend_over(target, signer.clone())?, signer)))
-}
-
-/// What [`check`] found: where the backend points and whether one listing
-/// page came back. Carries no key, header or object name.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BackendCheck {
-    pub backend: &'static str,
-    pub origin: Option<String>,
-    pub bucket: Option<String>,
-    pub listed: usize,
-    pub truncated: bool,
-    /// The file archive's drain into the bucket, once it has run.
-    pub migration: Option<crate::archival::remote_migration::MigrationStatus>,
+    Ok(Some((signed_s3_backend(target, signer.clone())?, signer)))
 }
 
 /// [`check`] against the workspace settings in `config_dir`, read fresh. It
@@ -172,7 +103,7 @@ pub async fn check(
     settings: &StorageSettings,
     cause: StorageCause,
 ) -> Result<BackendCheck, String> {
-    let migration = crate::archival::remote_migration::status(&db).await?;
+    let migration = cairn_core_base::archival::remote_migration::status(&db).await?;
     let Some(SessionBackend {
         backend, session, ..
     }) = s3_backend(db, settings, StorageUsePurpose::Check, cause).await?
@@ -186,18 +117,15 @@ pub async fn check(
             migration,
         });
     };
-    let StorageBackendSettings::S3 { bucket, prefix, .. } = &settings.backend else {
-        unreachable!("s3_backend built an S3 backend from S3 settings");
-    };
-    let prefix = cairn_storage::keys::normalize_prefix(prefix.as_deref().unwrap_or(""))
-        .map_err(|_| "invalid storage.backend.prefix".to_string())?;
+    let (bucket, prefix) =
+        s3_bucket_prefix(settings)?.expect("s3_backend built an S3 backend from S3 settings");
     let page = backend.list_prefix(&prefix, None, 1).await;
     session.finish().await;
     let page = page.map_err(|error| error.to_string())?;
     Ok(BackendCheck {
         backend: "s3",
         origin: request_origin(settings)?,
-        bucket: Some(bucket.clone()),
+        bucket: Some(bucket),
         listed: page.entries.len(),
         truncated: page.next_token.is_some(),
         migration,
@@ -298,11 +226,11 @@ pub struct DrainView {
 
 /// The drain this process spawned, from its stored totals; active with no
 /// counts before its first pass.
-pub async fn archive_drain(db: &crate::db::DbState) -> Result<Option<DrainView>, String> {
+pub async fn archive_drain(db: &cairn_core_base::db::DbState) -> Result<Option<DrainView>, String> {
     if !db.archive_drain_spawned() {
         return Ok(None);
     }
-    let status = crate::archival::remote_migration::status(&db.local).await?;
+    let status = cairn_core_base::archival::remote_migration::status(&db.local).await?;
     Ok(Some(match status {
         None => DrainView {
             active: true,

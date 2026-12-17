@@ -3,10 +3,10 @@
 use crate::models::Session;
 #[cfg(test)]
 use crate::models::SessionStatus;
-use crate::services::EventEmitter;
-use crate::storage::RowExt;
-use crate::storage::{DbError, LocalDb};
 use cairn_common::ids;
+use cairn_core_base::services::EventEmitter;
+use cairn_core_base::storage::RowExt;
+use cairn_core_base::storage::{DbError, LocalDb};
 use cairn_db::turso::params;
 pub use cairn_session::sessions::*;
 
@@ -489,11 +489,11 @@ pub(crate) async fn rotate_session_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::testing::CapturingEmitter;
+    use cairn_core_base::services::testing::CapturingEmitter;
 
     #[tokio::test]
     async fn account_repin_compare_and_set_preserves_the_first_concurrent_winner() {
-        let db = crate::storage::migrated_test_db("session-account-repin-cas.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("session-account-repin-cas.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
                VALUES ('ws', 'Workspace', 1, 1);
@@ -531,7 +531,7 @@ mod tests {
     /// that crashed after the post-spawn `live` transition stamped `started_at`.
     #[tokio::test]
     async fn unconfirmed_spawned_launch_needs_a_crashed_run_that_spawned() {
-        let db = crate::storage::migrated_test_db("session-unconfirmed-launch.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("session-unconfirmed-launch.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
                VALUES ('ws', 'Workspace', 1, 1);
@@ -590,7 +590,7 @@ mod tests {
     /// Seed a node whose job carries `model` and whose open session runs on
     /// `claude`, so a provider change to `codex` has somewhere to fail.
     async fn seed_provider_change(file: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db(file).await;
+        let db = cairn_core_base::storage::migrated_test_db(file).await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
               VALUES ('ws-pc', 'Workspace', 1, 1);
@@ -891,7 +891,7 @@ mod tests {
         // frontend a scoped `jobs` emit — without it the chat minimap, the
         // context meter, and the last-event digest keep reading a session that
         // will never be written to again (CAIRN-3262).
-        let db = crate::storage::migrated_test_db("session-rotation-emit.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("session-rotation-emit.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
               VALUES ('ws-rot', 'Workspace', 1, 1);
@@ -942,7 +942,8 @@ mod tests {
 
     #[tokio::test]
     async fn session_rotation_inherits_channel_delivery_cursor() {
-        let db = crate::storage::migrated_test_db("session-rotation-channel-cursor.db").await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("session-rotation-channel-cursor.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
                VALUES ('w', 'Workspace', 1, 1);
@@ -1016,7 +1017,8 @@ mod tests {
         // A rotated-out session used to keep reading `open` forever with a NULL
         // terminal reason, so "does this node have a live session" answered yes
         // for every predecessor a job had ever held (CAIRN-4613).
-        let db = crate::storage::migrated_test_db("session-rotation-closes-source.db").await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("session-rotation-closes-source.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
               VALUES ('ws', 'Workspace', 1, 1);
@@ -1079,7 +1081,8 @@ mod tests {
 
     #[tokio::test]
     async fn cross_provider_rotation_refuses_a_same_provider_target() {
-        let db = crate::storage::migrated_test_db("session-rotation-provider-guard.db").await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("session-rotation-provider-guard.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
                VALUES ('ws', 'Workspace', 1, 1);
@@ -1125,7 +1128,8 @@ mod tests {
         // off that closed row. That reason describes the death better than the
         // rotation that followed it does, so the close is guarded on
         // `status = 'open'` rather than overwriting (CAIRN-4613).
-        let db = crate::storage::migrated_test_db("session-rotation-keeps-reason.db").await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("session-rotation-keeps-reason.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
               VALUES ('ws', 'Workspace', 1, 1);

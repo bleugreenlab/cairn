@@ -2,10 +2,8 @@
 
 use crate::common;
 use cairn_core::credentials::{ClaudeAuth, CredentialStore};
-use cairn_core::identity::{CredentialStoreExt, UserIdentity};
 use cairn_core::internal::agent_process::process::AgentProcessState;
 use cairn_core::internal::backends::claude::{claude_runtime, dispatch_claude_result};
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::execution::advancement::recompute_job_status_conn;
 use cairn_core::internal::execution::jobs::{continue_job_impl, promote_private_lanes_for_test};
 use cairn_core::internal::orchestrator::lifecycle::{finalize_run, stop_job};
@@ -14,14 +12,16 @@ use cairn_core::internal::orchestrator::wakes::{
     supersede_orphaned_provider_limit_holds, ProviderLimitHold, SUPPLY_RECHECK_SECS,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{
+use cairn_core::models::{JobStatus, RunStatus};
+use cairn_core_base::db::DbState;
+use cairn_core_base::identity::{CredentialStoreExt, UserIdentity};
+use cairn_core_base::services::testing::{
     MockGitClient, RecordingProcessSpawner, TestServicesBuilder,
 };
-use cairn_core::internal::services::{
+use cairn_core_base::services::{
     ChildProcess, CommandOutput, GitOutput, ProcessSpawner, SpawnConfig,
 };
-use cairn_core::internal::storage::{LocalDb, SearchIndex};
-use cairn_core::models::{JobStatus, RunStatus};
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use cairn_models::subscription::testing::TempHomes;
 use serde_json::json;

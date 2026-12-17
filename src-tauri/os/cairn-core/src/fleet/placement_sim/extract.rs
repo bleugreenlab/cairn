@@ -1803,7 +1803,7 @@ mod tests {
     }
     #[tokio::test]
     async fn migrated_extraction_joins_classifies_splits_and_preserves_source() {
-        let db = crate::storage::migrated_test_db("placement-extraction").await;
+        let db = cairn_core_base::storage::migrated_test_db("placement-extraction").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
             INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -1945,7 +1945,9 @@ mod tests {
                 std::fs::copy(from, to).unwrap();
             }
         }
-        let variant_db = crate::storage::LocalDb::open(&variant_path).await.unwrap();
+        let variant_db = cairn_core_base::storage::LocalDb::open(&variant_path)
+            .await
+            .unwrap();
         variant_db
             .execute("UPDATE check_requests SET cadence='requested'", ())
             .await
@@ -1960,7 +1962,9 @@ mod tests {
                 RequestOrigin::RequestOriginRequestedCadence
             );
         }
-        let variant_db = crate::storage::LocalDb::open(&variant_path).await.unwrap();
+        let variant_db = cairn_core_base::storage::LocalDb::open(&variant_path)
+            .await
+            .unwrap();
         // Model the older schema without removing rows or rebuilding their joins.
         variant_db
             .execute(
@@ -1979,7 +1983,9 @@ mod tests {
             assert_eq!(corpus.request_origin_counts().joined_origin_incomplete, 1);
             assert_eq!(corpus.request_origin_counts().no_join, 2);
         }
-        let variant_db = crate::storage::LocalDb::open(&variant_path).await.unwrap();
+        let variant_db = cairn_core_base::storage::LocalDb::open(&variant_path)
+            .await
+            .unwrap();
         variant_db.execute("INSERT INTO execution_queue(event_id,entry_id,sequence,runner_incarnation,request_id,attempt_id,project_id,state,executor_id,generation,constraints_json,scoring_json,horizon_unix_ms,created_at) VALUES('orphan-claim','orphan',1,'inc','orphan','a','p','claimed','secret-host',7,?1,?2,?3,?4)",
             cairn_db::turso::params![constraints.to_string(),scoring.to_string(),(SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + 20_000_000) as i64,(SYNTHETIC_PRE_SEAT_EPOCH_UNIX_MS + 500_000) as i64]).await.unwrap();
         drop(variant_db);

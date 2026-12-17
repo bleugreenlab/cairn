@@ -1,5 +1,5 @@
 //! Immutable direction snapshots. Queue facts never enter the model context.
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 pub const PROMPT_VERSION: u32 = 1;
@@ -56,7 +56,7 @@ impl ContextSnapshot {
         thread_id: Option<&str>,
     ) -> Result<Self, String> {
         let (source, direction) = if let Some(thread_id) = thread_id {
-            let store = crate::threads::db_store::open(thread_id).await?;
+            let store = cairn_core_base::threads::store::open(thread_id).await?;
             let direction = store
                 .query_opt("SELECT current_intent FROM intent WHERE id = 1", (), |r| {
                     r.text(0)

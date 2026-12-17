@@ -6,7 +6,7 @@ use std::sync::Arc;
 use cairn_workflow::advancement::ProjectDefaultBranches;
 
 use crate::models::Job;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// How job creation under the Cairn home `home` resolves a project's default
 /// branch: through the configuration source the project's row selects.

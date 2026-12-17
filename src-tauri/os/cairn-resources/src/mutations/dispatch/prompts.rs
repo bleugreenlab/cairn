@@ -342,12 +342,10 @@ pub(super) async fn dispatch(
                         }
                     }
                 }
-                let actor = cairn_core::internal::callback::run_context::authenticated_agent(
-                    &orch.db, request,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?
-                .home;
+                let actor = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?
+                    .home;
                 let (payload, mut replaced) = keep_last_answer_per_question(payload);
                 let (payload, adjusted) = planning::canonical_prompt_answer_payload(&payload)
                     .map_err(|error| build_failure(index, item, error))?;
@@ -400,11 +398,9 @@ pub(super) async fn dispatch(
                     segment, project, number, exec_seq, node_id
                 )
             } else {
-                let agent = cairn_core::internal::callback::run_context::authenticated_agent(
-                    &orch.db, request,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
+                let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
                 let (actor, appearance) = agent
                     .appearance(chrono::Utc::now().timestamp())
                     .map_err(|error| build_failure(index, item, error))?;
@@ -443,11 +439,9 @@ pub(super) async fn dispatch(
                     segment, project, number, exec_seq, node_id, task_name
                 )
             } else {
-                let agent = cairn_core::internal::callback::run_context::authenticated_agent(
-                    &orch.db, request,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
+                let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
                 let (actor, appearance) = agent
                     .appearance(chrono::Utc::now().timestamp())
                     .map_err(|error| build_failure(index, item, error))?;

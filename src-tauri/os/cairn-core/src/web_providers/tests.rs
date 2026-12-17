@@ -6,7 +6,7 @@ pub use super::testing::*;
 use super::*;
 use crate::config::secrets::{self, mock_keychain};
 use crate::security::mcp_oauth::store::{self as oauth_store, StoredAuth};
-use crate::services::{RealFileSystem, RealGitClient};
+use cairn_core_base::services::{RealFileSystem, RealGitClient};
 use cairn_packs::provider::http::{self, Inputs, PreparedRequest};
 use std::path::Path;
 use tempfile::TempDir;

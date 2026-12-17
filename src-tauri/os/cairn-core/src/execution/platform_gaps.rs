@@ -457,7 +457,7 @@ pub(crate) fn platform_gaps(
     checks: &HashMap<String, CheckCommand>,
     applicable_to: &dyn Fn(&[String]) -> HashSet<String>,
 ) -> Vec<PlatformGap> {
-    let changed: Vec<ChangedLines> = crate::jj::parse_changed_lines(patch)
+    let changed: Vec<ChangedLines> = cairn_core_base::jj::parse_changed_lines(patch)
         .into_iter()
         .filter(|(path, _)| path.ends_with(".rs"))
         .collect();

@@ -17,8 +17,8 @@ use super::{
 use crate::execution::gates::vocabulary::GateVocabulary;
 use crate::orchestrator::wakes::gate_owner_for_child_conn;
 use crate::routes::TriggerClause;
-use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_attention::wakes::GateOwner;
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::stored_status::notifications::{OPEN_BUT_FOR_ISSUE_SQL, OPEN_SQL};
 use cairn_db::turso::{params, Row};
 use cairn_uri as uri;
@@ -299,7 +299,7 @@ async fn linked_headline(
         message.headline_thread_id.as_deref()?,
         message.headline_row_id?,
     );
-    let store = crate::threads::db_store::open_existing(thread_id)
+    let store = cairn_core_base::threads::store::open_existing(thread_id)
         .await
         .ok()
         .flatten()?;
@@ -913,7 +913,7 @@ pub(super) async fn stored(
 async fn resolve_nested_places<'a>(db: &LocalDb, places: impl Iterator<Item = &'a mut JobPlace>) {
     for place in places.filter(|place| place.nested) {
         if let Some(job_id) = place.job_id.as_deref() {
-            place.home = crate::jobs::queries::home_uri_for_job(db, job_id)
+            place.home = cairn_core_base::jobs::queries::home_uri_for_job(db, job_id)
                 .await
                 .ok()
                 .flatten();

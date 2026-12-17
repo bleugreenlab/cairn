@@ -24,7 +24,7 @@ use crate::execution::model_selection::{
 use crate::models::{ExecutionSnapshot, ModelSelection, RecipeNodeType, RecipeSnapshot};
 use crate::orchestrator::model_selection::LadderView;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// One agent step to preview.
 #[derive(Debug, Clone)]

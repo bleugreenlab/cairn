@@ -39,9 +39,9 @@ mod tests;
 
 pub use holds::{ExpectedRelease, Hold, HoldRegistry, HoldSource};
 
-use crate::db::DbState;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::db::DbState;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -364,7 +364,7 @@ pub async fn list_operator_notifications(
     let mut entries = Vec::new();
     for project_id in project_ids {
         let read = async {
-            let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
+            let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id)
                 .await
                 .map_err(|error| error.to_string())?;
             let dismissals = load_dismissals(&orch.db.local, &project_id).await?;

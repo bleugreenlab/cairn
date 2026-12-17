@@ -28,7 +28,7 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// A recipe the creator could have started, as its author described it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -513,7 +513,7 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
     db.read(|conn| {
         let issue_id = issue_id.clone();
         Box::pin(async move {
-            use crate::storage::RowExt;
+            use cairn_core_base::storage::RowExt;
             let mut rows = conn
                 .query(
                     "SELECT i.title, i.description, i.parent_issue_id,
@@ -527,7 +527,7 @@ pub(crate) async fn issue_facts(db: &LocalDb, issue_id: &str) -> Result<IssueFac
                 )
                 .await?;
             let Some(row) = rows.next().await? else {
-                return Err(crate::storage::DbError::Row(format!(
+                return Err(cairn_core_base::storage::DbError::Row(format!(
                     "Issue {issue_id} not found"
                 )));
             };
@@ -639,7 +639,7 @@ impl ResolutionCreator {
                 uri: None,
             };
         }
-        match crate::callback::run_context::lookup_home_uri_routed(&orch.db, request).await {
+        match cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request).await {
             Ok(home) => Self {
                 kind: match cairn_uri::parse_uri(&home)
                     .as_ref()
@@ -771,10 +771,10 @@ pub(crate) async fn record_resolution(
 /// The issue-filing reply is one sentence, so this is where its reader finds
 /// the rest.
 pub async fn resolution_block(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     execution_id: &str,
 ) -> String {
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     let line = match stored_resolution_line(conn, execution_id).await {
         Some(line) => Some(match filed_shape(conn, execution_id).await {
             Some(shape) => format!("{line}\n{shape}"),
@@ -829,10 +829,10 @@ pub async fn resolution_block(
 /// the model it would pick when the execution was filed, from the stored
 /// preview. `None` when the snapshot cannot be read.
 async fn filed_shape(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     execution_id: &str,
 ) -> Option<String> {
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     let mut rows = conn
         .query(
             "SELECT e.snapshot, p.key,
@@ -878,10 +878,10 @@ async fn filed_shape(
 }
 
 async fn stored_resolution_line(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     execution_id: &str,
 ) -> Option<String> {
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     let mut rows = conn
         .query(
             "SELECT resolved_recipe, source, reason, measured_by, confidence, abstain_reason,

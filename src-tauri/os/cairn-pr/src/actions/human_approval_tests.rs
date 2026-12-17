@@ -1,7 +1,7 @@
 use super::*;
-use cairn_core::api::{ApiConfig, RunnerCredential};
-use cairn_core::internal::services::testing::MockHttpClient;
-use cairn_core::internal::services::{HttpClient, HttpResponse};
+use cairn_core_base::api::{ApiConfig, RunnerCredential};
+use cairn_core_base::services::testing::MockHttpClient;
+use cairn_core_base::services::{HttpClient, HttpResponse};
 use std::collections::VecDeque;
 use std::sync::{Arc, LazyLock, Mutex};
 
@@ -43,9 +43,7 @@ impl Recorder {
 
 type Fut<'a> = Pin<
     Box<
-        dyn Future<Output = Result<HttpResponse, cairn_core::internal::services::HttpError>>
-            + Send
-            + 'a,
+        dyn Future<Output = Result<HttpResponse, cairn_core_base::services::HttpError>> + Send + 'a,
     >,
 >;
 
@@ -325,7 +323,7 @@ type Row = (String, Option<String>, Option<String>);
 async fn journal_rows(db: &LocalDb) -> Vec<Row> {
     db.read(|conn| {
         Box::pin(async move {
-            use cairn_core::internal::storage::RowExt;
+            use cairn_core_base::storage::RowExt;
             let mut rows = conn
                 .query(
                     "SELECT state, human_principal_json, detail FROM merge_attempt_events
@@ -352,7 +350,7 @@ struct Run {
     result: Result<ApprovedLanding<()>, String>,
     rows: Vec<Row>,
     log: Vec<String>,
-    requests: Vec<cairn_core::internal::services::testing::RecordedRequest>,
+    requests: Vec<cairn_core_base::services::testing::RecordedRequest>,
 }
 
 impl Run {

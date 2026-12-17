@@ -23,7 +23,7 @@ use cairn_core::authorization::prepare::Prepared;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_uri::{AttachmentRef, AttachmentScopeRef, CairnResource};
 
 /// One stored object, by either spelling of its address.
@@ -90,10 +90,9 @@ async fn materialize(
     };
     // The run is what binds this write to a cell: materialization lands where the
     // caller executes, and a caller with no run has no cell to land in.
-    let (run, db) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
-            .await
-            .map_err(|error| build_failure(index, item, error))?;
+    let (run, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+        .await
+        .map_err(|error| build_failure(index, item, error))?;
     if !run.project_key.eq_ignore_ascii_case(project) {
         return Err(build_failure(
             index,
@@ -102,7 +101,7 @@ async fn materialize(
         ));
     }
     let fetched =
-        cairn_core::attachments::fetch_attachment(&db, &run.project_id, project, reference)
+        cairn_core_base::attachments::fetch_attachment(&db, &run.project_id, project, reference)
             .await
             .map_err(|error| build_failure(index, item, error.to_string()))?;
 
@@ -202,8 +201,7 @@ async fn owning_db(
     project: &str,
 ) -> Result<(std::sync::Arc<LocalDb>, String), String> {
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
     Ok((db, project_id))
 }
 
@@ -234,7 +232,7 @@ pub(crate) async fn attachment_removal_authority(
         Ok(resolved) => resolved,
         Err(error) => return Some(Prepared::Invalid(error)),
     };
-    match cairn_core::attachments::removal_preflight(
+    match cairn_core_base::attachments::removal_preflight(
         &db,
         &orch.db.local,
         &project_id,
@@ -269,7 +267,7 @@ async fn remove(
     let (db, project_id) = owning_db(orch, project)
         .await
         .map_err(|error| build_failure(index, item, error))?;
-    let preflight = cairn_core::attachments::removal_preflight(
+    let preflight = cairn_core_base::attachments::removal_preflight(
         &db,
         &orch.db.local,
         &project_id,
@@ -347,14 +345,14 @@ async fn remove(
                 .map(|run| format!("run {run}"))
         })
         .unwrap_or_else(|| "an agent run".to_string());
-    let outcome = cairn_core::attachments::remove_attachment(
+    let outcome = cairn_core_base::attachments::remove_attachment(
         &db,
         &orch.db.local,
         &project_id,
         project,
         &ask.scope,
         ask.ordinal,
-        &cairn_core::attachments::RemovalRequest {
+        &cairn_core_base::attachments::RemovalRequest {
             removed_by: format!("{remover}, with the operator's approval"),
             reason: ask.reason,
             decision_id,

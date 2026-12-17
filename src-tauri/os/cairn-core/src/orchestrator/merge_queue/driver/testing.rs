@@ -24,7 +24,7 @@ use crate::orchestrator::merge_queue::ports::{
 };
 use crate::orchestrator::merge_queue::seal::{CandidateRegenerator, RegeneratedPaths};
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// What the scripted ports answer and what they were given.
 #[derive(Debug)]

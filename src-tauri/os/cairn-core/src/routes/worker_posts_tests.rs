@@ -3,7 +3,7 @@ pub use super::fixture::*;
 pub use super::posts_testing::*;
 use super::*;
 use crate::models::CreatePost;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 async fn delivered(db: &LocalDb, job: &str) -> Vec<(String, i64)> {
     db.query_all(
         "SELECT COALESCE(delivered_action, 'pending'), count FROM fact_log_wakes WHERE job_id = ?1 ORDER BY id",

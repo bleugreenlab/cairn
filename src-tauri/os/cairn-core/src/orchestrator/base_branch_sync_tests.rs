@@ -2,10 +2,10 @@ use super::*;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use crate::db::DbState;
-use crate::services::testing::{MockGitClient, TestServicesBuilder};
-use crate::services::GitClient;
-use crate::storage::{LocalDb, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{MockGitClient, TestServicesBuilder};
+use cairn_core_base::services::GitClient;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
 
 const OLD: &str = "086a7e5f0000000000000000000000000000000a";
@@ -49,7 +49,7 @@ fn test_orchestrator(db: LocalDb, git: Arc<dyn GitClient>) -> Orchestrator {
 /// An orchestrator over real git and jj whose automatic computations run
 /// under the fixture budget.
 fn real_jj_orchestrator(db: LocalDb) -> Orchestrator {
-    test_orchestrator_builder(db, Arc::new(crate::services::RealGitClient))
+    test_orchestrator_builder(db, Arc::new(cairn_core_base::services::RealGitClient))
         .fixture_compute_budgets()
         .build()
 }
@@ -215,9 +215,9 @@ async fn seed_project(db: &LocalDb, id: &str, repo_path: &str) {
 #[test]
 fn a_lost_race_counts_as_success_only_when_the_ref_holds_the_winner() {
     let repo = tempfile::tempdir().unwrap();
-    crate::jj::tests::init_project(repo.path());
-    let head = crate::jj::tests::git_stdout(repo.path(), &["rev-parse", "HEAD"]);
-    crate::jj::tests::git(
+    cairn_core_base::jj::tests::init_project(repo.path());
+    let head = cairn_core_base::jj::tests::git_stdout(repo.path(), &["rev-parse", "HEAD"]);
+    cairn_core_base::jj::tests::git(
         repo.path(),
         &["update-ref", "refs/remotes/origin/main", &head],
     );
@@ -429,7 +429,7 @@ fn a_newer_failure_does_not_hide_an_older_answer_s_tip() {
 
 #[tokio::test]
 async fn a_failed_poll_keeps_the_last_successful_check_time() {
-    let db = crate::storage::migrated_test_db("default-branch-poll-failure.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("default-branch-poll-failure.db").await;
     seed_project(&db, "proj", "/repo").await;
     let mut git = MockGitClient::new();
     git.expect_remote_get_url()
@@ -458,7 +458,7 @@ async fn a_failed_poll_keeps_the_last_successful_check_time() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_check_that_outlives_its_budget_is_recorded_as_failed() {
-    let db = crate::storage::migrated_test_db("default-branch-poll-timeout.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("default-branch-poll-timeout.db").await;
     let mut git = MockGitClient::new();
     git.expect_remote_get_url()
         .returning(|_| Ok("git@github.com:acme/repo.git".into()));
@@ -490,7 +490,7 @@ async fn a_check_that_outlives_its_budget_is_recorded_as_failed() {
 
 #[tokio::test]
 async fn a_project_without_origin_is_recorded_as_such() {
-    let db = crate::storage::migrated_test_db("default-branch-poll-no-origin.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("default-branch-poll-no-origin.db").await;
     let mut git = MockGitClient::new();
     git.expect_remote_get_url()
         .returning(|_| Err("No such remote 'origin'".into()));
@@ -512,7 +512,7 @@ async fn a_project_without_origin_is_recorded_as_such() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_fetches_of_one_repository_never_overlap() {
-    let db = crate::storage::migrated_test_db("default-branch-fetch-serial.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("default-branch-fetch-serial.db").await;
     let inside = Arc::new(AtomicBool::new(false));
     let fetches = Arc::new(AtomicUsize::new(0));
     let mut git = MockGitClient::new();
@@ -547,7 +547,7 @@ async fn concurrent_fetches_of_one_repository_never_overlap() {
 /// A `spawn_blocking` handle passed in directly would already be running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fetch_work_starts_only_once_the_lock_is_held() {
-    let db = crate::storage::migrated_test_db("default-branch-fetch-lazy.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("default-branch-fetch-lazy.db").await;
     let orch = test_orchestrator(db, Arc::new(MockGitClient::new()));
     let store = PathBuf::from("/store");
     let (held_tx, held_rx) = tokio::sync::oneshot::channel();
@@ -594,7 +594,7 @@ async fn fetch_work_starts_only_once_the_lock_is_held() {
 /// advertisement once rewrote two agent branches' tracking refs backwards.
 #[tokio::test]
 async fn a_default_branch_fetch_leaves_agent_branch_tracking_refs_alone() {
-    use crate::jj::tests::{git, git_stdout, init_project};
+    use cairn_core_base::jj::tests::{git, git_stdout, init_project};
 
     let origin = tempfile::tempdir().unwrap();
     let proj = tempfile::tempdir().unwrap();
@@ -630,8 +630,8 @@ async fn a_default_branch_fetch_leaves_agent_branch_tracking_refs_alone() {
         &["update-ref", "refs/remotes/origin/agent/x", &base],
     );
 
-    let db = crate::storage::migrated_test_db("default-branch-fetch-scope.db").await;
-    let orch = test_orchestrator(db, Arc::new(crate::services::RealGitClient));
+    let db = cairn_core_base::storage::migrated_test_db("default-branch-fetch-scope.db").await;
+    let orch = test_orchestrator(db, Arc::new(cairn_core_base::services::RealGitClient));
     fetch_origin_serialized(&orch, proj.path(), "main", None)
         .await
         .unwrap();
@@ -650,7 +650,7 @@ async fn a_default_branch_fetch_leaves_agent_branch_tracking_refs_alone() {
 
 #[tokio::test]
 async fn a_recorded_fetch_failure_is_a_check_error() {
-    let db = crate::storage::migrated_test_db("default-branch-fetch-error.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("default-branch-fetch-error.db").await;
     let mut git = MockGitClient::new();
     git.expect_fetch_origin_branch()
         .returning(|_, _| Err("git fetch origin failed: offline".into()));
@@ -702,11 +702,11 @@ async fn seed_job(db: &LocalDb, id: &str, branch: &str, base_branch: &str) {
 #[tokio::test(flavor = "multi_thread")]
 async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_carries_its_child()
 {
-    if crate::jj::tests::jj_bin().is_none() {
+    if cairn_core_base::jj::tests::jj_bin().is_none() {
         eprintln!("skipping: jj not resolvable");
         return;
     }
-    use crate::jj::tests::{git, git_stdout, init_project};
+    use cairn_core_base::jj::tests::{git, git_stdout, init_project};
 
     let origin = tempfile::tempdir().unwrap();
     let proj = tempfile::tempdir().unwrap();
@@ -719,36 +719,42 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
     git(proj.path(), &["push", "-q", "origin", "main"]);
     let repo_path = proj.path().to_string_lossy().into_owned();
 
-    let db = crate::storage::migrated_test_db("base-branch-parent-e2e.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("base-branch-parent-e2e.db").await;
     seed_project(&db, "proj-parent", &repo_path).await;
     let outside_reads = Arc::new(OutsideResolutionReads::default());
     let orch = test_orchestrator_builder_with(
         db,
-        Arc::new(crate::services::RealGitClient),
+        Arc::new(cairn_core_base::services::RealGitClient),
         outside_reads.surface_ports(),
     )
     .fixture_compute_budgets()
     .build();
     let db = orch.db.local.clone();
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
-    crate::jj::ensure_project_store(&jj, &store, Path::new(&repo_path)).unwrap();
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    cairn_core_base::jj::ensure_project_store(&jj, &store, Path::new(&repo_path)).unwrap();
 
     // The parent's integration branch, published, and a child cut from it.
     let seal = |workspace: &Path, branch: &str, file: &str| {
         std::fs::write(workspace.join(file), format!("{file}\n")).unwrap();
-        crate::jj::seal(&jj, workspace, &format!("edit {file}"), None).unwrap();
-        let tip = crate::jj::bookmark_commit(&jj, &store, branch).unwrap();
-        crate::jj::export_git_verified(&jj, &store, true, "fixture", &[(branch, tip.as_str())])
-            .unwrap();
+        cairn_core_base::jj::seal(&jj, workspace, &format!("edit {file}"), None).unwrap();
+        let tip = cairn_core_base::jj::bookmark_commit(&jj, &store, branch).unwrap();
+        cairn_core_base::jj::export_git_verified(
+            &jj,
+            &store,
+            true,
+            "fixture",
+            &[(branch, tip.as_str())],
+        )
+        .unwrap();
         tip
     };
     let parent_ws = workspaces.path().join("parent");
-    crate::jj::add_workspace(&jj, &store, &parent_ws, PARENT, "main", None).unwrap();
+    cairn_core_base::jj::add_workspace(&jj, &store, &parent_ws, PARENT, "main", None).unwrap();
     let parent_tip = seal(&parent_ws, PARENT, "parent.rs");
-    crate::jj::tests::push_bookmark_to_origin(&jj, &store, PARENT);
+    cairn_core_base::jj::tests::push_bookmark_to_origin(&jj, &store, PARENT);
     let child_ws = workspaces.path().join("child");
-    crate::jj::add_workspace(&jj, &store, &child_ws, CHILD, PARENT, None).unwrap();
+    cairn_core_base::jj::add_workspace(&jj, &store, &child_ws, CHILD, PARENT, None).unwrap();
     let child_tip = seal(&child_ws, CHILD, "child.rs");
     seed_job(&db, "parent", PARENT, "main").await;
     seed_job(&db, "child", CHILD, PARENT).await;
@@ -816,7 +822,7 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
     sync(&orch, "proj-parent", PARENT).await;
 
     assert_eq!(
-        crate::jj::bookmark_commit(&jj, &store, PARENT).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&jj, &store, PARENT).as_deref(),
         Some(landed.as_str()),
         "one poll pass must bring the outside merge into the store's parent branch"
     );
@@ -827,8 +833,8 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
 
     // A child cut now starts from the new tip.
     let git_rev_parse = |revision: &str| {
-        crate::services::GitClient::rev_parse(
-            &crate::services::RealGitClient,
+        cairn_core_base::services::GitClient::rev_parse(
+            &cairn_core_base::services::RealGitClient,
             Path::new(&repo_path),
             vec![revision.to_string()],
         )
@@ -836,14 +842,14 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         .filter(|sha| !sha.is_empty())
     };
     assert_eq!(
-        crate::jj::resolve_base_rev(&jj, &store, PARENT, git_rev_parse),
+        cairn_core_base::jj::resolve_base_rev(&jj, &store, PARENT, git_rev_parse),
         landed,
         "a child created after the sync is cut from the new tip"
     );
 
     // The parent's move rewrites nothing on its own.
     assert_eq!(
-        crate::jj::bookmark_commit(&jj, &store, CHILD).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&jj, &store, CHILD).as_deref(),
         Some(child_tip.as_str()),
         "the parent's move must not replay the child eagerly"
     );
@@ -856,14 +862,14 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
         .unwrap_or_else(|refusal| panic!("the child's preparation was refused: {refusal}"));
     assert!(prepared.advanced, "the child was carried onto the new tip");
     assert_eq!(prepared.base_commit, landed);
-    let tip = crate::jj::bookmark_commit(&jj, &store, CHILD).unwrap();
+    let tip = cairn_core_base::jj::bookmark_commit(&jj, &store, CHILD).unwrap();
     assert_eq!(
         tip, prepared.head_after,
         "the store holds the prepared child"
     );
     assert_ne!(tip, child_tip);
     assert!(
-        crate::jj::revset_descends_from(&jj, &store, &tip, &landed),
+        cairn_core_base::jj::revset_descends_from(&jj, &store, &tip, &landed),
         "the prepared child descends from the advanced parent"
     );
 }
@@ -877,7 +883,7 @@ async fn one_poll_pass_takes_an_outside_merge_into_a_parent_branch_and_a_demand_
 struct PublishedParent {
     _dirs: Vec<tempfile::TempDir>,
     orch: Orchestrator,
-    jj: crate::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
     repo_path: String,
     origin: PathBuf,
@@ -887,8 +893,8 @@ struct PublishedParent {
 
 impl PublishedParent {
     async fn new(db_name: &str) -> Option<Self> {
-        crate::jj::tests::jj_bin()?;
-        use crate::jj::tests::{git, init_project};
+        cairn_core_base::jj::tests::jj_bin()?;
+        use cairn_core_base::jj::tests::{git, init_project};
         let origin = tempfile::tempdir().unwrap();
         let proj = tempfile::tempdir().unwrap();
         let workspaces = tempfile::tempdir().unwrap();
@@ -899,15 +905,15 @@ impl PublishedParent {
         git(proj.path(), &["push", "-q", "origin", "main"]);
         let repo_path = proj.path().to_string_lossy().into_owned();
 
-        let db = crate::storage::migrated_test_db(db_name).await;
+        let db = cairn_core_base::storage::migrated_test_db(db_name).await;
         seed_project(&db, "proj-parent", &repo_path).await;
         let orch = real_jj_orchestrator(db);
-        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
-        crate::jj::ensure_project_store(&jj, &store, Path::new(&repo_path)).unwrap();
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+        cairn_core_base::jj::ensure_project_store(&jj, &store, Path::new(&repo_path)).unwrap();
 
         let parent_ws = workspaces.path().join("parent");
-        crate::jj::add_workspace(&jj, &store, &parent_ws, PARENT, "main", None).unwrap();
+        cairn_core_base::jj::add_workspace(&jj, &store, &parent_ws, PARENT, "main", None).unwrap();
         let fixture = Self {
             orch,
             jj,
@@ -919,10 +925,17 @@ impl PublishedParent {
             _dirs: vec![origin, proj, workspaces],
         };
         let published = fixture.seal("parent.rs");
-        crate::jj::tests::push_bookmark_to_origin(&fixture.jj, &fixture.store, PARENT);
+        cairn_core_base::jj::tests::push_bookmark_to_origin(&fixture.jj, &fixture.store, PARENT);
         let child_ws = fixture._dirs[2].path().join("child");
-        crate::jj::add_workspace(&fixture.jj, &fixture.store, &child_ws, CHILD, PARENT, None)
-            .unwrap();
+        cairn_core_base::jj::add_workspace(
+            &fixture.jj,
+            &fixture.store,
+            &child_ws,
+            CHILD,
+            PARENT,
+            None,
+        )
+        .unwrap();
         let db = fixture.orch.db.local.clone();
         seed_job(&db, "parent", PARENT, "main").await;
         seed_job(&db, "child", CHILD, PARENT).await;
@@ -935,16 +948,23 @@ impl PublishedParent {
     /// Seal a new file onto the parent's branch in the store, exported.
     fn seal(&self, file: &str) -> String {
         std::fs::write(self.parent_ws.join(file), format!("{file}\n")).unwrap();
-        crate::jj::seal(&self.jj, &self.parent_ws, &format!("edit {file}"), None).unwrap();
-        let tip = crate::jj::bookmark_commit(&self.jj, &self.store, PARENT).unwrap();
-        crate::jj::export_git_verified(&self.jj, &self.store, true, "fixture", &[(PARENT, &tip)])
+        cairn_core_base::jj::seal(&self.jj, &self.parent_ws, &format!("edit {file}"), None)
             .unwrap();
+        let tip = cairn_core_base::jj::bookmark_commit(&self.jj, &self.store, PARENT).unwrap();
+        cairn_core_base::jj::export_git_verified(
+            &self.jj,
+            &self.store,
+            true,
+            "fixture",
+            &[(PARENT, &tip)],
+        )
+        .unwrap();
         tip
     }
 
     /// Push a commit onto origin's `branch` from a clone Cairn knows nothing of.
     fn push_outside(&self, branch: &str, file: &str) -> String {
-        use crate::jj::tests::{git, git_stdout};
+        use cairn_core_base::jj::tests::{git, git_stdout};
         let outside = tempfile::tempdir().unwrap();
         let clone = outside.path().join("c");
         git(
@@ -971,14 +991,14 @@ impl PublishedParent {
     }
 
     fn origin_tip(&self, branch: &str) -> String {
-        crate::jj::tests::git_stdout(
+        cairn_core_base::jj::tests::git_stdout(
             &self.origin,
             &["rev-parse", &format!("refs/heads/{branch}")],
         )
     }
 
     fn store_tip(&self) -> String {
-        crate::jj::bookmark_commit(&self.jj, &self.store, PARENT).unwrap()
+        cairn_core_base::jj::bookmark_commit(&self.jj, &self.store, PARENT).unwrap()
     }
 
     async fn publish(&self) -> Result<(), String> {
@@ -1059,7 +1079,7 @@ async fn a_prepared_replay_of_a_published_parent_is_published_over_its_old_tip()
     assert_eq!(tip, prepared.head_after);
     assert_ne!(tip, f.published, "the replay rewrote the published parent");
     assert_eq!(recorded, tip, "the publication recorded the replayed tip");
-    assert!(crate::jj::revset_descends_from(
+    assert!(cairn_core_base::jj::revset_descends_from(
         &f.jj, &f.store, &tip, &main
     ));
     assert_eq!(f.origin_tip(PARENT), tip, "origin took the replay sideways");
@@ -1103,7 +1123,7 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
     let carry = |expected_base: String| async move {
         let sync = f.orch.base_branch_sync.snapshot("proj-parent", "main");
         assert_eq!(
-            crate::jj::bookmark_commit(&f.jj, &f.store, "main").as_deref(),
+            cairn_core_base::jj::bookmark_commit(&f.jj, &f.store, "main").as_deref(),
             Some(expected_base.as_str()),
             "the default sync must install the outside advance before the carry: {sync:?}"
         );
@@ -1124,7 +1144,7 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
     let first_main = f.push_outside("main", "main-one.rs");
     sync(&f.orch, "proj-parent", "main").await;
     let first = carry(first_main.clone()).await;
-    assert!(crate::jj::revset_descends_from(
+    assert!(cairn_core_base::jj::revset_descends_from(
         &f.jj,
         &f.store,
         &first.head_after,
@@ -1158,7 +1178,7 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
         "{:?}",
         second.warnings
     );
-    assert!(crate::jj::revset_descends_from(
+    assert!(cairn_core_base::jj::revset_descends_from(
         &f.jj,
         &f.store,
         &second.head_after,
@@ -1174,7 +1194,7 @@ async fn a_carried_parent_is_published_while_an_open_child_pr_targets_it() {
 /// The store's commit and a commit pushed to origin outside Cairn, both on
 /// `PARENT`, and a two-parent merge of them made outside Cairn too.
 fn split_parent_and_outside_merge(f: &PublishedParent) -> (String, String, String) {
-    use crate::jj::tests::{git, git_stdout};
+    use cairn_core_base::jj::tests::{git, git_stdout};
     let store_side = f.seal("store-side.rs");
     let origin_side = f.push_outside(PARENT, "origin-side.rs");
     let repo = Path::new(&f.repo_path);
@@ -1221,7 +1241,7 @@ async fn a_conflicted_name_is_settled_onto_an_origin_copy_holding_every_version(
         eprintln!("skipping: jj not resolvable");
         return;
     };
-    use crate::jj::tests::git;
+    use cairn_core_base::jj::tests::git;
     let (store_side, origin_side, merge) = split_parent_and_outside_merge(&f);
     // Importing origin's move of a bookmark the store also moved conflicts it.
     f.jj.run(
@@ -1280,7 +1300,7 @@ async fn merge_origin_combines_a_diverged_branch_without_rewriting_either_side()
         eprintln!("skipping: jj not resolvable");
         return;
     };
-    use crate::jj::tests::git_stdout;
+    use cairn_core_base::jj::tests::git_stdout;
     let store_side = f.seal("store-side.rs");
     let origin_side = f.push_outside(PARENT, "origin-side.rs");
     let refused = fast_forward_now(&f.orch, "proj-parent", PARENT).await;
@@ -1381,7 +1401,7 @@ fn origin_scaffolding_is_a_named_refusal_not_an_infrastructure_failure() {
         "{}: origin's `agent/example` at {NEW} carries jj conflict scaffolding \
          (JJ-CONFLICT-README, .jjconflict-base-0); nothing was taken. \
          Repair the tree on origin, then retry.",
-        crate::jj::ORIGIN_SCAFFOLDING_REFUSAL,
+        cairn_core_base::jj::ORIGIN_SCAFFOLDING_REFUSAL,
     );
     let error = SyncError {
         at: at(100),
@@ -1410,7 +1430,7 @@ fn origin_scaffolding_is_a_named_refusal_not_an_infrastructure_failure() {
             ..error.clone()
         },
         SyncError {
-            message: crate::jj::CONFLICT_SCAFFOLDING_EXPORT_REFUSAL.into(),
+            message: cairn_core_base::jj::CONFLICT_SCAFFOLDING_EXPORT_REFUSAL.into(),
             ..error
         },
     ] {

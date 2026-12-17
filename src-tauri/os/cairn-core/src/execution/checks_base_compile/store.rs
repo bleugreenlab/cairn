@@ -24,8 +24,8 @@
 //! - **retired**: no successor is owed (the job ended, or a newer evaluation
 //!   superseded the hold).
 
-use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_common::ids;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
 /// The coordinates a hold is keyed by.

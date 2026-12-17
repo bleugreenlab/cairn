@@ -1,12 +1,12 @@
 use crate::common;
 use crate::pr_actions_fixtures::*;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::effects::types::WorkflowEffect;
-use cairn_core::internal::jj;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
-use cairn_core::internal::services::HttpResponse;
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::jj;
+use cairn_core_base::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
+use cairn_core_base::services::HttpResponse;
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use cairn_pr::actions;
 use std::path::Path;
@@ -309,7 +309,7 @@ async fn refresh_pr_for_job_populates_github_state_fields() {
                     )
                     .await?;
                 let row = rows.next().await?.unwrap();
-                Ok::<_, cairn_core::internal::storage::DbError>((
+                Ok::<_, cairn_core_base::storage::DbError>((
                     row.opt_text(0)?,
                     row.opt_text(1)?,
                     row.opt_text(2)?,
@@ -353,7 +353,7 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
     let config_dir = cfg.path().join("config");
     let workspace = cfg.path().join("feature");
     common::provision_jj_workspace(&config_dir, repo.path(), &workspace, "feature");
-    cairn_core::diff::write_wide_diff_fixture(&workspace);
+    cairn_core_base::diff::write_wide_diff_fixture(&workspace);
     jj::seal(
         &jj::environment(&bin, &config_dir),
         &workspace,
@@ -503,7 +503,7 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
     assert!(!default.contains("parent-only.txt"), "{default}");
     assert!(!default.contains("```diff"));
     let cached_range = |patches| {
-        cairn_core::diff::node_cached_diff(
+        cairn_core_base::diff::node_cached_diff(
             &orch.db.local,
             &job,
             &orch.jj_binary_path,
@@ -583,11 +583,15 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
         )
         .await
         .unwrap();
-        let archived =
-            cairn_core::diff::node_base_tip_diff(db, &job, &orch.jj_binary_path, &orch.config_dir)
-                .await
-                .unwrap()
-                .unwrap();
+        let archived = cairn_core_base::diff::node_base_tip_diff(
+            db,
+            &job,
+            &orch.jj_binary_path,
+            &orch.config_dir,
+        )
+        .await
+        .unwrap()
+        .unwrap();
         assert_eq!(archived.base_sha, base);
         assert_eq!(archived.tip_sha, head);
         assert_eq!(archived.files.len(), 73);
@@ -623,7 +627,7 @@ async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_jo
     git.expect_run()
         .withf(|_, args| *args == ["symbolic-ref", "--quiet", "HEAD"])
         .returning(|_, _| {
-            Ok(cairn_core::internal::services::GitOutput {
+            Ok(cairn_core_base::services::GitOutput {
                 success: true,
                 stdout: "refs/heads/feature".to_string(),
                 stderr: String::new(),
@@ -1460,7 +1464,7 @@ async fn public_local_merge_recovers_after_its_mr_record_fails() {
                 .current_dir(repo)
                 .output()
                 .map_err(|error| error.to_string())?;
-            Ok(cairn_core::internal::services::GitOutput {
+            Ok(cairn_core_base::services::GitOutput {
                 success: output.status.success(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),

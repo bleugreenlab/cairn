@@ -27,7 +27,7 @@ use cairn_vcs::jj::StoreGit;
 
 use crate::models::{BranchTarget, Continuity, ForkSource, UpstreamCut};
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 const NOTHING_FILED: &str = "Nothing was filed.";
 
@@ -171,7 +171,7 @@ async fn cut_project(orch: &Orchestrator, project_key: &str) -> Result<CutProjec
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Project {project_key} not found. {NOTHING_FILED}"))?;
-    let project = crate::projects::crud::get_db(&db, &project_id)
+    let project = cairn_core_base::projects::crud::get_db(&db, &project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Project {project_key} not found. {NOTHING_FILED}"))?;
@@ -205,7 +205,8 @@ async fn cut_project(orch: &Orchestrator, project_key: &str) -> Result<CutProjec
     )
     .await?
     .ok_or_else(|| format!("Project {key} has no default branch. {NOTHING_FILED}"))?;
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
     Ok(CutProject {
         project_id,
         key,
@@ -263,7 +264,7 @@ pub async fn refuse_stewarded_issue(
     let db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
         crate::execution::filing::resolve_project_and_issue(&db, project_key, number).await?;
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id)
         .await
         .map_err(|error| error.to_string())?;
     match super::filing::remembered_for_issue(&db, &issue_id)
@@ -385,7 +386,7 @@ async fn landings(
             "SELECT id, title FROM issues WHERE project_id = ?1 AND number = ?2",
             (project.project_id.clone(), number),
             |row| {
-                use crate::storage::RowExt as _;
+                use cairn_core_base::storage::RowExt as _;
                 Ok((row.text(0)?, row.text(1)?))
             },
         )
@@ -408,7 +409,7 @@ async fn landings(
                 project.fork_branch.clone(),
             ),
             |row| {
-                use crate::storage::RowExt as _;
+                use cairn_core_base::storage::RowExt as _;
                 row.text(0)
             },
         )
@@ -450,15 +451,18 @@ fn order_in_fork(
             ))
         }
     };
-    let upstream_tip =
-        crate::jj::remote_bookmark_target(store, crate::jj::READ_ONLY_REMOTE, upstream_branch)?
-            .ok_or_else(|| {
-                format!(
-                    "`{upstream_branch}@upstream` is not in the store yet: upstream tracking has \
+    let upstream_tip = cairn_core_base::jj::remote_bookmark_target(
+        store,
+        cairn_core_base::jj::READ_ONLY_REMOTE,
+        upstream_branch,
+    )?
+    .ok_or_else(|| {
+        format!(
+            "`{upstream_branch}@upstream` is not in the store yet: upstream tracking has \
                      not imported upstream's `{upstream_branch}`. File again once the upstream \
                      poll has fetched it. {NOTHING_FILED}"
-                )
-            })?;
+        )
+    })?;
     let git = StoreGit::of(store)?;
     for source in &sources {
         let landing = format!("{}'s landing {}", source.issue_ref, short(&source.commit));
@@ -662,7 +666,7 @@ pub fn check_provenance(
         // followed by prose) is refused rather than read as provenance or
         // silently skipped; a line that only mentions the trailer, quoted or
         // mid-sentence, is ignored.
-        let trailers: Vec<&str> = crate::jj::final_trailer_block(&commit.message)
+        let trailers: Vec<&str> = cairn_core_base::jj::final_trailer_block(&commit.message)
             .into_iter()
             .filter(|(key, _)| *key == FORK_COMMIT_TRAILER)
             .map(|(_, value)| value)
@@ -893,14 +897,15 @@ pub async fn publish_step(
             base.declared()
         )
     })?;
-    let project = crate::projects::crud::get_db(db, project_id)
+    let project = cairn_core_base::projects::crud::get_db(db, project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("project {project_id} no longer exists"))?;
     let upstream_repository = project
         .upstream_full_name
         .ok_or("this project no longer records an upstream repository; nothing was pushed")?;
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
     let (read_store, read_branch, upstream_branch) = (
         store.clone(),
         branch.to_string(),
@@ -908,9 +913,9 @@ pub async fn publish_step(
     );
     let read_cut = cut.clone();
     let (upstream_tip, head, provenance) = tokio::task::spawn_blocking(move || {
-        let upstream_tip = crate::jj::remote_bookmark_target(
+        let upstream_tip = cairn_core_base::jj::remote_bookmark_target(
             &read_store,
-            crate::jj::READ_ONLY_REMOTE,
+            cairn_core_base::jj::READ_ONLY_REMOTE,
             &upstream_branch,
         )?
         .ok_or_else(|| {

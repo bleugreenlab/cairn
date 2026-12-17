@@ -21,7 +21,7 @@ use tokio::sync::{mpsc, oneshot};
 
 use crate::execution::checks::{BatchProgress, CheckPhaseStatus};
 use crate::security::{RedactionPolicy, Sanitizer};
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 use super::plan::LEG_RESULT_MARKER;
 
@@ -370,7 +370,7 @@ mod tests {
                 path: path.clone(),
                 split: None,
             },
-            crate::security::redaction_policy(dir.path()),
+            cairn_core_base::security::sanitize::redaction_policy(dir.path()),
             |id: &str| {
                 if id == "exec-7" {
                     "fedora".into()
@@ -487,7 +487,7 @@ mod tests {
                     done: done_flag.clone(),
                 }),
             },
-            crate::security::redaction_policy(dir.path()),
+            cairn_core_base::security::sanitize::redaction_policy(dir.path()),
             |id: &str| id.to_string(),
             rx,
             done_rx,

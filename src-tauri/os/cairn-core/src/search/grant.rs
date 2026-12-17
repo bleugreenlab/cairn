@@ -254,7 +254,7 @@ impl SearchGrant {
         &self,
         config_dir: &std::path::Path,
         deny: &[std::path::PathBuf],
-        outbox: &crate::storage::LocalDb,
+        outbox: &cairn_core_base::storage::LocalDb,
         keys: std::collections::HashSet<String>,
     ) -> std::collections::HashSet<String> {
         let Some(files) = &self.files else {
@@ -313,7 +313,7 @@ impl SearchGrant {
             .query_opt(
                 "SELECT repo_path FROM projects WHERE id = ?1",
                 (coordinate.project_id.clone(),),
-                |row| crate::storage::RowExt::text(row, 0),
+                |row| cairn_core_base::storage::RowExt::text(row, 0),
             )
             .await
             .ok()
@@ -328,7 +328,7 @@ impl SearchGrant {
                 &coordinate.object_repository_path,
                 &coordinate.default_commit_id,
                 &coordinate.commit_id,
-                &crate::git::object_read::serve_limits(),
+                &cairn_core_base::git::object_read::serve_limits(),
             )
             .unwrap_or_default();
         let checkout: std::path::PathBuf = checkout.into();

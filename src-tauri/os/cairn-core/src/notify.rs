@@ -4,7 +4,7 @@
 //! application's shared [`EventEmitter`].
 
 use crate::models;
-use crate::services::EventEmitter;
+use cairn_core_base::services::EventEmitter;
 pub use cairn_db::changes::*;
 use serde_json::json;
 use std::sync::Arc;
@@ -49,7 +49,7 @@ impl Notifier {
 
     /// Announce an artifact write, scoped to the job that owns it. `db` is the
     /// database the artifact was written to.
-    pub async fn artifact(&self, db: &crate::storage::LocalDb, a: &models::Artifact) {
+    pub async fn artifact(&self, db: &cairn_core_base::storage::LocalDb, a: &models::Artifact) {
         let change = artifact_db_change_for_id(db, &a.id, "update").await;
         let _ = self.emitter.emit("db-change", change);
         // Every artifact write announces itself here, so this is the one place
@@ -63,7 +63,7 @@ impl Notifier {
     /// row is gone, so the scope is read from its job.
     pub(crate) async fn artifact_deleted(
         &self,
-        db: &crate::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
         job_id: &str,
         artifact_id: &str,
     ) {
@@ -96,7 +96,7 @@ impl Notifier {
 mod tests {
     use super::*;
     use crate::models::IssueStatus;
-    use crate::services::testing::CapturingEmitter;
+    use cairn_core_base::services::testing::CapturingEmitter;
 
     fn test_thread(name: &str) -> models::Thread {
         models::Thread {

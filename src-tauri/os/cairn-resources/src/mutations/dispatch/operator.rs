@@ -11,9 +11,9 @@ use cairn_core::channels::{agent_message, operator_message, provider_notify_fit}
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::internal::storage::RowExt;
 use cairn_core::operator::messages::{self, HeadlineLink, NewDelivery, NewMessage, MAX_CHARS};
 use cairn_core::operator::{AnsweredVia, MessageFilter, SeenVia, Via};
+use cairn_core_base::storage::RowExt;
 
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -139,9 +139,10 @@ async fn sender_thread(orch: &Orchestrator, home: &str) -> Result<Option<SenderT
     };
     let project = cairn_uri::canonical_project(&project);
     let db = orch.db.for_project(&project).await;
-    let Some(thread_id) = cairn_core::threads::thread_id_by_home(&db, &project, &home)
-        .await
-        .map_err(|error| error.to_string())?
+    let Some(thread_id) =
+        cairn_core_base::threads::address::thread_id_by_home(&db, &project, &home)
+            .await
+            .map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };
@@ -206,7 +207,7 @@ async fn headline_request(
                 return Err(refusal());
             }
             let row_id = pk.parse::<i64>().map_err(|_| refusal())?;
-            let store = cairn_core::threads::db_store::open_existing(&thread.thread_id)
+            let store = cairn_core_base::threads::store::open_existing(&thread.thread_id)
                 .await?
                 .ok_or_else(|| format!("{uri} names no headline: your thread has written none"))?;
             let live = store
@@ -388,7 +389,7 @@ async fn send(
     {
         return Err("Refused: a message to the operator is sent by a live thread or issue node, and this request speaks for no run.".to_string());
     }
-    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a live agent node may send the operator a message: {error}")
@@ -728,11 +729,11 @@ async fn mark_seen(
 mod tests {
     use super::super::dispatch_resource_change;
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use cairn_core::internal::services::testing::{CapturingEmitter, TestServicesBuilder};
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
     use cairn_core::operator::{messages, SeenVia, State};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     const SETTINGS: &str = "channels:\n  app:\n    purpose: everything else\n  imessage:\n    enabled: true\n    to: '+15551234567'\n    purpose: blocking me or costing by the hour\n  telegram:\n    enabled: true\n    chatId: '-100'\n";
@@ -767,7 +768,7 @@ mod tests {
             (general_id.as_str(), "r-live"),
             (other_id.as_str(), "r-other"),
         ] {
-            cairn_core::threads::db_store::use_test_path(
+            cairn_core_base::threads::store::use_test_path(
                 thread,
                 dir.join(format!("{name}-{thread}.db")),
             );
@@ -1093,7 +1094,7 @@ mod tests {
             message.headline.as_deref(),
             Some("cairn://p/prj/general/db/headlines/1")
         );
-        let store = cairn_core::threads::db_store::open_existing(&general_thread_id(&orch).await)
+        let store = cairn_core_base::threads::store::open_existing(&general_thread_id(&orch).await)
             .await
             .unwrap()
             .unwrap();
@@ -1467,7 +1468,7 @@ mod tests {
                 "SELECT recipient_job_id, recipient_run_id FROM message_recipients WHERE message_id = ?1",
                 cairn_db::turso::params![notice.clone()],
                 |row| {
-                    use cairn_core::internal::storage::RowExt;
+                    use cairn_core_base::storage::RowExt;
                     Ok((row.text(0)?, row.opt_text(1)?))
                 },
             )

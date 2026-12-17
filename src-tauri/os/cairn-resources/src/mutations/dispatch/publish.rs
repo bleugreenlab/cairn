@@ -88,10 +88,8 @@ async fn requester(
             "Starting a publication requires the desktop operator or an authenticated run".into(),
         );
     }
-    let agent =
-        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
-    let (run, _) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
+    let (run, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
     if run.project_key != project_key {
         return Err(format!(
             "a publication is started from its own project; this run belongs to {}",

@@ -57,7 +57,7 @@ use crate::backends::{
 };
 use crate::orchestrator::inference_route::{self, ready_blocking};
 use crate::orchestrator::Orchestrator;
-use crate::storage::run_db_blocking;
+use cairn_core_base::storage::run_db_blocking;
 
 /// The name diagnostics and transcripts give this provider.
 pub(crate) const INFERENCE_BACKEND_NAME: &str = "Cairn inference";

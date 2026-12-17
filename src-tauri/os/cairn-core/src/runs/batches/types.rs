@@ -706,7 +706,7 @@ pub struct ResolvedRunBatch {
     /// Preregistered output owners, aligned with `resolved`; the owner retains the original item index.
     pub output_owners: Vec<Option<cairn_uri::OutputOwner>>,
     pub request: crate::callback::types::McpCallbackRequest,
-    pub run_context: Option<crate::callback::run_context::RunContext>,
+    pub run_context: Option<cairn_core_base::run_context::RunContext>,
     pub resolved: Vec<(String, Result<RunSpec, String>)>,
     pub tool_use_id: String,
     pub stop_on_error: bool,

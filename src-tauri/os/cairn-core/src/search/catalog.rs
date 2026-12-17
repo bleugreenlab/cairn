@@ -14,7 +14,7 @@
 //! address an agent can read, resource kinds and sources outside the
 //! database alike.
 
-use crate::storage::retention::is_thread_namespace;
+use cairn_core_base::storage::retention::is_thread_namespace;
 
 /// Why a table is never indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -685,7 +685,7 @@ mod tests {
 
     use super::*;
     use crate::models::SearchContentType;
-    use crate::storage::{LocalDb, RowExt, ThreadRowSource};
+    use cairn_core_base::storage::{LocalDb, RowExt, ThreadRowSource};
 
     /// The catalog document every `class` must appear in.
     const DOC: &str = include_str!("../../../../../docs/search.md");
@@ -751,7 +751,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_table_is_classified_once() {
-        let db = crate::storage::migrated_test_db("search-catalog.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("search-catalog.db").await;
         assert_eq!(
             audit(SEARCH_CATALOG, &tables(&db).await),
             CatalogAudit::default(),
@@ -762,7 +762,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unclassified_table_fails_the_audit() {
-        let db = crate::storage::migrated_test_db("search-catalog-injected.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("search-catalog-injected.db").await;
         db.execute_script(include_str!(
             "../../../cairn-db/src/storage/reclaim/thread_namespace_fixture.sql"
         ))
@@ -787,7 +787,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_triggers_and_indexed_tables_agree() {
-        let db = crate::storage::migrated_test_db("search-catalog-triggers.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("search-catalog-triggers.db").await;
         let triggered: BTreeSet<String> = schema_names(&db, "trigger")
             .await
             .into_iter()
@@ -860,8 +860,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let thread_id = "search-catalog-thread";
         let path = dir.path().join("thread.db");
-        crate::threads::db_store::use_test_path(thread_id, path.clone());
-        let store = crate::threads::db_store::open_path(path).await.unwrap();
+        cairn_core_base::threads::store::use_test_path(thread_id, path.clone());
+        let store = cairn_core_base::threads::store::open_path(path)
+            .await
+            .unwrap();
         store
             .execute_script(
                 "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, note TEXT,

@@ -25,10 +25,10 @@ mod parent_tests {
 
     use super::*;
     use crate::issues::crud;
-    use crate::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("parent-issue-relations.db").await
+        cairn_core_base::storage::migrated_test_db("parent-issue-relations.db").await
     }
 
     async fn seed_parent_child(db: &LocalDb) {

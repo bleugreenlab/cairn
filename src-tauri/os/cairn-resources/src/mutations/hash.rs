@@ -1,7 +1,7 @@
 use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceTargetHash;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_mcp::handlers::skills_resources;
 use cairn_uri::{classify_uri, CairnResource};

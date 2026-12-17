@@ -38,7 +38,7 @@
 use cairn_db::turso::Value as SqlValue;
 
 use crate::execution::approvals::ApprovalScope;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// One top-level job held Blocked because its turn ended without its output.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -127,7 +127,7 @@ struct Candidate {
 /// first. A candidate whose facts cannot be derived (a malformed snapshot) is
 /// logged and left off; one bad job never fails the reader.
 pub async fn blocked_on_output_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     scope: &ApprovalScope,
 ) -> DbResult<Vec<BlockedOnOutput>> {
     let mut candidates = Vec::new();
@@ -301,7 +301,7 @@ pub mod testing {
                     params![job_id.as_str(), ended_at],
                 )
                 .await?;
-                Ok::<_, crate::storage::DbError>(())
+                Ok::<_, cairn_core_base::storage::DbError>(())
             })
         })
         .await
@@ -315,7 +315,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::execution::approvals::testing::{query_plan, steps_reaching};
     async fn fixture(name: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         seed_blocked_planner(&db, "i4", 4, "j-plan", 500).await;
         db
     }
@@ -410,7 +410,7 @@ pub(crate) mod tests {
     /// many turn ends replay.
     #[tokio::test]
     async fn a_published_idle_delivery_builder_owes_no_handoff() {
-        let db = crate::storage::migrated_test_db("missing-output-delivery.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("missing-output-delivery.db").await;
         let snapshot = serde_json::json!({
             "recipe": {
                 "id": "r", "name": "R", "description": null, "trigger": "manual",

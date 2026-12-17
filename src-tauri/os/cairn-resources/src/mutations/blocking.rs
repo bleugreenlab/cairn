@@ -11,7 +11,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::blocking::{
     BlockingApplied, BlockingGroupOutcome, BlockingKind, BlockingResult,
 };
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_uri::{parse_uri, CairnResource};
 
 /// Map a task spawn onto the change indices its payloads came from, one task
@@ -397,7 +397,7 @@ async fn question_memo(
         .run_id
         .clone()
         .ok_or("payload.ordinal needs an authenticated workflow run")?;
-    let db = cairn_core::internal::execution::routing::routing_db_for_id(&orch.db, &run_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, &run_id)
         .await
         .map_err(|error| error.to_string())?;
     let agent = {
@@ -411,7 +411,7 @@ async fn question_memo(
                     )
                     .await?;
                 Ok(match rows.next().await? {
-                    Some(row) => cairn_core::internal::storage::RowExt::opt_text(&row, 0)?,
+                    Some(row) => cairn_core_base::storage::RowExt::opt_text(&row, 0)?,
                     None => None,
                 })
             })
@@ -567,16 +567,15 @@ async fn run_tasks_group(
             "Failed to resolve caller node for task spawn: authenticated agent request is missing its run ID",
         );
     };
-    let routing_db =
-        match cairn_core::internal::execution::routing::routing_db_for_id(&orch.db, run_id).await {
-            Ok(db) => db,
-            Err(e) => {
-                return BlockingGroupOutcome::refuse_all(
-                    indices,
-                    format!("Failed to resolve caller node for task spawn: {e}"),
-                )
-            }
-        };
+    let routing_db = match cairn_core_base::routing::routing_db_for_id(&orch.db, run_id).await {
+        Ok(db) => db,
+        Err(e) => {
+            return BlockingGroupOutcome::refuse_all(
+                indices,
+                format!("Failed to resolve caller node for task spawn: {e}"),
+            )
+        }
+    };
     let routing = match resolve_task_routing(&routing_db, run_id, &coords).await {
         Ok(routing) => routing,
         // Surface caller-resolution / "Node '…' not found" errors rather than
@@ -816,12 +815,14 @@ async fn run_cross_node_task_spawn(
         };
         match cairn_core::internal::execution::jobs::create_child_task(orch, input) {
             Ok(result) => {
-                let uri =
-                    cairn_core::jobs::queries::home_uri_for_job(&orch.db.local, &result.job_id)
-                        .await
-                        .ok()
-                        .flatten()
-                        .unwrap_or_else(|| result.job_id.clone());
+                let uri = cairn_core_base::jobs::queries::home_uri_for_job(
+                    &orch.db.local,
+                    &result.job_id,
+                )
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| result.job_id.clone());
                 lines.push(format!("- {} ({})", uri, task.description));
             }
             // Surface clear errors (e.g. target node has no branch coordinate) rather than
@@ -866,10 +867,10 @@ fn delegated_task_payload(task: TaskPayload) -> DelegatedTaskPayload {
 #[cfg(test)]
 mod non_blocking_question_tests {
     use super::*;
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
     use std::sync::Arc;
 
     async fn orch_with_db() -> (Orchestrator, Arc<LocalDb>) {

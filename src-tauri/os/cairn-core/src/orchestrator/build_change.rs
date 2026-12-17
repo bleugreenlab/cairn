@@ -14,7 +14,7 @@ use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// A project is told about a rebuild when one of its threads took a turn this
 /// recently. A project nobody is working in hears about the next rebuild after
@@ -280,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_owed_notice_survives_reboots_until_it_is_settled() {
-        let db = crate::storage::migrated_test_db("build-change.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("build-change.db").await;
         assert_eq!(record_boot(&db, "1.0.0", "a", 100).await.unwrap(), None);
         assert_eq!(record_boot(&db, "1.0.0", "a", 110).await.unwrap(), None);
         let change = record_boot(&db, "1.0.1", "c", 130).await.unwrap().unwrap();
@@ -305,7 +305,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rebuild_back_to_the_owed_start_owes_nothing() {
-        let db = crate::storage::migrated_test_db("build-change-back.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("build-change-back.db").await;
         record_boot(&db, "1", "a", 1).await.unwrap();
         assert!(record_boot(&db, "2", "b", 2).await.unwrap().is_some());
         assert_eq!(record_boot(&db, "1", "a", 3).await.unwrap(), None);

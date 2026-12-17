@@ -32,7 +32,7 @@ use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
 
 use crate::execution::cache::{CheckResultCacheEntry, SuppressedCheck, SuppressedScope};
-use crate::storage::{DbResult, RowExt};
+use cairn_core_base::storage::{DbResult, RowExt};
 
 /// Identical infrastructure failures of one review lane before it is held.
 ///
@@ -165,7 +165,7 @@ pub(crate) fn short_signature(signature: &str) -> &str {
 /// latest wave only re-stamped it: that wave was held, under facts the record
 /// does not otherwise keep.
 pub(crate) async fn lane_trip_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
@@ -280,7 +280,7 @@ pub(crate) async fn lane_trip_conn(
             row.opt_text(20)?.as_deref(),
             row.opt_text(21)?.as_deref(),
         )
-        .map_err(crate::storage::DbError::internal)?,
+        .map_err(cairn_core_base::storage::DbError::internal)?,
     };
     Ok(Some(SuppressedCheck {
         domain: crate::execution::cache::InfraRepairDomain::Lane,
@@ -316,7 +316,7 @@ pub(crate) struct ReviewFailureFacts {
 /// observation records one. Review only, like the breaker: a manual re-test
 /// under different machines must not stand in for the review lane's record.
 pub(crate) async fn newest_review_failure_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
@@ -389,7 +389,7 @@ pub(crate) async fn newest_review_failure_conn(
 /// complete a tripped group, which is the next wave's answer while the fleet
 /// stays as it was.
 pub(crate) async fn held_lane_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
@@ -423,7 +423,9 @@ pub struct HeldLane {
 /// database. Driven from unresolved issues' jobs and their infrastructure rows
 /// (the access path the dormant re-arm uses), so its cost follows live work
 /// rather than the check history.
-pub async fn held_review_lanes(dbs: &crate::db::DbState) -> Result<Vec<HeldLane>, String> {
+pub async fn held_review_lanes(
+    dbs: &cairn_core_base::db::DbState,
+) -> Result<Vec<HeldLane>, String> {
     let mut held = Vec::new();
     for db in dbs.all_dbs().await {
         let lanes = db
@@ -487,7 +489,7 @@ pub async fn held_review_lanes(dbs: &crate::db::DbState) -> Result<Vec<HeldLane>
                             });
                         }
                     }
-                    Ok::<_, crate::storage::DbError>(held)
+                    Ok::<_, cairn_core_base::storage::DbError>(held)
                 })
             })
             .await

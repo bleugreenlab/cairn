@@ -4,12 +4,12 @@ use super::{
     suspend_run_for_durable_wait, transition_to_warm_state, StopReason,
 };
 use crate::agent_process::process::{GoalPauseOwner, RunHandle};
-use crate::db::DbState;
 use crate::models::{RunStatus, TurnEndReason};
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-use crate::services::testing::TestServicesBuilder;
-use crate::services::EventEmitter;
-use crate::storage::{DbError, LocalDb, RowExt, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::services::EventEmitter;
+use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex};
 use cairn_session::agent_process::completion::TurnFailureDisposition;
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -1197,7 +1197,7 @@ async fn a_lost_turn_s_successor_stands_down_when_the_head_moved_after_the_resum
         move |gate| {
             assert!(gate.commit(|| true));
             // Between the resume and the successor, the job moves on.
-            crate::storage::run_db_blocking(move || async move {
+            cairn_core_base::storage::run_db_blocking(move || async move {
                 local
                     .write(|conn| {
                         Box::pin(async move {
@@ -2509,7 +2509,7 @@ mod backend_turn {
             let callback_fired = fired.clone();
             *emitter.on_db_change.lock().unwrap() = Some(Box::new(move || {
                 let db = callback_orch.db.local.clone();
-                let has_result = crate::storage::run_db_blocking({
+                let has_result = cairn_core_base::storage::run_db_blocking({
                     let db = db.clone();
                     move || async move {
                         db.query_opt_i64(
@@ -2529,7 +2529,7 @@ mod backend_turn {
                 let _guard = lock
                     .try_lock()
                     .expect("result publication releases launch authority");
-                crate::storage::run_db_blocking(move || async move {
+                cairn_core_base::storage::run_db_blocking(move || async move {
                 if same_run {
                     assert_eq!(db.query_opt_text(
                         "SELECT state FROM runtime_admission_requests WHERE request_id='terminal-call'", (),
@@ -3975,7 +3975,7 @@ async fn owned_failure_answers_all_calls_before_publication() {
             "a stale registration cannot record its cause"
         );
         const CAUSE: &str = "provider refused\nAuthorization: Bearer abcdefgh12345678";
-        let sanitized = crate::security::sanitize::failure_cause(CAUSE).unwrap();
+        let sanitized = cairn_core_base::security::sanitize::failure_cause(CAUSE).unwrap();
         assert!(!sanitized.contains("abcdefgh12345678"));
         assert!(!sanitized.chars().any(char::is_control));
         let expected_cause = if delegated {
@@ -4004,7 +4004,7 @@ async fn owned_failure_answers_all_calls_before_publication() {
                 .try_lock()
                 .expect("settlement publication must not hold launch lock");
             let db = callback_orch.db.local.clone();
-            let count = crate::storage::run_db_blocking(move || async move {
+            let count = cairn_core_base::storage::run_db_blocking(move || async move {
                 db.query_opt_i64(
                     "SELECT COUNT(*) FROM events WHERE event_type='tool_result' AND json_extract(data,'$.raw.reason')='process_lost'",
                     (),
@@ -4012,7 +4012,7 @@ async fn owned_failure_answers_all_calls_before_publication() {
             }).unwrap();
             assert_eq!(count, Some(2), "first notification sees every answer");
             let db = callback_orch.db.local.clone();
-            let cause = crate::storage::run_db_blocking(move || async move {
+            let cause = cairn_core_base::storage::run_db_blocking(move || async move {
                 db.query_opt_text("SELECT error_message FROM runs WHERE id=?1", (run,))
                     .await
                     .map_err(|error| error.to_string())
@@ -4120,7 +4120,7 @@ async fn owned_failure_drains_write_without_launch_lock_and_blocks_retry() {
         assert!(writer_orch.has_terminal_completion_claim("run-drain"));
         assert!(writer_orch.is_turn_terminal_claimed("turn-drain"));
         let shutdown_orch = writer_orch.clone();
-        crate::storage::run_db_blocking(move || async move {
+        cairn_core_base::storage::run_db_blocking(move || async move {
             Ok::<_, String>(
                 super::stop::stop_agents_for_host_shutdown(
                     &shutdown_orch,
@@ -4148,7 +4148,7 @@ async fn owned_failure_drains_write_without_launch_lock_and_blocks_retry() {
             "transport teardown must not erase completion authority"
         );
         let db = writer_orch.db.local.clone();
-        let state = crate::storage::run_db_blocking(move || async move {
+        let state = cairn_core_base::storage::run_db_blocking(move || async move {
             db.query_opt_text("SELECT state FROM turns WHERE id='turn-drain'", ())
                 .await
                 .map_err(|e| e.to_string())

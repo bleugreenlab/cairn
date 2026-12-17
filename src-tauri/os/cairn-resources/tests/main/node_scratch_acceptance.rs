@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::RowExt;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;

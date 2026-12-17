@@ -20,7 +20,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Child;
 
-use cairn_core::internal::storage::{db_set_paths, db_set_size, LocalDb, RowExt};
+use cairn_core_base::storage::{db_set_paths, db_set_size, LocalDb, RowExt};
 
 const DEFAULT_WORKERS: usize = 6;
 const DEFAULT_ITERS: usize = 200;
@@ -411,7 +411,7 @@ async fn run_worker(
                     .query("SELECT value FROM counters WHERE id = 'shared'", ())
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    cairn_core::internal::storage::DbError::Row("missing shared".into())
+                    cairn_core_base::storage::DbError::Row("missing shared".into())
                 })?;
                 let value = row.i64(0)?;
                 conn.execute(
@@ -452,7 +452,7 @@ async fn run_worker(
     Ok(())
 }
 
-async fn open_probe_db(path: &Path) -> Result<LocalDb, cairn_core::internal::storage::DbError> {
+async fn open_probe_db(path: &Path) -> Result<LocalDb, cairn_core_base::storage::DbError> {
     let mut last_error = None;
     for _ in 0..6_000 {
         match LocalDb::open(path).await {
@@ -465,23 +465,23 @@ async fn open_probe_db(path: &Path) -> Result<LocalDb, cairn_core::internal::sto
         }
     }
     Err(last_error.unwrap_or_else(|| {
-        cairn_core::internal::storage::DbError::internal("LocalDb open retry exhausted")
+        cairn_core_base::storage::DbError::internal("LocalDb open retry exhausted")
     }))
 }
 
-async fn read_shared(db: &LocalDb) -> Result<i64, cairn_core::internal::storage::DbError> {
+async fn read_shared(db: &LocalDb) -> Result<i64, cairn_core_base::storage::DbError> {
     query_count(db, "SELECT value FROM counters WHERE id = 'shared'").await
 }
 
 async fn query_count(
     db: &LocalDb,
     sql: &'static str,
-) -> Result<i64, cairn_core::internal::storage::DbError> {
+) -> Result<i64, cairn_core_base::storage::DbError> {
     db.read(|conn| {
         Box::pin(async move {
             let mut rows = conn.query(sql, ()).await?;
             let row = rows.next().await?.ok_or_else(|| {
-                cairn_core::internal::storage::DbError::Row("missing integer row".into())
+                cairn_core_base::storage::DbError::Row("missing integer row".into())
             })?;
             row.i64(0)
         })
@@ -492,13 +492,14 @@ async fn query_count(
 async fn query_text(
     db: &LocalDb,
     sql: &'static str,
-) -> Result<String, cairn_core::internal::storage::DbError> {
+) -> Result<String, cairn_core_base::storage::DbError> {
     db.read(|conn| {
         Box::pin(async move {
             let mut rows = conn.query(sql, ()).await?;
-            let row = rows.next().await?.ok_or_else(|| {
-                cairn_core::internal::storage::DbError::Row("missing text row".into())
-            })?;
+            let row = rows
+                .next()
+                .await?
+                .ok_or_else(|| cairn_core_base::storage::DbError::Row("missing text row".into()))?;
             row.text(0)
         })
     })

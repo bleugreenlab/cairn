@@ -16,7 +16,7 @@ use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackR
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::internal::runs::batches::{cancel, detached};
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_uri::CairnResource;
 
 pub(super) async fn dispatch(
@@ -130,7 +130,7 @@ pub(super) async fn dispatch(
             .await
             .ok()
             .flatten();
-        let right = cairn_core::jobs::queries::home_uri_for_job(&db, &owner)
+        let right = cairn_core_base::jobs::queries::home_uri_for_job(&db, &owner)
             .await
             .ok()
             .flatten()
@@ -245,7 +245,7 @@ async fn authorize(
     {
         return Ok(());
     }
-    let holder = cairn_core::jobs::queries::home_uri_for_job(db, owner)
+    let holder = cairn_core_base::jobs::queries::home_uri_for_job(db, owner)
         .await
         .ok()
         .flatten()

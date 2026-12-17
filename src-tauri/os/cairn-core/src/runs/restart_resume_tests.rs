@@ -5,10 +5,10 @@
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use crate::agent_process::orphan::RecordingProcessTable;
 use crate::agent_process::process::RunHandle;
-use crate::db::DbState;
 use crate::orchestrator::Orchestrator;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::{migrated_test_db, LocalDb, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{migrated_test_db, LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use std::sync::{Arc, Mutex};
 /// This host's boot. Every seeded run starts long before it, so the sweep reads
@@ -1777,7 +1777,7 @@ async fn a_clean_idle_delivery_builder_is_never_owed_a_resume() {
 }
 /// The jobs the unowned-running sweep's candidate query selects.
 async fn unowned_candidates(db: &LocalDb) -> Vec<String> {
-    use crate::storage::RowExt as _;
+    use cairn_core_base::storage::RowExt as _;
     db.query_all(
         crate::orchestrator::lifecycle::UNOWNED_CANDIDATE_SQL,
         (),
@@ -2032,7 +2032,7 @@ async fn seed_parent_coordinator(db: &LocalDb, number: i64) {
 /// `(recipient, key, content_ref, fingerprint)` of every `child-unresumed:` push,
 /// delivered or not.
 async fn unresumed_pushes(db: &LocalDb) -> Vec<(String, String, String, String)> {
-    use crate::storage::RowExt as _;
+    use cairn_core_base::storage::RowExt as _;
     db.query_all(
         "SELECT recipient, key, content_ref, fingerprint FROM attention_pushes
           WHERE key LIKE 'child-unresumed:%'",
@@ -2052,7 +2052,7 @@ async fn unresumed_pushes(db: &LocalDb) -> Vec<(String, String, String, String)>
 /// Every row the child node owns that the sweep could have written to, so a test
 /// can assert it wrote to none of them.
 async fn child_footprint(db: &LocalDb, job: &str) -> String {
-    use crate::storage::RowExt as _;
+    use cairn_core_base::storage::RowExt as _;
     let mut footprint = status(db, job).await;
     for sql in [
         "SELECT id || '/' || state || '/' || COALESCE(end_reason, '-') || '/' || updated_at
@@ -3000,7 +3000,7 @@ async fn seed_shutdown_cut(db: &LocalDb, job: &str, number: i64, rederived: bool
 }
 /// Jobs that read `running` with no pending or running turn behind them.
 async fn running_with_nothing_behind(db: &LocalDb) -> Vec<String> {
-    use crate::storage::RowExt as _;
+    use cairn_core_base::storage::RowExt as _;
     db.query_all(
         "SELECT j.id FROM jobs j WHERE j.status = 'running'
            AND NOT EXISTS (SELECT 1 FROM turns t WHERE t.job_id = j.id
@@ -3615,7 +3615,7 @@ async fn only_the_stranded_sweeps_own_job_is_left_out_of_the_rederivation() {
 /// The restart-resume ledger of `turn`, oldest first: `attempt:N/outcome` per
 /// attempt and `given_up/reason` for a give-up.
 pub async fn ledger(db: &LocalDb, turn: &str) -> Vec<String> {
-    use crate::storage::RowExt as _;
+    use cairn_core_base::storage::RowExt as _;
     db.query_all(
         "SELECT CASE event_type
                   WHEN 'system:restart_resume_attempt' THEN
@@ -4825,7 +4825,7 @@ async fn archival_preserves_cut_resume_state_and_delivery_candidates() {
     .unwrap();
     assert_eq!(db.query_one(
         "SELECT COUNT(*) FROM events WHERE turn_id = 'turn-delivered' AND event_type = 'system:restart_resume_told'",
-        (), |row| crate::storage::RowExt::i64(row, 0),
+        (), |row| cairn_core_base::storage::RowExt::i64(row, 0),
     ).await.unwrap(), 1, "a re-recorded receipt is the same transition");
     let standing = super::resume_ledger(&db, "turn-standing").await.unwrap();
     assert_eq!(standing.attempts, 3);
@@ -4850,9 +4850,9 @@ async fn archival_preserves_cut_resume_state_and_delivery_candidates() {
         let turn = format!("turn-{job}");
         let before = super::resume_ledger(&db, &turn).await.unwrap();
         assert_eq!(before.legacy_attempt, job == "legacy");
-        let archived = crate::archival::archive_execution(
+        let archived = cairn_core_base::archival::archive_execution(
             &db,
-            crate::archival::ArchiveTarget {
+            cairn_core_base::archival::ArchiveTarget {
                 execution_id: format!("exec-{job}"),
                 ranges: vec![],
             },
@@ -4864,7 +4864,7 @@ async fn archival_preserves_cut_resume_state_and_delivery_candidates() {
             "SELECT COUNT(*) FROM events WHERE turn_id = ?1 AND event_type GLOB 'system:restart_resume_*'
                AND (storage_mode != 'zstd' OR data_blob IS NULL)",
             (turn.clone(),),
-            |row| crate::storage::RowExt::i64(row, 0),
+            |row| cairn_core_base::storage::RowExt::i64(row, 0),
         ).await.unwrap();
         assert_eq!(remaining_full, 0, "{turn} has unarchived audit rows");
         assert_eq!(
@@ -4921,6 +4921,6 @@ async fn archival_preserves_cut_resume_state_and_delivery_candidates() {
         "SELECT (SELECT COUNT(*) FROM events WHERE turn_id = 'turn-legacy' AND event_type = 'system:restart_resume_told')
               + (SELECT COUNT(*) FROM cut_resume_ledger WHERE turn_id = 'turn-legacy' AND kind = 'receipt')",
         (),
-        |row| crate::storage::RowExt::i64(row, 0),
+        |row| cairn_core_base::storage::RowExt::i64(row, 0),
     ).await.unwrap(), 0);
 }

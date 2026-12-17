@@ -5,7 +5,7 @@ use cairn_db::turso::params;
 use crate::models::{
     generate_input_schema, parse_template, ActionConfig, CreateActionConfig, UpdateActionConfig,
 };
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 const ACTION_CONFIG_COLUMNS: &str = "
     id, name, description, command_template, input_schema, output_schema,
@@ -425,7 +425,7 @@ pub async fn delete_action_config(db: &LocalDb, id: &str) -> Result<(), String> 
 mod tests {
     use super::*;
     use crate::models::CreateActionConfig;
-    use crate::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     async fn db() -> LocalDb {
         let db =

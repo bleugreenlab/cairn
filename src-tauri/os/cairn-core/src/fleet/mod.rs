@@ -1065,7 +1065,7 @@ pub(crate) struct PureVerdictBatchItem {
 }
 
 async fn register_manual_check_publications(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project_id: String,
     publications: Vec<(String, String)>,
 ) -> Result<(), String> {
@@ -1089,7 +1089,7 @@ async fn register_manual_check_publications(
                     )
                     .await?;
                 if changed != 1 {
-                    return Err(crate::storage::DbError::internal(format!(
+                    return Err(cairn_core_base::storage::DbError::internal(format!(
                         "manual check publication registration failed for {handle}"
                     )));
                 }
@@ -2005,7 +2005,7 @@ impl Fleet {
     /// which is what every test builds -- journals nothing and needs no database.
     pub(crate) fn attach_queue_journal(
         &self,
-        db: Arc<crate::storage::LocalDb>,
+        db: Arc<cairn_core_base::storage::LocalDb>,
         runner_incarnation: String,
     ) {
         queue::spawn_queue_journal(db, runner_incarnation, self.queue.clone());
@@ -2027,7 +2027,7 @@ impl Fleet {
     /// the first this incarnation writes anywhere.
     pub(crate) fn attach_runner_event_journal(
         &self,
-        db: Arc<crate::storage::LocalDb>,
+        db: Arc<cairn_core_base::storage::LocalDb>,
         runner_incarnation: String,
     ) {
         if let Err(error) = self

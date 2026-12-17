@@ -26,7 +26,7 @@ use serde::Serialize;
 
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::detached;
-use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// Every id kind this resolves, with the shape each takes.
 const ID_KINDS: &[(&str, &str)] = &[
@@ -149,11 +149,10 @@ pub(crate) async fn read_request_as(
     handle: Option<&str>,
 ) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
-    let project_id =
-        match cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await {
-            Ok(project_id) => project_id,
-            Err(error) => return Err(error),
-        };
+    let project_id = match cairn_core_base::run_context::project_id_by_key(&db, project).await {
+        Ok(project_id) => project_id,
+        Err(error) => return Err(error),
+    };
     let local = &orch.db.local;
     let checks_db =
         cairn_core::internal::execution::checks::requests::request_db(orch, &project_id)
@@ -1234,11 +1233,9 @@ impl Context {
             .or_else(|| facts.detached.as_ref().map(|row| row.run_id.clone()))
             .or_else(|| facts.wait.as_ref().map(|row| row.run_id.clone()));
         let node = match run_id {
-            Some(run_id) => {
-                cairn_core::internal::callback::run_context::lookup_home_uri_by_run_id(db, &run_id)
-                    .await
-                    .ok()
-            }
+            Some(run_id) => cairn_core_base::run_context::lookup_home_uri_by_run_id(db, &run_id)
+                .await
+                .ok(),
             None => None,
         };
         let machines = facts

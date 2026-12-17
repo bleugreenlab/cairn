@@ -140,7 +140,7 @@ async fn versioned_default_change_preserves_declaration_and_row() {
     std::fs::write(&config, original).unwrap();
     git(&["add", ".cairn/config.yaml"], &fixture.repo);
     git(&["commit", "-qm", "declare default"], &fixture.repo);
-    let before = crate::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
+    let before = cairn_core_base::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "HEAD"]);
     let error = change_default(&fixture, declare("develop"), None, Duration::from_secs(5))
         .await
         .unwrap_err();
@@ -148,7 +148,7 @@ async fn versioned_default_change_preserves_declaration_and_row() {
     assert_eq!(fixture.stored_default().await.as_deref(), Some("main"));
     assert_eq!(std::fs::read_to_string(config).unwrap(), original);
     assert_eq!(
-        crate::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "HEAD"]),
+        cairn_core_base::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "HEAD"]),
         before
     );
 }
@@ -247,7 +247,7 @@ async fn follow_if_declared_rewrites_only_an_existing_declaration() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn declared_checks_reads_default_tip_without_committing_local_edits() {
-    let Some(bin) = crate::jj::tests::jj_bin() else {
+    let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
         return;
     };
     let fixture = fixture().await;
@@ -256,10 +256,11 @@ async fn declared_checks_reads_default_tip_without_committing_local_edits() {
     std::fs::write(&config, "checks:\n  unit:\n    command: echo committed\n").unwrap();
     git(&["add", ".cairn/config.yaml"], &fixture.repo);
     git(&["commit", "-qm", "declare checks"], &fixture.repo);
-    let jj = crate::jj::environment_with_binary(bin, &fixture.orch.config_dir);
-    crate::jj::ensure_project_store(&jj, &fixture.store(), &fixture.repo).unwrap();
-    let before = crate::jj::tests::git_stdout(&fixture.repo, &["rev-list", "--all", "--reflog"]);
-    let tip = crate::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "main"]);
+    let jj = cairn_core_base::jj::environment_with_binary(bin, &fixture.orch.config_dir);
+    cairn_core_base::jj::ensure_project_store(&jj, &fixture.store(), &fixture.repo).unwrap();
+    let before =
+        cairn_core_base::jj::tests::git_stdout(&fixture.repo, &["rev-list", "--all", "--reflog"]);
+    let tip = cairn_core_base::jj::tests::git_stdout(&fixture.repo, &["rev-parse", "main"]);
     let local = "checks:\n  local-only:\n    command: echo uncommitted\n";
     std::fs::write(&config, local).unwrap();
 
@@ -273,7 +274,7 @@ async fn declared_checks_reads_default_tip_without_committing_local_edits() {
     assert!(!declared.checks.contains_key("local-only"));
     assert_eq!(std::fs::read_to_string(&config).unwrap(), local);
     assert_eq!(
-        crate::jj::tests::git_stdout(&fixture.repo, &["rev-list", "--all", "--reflog"]),
+        cairn_core_base::jj::tests::git_stdout(&fixture.repo, &["rev-list", "--all", "--reflog"]),
         before,
         "observing the committed declarations must create no commit"
     );
@@ -284,7 +285,7 @@ async fn declared_checks_reads_default_tip_without_committing_local_edits() {
 /// own commits; edits to one key leave the first and refuse the second.
 #[tokio::test(flavor = "multi_thread")]
 async fn concurrent_workspace_settings_edits_land_unless_they_change_the_same_key() {
-    use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
+    use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
     let fixture = unversioned_fixture().await;
     let orch = &fixture.orch;
     let principal = PrincipalRef::Machine {

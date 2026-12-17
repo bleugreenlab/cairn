@@ -6,9 +6,9 @@
 //! waited, the machine it is pinned to, and that machine's latest refusal in
 //! the machine's own words, which names the running commands it waits behind.
 
-use cairn_core::internal::callback::run_context::project_id_by_key;
 use cairn_core::internal::execution::checks::requests::{self, CheckRequestRow};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::run_context::project_id_by_key;
 
 pub(super) async fn dated_lifecycle_rows(
     conn: &cairn_db::storage::TrackedConnection,

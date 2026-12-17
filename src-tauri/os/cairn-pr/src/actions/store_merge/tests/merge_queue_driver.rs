@@ -40,7 +40,7 @@ landing:
 async fn fixture_with(bin: &str, config: &str) -> (MergeFixture, Arc<Scripted>) {
     let fx = setup_clean_merge_seeded(
         bin,
-        cairn_core::internal::services::RealGitClient,
+        cairn_core_base::services::RealGitClient,
         &[
             (".cairn/config.yaml", config),
             ("migrations/0001_init.sql", "SELECT 1;\n"),
@@ -85,7 +85,7 @@ fn db(fx: &MergeFixture) -> &cairn_db::storage::LocalDb {
 }
 
 fn base(fx: &MergeFixture) -> String {
-    cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap()
+    cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap()
 }
 
 fn origin_main(fx: &MergeFixture) -> String {

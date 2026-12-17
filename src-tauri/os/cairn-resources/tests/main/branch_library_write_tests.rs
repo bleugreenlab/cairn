@@ -353,7 +353,7 @@ async fn record_branch_write_call(db: &LocalDb, tool_use_id: &str, payload: &ser
 // the production write handler without adding another jj store setup.
 async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
     use cairn_common::identity::PrincipalRef;
-    use cairn_core::config::project_config_store::ProjectConfigStore;
+    use cairn_core_base::project_config_store::ProjectConfigStore;
     let project_id = repo
         .orch
         .db
@@ -436,12 +436,10 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         String::from_utf8(out.stdout).unwrap().trim().to_string()
     };
     assert_eq!(git(&["rev-parse", &format!("{}^", snapshot.sha())]), before);
-    let home = cairn_core::internal::callback::run_context::lookup_home_uri_by_run_id(
-        &repo.orch.db.local,
-        "run-change",
-    )
-    .await
-    .unwrap();
+    let home =
+        cairn_core_base::run_context::lookup_home_uri_by_run_id(&repo.orch.db.local, "run-change")
+            .await
+            .unwrap();
     let author = PrincipalRef::Agent {
         node: home,
         run_id: Some("run-change".into()),

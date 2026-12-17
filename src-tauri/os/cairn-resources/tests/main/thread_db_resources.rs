@@ -12,14 +12,14 @@ const INTRUDER_RUN: &str = "thread-db-intruder-run";
 
 async fn fixture() -> (
     tempfile::TempDir,
-    std::sync::Arc<cairn_core::internal::storage::LocalDb>,
+    std::sync::Arc<cairn_core_base::storage::LocalDb>,
     cairn_core::internal::orchestrator::Orchestrator,
     String,
 ) {
     let run = format!("fixture-{}", uuid::Uuid::new_v4());
     let (temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     common::seed_authenticated_thread_run(&db, &format!("project-{PROJECT}"), THREAD, &run).await;
-    cairn_core::threads::db_store::use_test_path(
+    cairn_core_base::threads::store::use_test_path(
         &format!("thread-{run}"),
         temp.path().join("thread-store.db"),
     );
@@ -148,7 +148,7 @@ fn patch_thread(thread: &str, sql: &str) -> serde_json::Value {
 
 struct ConditionFixture {
     _temp: tempfile::TempDir,
-    db: std::sync::Arc<cairn_core::internal::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
     orch: cairn_core::internal::orchestrator::Orchestrator,
 }
 
@@ -180,7 +180,7 @@ async fn condition_fixture() -> &'static ConditionFixture {
                     run,
                 )
                 .await;
-                cairn_core::threads::db_store::use_test_path(
+                cairn_core_base::threads::store::use_test_path(
                     &format!("thread-{run}"),
                     temp.path().join(format!("{run}.db")),
                 );
@@ -197,11 +197,7 @@ async fn condition_fixture() -> &'static ConditionFixture {
 
 /// Wait for the single `condition:` push a fired condition leaves for `run`'s
 /// job. Panics with `surface` named when none arrives.
-async fn await_condition_push(
-    db: &cairn_core::internal::storage::LocalDb,
-    run: &str,
-    surface: &str,
-) {
+async fn await_condition_push(db: &cairn_core_base::storage::LocalDb, run: &str, surface: &str) {
     use cairn_db::storage::RowExt;
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -237,7 +233,7 @@ async fn first_write_creates_thread_database_and_preserves_transaction_policy() 
     )
     .await;
 
-    let store = cairn_core::threads::db_store::open_existing(&format!("thread-{run}"))
+    let store = cairn_core_base::threads::store::open_existing(&format!("thread-{run}"))
         .await
         .unwrap()
         .expect("the CREATE write creates the store");
@@ -429,7 +425,7 @@ async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
         INTRUDER_RUN,
     )
     .await;
-    cairn_core::threads::db_store::use_test_path(
+    cairn_core_base::threads::store::use_test_path(
         &format!("thread-{INTRUDER_RUN}"),
         temp.path().join("intruder-store.db"),
     );

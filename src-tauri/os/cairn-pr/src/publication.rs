@@ -16,11 +16,11 @@
 //! the machinery: an artifact says "the branch has not reached GitHub yet", never
 //! "the bookmark failed to export".
 
-use cairn_core::internal::git::origin_branch_tip;
-use cairn_core::internal::services::GitClient;
 pub(crate) use cairn_core::merge_requests::snapshot::{
     classify_heads, short_commit, DiscoveredPr, HeadComparison, Publication,
 };
+use cairn_core_base::git::origin_branch_tip;
+use cairn_core_base::services::GitClient;
 use std::path::Path;
 
 /// Ask GitHub whether a pull request exists for this head branch.
@@ -188,8 +188,8 @@ pub(crate) const UNVERIFIED_VERDICT_NOTE: &str =
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::services::testing::MockGitClient;
-    use cairn_core::internal::services::GitOutput;
+    use cairn_core_base::services::testing::MockGitClient;
+    use cairn_core_base::services::GitOutput;
 
     fn git_output(success: bool, stdout: &str, stderr: &str) -> GitOutput {
         GitOutput {

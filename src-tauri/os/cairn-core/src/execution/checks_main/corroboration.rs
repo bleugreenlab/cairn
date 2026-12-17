@@ -15,7 +15,7 @@
 //! when a new row lands or the wait ends: [`decide`] is a pure function of them.
 
 use super::*;
-use crate::storage::DbResult;
+use cairn_core_base::storage::DbResult;
 
 /// How long a held red waits for a second host before it is decided without
 /// one.

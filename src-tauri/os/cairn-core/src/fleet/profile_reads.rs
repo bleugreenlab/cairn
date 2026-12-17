@@ -23,8 +23,8 @@ use std::any::Any;
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
 
-use crate::storage::LocalDb;
 use cairn_common::executor_protocol::CommandResourceIdentity;
+use cairn_core_base::storage::LocalDb;
 
 /// How long a memoized read stands without a write through this module.
 pub(super) const PROFILE_READ_TTL_MS: u64 = 30_000;

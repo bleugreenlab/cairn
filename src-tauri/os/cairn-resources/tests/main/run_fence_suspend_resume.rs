@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 use crate::run_fence_suspend_resume_fixtures::{
     delivered_text, operator_approval, stranded_running_turns,
 };
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 // ── A routed batch's own fence crossing (cairn/9123) ───────────────────────────
 //

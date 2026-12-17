@@ -7,7 +7,7 @@ use super::issue_mutation_tests::{
     apply_as_run, change_item, exec_sql, seed_running_node, seed_thread_session_run, seeded_orch,
 };
 use super::*;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 const PARENT: &str = "cairn://p/cairn/harness";
 

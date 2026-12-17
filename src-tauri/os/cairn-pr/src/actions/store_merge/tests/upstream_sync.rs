@@ -7,7 +7,7 @@
 
 use super::*;
 use cairn_core::internal::orchestrator::upstream_merge;
-use cairn_core::internal::storage::RowExt as _;
+use cairn_core_base::storage::RowExt as _;
 
 const PROJECT: &str = "proj-1";
 
@@ -33,7 +33,7 @@ fn set_upstream(fx: &MergeFixture, commit: &str) {
         fx._proj.path(),
         &["update-ref", "refs/remotes/upstream/main", commit],
     );
-    cairn_core::internal::jj::import_remote_bookmark(&fx.jj, &fx.store, "upstream", "main")
+    cairn_core_base::jj::import_remote_bookmark(&fx.jj, &fx.store, "upstream", "main")
         .unwrap()
         .expect("upstream's main imports");
     fx.orch.upstream_sync().observe_for_test(PROJECT, commit);
@@ -171,8 +171,7 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
         "upstream sync attempt",
         move || async move {
             let fx =
-                setup_clean_merge_with_git(&bin, cairn_core::internal::services::RealGitClient)
-                    .await;
+                setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
             let db = fx.orch.db.local.clone();
             db.execute(
             "UPDATE projects SET upstream_full_name = 'up/repo', upstream_default_branch = 'main',
@@ -195,8 +194,7 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
             )
             .await
             .unwrap();
-            let base =
-                cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+            let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
 
             // Without the operator's consent nothing lands, however far behind.
             let first = advance_upstream(&fx, &base, "up1.rs", "one\n");
@@ -281,8 +279,11 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
                 None,
                 None,
                 None,
-                cairn_core::issues::crud::installation_machine_authorship("someone-else", 1)
-                    .unwrap(),
+                cairn_core_base::issues::authorship::installation_machine_authorship(
+                    "someone-else",
+                    1,
+                )
+                .unwrap(),
             )
             .await
             .unwrap()
@@ -497,7 +498,7 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
             )
             .await
             .unwrap();
-            let project = cairn_core::projects::crud::get_db(&db, PROJECT)
+            let project = cairn_core_base::projects::crud::get_db(&db, PROJECT)
                 .await
                 .unwrap()
                 .unwrap();
@@ -520,7 +521,7 @@ fn a_fork_syncs_by_fast_forward_or_merge_and_a_conflict_opens_one_issue() {
 #[serial_test::serial(jj)]
 async fn unrelated_histories_and_the_approval_policy_block_without_landing() {
     let Some(bin) = jj_bin() else { return };
-    let fx = setup_clean_merge_with_git(&bin, cairn_core::internal::services::RealGitClient).await;
+    let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
     let db = fx.orch.db.local.clone();
     db.execute(
         "UPDATE projects SET upstream_full_name = 'up/repo', upstream_default_branch = 'main',
@@ -529,7 +530,7 @@ async fn unrelated_histories_and_the_approval_policy_block_without_landing() {
     )
     .await
     .unwrap();
-    let base = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
 
     // An unrelated root commit as upstream's main.
     let repo = fx._proj.path();
@@ -548,7 +549,7 @@ async fn unrelated_histories_and_the_approval_policy_block_without_landing() {
         ],
     );
     git(repo, &["update-ref", "refs/remotes/upstream/main", &root]);
-    cairn_core::internal::jj::import_remote_bookmark(&fx.jj, &fx.store, "upstream", "main")
+    cairn_core_base::jj::import_remote_bookmark(&fx.jj, &fx.store, "upstream", "main")
         .unwrap()
         .unwrap();
     fx.orch.upstream_sync().observe_for_test(PROJECT, &root);
@@ -648,7 +649,7 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
         LandingRecovery, Publication, PublicationOutcome, PublicationShape,
     };
     let Some(bin) = jj_bin() else { return };
-    let fx = setup_clean_merge_with_git(&bin, cairn_core::internal::services::RealGitClient).await;
+    let fx = setup_clean_merge_with_git(&bin, cairn_core_base::services::RealGitClient).await;
     let db = fx.orch.db.local.clone();
     db.execute(
         "UPDATE projects SET upstream_full_name = 'up/repo', upstream_default_branch = 'main'
@@ -657,16 +658,16 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
     )
     .await
     .unwrap();
-    let base = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let fork = advance_main(&fx, "fork.rs", "fork\n");
     let upstream = advance_upstream(&fx, &base, "up.rs", "up\n");
 
     for (attempt, lands) in [("sync-landed", true), ("sync-lost", false)] {
-        let target = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
-        let branch = cairn_core::internal::jj::request_branch(attempt);
+        let target = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+        let branch = cairn_core_base::jj::request_branch(attempt);
         let message = format!(
             "merge\n\n{}",
-            cairn_core::internal::jj::request_attempt_trailer(attempt)
+            cairn_core_base::jj::request_attempt_trailer(attempt)
         );
         let sealed =
             cairn_core::internal::orchestrator::landing::request_branch::seal_request_head(
@@ -674,13 +675,11 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
                 PROJECT,
                 &branch,
                 "main",
-                |jj, store, tip| match cairn_core::internal::jj::plan_upstream_merge(
+                |jj, store, tip| match cairn_core_base::jj::plan_upstream_merge(
                     jj, store, tip, &upstream, &message,
                 )? {
-                    cairn_core::internal::jj::UpstreamMerge::Clean { commit } => {
-                        Ok(Ok::<_, ()>(commit))
-                    }
-                    cairn_core::internal::jj::UpstreamMerge::Conflicted { .. } => Ok(Err(())),
+                    cairn_core_base::jj::UpstreamMerge::Clean { commit } => Ok(Ok::<_, ()>(commit)),
+                    cairn_core_base::jj::UpstreamMerge::Conflicted { .. } => Ok(Err(())),
                 },
             )
             .await
@@ -707,9 +706,8 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
                 )
                 .unwrap();
         }
-        let tree =
-            cairn_core::internal::jj::sealed_tree_hash_via_git(&fx.jj, &fx.store, &sealed.commit)
-                .unwrap();
+        let tree = cairn_core_base::jj::sealed_tree_hash_via_git(&fx.jj, &fx.store, &sealed.commit)
+            .unwrap();
         let publication_id = format!("{attempt}-gate-publication-1");
         let journal = MergeAttemptJournal {
             attempt_id: &publication_id,
@@ -801,7 +799,7 @@ async fn an_unsettled_sync_publication_is_recovered_by_its_merge_shape() {
             );
         }
         assert_eq!(
-            cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &branch),
+            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &branch),
             None,
             "the sync branch is retired or discarded"
         );
@@ -843,7 +841,7 @@ async fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
         .await
         .map_err(String::from)
     };
-    let base = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let upstream = advance_upstream(&fx, &base, "up.rs", "up\n");
 
     let Err(refused) = land().await else {
@@ -855,8 +853,7 @@ async fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
     );
 
     // The builder merges upstream into the branch, then main moves on origin.
-    let head =
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).unwrap();
+    let head = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).unwrap();
     fx.jj
         .run(
             &fx.store,
@@ -923,7 +920,7 @@ async fn the_sync_issues_pull_request_lands_as_a_two_parent_merge() {
 
 /// Consent on, upstream recorded and tracked, for the landing tests below.
 async fn consenting_fixture(bin: &str) -> MergeFixture {
-    let fx = setup_clean_merge_with_git(bin, cairn_core::internal::services::RealGitClient).await;
+    let fx = setup_clean_merge_with_git(bin, cairn_core_base::services::RealGitClient).await;
     fx.orch
         .db
         .local
@@ -942,18 +939,18 @@ async fn consenting_fixture(bin: &str) -> MergeFixture {
 async fn seal_merge(fx: &MergeFixture, attempt: &str, upstream: &str) -> String {
     let message = format!(
         "merge\n\n{}",
-        cairn_core::internal::jj::request_attempt_trailer(attempt)
+        cairn_core_base::jj::request_attempt_trailer(attempt)
     );
     cairn_core::internal::orchestrator::landing::request_branch::seal_request_head(
         &fx.orch,
         PROJECT,
-        &cairn_core::internal::jj::request_branch(attempt),
+        &cairn_core_base::jj::request_branch(attempt),
         "main",
-        |jj, store, tip| match cairn_core::internal::jj::plan_upstream_merge(
+        |jj, store, tip| match cairn_core_base::jj::plan_upstream_merge(
             jj, store, tip, upstream, &message,
         )? {
-            cairn_core::internal::jj::UpstreamMerge::Clean { commit } => Ok(Ok::<_, ()>(commit)),
-            cairn_core::internal::jj::UpstreamMerge::Conflicted { .. } => Ok(Err(())),
+            cairn_core_base::jj::UpstreamMerge::Clean { commit } => Ok(Ok::<_, ()>(commit)),
+            cairn_core_base::jj::UpstreamMerge::Conflicted { .. } => Ok(Err(())),
         },
     )
     .await
@@ -972,7 +969,7 @@ async fn land_sync(
         &fx.orch,
         PROJECT,
         attempt,
-        &cairn_core::internal::jj::request_branch(attempt),
+        &cairn_core_base::jj::request_branch(attempt),
         upstream,
         sealed,
         fx.orch.upstream_sync().generation_for_test(PROJECT),
@@ -993,11 +990,11 @@ async fn land_sync(
 async fn only_the_sealed_merge_is_published() {
     let Some(bin) = jj_bin() else { return };
     let fx = consenting_fixture(&bin).await;
-    let fork = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let fork = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let upstream = advance_upstream(&fx, &fork, "up.rs", "up\n");
 
     let attempt = "sync-substituted";
-    let branch = cairn_core::internal::jj::request_branch(attempt);
+    let branch = cairn_core_base::jj::request_branch(attempt);
     let sealed = seal_merge(&fx, attempt, &upstream).await;
     let look_alike = commit_on(
         &fx,
@@ -1005,7 +1002,7 @@ async fn only_the_sealed_merge_is_published() {
         &[("planted.rs", "not the merge\n")],
         &format!(
             "merge\n\n{}",
-            cairn_core::internal::jj::request_attempt_trailer(attempt)
+            cairn_core_base::jj::request_attempt_trailer(attempt)
         ),
     );
     fx.jj
@@ -1015,7 +1012,7 @@ async fn only_the_sealed_merge_is_published() {
             "drop the sealed branch",
         )
         .unwrap();
-    cairn_core::internal::jj::create_bookmark_at_commit(&fx.store, &branch, &look_alike).unwrap();
+    cairn_core_base::jj::create_bookmark_at_commit(&fx.store, &branch, &look_alike).unwrap();
 
     let repointed = land_sync(&fx, attempt, &upstream, &sealed)
         .await
@@ -1038,7 +1035,7 @@ async fn a_switch_or_policy_change_before_publication_stops_the_push() {
     let Some(bin) = jj_bin() else { return };
     let fx = consenting_fixture(&bin).await;
     let db = fx.orch.db.local.clone();
-    let base = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let upstream = advance_upstream(&fx, &base, "up.rs", "up\n");
     let intents = "SELECT COUNT(*) FROM merge_attempt_events WHERE state = 'executing'
                      AND detail LIKE '{\"publication\":%'";
@@ -1112,19 +1109,19 @@ async fn a_switch_or_policy_change_before_publication_stops_the_push() {
 async fn merges_follow_the_history_they_are_given() {
     let Some(bin) = jj_bin() else { return };
     let fx = consenting_fixture(&bin).await;
-    let base = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let base = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
 
     // A leftover sync branch with no publication is ended.
-    let orphan = cairn_core::internal::jj::request_branch("sync-orphan");
+    let orphan = cairn_core_base::jj::request_branch("sync-orphan");
     let upstream_base = commit_on(&fx, &[&base], &[("u0.rs", "u0\n")], "u0");
     set_upstream(&fx, &upstream_base);
     seal_merge(&fx, "sync-orphan", &upstream_base).await;
-    assert!(cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &orphan).is_some());
+    assert!(cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &orphan).is_some());
     db_set_auto_sync(&fx, false).await;
     db_set_auto_sync(&fx, true).await;
     sync(&fx).await;
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &orphan),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &orphan),
         None,
         "the orphan was swept"
     );

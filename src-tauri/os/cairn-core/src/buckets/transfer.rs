@@ -186,7 +186,7 @@ impl BucketService<'_> {
                             .await?;
                         let blob = match rows.next().await? {
                             Some(row) => {
-                                use crate::storage::RowExt;
+                                use cairn_core_base::storage::RowExt;
                                 Some((row.text(0)?, row.i64(1)?))
                             }
                             None => None,

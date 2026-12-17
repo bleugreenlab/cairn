@@ -465,7 +465,7 @@ async fn legacy_bootstrap_and_move_survive_an_actual_database_reopen() {
 }
 #[tokio::test]
 async fn queue_measurements_record_loss_and_wake_once() {
-    let db = crate::storage::migrated_test_db("queue-measurements.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("queue-measurements.db").await;
     let mut facts = facts(&[
         ("review", Some("thread"), Dormant),
         ("running", Some("thread"), Active),
@@ -604,7 +604,7 @@ async fn count(db: &LocalDb, sql: &str) -> i64 {
 /// is not journaled again.
 #[tokio::test]
 async fn only_seat_membership_and_waiter_counts_journal_a_decision() {
-    let db = crate::storage::migrated_test_db("queue-journal.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("queue-journal.db").await;
     let mut facts = facts(&[
         ("a", Some("ta"), Active),
         ("b", Some("tb"), Dormant),
@@ -727,7 +727,7 @@ async fn a_stop_takes_its_cause_and_waiters_from_the_losing_decision() {
 /// interval; a longer gap is an outage and starts another.
 #[tokio::test]
 async fn coverage_spans_gaps_up_to_the_stall_threshold() {
-    let db = crate::storage::migrated_test_db("queue-coverage.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("queue-coverage.db").await;
     let stall = super::super::gates::pulse::STALL_AFTER_S;
     let resumed = 1_060 + 2 * stall + 1;
     for now in [1_000, 1_060, 1_060 + stall, resumed] {
@@ -1234,7 +1234,7 @@ async fn seed_cases(db: &LocalDb, cases: &[Case]) {
 /// facts reads what the read-time rule derived, through the partial index.
 #[tokio::test(flavor = "current_thread")]
 async fn the_stored_facts_read_as_the_read_time_rule_derived() {
-    let db = crate::storage::migrated_test_db("run-queue-backfill.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("run-queue-backfill.db").await;
     let cases = cases();
     seed_cases(&db, &cases).await;
     db.execute_script(backfill_sql()).await.unwrap();
@@ -1275,7 +1275,7 @@ pub(crate) async fn seed_turn_job(db: &LocalDb, n: usize, status: &str, turn: &s
 #[tokio::test(flavor = "current_thread")]
 async fn the_reapers_settlements_store_the_activity_they_leave() {
     use cairn_session::runs::queries::{settle_stranded_turns, StaleRunSettlement};
-    let db = crate::storage::migrated_test_db("run-queue-reaper.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("run-queue-reaper.db").await;
     seed_project(&db).await;
     for n in [1, 2] {
         seed_turn_job(&db, n, "running", "running").await;
@@ -1306,7 +1306,7 @@ async fn the_reapers_settlements_store_the_activity_they_leave() {
 /// its writer's transaction, so it rolls back with it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_rolled_back_write_leaves_the_stored_activity_unchanged() {
-    let db = crate::storage::migrated_test_db("run-queue-rollback.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("run-queue-rollback.db").await;
     seed_project(&db).await;
     seed_execution(&db, 1, "e").await;
     seed_job(&db, "e", "j", "pending").await;
@@ -1342,7 +1342,7 @@ async fn a_rolled_back_write_leaves_the_stored_activity_unchanged() {
 #[tokio::test(flavor = "current_thread")]
 async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion() {
     use crate::runs::durable_suspend;
-    let db = crate::storage::migrated_test_db("run-queue-counts.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("run-queue-counts.db").await;
     seed_project(&db).await;
     for n in [1, 2] {
         seed_turn_job(&db, n, "running", "yielded").await;
@@ -1402,9 +1402,9 @@ async fn counts_survive_double_settles_cancels_after_resolution_and_job_deletion
 
     db.write(|conn| {
         Box::pin(async move {
-            crate::jobs::cleanup::delete_owned_jobs(
+            cairn_core_base::jobs::cleanup::delete_owned_jobs(
                 conn,
-                crate::jobs::cleanup::JobOwner::Issue,
+                cairn_core_base::jobs::cleanup::JobOwner::Issue,
                 "i-e2",
             )
             .await

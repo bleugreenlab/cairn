@@ -6,7 +6,7 @@ use cairn_db::turso::params;
 use crate::channels::{ledger::OutboundRecord, operator_message};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// The longest claim a message carries, in characters. A longer one is refused
 /// by name, never truncated.
@@ -345,7 +345,7 @@ pub async fn for_sender(
             "SELECT {READ_COLUMNS} FROM operator_messages WHERE sender_home = ?1
               ORDER BY created_at DESC, id DESC LIMIT ?2"
         ),
-        params![home.to_string(), crate::storage::sql_limit(limit)],
+        params![home.to_string(), cairn_core_base::storage::sql_limit(limit)],
         from_row,
     )
     .await
@@ -359,7 +359,7 @@ pub async fn all(db: &LocalDb, limit: Option<usize>) -> Result<Vec<Message>, Str
         format!(
             "SELECT {READ_COLUMNS} FROM operator_messages ORDER BY created_at DESC, id DESC LIMIT ?1"
         ),
-        params![crate::storage::sql_limit(limit)],
+        params![cairn_core_base::storage::sql_limit(limit)],
         from_row,
     )
     .await
@@ -674,7 +674,7 @@ async fn sender_thread(
     };
     let project = cairn_uri::canonical_project(&project);
     let db = orch.db.for_project(&project).await;
-    let thread_id = crate::threads::thread_id_by_home(&db, &project, &home)
+    let thread_id = cairn_core_base::threads::address::thread_id_by_home(&db, &project, &home)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("{project} has no thread named {}", home.path()))?;

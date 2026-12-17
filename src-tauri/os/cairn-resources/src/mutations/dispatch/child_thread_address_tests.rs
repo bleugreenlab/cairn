@@ -177,7 +177,7 @@ async fn a_metric_the_child_owns_alerts_the_child() {
              JOIN message_recipients r ON r.message_id = m.id \
              WHERE m.id LIKE 'reconcile:metric:%' ORDER BY m.rowid",
             (),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap();

@@ -1,9 +1,9 @@
 use super::common::{lookup_project_by_key, read_resource};
 use cairn_common::query::QueryParam;
 use cairn_core::internal::resource_support::paging::{sql_limit, ReadLimits};
-use cairn_core::internal::storage::events::columns::PROSE_SHAPE;
-use cairn_core::internal::storage::events::history::{EventFilter, HistoryReader, HotRow};
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::events::columns::PROSE_SHAPE;
+use cairn_core_base::storage::events::history::{EventFilter, HistoryReader, HotRow};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use serde::Serialize;
 use std::collections::HashMap;
 const DEFAULT_LIMIT: usize = 50;
@@ -400,7 +400,7 @@ fn render(p: &HomePayload) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::storage::migrated_test_db;
+    use cairn_core_base::storage::migrated_test_db;
 
     #[tokio::test]
     async fn project_messages_are_scoped_and_paginate_with_thread_entries() {
@@ -469,7 +469,7 @@ mod tests {
     async fn includes_live_and_archived_transcript_prose_once() {
         let db = migrated_test_db("home-archived-transcript.db").await;
         let archived = serde_json::json!({"content":"archived assistant"}).to_string();
-        let blob = cairn_core::internal::storage::compress(archived.as_bytes()).unwrap();
+        let blob = cairn_core_base::storage::compress(archived.as_bytes()).unwrap();
         db.write(move |conn| {
             let blob = blob.clone();
             Box::pin(async move {

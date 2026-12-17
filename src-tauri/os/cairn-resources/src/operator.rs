@@ -39,7 +39,7 @@ pub(crate) async fn reader(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err(RUN_LESS_REFUSAL.to_string());
     }
-    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a live thread or issue node reads its messages to the operator, and this request's run could not be authenticated: {error}")

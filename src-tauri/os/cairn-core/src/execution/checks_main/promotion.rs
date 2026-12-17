@@ -384,7 +384,7 @@ pub(crate) async fn promote_landed_batch_observation(
     observation_id: &str,
     receipt: TargetReceipt,
 ) -> Result<PromotionDisposition, PromotionError> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(unavailable)?;
     if let Some(kind) =
@@ -405,8 +405,9 @@ pub(crate) async fn promote_landed_batch_observation(
         .ok_or(PromotionError::ObservationNotFound)?;
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
     let source = load_source(&db, project_id, &project_key, observation_id, &names).await?;
-    let repository = crate::jj::project_store_dir(&orch.config_dir, &PathBuf::from(&repo_path));
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let repository =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, &PathBuf::from(&repo_path));
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let landed_tree = landed_tree(&jj, &repository, &default_branch, &receipt).await?;
     let lane_seal = main_lane_seal_at(
         orch,
@@ -498,7 +499,7 @@ pub(crate) async fn main_lane_seal_at(
         .map_err(unavailable)?
         .ok_or_else(|| unavailable(format!("project {project_id} does not exist")))?;
     let repo_root = PathBuf::from(&repo_path);
-    let repository = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
+    let repository = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo_root);
     let source_context = crate::config::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
@@ -652,7 +653,7 @@ async fn load_source(
 /// ancestors. A default branch that has not yet reached the landed commit is
 /// a state to wait out, not a refusal.
 async fn landed_tree(
-    jj: &crate::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     repository: &Path,
     default_branch: &str,
     receipt: &TargetReceipt,
@@ -720,7 +721,7 @@ async fn landed_tree(
             reason: format!("{landed_oid} is not on {default_branch}'s first-parent chain"),
         });
     }
-    crate::jj::logical_tree_hash(jj, repository, landed_oid).map_err(unavailable)
+    cairn_core_base::jj::logical_tree_hash(jj, repository, landed_oid).map_err(unavailable)
 }
 
 #[cfg(test)]

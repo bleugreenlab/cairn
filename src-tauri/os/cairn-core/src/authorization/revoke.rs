@@ -18,7 +18,7 @@ use cairn_common::identity::PrincipalRef;
 
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// Where an agent is sent to have a grant it does not hold revoked. Named
 /// once so the refusal and the affordance cannot drift apart from the page.

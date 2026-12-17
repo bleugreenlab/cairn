@@ -67,8 +67,8 @@ use crate::models::{
     SkillSnapshot, TriggerContext, TriggerType,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
 use cairn_config::allotment::{model_ref, AllotmentEntry};
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -118,7 +118,7 @@ pub async fn create_jobs_for_execution(
     orch: &Orchestrator,
     execution_id: &str,
 ) -> Result<Vec<Job>, String> {
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|e| e.to_string())?;
     let defaults = crate::execution::creation::project_default_branches(&orch.config_dir);
@@ -555,7 +555,7 @@ async fn launch_recipe_execution(
         None => {}
     }
     snapshot.adopted_branch = adopted_branch;
-    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+    cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
@@ -912,7 +912,7 @@ pub async fn start_manual_execution_impl(
         branch_target,
         &recipe.branch_targets,
     )?;
-    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+    cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
@@ -998,7 +998,7 @@ pub(crate) async fn start_event_triggered_execution(
         trigger_type,
         Some(event_payload),
     )?;
-    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+    cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| e.to_string())?;
     let snapshot_json = snapshot.to_json()?;
@@ -1585,7 +1585,7 @@ struct IssueLaunch {
 #[allow(clippy::too_many_arguments)]
 async fn insert_issue_execution_atomic(
     db: Arc<LocalDb>,
-    dbs: Arc<crate::db::DbState>,
+    dbs: Arc<cairn_core_base::db::DbState>,
     issue_id: String,
     mut execution: NewExecution,
     intent: LaunchIntent,
@@ -1650,7 +1650,7 @@ async fn insert_issue_execution_atomic(
                     params![reservation, execution.id.as_str(), issue_id.as_str(), execution.snapshot.as_deref()],
                 ).await?;
                 if gates.is_empty() || claim.next().await?.is_none() {
-                    return Err(crate::storage::DbError::internal(
+                    return Err(cairn_core_base::storage::DbError::internal(
                         "A stewarding launch needs a matching contribution reservation and adopt gate. Nothing was filed.",
                     ));
                 }
@@ -1749,7 +1749,7 @@ async fn insert_issue_execution_atomic(
             // waits, unless its issue is already resolved: the resource
             // route refuses that filing, but not every path reaches it.
             let (project_id, merged, closed, done) = {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 let mut rows = conn
                     .query(
                         "SELECT project_id, merged_at IS NOT NULL, closed_at IS NOT NULL, done_at IS NOT NULL
@@ -1844,9 +1844,9 @@ pub(crate) fn stop_superseded_agents(
 }
 
 async fn insert_execution_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     execution: &NewExecution,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     conn.execute(
         "INSERT INTO executions (
             id, recipe_id, issue_id, project_id, status, started_at,
@@ -1966,7 +1966,7 @@ async fn resolve_owning_db_for_project(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<Arc<LocalDb>, String> {
-    crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())
 }
@@ -2697,12 +2697,14 @@ mod tests {
             &recipe_yaml("My Build"),
         );
 
-        let local = Arc::new(crate::storage::migrated_test_db("pinned-launch.db").await);
+        let local = Arc::new(cairn_core_base::storage::migrated_test_db("pinned-launch.db").await);
         let index = Arc::new(
-            crate::storage::SearchIndex::open_or_create(temp.path().join("index")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(temp.path().join("index"))
+                .unwrap(),
         );
-        let dbs = Arc::new(crate::db::DbState::new(local, index));
-        let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
+        let dbs = Arc::new(cairn_core_base::db::DbState::new(local, index));
+        let services =
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
         let orch = crate::orchestrator::OrchestratorBuilder::new(
             dbs,
             services,

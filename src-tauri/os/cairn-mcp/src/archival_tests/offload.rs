@@ -1,7 +1,7 @@
 use super::*;
-use cairn_core::archival::offload::{run_offload_pass, OffloadBudget};
-use cairn_core::internal::storage::events::{load_execution_pack, segment_hashes};
-use cairn_core::internal::storage::{
+use cairn_core_base::archival::offload::{run_offload_pass, OffloadBudget};
+use cairn_core_base::storage::events::{load_execution_pack, segment_hashes};
+use cairn_core_base::storage::{
     compress, decompress, reconstruct_events_reporting, Reconstruction, CODEC_ZSTD_V1,
 };
 use cairn_db::turso::Value as SqlValue;
@@ -74,7 +74,7 @@ async fn snapshot(db: &LocalDb) -> Vec<(String, String, Reconstruction)> {
 }
 
 async fn node_diff(db: &LocalDb) -> String {
-    let diff = cairn_core::diff::node_base_tip_diff(db, "job", "", Path::new("/nonexistent"))
+    let diff = cairn_core_base::diff::node_base_tip_diff(db, "job", "", Path::new("/nonexistent"))
         .await
         .unwrap()
         .expect("the archived history renders the node diff");

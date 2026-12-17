@@ -6,12 +6,12 @@ use crate::coordinator_attention_fixtures::*;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::models::{
     AgentNodeConfig, ArtifactNodeConfig, ConfirmPolicy, ExecutionSnapshot, NodePosition,
     RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeSnapshot, RecipeTrigger,
     TriggerContext, TriggerType,
 };
+use cairn_core_base::storage::LocalDb;
 use cairn_mcp::dispatch::dispatch_tool;
 use std::collections::HashMap;
 use std::sync::Arc;

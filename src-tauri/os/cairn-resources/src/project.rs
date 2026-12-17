@@ -7,9 +7,9 @@ use cairn_core::internal::resource_support::paging::{sql_limit, sql_offset, Read
 use cairn_core::internal::resource_support::query::find_query_value;
 
 use cairn_common::query::QueryParam;
-use cairn_core::attachments::{AttachmentKind, AttachmentRow};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::attachments::{AttachmentKind, AttachmentRow};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_uri::{
     build_issue_uri, build_project_issues_uri, build_project_reference_uri,
     build_project_references_uri, build_project_terminal_uri, build_project_uri,
@@ -618,9 +618,8 @@ async fn scope_rows(
     project_key: &str,
     scope: &AttachmentScopeRef,
 ) -> Result<(String, Vec<AttachmentRow>), String> {
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(db, project_key).await?;
-    let rows = cairn_core::attachments::list_attachments(db, &project_id, scope)
+    let project_id = cairn_core_base::run_context::project_id_by_key(db, project_key).await?;
+    let rows = cairn_core_base::attachments::list_attachments(db, &project_id, scope)
         .await
         .map_err(|error| error.to_string())?;
     Ok((project_id, rows))
@@ -868,9 +867,9 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
 
             let issue_stats = load_project_issue_stats(conn, &project_id).await;
             let recent_issues = load_recent_project_issue_summaries(conn, &project_id, 5).await;
-            let labels = cairn_core::labels::crud::list_labels_conn(
+            let labels = cairn_core_base::labels::crud::list_labels_conn(
                 conn,
-                cairn_core::labels::crud::DEFAULT_WORKSPACE_ID,
+                cairn_core_base::labels::crud::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap_or_default();
@@ -986,7 +985,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
     output.push_str(&render_held_executions(held, &canonical_key));
 
     output.push_str(&render_main_attestation(orch, &project_id));
-    if let Some(project) = cairn_core::projects::crud::get_db(db, &project_id)
+    if let Some(project) = cairn_core_base::projects::crud::get_db(db, &project_id)
         .await
         .map_err(|error| error.to_string())?
         .filter(|project| project.upstream_full_name.is_some())
@@ -1326,7 +1325,7 @@ pub(super) fn render_ref_store(
                     ));
                 }
                 Some(("partial", refusal))
-                    if refusal.starts_with(cairn_core::internal::jj::TRUNCATION_DEADLINE) =>
+                    if refusal.starts_with(cairn_core_base::jj::TRUNCATION_DEADLINE) =>
                 {
                     out.push_str(&format!(
                         "{attempt} and only partly succeeded, in {took}. It removed {removed}, but \
@@ -2404,12 +2403,12 @@ mod declared_check_list_tests {
 #[cfg(test)]
 mod project_issues_query_tests {
     use super::*;
-    use cairn_core::internal::storage::LocalDb;
-    use cairn_core::labels::{
+    use cairn_core::models::CreateLabel;
+    use cairn_core_base::labels::{
         attach::replace_issue_labels,
         crud::{create_label_conn, DEFAULT_WORKSPACE_ID},
     };
-    use cairn_core::models::CreateLabel;
+    use cairn_core_base::storage::LocalDb;
     use tempfile::tempdir;
 
     fn param(key: &str, value: &str) -> QueryParam {
@@ -2638,13 +2637,13 @@ mod project_issues_query_tests {
     /// finished normally reads as nothing held.
     #[tokio::test]
     async fn held_executions_reach_the_project_overview_and_issue_list() {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::execution::gates::census::test_support::{
             hold_execution, HELD_SUMMARY,
         };
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
         let db = test_db().await;
@@ -2708,10 +2707,10 @@ mod project_issues_query_tests {
     /// linked by name, and the collection that describes them.
     #[tokio::test]
     async fn the_project_page_lists_active_threads_and_links_the_collection() {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
         let db = test_db().await;
@@ -2893,12 +2892,12 @@ mod project_issues_query_tests {
 #[cfg(test)]
 mod ref_store_render_tests {
     use super::*;
-    use cairn_core::internal::db::DbState;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::SearchIndex;
     use cairn_core::internal::vcs_maintenance::{
         ObjectStepSample, PruneSample, RefStoreOverview, RefStoreSample,
     };
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use cairn_db::turso::params;
     use std::sync::Arc;
 
@@ -2960,12 +2959,8 @@ mod ref_store_render_tests {
 
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-    fn objects(
-        packs: u64,
-        kept_packs: u64,
-        gib: f64,
-    ) -> cairn_core::internal::jj::ObjectStoreCensus {
-        cairn_core::internal::jj::ObjectStoreCensus {
+    fn objects(packs: u64, kept_packs: u64, gib: f64) -> cairn_core_base::jj::ObjectStoreCensus {
+        cairn_core_base::jj::ObjectStoreCensus {
             packs,
             kept_packs,
             pack_bytes: (gib * GIB) as u64,
@@ -2979,8 +2974,8 @@ mod ref_store_render_tests {
         started_at: i64,
         outcome: &str,
         duration_ms: i64,
-        before: cairn_core::internal::jj::ObjectStoreCensus,
-        after: cairn_core::internal::jj::ObjectStoreCensus,
+        before: cairn_core_base::jj::ObjectStoreCensus,
+        after: cairn_core_base::jj::ObjectStoreCensus,
     ) -> ObjectStepSample {
         ObjectStepSample {
             started_at,
@@ -3106,7 +3101,7 @@ mod ref_store_render_tests {
         .await
         .unwrap();
         let now = chrono::Utc::now().timestamp();
-        let store = cairn_core::internal::jj::project_store_dir(temp.path(), &repo);
+        let store = cairn_core_base::jj::project_store_dir(temp.path(), &repo);
         db.execute(
             "INSERT INTO ref_store_samples
                (id, project_id, store_path, kind, started_at, finished_at, outcome, packed_bytes,

@@ -28,7 +28,7 @@ use super::promotion::{owner_refusal, surface_of, Gate};
 use super::RUNNING;
 use crate::orchestrator::inference::{load_inventory, now_ms, INVENTORY};
 use crate::orchestrator::inference_verify::digest;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 
 /// A generated profile exactly as a regenerating generation captured it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -532,7 +532,7 @@ requirements:
     /// Profile `a`, written by generation `old` (ended) and then edited by the
     /// operator, so nothing promotes it and nothing works on it.
     async fn edited(name: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         let mut old = generation("old", "verified");
         old.draft_profile = Some("a".into());
         old.draft_revision = 1;

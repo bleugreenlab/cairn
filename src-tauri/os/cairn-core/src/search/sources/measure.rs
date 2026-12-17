@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
-use crate::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 
 /// The database tables a search index rebuild or drain reads.
 const INDEXED_TABLES: &[&str] = &[
@@ -102,10 +102,10 @@ async fn open_clone() -> LocalDb {
         .expect("the database clone opens");
     let archive = match std::env::var("CAIRN_SEARCH_MEASURE_ARCHIVE") {
         Ok(root) if !root.is_empty() => {
-            let store = crate::storage::FileContentStore::open_read_only(&root);
+            let store = cairn_core_base::storage::FileContentStore::open_read_only(&root);
             match store.status() {
                 Ok(()) => {
-                    let store: Arc<dyn crate::storage::ContentStore> = Arc::new(store);
+                    let store: Arc<dyn cairn_core_base::storage::ContentStore> = Arc::new(store);
                     match db.set_private_content_store(store) {
                         Ok(_) => format!("{root}, read-only"),
                         Err(_) => format!("{root}, not attached: a store was already set"),

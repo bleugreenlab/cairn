@@ -7,7 +7,7 @@ use cairn_common::executor_protocol::ExecutorInspection;
 
 use cairn_core::internal::execution::checks::requests;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 pub(crate) type RunningAttributions = HashMap<(String, String), RunningAttribution>;
 
@@ -70,7 +70,7 @@ pub(crate) async fn running_attributions(
         let request = orch.fleet.inspection_request(&identity);
         let claim = match orch.fleet.check_claim(&identity) {
             Some(claim) => Some(claim),
-            None => cairn_core::internal::storage::check_lane_adoptions::lookup(
+            None => cairn_core_base::storage::check_lane_adoptions::lookup(
                 &orch.db.local,
                 &identity.0,
                 &identity.1,
@@ -120,7 +120,7 @@ pub(crate) async fn running_attributions(
                 })
             });
         let owner = match job {
-            Some(job) => cairn_core::jobs::queries::home_uri_for_job(&db, job)
+            Some(job) => cairn_core_base::jobs::queries::home_uri_for_job(&db, job)
                 .await
                 .ok()
                 .flatten(),
@@ -137,7 +137,7 @@ pub(crate) async fn running_attributions(
             handles: Vec::new(),
         };
         if claim.is_some() {
-            match cairn_core::internal::storage::check_lane_adoptions::waiters(
+            match cairn_core_base::storage::check_lane_adoptions::waiters(
                 &orch.db.local,
                 &identity.0,
                 &identity.1,
@@ -177,14 +177,13 @@ pub(crate) async fn running_attributions(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::storage::check_lane_adoptions as store;
+    use cairn_core_base::storage::check_lane_adoptions as store;
     use std::sync::Arc;
 
     #[tokio::test]
     async fn attribution_recovers_grant_owner_and_all_request_handles_without_a_live_queue() {
         for consumer in ["requested", "write", "main_cadence"] {
-            let db =
-                cairn_core::internal::storage::migrated_test_db("executor-attribution.db").await;
+            let db = cairn_core_base::storage::migrated_test_db("executor-attribution.db").await;
             db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -247,16 +246,12 @@ mod tests {
             store::insert_grant(&db, &claim, &waiters).await.unwrap();
             let root = tempfile::tempdir().unwrap();
             let search = Arc::new(
-                cairn_core::internal::storage::SearchIndex::open_or_create(
-                    root.path().join("search"),
-                )
-                .unwrap(),
+                cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
+                    .unwrap(),
             );
             let orch = Orchestrator::builder(
-                Arc::new(cairn_core::internal::db::DbState::new(Arc::new(db), search)),
-                Arc::new(
-                    cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
-                ),
+                Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search)),
+                Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
                 root.path().to_path_buf(),
                 crate::test_support::test_surface_ports(),
             )

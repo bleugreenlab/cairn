@@ -6,9 +6,9 @@
 //! reaches the same `settle_run_batch` publication a live result does.
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::jj::tests::git_stdout;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::publication::testing::*;
+use cairn_core_base::jj::tests::git_stdout;
 use cairn_mcp::handlers::run::slot_publication_testing::{
     bind_adoptable_batch, finish_adopted_batch,
 };

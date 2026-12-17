@@ -4,8 +4,8 @@ use std::path::PathBuf;
 
 use crate::docs;
 use crate::models::{DocContent, DocFile, DocReference};
-use crate::storage::{run_db_blocking, DbResult, RowExt};
 use cairn_common::ids;
+use cairn_core_base::storage::{run_db_blocking, DbResult, RowExt};
 
 use super::Orchestrator;
 
@@ -54,7 +54,7 @@ impl Orchestrator {
                             (project_id.as_str(),),
                         )
                         .await?;
-                    crate::storage::next_text(&mut rows, 0).await
+                    cairn_core_base::storage::next_text(&mut rows, 0).await
                 })
             })
             .await

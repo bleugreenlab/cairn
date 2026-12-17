@@ -1,6 +1,6 @@
 //! Canonical fixture for a thread with a session, task, and child issue.
 
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 pub struct ThreadFixture {
     pub project_id: &'static str,

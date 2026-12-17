@@ -1,7 +1,7 @@
 //! The one-time walk that brings execution snapshots written before skill
 //! prompts were shared (cairn/7805) to the shape every writer now stores: each
 //! skill's prompt by sha256, its text once in `snapshot_skill_prompts`
-//! ([`crate::storage::skill_prompts`]).
+//! ([`cairn_core_base::storage::skill_prompts`]).
 //!
 //! Those snapshots copied every skill's full text, 1.5 GB of the 11-29 store's
 //! 1.66 GB `executions` table. The walk goes by rowid, a page of at most
@@ -19,8 +19,8 @@
 
 use std::time::Duration;
 
-use crate::storage::skill_prompts::{complete_sharing, share_page, sharing_state};
-use crate::storage::{fold_if_due, DbResult, FoldTally, LocalDb, FOLD_AT_LOG_BYTES};
+use cairn_core_base::storage::skill_prompts::{complete_sharing, share_page, sharing_state};
+use cairn_core_base::storage::{fold_if_due, DbResult, FoldTally, LocalDb, FOLD_AT_LOG_BYTES};
 
 /// Rest after each page in production.
 pub(crate) const PAGE_PAUSE: Duration = Duration::from_millis(50);

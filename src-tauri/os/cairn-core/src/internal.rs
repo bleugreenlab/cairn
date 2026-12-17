@@ -38,10 +38,6 @@ pub mod stack_headroom {
     pub use crate::stack_headroom::*;
 }
 
-pub mod account {
-    pub use crate::account::*;
-}
-
 pub mod node_scratch {
     pub use crate::node_scratch::*;
 }
@@ -74,20 +70,12 @@ pub mod agent_process {
     pub use crate::agent_process::*;
 }
 
-pub mod api {
-    pub use crate::api::*;
-}
-
 pub mod backends {
     pub use crate::backends::*;
 }
 
 pub mod security {
     pub use crate::security::*;
-}
-
-pub mod browser_network {
-    pub use crate::browser_network::*;
 }
 
 pub mod fleet {
@@ -100,14 +88,6 @@ pub mod fleet {
 pub mod machine_service_launches {
     pub use crate::project_services::launches::{record_gateway_spawn, MachineServiceLaunch};
     pub use cairn_sandbox::Confinement;
-}
-
-pub mod browsers {
-    pub use crate::browsers::*;
-}
-
-pub mod db {
-    pub use crate::db::*;
 }
 
 pub mod db_records {
@@ -136,12 +116,12 @@ pub mod execution {
     /// Rejudge a cached verdict for a reader with no head of its own.
     /// Non-lint lanes and observations no longer in the cache use the caller's compact verdict.
     pub async fn observed_lint_verdict_conn(
-        conn: &crate::storage::TrackedConnection,
+        conn: &cairn_core_base::storage::TrackedConnection,
         project_id: &str,
         check_name: &str,
         input_hash: &str,
         observation: &str,
-    ) -> crate::storage::DbResult<Option<checks_status::VerdictState>> {
+    ) -> cairn_core_base::storage::DbResult<Option<checks_status::VerdictState>> {
         if !lint_baseline::subtracts_base_findings(check_name) {
             return Ok(None);
         }
@@ -173,28 +153,8 @@ pub mod issues {
     pub use crate::issues::*;
 }
 
-pub mod text_edits {
-    pub use crate::text_edits::*;
-}
-
 pub mod messages {
     pub use crate::messages::{client_inbox, send, side_channel, transcript};
-}
-
-pub mod git {
-    pub use crate::git::*;
-}
-
-pub mod jj {
-    pub use crate::jj::*;
-}
-
-pub mod identity {
-    pub use crate::identity::*;
-}
-
-pub mod jobs {
-    pub use crate::jobs::*;
 }
 
 pub mod callback {
@@ -233,10 +193,6 @@ pub mod durable_content {
     pub use crate::durable_content::*;
 }
 
-pub mod duration {
-    pub use crate::duration::*;
-}
-
 pub mod project_services {
     pub use crate::project_services::*;
 }
@@ -259,14 +215,6 @@ pub mod library {
 
 pub mod runs {
     pub use crate::runs::*;
-}
-
-pub mod services {
-    pub use crate::services::*;
-}
-
-pub mod storage {
-    pub use crate::storage::*;
 }
 
 pub mod voice {

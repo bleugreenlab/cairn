@@ -14,7 +14,7 @@ use serde_json::Value;
 
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::detached;
-use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
 const HOUR: u64 = 3_600_000;
 const DAY: u64 = 24 * HOUR;
@@ -903,7 +903,7 @@ mod tests {
     async fn incident_projection_and_outbox_commit_together_and_survive_journal_retention() {
         let home = tempfile::tempdir().unwrap();
         let path = home.path().join("absence.db");
-        let schema = crate::storage::TURSO_MIGRATIONS
+        let schema = cairn_core_base::storage::TURSO_MIGRATIONS
             .iter()
             .find(|migration| migration.name() == "executor_absence_incidents")
             .unwrap();

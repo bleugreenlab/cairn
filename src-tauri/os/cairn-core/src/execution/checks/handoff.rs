@@ -40,7 +40,7 @@ use std::sync::Arc;
 use crate::config::project_settings::{CheckCommand, CheckWhen};
 use crate::execution::checks_turn_end::{checks_uri_for_job, resolve_job_coords, JobCoords};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::requests::{self, CheckRequestAnswer, CheckRequestRow, CheckRequestSpec, FiledRequest};
 
@@ -233,7 +233,7 @@ async fn arm(
     when: CheckWhen,
     at: Option<&str>,
 ) -> Result<Armed, String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     if !job_ships_a_pr(&db, job_id).await? {

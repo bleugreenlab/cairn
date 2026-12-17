@@ -5145,7 +5145,7 @@ struct JournaledScoring {
 /// not any placement decision names this machine: a request pinned here and
 /// refused by it is never recorded as a decision (cairn/6499).
 pub(crate) async fn read_placement(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     executor: &ExecutorInspection,
     request_id: &str,
     queued: Option<cairn_core::internal::fleet::CheckDispatchPhase>,
@@ -5242,11 +5242,11 @@ pub(crate) fn render_queued_account(
 /// Pages run newest first; a row journaled mid-lookup lands ahead of the
 /// cursor and can only repeat a row, never skip one.
 async fn journaled_placement(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     request_id: &str,
     executor_id: &str,
 ) -> JournaledPlacement {
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
 
     let mut journal = JournaledPlacement::default();
     let mut offset = 0;
@@ -7267,11 +7267,11 @@ pub(crate) type RecordedKills = Result<Vec<SuiteKillTally>, String>;
 /// kernel's kill time, and nothing joins the two, so the tally counts records.
 /// A row whose JSON cannot be read is counted under `unreadable`, not dropped.
 pub(crate) async fn recorded_suite_kills(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     executor: &ExecutorInspection,
     now_unix_ms: u64,
 ) -> RecordedKills {
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
 
     let [executor_class, os, arch, toolchain_fingerprint] =
         cairn_core::internal::fleet::evidence_context(executor);
@@ -13202,8 +13202,7 @@ pub(crate) mod tests {
         use cairn_common::executor_protocol::MemoryRecord;
         const HOUR: u64 = 60 * 60 * 1_000;
         const NOW: u64 = 30 * 24 * HOUR;
-        let db =
-            cairn_core::internal::storage::migrated_test_db("executors_recorded_kills.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("executors_recorded_kills.db").await;
         let executor = inspection("bbs", false);
         let here = cairn_core::internal::fleet::evidence_context(&executor);
         let unit = r#"{"pid":7,"victimResidentBytes":17500000000,"killedAtUnixMs":1,"boundBytes":49660000000,"cause":"executorCgroup"}"#;
@@ -13650,8 +13649,7 @@ pub(crate) mod tests {
     #[tokio::test]
     async fn a_placement_past_the_recent_window_is_read_from_the_journal() {
         let db =
-            cairn_core::internal::storage::migrated_test_db("executors_journaled_placement.db")
-                .await;
+            cairn_core_base::storage::migrated_test_db("executors_journaled_placement.db").await;
         let executor = inspection("bglab-ub", false);
         let mut ours = sample_placement("req-old", "bglab-ub");
         ours.attempt_id = "attempt-1".into();

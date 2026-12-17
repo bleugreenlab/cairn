@@ -7,7 +7,7 @@ use futures_util::future::BoxFuture;
 use super::resolution::{MergePrecondition, PrResolutionAttribution};
 use crate::models::{ActionRun, PrCache};
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// What opening (or updating) a pull request did.
 #[derive(Debug, Clone, PartialEq, Eq)]

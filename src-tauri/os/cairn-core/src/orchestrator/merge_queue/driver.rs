@@ -44,7 +44,7 @@ use crate::execution::checks::requests::{
 };
 use crate::orchestrator::landing::transaction::{self as landing, BatchPublication};
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
@@ -484,7 +484,7 @@ struct ProjectContext {
 
 impl ProjectContext {
     async fn read(orch: &Orchestrator, project_id: &str) -> Result<Self, String> {
-        let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
             .await
             .map_err(|error| format!("the project's database is unavailable: {error}"))?;
         let (repo_path, default_branch) = db
@@ -2837,7 +2837,7 @@ impl<'a> Driver<'a> {
             Some(rest) => rest.split_once('/').map_or(rest, |(_, slug)| slug),
             None => thread,
         };
-        let thread_id = crate::threads::thread_id_in_project(
+        let thread_id = cairn_core_base::threads::address::thread_id_in_project(
             &self.db,
             self.project_id,
             &cairn_uri::ThreadHome::top(slug),

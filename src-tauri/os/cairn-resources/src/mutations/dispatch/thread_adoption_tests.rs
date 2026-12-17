@@ -57,7 +57,7 @@ async fn parents(env: &Env, number: i32) -> (Option<String>, Option<String>, Opt
             "SELECT parent_issue_id, parent_thread_id, parent_job_id FROM issues WHERE number = ?1",
             (number,),
             |row| {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 Ok((row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?))
             },
         )

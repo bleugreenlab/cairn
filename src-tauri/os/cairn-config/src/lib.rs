@@ -19,6 +19,7 @@ pub mod inference;
 pub mod legacy_presets;
 pub mod library;
 pub mod markdown_frontmatter;
+pub mod mcp_servers;
 pub mod project_reference;
 pub mod project_settings;
 pub mod project_source;

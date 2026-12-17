@@ -4,12 +4,12 @@
 use super::types::ItemOutcome;
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::storage::render as view;
 use cairn_common::executor_protocol::{relay_wire_len, RELAY_RESPONSE_BYTE_BUDGET};
 use cairn_common::read::{
     AnchoredText, ImageBlock, OverCeiling, OverCeilingItem, RunBatchEnvelope, RunItemEnd,
     RunItemStatus,
 };
+use cairn_core_base::storage::render as view;
 
 /// What a batch composed for code may carry in total, measured as its item
 /// bodies cost on the wire ([`relay_wire_len`]). A script's call usually

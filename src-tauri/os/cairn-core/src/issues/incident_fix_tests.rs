@@ -1,6 +1,6 @@
 use super::*;
-use crate::storage::{RowExt, SearchIndex};
 use cairn_common::protocol::DispatchOrigin;
+use cairn_core_base::storage::{RowExt, SearchIndex};
 use std::sync::Arc;
 
 /// Thread `testing` owns incident cairn/9544 (an open no-verdict); thread
@@ -34,8 +34,8 @@ async fn fixture() -> (tempfile::TempDir, Orchestrator) {
     ").await.unwrap();
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let orch = Orchestrator::builder(
-        Arc::new(crate::db::DbState::new(db, search)),
-        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+        Arc::new(cairn_core_base::db::DbState::new(db, search)),
+        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         temp.path().join("config"),
         crate::surface_testing::surface_ports(),
     )

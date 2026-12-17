@@ -19,10 +19,10 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use crate::common::orchestrator;
-use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::models::{
     ExecutionSnapshot, RecipeFile, RecipeNodeType, RecipeSnapshot, TriggerContext, TriggerType,
 };
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;
 

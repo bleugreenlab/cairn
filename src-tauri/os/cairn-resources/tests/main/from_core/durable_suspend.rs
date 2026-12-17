@@ -7,9 +7,9 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::PersistedSettlement;
 use cairn_core::internal::runs::durable_suspend::testing::*;
 use cairn_core::internal::runs::durable_suspend::*;
-use cairn_core::internal::services::testing::TestServicesBuilder;
 use cairn_core::messages::delivery::{nudge_job_for_urgency, NudgeOutcome};
 use cairn_core::messages::queued::DeliveryUrgency;
+use cairn_core_base::services::testing::TestServicesBuilder;
 use cairn_db::turso::params;
 use std::sync::Arc;
 use std::time::Duration;
@@ -182,8 +182,8 @@ async fn a_steered_message_waiting_when_a_run_parks_is_delivered_once_the_park_l
 #[serial_test::serial(jj)]
 async fn an_adopted_commit_is_published_once_after_its_machine_uploads_it_again() {
     use cairn_common::executor_protocol::RepositoryLocator;
-    use cairn_core::internal::jj::tests::git_stdout;
     use cairn_core::internal::runs::publication::testing::{stage_upload, straddle};
+    use cairn_core_base::jj::tests::git_stdout;
 
     let Some(mut fx) = straddle(None, &[("mine.rs", "the batch's work\n")]).await else {
         eprintln!("skipping an_adopted_commit_is_published_once: jj not resolvable");

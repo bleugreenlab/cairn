@@ -15,7 +15,7 @@ use std::io::{BufWriter, Write};
 
 use cairn_core::internal::embeddings::extract_embeddable_text;
 use cairn_core::internal::embeddings::vibe_axes::run_positions;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use serde::Serialize;
 
 #[derive(Serialize)]

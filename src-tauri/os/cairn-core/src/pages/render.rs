@@ -12,7 +12,7 @@ use super::store::{list_owner_pages, load_page, PageAddress, PageOwner, PageRow}
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::ReadLimits;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 const INDEX_DEFAULT_LIMIT: usize = 50;
 const INDEX_MAX_LIMIT: usize = 200;
@@ -176,7 +176,7 @@ pub async fn read_page(
     };
 
     let project_id =
-        match crate::callback::run_context::project_id_by_key(db, &address.project).await {
+        match cairn_core_base::run_context::project_id_by_key(db, &address.project).await {
             Ok(id) => id,
             Err(error) => return Err(error),
         };
@@ -365,7 +365,7 @@ pub async fn read_pages(
         Err(error) => return Err(error),
     };
     let project_id = if pages.iter().any(|(_, row)| row.data.get("badge").is_some()) {
-        match crate::callback::run_context::project_id_by_key(db, project).await {
+        match cairn_core_base::run_context::project_id_by_key(db, project).await {
             Ok(id) => id,
             Err(error) => return Err(error),
         }
@@ -520,7 +520,7 @@ pub async fn read_project_pages(
         Ok(limit) => limit,
         Err(error) => return Err(error),
     };
-    let project_id = match crate::callback::run_context::project_id_by_key(db, project).await {
+    let project_id = match cairn_core_base::run_context::project_id_by_key(db, project).await {
         Ok(id) => id,
         Err(error) => return Err(error),
     };

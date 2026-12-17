@@ -1228,7 +1228,7 @@ checks:
   # three crates' closures, dev-dependencies included (cairn/5268).
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils
     executor:
       requiredToolchains:
       - rust
@@ -1241,6 +1241,7 @@ checks:
     - rust:cairn-exec-bin
     - rust:cairn-common
     - rust:cairn-core
+    - rust:cairn-core-base
     - rust:cairn-mcp
     - rust:cairn-pr
     mainCadence:
@@ -1933,6 +1934,8 @@ extraInputs:
   - src-tauri/os/cairn-resources/src/**
   - src-tauri/cairn-transport/src/**
   rust:cairn-core:
+  # Handoff audits compare the stored projections with the engine's transition sites.
+  - src-tauri/os/cairn-core-base/src/jobs/queries.rs
   # Permission reply census inspects the callback dispatcher's handler call sites.
   - src-tauri/os/cairn-mcp/src/**
   - src-tauri/os/cairn-pr/src/action_node.rs
@@ -1959,8 +1962,6 @@ extraInputs:
   - .cairn/services/echo/**
   - .cairn/services/judge/**
   - fixtures/approvals/runner-routes-v1.json
-  # The text-template contract cases the frontend's renderer shares.
-  - src/test/fixtures/text-template.json
   # The iOS wire generator example embeds the companion protocol it renders.
   - src-tauri/os/cairn-common/src/companion_protocol.rs
   # orchestrator/build_services.rs ships and installs the cache wrapper.
@@ -1978,6 +1979,13 @@ extraInputs:
   # fleet/tests/workspace_source.rs runs the shared runner helper against a
   # sealed Workspace payload and a planted checkout declaration.
   - scripts/lib/extra-inputs.ts
+  rust:cairn-core-base:
+  # The text-template contract cases the frontend's renderer shares.
+  - src/test/fixtures/text-template.json
+  # Adoption tests exercise the journal migrations in isolation.
+  - src-tauri/turso_migrations/0422_check_lane_adoptions.sql
+  - src-tauri/turso_migrations/0489_check_request_consumer_cadence.sql
+  - src-tauri/turso_migrations/0490_requested_check_adoptions.sql
   rust:cairn-pr:
   # The PR integration binary shares the repository fixtures and forge key.
   - src-tauri/os/cairn-core/tests/main/common/repo.rs

@@ -20,7 +20,7 @@ use super::question::{self, expected_score};
 use super::store::{self, LabelRecord};
 use super::*;
 use crate::models::decision::OptionProbability;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 // ---------------------------------------------------------------- fakes
 
@@ -789,7 +789,7 @@ async fn seeded(n: usize, as_of: i64) -> Arc<LocalDb> {
 }
 
 async fn seeded_with(n: usize, as_of: i64, labelled: bool) -> Arc<LocalDb> {
-    let db = crate::storage::migrated_test_db("token-forecast").await;
+    let db = cairn_core_base::storage::migrated_test_db("token-forecast").await;
     let mut script = String::from(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);\n",
@@ -930,7 +930,8 @@ async fn the_database_store_serves_the_forecaster() {
     worker::refit_if_due(std::slice::from_ref(&db), &db, ANSWERER_VERSION, as_of)
         .await
         .unwrap();
-    let clock: Arc<dyn crate::services::Clock> = Arc::new(crate::services::RealClock);
+    let clock: Arc<dyn cairn_core_base::services::Clock> =
+        Arc::new(cairn_core_base::services::RealClock);
     let store = Arc::new(store::DbForecastStore::new(db.clone(), clock));
     let answerer = FakeAnswerer::new(Behaviour::Score(0.42));
     let forecaster = DecideScoreForecaster::new(answerer, store);

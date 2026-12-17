@@ -7,9 +7,9 @@
 //! read-only — the underlying queries reject patch/delete on them.
 
 use cairn_core::action_configs::queries as action_queries;
-use cairn_core::internal::callback::run_context;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{CreateActionConfig, UpdateActionConfig};
+use cairn_core_base::run_context;
 
 /// Workspace id used for workspace-scoped action definitions (matches the read side).
 const WORKSPACE_ID: &str = "default";
@@ -78,7 +78,7 @@ pub(super) async fn apply_action_create(
 }
 
 async fn require_scoped(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     action_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<(), String> {
@@ -102,7 +102,7 @@ pub(super) async fn apply_action_patch(
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
     // Route by the action id so a team project's action edits land in its replica.
-    let db = cairn_core::projects::crud::owning_db(&orch.db, action_id)
+    let db = cairn_core_base::projects::crud::owning_db(&orch.db, action_id)
         .await
         .map_err(|e| e.to_string())?;
     require_scoped(&db, action_id, explicit_project).await?;
@@ -125,7 +125,7 @@ pub(super) async fn apply_action_delete(
     action_id: &str,
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
-    let db = cairn_core::projects::crud::owning_db(&orch.db, action_id)
+    let db = cairn_core_base::projects::crud::owning_db(&orch.db, action_id)
         .await
         .map_err(|e| e.to_string())?;
     require_scoped(&db, action_id, explicit_project).await?;

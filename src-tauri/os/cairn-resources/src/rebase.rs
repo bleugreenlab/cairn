@@ -37,7 +37,7 @@ use cairn_common::query::QueryParam;
 use super::common::{find_node_job, node_branch, read_resource};
 use cairn_core::internal::orchestrator::base_advance::{
     cancel_action, inflight_run_batch_on_branch, mutation_boundary_hold, terminal_checkout_hold,
-    terminal_checkout_holds, InflightRunBatch, TerminalCheckoutHold,
+    terminal_checkout_holds, InflightRunBatch,
 };
 use cairn_core::internal::orchestrator::conflict_session::{
     assess_session_tip, load_active_session, load_latest_session, load_reconcile_pass,
@@ -48,8 +48,9 @@ use cairn_core::internal::orchestrator::replay_base::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core::internal::storage::RowExt;
 use cairn_core::merge_requests::conflict::{immutable_store_read, StoreView};
+use cairn_core_base::services::terminal_checkout::TerminalCheckoutHold;
+use cairn_core_base::storage::RowExt;
 
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 
@@ -387,7 +388,7 @@ async fn render_node_rebase(
 /// on, or nothing when it has none.
 async fn explicit_request_section(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     branch: &str,
 ) -> String {
@@ -416,7 +417,7 @@ async fn explicit_request_section(
 /// recorded timeout refuses a fresh request.
 async fn replay_cost_section(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -456,7 +457,7 @@ async fn replay_cost_section(
 /// stands, nothing below can move the branch.
 async fn recovery_fence_section(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     rows: &NodeRebaseRows,
     branch: &str,
 ) -> String {
@@ -555,7 +556,7 @@ fn render_request_section(
                         ),
                         false,
                     ),
-                    (_, Some(cairn_core::internal::jj::ROLLBACK_FAILED)) => (
+                    (_, Some(cairn_core_base::jj::ROLLBACK_FAILED)) => (
                         format!(
                             "**failed** onto `{destination}`, and its rollback did NOT complete, \
                              so the store may not be where the attempt found it. Do not publish \
@@ -566,7 +567,7 @@ fn render_request_section(
                     // No unconditional invitation: whether an identical repeat
                     // is now refused, and what would make a different attempt,
                     // is the replay cost section's to say from the record.
-                    (_, Some(cairn_core::internal::jj::RECONCILE_TIMEOUT)) => (
+                    (_, Some(cairn_core_base::jj::RECONCILE_TIMEOUT)) => (
                         format!(
                             "**timed out** onto `{destination}`. Nothing retries an explicit \
                              attempt on its own. The replay cost section below says whether an \
@@ -661,7 +662,7 @@ fn render_request_section(
 /// telling anyone there is nothing to do.
 async fn render_closed_session(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -839,7 +840,7 @@ async fn load_base_standing(
     let resolved =
         resolve_base(jj, store, branch, candidates).map_err(|error| error.to_string())?;
     let carries_base =
-        cairn_core::internal::jj::branch_carries_commit(jj, store, branch, &resolved.commit);
+        cairn_core_base::jj::branch_carries_commit(jj, store, branch, &resolved.commit);
     let origin_drift = match rows.project_id.as_deref() {
         Some(project_id) => {
             cairn_core::internal::orchestrator::base_branch_sync::known_drift(
@@ -881,7 +882,7 @@ pub(crate) async fn node_base_branch(
 /// still answers when the view cannot; only the head is then left unstated.
 async fn acceptance_debt(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -944,7 +945,7 @@ impl NodeRebaseRows {
             .as_deref()
             .ok_or_else(|| "This node's project identity could not be read".to_string())?;
         let (repo_path, key) =
-            cairn_core::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+            cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
                 .await
                 .map_err(|error| {
                     format!("This node's local repository path could not be read: {error}")
@@ -960,7 +961,7 @@ impl NodeRebaseRows {
         orch: &Orchestrator,
     ) -> Result<std::path::PathBuf, String> {
         let repo_path = self.local_repo_path(orch).await?;
-        Ok(cairn_core::internal::jj::project_store_dir(
+        Ok(cairn_core_base::jj::project_store_dir(
             &orch.config_dir,
             std::path::Path::new(&repo_path),
         ))
@@ -968,7 +969,7 @@ impl NodeRebaseRows {
 
     #[track_caller]
     pub(crate) fn read<'s>(
-        db: &'s cairn_core::internal::storage::LocalDb,
+        db: &'s cairn_core_base::storage::LocalDb,
         project: &str,
         number: i32,
         exec_seq: i32,
@@ -1023,7 +1024,7 @@ fn capitalized(sentence: &str) -> String {
 /// the last attempt was refused, and the recent audit trail.
 async fn catch_up_section(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -1135,7 +1136,7 @@ async fn catch_up_section(
 /// request was merged into the parent's branch in GitHub's UI.
 async fn own_origin_section(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     rows: &NodeRebaseRows,
     branch: &str,
 ) -> String {
@@ -1187,7 +1188,7 @@ async fn own_origin_section(
 /// the mutation boundary now.
 async fn load_advance_state(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     branch: &str,
     standing: &BaseStanding,
@@ -1277,7 +1278,7 @@ fn advance_state(
     let ref_lock = pass
         .failure_kind
         .as_deref()
-        .is_some_and(cairn_core::internal::jj::reconcile_failure_is_ref_lock);
+        .is_some_and(cairn_core_base::jj::reconcile_failure_is_ref_lock);
     match (intent, pass.outcome_kind.as_deref()) {
         (Some("running"), _) => format!(
             "**Unfinished.** A pass onto `{destination}` was recorded running by the retired \
@@ -1333,7 +1334,7 @@ async fn conflicted_name_section(rows: &NodeRebaseRows, view: &StoreView, branch
         },
         Err(_) => None,
     };
-    match cairn_core::internal::jj::assess_conflicted_bookmark_name(
+    match cairn_core_base::jj::assess_conflicted_bookmark_name(
         jj,
         store,
         branch,
@@ -1350,10 +1351,8 @@ async fn conflicted_name_section(rows: &NodeRebaseRows, view: &StoreView, branch
     }
 }
 
-fn render_conflicted_name(
-    assessment: &cairn_core::internal::jj::ConflictedNameAssessment,
-) -> String {
-    let cairn_core::internal::jj::ConflictedNameAssessment {
+fn render_conflicted_name(assessment: &cairn_core_base::jj::ConflictedNameAssessment) -> String {
+    let cairn_core_base::jj::ConflictedNameAssessment {
         conflict,
         bases,
         outlook,
@@ -1396,7 +1395,7 @@ fn render_conflicted_name(
         ));
     }
     match outlook {
-        cairn_core::internal::jj::ConflictedNameOutlook::Settleable { how, commands } => {
+        cairn_core_base::jj::ConflictedNameOutlook::Settleable { how, commands } => {
             out.push_str(&format!(
                 "\n**Expected to settle automatically:** the next replay or branch read will try \
                  to {how}. That has not been attempted yet."
@@ -1411,7 +1410,7 @@ fn render_conflicted_name(
                 ));
             }
         }
-        cairn_core::internal::jj::ConflictedNameOutlook::Refused(refusal) => out.push_str(&format!(
+        cairn_core_base::jj::ConflictedNameOutlook::Refused(refusal) => out.push_str(&format!(
             "\n**Not settleable automatically:** {}. Choosing one version would silently drop \
              the other's commits, so the store will not. When one version is origin's copy of \
              the branch, this node can combine them in one two-parent merge, pushed to origin as \
@@ -1463,7 +1462,7 @@ async fn load_live_standing(
     let (jj, store) = view.pinned()?;
     let tip = view.bookmark_commit(branch);
     let fork_point = tip.as_deref().and_then(|tip| {
-        cairn_core::internal::jj::revset_commit(
+        cairn_core_base::jj::revset_commit(
             jj,
             store,
             &format!("heads(::{tip} & ::{})", base.destination),
@@ -1472,7 +1471,7 @@ async fn load_live_standing(
     let ours_in_ancestry = session
         .ours
         .as_deref()
-        .map(|ours| cairn_core::internal::jj::branch_carries_commit(jj, store, branch, ours));
+        .map(|ours| cairn_core_base::jj::branch_carries_commit(jj, store, branch, ours));
     let basis = tip
         .as_deref()
         .and_then(|tip| session.resolution_basis_at(jj, store, tip).ok())
@@ -1509,7 +1508,7 @@ const POSSIBLE_CONFLICTS_BUDGET: std::time::Duration = std::time::Duration::from
 /// branch also changed since its fork from that base: where the following
 /// round may conflict. Bounded like every store assessment a page read makes.
 async fn possible_conflicts(
-    jj: &cairn_core::internal::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &std::path::Path,
     branch: &str,
     session: &ConflictSession,
@@ -1532,17 +1531,17 @@ async fn possible_conflicts(
         POSSIBLE_CONFLICTS_BUDGET,
         scope,
         move |jj| {
-            let incoming = cairn_core::internal::jj::paths_changed(jj, &store, &recorded, &head)?;
+            let incoming = cairn_core_base::jj::paths_changed(jj, &store, &recorded, &head)?;
             if incoming.is_empty() {
                 return Ok(Vec::new());
             }
-            let fork = cairn_core::internal::jj::revset_commit(
+            let fork = cairn_core_base::jj::revset_commit(
                 jj,
                 &store,
                 &format!("heads(::{tip} & ::{recorded})"),
             )
             .ok_or_else(|| format!("the fork of `{tip}` with `{recorded}` did not resolve"))?;
-            let own = cairn_core::internal::jj::paths_changed(jj, &store, &fork, &tip)?;
+            let own = cairn_core_base::jj::paths_changed(jj, &store, &fork, &tip)?;
             Ok(incoming.intersection(&own).cloned().collect())
         },
     )
@@ -1643,7 +1642,7 @@ fn standing_section(session: &ConflictSession, standing: &Result<LiveStanding, S
 /// the store, so the store is what decides which page this is.
 async fn render_no_session(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -1812,7 +1811,7 @@ fn file_table(title: &str, files: &[&SessionFile], limits: ReadLimits) -> String
 /// less, than the guard can refuse on.
 async fn replay_scope(
     orch: &Orchestrator,
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     rows: &NodeRebaseRows,
     branch: &str,
 ) -> ReplayScope {
@@ -2110,7 +2109,7 @@ fn heal_refused_next_action() -> String {
 /// from the session's three coordinates: a session stores its condition, not
 /// the failures that set it.
 fn unparseable_failures(
-    jj: &cairn_core::internal::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &std::path::Path,
     session: &ConflictSession,
 ) -> String {
@@ -2126,17 +2125,17 @@ fn unparseable_failures(
         .map(|file| file.path.clone())
         .collect();
     let failures: Vec<cairn_vcs::parse_gate::ParseFailure> =
-        cairn_core::internal::jj::read_sides_for_paths(jj, store, base, ours, theirs, &paths)
+        cairn_core_base::jj::read_sides_for_paths(jj, store, base, ours, theirs, &paths)
             .into_iter()
             .filter_map(|(path, sides)| {
                 let sides = sides.ok()?;
-                let merged = match cairn_core::internal::jj::merge_preview(
+                let merged = match cairn_core_base::jj::merge_preview(
                     sides.base.mergeable()?,
                     sides.ours.mergeable()?,
                     sides.theirs.mergeable()?,
                 ) {
-                    cairn_core::internal::jj::MergePreview::Clean(text) => text,
-                    cairn_core::internal::jj::MergePreview::Conflicted { .. } => return None,
+                    cairn_core_base::jj::MergePreview::Clean(text) => text,
+                    cairn_core_base::jj::MergePreview::Conflicted { .. } => return None,
                 };
                 cairn_vcs::parse_gate::parse_failure(&path, &merged)
             })
@@ -2148,7 +2147,7 @@ fn unparseable_failures(
     }
     format!(
         " The parser's first error in each file's line merge:\n\n{}\n",
-        cairn_core::internal::jj::render_failures(&failures)
+        cairn_core_base::jj::render_failures(&failures)
     )
 }
 
@@ -2256,7 +2255,7 @@ fn render_merged(
 
 #[allow(clippy::too_many_arguments)]
 fn render_merged_file(
-    jj: &cairn_core::internal::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &std::path::Path,
     base_rev: &str,
     ours_rev: &str,
@@ -2267,7 +2266,7 @@ fn render_merged_file(
     uri: &str,
 ) -> Result<String, String> {
     let paths = vec![file.to_string()];
-    let Some((_, sides)) = cairn_core::internal::jj::read_sides_for_paths(
+    let Some((_, sides)) = cairn_core_base::jj::read_sides_for_paths(
         jj, store, base_rev, ours_rev, theirs_rev, &paths,
     )
     .into_iter()
@@ -2302,14 +2301,14 @@ fn render_merged_file(
     // to it is the more useful one: it is directly committable and it names
     // exactly what the resolution still lacks.
     let (heading, body, note) = if tip_moved {
-        let candidate = cairn_core::internal::jj::completion_candidate(base, ours, theirs);
+        let candidate = cairn_core_base::jj::completion_candidate(base, ours, theirs);
         let note = if candidate == ours || candidate.trim_end() == ours.trim_end() {
             format!(
                 "Your committed tip already contains both sides of this file. Nothing further to \
                  commit here — the replay's whole-file restore of `{file}` is exactly right."
             )
         } else {
-            let dropped = cairn_core::internal::jj::create_patch_body(ours, &candidate);
+            let dropped = cairn_core_base::jj::create_patch_body(ours, &candidate);
             format!(
                 "Your committed tip is missing part of the incoming change. This is what it still \
                  lacks, and committing the file below supplies it:\n\n```diff\n{dropped}\n```"
@@ -2321,7 +2320,7 @@ fn render_merged_file(
             format!("{note}\n\n{MERGED_ADVISORY}"),
         )
     } else {
-        let preview = cairn_core::internal::jj::merge_preview(base, ours, theirs);
+        let preview = cairn_core_base::jj::merge_preview(base, ours, theirs);
         let note = match preview.regions() {
             0 => format!(
                 "The two sides did not overlap in this file: this is the complete merged content, \
@@ -2371,7 +2370,7 @@ fn render_merged_file(
 
 #[allow(clippy::too_many_arguments)]
 fn render_merged_overview(
-    jj: &cairn_core::internal::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &std::path::Path,
     base_rev: &str,
     ours_rev: &str,
@@ -2405,9 +2404,9 @@ fn render_merged_overview(
     );
     let mut any_markers = false;
 
-    for (path, sides) in cairn_core::internal::jj::read_sides_for_paths(
-        jj, store, base_rev, ours_rev, theirs_rev, &shown,
-    ) {
+    for (path, sides) in
+        cairn_core_base::jj::read_sides_for_paths(jj, store, base_rev, ours_rev, theirs_rev, &shown)
+    {
         out.push_str(&format!("\n## `{path}`\n\n"));
         let sides = match sides {
             Ok(sides) => sides,
@@ -2427,7 +2426,7 @@ fn render_merged_overview(
             );
             continue;
         };
-        let preview = cairn_core::internal::jj::merge_preview(base, ours, theirs);
+        let preview = cairn_core_base::jj::merge_preview(base, ours, theirs);
         match preview.regions() {
             0 if tip_moved => out.push_str(
                 "Clean — your committed tip already carries both sides. Nothing to do here.\n",
@@ -2595,7 +2594,7 @@ fn detect_number_collisions(
 /// Render the collision section, probing the store for what each side added.
 fn collision_section(
     config: &cairn_core::config::project_source::ProjectConfigSource<'_>,
-    jj: &cairn_core::internal::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &std::path::Path,
     session: &ConflictSession,
 ) -> String {
@@ -2606,7 +2605,7 @@ fn collision_section(
     ) else {
         return String::new();
     };
-    let ours_added: Vec<String> = cairn_core::internal::jj::diff_name_status(jj, store, base, ours)
+    let ours_added: Vec<String> = cairn_core_base::jj::diff_name_status(jj, store, base, ours)
         .into_iter()
         .filter(|(status, _)| status == "A")
         .map(|(_, path)| path)
@@ -2888,7 +2887,7 @@ fn render_side(
     let patch =
         match immutable_store_read(&orch.jj_binary_path, &orch.config_dir, &store, &[from, to])
             .and_then(|jj| {
-                cairn_core::internal::jj::merge_side_patch(&jj, &store, from, to, request.file)
+                cairn_core_base::jj::merge_side_patch(&jj, &store, from, to, request.file)
             }) {
             Ok(patch) => patch,
             Err(error) => {
@@ -3287,8 +3286,8 @@ mod tests {
     #[test]
     fn a_heal_refused_session_names_the_guard_both_trees_and_merge_catch_up() {
         use cairn_core::internal::orchestrator::conflict_session::RecordedHealRefusal;
-        let refusal = cairn_core::internal::jj::HealRefusal {
-            guard: cairn_core::internal::jj::HealGuard::TipTreeChanged,
+        let refusal = cairn_core_base::jj::HealRefusal {
+            guard: cairn_core_base::jj::HealGuard::TipTreeChanged,
             pre_heal_tip: "1dc97f55".to_string(),
             pre_heal_tree: "0520dad1".to_string(),
             healed_tip: Some("920cd1ed".to_string()),
@@ -3296,7 +3295,7 @@ mod tests {
             paths: vec!["permission.rs".to_string()],
         };
         let mut session = recorded_session();
-        session.condition = cairn_core::internal::jj::ConflictCondition::HealRefused
+        session.condition = cairn_core_base::jj::ConflictCondition::HealRefused
             .as_str()
             .to_string();
         session.heal_refusal = Some(RecordedHealRefusal {
@@ -3304,7 +3303,7 @@ mod tests {
             head: "c9bcf33c".to_string(),
             destination: "a337fa4d".to_string(),
             resolution: "tip=true;drop=false;carry=00".to_string(),
-            engine_version: cairn_core::internal::jj::REPLAY_ENGINE_VERSION,
+            engine_version: cairn_core_base::jj::REPLAY_ENGINE_VERSION,
         });
 
         let condition = heal_refused_condition(&session);
@@ -3338,7 +3337,7 @@ mod tests {
         };
         let timed_out = render_request_section(
             &served(
-                cairn_core::internal::jj::RECONCILE_TIMEOUT,
+                cairn_core_base::jj::RECONCILE_TIMEOUT,
                 "Explicit replay of `agent/test` at `c9bcf33c` onto `main` at `b5461a3b` exceeded \
                  the 57.8s left of its explicit budget during the rebase, export and ancestry \
                  heal. Nothing was installed and `agent/test` is unchanged. No automatic cooldown \
@@ -3352,15 +3351,15 @@ mod tests {
         }
     }
 
-    fn conflicted(added: &[(&str, &str, &str)]) -> cairn_core::internal::jj::ConflictedBookmark {
+    fn conflicted(added: &[(&str, &str, &str)]) -> cairn_core_base::jj::ConflictedBookmark {
         let target = |(commit, change, description): &(&str, &str, &str)| {
-            cairn_core::internal::jj::BookmarkTarget {
+            cairn_core_base::jj::BookmarkTarget {
                 commit: commit.to_string(),
                 change: change.to_string(),
                 description: description.to_string(),
             }
         };
-        cairn_core::internal::jj::ConflictedBookmark {
+        cairn_core_base::jj::ConflictedBookmark {
             branch: "agent/cairn-4966-builder-0".into(),
             removed: vec![target(&("5dc58aff", "uvxqtrvw", "flatten"))],
             added: added.iter().map(target).collect(),
@@ -3373,10 +3372,10 @@ mod tests {
             ("c4e36dd2", "uvxqtrvw", "flatten"),
             ("f1c676bc", "sxznpoqz", "docs | protocol"),
         ]);
-        let page = render_conflicted_name(&cairn_core::internal::jj::ConflictedNameAssessment {
+        let page = render_conflicted_name(&cairn_core_base::jj::ConflictedNameAssessment {
             conflict,
             bases: vec![
-                Some(cairn_core::internal::jj::VersionBase {
+                Some(cairn_core_base::jj::VersionBase {
                     commit: "ad06afa2".into(),
                     description: "Newer thing (#4167)".into(),
                     pull_request: Some(4167),
@@ -3384,7 +3383,7 @@ mod tests {
                 }),
                 None,
             ],
-            outlook: cairn_core::internal::jj::ConflictedNameOutlook::Settleable {
+            outlook: cairn_core_base::jj::ConflictedNameOutlook::Settleable {
                 how: "replay 1 commit(s) of `f1c676bc` onto `c4e36dd2`".into(),
                 commands: vec!["jj -R '/store' --ignore-working-copy rebase -r '5dc58aff..f1c676bc' -d c4e36dd2".into()],
             },
@@ -3408,7 +3407,7 @@ mod tests {
     #[test]
     fn a_refused_conflicted_name_shows_the_reason_and_the_commands() {
         let conflict = conflicted(&[("aaaa1111", "kkkk", "one"), ("bbbb2222", "llll", "two")]);
-        let refusal = cairn_core::internal::jj::RepairRefusal {
+        let refusal = cairn_core_base::jj::RepairRefusal {
             branch: conflict.branch.clone(),
             conflict: conflict.clone(),
             reason: "neither version is a rewrite of the commit both moved away from".into(),
@@ -3417,12 +3416,10 @@ mod tests {
                 "jj -R '/store' --ignore-working-copy rebase -r '(aaaa1111..bbbb2222) ~ ::(bookmarks(~exact:\"agent/cairn-4966-builder-0\") | remote_bookmarks(~exact:\"agent/cairn-4966-builder-0\"))' -d aaaa1111".into(),
             ],
         };
-        let page = render_conflicted_name(&cairn_core::internal::jj::ConflictedNameAssessment {
+        let page = render_conflicted_name(&cairn_core_base::jj::ConflictedNameAssessment {
             conflict,
             bases: Vec::new(),
-            outlook: cairn_core::internal::jj::ConflictedNameOutlook::Refused(Box::new(
-                refusal.clone(),
-            )),
+            outlook: cairn_core_base::jj::ConflictedNameOutlook::Refused(Box::new(refusal.clone())),
         });
 
         assert!(

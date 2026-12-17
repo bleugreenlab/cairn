@@ -30,7 +30,7 @@ use super::common::{
 };
 use super::transcript::EventRow;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 /// The most URIs one text resolves. A text naming more still says how many it
 /// named; only the first this many are looked up.
@@ -280,7 +280,7 @@ impl NodeRef {
     /// The job this coordinate names, resolved inside a read.
     async fn job_id(
         &self,
-        conn: &cairn_core::internal::storage::TrackedConnection,
+        conn: &cairn_core_base::storage::TrackedConnection,
     ) -> Result<String, String> {
         Ok(match &self.task {
             Some(task) => {
@@ -820,7 +820,7 @@ async fn tenet_preview(
     key: &str,
 ) -> Option<ReferenceEntry> {
     let db = orch.db.for_project(project).await;
-    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .ok()?;
     let number = cairn_core::tenets::resolve_number(&db, &project_id, key)
@@ -846,7 +846,7 @@ async fn check_preview(
     handle: &str,
 ) -> Option<ReferenceEntry> {
     let db = orch.db.for_project(project).await;
-    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .ok()?;
     let observation =

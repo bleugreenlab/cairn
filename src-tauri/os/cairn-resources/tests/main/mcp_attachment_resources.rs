@@ -9,14 +9,14 @@
 
 use crate::callback_fixtures::read_resource;
 use crate::common;
-use cairn_core::attachments::{
+use cairn_core_base::attachments::{
     store_attachment_bytes, AttachmentAnchor, AttachmentProvenance, AttachmentScope,
 };
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture-bytes";
 
 async fn attach(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
     bytes: &[u8],
     file_name: &str,
@@ -47,14 +47,14 @@ async fn a_removed_image_reads_as_its_tombstone() {
     let project_id = common::create_project(&db, "att").await;
     let uri = attach(&db, &project_id, PNG, "screen.png").await;
 
-    cairn_core::attachments::remove_attachment(
+    cairn_core_base::attachments::remove_attachment(
         &db,
         &db,
         &project_id,
         "att",
         &cairn_uri::AttachmentScopeRef::Issue(7),
         1,
-        &cairn_core::attachments::RemovalRequest {
+        &cairn_core_base::attachments::RemovalRequest {
             removed_by: "the desktop operator".into(),
             reason: "captured private data by mistake".into(),
             decision_id: None,

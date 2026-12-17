@@ -38,8 +38,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cairn_core::archival::offload::{run_offload_pass, OffloadBudget};
-use cairn_core::internal::storage::{
+use cairn_core_base::archival::offload::{run_offload_pass, OffloadBudget};
+use cairn_core_base::storage::{
     DrainBudget, FileContentStore, LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS,
 };
 use cairn_resources::render_job_chat_raw_json;
@@ -55,7 +55,7 @@ const LIVE_DIRS: &[&str] = &[
     "Library/Application Support/com.cairn.desktop",
 ];
 
-use cairn_core::internal::storage::events::reconstruct::STUB_PREFIX;
+use cairn_core_base::storage::events::reconstruct::STUB_PREFIX;
 
 struct Stderr;
 
@@ -191,7 +191,7 @@ async fn open(path: &str, archive: Option<&str>) -> Res<(std::sync::Arc<LocalDb>
         // created only where the database has never had one.
         let settings_home = archive_settings_home(archive)?;
         let storage = cairn_config::storage::load_storage_settings(&settings_home);
-        cairn_core::internal::db::install_private_archive(&db, &settings_home, &storage).await;
+        cairn_core::startup::install_private_archive(&db, &settings_home, &storage).await;
     }
     Ok((db, started.elapsed().as_secs_f64()))
 }
@@ -279,7 +279,7 @@ async fn jobs_of(db: &LocalDb, execution: &str) -> Res<Vec<String>> {
 /// The archived base-tip diff, read the way the app reads it when no live
 /// branch resolves (no jj binary here, so it never does).
 async fn archived_diff(db: &LocalDb, job: &str) -> Res<Option<String>> {
-    let diff = cairn_core::diff::node_base_tip_diff(db, job, "", Path::new("/nonexistent"))
+    let diff = cairn_core_base::diff::node_base_tip_diff(db, job, "", Path::new("/nonexistent"))
         .await
         .map_err(|e| format!("diff of {job}: {e}"))?;
     Ok(diff.map(|diff| format!("{diff:?}")))
@@ -431,10 +431,12 @@ async fn probe(path: &str, archive: &str, execution: &str) -> Res<Json> {
         }));
     }
     let diff = match jobs.first() {
-        Some(job) => cairn_core::diff::node_base_tip_diff(&db, job, "", Path::new("/nonexistent"))
-            .await
-            .map(|diff| diff.map(|diff| diff.files.len()))
-            .map_err(|e| e.to_string()),
+        Some(job) => {
+            cairn_core_base::diff::node_base_tip_diff(&db, job, "", Path::new("/nonexistent"))
+                .await
+                .map(|diff| diff.map(|diff| diff.files.len()))
+                .map_err(|e| e.to_string())
+        }
         None => Ok(None),
     };
     Ok(json!({

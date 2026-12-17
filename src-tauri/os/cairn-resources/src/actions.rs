@@ -7,10 +7,10 @@
 //! the `default` workspace id, matching what `change create` writes.
 
 use cairn_core::action_configs::queries as action_queries;
-use cairn_core::internal::callback::run_context;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::ActionConfig;
+use cairn_core_base::run_context;
 use cairn_uri::{build_action_uri, build_project_action_uri};
 
 /// Workspace id used for workspace-scoped action definitions.
@@ -64,11 +64,11 @@ pub(crate) async fn read_actions_collection(
         Some(project_id) => {
             // A team project's own actions live in its replica; workspace actions
             // and disable overrides stay private (see list_action_configs_for_context).
-            let project_db = match cairn_core::projects::crud::owning_db(&orch.db, project_id).await
-            {
-                Ok(db) => db,
-                Err(e) => return Err(format!("Error listing actions: {e}")),
-            };
+            let project_db =
+                match cairn_core_base::projects::crud::owning_db(&orch.db, project_id).await {
+                    Ok(db) => db,
+                    Err(e) => return Err(format!("Error listing actions: {e}")),
+                };
             match action_queries::list_action_configs_for_context(
                 &orch.db.local,
                 &project_db,
@@ -127,7 +127,7 @@ pub(crate) async fn read_action(
 ) -> Result<String, String> {
     // Route by the action id (team-prefixed for a team project's action); a bare
     // id is a strict no-op onto the private DB.
-    let db = match cairn_core::projects::crud::owning_db(&orch.db, action_id).await {
+    let db = match cairn_core_base::projects::crud::owning_db(&orch.db, action_id).await {
         Ok(db) => db,
         Err(e) => return Err(format!("Error loading action: {e}")),
     };

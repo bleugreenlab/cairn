@@ -17,7 +17,7 @@ use cairn_uri::ResourceKind;
 
 use crate::models::SearchContentType;
 use crate::resource_support::affordance::{is_shared_read_filter, shared_read_filters};
-use crate::storage::{DbResult, LocalDb};
+use cairn_core_base::storage::{DbResult, LocalDb};
 
 /// The outbox `source_table` and cursor name of help pages.
 pub const SOURCE: &str = "help";

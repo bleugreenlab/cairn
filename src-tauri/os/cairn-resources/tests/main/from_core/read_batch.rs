@@ -21,8 +21,8 @@ async fn read_batch_references_a_read_image_in_the_text_it_records() {
     seed_home_run(&orch).await;
 
     let bytes: &[u8] = b"\x89PNG\r\n\x1a\nfixture-bytes";
-    let scope = cairn_core::attachments::AttachmentScope::new("proj-rb", "RB");
-    let target = cairn_core::attachments::store_image_base64(&orch.db.local, &scope, &{
+    let scope = cairn_core_base::attachments::AttachmentScope::new("proj-rb", "RB");
+    let target = cairn_core_base::attachments::store_image_base64(&orch.db.local, &scope, &{
         use base64::Engine as _;
         base64::engine::general_purpose::STANDARD.encode(bytes)
     })
@@ -70,10 +70,14 @@ async fn read_batch_references_a_read_image_in_the_text_it_records() {
     let CairnResource::ProjectImage { reference, .. } = reference else {
         panic!("a minted image URI parses as a stored image: {target}");
     };
-    let stored =
-        cairn_core::attachments::fetch_image(&orch.db.local, "proj-rb", "READBATCH", &reference)
-            .await
-            .unwrap();
+    let stored = cairn_core_base::attachments::fetch_image(
+        &orch.db.local,
+        "proj-rb",
+        "READBATCH",
+        &reference,
+    )
+    .await
+    .unwrap();
     assert_eq!(stored.bytes, bytes);
 }
 
@@ -604,7 +608,7 @@ async fn seed_wide_change(orch: &Orchestrator) {
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "base"]);
     let base = git(&repo, &["rev-parse", "HEAD"]);
-    cairn_core::diff::write_wide_diff_fixture(&repo);
+    cairn_core_base::diff::write_wide_diff_fixture(&repo);
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "tip"]);
     let tip = git(&repo, &["rev-parse", "HEAD"]);
@@ -885,7 +889,7 @@ async fn a_read_at_a_former_thread_address_is_read_at_the_current_one() {
 
 #[tokio::test]
 async fn a_legacy_web_search_teaches_the_new_address_and_keeps_its_redirect() {
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     use std::time::Duration;
 
     let orch = seeded_orch().await;

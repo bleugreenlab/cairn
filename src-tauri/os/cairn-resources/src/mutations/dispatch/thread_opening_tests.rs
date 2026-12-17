@@ -10,9 +10,9 @@ use super::issue_mutation_tests::{
 };
 use super::*;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
-use cairn_core::internal::services::testing::TestServicesBuilder;
 use cairn_core::operator_requests::create_thread::testing::{accept, drain, newest_open};
 use cairn_core::runs::queries::restart_resume_tests::install_recording_backend;
+use cairn_core_base::services::testing::TestServicesBuilder;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 

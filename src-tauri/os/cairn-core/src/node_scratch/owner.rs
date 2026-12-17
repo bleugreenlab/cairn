@@ -13,7 +13,7 @@ use cairn_common::executor_protocol::NodeScratchGrant;
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// How far up `parent_job_id` a task may nest before resolution gives up.
 const MAX_TASK_DEPTH: usize = 16;
@@ -85,7 +85,7 @@ pub fn node_uri(uri: &str) -> &str {
 pub async fn owner_for_job(db: &LocalDb, job_id: &str) -> Result<Option<ScratchOwner>, String> {
     let mut current = job_id.to_owned();
     for _ in 0..MAX_TASK_DEPTH {
-        let Some(uri) = crate::jobs::queries::home_uri_for_job(db, &current)
+        let Some(uri) = cairn_core_base::jobs::queries::home_uri_for_job(db, &current)
             .await
             .map_err(|error| error.to_string())?
         else {
@@ -185,7 +185,9 @@ async fn open_for_generation(
             from_row,
         )
         .await?
-        .ok_or_else(|| crate::storage::DbError::Row("node scratch vanished after insert".into()))
+        .ok_or_else(|| {
+            cairn_core_base::storage::DbError::Row("node scratch vanished after insert".into())
+        })
 }
 
 /// The open scratch of the node at `uri`, if it has one. Never creates one.
@@ -272,7 +274,7 @@ pub enum OwnerFate {
 /// issue even when a thread parents it. A job tied to neither answers to
 /// nothing that ends, so it reads as live.
 pub async fn owner_fate(
-    dbs: &crate::db::DbState,
+    dbs: &cairn_core_base::db::DbState,
     issue_id: Option<&str>,
     thread_id: Option<&str>,
 ) -> OwnerFate {
@@ -295,7 +297,7 @@ pub async fn owner_fate(
             ),
             (None, None) => return OwnerFate::Live,
         };
-    let db = match crate::execution::routing::routing_db_for_id(dbs, id).await {
+    let db = match cairn_core_base::routing::routing_db_for_id(dbs, id).await {
         Ok(db) => db,
         Err(error) => return OwnerFate::Unknown(error.to_string()),
     };

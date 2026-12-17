@@ -3,8 +3,8 @@ use crate::execution::advancement::run_advancement_db;
 use crate::{
     models::{JobStatus, TriggerEvent},
     orchestrator::Orchestrator,
-    storage::LocalDb,
 };
+use cairn_core_base::storage::LocalDb;
 use cairn_workflow::runtime::BoxFuture;
 use cairn_workflow::{
     advancement::RecomputeOutcome,
@@ -50,7 +50,7 @@ async fn execution_project(
     orch: &Orchestrator,
     execution_id: &str,
 ) -> Result<Option<String>, String> {
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
     db.query_opt_text(
@@ -63,19 +63,19 @@ async fn execution_project(
 
 impl WorkflowHost for CoreWorkflowHost {
     fn database(&self, owner: WorkflowOwner<'_>) -> Result<Arc<LocalDb>, String> {
-        crate::storage::run_db_blocking(|| async {
+        cairn_core_base::storage::run_db_blocking(|| async {
             match owner {
                 WorkflowOwner::Execution(id) => {
-                    crate::execution::routing::owning_db_for_execution(&self.0.db, id).await
+                    cairn_core_base::routing::owning_db_for_execution(&self.0.db, id).await
                 }
                 WorkflowOwner::Job(id) => {
-                    crate::execution::routing::owning_db_for_job(&self.0.db, id).await
+                    cairn_core_base::routing::owning_db_for_job(&self.0.db, id).await
                 }
                 WorkflowOwner::ActionRun(id) => {
-                    crate::execution::routing::owning_db_for_action_run(&self.0.db, id).await
+                    cairn_core_base::routing::owning_db_for_action_run(&self.0.db, id).await
                 }
                 WorkflowOwner::Issue(id) => {
-                    crate::issues::crud::owning_db_for_issue(&self.0.db, id).await
+                    cairn_core_base::issues::queries::owning_db_for_issue(&self.0.db, id).await
                 }
             }
             .map_err(|error| error.to_string())
@@ -118,8 +118,8 @@ impl WorkflowHost for CoreWorkflowHost {
         let started = std::time::Instant::now();
         let coordinate_repository = run_advancement_db(async move {
             tokio::task::spawn_blocking(move || {
-                let jj = crate::jj::environment(&jj_binary_path, &config_dir);
-                crate::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+                let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
+                cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
             })
             .await
             .map_err(|error| format!("checkpoint coordinate repository task failed: {error}"))?
@@ -370,7 +370,7 @@ fn publish_projection(orch: &Orchestrator, execution_id: &str, outcome: &Recompu
         let dbs = orch.db.clone();
         let issue_id_owned = issue_id.clone();
         let lookup = run_advancement_db(async move {
-            let db = crate::issues::crud::owning_db_for_issue(&dbs, &issue_id_owned)
+            let db = cairn_core_base::issues::queries::owning_db_for_issue(&dbs, &issue_id_owned)
                 .await
                 .map_err(|e| e.to_string())?;
             crate::orchestrator::attention::read_issue_for_attention(&db, &issue_id_owned).await
@@ -477,7 +477,7 @@ mod failed_resolution_integration_tests {
         ExecutionSnapshot, NodePosition, RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType,
         RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
     };
-    use crate::storage::{RowExt, SearchIndex};
+    use cairn_core_base::storage::{RowExt, SearchIndex};
 
     fn node(id: &str, node_type: RecipeNodeType) -> RecipeNode {
         RecipeNode {
@@ -542,7 +542,7 @@ mod failed_resolution_integration_tests {
     }
 
     async fn orchestrator() -> Orchestrator {
-        let db = crate::storage::migrated_test_db("resolved-composed").await;
+        let db = cairn_core_base::storage::migrated_test_db("resolved-composed").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -582,8 +582,9 @@ mod failed_resolution_integration_tests {
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
         std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
-        let state = Arc::new(crate::db::DbState::new(Arc::new(db), search));
-        let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
+        let state = Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search));
+        let services =
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
         crate::orchestrator::OrchestratorBuilder::new(
             state,
             services,
@@ -1019,9 +1020,13 @@ mod failed_resolution_integration_tests {
             )
             .await
             .unwrap();
-        crate::issues::crud::unresolve(&orch.db.local, &crate::services::RealClock, "child")
-            .await
-            .unwrap();
+        crate::issues::crud::unresolve(
+            &orch.db.local,
+            &cairn_core_base::services::RealClock,
+            "child",
+        )
+        .await
+        .unwrap();
         let state = orch.db.local.query_one(
             "SELECT status, resolution_generation, completed_at, quiet_failure_generation FROM issues WHERE id='child'",
             (), |row| Ok((row.text(0)?, row.i64(1)?, row.opt_i64(2)?, row.opt_i64(3)?)),
@@ -1078,9 +1083,13 @@ mod failed_resolution_integration_tests {
             )
             .await
             .unwrap();
-        crate::issues::crud::unresolve(&orch.db.local, &crate::services::RealClock, "child")
-            .await
-            .unwrap();
+        crate::issues::crud::unresolve(
+            &orch.db.local,
+            &cairn_core_base::services::RealClock,
+            "child",
+        )
+        .await
+        .unwrap();
         let state = orch.db.local.query_one(
             "SELECT status, resolution_generation, completed_at, quiet_failure_generation FROM issues WHERE id='child'",
             (), |row| Ok((row.text(0)?, row.i64(1)?, row.opt_i64(2)?, row.opt_i64(3)?)),

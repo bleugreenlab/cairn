@@ -8,13 +8,13 @@
 
 use crate::agent_process::stream::TranscriptEvent;
 use crate::backends::{self, SessionConfig, SessionStart};
-use crate::identity::CredentialStoreExt;
 use crate::models::Model;
+use cairn_core_base::identity::CredentialStoreExt;
 use cairn_models::wire::claude_stream::ClaudeEvent;
 use cairn_session::agent_process::stream::TranscriptJson;
 
-use crate::storage::{run_db_blocking, DbError, DbResult, LocalDb, RowExt};
 use cairn_common::ids;
+use cairn_core_base::storage::{run_db_blocking, DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use sha2::{Digest, Sha256};
 use std::fs;
@@ -114,7 +114,7 @@ pub(crate) struct RoutedSelection {
     /// or the API-key account it fell back to. `None` only when the store
     /// holds no account for the provider.
     pub(crate) account_id: Option<String>,
-    pub(crate) identity: crate::identity::UserIdentity,
+    pub(crate) identity: cairn_core_base::identity::UserIdentity,
     /// Whether routing picked a subscription, the only choice a session pins.
     subscription: bool,
 }
@@ -406,7 +406,7 @@ pub(crate) fn select_routed_serving_identity(
 /// How a session's next launch would authenticate.
 enum SessionRoute {
     /// Its durable pin can still serve.
-    Pinned(crate::identity::UserIdentity),
+    Pinned(cairn_core_base::identity::UserIdentity),
     /// Policy chose for it: a subscription account, or the API-key fallback.
     Selected(RoutedSelection),
     /// No credential of any kind is configured.
@@ -483,8 +483,8 @@ pub(crate) fn resolve_routed_session_identity(
     project_id: Option<&str>,
     requested_model: Option<&str>,
     snapshot_account_id: Option<&str>,
-) -> Result<Option<crate::identity::UserIdentity>, RouteRefusal> {
-    let session = crate::storage::run_db_blocking({
+) -> Result<Option<cairn_core_base::identity::UserIdentity>, RouteRefusal> {
+    let session = cairn_core_base::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let session_id = session_id.to_string();
         move || async move { crate::sessions::queries::get(&db, &session_id).await }
@@ -660,10 +660,10 @@ fn persist_routed_account_and_resolve_identity(
     requested_model: Option<&str>,
     observed_account_id: Option<String>,
     account_id: String,
-    identity: crate::identity::UserIdentity,
-) -> Result<Option<crate::identity::UserIdentity>, String> {
+    identity: cairn_core_base::identity::UserIdentity,
+) -> Result<Option<cairn_core_base::identity::UserIdentity>, String> {
     if observed_account_id.as_deref() != Some(account_id.as_str()) {
-        crate::storage::run_db_blocking({
+        cairn_core_base::storage::run_db_blocking({
             let db = orch.db.local.clone();
             let session_id = session_id.to_string();
             let account_id = account_id.clone();
@@ -686,7 +686,7 @@ fn persist_routed_account_and_resolve_identity(
             }
         })?;
     }
-    let pinned = crate::storage::run_db_blocking({
+    let pinned = cairn_core_base::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let session_id = session_id.to_string();
         move || async move { crate::sessions::queries::get(&db, &session_id).await }
@@ -763,7 +763,7 @@ pub(crate) fn snapshot_account_override(
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id).await?;
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id).await?;
         let row = db
             .query_opt(
                 "SELECT e.snapshot, j.agent_config_id FROM runs r JOIN jobs j ON j.id = r.job_id LEFT JOIN executions e ON e.id = j.execution_id WHERE r.id = ?1",
@@ -785,7 +785,7 @@ pub(crate) fn snapshot_account_override_for_job(
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         let row = db
@@ -956,7 +956,7 @@ pub(crate) fn persist_system_prompt_event(
         let data = data.clone();
         let hash = hash.clone();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             db.write(|conn| {
@@ -982,7 +982,7 @@ pub(crate) fn persist_system_prompt_event(
                                 (session_id.as_str(),),
                             )
                             .await?;
-                        crate::storage::next_text(&mut rows, 0).await?
+                        cairn_core_base::storage::next_text(&mut rows, 0).await?
                     } else {
                         let mut rows = conn
                             .query(
@@ -996,7 +996,7 @@ pub(crate) fn persist_system_prompt_event(
                                 (run_id.as_str(),),
                             )
                             .await?;
-                        crate::storage::next_text(&mut rows, 0).await?
+                        cairn_core_base::storage::next_text(&mut rows, 0).await?
                     };
 
                     if latest_data
@@ -1098,7 +1098,7 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -1168,7 +1168,7 @@ fn session_db_context(orch: &Orchestrator, run_id: &str) -> Result<SessionDbCont
                     None => false,
                 };
                 let home_uri = match job_id.as_deref() {
-                    Some(job_id) => crate::jobs::queries::home_uri_for_job_conn(conn, job_id)
+                    Some(job_id) => cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id)
                         .await?
                         .ok_or_else(|| DbError::internal(format!("Cannot build home URI for run {run_id}")))?,
                     None => return Err(DbError::internal(format!("Run {run_id} has no job"))),
@@ -1237,7 +1237,7 @@ fn resolve_ctx_self_targets(
     let execution_id = execution_id.to_string();
     let node_id = node_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
+        let db = cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -1287,23 +1287,23 @@ pub(crate) async fn capture_launch_branch(
     job_id: &str,
     branch: &str,
     prepared_head: Option<&str>,
-) -> Option<crate::storage::PreparedLaunchBranch> {
+) -> Option<cairn_core_base::storage::PreparedLaunchBranch> {
     let base_ref = managed_launch_base(orch, db, project, job_id, branch).await?;
 
     // A project checkout can also contain a branch of this name. It is not the
     // authority for the job's launch, and a missing store must not fall back to it.
-    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
-    if !crate::jj::is_jj_dir(&store) {
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
+    if !cairn_core_base::jj::is_jj_dir(&store) {
         return None;
     }
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let head = match prepared_head {
         Some(head) => head.to_string(),
-        None => crate::jj::bookmark_commit_checked(&jj, &store, branch).ok()??,
+        None => cairn_core_base::jj::bookmark_commit_checked(&jj, &store, branch).ok()??,
     };
-    let tip = crate::jj::bookmark_commit_checked(&jj, &store, &base_ref).ok()??;
+    let tip = cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &base_ref).ok()??;
     let fork = cairn_vcs::merge_base(&store, &head, &tip).await.ok()?;
-    Some(crate::storage::PreparedLaunchBranch {
+    Some(cairn_core_base::storage::PreparedLaunchBranch {
         branch: branch.to_string(),
         base_ref,
         base: fork.base,
@@ -1315,14 +1315,14 @@ fn resolve_compile_advisory_line(
     orch: &Orchestrator,
     run_id: &str,
     context: &SessionDbContext,
-    prepared: Option<&crate::storage::PreparedLaunchBranch>,
+    prepared: Option<&cairn_core_base::storage::PreparedLaunchBranch>,
 ) -> Option<String> {
     let project = context.project_id.as_deref()?;
     let repo_path = context.project_path.as_deref()?;
     let job_id = context.job_id.as_deref()?;
     let branch = context.managed_branch.as_deref()?;
     run_db_blocking(|| async {
-        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+        let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
             .await
             .map_err(|e| e.to_string())?;
         let snapshot = if let Some(prepared) = prepared {
@@ -1369,7 +1369,7 @@ fn resolve_placement_default_line(
     let dbs = orch.db.clone();
     let (run_id, job_id) = (run_id.to_string(), job_id.to_string());
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
             .await
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(
@@ -1396,7 +1396,7 @@ fn resolve_is_long_running(
     let execution_id = execution_id.to_string();
     let node_id = node_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
+        let db = cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -1426,7 +1426,7 @@ fn resolve_is_delivery(orch: &Orchestrator, execution_id: &str, node_id: &str) -
     let execution_id = execution_id.to_string();
     let node_id = node_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
+        let db = cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -1642,7 +1642,7 @@ fn resolve_contribution_section(
     let execution_id = execution_id.to_string();
     let node_id = node_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
+        let db = cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
             .await
             .map_err(|e| e.to_string())?;
         let Some(text) = db
@@ -1737,7 +1737,7 @@ fn resolve_instruction_prompt(orch: &Orchestrator, execution_id: &str, node_id: 
     let execution_id = execution_id.to_string();
     let node_id = node_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
+        let db = cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -2090,7 +2090,10 @@ async fn messaging_part<T>(
     let error = match std::panic::AssertUnwindSafe(gather).catch_unwind().await {
         Ok(Ok(value)) => return Some(value),
         Ok(Err(error)) => error,
-        Err(payload) => format!("panicked: {}", crate::storage::panic_message(&*payload)),
+        Err(payload) => format!(
+            "panicked: {}",
+            cairn_core_base::storage::panic_message(&*payload)
+        ),
     };
     log::warn!(
         target: MESSAGING_CONTEXT_LOG_TARGET,
@@ -2106,7 +2109,7 @@ async fn gather_messaging_parts(
     run_id: &str,
 ) -> MessagingParts {
     let Some(db) = messaging_part(run_id, "owning database", async {
-        crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+        cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
             .await
             .map_err(|e| e.to_string())
     })
@@ -2340,7 +2343,7 @@ fn compose_user_message(prompt: &str, messaging: &str) -> String {
 }
 
 async fn issue_key(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_key: &str,
     issue_id: &str,
 ) -> DbResult<Option<String>> {
@@ -2359,7 +2362,7 @@ async fn issue_key(
 }
 
 async fn find_peer_agents(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_key: &str,
     issue_id: &str,
     current_run_id: &str,
@@ -2436,7 +2439,9 @@ async fn find_peer_agents(
         // A task of a task carries every generation in its address, which
         // the one job-to-home resolution assembles.
         if is_task {
-            if let Some(home) = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await? {
+            if let Some(home) =
+                cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?
+            {
                 peer.uri = home;
             }
         }
@@ -2473,7 +2478,7 @@ enum InjectedChannels {
 /// A job whose issue row is gone injects nothing, as does any job not owned by
 /// an issue.
 async fn injected_channels_for_job(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<InjectedChannels> {
     let mut rows = conn
@@ -2544,7 +2549,7 @@ pub(crate) const ISSUE_CHANNEL_COPY_PREFIX: &str = "issue-channel:";
 /// run of `exclude_job_id` (a recipient never hears its own posts) and, unless
 /// `include_system`, lifecycle messages.
 async fn recent_messages_for_run(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     channels: &InjectedChannels,
     exclude_job_id: Option<&str>,
     cursor: Option<i64>,
@@ -2666,7 +2671,7 @@ pub(crate) async fn dismiss_channel_message_for_job(
 /// cursor and to exclude every run from the recipient's own job across resumes.
 /// Returns `(None, None)` for legacy runs missing either relation.
 async fn session_and_job_id_for_run(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     run_id: &str,
 ) -> DbResult<(Option<String>, Option<String>)> {
     let mut rows = conn
@@ -2682,7 +2687,7 @@ async fn session_and_job_id_for_run(
 }
 
 async fn read_channel_cursor(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     session_id: &str,
 ) -> DbResult<Option<i64>> {
     let mut rows = conn
@@ -2701,7 +2706,7 @@ async fn read_channel_cursor(
 /// keeps the cursor monotonic so a stale/concurrent build can never rewind it
 /// and re-surface already-injected messages.
 async fn advance_channel_cursor(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     session_id: &str,
     rowid: i64,
 ) -> DbResult<()> {
@@ -2732,7 +2737,7 @@ pub fn insert_error_event(
     let turn_id = crate::orchestrator::lifecycle::live_turn_id_for_run(orch, run_id);
     let event = turn_error_event(run_id, session_id, turn_id, error_message);
     let insert_result = run_db_blocking(|| async {
-        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+        let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
             .await
             .map_err(|error| error.to_string())?;
         db.write(|conn| {
@@ -2881,7 +2886,7 @@ const SEGMENT_KIND_CAIRN: &str = "cairn";
 const SEGMENT_KIND_WORKSPACE: &str = "workspace";
 const SEGMENT_KIND_PROJECT: &str = "project";
 const SEGMENT_KIND_AGENT: &str = "agent";
-pub(crate) const SEGMENT_KIND_DYNAMIC: &str = "dynamic";
+use cairn_core_base::archival::SEGMENT_KIND_DYNAMIC;
 
 /// One labeled span of an assembled system prompt. Concatenating every segment's
 /// `text` in order reproduces the full prompt byte for byte; persisting the
@@ -3165,10 +3170,10 @@ pub fn start_agent_session(
     constrain_output_natively: bool,
     _is_job_level: bool,
     _execution_id: Option<&str>,
-    identity_override: Option<crate::identity::UserIdentity>,
+    identity_override: Option<cairn_core_base::identity::UserIdentity>,
     // Whose words `prompt` speaks for, decided by the caller's launch path.
     opening_author: cairn_models::interface::session::InputAuthor,
-    prepared_launch_branch: Option<&crate::storage::PreparedLaunchBranch>,
+    prepared_launch_branch: Option<&cairn_core_base::storage::PreparedLaunchBranch>,
 ) -> Result<(), String> {
     log::debug!("start_agent_session: entered");
     let start_time = std::time::Instant::now();
@@ -3412,7 +3417,7 @@ pub fn start_agent_session(
             let run_id = run_id.to_string();
             let session_id = session_id_for_timing.clone();
             move || async move {
-                let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+                let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                     .await
                     .map_err(|error| error.to_string())?;
                 crate::sessions::queries::get(db.as_ref(), &session_id)
@@ -3589,7 +3594,7 @@ pub fn start_agent_session(
                 // when nothing is held.
                 let standing = {
                     let (orch, run_id) = (orch.clone(), run_id.to_string());
-                    crate::storage::run_db_blocking(move || async move {
+                    cairn_core_base::storage::run_db_blocking(move || async move {
                         Ok(crate::standing_grants::launch_section(&orch, &run_id).await)
                     })
                     .ok()
@@ -3806,7 +3811,7 @@ pub fn start_agent_session(
     };
     let resolved_account_id = if routed_provider.is_some() {
         let session_id = session_start.session_id().to_string();
-        crate::storage::run_db_blocking({
+        cairn_core_base::storage::run_db_blocking({
             let db = orch.db.local.clone();
             move || async move { crate::sessions::queries::get(&db, &session_id).await }
         })?
@@ -3859,7 +3864,7 @@ pub fn start_agent_session(
     let message_text = final_prompt.clone();
     let resolve_project_id = project_id.clone();
     let resolve_project_key = project_key.clone();
-    let resolved = crate::storage::run_db_blocking(move || async move {
+    let resolved = cairn_core_base::storage::run_db_blocking(move || async move {
         crate::agent_process::stdin::resolve_stable_images(
             &orch.db,
             &resolve_project_id,
@@ -3933,14 +3938,14 @@ pub fn start_agent_session(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, RowExt, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
     use std::sync::Arc;
     use tempfile::tempdir;
 
     struct CapturingClaudeBackend {
-        identity: Arc<std::sync::Mutex<Option<crate::identity::UserIdentity>>>,
+        identity: Arc<std::sync::Mutex<Option<cairn_core_base::identity::UserIdentity>>>,
         prompts: Option<Arc<std::sync::Mutex<Vec<String>>>>,
         messages: Option<Arc<std::sync::Mutex<Vec<crate::agent_process::stdin::MessageContent>>>>,
     }
@@ -4034,7 +4039,7 @@ mod tests {
         use cairn_models::interface::session::SessionHost;
         let residence = tempdir().unwrap();
         let host = cairn_models::session::local::LocalSessionHost::new(
-            std::sync::Arc::new(crate::services::RealProcessSpawner),
+            std::sync::Arc::new(cairn_core_base::services::RealProcessSpawner),
             residence.path().join("codex"),
             cairn_models::managed::ManagedTools::for_host(),
         );
@@ -4502,7 +4507,7 @@ mod tests {
     }
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("session-channel-cursor.db").await
+        cairn_core_base::storage::migrated_test_db("session-channel-cursor.db").await
     }
 
     fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
@@ -5381,13 +5386,13 @@ mod tests {
         let store = |project_id: &'static str, key: &'static str, bytes: &'static [u8]| {
             let db = db.clone();
             async move {
-                crate::attachments::store_attachment_bytes(
+                cairn_core_base::attachments::store_attachment_bytes(
                     &db,
-                    &crate::attachments::AttachmentScope::new(project_id, key),
+                    &cairn_core_base::attachments::AttachmentScope::new(project_id, key),
                     bytes.to_vec(),
                     "shot.png",
                     None,
-                    &crate::attachments::AttachmentProvenance::default(),
+                    &cairn_core_base::attachments::AttachmentProvenance::default(),
                 )
                 .await
                 .unwrap()
@@ -5597,7 +5602,7 @@ mod tests {
         let db = Arc::new(migrated_db().await);
         let orch = test_orchestrator(db);
         let mut store = crate::credentials::CredentialStore::from_user_identity(
-            &crate::identity::UserIdentity {
+            &cairn_core_base::identity::UserIdentity {
                 user_id: "fallback-user".to_string(),
                 email: "fallback@example.com".to_string(),
                 name: "Fallback User".to_string(),
@@ -6492,7 +6497,7 @@ mod tests {
             "the read must seek its one channel:\n{plan}"
         );
         assert!(
-            !crate::storage::plan_has_sort(&plan),
+            !cairn_core_base::storage::plan_has_sort(&plan),
             "a sorter materializes the whole channel instead of stopping at the limit:\n{plan}"
         );
         assert!(!plan.contains("SCAN messages"), "{plan}");

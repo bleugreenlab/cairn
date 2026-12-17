@@ -95,7 +95,7 @@ use super::inference_generate::promotion::{self, Admission, Binding, Gate};
 use super::inference_keys::{self, Keyed as _};
 use crate::fleet::models::{self, store::load_pins, PinTarget};
 use crate::fleet::pools::{Pool, PoolKey};
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub type Pending<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -2908,7 +2908,7 @@ machines:
     }
 
     async fn seeded(name: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         write_inventory(&db, &Authoring::Replace(PROFILE.into()))
             .await
             .unwrap();
@@ -3819,13 +3819,16 @@ machines:
     fn orchestrator(db: LocalDb) -> crate::orchestrator::Orchestrator {
         use std::sync::Arc;
         let root = tempfile::tempdir().unwrap().keep();
-        let state = Arc::new(crate::db::DbState::new(
+        let state = Arc::new(cairn_core_base::db::DbState::new(
             Arc::new(db),
-            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search.db")).unwrap()),
+            Arc::new(
+                cairn_core_base::storage::SearchIndex::open_or_create(root.join("search.db"))
+                    .unwrap(),
+            ),
         ));
         crate::orchestrator::Orchestrator::builder(
             state,
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             root,
             crate::surface_testing::surface_ports(),
         )

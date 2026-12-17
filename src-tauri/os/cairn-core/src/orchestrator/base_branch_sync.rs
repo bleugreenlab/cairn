@@ -528,7 +528,7 @@ fn panic_text(panic: &(dyn std::any::Any + Send)) -> String {
 /// that started no earlier than this call has finished.
 pub async fn sync(orch: &Orchestrator, project_id: &str, branch: &str) {
     let store = match project_repo_path(orch, project_id).await {
-        Some(repo) => crate::jj::project_store_dir(&orch.config_dir, &repo),
+        Some(repo) => cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo),
         None => {
             log::debug!("base-branch sync: project {project_id} has no local repository");
             return;
@@ -593,7 +593,7 @@ async fn sync_if_behind(
     let Some(repo) = project_repo_path(orch, project_id).await else {
         return;
     };
-    let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
     if !store_lags_remote(orch, project_id, &store, branch).await {
         return;
     }
@@ -648,7 +648,7 @@ async fn store_lags_remote(
 /// rewrites a branch it published (a base-advance replay), origin holds the
 /// pre-rewrite copy until the next push, and that copy is the store's own
 /// replaced history rather than anything to take. See
-/// [`crate::jj::origin_copy_is_superseded`].
+/// [`cairn_core_base::jj::origin_copy_is_superseded`].
 async fn store_lacks_origin(
     orch: &Orchestrator,
     store: &Path,
@@ -676,7 +676,7 @@ async fn store_lacks_origin(
                 return true;
             }
         };
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let budget = orch.automatic_compute_budget;
     let (store, branch, local, remote) = (
         store.to_path_buf(),
@@ -685,7 +685,7 @@ async fn store_lacks_origin(
         remote.to_string(),
     );
     let superseded = tokio::task::spawn_blocking(move || {
-        crate::jj::origin_copy_is_superseded_with_accepted(
+        cairn_core_base::jj::origin_copy_is_superseded_with_accepted(
             &jj, &store, &branch, &local, &remote, &accepted, budget,
         )
         .map_err(|error| error.to_string())
@@ -884,7 +884,7 @@ async fn bring_base_current(
         return None;
     }
     let repo = project_repo_path(orch, project_id).await?;
-    let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
     poll_project_within(
         orch,
         project_id,
@@ -932,7 +932,7 @@ pub async fn fast_forward_now(
     let repo = project_repo_path(orch, project_id)
         .await
         .ok_or_else(|| "Cairn holds no repository path for this project".to_string())?;
-    let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
     let before = cairn_vcs::resolve_coordinate(&store, branch).await.ok();
     // A conflicted name resolves to no coordinate; its versions say what a
     // take that settles it settled.
@@ -1002,7 +1002,7 @@ fn is_origin_take_refusal(error: &SyncError) -> bool {
     error.phase == Phase::Sync
         && error
             .message
-            .starts_with(crate::jj::ORIGIN_SCAFFOLDING_REFUSAL)
+            .starts_with(cairn_core_base::jj::ORIGIN_SCAFFOLDING_REFUSAL)
 }
 
 /// The projects whose shared store is `store`. Publication is addressed by
@@ -1012,8 +1012,10 @@ async fn projects_for_store(orch: &Orchestrator, store: &Path) -> Vec<String> {
         Ok(projects) => projects
             .into_iter()
             .filter(|(_, project)| {
-                crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path))
-                    == store
+                cairn_core_base::jj::project_store_dir(
+                    &orch.config_dir,
+                    Path::new(&project.repo_path),
+                ) == store
             })
             .map(|(_, project)| project.id)
             .collect(),
@@ -1074,7 +1076,10 @@ where
 /// thread, and only around the worktree command itself.
 pub(crate) fn repository_lock(orch: &Orchestrator, repo_path: &Path) -> Arc<TokioMutex<()>> {
     orch.base_branch_sync
-        .fetch_lock(&crate::jj::project_store_dir(&orch.config_dir, repo_path))
+        .fetch_lock(&cairn_core_base::jj::project_store_dir(
+            &orch.config_dir,
+            repo_path,
+        ))
 }
 
 /// Fetch origin's `branch`, and only that branch, under the repository's fetch
@@ -1097,7 +1102,7 @@ pub(crate) async fn fetch_origin_serialized(
     branch: &str,
     record: Option<FetchRecord<'_>>,
 ) -> Result<(), String> {
-    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
     let git = orch.services.git.clone();
     let repo = repo_path.to_path_buf();
     let fetched_branch = branch.to_string();
@@ -1145,7 +1150,7 @@ pub(crate) async fn fetch_origin_serialized(
 /// learned. `Ok(None)` when origin has no such branch.
 ///
 /// Never into `refs/remotes/origin/<branch>`: whether origin's copy may enter
-/// the store at all is [`crate::jj::fast_forward_branch_from_origin`]'s
+/// the store at all is [`cairn_core_base::jj::fast_forward_branch_from_origin`]'s
 /// decision, made under the store lock.
 pub(crate) async fn fetch_origin_observation_serialized(
     orch: &Orchestrator,
@@ -1153,7 +1158,7 @@ pub(crate) async fn fetch_origin_observation_serialized(
     branch: &str,
     record: FetchRecord<'_>,
 ) -> Result<Option<String>, String> {
-    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
     let fetch_store = store.clone();
     let fetched_branch = branch.to_string();
     let registry = &orch.base_branch_sync;
@@ -1161,7 +1166,7 @@ pub(crate) async fn fetch_origin_observation_serialized(
         // Stamped once the lock is held, just before origin is asked.
         let observation = registry.observe();
         let fetched = tokio::task::spawn_blocking(move || {
-            crate::jj::fetch_origin_observation(&fetch_store, &fetched_branch)
+            cairn_core_base::jj::fetch_origin_observation(&fetch_store, &fetched_branch)
         })
         .await
         .map_err(|error| format!("git fetch origin task failed: {error}"))
@@ -1404,7 +1409,7 @@ async fn project_repo_path(orch: &Orchestrator, project_id: &str) -> Option<Path
 }
 
 async fn project_default_branch(orch: &Orchestrator, project_id: &str) -> Option<String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .ok()?;
     crate::orchestrator::base_advance::load_project_default_branch(

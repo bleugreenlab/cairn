@@ -62,7 +62,7 @@ use cairn_workflow::queue::{selection, Place, QueueEntry};
 use serde::Serialize;
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
 /// Serializes every read-decide-write of the list on this runner. Held only
 /// while the list is read and rewritten, never while acting on a decision.
@@ -1518,7 +1518,9 @@ async fn record_queue_decision_conn(
             .next()
             .await?
             .ok_or_else(|| {
-                crate::storage::DbError::internal("queue decision did not return its sequence")
+                cairn_core_base::storage::DbError::internal(
+                    "queue decision did not return its sequence",
+                )
             })?
             .i64(0)?;
         drop(inserted);
@@ -2218,12 +2220,12 @@ pub(in crate::execution) async fn placement_boundary(
 /// The prepared launch is persisted on the runner that owns the queue.
 pub(crate) async fn publish_prepared_admission(
     db: &LocalDb,
-    request: crate::storage::NewAdmissionRequest,
-    launch: crate::storage::PreparedOrdinaryLaunch,
-    network_wait: Option<crate::storage::HostOfflineHold>,
+    request: cairn_core_base::storage::NewAdmissionRequest,
+    launch: cairn_core_base::storage::PreparedOrdinaryLaunch,
+    network_wait: Option<cairn_core_base::storage::HostOfflineHold>,
 ) -> DbResult<()> {
     let _queue = QUEUE_LOCK.lock().await;
-    crate::storage::enqueue_prepared_ordinary_launch(db, request, launch, network_wait)
+    cairn_core_base::storage::enqueue_prepared_ordinary_launch(db, request, launch, network_wait)
         .await
         .map(|_| ())
 }
@@ -2288,7 +2290,7 @@ pub(crate) fn claim_under_queue<T: Send>(
     account_id: Option<&str>,
     claim: impl FnOnce() -> Result<T, String> + Send,
 ) -> Result<Option<T>, String> {
-    crate::storage::run_db_blocking(|| async move {
+    cairn_core_base::storage::run_db_blocking(|| async move {
         let (_queue, boundary) = displacement_boundary(orch, execution_id).await?;
         if boundary.is_some() {
             return Ok(None);
@@ -3110,7 +3112,7 @@ async fn apply_override_scoped(
             Box::pin(async move {
                 if let Some((execution, since)) = local_approval {
                     if let Some(block) = approval_lifecycle_block(conn, &execution, since).await? {
-                        return Err(crate::storage::DbError::Row(format!("{block}.")));
+                        return Err(cairn_core_base::storage::DbError::Row(format!("{block}.")));
                     }
                 }
                 let previous = stored_state_conn(conn).await?;

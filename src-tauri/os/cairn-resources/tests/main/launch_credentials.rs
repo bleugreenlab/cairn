@@ -165,7 +165,7 @@ fn selector(machine: Option<&str>) -> Option<cairn_common::executor_protocol::Ex
 /// live.
 async fn repl_env(node: &Node, machine: Option<&str>, slug: &str) -> Observed {
     use cairn_core::internal::callback::repl_lang::ReplLang;
-    use cairn_core::internal::callback::run_context::RunContext;
+    use cairn_core_base::run_context::RunContext;
     use cairn_mcp::repl;
 
     let ctx = RunContext {

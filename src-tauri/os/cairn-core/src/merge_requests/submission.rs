@@ -553,7 +553,7 @@ mod tests {
     /// A delivery producer with an open PR #7 and a `create-pr` written at
     /// `written_at`. `gated` stamps the submission contract.
     async fn producer(name: &str, gated: bool, written_at: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(format!(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'P', 'p', '/tmp/p', 1, 1);

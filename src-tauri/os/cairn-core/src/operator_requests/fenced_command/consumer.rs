@@ -1070,7 +1070,7 @@ async fn lands_loop(
         Ok(sha) => sha,
         Err(error) => return LandsEnd::Failed(error),
     };
-    let branch = crate::jj::request_branch(attempt_id);
+    let branch = cairn_core_base::jj::request_branch(attempt_id);
     let message = declared::sealed_message(&lands.message, &act_sha, attempt_id);
     let paths = lands.paths.clone();
     let admits = move |path: &str| crate::orchestrator::landing::path_matches(&paths, path);
@@ -1214,7 +1214,7 @@ async fn lands_loop(
 /// attempt. An unreadable journal counts as pending: discarding the branch
 /// under a publication that landed would lose it.
 async fn publication_pending(orch: &Orchestrator, project_id: &str, attempt_id: &str) -> bool {
-    let db = match crate::execution::routing::owning_db_for_project(&orch.db, project_id).await {
+    let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await {
         Ok(db) => db,
         Err(_) => return true,
     };
@@ -1780,9 +1780,9 @@ async fn recover_lands(
         .and_then(|declared| Some((declared, declared.lands.as_ref()?)))
         .ok_or("the act is not a declared command that lands")?;
     let tip = declared::default_tip(orch, &act.project_id).await?;
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let branch = crate::jj::request_branch(attempt_id);
-    let head = crate::jj::bookmark_commit_checked(&jj, &tip.store, &branch)?;
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let branch = cairn_core_base::jj::request_branch(attempt_id);
+    let head = cairn_core_base::jj::bookmark_commit_checked(&jj, &tip.store, &branch)?;
     let name = crate::fleet::management::public_name(orch, &act.executor_id);
     if let Some(commit) = declared::adopted_commit(
         &tip.store,

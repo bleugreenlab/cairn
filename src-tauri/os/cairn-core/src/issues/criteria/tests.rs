@@ -1,10 +1,10 @@
 use std::sync::Arc;
 
 use super::*;
-use crate::db::DbState;
 use crate::orchestrator::OrchestratorBuilder;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::SearchIndex;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::SearchIndex;
 use cairn_db::storage::metrics::{NewMetric, Validation};
 use serde_json::json;
 
@@ -73,7 +73,7 @@ impl StartSource for Never {
 
 struct FixedClock(i64);
 
-impl crate::services::Clock for FixedClock {
+impl cairn_core_base::services::Clock for FixedClock {
     fn now(&self) -> i64 {
         self.0
     }
@@ -167,7 +167,7 @@ fn authorship(node: &str) -> (String, String) {
 /// issue 1, a closed `old` thread (with a session) that filed issue 2, a
 /// push metric `m.push` and an SQL metric `m.sql` read daily.
 async fn fixture(name: &str) -> Fixture {
-    let local = crate::storage::migrated_test_db(name).await;
+    let local = cairn_core_base::storage::migrated_test_db(name).await;
     let repo = tempfile::tempdir().unwrap().keep();
     local
         .execute_script(format!(

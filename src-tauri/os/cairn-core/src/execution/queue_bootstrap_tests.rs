@@ -3,7 +3,7 @@
 //! review, interleaved by rank, with 24 queued behind them.
 
 use super::*;
-use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
 
 /// The migrations that introduce seats, by name. Every other migration
 /// applies first, so the rows below are written to the legacy schema.

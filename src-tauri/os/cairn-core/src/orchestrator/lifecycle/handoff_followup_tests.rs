@@ -46,7 +46,7 @@ pub fn snapshot_json() -> String {
 }
 /// The builder mid-way through its first work turn, `turn-1` on `run-b`.
 pub async fn fixture(db_name: &str) -> Orchestrator {
-    let db = crate::storage::migrated_test_db(db_name).await;
+    let db = cairn_core_base::storage::migrated_test_db(db_name).await;
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -165,7 +165,7 @@ pub async fn steers(orch: &Orchestrator) -> Vec<String> {
             ),
             (),
             |row| {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.text(0)
             },
         )
@@ -185,7 +185,7 @@ pub async fn parent_pushes(orch: &Orchestrator) -> Vec<String> {
               WHERE key LIKE 'child-unhanded:%' ORDER BY created_at",
             (),
             |row| {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.text(0)
             },
         )
@@ -389,7 +389,7 @@ async fn a_self_suspended_node_is_untouched() {
 }
 #[tokio::test(flavor = "multi_thread")]
 async fn independent_queue_ask_does_not_suspend_the_job() {
-    use crate::jobs::queries::{node_status_indicators, NodeStatusScope};
+    use cairn_core_base::jobs::queries::{node_status_indicators, NodeStatusScope};
 
     let orch = fixture("handoff-followup-independent-queue-ask.db").await;
     let db = &orch.db.local;
@@ -426,7 +426,7 @@ async fn independent_queue_ask_does_not_suspend_the_job() {
         assert_eq!(
             matches!(
                 builder.activity(),
-                crate::jobs::queries::NodeActivity::AwaitingInput
+                cairn_core_base::jobs::queries::NodeActivity::AwaitingInput
             ),
             !independent
         );
@@ -483,22 +483,22 @@ fn job_wait_readers_share_the_permission_predicate() {
             "cairn_db::pending_permission_sql!()",
         ),
         (
-            include_str!("../../jobs/queries.rs"),
+            include_str!("../../../../cairn-core-base/src/jobs/queries.rs"),
             "macro_rules! job_pending_permission_sql",
             "cairn_db::pending_permission_sql!()",
         ),
         (
-            include_str!("../../jobs/queries.rs"),
-            "pub(crate) fn live_agent_census_sql",
+            include_str!("../../../../cairn-core-base/src/jobs/queries.rs"),
+            "pub fn live_agent_census_sql",
             "cairn_db::pending_permission_sql!()",
         ),
         (
-            include_str!("../../jobs/queries.rs"),
+            include_str!("../../../../cairn-core-base/src/jobs/queries.rs"),
             "const THREAD_STATUS_ROWS_SQL",
             "job_pending_permission_sql!()",
         ),
         (
-            include_str!("../../jobs/queries.rs"),
+            include_str!("../../../../cairn-core-base/src/jobs/queries.rs"),
             "const ISSUE_STATUS_JOB_ROWS_SQL",
             "job_pending_permission_sql!()",
         ),
@@ -756,7 +756,7 @@ async fn a_yielded_head_nothing_continues_reads_stranded_once() {
                 AND json_extract(detail_json, '$.predecessor_turn_id') = ?2",
             params![STRANDED_YIELD_EVENT, "turn-1"],
             |row| {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 Ok((row.opt_text(0)?, row.opt_i64(1)?))
             },
         )
@@ -1401,7 +1401,7 @@ async fn unsubmitted_steers(orch: &Orchestrator) -> Vec<String> {
             ),
             (),
             |row| {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.text(0)
             },
         )

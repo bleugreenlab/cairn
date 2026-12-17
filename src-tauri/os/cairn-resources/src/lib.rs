@@ -181,7 +181,7 @@ pub use transcript::{transcript_prefix_before, EventItemBoundary};
 /// verification against a database file (the archive offload's clone
 /// rehearsal), where there is no running app to read the resource from.
 pub async fn render_job_chat_raw_json(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Result<String, String> {
     node::render_job_chat_raw(db, job_id, transcript::RawTranscriptFormat::Json).await

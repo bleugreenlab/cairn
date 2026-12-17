@@ -4,7 +4,6 @@
 //! code owns only coordinate/query validation and presentation.
 
 use cairn_common::query::{encode_query_params, QueryParam};
-use cairn_core::internal::callback::run_context::project_id_by_key;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::cache::{
     get_check_result_observation_at_revision, get_check_result_observation_by_handle,
@@ -16,6 +15,7 @@ use cairn_core::internal::execution::checks_status::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::branch::resolve_for_read;
+use cairn_core_base::run_context::project_id_by_key;
 
 use cairn_core::internal::execution::check_evidence::{
     reconcile_evidence, EvidenceClass, EvidenceInputs, EvidenceReconciliation,
@@ -1491,7 +1491,7 @@ mod tests {
     }
 
     async fn request_fixture() -> (tempfile::TempDir, Orchestrator) {
-        let db = cairn_core::internal::storage::migrated_test_db("check-request-resource.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("check-request-resource.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -1503,16 +1503,16 @@ mod tests {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let search = std::sync::Arc::new(
-            cairn_core::internal::storage::SearchIndex::open_or_create(root.path().join("search"))
+            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
                 .unwrap(),
         );
         let orch = Orchestrator::builder(
-            std::sync::Arc::new(cairn_core::internal::db::DbState::new(
+            std::sync::Arc::new(cairn_core_base::db::DbState::new(
                 std::sync::Arc::new(db),
                 search,
             )),
             std::sync::Arc::new(
-                cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
+                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
             ),
             root.path().to_path_buf(),
             crate::test_support::test_surface_ports(),

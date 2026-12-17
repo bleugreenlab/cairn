@@ -11,13 +11,13 @@ use cairn_db::turso::params;
 use super::*;
 use std::sync::Arc;
 
-use crate::db::DbState;
-use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-use crate::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use tempfile::tempdir;
 
 async fn migrated_db() -> LocalDb {
-    crate::storage::migrated_test_db("wakes.db").await
+    cairn_core_base::storage::migrated_test_db("wakes.db").await
 }
 
 /// Write a thread's standing definition through the canonical update path and
@@ -576,7 +576,7 @@ fn test_orchestrator(db: LocalDb) -> Orchestrator {
 
 fn test_orchestrator_with_services(
     db: LocalDb,
-    services: crate::services::Services,
+    services: cairn_core_base::services::Services,
 ) -> Orchestrator {
     let temp = tempdir().unwrap();
     let config_dir = temp.keep();
@@ -4564,7 +4564,7 @@ mod rebuild {
         );
         let messages = delivered_now(&orch, &run_id).await;
         assert_eq!(messages.len(), 1, "delivered once it can be");
-        crate::storage::recover_fact_log(&orch.db.local, i64::MAX / 2, 0)
+        cairn_core_base::storage::recover_fact_log(&orch.db.local, i64::MAX / 2, 0)
             .await
             .unwrap();
         assert_eq!(delivered(&orch, &run_id).await.len(), 1, "and never again");
@@ -4727,7 +4727,7 @@ mod rebuild {
     /// refused by its receipt.
     async fn nothing_more_for_n0(orch: &Orchestrator, db: &LocalDb, subscription_id: &str) {
         assert_eq!(pass_on(orch, &rebuilt_boot()).await, RebuildPass::default());
-        crate::storage::recover_fact_log(db, i64::MAX / 2, 0)
+        cairn_core_base::storage::recover_fact_log(db, i64::MAX / 2, 0)
             .await
             .unwrap();
         crate::routes::drain_fact_log(orch).await;
@@ -4867,7 +4867,7 @@ mod rebuild {
             pass_on(&orch, &rebuilt_boot()).await,
             RebuildPass::default()
         );
-        crate::storage::recover_fact_log(&db, i64::MAX / 2, 0)
+        cairn_core_base::storage::recover_fact_log(&db, i64::MAX / 2, 0)
             .await
             .unwrap();
         crate::routes::drain_fact_log(&orch).await;

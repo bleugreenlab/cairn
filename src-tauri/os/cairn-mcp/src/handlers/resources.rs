@@ -8,7 +8,7 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 
 use cairn_common::query::split_target_query;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
 
@@ -178,7 +178,7 @@ pub(super) async fn read_terminal_resource(
     // released. A terminal from before retained capture has its scratch log
     // instead, whose path the banner shows while it exists.
     let record =
-        cairn_core::execution_outputs::load_for_terminal(&orch.db.local, &info.terminal_id)
+        cairn_core_base::execution_outputs::load_for_terminal(&orch.db.local, &info.terminal_id)
             .await
             .ok()
             .flatten();
@@ -186,7 +186,7 @@ pub(super) async fn read_terminal_resource(
         // A capture on a volume that is not mounted has no path; the read then
         // falls back to the row's `output_tail` as it does for a missing file.
         Some(record) => (
-            cairn_core::execution_outputs::CaptureRoots::configured(orch)
+            cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir)
                 .record_path(record)
                 .ok(),
             None,
@@ -322,7 +322,7 @@ async fn thread_without_session_reason(db: &LocalDb, parsed: &ParsedTerminalUri)
     ) {
         return None;
     }
-    let session = cairn_core::internal::jobs::queries::job_id_for_node_coordinate(
+    let session = cairn_core_base::jobs::queries::job_id_for_node_coordinate(
         db,
         &parsed.project_key,
         number,
@@ -344,7 +344,7 @@ async fn thread_without_session_reason(db: &LocalDb, parsed: &ParsedTerminalUri)
 }
 
 /// How a banner names a terminal's retained record.
-fn retained_clause(record: &cairn_core::execution_outputs::OutputRecord) -> String {
+fn retained_clause(record: &cairn_core_base::execution_outputs::OutputRecord) -> String {
     let mut clause = format!(
         "retained output: {} ({})",
         record.retained_uri(),
@@ -533,9 +533,7 @@ async fn lookup_terminal_info(
     let resource =
         cairn_core::internal::execution::terminal_refs::terminal_resource(&parsed.anchor_uri)
             .ok_or_else(|| {
-                cairn_core::internal::storage::DbError::Row(terminal_shape_error(
-                    &parsed.anchor_uri,
-                ))
+                cairn_core_base::storage::DbError::Row(terminal_shape_error(&parsed.anchor_uri))
             })?;
     let Some(owner) =
         cairn_core::internal::execution::terminal_refs::terminal_owner(db, &resource).await?
@@ -597,9 +595,7 @@ async fn list_terminal_slugs_in_scope(
     let resource =
         cairn_core::internal::execution::terminal_refs::terminal_resource(&parsed.anchor_uri)
             .ok_or_else(|| {
-                cairn_core::internal::storage::DbError::Row(terminal_shape_error(
-                    &parsed.anchor_uri,
-                ))
+                cairn_core_base::storage::DbError::Row(terminal_shape_error(&parsed.anchor_uri))
             })?;
     let Some(owner) =
         cairn_core::internal::execution::terminal_refs::terminal_owner(db, &resource).await?
@@ -1111,8 +1107,13 @@ mod tests {
     #[tokio::test]
     async fn plain_reads_are_idempotent_and_new_reads_consume() {
         let orch = seeded_orch().await;
-        cairn_core::internal::services::testing::transcript_session_for_test(&orch, "s-idem");
-        cairn_core::execution_outputs::announce_in_terminal(&orch, "s-idem", "hello\nworld\n");
+        cairn_core_base::services::testing::transcript_session_for_test(&orch.pty_state, "s-idem");
+        cairn_core_base::execution_outputs::announce_in_terminal(
+            &orch.pty_state,
+            &*orch.services.emitter,
+            "s-idem",
+            "hello\nworld\n",
+        );
         let read = |consume| get_buffer_content(&orch, "s-idem", "running", consume, None, None);
         let (plain, ..) = read(false);
         assert_eq!(plain, "hello\nworld");
@@ -1147,11 +1148,17 @@ mod tests {
     #[tokio::test]
     async fn incremental_reads_keep_following_past_the_ring() {
         let orch = seeded_orch().await;
-        cairn_core::internal::services::testing::transcript_session_for_test(&orch, "s-follow");
+        cairn_core_base::services::testing::transcript_session_for_test(
+            &orch.pty_state,
+            "s-follow",
+        );
         for piece in 0..12 {
             let text = output_piece(piece, 10_000);
-            assert!(cairn_core::execution_outputs::announce_in_terminal(
-                &orch, "s-follow", &text
+            assert!(cairn_core_base::execution_outputs::announce_in_terminal(
+                &orch.pty_state,
+                &*orch.services.emitter,
+                "s-follow",
+                &text
             ));
             let (output, new_bytes, ..) =
                 get_buffer_content(&orch, "s-follow", "running", true, None, None);
@@ -1166,10 +1173,13 @@ mod tests {
     #[tokio::test]
     async fn a_read_the_ring_overtook_returns_the_tail_and_counts_the_loss() {
         let orch = seeded_orch().await;
-        cairn_core::internal::services::testing::transcript_session_for_test(&orch, "s-clamp");
+        cairn_core_base::services::testing::transcript_session_for_test(&orch.pty_state, "s-clamp");
         let announce = |text: &str| {
-            assert!(cairn_core::execution_outputs::announce_in_terminal(
-                &orch, "s-clamp", text
+            assert!(cairn_core_base::execution_outputs::announce_in_terminal(
+                &orch.pty_state,
+                &*orch.services.emitter,
+                "s-clamp",
+                text
             ));
         };
         let read = || get_buffer_content(&orch, "s-clamp", "running", true, None, None);
@@ -1179,10 +1189,10 @@ mod tests {
         let burst = output_piece(1, 100_000);
         announce(&burst);
         let (output, new_bytes, _, _, dropped) = read();
-        let lost = burst.len() - cairn_core::internal::services::MAX_BUFFER_SIZE;
+        let lost = burst.len() - cairn_core_base::services::MAX_BUFFER_SIZE;
         assert_eq!(dropped, lost as u64);
         assert_eq!(output, burst[lost..].trim_end());
-        assert_eq!(new_bytes, cairn_core::internal::services::MAX_BUFFER_SIZE);
+        assert_eq!(new_bytes, cairn_core_base::services::MAX_BUFFER_SIZE);
 
         assert_eq!(read().0, "(no new output)");
         announce("after the burst\n");
@@ -1195,18 +1205,24 @@ mod tests {
     #[tokio::test]
     async fn a_cursor_goes_away_with_its_terminal() {
         let orch = seeded_orch().await;
-        let terminal = cairn_core::internal::services::testing::transcript_session_for_test;
-        terminal(&orch, "s-gone");
-        cairn_core::execution_outputs::announce_in_terminal(
-            &orch,
+        let terminal = cairn_core_base::services::testing::transcript_session_for_test;
+        terminal(&orch.pty_state, "s-gone");
+        cairn_core_base::execution_outputs::announce_in_terminal(
+            &orch.pty_state,
+            &*orch.services.emitter,
             "s-gone",
             &output_piece(0, 1_000),
         );
         get_buffer_content(&orch, "s-gone", "running", true, None, None);
 
         orch.pty_state.sessions.lock().unwrap().remove("s-gone");
-        terminal(&orch, "s-gone");
-        cairn_core::execution_outputs::announce_in_terminal(&orch, "s-gone", "restarted\n");
+        terminal(&orch.pty_state, "s-gone");
+        cairn_core_base::execution_outputs::announce_in_terminal(
+            &orch.pty_state,
+            &*orch.services.emitter,
+            "s-gone",
+            "restarted\n",
+        );
         let (output, ..) = get_buffer_content(&orch, "s-gone", "running", true, None, None);
         assert_eq!(output, "restarted");
     }
@@ -1258,10 +1274,10 @@ mod tests {
     // ---- integration: real orchestrator + seeded job_terminals row ----
 
     async fn seeded_orch() -> Orchestrator {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
 
         let local =

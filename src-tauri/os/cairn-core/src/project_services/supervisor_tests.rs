@@ -895,7 +895,7 @@ async fn a_thread_writes_a_service_and_the_write_starts_it() {
         h.orch.project_services.runs.get(&standing).unwrap().home(),
         TUTOR
     );
-    let agent = crate::callback::run_context::authenticated_agent_for_run(&h.orch.db, &standing)
+    let agent = cairn_core_base::run_context::authenticated_agent_for_run(&h.orch.db, &standing)
         .await
         .unwrap();
     assert_eq!(
@@ -1303,7 +1303,7 @@ async fn run_occurrences(h: &Harness, first: i64, from: usize, to: usize) {
     }
 }
 async fn streak_notices(h: &Harness) -> Vec<String> {
-    use crate::storage::RowExt as _;
+    use cairn_core_base::storage::RowExt as _;
     h.orch
         .db
         .local

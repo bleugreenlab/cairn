@@ -20,7 +20,7 @@ use crate::config::pack::library::{IndexEntry, LibrarySource, VerifiedIndex, MOV
 use crate::config::pack::server_config::McpServerConfig;
 use crate::config::pack::{self, ItemRuns, PackLock, PackSource, PackSourceKind};
 use crate::orchestrator::Orchestrator;
-use crate::services::RealFileSystem;
+use cairn_core_base::services::RealFileSystem;
 
 #[cfg(feature = "test-utils")]
 pub mod testing;

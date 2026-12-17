@@ -1,9 +1,9 @@
 //! Bounded observation of publication already owned by the recipe.
-use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::merge_requests::context::{
     query_mr_context_for_job, try_resolve_mr_context_for_job, MrContext,
 };
 use cairn_core::models::{ExecutionSnapshot, RecipeNodeType};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::time::Duration;
 
@@ -259,8 +259,8 @@ async fn resolve_observing(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::storage::migrated_test_db;
     use cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
+    use cairn_core_base::storage::migrated_test_db;
 
     async fn migrated_db() -> LocalDb {
         migrated_test_db("reconcile-test.db").await

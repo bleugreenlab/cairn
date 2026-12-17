@@ -28,7 +28,7 @@ use crate::config::pack;
 use crate::db_records::DbJob;
 use crate::execution::jobs::liveness::WorkObserver;
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
-use crate::storage::{AdHocRead, DbResult, LocalDb};
+use cairn_core_base::storage::{AdHocRead, DbResult, LocalDb};
 
 /// What [`ResourcePort::normalize_payloads`] returns: the adjustments applied,
 /// keyed by change index, and the items refused during normalization.

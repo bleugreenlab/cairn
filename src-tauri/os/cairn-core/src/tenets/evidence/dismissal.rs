@@ -18,9 +18,9 @@
 
 use cairn_db::turso::params;
 
-use crate::services::EventEmitter;
-use crate::storage::{DbResult, LocalDb, RowExt};
 use crate::tenets::read::row_conn;
+use cairn_core_base::services::EventEmitter;
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// What a dismissal asks.
 #[derive(Debug, Clone, PartialEq, Eq)]

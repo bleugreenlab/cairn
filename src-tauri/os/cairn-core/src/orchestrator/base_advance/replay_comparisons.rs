@@ -4,7 +4,7 @@ use std::path::Path;
 use cairn_db::turso::params;
 
 use super::ReplayComparison;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Call once after measuring, never once per consumer of the measured result.
 /// The owning project's database must be supplied, not the machine-local overlay.
@@ -159,7 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn durable_counts_are_per_measurement_and_scope_to_the_owning_project_and_branch() {
-        let db = crate::storage::migrated_test_db("replay-comparison-health").await;
+        let db = cairn_core_base::storage::migrated_test_db("replay-comparison-health").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
              VALUES ('p', 'default', 'P', 'p', '/repo', 'main', 1, 1),

@@ -1,11 +1,11 @@
 //! Moved from cairn-core `orchestrator/wakes/measures.rs` (`tests`): a fired
 //! measurement renders its read through the resource surface.
 
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::wakes::measures::*;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_core::internal::services::testing::TestServicesBuilder;
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use std::sync::Arc;
 
@@ -22,7 +22,7 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
 /// A project `p` with issue 7, an active thread with a session and a run,
 /// and a `samples` table for measurements to count.
 async fn fixture(name: &str) -> (Arc<DbState>, String) {
-    let local = cairn_core::internal::storage::migrated_test_db(name).await;
+    let local = cairn_core_base::storage::migrated_test_db(name).await;
     local
         .execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -108,7 +108,7 @@ async fn delivered(db: &LocalDb, job_id: &str) -> Vec<String> {
     assert_eq!(pushes as usize, ids.len(), "one message per push");
     let mut contents = Vec::new();
     for id in ids {
-        let message = cairn_core::messages::db::get_message_by_id_async(db, &id)
+        let message = cairn_core_base::messages::get_message_by_id_async(db, &id)
             .await
             .unwrap()
             .unwrap();

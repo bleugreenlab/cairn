@@ -26,7 +26,7 @@
 use crate::error::CairnError;
 use crate::models::Thread;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
@@ -339,7 +339,7 @@ fn validate_requested_name(input: &MoveThread) -> Result<(), CairnError> {
 /// The newest headline id in the thread's database. Ids only grow, so this
 /// bounds any cursor a move carries: it never claims a line written after it.
 async fn newest_headline(thread_id: &str) -> i64 {
-    match super::db_store::open_existing(thread_id).await {
+    match cairn_core_base::threads::store::open_existing(thread_id).await {
         Ok(Some(store)) => store
             .query_opt_i64("SELECT MAX(id) FROM headlines", ())
             .await
@@ -401,7 +401,7 @@ async fn move_conn(
     now: i64,
     process_state: &crate::agent_process::process::AgentProcessState,
 ) -> DbResult<ThreadMove> {
-    let previous = super::crud::get_conn(conn, &input.id)
+    let previous = cairn_core_base::threads::queries::get_conn(conn, &input.id)
         .await?
         .ok_or_else(|| DbError::Row("thread not found".into()))?;
     let old_uri = thread_uri_conn(conn, &previous.id).await?;
@@ -427,7 +427,7 @@ async fn move_conn(
                 "{old_uri} cannot be its own parent. Nothing changed."
             )));
         }
-        let parent = super::crud::get_conn(conn, parent_id)
+        let parent = cairn_core_base::threads::queries::get_conn(conn, parent_id)
             .await?
             .ok_or_else(|| DbError::Row("the parent thread does not exist".into()))?;
         let parent_uri = thread_uri_conn(conn, parent_id).await?;
@@ -571,7 +571,7 @@ async fn move_conn(
         mooted_forwards,
         cursor,
     };
-    let thread = super::crud::get_conn(conn, &previous.id)
+    let thread = cairn_core_base::threads::queries::get_conn(conn, &previous.id)
         .await?
         .ok_or_else(|| DbError::Row("moved thread vanished".into()))?;
     let move_id = cairn_common::ids::mint_child(&previous.id);
@@ -586,8 +586,8 @@ async fn move_conn(
             previous.project_id.as_str(),
             previous.parent_thread_id.as_deref(),
             target,
-            super::crud::home_of(&previous).path(),
-            super::crud::home_of(&thread).path(),
+            cairn_core_base::threads::queries::home_of(&previous).path(),
+            cairn_core_base::threads::queries::home_of(&thread).path(),
             input.actor.stored(),
             now,
             serde_json::to_string(&handover).map_err(|error| DbError::Row(error.to_string()))?
@@ -605,7 +605,7 @@ async fn move_conn(
         .into_iter()
         .flatten()
     {
-        if let Some(row) = super::crud::get_conn(conn, parent).await? {
+        if let Some(row) = cairn_core_base::threads::queries::get_conn(conn, parent).await? {
             parents.push(row);
         }
     }

@@ -7,7 +7,7 @@ use cairn_core::internal::execution::jobs::lifecycle::ReseedDecision;
 use cairn_core::internal::execution::jobs::lifecycle::SessionBoundary;
 use cairn_core::internal::execution::jobs::lifecycle::THREAD_SEED_HEADER;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::migrated_test_db;
+use cairn_core_base::storage::migrated_test_db;
 use cairn_db::turso::params;
 use cairn_models::continuation::{
     decide_continue_action, prefix_cache_state, window_pressure_reached, ContinueAction,
@@ -176,7 +176,7 @@ async fn a_cold_start_is_sent_synthetic_unless_it_serves_the_operator() {
 /// a passive wake carrying a push has the briefing's wake card as its newest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_warm_process_overtaking_a_queued_cold_wake_receives_the_prepared_prompt() {
-    use cairn_core::internal::storage::RowExt as _;
+    use cairn_core_base::storage::RowExt as _;
     for with_push in [false, true] {
         let mut orch = idle_cold_job(&format!("warm-overtakes-cold-wake-{with_push}")).await;
         // Held before readiness, the launch waits durably in the queue.
@@ -306,7 +306,7 @@ async fn manual_compaction_carries_channel_cursor_through_rotation() {
                 cairn_core::internal::execution::jobs::load_job_conn(conn, "j")
                     .await?
                     .ok_or_else(|| {
-                        cairn_core::internal::storage::DbError::Row("job not found".to_string())
+                        cairn_core_base::storage::DbError::Row("job not found".to_string())
                     })
             })
         })
@@ -341,7 +341,7 @@ async fn manual_compaction_carries_channel_cursor_through_rotation() {
 /// price a compaction against.
 async fn thread_with_foldable_history(
     name: &str,
-) -> (Orchestrator, Arc<cairn_core::internal::storage::LocalDb>) {
+) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
     let (orch, db) = node_with_a_provider_request(name).await;
     db.execute_script(
         "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
@@ -412,12 +412,12 @@ async fn thread_with_foldable_history(
 }
 
 /// The trigger the most recent compaction generation recorded.
-async fn compaction_trigger(db: &Arc<cairn_core::internal::storage::LocalDb>) -> Option<String> {
+async fn compaction_trigger(db: &Arc<cairn_core_base::storage::LocalDb>) -> Option<String> {
     db.query_opt(
         "SELECT trigger FROM thread_compactions WHERE job_id = 'j'
           ORDER BY generation DESC LIMIT 1",
         (),
-        |row| cairn_core::internal::storage::RowExt::text(row, 0),
+        |row| cairn_core_base::storage::RowExt::text(row, 0),
     )
     .await
     .unwrap()
@@ -493,7 +493,7 @@ async fn a_cold_thread_with_foldable_chapters_compacts() {
         db.query_opt(
             "SELECT current_session_id FROM jobs WHERE id = 'j'",
             (),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0)
+            |row| cairn_core_base::storage::RowExt::text(row, 0)
         )
         .await
         .unwrap()
@@ -538,8 +538,8 @@ async fn a_cold_thread_with_foldable_chapters_compacts() {
 /// background churn for an idle session to hide in.
 #[tokio::test(flavor = "current_thread")]
 async fn a_standing_session_takes_thirty_continuations_without_rotating() {
-    use cairn_core::internal::storage::RowExt;
     use cairn_core::sessions::queries::get as get_session;
+    use cairn_core_base::storage::RowExt;
 
     let orch = test_orchestrator(migrated_test_db("standing-thread-canary").await);
     let db = orch.db.local.clone();
@@ -609,7 +609,7 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
     .await
     .unwrap();
 
-    let identity = |db: Arc<cairn_core::internal::storage::LocalDb>| async move {
+    let identity = |db: Arc<cairn_core_base::storage::LocalDb>| async move {
         let session = get_session(&db, "s1").await.unwrap();
         (session.id.clone(), session.backend_id.clone())
     };
@@ -774,8 +774,8 @@ async fn a_standing_session_takes_thirty_continuations_without_rotating() {
 /// rather than by refusing to look.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
-    use cairn_core::internal::storage::RowExt;
     use cairn_core::sessions::queries::get as get_session;
+    use cairn_core_base::storage::RowExt;
 
     let (orch, db) = node_with_a_provider_request("cold-prefix-priced").await;
     let job = cairn_core::internal::execution::jobs::persistence::load_job(
@@ -869,7 +869,7 @@ async fn a_cold_prefix_is_priced_before_it_replaces_a_conversation() {
 async fn long_running_node(
     name: &str,
     turns: i64,
-) -> (Orchestrator, Arc<cairn_core::internal::storage::LocalDb>) {
+) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
     let orch = test_orchestrator(migrated_test_db(name).await);
     let db = orch.db.local.clone();
     db.execute_script(
@@ -943,8 +943,8 @@ fn occupancy_of(session_id: &str, used: i64, window: i64) -> cairn_core::models:
     }
 }
 
-async fn session_count(db: &Arc<cairn_core::internal::storage::LocalDb>) -> i64 {
-    use cairn_core::internal::storage::RowExt;
+async fn session_count(db: &Arc<cairn_core_base::storage::LocalDb>) -> i64 {
+    use cairn_core_base::storage::RowExt;
     db.query_one(
         "SELECT COUNT(*) FROM sessions WHERE job_id = 'j'",
         (),
@@ -1151,7 +1151,7 @@ async fn a_cold_thread_with_nothing_foldable_keeps_its_conversation() {
         db.query_opt(
             "SELECT current_session_id FROM jobs WHERE id = 'j'",
             (),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0)
+            |row| cairn_core_base::storage::RowExt::text(row, 0)
         )
         .await
         .unwrap()
@@ -1426,9 +1426,8 @@ async fn an_unconfirmed_spawned_session_rotates_on_its_next_continuation() {
     )
     .unwrap();
     assert_eq!(
-        serde_json::from_value::<cairn_core::internal::storage::PreparedSessionStart>(start)
-            .unwrap(),
-        cairn_core::internal::storage::PreparedSessionStart::New {
+        serde_json::from_value::<cairn_core_base::storage::PreparedSessionStart>(start).unwrap(),
+        cairn_core_base::storage::PreparedSessionStart::New {
             session_id: successor.clone()
         },
         "the successor launches fresh under its own id"
@@ -1762,7 +1761,7 @@ const FORK_SOURCE: &str = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb";
 /// Job `j` after a reopen: its merged Claude session `s-parent` (whose
 /// conversation carries [`PARENT_MARKER`]) replaced by an open successor
 /// `s-new` that has not launched, the shape both fork sites see.
-async fn reopened_claude_successor(db: &cairn_core::internal::storage::LocalDb) {
+async fn reopened_claude_successor(db: &cairn_core_base::storage::LocalDb) {
     db.execute_script(format!(
         "INSERT INTO sessions(id,job_id,backend,backend_id,status,terminal_reason,sequence,created_at,updated_at,closed_at)
            VALUES('s-parent','j','claude','{FORK_SOURCE}','closed','issue_merged',1,1,2,2);
@@ -1791,7 +1790,7 @@ fn place_fork_source(orch: &Orchestrator) {
 }
 
 /// Stored seeds that carry the parent's conversation.
-async fn seeds_carrying_the_parent(db: &cairn_core::internal::storage::LocalDb) -> i64 {
+async fn seeds_carrying_the_parent(db: &cairn_core_base::storage::LocalDb) -> i64 {
     db.query_opt_i64(
         "SELECT COUNT(*) FROM events WHERE event_type = 'user:seed' AND data LIKE ?1",
         params![format!("%{PARENT_MARKER}%")],
@@ -1802,7 +1801,7 @@ async fn seeds_carrying_the_parent(db: &cairn_core::internal::storage::LocalDb) 
 }
 
 async fn transcript_missing_boundaries(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
 ) -> Vec<serde_json::Value> {
     session_boundaries(db)
         .await
@@ -1841,17 +1840,15 @@ async fn job_about_to_prepare(name: &str) -> Option<(tempfile::TempDir, Orchestr
     .await
     .unwrap();
     let config_dir = tempfile::tempdir().unwrap().keep();
-    let state = Arc::new(cairn_core::internal::db::DbState::new(
+    let state = Arc::new(cairn_core_base::db::DbState::new(
         Arc::new(db),
         Arc::new(
-            cairn_core::internal::storage::SearchIndex::open_or_create(
-                config_dir.join("search.db"),
-            )
-            .unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search.db"))
+                .unwrap(),
         ),
     ));
-    let mut services = cairn_core::internal::services::testing::TestServicesBuilder::new().build();
-    services.git = Arc::new(cairn_core::internal::services::RealGitClient);
+    let mut services = cairn_core_base::services::testing::TestServicesBuilder::new().build();
+    services.git = Arc::new(cairn_core_base::services::RealGitClient);
     Some((
         project,
         Orchestrator::builder(

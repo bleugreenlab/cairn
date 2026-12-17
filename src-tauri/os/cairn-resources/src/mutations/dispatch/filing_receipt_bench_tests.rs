@@ -16,10 +16,10 @@
 
 use super::issue_mutation_tests::{change_item, seed_running_node, seeded_orch};
 use super::*;
-use cairn_core::internal::services::RealClock;
-use cairn_core::internal::storage::RowExt;
 use cairn_core::issues::crud as issue_crud;
 use cairn_core::models::CreateIssue;
+use cairn_core_base::services::RealClock;
+use cairn_core_base::storage::RowExt;
 use std::time::{Duration, Instant};
 
 fn percentiles(name: &str, mut ms: Vec<f64>) {
@@ -78,7 +78,8 @@ async fn filing_receipt_bench() {
         .await
         .unwrap()
         .unwrap();
-    let author = issue_crud::installation_machine_authorship("bench", 1).unwrap();
+    let author =
+        cairn_core_base::issues::authorship::installation_machine_authorship("bench", 1).unwrap();
     for copy in 0..copies {
         for case in &cases {
             issue_crud::create(

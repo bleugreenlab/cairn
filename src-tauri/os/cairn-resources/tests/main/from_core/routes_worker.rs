@@ -3,11 +3,11 @@
 use cairn_attention::wakes::DeferUntil;
 use cairn_attention::wakes::StableRecipient;
 use cairn_core::internal::resource_support::paging::ReadLimits;
-use cairn_core::internal::storage::route_state;
 use cairn_core::routes::worker::fixture::*;
 use cairn_core::routes::worker::testing::*;
 use cairn_core::routes::worker::*;
 use cairn_core::routes::{Mint, Presence};
+use cairn_core_base::storage::route_state;
 use serde_json::Value;
 
 const MESSAGE_ROUTE: &str = "name: Mentions to the issue\ndescription: test\nnodes:\n  - id: in\n    type: trigger\n    when: { fact: github_comment }\n  - id: out\n    type: sink\n    sink: { kind: message, target: 'cairn://p/cairn/42' }\nedges:\n  - { from: in, to: out }\n";
@@ -53,7 +53,7 @@ async fn a_matched_fact_joins_its_firing_to_its_row() {
     drain_fact_log(&orch).await;
 
     assert_eq!(row(&db, id).await.route_state, route_state::DONE);
-    let firings = cairn_core::internal::storage::list_firings_for_fact(&db, id)
+    let firings = cairn_core_base::storage::list_firings_for_fact(&db, id)
         .await
         .unwrap();
     let firing = firings
@@ -190,7 +190,7 @@ mod coalescing {
     const SECOND: i64 = 1000;
 
     /// A second thread, `watcher2`, beside the fixture's `watcher`.
-    async fn second_thread(db: &cairn_core::internal::storage::LocalDb) {
+    async fn second_thread(db: &cairn_core_base::storage::LocalDb) {
         db.execute_batch(
             "INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('t2','p','other','active',1,1);
              INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('watcher2','t2','p','running','thread',1,1);
@@ -202,14 +202,14 @@ mod coalescing {
 
     /// Insert one `github_comment` row minted at `at`, by `actor`.
     async fn row_at(
-        db: &cairn_core::internal::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
         n: i64,
         at: i64,
         actor: Option<&str>,
     ) -> i64 {
-        cairn_core::internal::storage::insert_fact(
+        cairn_core_base::storage::insert_fact(
             db,
-            cairn_core::internal::storage::NewFact {
+            cairn_core_base::storage::NewFact {
                 project_id: Some("p".into()),
                 source: "github_comment".into(),
                 identity: format!("github-comment:{n}"),
@@ -225,7 +225,7 @@ mod coalescing {
                 route_provenance: None,
                 minted_at: at,
             },
-            cairn_core::internal::storage::LogDedupe::Unique,
+            cairn_core_base::storage::LogDedupe::Unique,
         )
         .await
         .unwrap()
@@ -233,24 +233,21 @@ mod coalescing {
     }
 
     /// The `[Event]` messages a thread's session received, oldest first.
-    async fn events_received(
-        db: &cairn_core::internal::storage::LocalDb,
-        run: &str,
-    ) -> Vec<String> {
+    async fn events_received(db: &cairn_core_base::storage::LocalDb, run: &str) -> Vec<String> {
         db.query_all(
             "SELECT content FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = ?1) AND content LIKE '[Event]%' ORDER BY rowid",
             (run.to_string(),),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap()
     }
 
-    async fn messages_to(db: &cairn_core::internal::storage::LocalDb, run: &str) -> Vec<String> {
+    async fn messages_to(db: &cairn_core_base::storage::LocalDb, run: &str) -> Vec<String> {
         db.query_all(
             "SELECT id FROM messages WHERE id IN (SELECT message_id FROM message_recipients WHERE recipient_run_id = ?1) ORDER BY rowid",
             (run.to_string(),),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap()
@@ -269,11 +266,10 @@ mod coalescing {
         row_at(&db, 2, T0 + SECOND, None).await;
         index_pass(&orch, &policy).await.unwrap();
 
-        let wake =
-            cairn_core::internal::storage::claim_due_fact_wake(&db, i64::MAX, T0 + 60 * SECOND)
-                .await
-                .unwrap()
-                .unwrap();
+        let wake = cairn_core_base::storage::claim_due_fact_wake(&db, i64::MAX, T0 + 60 * SECOND)
+            .await
+            .unwrap()
+            .unwrap();
         let bound = cairn_attention::wakes::receipts_for_wake(&db, wake.id)
             .await
             .unwrap();
@@ -288,7 +284,7 @@ mod coalescing {
             .await
             .unwrap();
         // The runner stops here, before the settlement transaction.
-        cairn_core::internal::storage::recover_fact_log(&db, T0 + 120 * SECOND, 0)
+        cairn_core_base::storage::recover_fact_log(&db, T0 + 120 * SECOND, 0)
             .await
             .unwrap();
         row_at(&db, 3, T0 + 2 * SECOND, None).await;
@@ -304,7 +300,7 @@ mod coalescing {
             .query_all(
                 "SELECT message_id FROM delivery_receipts WHERE state = 'delivered' ORDER BY created_at, id",
                 (),
-                |row| cairn_core::internal::storage::RowExt::text(row, 0),
+                |row| cairn_core_base::storage::RowExt::text(row, 0),
             )
             .await
             .unwrap();
@@ -360,9 +356,9 @@ mod coalescing {
                 (),
                 |row| {
                     Ok((
-                        cairn_core::internal::storage::RowExt::text(row, 0)?,
-                        cairn_core::internal::storage::RowExt::text(row, 1)?,
-                        cairn_core::internal::storage::RowExt::opt_text(row, 2)?,
+                        cairn_core_base::storage::RowExt::text(row, 0)?,
+                        cairn_core_base::storage::RowExt::text(row, 1)?,
+                        cairn_core_base::storage::RowExt::opt_text(row, 2)?,
                     ))
                 },
             )
@@ -384,7 +380,7 @@ mod coalescing {
                 reason: "never clears".into(),
             })
         };
-        cairn_core::internal::storage::requeue_fact_wake(&db, 1, 0)
+        cairn_core_base::storage::requeue_fact_wake(&db, 1, 0)
             .await
             .unwrap();
         flush_due_wakes_with(&orch, i64::MAX, &passed)
@@ -393,18 +389,16 @@ mod coalescing {
         assert_eq!(events_received(&db, "watcher-run").await.len(), 1);
     }
 
-    async fn wake_rows(
-        db: &cairn_core::internal::storage::LocalDb,
-    ) -> Vec<(String, i64, i64, i64)> {
+    async fn wake_rows(db: &cairn_core_base::storage::LocalDb) -> Vec<(String, i64, i64, i64)> {
         db.query_all(
             "SELECT job_id, count, first_row_id, last_row_id FROM fact_log_wakes ORDER BY id",
             (),
             |row| {
                 Ok((
-                    cairn_core::internal::storage::RowExt::text(row, 0)?,
-                    cairn_core::internal::storage::RowExt::i64(row, 1)?,
-                    cairn_core::internal::storage::RowExt::i64(row, 2)?,
-                    cairn_core::internal::storage::RowExt::i64(row, 3)?,
+                    cairn_core_base::storage::RowExt::text(row, 0)?,
+                    cairn_core_base::storage::RowExt::i64(row, 1)?,
+                    cairn_core_base::storage::RowExt::i64(row, 2)?,
+                    cairn_core_base::storage::RowExt::i64(row, 3)?,
                 ))
             },
         )
@@ -578,13 +572,13 @@ mod coalescing {
         // The runner stops after claiming watcher's wake for delivery and
         // before recording what became of it; watcher2's is still pending.
         let claimed =
-            cairn_core::internal::storage::claim_due_fact_wake(&db, i64::MAX, T0 + 60 * SECOND)
+            cairn_core_base::storage::claim_due_fact_wake(&db, i64::MAX, T0 + 60 * SECOND)
                 .await
                 .unwrap()
                 .unwrap();
         assert_eq!(claimed.recipient_key, "thread:t");
 
-        let recovery = cairn_core::internal::storage::recover_fact_log(&db, T0 + 120 * SECOND, 0)
+        let recovery = cairn_core_base::storage::recover_fact_log(&db, T0 + 120 * SECOND, 0)
             .await
             .unwrap();
         assert_eq!(recovery.requeued_wakes, 1);

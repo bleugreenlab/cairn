@@ -20,7 +20,7 @@ use tokio::time::Instant;
 use super::{query_text, select, DEPTH, FORM, GATE};
 use crate::orchestrator::Orchestrator;
 use crate::search::resource::issue_matches;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The most a filing's reply waits for its receipt, from the first filing of
 /// one write call: a batch of filings shares the one wait.
@@ -334,7 +334,7 @@ pub(crate) async fn write_record(
     receipt: &Receipt,
     elapsed_ms: i64,
     now: i64,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     let issue_id = issue_id.to_string();
     let receipt = receipt.clone();
     let gate = gate_name();
@@ -410,11 +410,11 @@ mod tests {
     }
 
     async fn orch_with_filings() -> Orchestrator {
-        use crate::db::DbState;
         use crate::orchestrator::OrchestratorBuilder;
-        use crate::services::testing::TestServicesBuilder;
-        use crate::storage::SearchIndex;
-        let db = crate::storage::migrated_test_db("filing-receipt-live.db").await;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
+        let db = cairn_core_base::storage::migrated_test_db("filing-receipt-live.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)

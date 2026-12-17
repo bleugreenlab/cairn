@@ -24,8 +24,8 @@ use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{LibraryRoots, ProjectLayer, ProjectTrust};
 
 use crate::config::library_roots;
-use crate::config::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
 use crate::config::project_source_context::ProjectSourceContext;
+use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect, WorkspaceSnapshot};
 
 use super::Orchestrator;
 

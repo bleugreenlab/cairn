@@ -5,14 +5,14 @@ use cairn_core::internal::callback::write_report::{
     build_failure, mode_name, AppliedChange, ChangeFailure, CommitReport, IndexedChange,
     IndexedFailure, IndexedResult, TargetHash,
 };
-use cairn_core::internal::git::diff::PatchEnvelopeFileChange;
-use cairn_core::internal::git::file_changes::{spawn_file_changed_mint, RecordedFileChange};
-use cairn_core::internal::git::file_targets::{
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::routes::file_changes::{spawn_file_changed_mint, RecordedFileChange};
+use cairn_core_base::git::diff::PatchEnvelopeFileChange;
+use cairn_core_base::git::file_targets::{
     did_you_mean_block, normalize_change_target, resolve_change_target, resolve_logical_file_target,
 };
-use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::RowExt;
-use cairn_core::internal::text_edits::text_match;
+use cairn_core_base::storage::RowExt;
+use cairn_core_base::text_edits::text_match;
 use cairn_db::turso::params;
 use cairn_vcs::PublicationIdentity;
 use serde::Deserialize;
@@ -57,7 +57,7 @@ pub(super) fn logical_paths_for_changes(
                 .patch
                 .as_deref()
                 .ok_or_else(|| "mode=unified_patch requires payload.patch".to_string())?;
-            for section in cairn_core::internal::git::diff::parse_patch_envelope(patch)? {
+            for section in cairn_core_base::git::diff::parse_patch_envelope(patch)? {
                 let path = match section {
                     PatchEnvelopeFileChange::Add { path, .. }
                     | PatchEnvelopeFileChange::Update { path, .. }
@@ -270,10 +270,9 @@ async fn resolve_git_author_for_run(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Option<PublicationIdentity> {
-    let (context, _) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
-            .await
-            .ok()?;
+    let (context, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+        .await
+        .ok()?;
     orch.resolve_git_identity_for_project(Some(&context.project_id))
         .map(|(name, email)| PublicationIdentity::new(name, email))
 }
@@ -282,8 +281,7 @@ async fn get_agent_commit_prefix_async(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Result<String, String> {
-    let (context, db) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (context, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
     let job_id = context.job_id;
     let job_data = db
         .read(|conn| {
@@ -322,7 +320,7 @@ async fn get_agent_commit_prefix_async(
 }
 
 async fn record_file_change_for_job(
-    db: std::sync::Arc<cairn_core::internal::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
     job_id: &str,
     file_path: &str,
     status: &str,
@@ -378,12 +376,12 @@ pub(super) fn reverted_file_changes(
     paths
         .iter()
         .map(|path| {
-            let before = cairn_core::internal::git::file_at_commit(
+            let before = cairn_core_base::git::file_at_commit(
                 resolution.object_repository_path.clone(),
                 resolution.commit_id.clone(),
                 path,
             )?;
-            let after = cairn_core::internal::git::file_at_commit(
+            let after = cairn_core_base::git::file_at_commit(
                 resolution.object_repository_path.clone(),
                 landed_head.to_string(),
                 path,
@@ -419,8 +417,7 @@ pub(crate) async fn record_agent_file_change(
     deletions: i32,
     previous_path: Option<&str>,
 ) -> Result<(), String> {
-    let (context, db) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (context, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
     let id = record_file_change_for_job(
         db.clone(),
         &context.job_id,
@@ -679,10 +676,10 @@ pub(super) fn note_text_edited_away(
     else {
         return;
     };
-    if cairn_core::internal::text_edits::wildcard::parse_wildcard(old).is_some() {
+    if cairn_core_base::text_edits::wildcard::parse_wildcard(old).is_some() {
         return;
     }
-    let old = cairn_core::internal::text_edits::wildcard::unescape_literal(old);
+    let old = cairn_core_base::text_edits::wildcard::unescape_literal(old);
     let Ok(target) = normalize_change_target(&change.item.target, allow_escape) else {
         return;
     };
@@ -1132,7 +1129,7 @@ fn prepare_unified_patch_change(
                 ctx.item,
                 outside_worktree,
             )?;
-            let patched = cairn_core::internal::git::diff::apply_unified_diff(&content, &diff)
+            let patched = cairn_core_base::git::diff::apply_unified_diff(&content, &diff)
                 .map_err(|e| {
                     build_failure(
                         ctx.change.index,
@@ -1191,7 +1188,7 @@ fn prepare_item_effects(
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| refuse("resource file carrier has no envelope".to_string()))?;
     let mut authorized = std::collections::BTreeSet::new();
-    for section in cairn_core::internal::git::diff::parse_patch_envelope(patch).map_err(refuse)? {
+    for section in cairn_core_base::git::diff::parse_patch_envelope(patch).map_err(refuse)? {
         let path = match section {
             PatchEnvelopeFileChange::Add { path, .. }
             | PatchEnvelopeFileChange::Update { path, .. }
@@ -1427,23 +1424,20 @@ pub(super) fn prepare_file_changes_with_snapshot(
                 )?;
 
                 let patched = if let Some(ref diff_text) = fp.diff {
-                    let normalized_diff =
-                        cairn_core::internal::git::diff::normalize_single_file_patch(
-                            diff_text,
-                            &normalized_target,
-                        )
-                        .map_err(|e| {
-                            build_failure(change.index, item, format!("Invalid diff: {e}"))
-                        })?;
-                    cairn_core::internal::git::diff::apply_unified_diff(&content, &normalized_diff)
+                    let normalized_diff = cairn_core_base::git::diff::normalize_single_file_patch(
+                        diff_text,
+                        &normalized_target,
+                    )
+                    .map_err(|e| build_failure(change.index, item, format!("Invalid diff: {e}")))?;
+                    cairn_core_base::git::diff::apply_unified_diff(&content, &normalized_diff)
                         .map_err(|e| {
                             build_failure(change.index, item, format!("Failed to apply diff: {e}"))
                         })?
                 } else if let (Some(ref old), Some(ref new)) = (&fp.old_string, &fp.new_string) {
                     if let Some(anchors) =
-                        cairn_core::internal::text_edits::wildcard::parse_wildcard(old)
+                        cairn_core_base::text_edits::wildcard::parse_wildcard(old)
                     {
-                        cairn_core::internal::text_edits::wildcard::apply_wildcard_edit(
+                        cairn_core_base::text_edits::wildcard::apply_wildcard_edit(
                             &content, &anchors, new,
                         )
                         .map(|(result, _)| result)
@@ -1454,7 +1448,7 @@ pub(super) fn prepare_file_changes_with_snapshot(
                         // Not a wildcard edit: strip escaping backslashes so an
                         // escaped marker (`\\~~*~~`) targets a literal `~~*~~`.
                         let literal_old =
-                            cairn_core::internal::text_edits::wildcard::unescape_literal(old);
+                            cairn_core_base::text_edits::wildcard::unescape_literal(old);
                         let replace_all = fp.replace_all.unwrap_or(false);
                         // Count occurrences against the in-flight working content the
                         // patch operates on, so an earlier item in the same batch that
@@ -1526,10 +1520,10 @@ pub(super) fn prepare_file_changes_with_snapshot(
                         "mode=unified_patch requires payload.patch",
                     )
                 })?;
-                let envelope_changes = cairn_core::internal::git::diff::parse_patch_envelope(
-                    patch_text,
-                )
-                .map_err(|e| build_failure(change.index, item, format!("Invalid patch: {e}")))?;
+                let envelope_changes = cairn_core_base::git::diff::parse_patch_envelope(patch_text)
+                    .map_err(|e| {
+                        build_failure(change.index, item, format!("Invalid patch: {e}"))
+                    })?;
                 if !repo_path.is_empty() && envelope_changes.len() != 1 {
                     return Err(build_failure(
                         change.index,
@@ -1774,16 +1768,16 @@ pub(crate) const MARKER_ESCAPE_KEY: &str = "conflict_markers_reason";
 
 /// Every conflict-marker line in the content this batch proposes to publish.
 ///
-/// Only [`cairn_core::internal::jj::ProposedPublication::Mutations`] carries agent-authored
+/// Only [`cairn_core_base::jj::ProposedPublication::Mutations`] carries agent-authored
 /// content: it is the write path's complete resulting content for each path,
 /// which is exactly what the guard must screen. `Revert` republishes a tree that
 /// already exists in history, and `DeltaCommit` never reaches this carrier —
 /// `run` commits go through the barrier instead, where the same scan runs
 /// against the working tree.
 fn proposed_conflict_markers(
-    proposed: &cairn_core::internal::jj::ProposedPublication,
+    proposed: &cairn_core_base::jj::ProposedPublication,
 ) -> Vec<cairn_common::conflict_scaffolding::ConflictMarkerHit> {
-    let cairn_core::internal::jj::ProposedPublication::Mutations(mutations) = proposed else {
+    let cairn_core_base::jj::ProposedPublication::Mutations(mutations) = proposed else {
         return Vec::new();
     };
     mutations
@@ -1814,11 +1808,11 @@ pub(super) async fn finalize_file_commit(
     prepared: Option<&super::PreparedWrite>,
     reservation: Option<&cairn_core::internal::orchestrator::BranchReservation>,
     guard: Option<&cairn_core::internal::orchestrator::JjStoreGuard>,
-    proposed: cairn_core::internal::jj::ProposedPublication,
+    proposed: cairn_core_base::jj::ProposedPublication,
     marker_escape: Option<&str>,
 ) -> IndexedResult<CommitOutcome> {
     if affected_paths.is_empty()
-        && matches!(&proposed, cairn_core::internal::jj::ProposedPublication::Mutations(mutations) if mutations.is_empty())
+        && matches!(&proposed, cairn_core_base::jj::ProposedPublication::Mutations(mutations) if mutations.is_empty())
     {
         return Ok(CommitOutcome::Done(CompletedCommit {
             report: None,
@@ -1875,10 +1869,9 @@ pub(super) async fn finalize_file_commit(
         }
     }
 
-    let routed_run =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
-            .await
-            .ok();
+    let routed_run = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+        .await
+        .ok();
     let Some(commit_msg) = commit_msg else {
         let error = "File edits require a descriptive commit_msg; no project tree changes were published. Pass commit_msg so the proposed tree can be committed.".to_string();
         return Err(Box::new(IndexedFailure {
@@ -2061,14 +2054,14 @@ pub(super) async fn finalize_file_commit(
     }
     // The resolved coordinate owns the publication, even without a routed run
     // (or when the write explicitly targets another project's branch).
-    let publication_db = cairn_core::internal::execution::routing::owning_db_for_project(
-        &orch.db,
-        &logical_resolution.project_id,
-    )
-    .await
-    .map_err(|error| build_failure(first_change.index, first_change.item, error.to_string()))?;
-    let publication = cairn_core::internal::jj::publish_logical_head_exported(
-        &cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+    let publication_db =
+        cairn_core_base::routing::owning_db_for_project(&orch.db, &logical_resolution.project_id)
+            .await
+            .map_err(|error| {
+                build_failure(first_change.index, first_change.item, error.to_string())
+            })?;
+    let publication = cairn_core_base::jj::publish_logical_head_exported(
+        &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         &logical_resolution.repository_path,
         &logical_resolution.rev,
         &logical_resolution.commit_id,

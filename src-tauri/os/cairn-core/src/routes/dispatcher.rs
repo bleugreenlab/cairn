@@ -16,8 +16,8 @@ use crate::{
     models::decision::DecisionNode,
     orchestrator::Orchestrator,
     responses::{self, ResponseCaller},
-    storage::NewRouteFiring,
 };
+use cairn_core_base::storage::NewRouteFiring;
 
 const MAX_FIRINGS_PER_FACT: usize = 100;
 
@@ -150,7 +150,7 @@ async fn deliver_message(
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("Project not found: {project}"))?;
-            let thread = crate::threads::crud::by_home(&db, &project_id, home)
+            let thread = cairn_core_base::threads::queries::by_home(&db, &project_id, home)
                 .await
                 .map_err(|_| {
                     format!(
@@ -746,7 +746,7 @@ async fn walk<'a>(
                                     history.push(serde_json::json!({
                                         "response": response,
                                         "status": "ok",
-                                        "output": crate::storage::firing_snapshot(&text),
+                                        "output": cairn_core_base::storage::firing_snapshot(&text),
                                     }));
                                     outputs.insert(index, text);
                                     nodes.push(serde_json::json!({"nodeId":node.id,"kind":"response","reached":true,"status":"ok","output":outputs[&index]}));
@@ -797,7 +797,7 @@ async fn walk<'a>(
                                 "answers": summary,
                                 "error": error,
                             }));
-                            nodes.push(serde_json::json!({"nodeId":node.id,"kind":"decision","reached":true,"input":crate::storage::firing_snapshot(&input),"asked":asked.asked,"answers":summary,"error":error}));
+                            nodes.push(serde_json::json!({"nodeId":node.id,"kind":"decision","reached":true,"input":cairn_core_base::storage::firing_snapshot(&input),"asked":asked.asked,"answers":summary,"error":error}));
                             let own = decisions::answer_fields(&outcomes);
                             fields.extend(
                                 own.iter().map(|(key, value)| (key.clone(), value.clone())),
@@ -905,7 +905,7 @@ struct PreparedText {
 fn prepare_sink_text(
     sink: &RouteSink,
     fields: &BTreeMap<String, Value>,
-) -> Result<PreparedText, crate::text_template::UnboundName> {
+) -> Result<PreparedText, cairn_core_base::text_template::UnboundName> {
     let body = match sink {
         RouteSink::Message { body, .. } | RouteSink::Channel { body, .. } => body.as_deref(),
         _ => None,
@@ -916,8 +916,8 @@ fn prepare_sink_text(
                 .iter()
                 .map(|(name, value)| (name.clone(), value.clone()))
                 .collect();
-            let text = crate::text_template::render(body, &fields)?;
-            let payload = crate::storage::firing_snapshot(&text);
+            let text = cairn_core_base::text_template::render(body, &fields)?;
+            let payload = cairn_core_base::storage::firing_snapshot(&text);
             Ok(PreparedText { text, payload })
         }
         None => Ok(PreparedText {
@@ -938,8 +938,8 @@ fn body_names_event(sink: &RouteSink) -> bool {
     else {
         return false;
     };
-    crate::text_template::tokens(body).iter().any(|token| {
-        matches!(token, crate::text_template::Token::Placeholder { name, .. } if *name == super::EVENT_FIELD)
+    cairn_core_base::text_template::tokens(body).iter().any(|token| {
+        matches!(token, cairn_core_base::text_template::Token::Placeholder { name, .. } if *name == super::EVENT_FIELD)
     })
 }
 
@@ -1096,7 +1096,7 @@ async fn fire_issue_sink(
     fields: &BTreeMap<String, Value>,
     labels: &[String],
     recipe: Option<&str>,
-    origin: Option<&crate::issues::crud::IssueAuthorship>,
+    origin: Option<&cairn_core_base::issues::authorship::IssueAuthorship>,
 ) -> Result<String, String> {
     let origin = origin
         .cloned()
@@ -1191,24 +1191,24 @@ async fn fire_label_sink(
                 let resolved = crate::issues::relations::resolve_issue_uri(conn, &target)
                     .await?
                     .ok_or_else(|| {
-                        crate::storage::DbError::Row(format!("issue not found: {target}"))
+                        cairn_core_base::storage::DbError::Row(format!("issue not found: {target}"))
                     })?;
-                crate::labels::attach::add_issue_labels(
+                cairn_core_base::labels::attach::add_issue_labels(
                     conn,
                     &resolved.issue_id,
                     &labels,
                     chrono::Utc::now().timestamp(),
                 )
                 .await
-                .map_err(crate::storage::DbError::Row)?;
-                let project_id = crate::storage::query_opt_text_conn(
+                .map_err(cairn_core_base::storage::DbError::Row)?;
+                let project_id = cairn_core_base::storage::query_opt_text_conn(
                     conn,
                     "SELECT project_id FROM issues WHERE id = ?1",
                     cairn_db::turso::params![resolved.issue_id.as_str()],
                 )
                 .await?
                 .ok_or_else(|| {
-                    crate::storage::DbError::Row(format!("issue not found: {target}"))
+                    cairn_core_base::storage::DbError::Row(format!("issue not found: {target}"))
                 })?;
                 Ok((resolved.issue_id, project_id))
             })
@@ -1306,7 +1306,7 @@ async fn dispatch_into(
         if let Some(window) = route.definition.dedupe {
             let since =
                 now.saturating_sub(window.duration().as_millis().min(i64::MAX as u128) as i64);
-            if crate::storage::has_recent_fact(
+            if cairn_core_base::storage::has_recent_fact(
                 &orch.db.local,
                 &scope_key,
                 &route.id,
@@ -1393,7 +1393,7 @@ async fn dispatch_into(
                         "no edge out of decision '{}' matched its answers",
                         unrouted.node_id
                     )),
-                    payload: crate::storage::firing_snapshot(&unrouted.input),
+                    payload: cairn_core_base::storage::firing_snapshot(&unrouted.input),
                     ..Outcome::dropped("unrouted")
                 },
             )
@@ -1541,7 +1541,7 @@ async fn dispatch_into(
                         transforms_json,
                         Outcome::delivery(
                             result,
-                            crate::storage::firing_snapshot(&format!(
+                            cairn_core_base::storage::firing_snapshot(&format!(
                                 "Added labels: {}",
                                 labels.join(", ")
                             )),
@@ -1593,7 +1593,10 @@ pub async fn record_channel_outcome(
             fact_log_id: submission.fact_log_id,
         },
         submission.transforms_json.clone(),
-        Outcome::delivery(result, crate::storage::firing_snapshot(&submission.text)),
+        Outcome::delivery(
+            result,
+            cairn_core_base::storage::firing_snapshot(&submission.text),
+        ),
     )
     .await?;
     Ok(())
@@ -1617,7 +1620,7 @@ async fn record(
     firing: Firing<'_>,
     transforms_json: Option<String>,
     outcome: Outcome,
-) -> Result<crate::storage::RouteFiringRecord, String> {
+) -> Result<cairn_core_base::storage::RouteFiringRecord, String> {
     // A sink's declared address is the fallback ref; a firing that reached the
     // sink reports the address it actually landed on.
     let (sink_kind, declared_ref) = match firing.sink {
@@ -1637,7 +1640,7 @@ async fn record(
         // nowhere names itself without a schema change.
         FiringSink::Decision(node_id) => ("decision", Some(node_id.to_string())),
     };
-    crate::storage::insert_route_firing(
+    cairn_core_base::storage::insert_route_firing(
         &orch.db.local,
         NewRouteFiring {
             route_id: firing.route_id.into(),
@@ -1649,7 +1652,7 @@ async fn record(
                 .fact
                 .summary
                 .as_deref()
-                .and_then(crate::storage::firing_snapshot),
+                .and_then(cairn_core_base::storage::firing_snapshot),
             status: outcome.status.into(),
             drop_reason: outcome.drop_reason.map(str::to_owned),
             transforms_json,
@@ -1670,7 +1673,7 @@ fn text_payload(fields: &BTreeMap<String, Value>) -> Option<String> {
     fields
         .get("text")
         .and_then(Value::as_str)
-        .and_then(crate::storage::firing_snapshot)
+        .and_then(cairn_core_base::storage::firing_snapshot)
 }
 
 /// An issue sink's payload is the issue it proposes, which is its title.
@@ -1679,7 +1682,7 @@ fn issue_payload(fields: &BTreeMap<String, Value>) -> Option<String> {
         .get("title")
         .or_else(|| fields.get("text"))
         .and_then(Value::as_str)
-        .and_then(crate::storage::firing_snapshot)
+        .and_then(cairn_core_base::storage::firing_snapshot)
 }
 
 /// Fixtures the dispatcher's tests share with the resource-surface tests in
@@ -1735,9 +1738,9 @@ pub mod testing {
         fact: &RouteFact,
         project_id: Option<&str>,
     ) -> (i64, String) {
-        let id = crate::storage::insert_fact(
+        let id = cairn_core_base::storage::insert_fact(
             &orch.db.local,
-            crate::storage::NewFact {
+            cairn_core_base::storage::NewFact {
                 project_id: project_id.map(str::to_owned),
                 source: fact.source.clone(),
                 identity: fact.identity.clone(),
@@ -1752,12 +1755,12 @@ pub mod testing {
                 route_provenance: None,
                 minted_at: 1,
             },
-            crate::storage::LogDedupe::Unique,
+            cairn_core_base::storage::LogDedupe::Unique,
         )
         .await
         .unwrap()
         .expect("a fresh row");
-        let row = crate::storage::get_fact(&orch.db.local, id)
+        let row = cairn_core_base::storage::get_fact(&orch.db.local, id)
             .await
             .unwrap()
             .unwrap();
@@ -1839,14 +1842,14 @@ mod tests {
         PROJECT_FIXTURE,
     };
     use super::*;
-    use crate::db::DbState;
     use crate::routes::{parse_definition, FactRegistry, RouteDefinition};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{migrated_test_db, SearchIndex};
     use cairn_common::identity::{
         Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
         VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
     };
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{migrated_test_db, SearchIndex};
     use std::sync::Arc;
 
     fn definition(yaml: &str) -> RouteDefinition {
@@ -1864,7 +1867,7 @@ mod tests {
         }
     }
 
-    fn external_authorship() -> crate::issues::crud::IssueAuthorship {
+    fn external_authorship() -> cairn_core_base::issues::authorship::IssueAuthorship {
         let principal = PrincipalRef::External {
             provider: "telegram".into(),
             namespace: "channel_sender".into(),
@@ -1895,7 +1898,7 @@ mod tests {
             None,
         )
         .unwrap();
-        crate::issues::crud::IssueAuthorship::new(
+        cairn_core_base::issues::authorship::IssueAuthorship::new(
             principal.clone(),
             AppearanceSnapshot::new(principal, evidence, Vec::new(), None).unwrap(),
         )
@@ -2297,7 +2300,7 @@ mod tests {
     async fn orchestrator(
         temp: &Path,
         routes: &[(&str, &str)],
-    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
+    ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
         let config = temp.join("config");
         std::fs::create_dir_all(config.join("routes")).unwrap();
         for (name, body) in routes {
@@ -2358,11 +2361,12 @@ mod tests {
             .as_deref(),
             Some("route:message-test:routed update")
         );
-        let firing = crate::storage::list_route_firings(&db, "workspace", "message-test", 1)
-            .await
-            .unwrap()
-            .pop()
-            .unwrap();
+        let firing =
+            cairn_core_base::storage::list_route_firings(&db, "workspace", "message-test", 1)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
         assert_eq!(firing.status, "fired");
         assert_eq!(firing.sink_ref.as_deref(), Some("cairn://p/cairn/42"));
         // The journal keeps the content, not just the address it landed on, so
@@ -2399,7 +2403,7 @@ mod tests {
         .await
         .unwrap();
 
-        let firings = crate::storage::list_route_firings(&db, "workspace", "split", 10)
+        let firings = cairn_core_base::storage::list_route_firings(&db, "workspace", "split", 10)
             .await
             .unwrap();
         assert_eq!(firings.len(), 2, "one row per delivery");
@@ -2458,11 +2462,12 @@ mod tests {
         .await
         .unwrap();
 
-        let dropped = crate::storage::list_route_firings(&db, "workspace", "dedupe-test", 1)
-            .await
-            .unwrap()
-            .pop()
-            .unwrap();
+        let dropped =
+            cairn_core_base::storage::list_route_firings(&db, "workspace", "dedupe-test", 1)
+                .await
+                .unwrap()
+                .pop()
+                .unwrap();
         assert_eq!(
             (dropped.status.as_str(), dropped.drop_reason.as_deref()),
             ("dropped", Some("dedupe"))
@@ -2501,9 +2506,10 @@ mod tests {
             .await
             .unwrap();
 
-        let firings = crate::storage::list_route_firings(&db, "workspace", "two-sinks", 10)
-            .await
-            .unwrap();
+        let firings =
+            cairn_core_base::storage::list_route_firings(&db, "workspace", "two-sinks", 10)
+                .await
+                .unwrap();
         assert_eq!(
             firings.iter().filter(|f| f.status == "dropped").count(),
             1,
@@ -2608,9 +2614,10 @@ mod tests {
                     Some("route:body:Via hello {{literal}}.")
                 );
             }
-            let firings = crate::storage::list_route_firings(&db, "workspace", "body", 10)
-                .await
-                .unwrap();
+            let firings =
+                cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
+                    .await
+                    .unwrap();
             assert_eq!(firings.len(), 1);
             assert_eq!(firings[0].status, "fired");
             assert_eq!(
@@ -2663,9 +2670,10 @@ mod tests {
                     Some(0),
                     "no message delivery"
                 );
-                let firings = crate::storage::list_route_firings(&db, "workspace", "body", 10)
-                    .await
-                    .unwrap();
+                let firings =
+                    cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
+                        .await
+                        .unwrap();
                 assert_eq!(firings.len(), 1);
                 assert_eq!(firings[0].status, "dropped");
                 assert_eq!(firings[0].drop_reason.as_deref(), Some("unbound_template"));
@@ -2703,7 +2711,7 @@ mod tests {
                     Some(format!("route:body:{expected}"))
                 );
             }
-            let firings = crate::storage::list_firings_for_fact(&db, id)
+            let firings = cairn_core_base::storage::list_firings_for_fact(&db, id)
                 .await
                 .unwrap();
             let [firing] = firings.as_slice() else {
@@ -2804,16 +2812,18 @@ mod tests {
                         .unwrap();
                 }
             }
-            let legacy = crate::storage::list_route_firings(&db, "workspace", "upstream", 1)
-                .await
-                .unwrap()
-                .pop()
-                .unwrap();
-            let rendered = crate::storage::list_route_firings(&db, "workspace", "template", 1)
-                .await
-                .unwrap()
-                .pop()
-                .unwrap();
+            let legacy =
+                cairn_core_base::storage::list_route_firings(&db, "workspace", "upstream", 1)
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap();
+            let rendered =
+                cairn_core_base::storage::list_route_firings(&db, "workspace", "template", 1)
+                    .await
+                    .unwrap()
+                    .pop()
+                    .unwrap();
             assert_eq!(rendered.status, legacy.status);
             assert_eq!(rendered.drop_reason, legacy.drop_reason);
             assert_eq!(rendered.error, legacy.error);
@@ -3060,9 +3070,10 @@ mod tests {
                 .await
                 .unwrap();
             assert!(submissions.is_empty());
-            let firings = crate::storage::list_route_firings(&db, "workspace", "body", 10)
-                .await
-                .unwrap();
+            let firings =
+                cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
+                    .await
+                    .unwrap();
             assert_eq!(firings.len(), 1);
             assert_eq!(firings[0].status, "dropped");
             assert_eq!(firings[0].drop_reason.as_deref(), Some("unbound_target"));
@@ -3094,7 +3105,7 @@ mod tests {
                 Some("route:body:Prepared {{text}}")
             );
         }
-        let firings = crate::storage::list_route_firings(&db, "workspace", "body", 10)
+        let firings = cairn_core_base::storage::list_route_firings(&db, "workspace", "body", 10)
             .await
             .unwrap();
         assert_eq!(firings.len(), 2);
@@ -3132,9 +3143,10 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
-        let firings = crate::storage::list_route_firings(&orch.db.local, "workspace", "body", 10)
-            .await
-            .unwrap();
+        let firings =
+            cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", "body", 10)
+                .await
+                .unwrap();
         assert_eq!(firings.len(), 2);
         assert!(firings.iter().any(|f| f.sink_kind == "message"));
         assert!(firings.iter().any(|f| f.sink_kind == "channel"));
@@ -3193,9 +3205,10 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
-        let firings = crate::storage::list_route_firings(&orch.db.local, "workspace", "body", 10)
-            .await
-            .unwrap();
+        let firings =
+            cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", "body", 10)
+                .await
+                .unwrap();
         assert_eq!(firings.len(), 2);
         assert!(firings.iter().any(|f| f.sink_kind == "message"));
         assert!(firings.iter().any(|f| f.sink_kind == "channel"));
@@ -3283,10 +3296,14 @@ mod tests {
             Some("route:pick-issue:the build is red")
         );
         assert_eq!(issue_messages(&orch, 12).await, None);
-        let firing =
-            crate::storage::list_route_firings(&orch.db.local, "workspace", "pick-issue", 5)
-                .await
-                .unwrap();
+        let firing = cairn_core_base::storage::list_route_firings(
+            &orch.db.local,
+            "workspace",
+            "pick-issue",
+            5,
+        )
+        .await
+        .unwrap();
         let [firing] = firing.as_slice() else {
             panic!("one firing: {firing:?}");
         };
@@ -3315,10 +3332,14 @@ mod tests {
             .unwrap();
         assert_eq!(issue_messages(&orch, 34).await, None);
         assert_eq!(issue_messages(&orch, 12).await, None);
-        let firings =
-            crate::storage::list_route_firings(&orch.db.local, "workspace", "pick-issue", 5)
-                .await
-                .unwrap();
+        let firings = cairn_core_base::storage::list_route_firings(
+            &orch.db.local,
+            "workspace",
+            "pick-issue",
+            5,
+        )
+        .await
+        .unwrap();
         let [row] = firings.as_slice() else {
             panic!("one row: {firings:?}");
         };

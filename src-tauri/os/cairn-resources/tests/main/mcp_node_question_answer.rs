@@ -5,7 +5,7 @@ use crate::common;
 use crate::common::orchestrator;
 use crate::mcp_node_question_answer_fixtures::*;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;

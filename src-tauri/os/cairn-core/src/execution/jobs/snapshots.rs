@@ -235,7 +235,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     project_id: &str,
     freshness: SnapshotFreshness,
 ) -> Result<(), String> {
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|e| e.to_string())?;
     // Serialize the read-modify-write against `persist_task_packet`, which books
@@ -322,7 +322,7 @@ pub(crate) async fn ensure_execution_agent_snapshot(
     snapshot
         .agents
         .insert(agent_config_id.to_string(), resolved);
-    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+    cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| db_error("Failed to store skill prompts", e))?;
     let snapshot_json = snapshot.to_json()?;
@@ -343,7 +343,7 @@ pub async fn ensure_job_agent_snapshot(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<Option<String>, String> {
-    let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let job = load_job(owning, job_id.to_string(), "Job not found").await?;
@@ -364,7 +364,7 @@ pub(crate) async fn seat_job_selection(
     job_id: &str,
     selection: &crate::models::ModelSelection,
 ) -> Result<String, String> {
-    let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let mut job = load_job(owning.clone(), job_id.to_string(), "Job not found").await?;
@@ -410,21 +410,22 @@ pub(crate) async fn seat_job_selection(
 /// lock. Snapshot edits use this same writer so the pin cannot be replayed
 /// over a newer edit after the lock is released.
 pub(crate) async fn seat_job_selection_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     execution_id: &str,
     job_id: &str,
     agent_id: &str,
     selection: &crate::models::ModelSelection,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     let mut snapshot = load_execution_snapshot_conn(conn, execution_id)
         .await?
-        .ok_or_else(|| crate::storage::DbError::Row("the host has no snapshot".into()))?;
-    let agent = snapshot
-        .agents
-        .get_mut(agent_id)
-        .ok_or_else(|| crate::storage::DbError::Row("the host has no job agent".into()))?;
+        .ok_or_else(|| cairn_core_base::storage::DbError::Row("the host has no snapshot".into()))?;
+    let agent = snapshot.agents.get_mut(agent_id).ok_or_else(|| {
+        cairn_core_base::storage::DbError::Row("the host has no job agent".into())
+    })?;
     agent.selection = Some(selection.clone());
-    let json = snapshot.to_json().map_err(crate::storage::DbError::Row)?;
+    let json = snapshot
+        .to_json()
+        .map_err(cairn_core_base::storage::DbError::Row)?;
     conn.execute(
         "UPDATE executions SET snapshot = ?1 WHERE id = ?2",
         (json, execution_id),
@@ -501,7 +502,7 @@ pub(crate) async fn prepare_thread_host(
         branch_target: Default::default(),
         created_at: now,
     };
-    crate::storage::skill_prompts::share_skill_prompts(db, &mut snapshot)
+    cairn_core_base::storage::skill_prompts::share_skill_prompts(db, &mut snapshot)
         .await
         .map_err(|e| db_error("Failed to store skill prompts", e))?;
     Ok(PreparedHost {
@@ -515,14 +516,16 @@ pub(crate) async fn prepare_thread_host(
 /// transaction, and seat its selection through the one pin writer
 /// ([`seat_job_selection_conn`]).
 pub(crate) async fn install_prepared_host_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     host: &PreparedHost,
     job_id: &str,
     project_id: &str,
-) -> crate::storage::DbResult<String> {
+) -> cairn_core_base::storage::DbResult<String> {
     let mut snapshot = host.snapshot.clone();
     snapshot.recipe.id = format!("host-{job_id}");
-    let json = snapshot.to_json().map_err(crate::storage::DbError::Row)?;
+    let json = snapshot
+        .to_json()
+        .map_err(cairn_core_base::storage::DbError::Row)?;
     let execution_id = ids::mint_child(job_id);
     conn.execute(
         "INSERT INTO executions (
@@ -560,7 +563,7 @@ async fn create_host_execution(
     agent_config_id: Option<&str>,
     carried: Option<&crate::models::ModelSelection>,
 ) -> Result<String, String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &job.id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job.id)
         .await
         .map_err(|e| e.to_string())?;
     // The caller's job row may be a moment stale; a host created since is the
@@ -611,7 +614,7 @@ async fn create_host_execution(
         branch_target: Default::default(),
         created_at: now,
     };
-    crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
+    cairn_core_base::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| db_error("Failed to store skill prompts", e))?;
     let snapshot_json = snapshot.to_json()?;
@@ -900,11 +903,11 @@ pub(super) fn store_transcript_event_with_turn(
     };
     // Route the event INSERT to the run's owning replica (fail-closed): a team
     // run's transcript lives wholly in its synced DB, never private.
-    let owning = crate::storage::run_db_blocking({
+    let owning = cairn_core_base::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -941,7 +944,7 @@ pub(super) fn store_transcript_event_with_turn(
     );
 
     if !pushes.is_empty() {
-        if let Err(error) = crate::storage::run_db_blocking({
+        if let Err(error) = cairn_core_base::storage::run_db_blocking({
             let db = orch.db.local.clone();
             let ids: Vec<String> = pushes.iter().map(|push| push.id.clone()).collect();
             let event_id = event_id.clone();
@@ -1209,7 +1212,7 @@ pub(crate) fn store_blocking_write_result_with_resolution(
 ) -> Result<(), String> {
     let db = orch.db.local.clone();
     let (run, tool) = (run_id.to_string(), tool_use_id.to_string());
-    let report = crate::storage::run_db_blocking(move || async move {
+    let report = cairn_core_base::storage::run_db_blocking(move || async move {
         crate::callback::write_replay::complete_blocking_report(&db, &run, &tool, blocking).await
     })?;
     // The report renders as the client renders the same call answered inline:
@@ -1328,10 +1331,10 @@ pub(crate) fn store_attention_push_event(
 #[cfg(test)]
 mod host_snapshot_tests {
     use super::*;
-    use crate::db::DbState;
     use crate::models::Fence;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{migrated_test_db, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{migrated_test_db, SearchIndex};
     use std::sync::Arc;
 
     /// The shipped `thread.md` in miniature: the fence declaration is the part

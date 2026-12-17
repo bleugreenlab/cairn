@@ -11,7 +11,7 @@ use cairn_core::internal::execution::checks_turn_end::{
 use cairn_core::internal::execution::queue::testing::{
     admit, assert_a_claim_spares, seed_stored_status,
 };
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 /// A warm Codex run never holds an auto-confirmed create-PR open: the builder
 /// rests Idle after its handoff turn, the PR node becomes ready, and a claim on

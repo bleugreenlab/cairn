@@ -34,15 +34,15 @@
 use std::io::Write;
 
 use cairn_core::internal::embeddings::{gateway_embedder, Corpus, Embed, Lane, Purpose};
-use cairn_core::internal::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 use cairn_core::tenets::evidence::candidates::prepare;
 use cairn_core::tenets::evidence::{events, vectors, EMBED_CHUNK, KNN_FLOOR, KNN_K};
 use cairn_core::tenets::{TenetFilter, TenetStatus, TenetView};
 use cairn_core::transitions::Resolution;
+use cairn_core_base::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 
 struct QuietEmitter;
 
-impl cairn_core::internal::services::EventEmitter for QuietEmitter {
+impl cairn_core_base::services::EventEmitter for QuietEmitter {
     fn emit(&self, _event: &str, _payload: serde_json::Value) -> Result<(), String> {
         Ok(())
     }

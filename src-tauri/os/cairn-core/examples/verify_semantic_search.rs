@@ -24,9 +24,9 @@ use cairn_core::internal::embeddings::gateway_embedder;
 use cairn_core::internal::embeddings::turns::{
     embed_pending, pending_count, turn_excerpts, Scope, SemanticSearch, SWEEP_LIMIT,
 };
-use cairn_core::internal::storage::{LocalDb, MigrationRunner, SearchIndex, TURSO_MIGRATIONS};
 use cairn_core::search::{search_content, SemanticLane};
 use cairn_core::ReadLimits;
+use cairn_core_base::storage::{LocalDb, MigrationRunner, SearchIndex, TURSO_MIGRATIONS};
 
 /// Register a user-less device token, the same account-free path a fresh
 /// install takes to reach the embed gateway.

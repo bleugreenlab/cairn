@@ -29,7 +29,7 @@ use cairn_uri::LibraryKind;
 
 use crate::models::SearchContentType;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// The outbox `source_table` and cursor name of library definitions.
 pub const SOURCE: &str = "library";

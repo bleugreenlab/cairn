@@ -3,12 +3,12 @@
 //! scheduled read runs as the owner thread's own read-only `cairn://db` read,
 //! and the collection and the metric render what was kept.
 
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::wakes::measures::thread_read_request;
 use cairn_core::internal::orchestrator::wakes::metrics::*;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_core::internal::services::testing::TestServicesBuilder;
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use std::sync::Arc;
 
@@ -25,7 +25,7 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
 /// Project `p` with an active thread `execution` that has a run, and a
 /// `samples` table with two rows.
 async fn fixture(name: &str) -> (Orchestrator, Arc<LocalDb>) {
-    let local = cairn_core::internal::storage::migrated_test_db(name).await;
+    let local = cairn_core_base::storage::migrated_test_db(name).await;
     local
         .execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -619,7 +619,7 @@ mod pending_validation {
     }
 
     struct At(i64);
-    impl cairn_core::internal::services::Clock for At {
+    impl cairn_core_base::services::Clock for At {
         fn now(&self) -> i64 {
             self.0
         }

@@ -3434,7 +3434,7 @@ pub(super) fn candidate_warmth(
 /// Best effort: a lost row costs one sample of history, never the work.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn record_command_outcome(
-    db: Arc<crate::storage::LocalDb>,
+    db: Arc<cairn_core_base::storage::LocalDb>,
     identity: &CommandResourceIdentity,
     os: &str,
     executor_id: &str,

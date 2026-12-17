@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::RowExt;
 use cairn_core::symbols::nav::{query as symbol_query, NavProjection, SymbolOp};
+use cairn_core_base::storage::RowExt;
 
 use super::common::{load_node_job, parse_optional_usize_param, read_resource, NodeCoordinate};
 use cairn_core::internal::resource_support::query::find_query_value;
@@ -52,7 +52,7 @@ pub(crate) async fn read_node_symbols(
         Ok(job) => job,
         Err(error) => return Err(error),
     };
-    let job = match cairn_core::jobs::queries::get_job(&db, &job.id).await {
+    let job = match cairn_core_base::jobs::queries::get_job(&db, &job.id).await {
         Ok(job) => job,
         Err(error) => return Err(format!("Error loading node job: {error}")),
     };
@@ -80,7 +80,7 @@ pub(crate) async fn read_node_symbols(
         };
     // The node's synthetic request above resolves the coordinate; the object
     // limits follow the audience the read itself is for.
-    let service = match cairn_core::internal::git::object_read::ObjectReadService::for_request(
+    let service = match cairn_core_base::git::object_read::ObjectReadService::for_request(
         resolution.object_repository_path.clone(),
         resolution.commit_id.clone(),
         String::new(),
@@ -177,7 +177,7 @@ pub(crate) async fn read_project_symbols(
 }
 
 async fn latest_run_id_for_job(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Result<String, String> {
     let job_id = job_id.to_string();
@@ -192,7 +192,7 @@ async fn latest_run_id_for_job(
                 .map(|row| row.text(0))
                 .transpose()?
                 .ok_or_else(|| {
-                    cairn_core::internal::storage::DbError::internal("run for node job not found")
+                    cairn_core_base::storage::DbError::internal("run for node job not found")
                 })
         })
     })

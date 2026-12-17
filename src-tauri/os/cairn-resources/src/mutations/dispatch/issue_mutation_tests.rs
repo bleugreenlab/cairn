@@ -1,13 +1,13 @@
 use super::*;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
-use cairn_core::internal::services::testing::TestServicesBuilder;
-use cairn_core::internal::services::RealClock;
-use cairn_core::internal::storage::{LocalDb, PostScope, SearchIndex};
-use cairn_core::issues::comments;
 use cairn_core::issues::crud as issue_crud;
 use cairn_core::models::{CommentSource, CreateComment, CreateIssue, CreateProject, IssueStatus};
-use cairn_core::projects::crud as project_crud;
+use cairn_core_base::db::DbState;
+use cairn_core_base::issues::comments;
+use cairn_core_base::projects::crud as project_crud;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::services::RealClock;
+use cairn_core_base::storage::{LocalDb, PostScope, SearchIndex};
 use std::sync::Arc;
 
 pub(super) async fn seeded_orch() -> Orchestrator {
@@ -374,8 +374,8 @@ async fn withdraw_unrelated_run_request(
 
 #[tokio::test]
 async fn request_watch_delivers_one_redacted_notice_before_or_after_settlement() {
-    use cairn_core::internal::storage::RowExt;
     use cairn_core::operator_requests::drain_request_outbox;
+    use cairn_core_base::storage::RowExt;
     use serde_json::json;
 
     for subscribe_first in [true, false] {
@@ -425,8 +425,8 @@ async fn request_watch_delivers_one_redacted_notice_before_or_after_settlement()
 
 #[tokio::test]
 async fn request_watch_follows_thread_session_rotation() {
-    use cairn_core::internal::storage::RowExt;
     use cairn_core::operator_requests::drain_request_outbox;
+    use cairn_core_base::storage::RowExt;
     use serde_json::json;
 
     let orch = seeded_orch().await;
@@ -713,7 +713,11 @@ async fn seed_issue(orch: &Orchestrator) -> (String, i32) {
             backend_override: None,
             label_ids: None,
         },
-        issue_crud::installation_machine_authorship("test-installation", 1).unwrap(),
+        cairn_core_base::issues::authorship::installation_machine_authorship(
+            "test-installation",
+            1,
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -770,7 +774,7 @@ async fn creating_an_issue_with_an_unknown_label_creates_the_label() {
     );
     apply_as_run(&orch, &item, &run_id).await.unwrap();
 
-    let vocabulary = cairn_core::labels::crud::list_labels(&orch.db.local)
+    let vocabulary = cairn_core_base::labels::crud::list_labels(&orch.db.local)
         .await
         .unwrap();
     assert_eq!(
@@ -803,7 +807,7 @@ async fn patching_an_issue_with_an_unknown_label_creates_the_label() {
     );
     apply(&orch, &item).await.unwrap();
 
-    let vocabulary = cairn_core::labels::crud::list_labels(&orch.db.local)
+    let vocabulary = cairn_core_base::labels::crud::list_labels(&orch.db.local)
         .await
         .unwrap();
     assert_eq!(
@@ -820,7 +824,7 @@ async fn patching_an_issue_with_an_unknown_label_creates_the_label() {
     );
     apply(&orch, &item).await.unwrap();
     assert_eq!(
-        cairn_core::labels::crud::list_labels(&orch.db.local)
+        cairn_core_base::labels::crud::list_labels(&orch.db.local)
             .await
             .unwrap()
             .len(),
@@ -848,7 +852,7 @@ async fn patching_labels_whose_names_share_a_long_slug_prefix_attaches_each() {
     );
     apply(&orch, &item).await.unwrap();
 
-    let vocabulary = cairn_core::labels::crud::list_labels(&orch.db.local)
+    let vocabulary = cairn_core_base::labels::crud::list_labels(&orch.db.local)
         .await
         .unwrap();
     let mut vocabulary_names = vocabulary
@@ -997,7 +1001,7 @@ async fn the_packs_resource_refuses_to_install_a_machine_service() {
     )
     .unwrap();
     cairn_core::config::pack::record_source_dir(
-        &cairn_core::internal::services::RealFileSystem,
+        &cairn_core_base::services::RealFileSystem,
         &resources,
         &orch.config_dir,
     )
@@ -1073,7 +1077,11 @@ pub(super) async fn add_issue(orch: &Orchestrator, project_id: &str, title: &str
             backend_override: None,
             label_ids: None,
         },
-        issue_crud::installation_machine_authorship("test-installation", 1).unwrap(),
+        cairn_core_base::issues::authorship::installation_machine_authorship(
+            "test-installation",
+            1,
+        )
+        .unwrap(),
     )
     .await
     .unwrap();
@@ -1142,7 +1150,7 @@ async fn parent_job_id_of(orch: &Orchestrator, issue_id: &str) -> Option<String>
         .query_all(
             "SELECT parent_job_id FROM issues WHERE id = ?1",
             (issue_id.to_string(),),
-            |row| cairn_core::internal::storage::RowExt::opt_text(row, 0),
+            |row| cairn_core_base::storage::RowExt::opt_text(row, 0),
         )
         .await
         .unwrap()
@@ -1201,9 +1209,8 @@ async fn create_issue_as_run(
             (title.to_string(),),
             |row| {
                 Ok((
-                    cairn_core::internal::storage::RowExt::text(row, 0)?,
-                    cairn_core::internal::storage::RowExt::opt_i64(row, 1)?.unwrap_or_default()
-                        as i32,
+                    cairn_core_base::storage::RowExt::text(row, 0)?,
+                    cairn_core_base::storage::RowExt::opt_i64(row, 1)?.unwrap_or_default() as i32,
                 ))
             },
         )
@@ -1255,7 +1262,7 @@ async fn run_status_for(orch: &Orchestrator, run_id: &str) -> Option<String> {
                 let mut rows = conn
                     .query("SELECT status FROM runs WHERE id = ?1", (run_id.as_str(),))
                     .await?;
-                cairn_core::internal::storage::next_opt_text(&mut rows, 0).await
+                cairn_core_base::storage::next_opt_text(&mut rows, 0).await
             })
         })
         .await
@@ -1455,7 +1462,7 @@ pub(super) async fn seed_running_node(orch: &Orchestrator) -> (i32, String, Stri
                         (issue_id.as_str(),),
                     )
                     .await?;
-                cairn_core::internal::storage::next_opt_text(&mut rows, 0).await
+                cairn_core_base::storage::next_opt_text(&mut rows, 0).await
             })
         })
         .await
@@ -1590,7 +1597,7 @@ async fn stopping_a_session_is_stopping_its_node() {
                     let mut rows = conn
                         .query("SELECT status FROM jobs WHERE id = ?1", (job_id.as_str(),))
                         .await?;
-                    cairn_core::internal::storage::next_opt_text(&mut rows, 0).await
+                    cairn_core_base::storage::next_opt_text(&mut rows, 0).await
                 })
             })
             .await
@@ -1711,7 +1718,7 @@ async fn issue_by_number(orch: &Orchestrator, number: i32) -> cairn_core::models
                 let mut rows = conn
                     .query("SELECT id FROM issues WHERE number = ?1", (number,))
                     .await?;
-                cairn_core::internal::storage::next_opt_text(&mut rows, 0).await
+                cairn_core_base::storage::next_opt_text(&mut rows, 0).await
             })
         })
         .await
@@ -2206,7 +2213,7 @@ async fn an_adopted_child_wakes_the_thread_without_minting_a_subscription() {
         .query_all(
             "SELECT job_id FROM wake_subscriptions WHERE source_kind = 'issue' AND source_ref = ?1",
             (format!("cairn://p/cairn/{child_num}"),),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap();
@@ -2278,7 +2285,7 @@ async fn an_issue_filed_from_a_thread_defaults_to_that_thread() {
         .query_all(
             "SELECT job_id FROM wake_subscriptions WHERE source_kind = 'issue' AND source_ref = ?1",
             (child_uri.clone(),),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap();
@@ -2373,7 +2380,7 @@ async fn only_the_parent_thread_creates_its_child_threads() {
             .query_all(
                 "SELECT name FROM threads WHERE parent_thread_id = ?1 ORDER BY name",
                 (parent_id.clone(),),
-                |row| cairn_core::internal::storage::RowExt::text(row, 0),
+                |row| cairn_core_base::storage::RowExt::text(row, 0),
             )
             .await
             .unwrap()
@@ -2455,8 +2462,8 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
             (parent_id.clone(),),
             |row| {
                 Ok((
-                    cairn_core::internal::storage::RowExt::text(row, 0)?,
-                    cairn_core::internal::storage::RowExt::opt_text(row, 1)?,
+                    cairn_core_base::storage::RowExt::text(row, 0)?,
+                    cairn_core_base::storage::RowExt::opt_text(row, 1)?,
                 ))
             },
         )
@@ -2533,10 +2540,9 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
             tool: "write".into(),
             ..Default::default()
         };
-        let agent =
-            cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, &request)
-                .await
-                .unwrap_or_else(|error| panic!("{run} did not authenticate: {error}"));
+        let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, &request)
+            .await
+            .unwrap_or_else(|error| panic!("{run} did not authenticate: {error}"));
         assert_eq!(agent.home, home, "{run}");
     }
     let to_parent = || async {
@@ -2545,7 +2551,7 @@ async fn a_child_threads_claim_and_tenet_proposal_reach_its_parent_instead() {
             .query_all(
                 "SELECT content FROM messages WHERE channel_id = ?1 ORDER BY created_at",
                 (parent_id.clone(),),
-                |row| cairn_core::internal::storage::RowExt::text(row, 0),
+                |row| cairn_core_base::storage::RowExt::text(row, 0),
             )
             .await
             .unwrap()
@@ -2802,8 +2808,8 @@ async fn a_thread_filing_into_another_project_infers_no_parent() {
             (),
             |row| {
                 Ok((
-                    cairn_core::internal::storage::RowExt::opt_text(row, 0)?,
-                    cairn_core::internal::storage::RowExt::opt_text(row, 1)?,
+                    cairn_core_base::storage::RowExt::opt_text(row, 0)?,
+                    cairn_core_base::storage::RowExt::opt_text(row, 1)?,
                 ))
             },
         )
@@ -4527,7 +4533,7 @@ async fn an_unresolvable_caller_errors_while_an_operator_reads_the_whole_corpus(
 
 /// The project key a seeded project was created under, as a row id.
 async fn project_id_for_key(orch: &Orchestrator, key: &str) -> String {
-    cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, key)
+    cairn_core_base::run_context::project_id_by_key(&orch.db.local, key)
         .await
         .unwrap()
 }
@@ -4890,10 +4896,9 @@ fn rebuild_ledger_mutations_are_refused_before_dispatch() {
 async fn question_attribution_fixture() -> (Orchestrator, i32, String) {
     let orch = seeded_orch().await;
     let (number, job_id, run_id) = seed_running_node(&orch).await;
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, "cairn")
-            .await
-            .unwrap();
+    let project_id = cairn_core_base::run_context::project_id_by_key(&orch.db.local, "cairn")
+        .await
+        .unwrap();
     let (_, _, answering_run) = seed_thread_session_run(&orch, &project_id, "answerer").await;
     exec_sql(
         &orch,
@@ -5005,10 +5010,9 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
             .to_string(),
     )
     .await;
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, "cairn")
-            .await
-            .unwrap();
+    let project_id = cairn_core_base::run_context::project_id_by_key(&orch.db.local, "cairn")
+        .await
+        .unwrap();
     let (_, cc_job, _) = seed_thread_session_run(&orch, &project_id, "hillclimbing").await;
     let (_, other_job, _) = seed_thread_session_run(&orch, &project_id, "other").await;
     let target = format!("cairn://p/cairn/{number}/messages");
@@ -5040,10 +5044,10 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     let channel_id = orch.db.local.query_one(
         "SELECT id FROM messages WHERE channel_type = 'issue' AND channel_id = ?1 AND content = 'channel and cc'",
         (format!("cairn/{number}"),),
-        |row| cairn_core::internal::storage::RowExt::text(row, 0),
+        |row| cairn_core_base::storage::RowExt::text(row, 0),
     ).await.unwrap();
     let copy_id = format!("issue-channel:{channel_id}");
-    let copy = cairn_core::messages::db::get_message_by_id_async(&orch.db.local, &copy_id)
+    let copy = cairn_core_base::messages::get_message_by_id_async(&orch.db.local, &copy_id)
         .await
         .unwrap()
         .unwrap();
@@ -5055,7 +5059,7 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     let copy_recipients = orch.db.local.query_all(
         "SELECT recipient_job_id FROM message_recipients WHERE message_id = ?1 ORDER BY recipient_job_id",
         (copy_id.clone(),),
-        |row| cairn_core::internal::storage::RowExt::text(row, 0),
+        |row| cairn_core_base::storage::RowExt::text(row, 0),
     ).await.unwrap();
     assert_eq!(copy_recipients, vec![job.clone()]);
 
@@ -5095,11 +5099,11 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
         .query_one(
             "SELECT id FROM messages WHERE channel_type = 'direct' AND content = 'channel and cc' AND id != ?1",
             (copy_id,),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap();
-    let message = cairn_core::messages::db::get_message_by_id_async(&orch.db.local, &message_id)
+    let message = cairn_core_base::messages::get_message_by_id_async(&orch.db.local, &message_id)
         .await
         .unwrap()
         .unwrap();
@@ -5110,7 +5114,7 @@ async fn issue_message_delivers_one_reader_copy_and_cc_with_sibling_notice() {
     let cc_recipients = orch.db.local.query_all(
         "SELECT recipient_job_id FROM message_recipients WHERE message_id = ?1 ORDER BY recipient_job_id",
         (message_id,),
-        |row| cairn_core::internal::storage::RowExt::text(row, 0),
+        |row| cairn_core_base::storage::RowExt::text(row, 0),
     ).await.unwrap();
     let mut expected_cc = vec![cc_job.clone(), other_job.clone()];
     expected_cc.sort();
@@ -5196,9 +5200,7 @@ pub(super) async fn recipients_of(orch: &Orchestrator, content: &str) -> Vec<Str
                     )
                     .await?;
                 let mut jobs = Vec::new();
-                while let Some(job) =
-                    cairn_core::internal::storage::next_opt_text(&mut rows, 0).await?
-                {
+                while let Some(job) = cairn_core_base::storage::next_opt_text(&mut rows, 0).await? {
                     jobs.push(job);
                 }
                 Ok(jobs)
@@ -5815,7 +5817,7 @@ async fn fixed_by_is_a_standalone_operator_or_owner_patch() {
         .query_one(
             "SELECT COUNT(*) FROM main_incident_fixes WHERE cleared_at IS NULL",
             (),
-            |row| cairn_core::internal::storage::RowExt::i64(row, 0),
+            |row| cairn_core_base::storage::RowExt::i64(row, 0),
         )
         .await
         .unwrap();

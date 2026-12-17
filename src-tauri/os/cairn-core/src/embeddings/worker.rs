@@ -47,10 +47,10 @@ use super::position::{EvictionFlush, PositionConfig, PositionEngine, PositionKin
 use super::queries;
 use super::vector;
 use super::vibes::VibeState;
-use crate::db::DbState;
-use crate::execution::routing;
-use crate::services::EventEmitter;
-use crate::storage::LocalDb;
+use cairn_core_base::db::DbState;
+use cairn_core_base::routing;
+use cairn_core_base::services::EventEmitter;
+use cairn_core_base::storage::LocalDb;
 
 /// A unit of embedding work.
 #[derive(Debug, Clone, PartialEq)]
@@ -329,7 +329,7 @@ enum EmbedTarget {
 }
 
 async fn issue_source_matches(dbs: &DbState, request: &IssueRequest) -> bool {
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     let Some(rest) = request.uri.strip_prefix("cairn://p/") else {
         return false;
     };
@@ -801,14 +801,15 @@ mod tests {
     async fn every_job_reaches_the_provider_within_the_text_budget() {
         use crate::embeddings::embedder::stub::ScriptedSource;
         use crate::embeddings::EMBED_TEXT_BUDGET;
-        use crate::storage::{RowExt, SearchIndex};
+        use cairn_core_base::storage::{RowExt, SearchIndex};
 
-        let local = Arc::new(crate::storage::migrated_test_db("worker-text-caps.db").await);
+        let local =
+            Arc::new(cairn_core_base::storage::migrated_test_db("worker-text-caps.db").await);
         let index =
             Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
         let dbs = DbState::new(local.clone(), index);
         let emitter: Arc<dyn EventEmitter> =
-            Arc::new(crate::services::testing::CapturingEmitter::new());
+            Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
         let source = ScriptedSource::new("worker-text-caps");
         source.answer(vec![Ok(())]);
         let embedder = source.embedder();

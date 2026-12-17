@@ -24,7 +24,7 @@ use cairn_common::security::{
     secret::{SecretCategory, SecretId, SecretMaterial},
 };
 
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// The keychain entry for an endpoint's secret.
 fn entry(endpoint_id: &str) -> Result<keyring::Entry, String> {

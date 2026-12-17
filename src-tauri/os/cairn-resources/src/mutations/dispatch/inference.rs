@@ -462,15 +462,13 @@ async fn run_project(
             Err(_) => Ok(Some(named.to_string())),
         };
     }
-    let Ok(agent) =
-        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await
+    let Ok(agent) = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await
     else {
         return Ok(None);
     };
-    let owning =
-        cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, &agent.job_id)
-            .await
-            .map_err(|error| error.to_string())?;
+    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, &agent.job_id)
+        .await
+        .map_err(|error| error.to_string())?;
     owning
         .query_opt(
             "SELECT project_id FROM jobs WHERE id = ?1",
@@ -527,7 +525,7 @@ async fn actor(
             "Inference changes require the desktop operator or an authenticated run".into(),
         );
     }
-    cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+    cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map(|agent| agent.home)
 }
@@ -928,15 +926,13 @@ pub(super) async fn dispatch(
             if dry_run {
                 return Ok(Some("Would write a generation's draft profile".into()));
             }
-            let agent =
-                cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
-                    .await
-                    .map_err(|_| {
-                        fail(
-                            "only a profile generation's bound agent writes a generated profile"
-                                .into(),
-                        )
-                    })?;
+            let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                .await
+                .map_err(|_| {
+                    fail(
+                        "only a profile generation's bound agent writes a generated profile".into(),
+                    )
+                })?;
             // The origin's answers are the operator's own, from the private
             // ledger, never what the agent submitted.
             let generated = generation::stamp_operator_answers(orch, &agent.job_id, generated)
@@ -991,11 +987,9 @@ pub(super) async fn dispatch(
                 None
             } else {
                 Some(
-                    cairn_core::internal::callback::run_context::authenticated_agent(
-                        &orch.db, request,
-                    )
-                    .await
-                    .map_err(|_| fail("only the generation's bound agent patches it".into()))?,
+                    cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                        .await
+                        .map_err(|_| fail("only the generation's bound agent patches it".into()))?,
                 )
             };
             let outcome = payload
@@ -1031,11 +1025,9 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(fail)?
             {
-                let caller = cairn_core::internal::callback::run_context::authenticated_agent(
-                    &orch.db, request,
-                )
-                .await
-                .ok();
+                let caller = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                    .await
+                    .ok();
                 if caller.map(|agent| agent.job_id).as_deref() != Some(owner.job_id.as_str()) {
                     return Err(fail(format!(
                         "profile {id} is generation {}'s draft, which only its own agent verifies",

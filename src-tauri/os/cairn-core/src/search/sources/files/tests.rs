@@ -6,7 +6,7 @@ use super::*;
 use crate::models::SearchFilters;
 use crate::search::grant::SearchGrant;
 use crate::search::resource::Names;
-use crate::storage::{RowExt, SearchIndex};
+use cairn_core_base::storage::{RowExt, SearchIndex};
 
 fn git(repo: &Path, args: &[&str]) {
     let status = Command::new("git")
@@ -74,7 +74,7 @@ async fn fixture(name: &str) -> Fixture {
         format!("sandboxDenyRead:\n  - {}\n", repo.join("private").display()),
     )
     .unwrap();
-    let db = crate::storage::migrated_test_db(name).await;
+    let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(format!(
         "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
          INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)

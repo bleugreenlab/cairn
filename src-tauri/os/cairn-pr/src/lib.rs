@@ -1,10 +1,10 @@
 //! Implements the engine's pull-request surface contract.
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::merge_requests::port::{PrOpened, PrPort};
 use cairn_core::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core::models::{ActionRun, PrCache};
+use cairn_core_base::storage::LocalDb;
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 

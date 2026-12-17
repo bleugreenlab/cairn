@@ -78,7 +78,7 @@ use crate::orchestrator::merge_queue::evidence::{
     read_observation, ExactBaseEvidence, ObservationRead,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::RowExt;
 
 /// One failure a branch lane named, with the signature of what its runner said.
@@ -1886,9 +1886,9 @@ async fn base_chain(
     let config_dir = orch.config_dir.clone();
     let (project_repo, commit) = key.clone();
     let chain = tokio::task::spawn_blocking(move || {
-        let jj = crate::jj::environment(&jj_binary_path, &config_dir);
+        let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
         let repository =
-            crate::jj::coordinate_repository(&jj, &config_dir, Path::new(&project_repo))?;
+            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, Path::new(&project_repo))?;
         first_parent_ancestry(&jj, &repository, &commit)
     })
     .await
@@ -1919,9 +1919,10 @@ async fn base_tree(
     let config_dir = orch.config_dir.clone();
     let (project_repo, commit) = key.clone();
     let tree = tokio::task::spawn_blocking(move || {
-        let jj = crate::jj::environment(&jj_binary_path, &config_dir);
-        let store = crate::jj::coordinate_repository(&jj, &config_dir, Path::new(&project_repo))?;
-        let git_dir = crate::jj::store_git_dir(&store)
+        let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, Path::new(&project_repo))?;
+        let git_dir = cairn_core_base::jj::store_git_dir(&store)
             .ok_or_else(|| format!("no backing Git directory for {}", store.display()))?;
         let output = crate::env::git()
             .arg("--git-dir")

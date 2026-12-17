@@ -5,7 +5,7 @@ use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 use serde::Serialize;
 
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DbGrant {
@@ -240,7 +240,7 @@ mod tests {
 
     #[tokio::test]
     async fn persisted_grants_union_revoke_and_never_revive_on_reopen() {
-        let db = crate::storage::migrated_test_db("db-grant-lifecycle").await;
+        let db = cairn_core_base::storage::migrated_test_db("db-grant-lifecycle").await;
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p-grant', 'default', 'Grant', 'grant', '/tmp/grant', 1, 1);
@@ -294,7 +294,7 @@ mod tests {
         assert_eq!(live_on_thread(&db, "t-grant").await.unwrap().len(), 1);
         crate::issues::crud::resolve(
             &db,
-            &crate::services::RealClock,
+            &cairn_core_base::services::RealClock,
             "i-grant",
             crate::transitions::Resolution::Closed,
             "test-device",
@@ -302,7 +302,7 @@ mod tests {
         .await
         .unwrap();
         assert!(live_for(&db, "t-grant", "i-grant").await.unwrap().is_none());
-        crate::issues::crud::unresolve(&db, &crate::services::RealClock, "i-grant")
+        crate::issues::crud::unresolve(&db, &cairn_core_base::services::RealClock, "i-grant")
             .await
             .unwrap();
         assert!(live_on_thread(&db, "t-grant").await.unwrap().is_empty());

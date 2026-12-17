@@ -1,20 +1,20 @@
 //! Complete reconstructed job history, selected before any context projection.
 //! The reader lives in cairn-db so crates below core share the one canonical
 //! source; this module keeps core's established path.
-pub use crate::storage::events::job_history::{
+pub use cairn_core_base::storage::events::job_history::{
     load_job_history, load_job_history_reporting, HistoryMode, LoadedJobHistory,
 };
 #[cfg(test)]
-use crate::storage::events::Reconstruction;
+use cairn_core_base::storage::events::Reconstruction;
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::history_pack::testing::seed_fixture_execution;
+    use cairn_core_base::storage::history_pack::testing::seed_fixture_execution;
 
     #[tokio::test]
     async fn active_projection_keeps_source_order_and_reconstruction_provenance() {
-        let db = crate::storage::migrated_test_db("active-history-source-proof").await;
+        let db = cairn_core_base::storage::migrated_test_db("active-history-source-proof").await;
         let fixture = seed_fixture_execution(&db, "active-history-source-proof").await;
         db.execute_script(
             "INSERT INTO sessions(id,job_id,status,parent_session_id,created_at,updated_at)

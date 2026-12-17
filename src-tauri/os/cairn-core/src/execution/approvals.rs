@@ -65,7 +65,7 @@ use cairn_db::turso::Value as SqlValue;
 
 use crate::execution::gates::authoring::gate_vocabulary;
 use crate::routes::TriggerClause;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// How long an undeferred approval may wait before it reads `stale`. A mark,
 /// never a wake: nothing is sent when an approval crosses it (cairn/5708).
@@ -200,7 +200,7 @@ fn scoped_statements(scope: &ApprovalScope) -> Vec<(String, Vec<SqlValue>)> {
 /// Every pending approval in `scope`, at most one per job (its newest pending
 /// chain), each with its open deferral and its last re-surfacing cause.
 pub async fn pending_approvals_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     scope: &ApprovalScope,
 ) -> DbResult<Vec<PendingApproval>> {
     let mut newest: HashMap<String, (i64, i64, PendingApproval)> = HashMap::new();
@@ -307,7 +307,7 @@ pub async fn artifact_for_review(
 
 /// The pending approval on one job, if there is one.
 pub async fn pending_approval_for_job_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<PendingApproval>> {
     Ok(
@@ -319,7 +319,7 @@ pub async fn pending_approval_for_job_conn(
 }
 
 async fn attach_conditions(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     approvals: &mut [PendingApproval],
 ) -> DbResult<()> {
     if approvals.is_empty() {
@@ -467,7 +467,7 @@ impl ReviewState {
 /// is not its. A non-pending gate is read from the execution snapshot, so this
 /// is for single reads, never a census.
 pub async fn review_state_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     chain: Option<&str>,
 ) -> DbResult<Option<ReviewState>> {
@@ -514,7 +514,7 @@ pub async fn review_state_conn(
 /// confirmed, or answered with feedback. `None` when `chain` is not a resume
 /// gate (its newest version was not written as one).
 async fn settled_resume_gate_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     chain: Option<&str>,
 ) -> DbResult<Option<ReviewState>> {
@@ -548,7 +548,7 @@ async fn settled_resume_gate_conn(
 
 /// Whom a pending approval waits on, by address.
 async fn approver_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     issue_id: &str,
 ) -> DbResult<String> {
     use cairn_attention::wakes::GateOwner;
@@ -564,7 +564,7 @@ async fn approver_conn(
 /// version was published: its newest condition, when that was still open or
 /// was latched `cleared` (the sweep's verdict on a superseded version).
 async fn cleared_deferral_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     approval: &PendingApproval,
 ) -> DbResult<Option<ClearedDeferral>> {
     let mut rows = conn
@@ -620,7 +620,7 @@ pub mod testing {
     /// Project `prj`, issue 4 on execution 1 with a planner job (stored
     /// `running`, as 4527's was while its plan waited).
     pub async fn approvals_fixture(name: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p','default','P','prj','/tmp/p',1,1);

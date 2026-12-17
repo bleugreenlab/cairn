@@ -110,11 +110,11 @@ mod tests {
     use super::*;
     use cairn_common::executor_protocol::{RelayAuthorization, ResidencyHolder};
     use cairn_common::wire_vocabulary::ResidentRelayId;
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::fleet::resident_relay::{RegisteredAuthority, ResidentRelayCall};
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     const TICKET: &str = "cairn://dev/launch-ticket";

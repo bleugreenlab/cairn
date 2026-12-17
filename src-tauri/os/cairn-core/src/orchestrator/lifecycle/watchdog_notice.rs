@@ -41,7 +41,7 @@ use crate::messages::delivery::{
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use crate::runs::watchdog_ledger::WatchdogIdentity;
-use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
 const NODE_KEY_PREFIX: &str = "watchdog-gave-up:node:";
 const FILER_KEY_PREFIX: &str = "watchdog-gave-up:filer:";
@@ -137,7 +137,7 @@ fn filer_message(node_uri: &str, status: &str, node_sentence: &str) -> String {
 }
 
 async fn latest_run_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<Option<String>> {
-    crate::storage::query_opt_text_conn(
+    cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
         params![job_id],
@@ -225,7 +225,7 @@ async fn gave_up_turn(
             Some(None) => {}
         }
     }
-    let Some(job_id) = crate::storage::query_opt_text_conn(
+    let Some(job_id) = cairn_core_base::storage::query_opt_text_conn(
         conn,
         "SELECT job_id FROM runs WHERE id = ?1",
         params![identity.run_id.as_str()],
@@ -404,10 +404,10 @@ async fn deliver_owed_filer_notices_conn(
         let Some(filer_run) = latest_run_conn(conn, &filer).await? else {
             continue;
         };
-        let node_uri = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id)
+        let node_uri = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id)
             .await?
             .unwrap_or_else(|| job_id.clone());
-        let status = crate::storage::query_opt_text_conn(
+        let status = cairn_core_base::storage::query_opt_text_conn(
             conn,
             "SELECT status FROM jobs WHERE id = ?1",
             params![job_id.as_str()],
@@ -523,7 +523,7 @@ pub(super) fn tell_filer_after_settlement(
     settlement: Settlement,
 ) -> usize {
     let now = chrono::Utc::now().timestamp();
-    if let Err(error) = crate::storage::run_db_blocking({
+    if let Err(error) = cairn_core_base::storage::run_db_blocking({
         let db = db.clone();
         let identity = identity.clone();
         move || async move {
@@ -536,7 +536,7 @@ pub(super) fn tell_filer_after_settlement(
         return 0;
     }
     let run_id = identity.run_id.clone();
-    match crate::storage::run_db_blocking(move || async move {
+    match cairn_core_base::storage::run_db_blocking(move || async move {
         db.write(|conn| {
             let run_id = run_id.clone();
             Box::pin(async move {

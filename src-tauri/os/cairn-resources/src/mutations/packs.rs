@@ -16,8 +16,8 @@ use std::path::{Path, PathBuf};
 use cairn_core::config::pack::{self, PackItem, PackItemKind};
 use cairn_core::internal::library::{PackAuthority, OPERATOR_ONLY_PACK_ACT};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::{RealFileSystem, RealGitClient};
 use cairn_core::internal::workspace::bundle::{sync_one_pack, sync_resolved_pack, uninstall_pack};
+use cairn_core_base::services::{RealFileSystem, RealGitClient};
 
 fn commit_plugin_snapshot(
     stage: tempfile::TempDir,
@@ -97,13 +97,13 @@ impl PackMutationSnapshot {
         for (index, path) in paths.into_iter().enumerate() {
             let backup = temp.path().join(index.to_string());
             let saved = if path.is_dir() {
-                cairn_core::internal::services::guarded_copy_tree(&path, &backup)?;
+                cairn_core_base::services::guarded_copy_tree(&path, &backup)?;
                 Some((backup, true))
             } else if path.is_file() {
                 let parent = path
                     .parent()
                     .ok_or_else(|| format!("Snapshot path has no parent: {path:?}"))?;
-                cairn_core::internal::services::guarded_copy_file(parent, &path, &backup)?;
+                cairn_core_base::services::guarded_copy_file(parent, &path, &backup)?;
                 Some((backup, false))
             } else {
                 None
@@ -127,10 +127,10 @@ impl PackMutationSnapshot {
             }
             if let Some((backup, is_dir)) = saved {
                 if *is_dir {
-                    cairn_core::internal::services::guarded_copy_tree(backup, path)?;
+                    cairn_core_base::services::guarded_copy_tree(backup, path)?;
                 } else {
                     let parent = backup.parent().expect("temporary backup has a parent");
-                    cairn_core::internal::services::guarded_copy_file(parent, backup, path)?;
+                    cairn_core_base::services::guarded_copy_file(parent, backup, path)?;
                 }
             }
         }
@@ -152,7 +152,7 @@ fn stage_plugin_snapshot(
         .prefix(".plugin-snapshot-")
         .tempdir_in(&packs)
         .map_err(|e| e.to_string())?;
-    cairn_core::internal::services::guarded_copy_tree(&canonical, stage.path())?;
+    cairn_core_base::services::guarded_copy_tree(&canonical, stage.path())?;
 
     // Project the extension into the canonical flat source layout consumed by
     // the existing synchronizer. The original portable tree remains intact.
@@ -162,7 +162,7 @@ fn stage_plugin_snapshot(
             .join(pack::agent_plugin::CAIRN_EXTENSION)
             .join(dir);
         if source.is_dir() {
-            cairn_core::internal::services::guarded_copy_tree(&source, &stage.path().join(dir))?;
+            cairn_core_base::services::guarded_copy_tree(&source, &stage.path().join(dir))?;
         }
     }
     if !plugin.mcp_servers.is_empty() {
@@ -960,11 +960,11 @@ pub(super) fn dispatch_pack_action(
 mod tests {
     use super::*;
     use crate::packs::{pack_catalog, PackItemState, PackState};
-    use cairn_core::internal::db::DbState;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::services::EventEmitter;
-    use cairn_core::internal::storage::SearchIndex;
     use cairn_core::internal::workspace::bundle::sync_workspace_packs;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::services::EventEmitter;
+    use cairn_core_base::storage::SearchIndex;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -1056,7 +1056,7 @@ mod tests {
         write_resources(&resources);
         sync_workspace_packs(&RealGitClient, &RealFileSystem, &resources, &home, "1.0.0").unwrap();
 
-        let db = cairn_core::internal::storage::migrated_test_db("pack-mutations.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("pack-mutations.db").await;
         let index = SearchIndex::open_or_create(temp.path().join("index")).unwrap();
         let db_state = Arc::new(DbState::new(Arc::new(db), Arc::new(index)));
         let emitter = RecordingEmitter::default();

@@ -4,7 +4,7 @@
 
 pub use super::testing::*;
 use super::*;
-use crate::storage::DbError;
+use cairn_core_base::storage::DbError;
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
 /// Called after detached computation, before the install lock is taken.
@@ -40,7 +40,7 @@ pub(super) fn after_basis_assessment(store: &Path) {
 }
 macro_rules! harness_or_skip {
     ($name:literal) => {{
-        let Some(bin) = crate::jj::tests::jj_bin() else {
+        let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
             return;
         };
         $crate::orchestrator::base_advance::preparation::tests::harness(&bin, $name).await
@@ -50,7 +50,7 @@ macro_rules! harness_or_skip {
 pub(crate) use harness_or_skip;
 #[tokio::test]
 async fn the_claims_read_seeks_the_branchs_accepted_rows() {
-    let db = crate::storage::migrated_test_db("prep-claims-plan.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("prep-claims-plan.db").await;
     let plan = db
         .read(|conn| {
             Box::pin(async move {
@@ -182,9 +182,12 @@ pub(in crate::orchestrator::base_advance) const REFUSED_HEALED_TREE: &str =
     "b93db1c10000000000000000000000000000000f";
 pub(super) fn substituted_heal_refusal(
     store: &Path,
-    coordinate: &crate::jj::AdvanceCoordinate,
-    computed: Result<crate::jj::BranchAdvanceCandidate, crate::jj::AdvanceComputeError>,
-) -> Result<crate::jj::BranchAdvanceCandidate, crate::jj::AdvanceComputeError> {
+    coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+    computed: Result<
+        cairn_core_base::jj::BranchAdvanceCandidate,
+        cairn_core_base::jj::AdvanceComputeError,
+    >,
+) -> Result<cairn_core_base::jj::BranchAdvanceCandidate, cairn_core_base::jj::AdvanceComputeError> {
     let candidate = match computed {
         Ok(candidate)
             if candidate.head() != coordinate.head
@@ -194,8 +197,8 @@ pub(super) fn substituted_heal_refusal(
         }
         other => return other,
     };
-    let refusal = crate::jj::HealRefusal {
-        guard: crate::jj::HealGuard::TipTreeChanged,
+    let refusal = cairn_core_base::jj::HealRefusal {
+        guard: cairn_core_base::jj::HealGuard::TipTreeChanged,
         pre_heal_tip: candidate.head(),
         pre_heal_tree: candidate.tree().unwrap(),
         healed_tip: Some(REFUSED_HEALED_TIP.to_string()),
@@ -203,22 +206,23 @@ pub(super) fn substituted_heal_refusal(
         paths: vec!["shared.rs".to_string()],
     };
     // The three-way coordinates the engine's own refusal carries.
-    let bin = crate::jj::tests::jj_bin().expect("a heal refusal is substituted only under jj");
-    let fork = crate::jj::merge_bases(
-        &crate::jj::environment(&bin, store),
+    let bin =
+        cairn_core_base::jj::tests::jj_bin().expect("a heal refusal is substituted only under jj");
+    let fork = cairn_core_base::jj::merge_bases(
+        &cairn_core_base::jj::environment(&bin, store),
         store,
         &coordinate.head,
         &coordinate.base,
     )
     .ok()
     .and_then(|bases| bases.into_iter().next());
-    let mut diagnostic = crate::jj::ConflictDiagnostic::heal_refused(refusal);
+    let mut diagnostic = cairn_core_base::jj::ConflictDiagnostic::heal_refused(refusal);
     diagnostic.base = fork;
     diagnostic.ours = Some(coordinate.head.clone());
     diagnostic.theirs = Some(coordinate.base.clone());
-    Err(crate::jj::AdvanceComputeError::HealRefused(Box::new(
-        diagnostic,
-    )))
+    Err(cairn_core_base::jj::AdvanceComputeError::HealRefused(
+        Box::new(diagnostic),
+    ))
 }
 /// Two suites of one `cairn check run` prepare the same branch at once. The
 /// one that reaches the install while its sibling's preparation still holds
@@ -272,7 +276,7 @@ async fn a_check_waits_for_a_sibling_preparation_holding_the_branch() {
 #[serial_test::serial(jj)]
 async fn an_unmanaged_or_ambiguous_branch_is_refused_before_touching_the_store() {
     let h = harness_or_skip!("prep_unmanaged");
-    let op = crate::jj::operation_id(&h.jj, &h.store).unwrap();
+    let op = cairn_core_base::jj::operation_id(&h.jj, &h.store).unwrap();
     let refusal = prepare_branch(
         &h.orch,
         PreparationRequest::for_check("proj-1", "agent/nobody", None),
@@ -307,7 +311,10 @@ async fn an_unmanaged_or_ambiguous_branch_is_refused_before_touching_the_store()
         matches!(refusal, PreparationRefusal::RelationshipAmbiguous { .. }),
         "{refusal}"
     );
-    assert_eq!(crate::jj::operation_id(&h.jj, &h.store).unwrap(), op);
+    assert_eq!(
+        cairn_core_base::jj::operation_id(&h.jj, &h.store).unwrap(),
+        op
+    );
 }
 /// cairn/6114 item 6, by shape: no resolution-basis read runs inside an
 /// `under_guard` closure, and an owner's conflict assesses its inherited basis
@@ -580,7 +587,7 @@ macro_rules! conflict_episode_preparation {
         #[tokio::test(flavor = "multi_thread")]
         #[serial_test::serial(jj)]
         async fn $name() {
-            let Some(bin) = crate::jj::tests::jj_bin() else {
+            let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
                 return;
             };
             let h = harness(&bin, stringify!($name)).await;
@@ -1062,7 +1069,7 @@ async fn conflict_episode_without_a_pr_keeps_the_branch_stand_in() {
 #[serial_test::serial(jj)]
 async fn conflict_episode_notifies_status_transitions_not_repeated_polls() {
     use crate::orchestrator::conflict_wake as wake;
-    use crate::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
     let h = harness_or_skip!("episode_status_invalidation");
     let emitter = Arc::new(CapturingEmitter::new());
     let orch = Orchestrator::builder(
@@ -1317,7 +1324,7 @@ async fn held_check_notes(h: &Harness) -> Vec<String> {
 #[serial_test::serial(jj)]
 async fn a_check_requests_carry_computes_under_the_background_budget() {
     let mut h = harness_or_skip!("prep_check_request_budget");
-    h.orch.automatic_compute_budget = crate::jj::BACKGROUND_RECONCILE_BUDGET;
+    h.orch.automatic_compute_budget = cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET;
     h.commit(&h.branch_ws, BRANCH, "own.txt", "own\n");
     let base = h.advance_main("base.txt", "base\n");
     trace_replay(&h.store);
@@ -1331,7 +1338,7 @@ async fn a_check_requests_carry_computes_under_the_background_budget() {
         vec![Some(CHECK_REQUEST_COMPUTE_BUDGET)],
         "the detached computation had the background budget"
     );
-    assert!(CHECK_REQUEST_COMPUTE_BUDGET > crate::jj::BACKGROUND_RECONCILE_BUDGET);
+    assert!(CHECK_REQUEST_COMPUTE_BUDGET > cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET);
 
     // A plain check capture, the inline kind, keeps the automatic bound.
     h.advance_main("base2.txt", "base\n");
@@ -1339,7 +1346,7 @@ async fn a_check_requests_carry_computes_under_the_background_budget() {
     h.prepare(PreparationPurpose::Check).await.unwrap();
     assert_eq!(
         computed_allowances(&h),
-        vec![Some(crate::jj::BACKGROUND_RECONCILE_BUDGET)]
+        vec![Some(cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET)]
     );
 }
 
@@ -1707,10 +1714,10 @@ async fn a_base_that_moves_during_a_decline_is_prepared_again() {
             if std::mem::replace(&mut moved, true) {
                 return;
             }
-            let _ = crate::jj::update_stale(&jj, &main_ws);
+            let _ = cairn_core_base::jj::update_stale(&jj, &main_ws);
             std::fs::write(main_ws.join("shared.txt"), "original\nA\n").unwrap();
-            crate::jj::seal(&jj, &main_ws, "edit shared.txt", None).unwrap();
-            let tip = crate::jj::bookmark_commit(&jj, &store, MAIN_LINE).unwrap();
+            cairn_core_base::jj::seal(&jj, &main_ws, "edit shared.txt", None).unwrap();
+            let tip = cairn_core_base::jj::bookmark_commit(&jj, &store, MAIN_LINE).unwrap();
             jj.run(
                 &store,
                 &[

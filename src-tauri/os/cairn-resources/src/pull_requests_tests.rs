@@ -18,7 +18,7 @@ fn params(query: &str) -> Vec<QueryParam> {
 /// apart (2026-12-01 10:00Z onward) plus one in `other` that no read of
 /// `proj` may show.
 async fn fixture() -> LocalDb {
-    let db = cairn_core::internal::storage::migrated_test_db("pull-requests.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("pull-requests.db").await;
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)

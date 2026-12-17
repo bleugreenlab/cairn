@@ -5,8 +5,8 @@
 //! adds items after the current tail, and `patch` updates matched items by id.
 
 use crate::models::TodoItem;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_common::ids;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Render the stable assigned work together with the unfinished canonical todos.
@@ -453,7 +453,8 @@ mod tests {
 
     #[tokio::test]
     async fn standing_thread_has_no_todo_refresh_objective() {
-        let db = crate::storage::migrated_test_db("standing-thread-goal-objective.db").await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("standing-thread-goal-objective.db").await;
         let fixture = crate::test_support::seed_thread_session(&db).await;
         db.execute(
             "UPDATE jobs SET task_description = 'Tend the thread forever' WHERE id = ?1",

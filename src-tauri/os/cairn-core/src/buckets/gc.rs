@@ -35,7 +35,7 @@ use cairn_storage::backend::ContinuationToken;
 
 use super::{int, text, BucketBlobStore, LEASE_GRACE_MS};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
 /// Set to `off`, `0`, `false` or `no` to stop bucket GC without a rebuild.
 pub const GC_ENV: &str = "CAIRN_BUCKET_GC";
@@ -127,7 +127,7 @@ pub fn spawn(orch: &Orchestrator) {
         log::warn!("bucket gc: off ({GC_ENV}={setting:?}); nothing is collected");
         return;
     }
-    let Some(store) = orch.db.bucket_store().cloned() else {
+    let Some(store) = orch.bucket_store.clone() else {
         return;
     };
     log::info!("bucket gc: on ({GC_ENV}={setting:?}), every {PASS_INTERVAL:?}");

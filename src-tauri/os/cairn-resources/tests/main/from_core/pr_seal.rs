@@ -1,8 +1,8 @@
 //! Moved from cairn-core `pr_data/actions/seal_tests.rs`.
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::MockHttpClient;
-use cairn_core::internal::services::HttpMethod;
+use cairn_core_base::services::testing::MockHttpClient;
+use cairn_core_base::services::HttpMethod;
 use cairn_db::turso::params;
 use cairn_pr::actions::create_pr::prose_edit_seam;
 use cairn_pr::actions::resolution::POST_MERGE_DRAFT_CHAIN;
@@ -366,7 +366,7 @@ async fn an_answer_that_says_open_publishes_the_held_version_once() {
     let orch = fixture.orch(&github(vec![Pull::open()], &[]));
     // The branch is published before the prose; this repository has no
     // origin, so publishing it only needs the project's store to exist.
-    std::fs::create_dir_all(cairn_core::internal::jj::project_store_dir(
+    std::fs::create_dir_all(cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         fixture.repo.path(),
     ))
@@ -470,7 +470,7 @@ async fn a_tls_or_proxy_failure_is_not_an_outage() {
         fixture.version(1, "Merged title", "Merged body", 1).await;
         let github = GitHub(Arc::new(MockHttpClient::new().fail_to(
             "api.github.com",
-            cairn_core::internal::services::TransportKind::Other,
+            cairn_core_base::services::TransportKind::Other,
             detail,
         )));
         let error = write_body(&fixture.orch(&github), "Final state")
@@ -497,7 +497,7 @@ async fn two_settlement_passes_together_publish_once() {
         .await
         .unwrap();
     let orch = fixture.orch(&github(vec![Pull::open()], &[]));
-    std::fs::create_dir_all(cairn_core::internal::jj::project_store_dir(
+    std::fs::create_dir_all(cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         fixture.repo.path(),
     ))
@@ -566,7 +566,7 @@ async fn a_reclaimed_claimant_is_fenced_out_of_every_write() {
         .await
         .unwrap();
     let orch = fixture.orch(&github(vec![Pull::open()], &[]));
-    std::fs::create_dir_all(cairn_core::internal::jj::project_store_dir(
+    std::fs::create_dir_all(cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         fixture.repo.path(),
     ))

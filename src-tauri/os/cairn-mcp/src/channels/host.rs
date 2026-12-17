@@ -134,12 +134,12 @@ impl SessionContinuity {
 }
 
 pub async fn ensure_discord_thread_surface(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     guild_id: u64,
     project_id: &str,
     thread_name: &str,
 ) -> Result<(), String> {
-    let project = cairn_core::projects::crud::get_db(db, project_id)
+    let project = cairn_core_base::projects::crud::get_db(db, project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Project not found after thread creation: {project_id}"))?;

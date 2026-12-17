@@ -1,11 +1,11 @@
 use super::write_check_stack_headroom::{commit, passed_batch};
 use super::*;
-use crate::db::DbState;
-use crate::jj::tests::{git, init_project, jj_bin};
-use crate::services::testing::TestServicesBuilder;
 use crate::stack_headroom::within_budget;
-use crate::storage::{RowExt, SearchIndex};
 use cairn_common::executor_protocol::ExecutorMessage;
+use cairn_core_base::db::DbState;
+use cairn_core_base::jj::tests::{git, init_project, jj_bin};
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{RowExt, SearchIndex};
 use tokio::sync::{mpsc, oneshot};
 
 const FOREIGN: &str = "agent/foreign";
@@ -34,11 +34,11 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
 
     within_budget("queued manual check capture", move || async move {
         let config_dir = home.path().to_path_buf();
-        let jj = crate::jj::environment(&bin, &config_dir);
+        let jj = cairn_core_base::jj::environment(&bin, &config_dir);
         let store = {
             let (jj, config_dir, repo) = (jj.clone(), config_dir.clone(), repo.clone());
             tokio::task::spawn_blocking(move || {
-                crate::jj::coordinate_repository(&jj, &config_dir, &repo)
+                cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &repo)
             })
             .await
             .unwrap()
@@ -178,7 +178,7 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
             .await
             .unwrap();
         assert_ne!(captured, foreign_before, "the capture prepared the branch");
-        let captured_tree = crate::jj::logical_tree_hash(&jj, &repo, &captured).unwrap();
+        let captured_tree = cairn_core_base::jj::logical_tree_hash(&jj, &repo, &captured).unwrap();
 
         // While it is queued: the base advances with a new contract and a
         // new file, and the branch name moves off the captured head.
@@ -191,7 +191,7 @@ fn a_queued_manual_check_stays_on_its_capture_while_branch_base_and_contract_mov
             ],
             "base moves while the check is queued",
         );
-        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
         jj.run(
             &store,
             &[

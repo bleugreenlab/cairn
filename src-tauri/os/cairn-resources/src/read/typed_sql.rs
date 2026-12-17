@@ -13,7 +13,7 @@ use cairn_core::internal::resource_support::sql_values::{
     maintenance_interruption, maintenance_retry_note, read_sql_rows_window, TypedSqlError,
     TypedSqlErrorKind, TypedSqlRead, TypedSqlRows,
 };
-use cairn_core::internal::storage::DbError;
+use cairn_core_base::storage::DbError;
 use cairn_uri::CairnResource;
 
 const DATABASE_TARGETS: &str =

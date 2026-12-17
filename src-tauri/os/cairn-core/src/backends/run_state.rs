@@ -1,6 +1,6 @@
 use crate::models::RunStatus;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 pub use cairn_session::backends::run_state::*;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use std::sync::Arc;
 /// transcript entangled with it — lives wholly in that team's synced replica,
 /// so the backend's stream/event/run-state writes must target THAT database,
 /// not the private one, or the `message_streams → runs` foreign key fails. This
-/// is the expensive async scan ([`crate::execution::routing::owning_db_for_run`]
+/// is the expensive async scan ([`cairn_core_base::routing::owning_db_for_run`]
 /// probes every open DB); callers resolve it once here and thread the returned
 /// handle through the reader/streaming hot path rather than re-resolving per
 /// event. Fail-closed: a team run whose replica is not open errors rather than
@@ -24,7 +24,7 @@ pub(in crate::backends) fn resolve_run_db(
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     run_backend_db(backend_name, async move {
-        crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+        cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
             .await
             .map_err(|e| e.to_string())
     })

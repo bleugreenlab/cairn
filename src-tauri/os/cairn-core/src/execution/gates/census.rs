@@ -30,7 +30,7 @@ use crate::models::{
     ReleaseOverride,
 };
 use crate::routes::{FactRegistry, TriggerClause};
-use crate::storage::{DbResult, RowExt};
+use cairn_core_base::storage::{DbResult, RowExt};
 use cairn_db::stored_status::executions::{GateReason, Withdrawal};
 use cairn_workflow::gates::store::list_gates_for_executions_conn;
 
@@ -356,7 +356,7 @@ fn census_rows<'a, C: cairn_db::storage::QueryConn + ?Sized>(
 
 /// Render `rows` against their gates, keeping only those with a census.
 async fn render_rows(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     rows: Vec<CensusRow>,
 ) -> DbResult<Vec<(CensusRow, ExecutionGateCensus)>> {
     let ids: Vec<String> = rows.iter().map(|row| row.id.clone()).collect();
@@ -391,7 +391,7 @@ pub(super) fn executions_census_sql(n: usize) -> String {
 /// started executions with job holds. Three queries per [`IN_LIST_CHUNK`]
 /// executions, plus a batched launch-hold projection.
 pub async fn census_for_executions_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     execution_ids: &[String],
 ) -> DbResult<HashMap<String, ExecutionGateCensus>> {
     let mut out = HashMap::new();
@@ -451,7 +451,7 @@ fn open_project_standing_sql() -> String {
 
 #[track_caller]
 fn standing_rows<'a>(
-    conn: &'a crate::storage::TrackedConnection,
+    conn: &'a cairn_core_base::storage::TrackedConnection,
     sql: &'a str,
     bound: Vec<SqlValue>,
 ) -> impl std::future::Future<Output = DbResult<Vec<CensusRow>>> + Send + 'a {
@@ -526,7 +526,7 @@ fn stored_wont_start_reason(reason: &GateReason, issue: Option<(&str, i64)>) -> 
 /// derives `held` for both kinds (see `cairn_workflow::transitions::outcome`),
 /// and only the shared predicate tells them apart.
 async fn gated_unreleased_rows(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     rows: Vec<CensusRow>,
 ) -> DbResult<Vec<(String, HeldExecution)>> {
     Ok(render_rows(conn, rows)
@@ -577,7 +577,7 @@ fn group(grouped: &mut HashMap<String, IssueGatedExecutions>, gated: Vec<(String
 /// Every gated, unreleased execution on each of `issue_ids`, grouped by issue
 /// and split into waiting and won't-start.
 pub async fn gated_executions_for_issues_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     issue_ids: &[String],
 ) -> DbResult<HashMap<String, IssueGatedExecutions>> {
     let mut grouped = HashMap::<String, IssueGatedExecutions>::new();
@@ -594,7 +594,7 @@ pub async fn gated_executions_for_issues_conn(
 /// issue: the issue list's census, one statement for the rows and one for
 /// their gates however many issues the project has.
 pub async fn gated_executions_for_project_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
 ) -> DbResult<HashMap<String, IssueGatedExecutions>> {
     let rows = standing_rows(
@@ -623,7 +623,7 @@ pub struct ProjectHeldExecution {
 /// closed issue's are left out: the issue's own resolution already ended that
 /// work, and the issue's own surfaces say so.
 pub async fn held_executions_for_project_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
 ) -> DbResult<Vec<ProjectHeldExecution>> {
     let rows = standing_rows(
@@ -692,7 +692,7 @@ pub(crate) mod oracle {
     /// The derived census of every gated, unreleased execution on
     /// `issue_ids`, grouped by issue exactly as the stored read groups it.
     pub(crate) async fn gated_executions_for_issues_conn(
-        conn: &crate::storage::TrackedConnection,
+        conn: &cairn_core_base::storage::TrackedConnection,
         issue_ids: &[String],
     ) -> DbResult<HashMap<String, IssueGatedExecutions>> {
         let mut grouped = HashMap::<String, IssueGatedExecutions>::new();
@@ -710,7 +710,7 @@ pub(crate) mod oracle {
 pub mod test_support {
     use cairn_workflow::gates::store::{insert_gates_conn, record_outcome_conn};
 
-    use crate::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     /// Renders as `check rust-tests passed on cairn://p/cairn/4724`.
     pub const CHECK_GATE: &str = r#"{"fact":"check_verdict","check":"rust-tests","issue":"cairn://p/cairn/4724","verdict":"passed"}"#;
@@ -767,10 +767,10 @@ pub mod test_support {
 mod tests {
     use super::test_support::hold_execution;
     use super::*;
-    use crate::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     async fn issue_with_two_executions() -> LocalDb {
-        let db = crate::storage::migrated_test_db("gate-census.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("gate-census.db").await;
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES('p', 'default', 'P', 'cairn', '/tmp/p', 1, 1);
@@ -847,7 +847,7 @@ mod tests {
     /// issue and project statements are driven from, over a covering index.
     #[tokio::test]
     async fn census_statements_never_scan() {
-        let db = crate::storage::migrated_test_db("gate-census-plan.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("gate-census-plan.db").await;
         for (label, sql, bound) in [("executions", executions_census_sql(3), 3)] {
             let plan = query_plan(&db, sql, bound).await;
             for alias in ["e", "successor"] {
@@ -884,7 +884,7 @@ mod tests {
     /// each issue and project one primary-key probe.
     #[tokio::test]
     async fn stored_standing_statements_read_only_the_partial_index() {
-        let db = crate::storage::migrated_test_db("gate-standing-plan.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("gate-standing-plan.db").await;
         for (label, sql, bound) in [
             ("project", project_standing_sql(), 1),
             ("issues", issues_standing_sql(3), 3),

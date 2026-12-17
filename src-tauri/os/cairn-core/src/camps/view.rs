@@ -17,7 +17,7 @@ use cairn_uri::{build_project_camp_uri, build_thread_uri};
 use serde::Serialize;
 
 use crate::models::{Camp, CampKind, CampMember, CampStatus, CampSubject, Post};
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// How many notices a camp view carries, newest first.
 pub const NOTICE_LIMIT: usize = 50;
@@ -164,7 +164,7 @@ impl Names {
         // caller without it gets summaries with no posts rather than a guess.
         let (aliases, posts, last_posts, unread) = match local {
             Some(local) => (
-                crate::identity::display::principal_aliases(local).await,
+                cairn_core_base::identity::display::principal_aliases(local).await,
                 local
                     .camp_post_stats(project_id)
                     .await

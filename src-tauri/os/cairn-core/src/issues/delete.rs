@@ -3,7 +3,7 @@
 
 use crate::issues::{crud, relations};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Collect the run ids belonging to an issue so their live sessions can be
@@ -42,7 +42,7 @@ pub async fn delete_issue(orch: &Orchestrator, issue_id: &str) -> Result<(), Str
     // a local project, the team replica for a team project. The URI lookup and
     // the row delete must target that DB; the run-kill + worktree teardown below
     // stay private (runs/jobs are job-keyed execution infra — CAIRN-2182).
-    let owning_db = crud::owning_db_for_issue(&orch.db, issue_id)
+    let owning_db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|e| e.to_string())?;
 

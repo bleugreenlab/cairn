@@ -19,7 +19,7 @@ use cairn_uri::{parse_uri, CairnResource};
 use uuid::Uuid;
 
 use super::{ledger, render_text_floor, ConversationAddress, OutboundAsk};
-use crate::storage::{FactRow, LocalDb, RowExt};
+use cairn_core_base::storage::{FactRow, LocalDb, RowExt};
 
 /// Whether the recipient sent agent text to the event's originating conversation
 /// during the observation window. Route-authored sends do not name a thread.

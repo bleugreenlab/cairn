@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 
 use cairn_common::deliberate_exits::{DeliberateExit, DeliberateExitKind};
 
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// Rows older than this are pruned.
 pub const RETENTION_MS: u64 = 14 * 24 * 60 * 60 * 1_000;
@@ -389,8 +389,9 @@ async fn store_reach_history(
                 .await?;
             }
             for (id, history) in snapshot {
-                let encoded = serde_json::to_string(&history)
-                    .map_err(|error| crate::storage::DbError::internal(error.to_string()))?;
+                let encoded = serde_json::to_string(&history).map_err(|error| {
+                    cairn_core_base::storage::DbError::internal(error.to_string())
+                })?;
                 conn.execute(
                     "INSERT INTO executor_reach_history(executor_id, history_json) VALUES (?1, ?2)
                      ON CONFLICT(executor_id) DO UPDATE SET history_json = excluded.history_json",
@@ -410,7 +411,7 @@ async fn load_reach_history(db: &LocalDb) -> DbResult<Vec<(String, ReachHistory)
         (),
         |row| {
             let history = serde_json::from_str(&row.text(1)?)
-                .map_err(|error| crate::storage::DbError::internal(error.to_string()))?;
+                .map_err(|error| cairn_core_base::storage::DbError::internal(error.to_string()))?;
             Ok((row.text(0)?, history))
         },
     )
@@ -1170,7 +1171,7 @@ async fn database_write_restart_recovery(
         return Ok(None);
     }
     let detail: Value = serde_json::from_str(&detail)
-        .map_err(|error| crate::storage::DbError::internal(error.to_string()))?;
+        .map_err(|error| cairn_core_base::storage::DbError::internal(error.to_string()))?;
     let stalled_at_ms = stalled_at_ms.max(0) as u64;
     let ended_by = deliberate_exits
         .iter()
@@ -1613,7 +1614,7 @@ mod tests {
     }
 
     fn test_db(runtime: &tokio::runtime::Runtime, name: &str) -> Arc<LocalDb> {
-        Arc::new(runtime.block_on(crate::storage::migrated_test_db(name)))
+        Arc::new(runtime.block_on(cairn_core_base::storage::migrated_test_db(name)))
     }
 
     /// `(kind, executor_id, generation, detail)` in the order rows were stored.

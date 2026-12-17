@@ -21,7 +21,7 @@ use std::sync::{Arc, Mutex};
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use cairn_mcp::dispatch::dispatch_tool;
 
@@ -307,9 +307,9 @@ async fn a_request_without_a_run_id_is_not_fenced() {
 /// (its units and its direction) rather than a fixture's chosen constants.
 mod production_defaults {
     use super::*;
-    use cairn_core::internal::db::DbState;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     /// A host built the way the runner's runtime builds it: no `boot_at`
     /// override, so ownership is judged against this call's wall clock.

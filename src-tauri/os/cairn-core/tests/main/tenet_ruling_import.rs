@@ -1,8 +1,7 @@
 use crate::common;
 use crate::tenet_ruling_import_fixtures::*;
-use cairn_core::internal::db::DbState;
-use cairn_core::internal::storage::{RowExt, SearchIndex};
-use cairn_core::threads::db_store;
+use cairn_core_base::db::DbState;
+use cairn_core_base::storage::{RowExt, SearchIndex};
 use serde_json::json;
 use std::sync::Arc;
 /// A failed boot import leaves no trace, and the boot goes on: the intent
@@ -37,8 +36,8 @@ async fn the_intent_import_after_a_failed_ruling_import_does_not_hide_arc_ruling
     .await
     .unwrap();
     let path = temp.path().join("threads").join("retry-f.db");
-    db_store::use_test_path("retry-f", path.clone());
-    let staged = db_store::stage_store_for_test(&path, "0001").await;
+    cairn_core_base::threads::store::use_test_path("retry-f", path.clone());
+    let staged = cairn_core_base::threads::store::stage_store_for_test(&path, "0001").await;
     ruling_row(&staged, "table-only", "Only in the table", "accepted", 10).await;
     drop(staged);
 
@@ -47,7 +46,9 @@ async fn the_intent_import_after_a_failed_ruling_import_does_not_hide_arc_ruling
     cairn_core::threads::intent_import::import_database(&db, &mut intents).await;
     assert!(intents.errors.is_empty(), "{:?}", intents.errors);
     assert_eq!((intents.intents, intents.questions), (1, 1));
-    let store = db_store::open("retry-f").await.unwrap();
+    let store = cairn_core_base::threads::store::open("retry-f")
+        .await
+        .unwrap();
     assert_eq!(
         count(
             &store,
@@ -89,12 +90,12 @@ async fn an_unimported_store_keeps_its_rulings_and_stays_at_0001() {
     let temp = tempfile::tempdir().unwrap();
     let id = "imp-unimported";
     let path = temp.path().join("unimported.db");
-    db_store::use_test_path(id, path.clone());
-    let staged = db_store::stage_store_for_test(&path, "0001").await;
+    cairn_core_base::threads::store::use_test_path(id, path.clone());
+    let staged = cairn_core_base::threads::store::stage_store_for_test(&path, "0001").await;
     ruling_row(&staged, "kept", "Kept ruling", "accepted", 5).await;
     drop(staged);
 
-    let store = db_store::open(id).await.unwrap();
+    let store = cairn_core_base::threads::store::open(id).await.unwrap();
     assert_eq!(
         count(
             &store,

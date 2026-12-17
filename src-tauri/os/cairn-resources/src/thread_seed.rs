@@ -43,10 +43,10 @@ use cairn_tokenize::Family;
 use std::collections::{HashMap, HashSet};
 
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
-use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
 use cairn_core::tenets::{TenetOrigin, TenetStatus, TenetView};
 use cairn_core::threads::compaction::{self, ChildMark, EntrySource, RecordSections, TocEntry};
 use cairn_core::threads::record::{HeadlineRow, Intent, JournalRow, ThreadRecord};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 use super::common::{job_status_icon, read_resource};
 use super::transcript::DigestCoordinate;
@@ -1419,7 +1419,7 @@ async fn thread_store_census(thread_id: Option<String>, now: i64) -> String {
     let Some(thread_id) = thread_id else {
         return String::new();
     };
-    let Some(census) = cairn_core::threads::db_store::census(&thread_id).await else {
+    let Some(census) = cairn_core_base::threads::store::census(&thread_id).await else {
         return String::new();
     };
     render_thread_store_census(&census, now)
@@ -1540,7 +1540,7 @@ async fn job_thread_id(
 }
 
 fn render_thread_store_census(
-    census: &cairn_core::threads::db_store::ThreadDbCensus,
+    census: &cairn_core_base::threads::store::ThreadDbCensus,
     now: i64,
 ) -> String {
     const MAX_TABLES: usize = 8;
@@ -2817,7 +2817,7 @@ async fn node_coordinates(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> Option<NodeCoordinates> {
-    let base_uri = cairn_core::jobs::queries::home_uri_for_job_conn(conn, job_id)
+    let base_uri = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id)
         .await
         .ok()
         .flatten()?;
@@ -3136,9 +3136,9 @@ const CHILD_ACTIVITY_HOT_SQL: &str = concat!(
 /// The child activity statement this database can run: a team replica has no
 /// history catalog, and [`archived_run_sql`] is constant false exactly there.
 ///
-/// [`archived_run_sql`]: cairn_core::internal::storage::events::history::archived_run_sql
+/// [`archived_run_sql`]: cairn_core_base::storage::events::history::archived_run_sql
 fn child_activity_sql(db: &LocalDb) -> &'static str {
-    if cairn_core::internal::storage::events::history::archived_run_sql(db, "r.id") == "0" {
+    if cairn_core_base::storage::events::history::archived_run_sql(db, "r.id") == "0" {
         CHILD_ACTIVITY_HOT_SQL
     } else {
         CHILD_ACTIVITY_SQL
@@ -4196,7 +4196,7 @@ async fn artifact_names(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::storage::migrated_test_db;
+    use cairn_core_base::storage::migrated_test_db;
 
     const THREAD_JOB: &str = "job-thread";
     const DONE_CHILD: &str = "cairn://p/prj/20";
@@ -4342,7 +4342,7 @@ mod tests {
             .collect::<Vec<_>>();
         tables[0].0 = "hostile\nname\rwith\tcontrols".to_string();
         let rendered = render_thread_store_census(
-            &cairn_core::threads::db_store::ThreadDbCensus {
+            &cairn_core_base::threads::store::ThreadDbCensus {
                 tables,
                 bytes: 0,
                 last_write: None,
@@ -4643,7 +4643,7 @@ mod tests {
     #[tokio::test]
     async fn a_stored_headline_five_hours_from_expiry_says_so_and_a_retired_one_is_gone() {
         let dir = tempfile::tempdir().unwrap();
-        let store = cairn_core::threads::db_store::open_path(dir.path().join("headlines.db"))
+        let store = cairn_core_base::threads::store::open_path(dir.path().join("headlines.db"))
             .await
             .unwrap();
         store
@@ -4717,12 +4717,12 @@ mod tests {
         let thread_id = format!("seed-{}", uuid::Uuid::new_v4());
         // Redirects are keyed by thread id. Each fixture owns an id and path
         // that no parallel fixture can re-point or write into.
-        cairn_core::threads::db_store::use_test_path(
+        cairn_core_base::threads::store::use_test_path(
             &thread_id,
             tempfile::tempdir().unwrap().keep().join("thread.db"),
         );
         // A thread mints its store at creation, before composing its seed.
-        cairn_core::threads::db_store::open(&thread_id)
+        cairn_core_base::threads::store::open(&thread_id)
             .await
             .unwrap();
         db.execute_script(format!(
@@ -4870,7 +4870,7 @@ mod tests {
 
     /// Patch the fixture thread's intent row, as `cairn:~/db/intent/1` does.
     async fn write_intent(thread_id: &str, intent: &str) {
-        cairn_core::threads::db_store::open(thread_id)
+        cairn_core_base::threads::store::open(thread_id)
             .await
             .unwrap()
             .execute(
@@ -4883,7 +4883,7 @@ mod tests {
 
     /// Append one row to the fixture thread's journal.
     async fn append_journal(thread_id: &str, kind: &str, note: &str) {
-        cairn_core::threads::db_store::open(thread_id)
+        cairn_core_base::threads::store::open(thread_id)
             .await
             .unwrap()
             .execute(
@@ -5154,10 +5154,10 @@ mod tests {
     /// attention push and no new turn or run (no re-prompt).
     #[tokio::test]
     async fn a_missing_output_block_sends_nothing_now_or_a_month_later() {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
         let db = Arc::new(
@@ -6292,14 +6292,14 @@ mod tests {
     #[tokio::test]
     async fn delivered_placement_is_not_republished_across_boots_or_unrelated_notes() {
         use cairn_attention::push::{self, Boundary, PushReceipt, Wake};
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::execution::placement::{passive, projection::Owner};
         use cairn_core::internal::execution::queue;
         use cairn_core::internal::orchestrator::{
             attention_delivery, Orchestrator, OrchestratorBuilder,
         };
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
         let fixture = thread_fixture("thread-seed-placement-once.db").await;
@@ -7146,7 +7146,7 @@ mod tests {
     ];
 
     async fn census_plan(db: &LocalDb, sql: &str) -> Vec<String> {
-        cairn_core::internal::storage::query_plan(
+        cairn_core_base::storage::query_plan(
             db,
             sql,
             vec![cairn_db::turso::Value::Text("x".into())],
@@ -7198,7 +7198,7 @@ mod tests {
         assert!(
             !activity
                 .iter()
-                .any(|step| cairn_core::internal::storage::plan_has_sort(step)),
+                .any(|step| cairn_core_base::storage::plan_has_sort(step)),
             "activity: ordering down to the newest event needs no sort: {activity:#?}"
         );
         let nodes = census_plan(&db, CHILD_NODES_SQL).await;
@@ -7251,7 +7251,7 @@ mod tests {
     /// unchanged.
     #[tokio::test]
     async fn an_archived_child_run_keeps_its_activity_time() {
-        use cairn_core::internal::storage::history_pack::testing::{
+        use cairn_core_base::storage::history_pack::testing::{
             archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
         };
 

@@ -78,7 +78,7 @@ use std::collections::HashSet;
 use crate::models::TurnEndReason;
 use crate::orchestrator::attention_push::delete_pending_by_id;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
@@ -702,7 +702,7 @@ pub(crate) async fn render_unresumed_push_body(
     recipient_job_id: &str,
     node_uri: &str,
 ) -> Option<String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, recipient_job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, recipient_job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp();
@@ -751,7 +751,7 @@ pub(crate) fn tell_cut_resume_given_up(
     now: i64,
 ) -> bool {
     let short = &job_id[..job_id.len().min(8)];
-    let shape = crate::storage::run_db_blocking({
+    let shape = cairn_core_base::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let job_id = job_id.to_string();
         let turn_id = turn_id.to_string();
@@ -815,7 +815,7 @@ pub(crate) fn tell_cut_resume_given_up(
             true
         }
         GivenUpShape::TopLevel => {
-            let reported = crate::storage::run_db_blocking({
+            let reported = cairn_core_base::storage::run_db_blocking({
                 let db = orch.db.local.clone();
                 let job_id = job_id.to_string();
                 let reason = format!(

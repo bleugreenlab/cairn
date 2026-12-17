@@ -87,15 +87,15 @@ mod artifact_present_tests {
         artifact_fact_for_test as artifact_fact, recompute_execution_jobs_conn, recompute_job,
         recompute_job_status_conn,
     };
-    use crate::db::DbState;
     use crate::models::{
         AgentNodeConfig, ConfirmPolicy, ExecutionSnapshot, JobStatus, NodePosition, RecipeFile,
         RecipeNode, RecipeNodeType, RecipeSnapshot, RecipeTrigger, SchemaConfig, TriggerContext,
         TriggerType,
     };
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{DbError, LocalDb, RowExt, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex};
     use std::collections::{HashMap, HashSet};
     use std::sync::Arc;
 
@@ -745,7 +745,7 @@ mod port_gate_tests {
         NodePosition, RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeSnapshot,
         RecipeTrigger, TriggerContext, TriggerType,
     };
-    use crate::storage::{DbError, LocalDb, RowExt};
+    use cairn_core_base::storage::{DbError, LocalDb, RowExt};
     use std::collections::HashMap;
 
     async fn test_db() -> LocalDb {
@@ -1108,13 +1108,13 @@ mod port_gate_tests {
 /// composition test in cairn-resources, which writes through the real MCP host.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod warm_provider_run_testing {
-    use crate::db::DbState;
     use crate::models::{
         ExecutionSnapshot, RecipeFile, RecipeNodeType, RecipeSnapshot, TriggerContext, TriggerType,
     };
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{DbError, LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{DbError, LocalDb, SearchIndex};
     use cairn_db::turso::params;
     use std::collections::HashMap;
     use std::sync::Arc;
@@ -1369,7 +1369,7 @@ mod warm_provider_run_tests {
     use super::warm_provider_run_testing::*;
     use super::{recompute_job, recompute_job_status_conn};
     use crate::models::JobStatus;
-    use crate::storage::{LocalDb, RowExt};
+    use cairn_core_base::storage::{LocalDb, RowExt};
 
     async fn derived(db: &LocalDb, job: &str) -> JobStatus {
         let job = job.to_string();
@@ -1533,10 +1533,10 @@ mod warm_provider_run_tests {
 mod resolution_edge_tests {
     use super::artifact_present_tests::long_running_snapshot_json;
     use super::recompute_execution_jobs;
-    use crate::db::DbState;
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{DbError, LocalDb, RowExt, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex};
     use cairn_db::turso::params;
     use std::path::Path;
     use std::sync::Arc;
@@ -1725,7 +1725,7 @@ mod resolution_edge_tests {
 mod terminal_issue_tests {
     use super::{recompute_execution_jobs_conn, recompute_job_status_conn};
     use crate::models::JobStatus;
-    use crate::storage::{DbError, LocalDb};
+    use cairn_core_base::storage::{DbError, LocalDb};
     use cairn_db::turso::params;
     use cairn_workflow::advancement::ChangeCause;
     use std::collections::HashSet;
@@ -1838,7 +1838,7 @@ mod terminal_issue_tests {
 
     #[tokio::test]
     async fn sweep_on_a_merged_issue_settles_every_job_quietly() {
-        let db = crate::storage::migrated_test_db("terminal-sweep.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("terminal-sweep.db").await;
         seed(&db, "merged").await;
 
         // A launch claim on the builder must not hold it Running: nothing on a
@@ -1900,7 +1900,7 @@ mod terminal_issue_tests {
 
     #[tokio::test]
     async fn sweep_on_an_active_issue_keeps_the_ordinary_rule() {
-        let db = crate::storage::migrated_test_db("terminal-sweep-active.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("terminal-sweep-active.db").await;
         seed(&db, "active").await;
 
         let outcome = db
@@ -1928,7 +1928,7 @@ mod terminal_issue_tests {
 
     #[tokio::test]
     async fn single_job_derivation_settles_node_less_children_on_a_resolved_issue() {
-        let db = crate::storage::migrated_test_db("terminal-single.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("terminal-single.db").await;
         seed(&db, "merged").await;
         let derived = db
             .read(|conn| Box::pin(async move { recompute_job_status_conn(conn, "child").await }))

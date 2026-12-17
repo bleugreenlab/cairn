@@ -17,7 +17,7 @@ macro_rules! harness_or_skip {
             .await
     }};
 }
-use cairn_core::internal::storage::{DbError, RowExt};
+use cairn_core_base::storage::{DbError, RowExt};
 
 const TARGET: &str = "cairn://p/proj/1/1/builder/rebase";
 
@@ -160,7 +160,7 @@ async fn world(h: &Harness) -> World {
             &h.repo,
             &["for-each-ref", "--format=%(refname) %(objectname)"],
         ),
-        operation: cairn_core::internal::jj::operation_id(&h.jj, &h.store).unwrap(),
+        operation: cairn_core_base::jj::operation_id(&h.jj, &h.store).unwrap(),
         messages: h.messages().await,
         wakes: h.wakes().await,
     }

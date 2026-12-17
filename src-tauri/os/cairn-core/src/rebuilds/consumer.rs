@@ -46,8 +46,8 @@ use crate::operator_requests::registry::{
 use crate::operator_requests::{recover_claimed_request, AcceptedRequestContext};
 use crate::orchestrator::Orchestrator;
 use crate::runs::branch::CommitRefusal;
-use crate::storage::RowExt;
 use crate::updates::UpdateInstall;
+use cairn_core_base::storage::RowExt;
 
 pub(crate) const ACTOR_LABEL: &str = "computer.cairn.rebuild";
 /// The actor script, staged per attempt at `<rebuilds>/<id>/rebuild.js`. The
@@ -226,7 +226,7 @@ pub(crate) fn signing_identity_at(
     commit: &str,
 ) -> Result<String, String> {
     const TAURI_CONF: &str = "src-tauri/tauri.conf.json";
-    let bytes = crate::git::file_at_commit(
+    let bytes = cairn_core_base::git::file_at_commit(
         object_repository.to_path_buf(),
         commit.to_string(),
         TAURI_CONF,
@@ -1984,7 +1984,7 @@ fn intent(acceptance: &RequestAcceptance, authorization_event_id: &str) -> Launc
 
 /// The latest main-cadence verdict per check and platform, newest first.
 async fn latest_main_checks(orch: &Orchestrator, project_id: &str) -> Vec<CheckResult> {
-    let Ok(db) = crate::execution::routing::routing_db_for_id(&orch.db, project_id).await else {
+    let Ok(db) = cairn_core_base::routing::routing_db_for_id(&orch.db, project_id).await else {
         return vec![];
     };
     let since_ms = (now() - 14 * 86_400) * 1000;

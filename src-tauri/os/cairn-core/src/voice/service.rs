@@ -4,7 +4,7 @@ use super::{
     InstallEvent, ManagedComponent, ModelPurpose, ProtocolCommand, ProtocolEvent, Transcript,
     VoiceError, VoiceEvent, VoiceFailure, VoiceModel, VoiceProcess, VoiceResult, VoiceStatus,
 };
-use crate::services::EventEmitter;
+use cairn_core_base::services::EventEmitter;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -1165,7 +1165,7 @@ fn forward_protocol_event(emitter: &dyn EventEmitter, event: ProtocolEvent) {
 mod tests {
     use super::super::catalog::TEST_TARGET;
     use super::*;
-    use crate::internal::services::testing::CapturingEmitter;
+    use cairn_core_base::services::testing::CapturingEmitter;
     use sha2::{Digest, Sha256};
     use std::os::unix::fs::PermissionsExt;
 

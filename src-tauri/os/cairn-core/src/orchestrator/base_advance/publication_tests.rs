@@ -3,10 +3,10 @@
 //! leaves behind.
 
 use super::*;
-use crate::db::DbState;
-use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::SearchIndex;
+use cairn_core_base::db::DbState;
+use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::SearchIndex;
 use std::path::PathBuf;
 
 const BRANCH: &str = "agent/proj-1-builder-1";
@@ -14,7 +14,7 @@ const BRANCH: &str = "agent/proj-1-builder-1";
 struct Fixture {
     db: Arc<LocalDb>,
     orch: Orchestrator,
-    jj: crate::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
     origin: PathBuf,
     workspace: PathBuf,
@@ -40,7 +40,7 @@ impl Fixture {
         );
         git(project.path(), &["push", "-q", "origin", "main"]);
 
-        let db = Arc::new(crate::storage::migrated_test_db(db_name).await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db(db_name).await);
         db.execute_script(format!(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
                VALUES ('proj-1', 'default', 'Project', 'proj', '{repo}', 'main', 1, 1);
@@ -60,11 +60,11 @@ impl Fixture {
 
         let root = home.path().to_path_buf();
         let orch = Self::orchestrator(&db, &root, bin.clone(), "search");
-        let jj = crate::jj::environment(&bin, &root);
-        let store = crate::jj::project_store_dir(&root, project.path());
-        crate::jj::ensure_project_store(&jj, &store, project.path()).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, &root);
+        let store = cairn_core_base::jj::project_store_dir(&root, project.path());
+        cairn_core_base::jj::ensure_project_store(&jj, &store, project.path()).unwrap();
         let workspace = workspaces.path().join("builder");
-        crate::jj::add_workspace(&jj, &store, &workspace, BRANCH, "main", None).unwrap();
+        cairn_core_base::jj::add_workspace(&jj, &store, &workspace, BRANCH, "main", None).unwrap();
         Some(Self {
             db,
             orch,
@@ -102,12 +102,12 @@ impl Fixture {
     }
 
     fn tip(&self) -> String {
-        crate::jj::bookmark_commit(&self.jj, &self.store, BRANCH).unwrap()
+        cairn_core_base::jj::bookmark_commit(&self.jj, &self.store, BRANCH).unwrap()
     }
 
     fn export_tip(&self) -> String {
         let tip = self.tip();
-        crate::jj::export_git_verified(
+        cairn_core_base::jj::export_git_verified(
             &self.jj,
             &self.store,
             true,
@@ -121,7 +121,8 @@ impl Fixture {
     /// Seal a new file onto the branch, exported.
     fn commit(&self, file: &str) -> String {
         std::fs::write(self.workspace.join(file), format!("{file}\n")).unwrap();
-        crate::jj::seal(&self.jj, &self.workspace, &format!("edit {file}"), None).unwrap();
+        cairn_core_base::jj::seal(&self.jj, &self.workspace, &format!("edit {file}"), None)
+            .unwrap();
         self.export_tip()
     }
 
@@ -157,7 +158,7 @@ macro_rules! fixture_or_skip {
 async fn an_owed_install_refuses_the_publication() {
     let f = fixture_or_skip!("publish-owed");
     let first = f.commit("first.rs");
-    let original = crate::jj::bookmark_commit(&f.jj, &f.store, "main").unwrap();
+    let original = cairn_core_base::jj::bookmark_commit(&f.jj, &f.store, "main").unwrap();
     // Reuse the publication fixture: a foreign default tip must not escape by
     // either demand preparation or an explicit replay before publication.
     let prepare = |explicit_replay| {

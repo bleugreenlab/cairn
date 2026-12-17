@@ -24,7 +24,7 @@ fn session_from_row(row: &cairn_db::turso::Row) -> DbResult<Session> {
 }
 
 pub async fn load_job_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<DbJob>> {
     let sql = format!("SELECT {JOB_COLUMNS} FROM jobs WHERE id = ?1");
@@ -54,7 +54,7 @@ pub async fn load_job(
 
 pub(super) async fn load_job_context(
     db: Arc<LocalDb>,
-    dbs: std::sync::Arc<crate::db::DbState>,
+    dbs: std::sync::Arc<cairn_core_base::db::DbState>,
     job_id: String,
 ) -> Result<(DbJob, String, Option<String>, Option<PathBuf>), String> {
     let (job, project_id, issue_id) = db
@@ -74,11 +74,11 @@ pub(super) async fn load_job_context(
 }
 
 pub(super) async fn load_project_repo_and_key(
-    dbs: std::sync::Arc<crate::db::DbState>,
+    dbs: std::sync::Arc<cairn_core_base::db::DbState>,
     project_id: String,
 ) -> Result<(String, String), String> {
     let (repo_path, key) =
-        crate::projects::crud::resolve_local_repo_path_and_key(&dbs, &project_id)
+        cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&dbs, &project_id)
             .await
             .map_err(|e| db_error("Project not found", DbError::internal(e.to_string())))?;
     let repo_path = repo_path.ok_or_else(|| {
@@ -88,10 +88,10 @@ pub(super) async fn load_project_repo_and_key(
 }
 
 pub(super) async fn load_project_path(
-    dbs: std::sync::Arc<crate::db::DbState>,
+    dbs: std::sync::Arc<cairn_core_base::db::DbState>,
     project_id: String,
 ) -> Result<Option<PathBuf>, String> {
-    crate::projects::crud::resolve_local_repo_path_and_key(&dbs, &project_id)
+    cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&dbs, &project_id)
         .await
         .map(|(path, _)| path.map(PathBuf::from))
         .map_err(|e| {
@@ -218,7 +218,7 @@ pub(super) async fn count_existing_branched_jobs(
 /// chases the chain to the durable root, so the rule is depth-proof for nested
 /// coordinators. Unresolvable bases stay NULL (never guessed).
 async fn resolve_pack_anchor_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job: &DbJob,
     base_commit: Option<&str>,
 ) -> DbResult<Option<String>> {
@@ -240,7 +240,7 @@ async fn resolve_pack_anchor_conn(
 /// The inherited anchor for an explicit parent job: its `pack_anchor`, else its
 /// `base_commit`.
 async fn parent_pack_anchor_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     parent_job_id: &str,
 ) -> DbResult<Option<String>> {
     let mut rows = conn
@@ -259,7 +259,7 @@ async fn parent_pack_anchor_conn(
 /// The inherited anchor for a child-issue execution, found by the parent's
 /// integration branch.
 async fn parent_pack_anchor_by_branch_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     branch: &str,
 ) -> DbResult<Option<String>> {
@@ -315,7 +315,7 @@ pub(super) async fn update_job_coordinate(
 }
 
 pub(super) async fn load_session_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     session_id: &str,
 ) -> DbResult<Option<Session>> {
     let sql = format!("SELECT {SESSION_COLUMNS} FROM sessions WHERE id = ?1");
@@ -342,9 +342,9 @@ pub(super) async fn load_session_optional(
 /// constant false exactly where it does not: a team replica, where nothing is
 /// ever archived.
 ///
-/// [`archived_run_sql`]: crate::storage::events::history::archived_run_sql
+/// [`archived_run_sql`]: cairn_core_base::storage::events::history::archived_run_sql
 fn has_history_catalog(db: &LocalDb) -> bool {
-    crate::storage::events::history::archived_run_sql(db, "r.id") != "0"
+    cairn_core_base::storage::events::history::archived_run_sql(db, "r.id") != "0"
 }
 
 /// The session's archived runs, newest event first: each run's newest event
@@ -361,7 +361,7 @@ const ARCHIVED_SESSION_RUNS_SQL: &str = "SELECT m.last_event_at, r.account_id FR
 /// it, or `None` when the database has no catalog or the session no archived
 /// run.
 async fn newest_archived_session_run(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     catalog: bool,
     session_id: &str,
 ) -> DbResult<Option<(i64, Option<String>)>> {
@@ -499,7 +499,7 @@ pub struct LastProviderRequest {
 }
 
 pub(super) async fn insert_session_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     session_id: &str,
     job_id: Option<&str>,
     chat_id: Option<&str>,
@@ -519,7 +519,7 @@ pub(super) async fn insert_session_conn(
 }
 
 async fn resolve_prepare_session_start_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job: &DbJob,
     session: &Session,
     job_backend: &str,
@@ -738,7 +738,7 @@ pub(super) async fn insert_run(db: Arc<LocalDb>, input: RunInsert) -> Result<i64
 
 /// The run row itself, for a caller already holding a write transaction.
 pub(super) async fn insert_run_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     input: &RunInsert,
 ) -> DbResult<()> {
     conn.execute(
@@ -1043,7 +1043,7 @@ pub(crate) async fn insert_child_with_agent_snapshot(
 #[cfg(test)]
 mod prepare_session_tests {
     use super::*;
-    use crate::storage::migrated_test_db;
+    use cairn_core_base::storage::migrated_test_db;
 
     #[tokio::test(flavor = "current_thread")]
     async fn prepare_session_backfills_current_session_id_for_sessionless_job() {
@@ -1098,7 +1098,7 @@ mod prepare_session_tests {
 #[cfg(test)]
 mod pack_anchor_tests {
     use super::*;
-    use crate::storage::migrated_test_db;
+    use cairn_core_base::storage::migrated_test_db;
 
     // Realistic 40-hex shas; the resolution logic only compares strings, but
     // matching the real shape keeps the fixtures honest.
@@ -1394,7 +1394,7 @@ mod pack_anchor_tests {
 mod load_run_tests {
     use super::*;
     use crate::models::RunStartMode;
-    use crate::storage::migrated_test_db;
+    use cairn_core_base::storage::migrated_test_db;
 
     /// Regression for CAIRN-2230: `load_run` builds `SELECT {RUN_COLUMNS} FROM
     /// runs` from the canonical run projection. Migration 0081 dropped
@@ -1458,10 +1458,10 @@ mod load_run_tests {
 mod child_agent_snapshot_tests {
     use super::*;
     use crate::authorization::fence::fence_policy_for_run;
-    use crate::db::DbState;
     use crate::models::{Fence, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{migrated_test_db, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{migrated_test_db, SearchIndex};
 
     const BRANCH: &str = "agent/p-1-builder-0";
 
@@ -1852,10 +1852,10 @@ mod child_agent_snapshot_tests {
 #[cfg(test)]
 mod archived_clock_tests {
     use super::*;
-    use crate::storage::history_pack::testing::{
+    use cairn_core_base::storage::history_pack::testing::{
         archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
     };
-    use crate::storage::migrated_test_db;
+    use cairn_core_base::storage::migrated_test_db;
 
     /// A resolved node can be resumed in its current session after its history
     /// is archived. Its idle clock must still measure from its last event, and
@@ -1928,7 +1928,7 @@ mod run_acquisition_tests {
 
     #[tokio::test]
     async fn a_run_and_its_resolved_owner_note_share_the_transaction() {
-        let db = crate::storage::migrated_test_db("run-acquisition-transaction").await;
+        let db = cairn_core_base::storage::migrated_test_db("run-acquisition-transaction").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)

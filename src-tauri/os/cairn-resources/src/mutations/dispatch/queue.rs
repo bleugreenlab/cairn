@@ -11,7 +11,7 @@ use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackR
 use cairn_core::internal::execution::queue;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 use cairn_uri::CairnResource;
 
 /// The thread asking for a queue act.
@@ -205,8 +205,7 @@ async fn resolve(
         Named::Issue { project, number } => (project, number, None),
     };
     let db = orch.db.for_project(&project).await;
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(&db, &project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, &project).await?;
     let executions = db
         .query_all(
             "SELECT e.id, e.seq FROM executions e JOIN issues i ON i.id = e.issue_id
@@ -608,8 +607,7 @@ async fn request_for(
     })?;
 
     let db = orch.db.for_project(project).await;
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
     let state = queue::read(orch).await?;
     let mut adjusted = None;
     if !matches!(act, Act::Unpin(_)) {
@@ -652,7 +650,7 @@ async fn request_for(
                         "SELECT q.execution_id, q.membership_id FROM run_queue q JOIN queue_position_locks l ON l.execution_id=q.execution_id AND l.membership_id=q.membership_id WHERE q.issue_id=?1",
                         [issue_id.as_str()]).await?;
                     let mut ids = Vec::<(String, String)>::new();
-                    while let Some(row) = rows.next().await? { ids.push((cairn_core::internal::storage::RowExt::text(&row, 0)?,cairn_core::internal::storage::RowExt::text(&row, 1)?)); }
+                    while let Some(row) = rows.next().await? { ids.push((cairn_core_base::storage::RowExt::text(&row, 0)?,cairn_core_base::storage::RowExt::text(&row, 1)?)); }
                     Ok(ids)
                 })
             }).await.map_err(|e| e.to_string())?;
@@ -877,10 +875,9 @@ pub(crate) async fn queue_authority(
                 // A thread can parent work in several projects. Direct moves
                 // share both the target project's identity and the thread.
                 let db = orch.db.for_project(&project).await;
-                let target_project =
-                    cairn_core::internal::callback::run_context::project_id_by_key(&db, &project)
-                        .await
-                        .ok()?;
+                let target_project = cairn_core_base::run_context::project_id_by_key(&db, &project)
+                    .await
+                    .ok()?;
                 if db
                     .query_text(
                         "SELECT project_id FROM issues WHERE id=?1",
@@ -952,7 +949,7 @@ pub(super) async fn dispatch(
         .await
         .map_err(|_| fail(NO_THREAD.into()))?;
     let db = orch.db.for_project(project).await;
-    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .map_err(fail)?;
     let actor = cairn_core::authorization::resolve_actor(orch, request)
@@ -1542,7 +1539,7 @@ mod runtime_tests {
             ("standing", true, AuthorityLifetimeKind::Standing),
         ] {
             let orch = crate::test_support::test_orchestrator(
-                cairn_core::internal::storage::migrated_test_db("queue-nonblocking.db").await,
+                cairn_core_base::storage::migrated_test_db("queue-nonblocking.db").await,
             );
             let db = &orch.db.local;
             seed_project(db).await;
@@ -2143,7 +2140,7 @@ mod runtime_tests {
         use cairn_mcp::handlers::write;
         for approve in [false, true] {
             let orch = crate::test_support::test_orchestrator(
-                cairn_core::internal::storage::migrated_test_db("queue-foreign-move.db").await,
+                cairn_core_base::storage::migrated_test_db("queue-foreign-move.db").await,
             );
             let db = &orch.db.local;
             seed_project(db).await;
@@ -2421,10 +2418,10 @@ mod runtime_tests {
     #[tokio::test]
     async fn the_filing_hint_needs_no_approval_and_a_move_past_it_asks_no_one() {
         let orch = crate::test_support::test_orchestrator(
-            cairn_core::internal::storage::migrated_test_db("queue-hint.db").await,
+            cairn_core_base::storage::migrated_test_db("queue-hint.db").await,
         );
         let db = &orch.db.local;
-        cairn_core::threads::db_store::use_test_path(
+        cairn_core_base::threads::store::use_test_path(
             "queue-hint-own",
             orch.config_dir.join("queue-hint-thread.db"),
         );
@@ -2570,11 +2567,11 @@ mod runtime_tests {
     /// operator.
     async fn seat_queue(name: &str) -> (Orchestrator, McpCallbackRequest) {
         let orch = crate::test_support::test_orchestrator(
-            cairn_core::internal::storage::migrated_test_db(&format!("{name}.db")).await,
+            cairn_core_base::storage::migrated_test_db(&format!("{name}.db")).await,
         );
         let db = &orch.db.local;
         let own = format!("{name}-own");
-        cairn_core::threads::db_store::use_test_path(
+        cairn_core_base::threads::store::use_test_path(
             &own,
             orch.config_dir.join(format!("{name}-thread.db")),
         );
@@ -2645,7 +2642,7 @@ mod runtime_tests {
         (orch, request)
     }
 
-    async fn stored_order(db: &cairn_core::internal::storage::LocalDb) -> Vec<String> {
+    async fn stored_order(db: &cairn_core_base::storage::LocalDb) -> Vec<String> {
         queue::stored_rows(db)
             .await
             .unwrap()
@@ -2654,7 +2651,7 @@ mod runtime_tests {
             .collect()
     }
 
-    async fn count(db: &cairn_core::internal::storage::LocalDb, sql: &str) -> i64 {
+    async fn count(db: &cairn_core_base::storage::LocalDb, sql: &str) -> i64 {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
     }
 
@@ -2928,10 +2925,10 @@ mod runtime_tests {
     #[tokio::test]
     async fn queue_actions_name_an_execution_by_uri_issue_or_raw_id() {
         let orch = crate::test_support::test_orchestrator(
-            cairn_core::internal::storage::migrated_test_db("thread-queue-forms.db").await,
+            cairn_core_base::storage::migrated_test_db("thread-queue-forms.db").await,
         );
         let db = &orch.db.local;
-        cairn_core::threads::db_store::use_test_path(
+        cairn_core_base::threads::store::use_test_path(
             "queue-forms-own",
             orch.config_dir.join("queue-forms-thread.db"),
         );
@@ -3133,10 +3130,10 @@ mod runtime_tests {
     #[tokio::test]
     async fn thread_queue_dispatch_resolves_named_protection_and_records_real_evidence() {
         let orch = crate::test_support::test_orchestrator(
-            cairn_core::internal::storage::migrated_test_db("thread-queue-protection.db").await,
+            cairn_core_base::storage::migrated_test_db("thread-queue-protection.db").await,
         );
         let db = &orch.db.local;
-        cairn_core::threads::db_store::use_test_path(
+        cairn_core_base::threads::store::use_test_path(
             "queue-dispatch-own",
             orch.config_dir.join("queue-thread.db"),
         );

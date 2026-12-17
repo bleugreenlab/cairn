@@ -382,10 +382,10 @@ impl Orchestrator {
 
 #[cfg(test)]
 mod tests {
-    use crate::db::DbState;
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     async fn build_orch(config_dir: std::path::PathBuf) -> Orchestrator {
@@ -509,8 +509,8 @@ mod tests {
     /// pack's, and pins apply over that definition too.
     #[tokio::test]
     async fn a_pinned_allotment_keeps_a_shipped_agent_updating_in_place() {
-        use crate::services::{RealFileSystem, RealGitClient};
         use crate::workspace::bundle::sync_workspace_packs;
+        use cairn_core_base::services::{RealFileSystem, RealGitClient};
 
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");

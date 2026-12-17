@@ -9,7 +9,7 @@ use cairn_db::turso::params;
 use cairn_common::contract::{contract_for, ChangeMode, KeyType};
 use cairn_common::query::QueryParam;
 use cairn_common::read::{ActionSpec, AffordanceSpec, KeyInfo};
-use cairn_core::internal::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_uri::CairnResource;
 use cairn_uri::ResourceKind;
 use futures_util::future::BoxFuture;
@@ -494,7 +494,7 @@ pub(crate) async fn find_node_job(
             .await
             .ok_or_else(|| node_job_not_found_message(project_key, number, exec_seq, node_name));
     }
-    let job_id = cairn_core::jobs::queries::job_id_for_node_coordinate_conn(
+    let job_id = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
         conn,
         project_key,
         number,
@@ -840,7 +840,7 @@ mod tests {
     /// this shared helper.
     #[tokio::test]
     async fn read_resource_is_attributed_to_its_caller() {
-        let db = cairn_core::internal::storage::migrated_test_db("read-resource-caller.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("read-resource-caller.db").await;
         let line = line!() + 1;
         let read = read_resource(&db, |_conn| {
             Box::pin(std::future::pending::<Result<(), String>>())
@@ -861,7 +861,7 @@ mod tests {
     /// The node and task loaders return owned jobs and hold nothing after.
     #[tokio::test]
     async fn job_loaders_return_with_no_connection_live() {
-        let db = cairn_core::internal::storage::migrated_test_db("job-loaders-release.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("job-loaders-release.db").await;
         load_node_job(&db, "nope", 1, 1, "builder")
             .await
             .unwrap_err();

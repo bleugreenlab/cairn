@@ -237,10 +237,10 @@ pub(crate) fn redrive_refused_launch(orch: &Orchestrator, job_id: &str, refusal:
 /// waited.
 async fn redispatch(orch: &Orchestrator, job_id: &str) {
     orch.launch_admission_waits.begin_attempt(job_id);
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
-    let job = match crate::jobs::queries::get_job(&db, job_id).await {
+    let job = match cairn_core_base::jobs::queries::get_job(&db, job_id).await {
         Ok(job) => job,
         Err(error) => {
             log::warn!("Not re-dispatching launch {job_id}: {error}");
@@ -293,7 +293,7 @@ async fn redispatch(orch: &Orchestrator, job_id: &str) {
 
 async fn fail_unadmitted(orch: &Orchestrator, job_id: &str, reason: &str) {
     orch.launch_admission_waits.settle(job_id);
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     crate::execution::jobs::mark_job_start_failed(orch, &db, job_id, reason, true).await;

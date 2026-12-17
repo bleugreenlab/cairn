@@ -43,7 +43,7 @@ pub fn project_uri_from_home(home_uri: &str) -> Option<&str> {
 }
 
 pub async fn resolve_home_relative_resource_uri(
-    dbs: &crate::db::DbState,
+    dbs: &cairn_core_base::db::DbState,
     request: &McpCallbackRequest,
     uri: &str,
 ) -> Result<String, String> {
@@ -53,7 +53,7 @@ pub async fn resolve_home_relative_resource_uri(
 
     // Route the run lookup across every open database so deictic targets resolve
     // from the live job row in whichever DB the run lives (CAIRN-2132).
-    let home_uri = crate::callback::run_context::deictic_home_uri(dbs, request).await?;
+    let home_uri = cairn_core_base::run_context::deictic_home_uri(dbs, request).await?;
     Ok(resolve_home_relative_against(&home_uri, uri)
         .expect("a deictic URI resolves from a canonical home URI"))
 }

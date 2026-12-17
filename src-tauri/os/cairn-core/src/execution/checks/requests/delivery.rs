@@ -26,7 +26,7 @@ use super::{
     CheckRequestAnswer, CheckRequestRow,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The cadence of a request an agent or the operator filed through
 /// `cairn:~/checks` or `cairn check run`, as opposed to one a cadence filed.
@@ -59,7 +59,7 @@ pub(super) async fn requester_parked(orch: &Orchestrator, row: &CheckRequestRow)
     let Some(job_id) = row.requester_job_id.as_deref() else {
         return false;
     };
-    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return false;
     };
     match db
@@ -468,7 +468,7 @@ pub async fn request_at(
         return Ok(None);
     };
     let project_db = orch.db.for_project(&project).await;
-    let project_id = crate::callback::run_context::project_id_by_key(&project_db, &project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(&project_db, &project).await?;
     let db = request_db(orch, &project_id).await?;
     let (row, _) = load_request_by_segment(&db, &project_id, &id)
         .await?

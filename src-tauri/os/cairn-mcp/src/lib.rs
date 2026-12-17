@@ -6,8 +6,8 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::terminal_refs::StopOutcome;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::security::ObservedSafe;
-use cairn_core::internal::storage::render::ArchivedFileRenderer;
 use cairn_core::transitions::Resolution;
+use cairn_core_base::storage::render::ArchivedFileRenderer;
 use futures_util::future::BoxFuture;
 
 #[cfg(test)]
@@ -67,7 +67,7 @@ impl CallbackPort for CallbackHost {
         Box::pin(crate::handlers::read::read_batch(
             orch,
             request,
-            cairn_core::internal::storage::render::ReadBudget::Whole,
+            cairn_core_base::storage::render::ReadBudget::Whole,
         ))
     }
 
@@ -100,7 +100,7 @@ impl CallbackPort for CallbackHost {
 
     fn ensure_discord_thread_surface<'a>(
         &'a self,
-        db: &'a cairn_core::internal::storage::LocalDb,
+        db: &'a cairn_core_base::storage::LocalDb,
         guild_id: u64,
         project_id: &'a str,
         thread_name: &'a str,

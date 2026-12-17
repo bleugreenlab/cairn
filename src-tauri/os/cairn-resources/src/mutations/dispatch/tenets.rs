@@ -42,10 +42,10 @@ async fn proposer(
     item: &ChangeItem,
 ) -> ResourceMutationResult<(
     Proposer,
-    std::sync::Arc<cairn_core::internal::storage::LocalDb>,
+    std::sync::Arc<cairn_core_base::storage::LocalDb>,
     String,
 )> {
-    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             build_failure(
@@ -61,7 +61,7 @@ async fn proposer(
     let proposer = Proposer::for_agent(&db, &agent, principal)
         .await
         .map_err(|error| build_failure(index, item, error))?;
-    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .map_err(|error| build_failure(index, item, error))?;
     if proposer.project_id != project_id {
@@ -154,7 +154,7 @@ fn dismissal(
 }
 
 async fn tenet_number(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
     key: &str,
     index: usize,
@@ -302,7 +302,7 @@ async fn amend(
         ));
     }
     let db = orch.db.for_project(project).await;
-    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .map_err(|error| build_failure(index, item, error))?;
     let number = tenet_number(&db, &project_id, key, index, item).await?;

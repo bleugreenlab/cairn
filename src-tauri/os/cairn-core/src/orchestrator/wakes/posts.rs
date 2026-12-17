@@ -47,7 +47,7 @@ use crate::resource_support::posts::render_post;
 use crate::resource_support::posts::PostContext;
 use crate::resource_support::posts::PostForm;
 use crate::routes::{Mint, RouteFact};
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The fact source a new post is minted on.
 pub const POST_CREATED: &str = "post_created";
@@ -111,8 +111,11 @@ async fn mint_post_fact(
                 source: fact.source.to_string(),
                 identity: fact.record_ref.clone(),
                 fields: fact.fields,
-                origin: crate::issues::crud::IssueAuthorship::new(fact.author, fact.appearance)
-                    .ok(),
+                origin: cairn_core_base::issues::authorship::IssueAuthorship::new(
+                    fact.author,
+                    fact.appearance,
+                )
+                .ok(),
                 summary: Some(fact.summary),
                 route_provenance: None,
             },

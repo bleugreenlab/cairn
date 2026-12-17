@@ -3,8 +3,8 @@
 use crate::execution::jobs::liveness::{Liveness, WorkObserver};
 use crate::models::JobStatus;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_attention::push::{push_fingerprinted_conn, Boundary, Wake};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use std::collections::BTreeMap;
 
 /// Both restart re-derivation and the periodic sweep use this entry point.
@@ -117,12 +117,14 @@ mod tests {
         std::fs::create_dir_all(config.join("agents")).unwrap();
         std::fs::create_dir_all(config.join("recipes")).unwrap();
         let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(dir.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(dir.path().join("search"))
+                .unwrap(),
         );
-        let services =
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build());
+        let services = std::sync::Arc::new(
+            cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+        );
         let orch = crate::orchestrator::OrchestratorBuilder::new(
-            std::sync::Arc::new(crate::db::DbState::new(db.clone(), search)),
+            std::sync::Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
             services,
             config,
             crate::surface_testing::surface_ports(),

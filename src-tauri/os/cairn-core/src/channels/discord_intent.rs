@@ -1,6 +1,6 @@
 //! Durable Discord surface intent written by the issue lifecycle.
 
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
 pub fn canonical_target(uri: &str) -> Result<String, String> {

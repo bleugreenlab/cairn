@@ -12,7 +12,7 @@ use std::collections::HashSet;
 use super::unowned_running::*;
 use crate::agent_process::process::{AgentProcessState, RunHandle};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 const NOW: i64 = 10_000;
 const ENDED: i64 = 1_000;
@@ -181,7 +181,7 @@ async fn decisions(db: &LocalDb, processes: &AgentProcessState) -> Vec<Decision>
 }
 
 async fn migrated() -> LocalDb {
-    crate::storage::migrated_test_db("unowned-running.db").await
+    cairn_core_base::storage::migrated_test_db("unowned-running.db").await
 }
 
 #[tokio::test]

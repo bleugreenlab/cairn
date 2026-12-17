@@ -33,7 +33,7 @@
 use crate::execution::handoff_followup::{
     publication_in_flight, quoted, will_wake_by_itself_at, WAVE_IN_FLIGHT_SQL,
 };
-use crate::storage::{DbResult, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbResult, RowExt, TrackedConnection};
 use cairn_db::storage::QueryConn as _;
 use cairn_db::turso::params;
 
@@ -560,7 +560,7 @@ pub async fn defer(
 ) -> Result<String, String> {
     let now = chrono::Utc::now().timestamp();
     let at = parse_defer_until(until, now)?;
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let writer = match writer_job {

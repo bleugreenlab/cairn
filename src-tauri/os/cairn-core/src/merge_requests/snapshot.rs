@@ -270,10 +270,11 @@ impl ConflictObservation {
         if !verified {
             return;
         }
-        let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+        let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
             return;
         };
-        let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&self.repo_path));
+        let store =
+            cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&self.repo_path));
         match crate::orchestrator::base_advance::preparation::held_by_parent_conflict(
             &db,
             &store,

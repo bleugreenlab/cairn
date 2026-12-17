@@ -91,12 +91,12 @@ pub fn test_surface_ports() -> cairn_core::internal::SurfacePorts {
 /// An orchestrator over one migrated test database, for tests of readers that
 /// append a references block.
 pub fn test_orchestrator(
-    db: cairn_core::internal::storage::LocalDb,
+    db: cairn_core_base::storage::LocalDb,
 ) -> cairn_core::internal::orchestrator::Orchestrator {
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
     let root = tempfile::tempdir().unwrap().keep();
     let config_dir = root.join("config");

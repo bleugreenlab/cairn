@@ -13,9 +13,9 @@ use crate::common;
 use cairn_core::internal::execution::jobs::{
     continue_job_or_enqueue, continue_job_or_enqueue_with_before_resume_for_test,
 };
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::messages::delivery::nudge_job_for_urgency;
 use cairn_core::messages::queued::{self, Delivery};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Seed a project/issue/execution/job/session/run whose head turn sits in

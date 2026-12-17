@@ -7,8 +7,8 @@
 
 use serde::Serialize;
 
-use crate::services::EventEmitter;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::services::EventEmitter;
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]

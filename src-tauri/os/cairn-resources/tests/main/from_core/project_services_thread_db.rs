@@ -72,7 +72,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         )
         .await
         .unwrap();
-        cairn_core::threads::db_store::use_test_path(
+        cairn_core_base::threads::store::use_test_path(
             &thread.id,
             config.path().join(format!("{name}.db")),
         );
@@ -247,11 +247,11 @@ mod attached {
         DeclineReason, ExecutorMessage, OfferSummary, ResidencyRuntimeConfig,
     };
 
-    use cairn_core::internal::db::DbState;
+    use cairn_core_base::db::DbState;
 
     use cairn_core::internal::orchestrator::Orchestrator;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use cairn_exec::blocking::offload;
     use cairn_exec::{ExecutorRuntime, Fleet as ExecutorPool};
 

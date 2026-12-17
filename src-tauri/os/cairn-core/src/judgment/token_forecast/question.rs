@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::models::decision::{DecisionQuestion, OptionProbability, QuestionKind, ScoreLevel};
-use crate::security::prose_scrub::{scrub_prose, ScrubRefused};
+use cairn_core_base::security::prose_scrub::{scrub_prose, ScrubRefused};
 
 const SPEC_JSON: &str = include_str!("size.v1.json");
 

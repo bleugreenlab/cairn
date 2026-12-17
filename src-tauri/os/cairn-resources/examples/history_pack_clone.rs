@@ -53,7 +53,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cairn_core::archival::pack::{run_pack_pass, PackBudget, PackPolicy};
+use cairn_core_base::archival::pack::{run_pack_pass, PackBudget, PackPolicy};
 use cairn_db::storage::content_store::{ContentStore, FileContentStore};
 use cairn_db::storage::events::history::HistorySource;
 use cairn_db::storage::history_pack::HistoryPack;

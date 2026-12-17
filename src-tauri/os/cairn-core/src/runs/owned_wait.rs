@@ -13,7 +13,7 @@ use crate::execution::checks_settlement::{
 use crate::execution::terminal_recovery_clock;
 use crate::execution::terminal_refs::{lookup_terminal_for_wake, TerminalOwner};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The sentence a terminal wait adds when the terminal it waits on is
 /// recovering, to its suspension reply and its hold. It is true because
@@ -1118,7 +1118,7 @@ async fn unplaced_lanes(
 ) -> Vec<UnplacedLane> {
     use crate::execution::checks::requests;
     use crate::execution::checks_status::{placement_reason_clauses, LaneProgress, NodeCheckState};
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok();
     let mut lanes = Vec::new();
@@ -1283,13 +1283,13 @@ async fn settled_node_result(
     }
     // If the coordinate or history is unreadable, keep the neutral account.
     let missing = async {
-        let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
             .await
             .ok()?;
         let coords = crate::execution::checks_turn_end::resolve_job_coords(&db, job_id)
             .await
             .ok()??;
-        let store = crate::jj::project_store_dir(
+        let store = cairn_core_base::jj::project_store_dir(
             &orch.config_dir,
             std::path::Path::new(&coords.repository_path),
         );
@@ -1436,7 +1436,9 @@ async fn terminal(
             .or(tail.clone())
             .unwrap_or_default();
         if let Some(p) = phrase {
-            if let Some(ex) = crate::services::scan_for_phrase("", &live, p).matched_excerpt {
+            if let Some(ex) =
+                cairn_core_base::services::scan_for_phrase("", &live, p).matched_excerpt
+            {
                 return Ok(Some(serde_json::json!({"outcome":"matched","terminal":uri,"phrase":p,"exitCode":code,"excerpt":ex}).to_string()));
             }
         }

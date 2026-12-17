@@ -8,7 +8,7 @@ use super::data::{
     compose, output_name, validate, validate_page_name, DEFAULT_ENTRY, PAGE_ARTIFACT_TYPE,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// A page's coordinates: its owner's node coordinate (the reserved `(0, 0,
 /// thread)` one for a thread) and its name.
@@ -153,17 +153,19 @@ async fn resolve_owner_conn(
                 Err(error) => Err(error),
             }
         }
-        None => Ok(crate::jobs::queries::job_id_for_node_coordinate_conn(
-            conn,
-            &address.project,
-            address.number,
-            address.exec_seq,
-            &address.node_id,
-            None,
-        )
-        .await?
-        .map(|job_id| PageOwner::Node { job_id })
-        .ok_or_else(|| format!("No node found at {}", address.home_uri()))),
+        None => Ok(
+            cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
+                conn,
+                &address.project,
+                address.number,
+                address.exec_seq,
+                &address.node_id,
+                None,
+            )
+            .await?
+            .map(|job_id| PageOwner::Node { job_id })
+            .ok_or_else(|| format!("No node found at {}", address.home_uri())),
+        ),
     }
 }
 

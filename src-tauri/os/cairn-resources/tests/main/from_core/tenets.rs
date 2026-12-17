@@ -61,7 +61,7 @@ mod amendments {
         }
     }
 
-    async fn read(db: &cairn_core::internal::storage::LocalDb, query: &[(&str, &str)]) -> String {
+    async fn read(db: &cairn_core_base::storage::LocalDb, query: &[(&str, &str)]) -> String {
         let params: Vec<cairn_common::query::QueryParam> = query
             .iter()
             .map(|(key, value)| cairn_common::query::QueryParam {
@@ -137,7 +137,7 @@ mod amendments {
         assert!(read_err(&db, "9").await.contains("no revision 9"));
     }
 
-    async fn read_err(db: &cairn_core::internal::storage::LocalDb, revision: &str) -> String {
+    async fn read_err(db: &cairn_core_base::storage::LocalDb, revision: &str) -> String {
         cairn_resources::testing::tenets::read_entity(
             db,
             "prj",

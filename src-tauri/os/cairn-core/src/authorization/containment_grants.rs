@@ -24,7 +24,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// One verb call: the run that made it and the provider's id for the tool use.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -219,7 +219,7 @@ impl Drop for OnceGrant {
 /// The durable session `run_id` belongs to. `None` for a run with no session,
 /// or one whose row cannot be read, which then holds no grant.
 pub(crate) async fn session_for_run(orch: &Orchestrator, run_id: &str) -> Option<String> {
-    let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .ok()?;
     session_on(&db, run_id).await

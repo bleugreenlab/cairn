@@ -11,11 +11,11 @@ use std::sync::Arc;
 
 use crate::common::orchestrator;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, LegacyOnEscape, LegacySandbox, RecipeSnapshot,
     RecipeTrigger, TriggerContext, TriggerType,
 };
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;

@@ -30,10 +30,10 @@ use tokio::sync::Mutex as TokioMutex;
 
 use crate::orchestrator::base_advance::DefaultReconcileProject;
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// The git remote a fork's upstream is reached through. S6 names it.
-pub(crate) const UPSTREAM_REMOTE: &str = crate::jj::READ_ONLY_REMOTE;
+pub(crate) const UPSTREAM_REMOTE: &str = cairn_core_base::jj::READ_ONLY_REMOTE;
 
 /// How long one `ls-remote` of upstream may take. Well inside the poll
 /// interval, so a hung upstream is reported by the next tick.
@@ -397,15 +397,16 @@ pub(crate) fn spawn_settle(
 async fn settle(orch: &Orchestrator, db: &LocalDb, project_id: &str) -> Result<(), String> {
     let gate = orch.upstream_sync.gate(project_id);
     let _gate = gate.lock().await;
-    let project = crate::projects::crud::get_db(db, project_id)
+    let project = cairn_core_base::projects::crud::get_db(db, project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("project {project_id} not found"))?;
     if project.repo_path.is_empty() {
         return Ok(());
     }
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
-    if !crate::jj::is_jj_dir(&store) {
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
+    if !cairn_core_base::jj::is_jj_dir(&store) {
         return Ok(());
     }
     let keep = (project.upstream_tracking && project.upstream_full_name.is_some())
@@ -413,7 +414,7 @@ async fn settle(orch: &Orchestrator, db: &LocalDb, project_id: &str) -> Result<(
         .flatten();
     let read = store.clone();
     let held = tokio::task::spawn_blocking(move || {
-        crate::jj::remote_bookmark_names(&read, UPSTREAM_REMOTE)
+        cairn_core_base::jj::remote_bookmark_names(&read, UPSTREAM_REMOTE)
     })
     .await
     .map_err(|error| format!("upstream settle read failed: {error}"))??;
@@ -439,7 +440,7 @@ struct Followed {
 /// The project's upstream as the database records it now, or `None` when it
 /// is not followed.
 async fn load_followed(db: &LocalDb, project_id: &str) -> Option<Followed> {
-    let project = crate::projects::crud::get_db(db, project_id)
+    let project = cairn_core_base::projects::crud::get_db(db, project_id)
         .await
         .ok()
         .flatten()?;
@@ -507,7 +508,7 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
     .await
     .map_err(|error| format!("upstream check task failed: {error}"))
     .and_then(|answer| answer);
-    let store = crate::jj::project_store_dir(&orch.config_dir, &followed.repo);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &followed.repo);
 
     // Judge the answer, under the gate.
     let fetch_needed = {
@@ -553,7 +554,7 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
                 );
                 return;
             }
-            if let Err(error) = crate::projects::crud::set_upstream_default_branch_db(
+            if let Err(error) = cairn_core_base::projects::crud::set_upstream_default_branch_db(
                 db,
                 project_id,
                 &followed.branch,
@@ -636,7 +637,7 @@ pub(crate) async fn check(orch: &Orchestrator, db: &LocalDb, project_id: &str) {
                 }
                 Some(
                     tokio::task::spawn_blocking(move || {
-                        crate::jj::fetch_remote_branch(
+                        cairn_core_base::jj::fetch_remote_branch(
                             &fetch_store,
                             UPSTREAM_REMOTE,
                             &fetched_branch,
@@ -727,7 +728,7 @@ async fn import_locked(
     store: &Path,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    if !crate::jj::is_jj_dir(store) {
+    if !cairn_core_base::jj::is_jj_dir(store) {
         return Err(format!("no project store at {}", store.display()));
     }
     let _guard = orch
@@ -737,10 +738,10 @@ async fn import_locked(
             format!("import {branch}@upstream"),
         )
         .await;
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (store, branch) = (store.to_path_buf(), branch.to_string());
     tokio::task::spawn_blocking(move || {
-        crate::jj::import_remote_bookmark(&jj, &store, UPSTREAM_REMOTE, &branch)
+        cairn_core_base::jj::import_remote_bookmark(&jj, &store, UPSTREAM_REMOTE, &branch)
     })
     .await
     .map_err(|error| format!("upstream import task failed: {error}"))?
@@ -765,7 +766,7 @@ async fn forget_locked(orch: &Orchestrator, store: &Path, which: Forget<'_>) -> 
     if FAIL_NEXT_FORGET.swap(false, std::sync::atomic::Ordering::SeqCst) {
         return Err("injected forget failure".to_string());
     }
-    if !crate::jj::is_jj_dir(store) {
+    if !cairn_core_base::jj::is_jj_dir(store) {
         return Ok(());
     }
     let _guard = orch
@@ -775,7 +776,7 @@ async fn forget_locked(orch: &Orchestrator, store: &Path, which: Forget<'_>) -> 
             "forget upstream bookmarks".to_string(),
         )
         .await;
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = store.to_path_buf();
     let (one, keep, only) = match which {
         Forget::One(branch) => (true, None, Some(branch.to_string())),
@@ -783,9 +784,19 @@ async fn forget_locked(orch: &Orchestrator, store: &Path, which: Forget<'_>) -> 
     };
     tokio::task::spawn_blocking(move || {
         if one {
-            crate::jj::forget_remote_bookmarks(&jj, &store, UPSTREAM_REMOTE, only.as_deref())
+            cairn_core_base::jj::forget_remote_bookmarks(
+                &jj,
+                &store,
+                UPSTREAM_REMOTE,
+                only.as_deref(),
+            )
         } else {
-            crate::jj::forget_remote_bookmarks_except(&jj, &store, UPSTREAM_REMOTE, keep.as_deref())
+            cairn_core_base::jj::forget_remote_bookmarks_except(
+                &jj,
+                &store,
+                UPSTREAM_REMOTE,
+                keep.as_deref(),
+            )
         }
     })
     .await
@@ -869,10 +880,10 @@ pub async fn status(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<Option<UpstreamStatus>, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    let project = crate::projects::crud::get_db(&db, project_id)
+    let project = cairn_core_base::projects::crud::get_db(&db, project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("project {project_id} not found"))?;
@@ -882,7 +893,8 @@ pub async fn status(
         return Ok(None);
     };
     if project.upstream_tracking && !project.repo_path.is_empty() {
-        let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
+        let store =
+            cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
         if let Some(default_branch) =
             crate::orchestrator::base_advance::load_project_default_branch(
                 &db,
@@ -943,13 +955,13 @@ pub async fn set_tracking(
     project_id: &str,
     tracking: bool,
 ) -> Result<(), String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     {
         let gate = orch.upstream_sync.gate(project_id);
         let _gate = gate.lock().await;
-        let project = crate::projects::crud::get_db(&db, project_id)
+        let project = cairn_core_base::projects::crud::get_db(&db, project_id)
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("project {project_id} not found"))?;
@@ -964,14 +976,16 @@ pub async fn set_tracking(
             // Off is recorded only once the store holds no upstream bookmark,
             // so a failed cleanup leaves the switch on, to be turned off again.
             if !project.repo_path.is_empty() {
-                let store =
-                    crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
+                let store = cairn_core_base::jj::project_store_dir(
+                    &orch.config_dir,
+                    Path::new(&project.repo_path),
+                );
                 forget_locked(orch, &store, Forget::AllBut(None)).await?;
             }
             orch.upstream_sync.forget(project_id);
         }
         // Off also withdraws the consent to sync automatically.
-        crate::projects::crud::set_upstream_tracking_db(&db, project_id, tracking)
+        cairn_core_base::projects::crud::set_upstream_tracking_db(&db, project_id, tracking)
             .await
             .map_err(|error| error.to_string())?;
         if !tracking {
@@ -1005,13 +1019,13 @@ pub async fn set_auto_sync(
     project_id: &str,
     auto_sync: bool,
 ) -> Result<(), String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     {
         let gate = orch.upstream_sync.gate(project_id);
         let _gate = gate.lock().await;
-        let project = crate::projects::crud::get_db(&db, project_id)
+        let project = cairn_core_base::projects::crud::get_db(&db, project_id)
             .await
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("project {project_id} not found"))?;
@@ -1029,7 +1043,7 @@ pub async fn set_auto_sync(
             ));
         }
         orch.upstream_sync.bump_generation(project_id);
-        crate::projects::crud::set_upstream_auto_sync_db(&db, project_id, auto_sync)
+        cairn_core_base::projects::crud::set_upstream_auto_sync_db(&db, project_id, auto_sync)
             .await
             .map_err(|error| error.to_string())?;
         if !auto_sync {
@@ -1091,11 +1105,12 @@ mod tests {
         )
         .await
         .unwrap();
-        let search =
-            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
+        let search = Arc::new(
+            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+        );
         let orch = Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(db.clone(), search)),
-            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             root,
             crate::surface_testing::surface_ports(),
         )
@@ -1103,7 +1118,7 @@ mod tests {
         let tracking = |id: &'static str| {
             let db = db.clone();
             async move {
-                crate::projects::crud::get_db(&db, id)
+                cairn_core_base::projects::crud::get_db(&db, id)
                     .await
                     .unwrap()
                     .unwrap()
@@ -1168,7 +1183,7 @@ mod tests {
     }
 
     fn remote_bookmarks(orch: &Orchestrator, store: &Path) -> String {
-        crate::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+        cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir)
             .run(
                 store,
                 &[
@@ -1189,13 +1204,14 @@ mod tests {
     }
 
     fn orchestrator_at(db: Arc<LocalDb>, root: &Path, home: &Path, jj: &str) -> Orchestrator {
-        let search =
-            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
+        let search = Arc::new(
+            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+        );
         Orchestrator::builder(
-            Arc::new(crate::db::DbState::new(db, search)),
+            Arc::new(cairn_core_base::db::DbState::new(db, search)),
             Arc::new(
-                crate::services::testing::TestServicesBuilder::new()
-                    .with_git(crate::services::RealGitClient)
+                cairn_core_base::services::testing::TestServicesBuilder::new()
+                    .with_git(cairn_core_base::services::RealGitClient)
                     .build(),
             ),
             home.to_path_buf(),
@@ -1239,7 +1255,7 @@ mod tests {
     /// default branch are followed.
     #[tokio::test]
     async fn the_poll_follows_upstream_and_never_outlives_its_switch() {
-        let Some(jj) = crate::jj::tests::jj_bin() else {
+        let Some(jj) = cairn_core_base::jj::tests::jj_bin() else {
             eprintln!("skipping: jj not resolvable");
             return;
         };
@@ -1302,8 +1318,9 @@ mod tests {
         .await
         .unwrap();
         let orch = orchestrator(db.clone(), &root, &jj);
-        let env = crate::jj::environment(&jj, &orch.config_dir);
-        let store = crate::jj::coordinate_repository(&env, &orch.config_dir, &repo).unwrap();
+        let env = cairn_core_base::jj::environment(&jj, &orch.config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&env, &orch.config_dir, &repo).unwrap();
         let origin_refs = git(&repo, &["for-each-ref", "refs/remotes/origin"]);
         let upstream_refs = || {
             git(
@@ -1374,7 +1391,7 @@ mod tests {
 
         // Off while a fetch waits for the repository's fetch lock: once the
         // lock frees, git never starts.
-        crate::projects::crud::set_upstream_tracking_db(&db, "fork", true)
+        cairn_core_base::projects::crud::set_upstream_tracking_db(&db, "fork", true)
             .await
             .unwrap();
         let log = root.join("connections");
@@ -1415,7 +1432,7 @@ mod tests {
         git(&repo, &["remote", "set-url", "upstream", &upstream_url]);
         advance(&root, &upstream, "feature", "feature");
         git(&repo, &["fetch", "-q", "upstream"]);
-        crate::jj::import_git(&env, &store).unwrap();
+        cairn_core_base::jj::import_git(&env, &store).unwrap();
         assert!(!remote_bookmarks(&orch, &store).contains("@upstream"));
         assert!(upstream_refs().contains("refs/remotes/upstream/feature"));
 
@@ -1423,7 +1440,7 @@ mod tests {
         // never fetched stays out of every general import.
         set_tracking(&orch, "fork", true).await.unwrap();
         check(&orch, &db, "fork").await;
-        crate::jj::import_git(&env, &store).unwrap();
+        cairn_core_base::jj::import_git(&env, &store).unwrap();
         let on = remote_bookmarks(&orch, &store);
         assert!(on.contains("main@upstream false"), "{on}");
         assert!(!on.contains("feature@upstream"), "{on}");
@@ -1433,7 +1450,7 @@ mod tests {
         FAIL_NEXT_FORGET.store(true, std::sync::atomic::Ordering::SeqCst);
         assert!(set_tracking(&orch, "fork", false).await.is_err());
         assert!(
-            crate::projects::crud::get_db(&db, "fork")
+            cairn_core_base::projects::crud::get_db(&db, "fork")
                 .await
                 .unwrap()
                 .unwrap()
@@ -1451,12 +1468,13 @@ mod tests {
         for next_import_first in [true, false] {
             // Clearing jj's record of the ref makes the next `jj git import`
             // bring `feature@upstream` in.
-            crate::jj::forget_remote_bookmarks(&env, &store, "upstream", Some("feature")).unwrap();
-            crate::jj::FAIL_NEXT_RESTORE.with(|fail| fail.set(true));
-            assert!(crate::jj::import_git(&env, &store).is_err());
+            cairn_core_base::jj::forget_remote_bookmarks(&env, &store, "upstream", Some("feature"))
+                .unwrap();
+            cairn_core_base::jj::FAIL_NEXT_RESTORE.with(|fail| fail.set(true));
+            assert!(cairn_core_base::jj::import_git(&env, &store).is_err());
             assert!(remote_bookmarks(&orch, &store).contains("feature@upstream"));
             if next_import_first {
-                crate::jj::import_git(&env, &store).unwrap();
+                cairn_core_base::jj::import_git(&env, &store).unwrap();
             }
             settle(&orch, &db, "fork").await.unwrap();
             let settled = remote_bookmarks(&orch, &store);
@@ -1467,7 +1485,7 @@ mod tests {
         // Tracking off and a stray present: one pass removes it, and nothing
         // reaches upstream.
         set_tracking(&orch, "fork", false).await.unwrap();
-        crate::jj::import_remote_bookmark(&env, &store, "upstream", "feature").unwrap();
+        cairn_core_base::jj::import_remote_bookmark(&env, &store, "upstream", "feature").unwrap();
         let quiet = root.join("quiet");
         git(
             &repo,
@@ -1488,10 +1506,12 @@ mod tests {
         // A store created after the operator fetched upstream, whose forget
         // after `jj git init` failed, is repaired by one pass.
         let fresh_home = root.join("fresh-home");
-        let fresh_env = crate::jj::environment(&jj, &fresh_home);
-        crate::jj::FAIL_NEXT_INIT_FORGET.with(|fail| fail.set(true));
-        assert!(crate::jj::coordinate_repository(&fresh_env, &fresh_home, &repo).is_err());
-        let fresh_store = crate::jj::project_store_dir(&fresh_home, &repo);
+        let fresh_env = cairn_core_base::jj::environment(&jj, &fresh_home);
+        cairn_core_base::jj::FAIL_NEXT_INIT_FORGET.with(|fail| fail.set(true));
+        assert!(
+            cairn_core_base::jj::coordinate_repository(&fresh_env, &fresh_home, &repo).is_err()
+        );
+        let fresh_store = cairn_core_base::jj::project_store_dir(&fresh_home, &repo);
         let fresh = orchestrator_at(db.clone(), &root, &fresh_home, &jj);
         assert!(remote_bookmarks(&fresh, &fresh_store).contains("feature@upstream"));
         settle(&fresh, &db, "fork").await.unwrap();

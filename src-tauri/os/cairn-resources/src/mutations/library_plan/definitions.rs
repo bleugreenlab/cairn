@@ -6,9 +6,9 @@ use cairn_config::library::{LibraryKind, Origin};
 use cairn_core::agents::{agent_to_markdown, parse_agent_markdown, AgentExportData};
 use cairn_core::config::{agents::FileAgent, slugify};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
-use cairn_core::internal::text_edits::text_replacement::TextReplacement;
 use cairn_core::models::RecipeFile;
 use cairn_core::skills::{parse_skill_markdown, replace_section_in_prompt, validate_skill_name};
+use cairn_core_base::text_edits::text_replacement::TextReplacement;
 use serde_json::{json, Value};
 
 use super::super::{payload_str, payload_trimmed_non_empty_str, payload_value};

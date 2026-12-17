@@ -275,26 +275,6 @@ pub(crate) const RUN_FAILURE_OPENINGS: &[&str] = &[
     RUN_CANCELLED,
 ];
 
-/// The sha a run's commit barrier reported (`✓ Committed changes (<sha>)`, or
-/// its `⚠️` form when an item failed).
-///
-/// The barrier line follows the batch's command output, which can itself
-/// contain either marker (a grep over this very code, say), so the last
-/// occurrence of any marker wins and only a hex sha is accepted.
-pub fn run_commit_sha(tool_result: &str) -> Option<String> {
-    let start = [
-        super::commit_barrier::COMMITTED_MARKER,
-        super::commit_barrier::COMMITTED_DESPITE_FAILURE_MARKER,
-    ]
-    .iter()
-    .filter_map(|marker| tool_result.rfind(marker).map(|at| at + marker.len()))
-    .max()?;
-    let rest = &tool_result[start..];
-    let sha = &rest[..rest.find(')')?];
-    let is_sha = (7..=64).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit());
-    is_sha.then(|| sha.to_string())
-}
-
 /// Whether a composed run envelope reports a failure of the run itself.
 pub fn envelope_reports_run_failure(text: &str) -> bool {
     RUN_FAILURE_OPENINGS
@@ -326,7 +306,7 @@ pub struct RunBatchSettlement {
     /// executor reports the items it ran.
     pub cited: Option<crate::standing_grants::Cited>,
     pub request: McpCallbackRequest,
-    pub run_context: Option<crate::callback::run_context::RunContext>,
+    pub run_context: Option<cairn_core_base::run_context::RunContext>,
     pub commit_msg: Option<String>,
     /// A `branch:` run: a verdict about another revision, never published.
     pub verdict_only: bool,
@@ -340,8 +320,8 @@ pub struct RunBatchSettlement {
     pub tool_use_id: String,
     pub cd_advisory: String,
     pub interpreter_tip: Option<&'static str>,
-    pub vcs: Option<Box<dyn crate::git::worktree_vcs::WorktreeVcs>>,
-    pub status_before: Option<crate::git::worktree_vcs::VcsSnapshot>,
+    pub vcs: Option<Box<dyn cairn_core_base::git::worktree_vcs::WorktreeVcs>>,
+    pub status_before: Option<cairn_core_base::git::worktree_vcs::VcsSnapshot>,
     /// A non-empty reason opting this batch out of the conflict-marker guard.
     pub marker_escape: Option<String>,
     /// The node scratch as its authority stood when the batch was granted.
@@ -429,7 +409,7 @@ impl RunBatchSettlement {
         started_ms: i64,
     ) -> (Self, BatchResidence) {
         let run_context =
-            crate::callback::run_context::lookup_run_routed(&orch.db, &persisted.request)
+            cairn_core_base::run_context::lookup_run_routed(&orch.db, &persisted.request)
                 .await
                 .ok()
                 .map(|(context, _)| context);

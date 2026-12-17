@@ -15,8 +15,8 @@ use super::census::{
 };
 use super::sweep::testing::{env, execution, file, now, Env};
 use super::sweep::{release, sweep_at, ReleaseCause};
-use crate::storage::{LocalDb, RowExt};
 use crate::transitions::Resolution;
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Every issue of the sweep test world: 1..=5 and the parent.
 fn issue_ids() -> Vec<String> {
@@ -336,7 +336,9 @@ async fn a_rolled_back_write_stores_and_announces_nothing() {
                 let written =
                     cairn_db::stored_status::executions::set_ungated(conn, &id, Some("p")).await?;
                 assert!(written.changed());
-                Err::<(), _>(crate::storage::DbError::Internal("rolled back".into()))
+                Err::<(), _>(cairn_core_base::storage::DbError::Internal(
+                    "rolled back".into(),
+                ))
             })
         })
         .await;
@@ -368,7 +370,7 @@ fn backfill_statements() -> Vec<String> {
 async fn the_backfill_stores_what_the_census_derives() {
     let statements = backfill_statements();
     assert_eq!(statements.len(), 2, "{statements:#?}");
-    let db = crate::storage::migrated_test_db("standing-backfill.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("standing-backfill.db").await;
     db.execute_script(
         "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
            VALUES('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);

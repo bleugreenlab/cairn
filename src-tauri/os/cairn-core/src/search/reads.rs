@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use cairn_db::turso::Value;
 
 use crate::embeddings::turns::{elapsed_ms, Decline, LaneTiming, QueryVector};
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// How many of a search's ranked results are kept. A search ranks at least
 /// this deep, whatever page it shows, so its later pages read from the record
@@ -654,7 +654,7 @@ pub(crate) fn count_reread(db: Arc<LocalDb>, search_id: i64) {
 
 async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
     let job_id = match search.run_id.as_deref() {
-        Some(run_id) => crate::callback::run_context::lookup_run_by_id(db, run_id)
+        Some(run_id) => cairn_core_base::run_context::lookup_run_by_id(db, run_id)
             .await
             .ok()
             .map(|run| run.job_id),

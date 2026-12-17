@@ -32,14 +32,14 @@ use tracing::Instrument;
 
 use super::diff::{diff_data_between, escape_table, filter_patch, short, RangeDiff};
 use super::files::{dedupe_file_changes_by_path, push_file_change_table, FileChangeRow};
-use cairn_core::internal::callback::run_context::project_id_by_key;
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::git::overlay::ByteLru;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::internal::runs::branch::{
     resolve_current_for_read, resolve_for_project_read, BranchResolution,
 };
+use cairn_core_base::git::overlay::ByteLru;
+use cairn_core_base::run_context::project_id_by_key;
 
 /// Rendered answers held across reads, by bytes.
 const ANSWER_CACHE_BYTES: usize = 64 * 1024 * 1024;

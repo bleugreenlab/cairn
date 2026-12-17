@@ -18,7 +18,7 @@ use crate::security::security_key_acts::{
     claim_operator_act, prepare_operator_act, IssuedChallenge, PresentedProof, Refusal, Signer,
     DESKTOP_OPERATOR_CREDENTIAL_REF,
 };
-use crate::storage::migrated_test_db;
+use cairn_core_base::storage::migrated_test_db;
 
 fn scope() -> SecurityKeyScope {
     SecurityKeyScope::new("install-1", DESKTOP_OPERATOR_CREDENTIAL_REF).unwrap()

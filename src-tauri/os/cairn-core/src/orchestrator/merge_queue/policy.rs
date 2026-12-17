@@ -12,7 +12,7 @@ use cairn_db::models::HumanBaseMergePolicyReadState;
 use cairn_db::storage::merge_queue as store;
 
 use crate::merge_requests::landing_policy::{enforce_human_base_merge_policy, BaseMergeGate};
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// Whether the queue may land on the base.
 #[derive(Debug, Clone, PartialEq, Eq)]

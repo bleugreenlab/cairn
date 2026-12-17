@@ -3,7 +3,7 @@ use super::unanswered_calls::{
     TURN_ASSISTANT_EVENTS_SQL, USER_STOP_REASON,
 };
 use crate::agent_process::stream::TranscriptEvent;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::Value;
 
 /// Every assistant and tool_result row of a turn: what the note derived its
@@ -110,7 +110,7 @@ async fn lost_calls_note_reads_the_turns_answers_not_its_history() {
         answers.contains("idx_events_turn_call_answers")
             && !answers.contains("idx_events_type_run")
             && !answers.contains("SCAN")
-            && !crate::storage::plan_has_sort(&answers),
+            && !cairn_core_base::storage::plan_has_sort(&answers),
         "the answers are a seek on the partial index: {answers}"
     );
     let calls =

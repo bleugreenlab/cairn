@@ -34,7 +34,7 @@ use cairn_db::turso::params;
 
 use crate::notifications::holds::{ExpectedRelease, Hold, HoldSource};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 const SOURCE: &str = "unlanded-default";
 
@@ -405,7 +405,7 @@ async fn compare(
     else {
         return Comparison::Unknown;
     };
-    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
     let Ok(local) = cairn_vcs::resolve_coordinate(&store, branch).await else {
         return Comparison::Unknown;
     };
@@ -480,7 +480,7 @@ pub async fn refuse_base_carry(
         {
             return Ok(None);
         }
-        crate::jj::read_local_branch_state(&store_path, &branch_name).map(Some)
+        cairn_core_base::jj::read_local_branch_state(&store_path, &branch_name).map(Some)
     })
     .await
     .map_err(|error| format!("read default base: {error}"))??;
@@ -653,13 +653,15 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn reporter_notice_uses_peer_identity_and_respects_its_mute() {
-        use crate::db::DbState;
         use crate::orchestrator::wakes::{mute, subscribe};
-        use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-        use crate::storage::SearchIndex;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+        use cairn_core_base::storage::SearchIndex;
         use std::sync::Arc;
 
-        let db = Arc::new(crate::storage::migrated_test_db("default-branch-watch-sender.db").await);
+        let db = Arc::new(
+            cairn_core_base::storage::migrated_test_db("default-branch-watch-sender.db").await,
+        );
         let config_dir = tempfile::tempdir().unwrap();
         let state = Arc::new(DbState::new(
             db.clone(),

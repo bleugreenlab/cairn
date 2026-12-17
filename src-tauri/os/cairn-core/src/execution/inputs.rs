@@ -95,13 +95,13 @@ static NO_BLOBS: NoBlobs = NoBlobs;
 /// reader: it needs no checkout, so derivation works for a virtual agent whose
 /// sealed tree is materialized nowhere.
 pub(crate) struct TreeBlobs<'a> {
-    pub(crate) jj: &'a crate::jj::JjEnv,
+    pub(crate) jj: &'a cairn_core_base::jj::JjEnv,
     pub(crate) repository: &'a std::path::Path,
 }
 
 impl BlobReader for TreeBlobs<'_> {
     fn read(&self, ids: &[&str]) -> Result<HashMap<String, Vec<u8>>, String> {
-        crate::jj::read_blobs(self.jj, self.repository, ids)
+        cairn_core_base::jj::read_blobs(self.jj, self.repository, ids)
     }
 }
 

@@ -174,7 +174,7 @@
 
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbResult, RowExt};
+use cairn_core_base::storage::{DbResult, RowExt};
 use cairn_db::storage::QueryConn as _;
 use cairn_db::turso::params;
 
@@ -293,12 +293,12 @@ fn settle_with(
     let orch = orch.clone();
     let job_id = job_id.to_string();
     let run_id = run_id.to_string();
-    crate::storage::run_db_blocking(move || async move {
+    cairn_core_base::storage::run_db_blocking(move || async move {
         let dbs = orch.db.clone();
         if trial_running(&dbs.local, &job_id).await? {
             return Ok(MissingHandoff::NotOwed);
         }
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         if run_request_open(&dbs.local, &db, &job_id).await? {
@@ -347,8 +347,8 @@ pub(crate) fn settle_from_sweep(
     let run_id = {
         let orch = orch.clone();
         let job_id = job_id.to_string();
-        crate::storage::run_db_blocking(move || async move {
-            let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
+        cairn_core_base::storage::run_db_blocking(move || async move {
+            let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
                 .await
                 .map_err(|e| e.to_string())?;
             db.query_opt_text(
@@ -371,8 +371,8 @@ pub(crate) fn settle_from_sweep(
 /// install-local, kept in the private database `private`, while the job's
 /// runs live in its owning database `owning`, so the two are asked apart.
 pub(crate) async fn run_request_open(
-    private: &crate::storage::LocalDb,
-    owning: &crate::storage::LocalDb,
+    private: &cairn_core_base::storage::LocalDb,
+    owning: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Result<bool, String> {
     let runs = private
@@ -407,7 +407,10 @@ pub(crate) async fn run_request_open(
 /// project's default branch, which moves with every merge, so it never reads
 /// as having made progress. An idle node may owe work it opened after its
 /// handoff, so one with open todos is read too.
-async fn may_owe_handoff(db: &crate::storage::LocalDb, job_id: &str) -> Result<bool, String> {
+async fn may_owe_handoff(
+    db: &cairn_core_base::storage::LocalDb,
+    job_id: &str,
+) -> Result<bool, String> {
     db.query_opt(
         "SELECT 1 FROM jobs j
           WHERE j.id = ?1 AND j.handoff_unwritten_at IS NULL
@@ -440,7 +443,7 @@ async fn branch_head(orch: &Orchestrator, run_id: &str) -> Option<String> {
 /// Whether job `job_id`'s agent runs an open profile generation whose draft's
 /// verification is still running: its settlement wakes the agent.
 pub(crate) async fn trial_running(
-    private: &crate::storage::LocalDb,
+    private: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Result<bool, String> {
     private
@@ -725,7 +728,7 @@ fn notice_cutoff(now: i64) -> i64 {
 /// Whether something durable will wake job `job_id` by itself, so a turn that
 /// ended without its handoff is not the end of the story.
 pub(crate) async fn will_wake_by_itself(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
     will_wake_by_itself_at(conn, job_id, chrono::Utc::now().timestamp()).await
@@ -733,7 +736,7 @@ pub(crate) async fn will_wake_by_itself(
 
 /// [`will_wake_by_itself`] judged at `now`.
 pub(crate) async fn will_wake_by_itself_at(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     now: i64,
 ) -> DbResult<bool> {
@@ -751,7 +754,7 @@ pub(crate) async fn will_wake_by_itself_at(
 /// The awaited facts the arms cannot spell in SQL: an armed wake whose trigger
 /// can still fire, and a live child issue whose attention routes to the job.
 async fn awaited_beyond_its_rows(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
     Ok(armed_wake_outstanding(conn, job_id).await? || live_child_routed_here(conn, job_id).await?)
@@ -782,10 +785,10 @@ const LIVE_CHILD_CANDIDATES_SQL: &str = concat!(
 /// (its questions, its review, its settlement) reach the job: the routing the
 /// child's own facts use, so this never exempts a node the child would not wake.
 pub(crate) async fn live_child_routed_here(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     let mut rows = conn
         .query(LIVE_CHILD_CANDIDATES_SQL, params![job_id])
         .await?;
@@ -809,7 +812,7 @@ pub(crate) async fn live_child_routed_here(
 /// awaited half of [`will_wake_by_itself`], with the armed wakes and live
 /// children.
 pub(crate) async fn awaits_something(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
     if conn
@@ -825,7 +828,7 @@ pub(crate) async fn awaits_something(
 /// Whether Cairn owes job `job_id` a delivery it has not carried yet: the
 /// undelivered half of [`will_wake_by_itself`].
 async fn owes_delivery(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     now: i64,
 ) -> DbResult<bool> {
@@ -924,7 +927,7 @@ static STRANDED_CANDIDATES_SQL: std::sync::LazyLock<String> = std::sync::LazyLoc
 /// [`STRANDED_YIELD_SECS`]. `claimed` is the set of jobs with a launch in
 /// flight, held in memory, so it is passed in.
 pub(crate) async fn stranded_yielded_heads(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     claimed: &std::collections::HashSet<String>,
     now: i64,
 ) -> DbResult<Vec<StrandedYield>> {
@@ -967,7 +970,7 @@ pub(crate) async fn stranded_yielded_heads(
 /// Record each stranded episode once, as a runner event keyed by its
 /// predecessor turn, and return the ones recorded now.
 pub(crate) async fn record_stranded_yields(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     runner_incarnation: &str,
     stranded: Vec<StrandedYield>,
     now: i64,
@@ -1101,7 +1104,7 @@ static REQUEST_OPEN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(
 /// Whether a wake armed for job `job_id` is still owed: some active armed
 /// subscription whose trigger can still fire.
 pub(crate) async fn armed_wake_outstanding(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
     let mut rows = conn
@@ -1128,7 +1131,7 @@ pub(crate) async fn armed_wake_outstanding(
 
 /// Whether the fact that fires `subscription` is still to come.
 async fn trigger_can_fire(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     subscription: &crate::orchestrator::wakes::WakeSubscription,
 ) -> DbResult<bool> {
@@ -1155,7 +1158,10 @@ async fn trigger_can_fire(
 
 /// Whether the checks at `uri` are still to settle: one check request that is
 /// still open, or a node's `/checks` whose turn-end wave is in flight.
-async fn checks_unsettled(conn: &crate::storage::TrackedConnection, uri: &str) -> DbResult<bool> {
+async fn checks_unsettled(
+    conn: &cairn_core_base::storage::TrackedConnection,
+    uri: &str,
+) -> DbResult<bool> {
     if let Some(cairn_uri::CairnResource::ProjectCheckRequest { project, id }) =
         cairn_uri::parse_uri(uri)
     {
@@ -1171,7 +1177,7 @@ async fn checks_unsettled(conn: &crate::storage::TrackedConnection, uri: &str) -
     let Ok(coords) = crate::execution::checks_settlement::checks_coords(uri, None) else {
         return Ok(false);
     };
-    let Some(target) = crate::jobs::queries::job_id_for_node_coordinate_conn(
+    let Some(target) = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
         conn,
         &coords.project,
         coords.number,
@@ -1193,7 +1199,7 @@ async fn checks_unsettled(conn: &crate::storage::TrackedConnection, uri: &str) -
 /// issue can never fire if that issue was closed without merging, or if it is
 /// the subscriber's own issue, whose merge waits on the very handoff missing.
 async fn rebuild_can_fire(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     clause: &crate::orchestrator::wakes::RebuildClause,
 ) -> DbResult<bool> {
@@ -1231,7 +1237,7 @@ struct NodeRow {
 }
 
 async fn node_row(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<NodeRow>> {
     let mut rows = conn
@@ -1281,7 +1287,7 @@ enum Next {
 
 /// Queue the episode's `nudge`th steer for the node's next turn.
 async fn queue_steer(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     run_id: &str,
     text: &str,
@@ -1302,7 +1308,7 @@ async fn queue_steer(
 /// Whether a publication of the job's PR is in flight: its PR step is still
 /// running, or a held publication waits for the forge.
 pub(crate) async fn publication_in_flight(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
     Ok(conn
@@ -1324,7 +1330,7 @@ pub(crate) async fn publication_in_flight(
 /// unreadable, which owes nothing it can name); any other node owes its
 /// declared terminal artifact.
 async fn owed_handoff(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     node: &NodeRow,
     head: Option<&str>,
@@ -1369,7 +1375,7 @@ async fn owed_handoff(
 /// open: its open todos last updated after that version was written. A list
 /// left standing from before the handoff owes nothing.
 async fn open_work(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<Owed>> {
     let Some(row) = conn
@@ -1403,7 +1409,7 @@ async fn open_work(
 /// owes nothing or is not a recipe node on an unresolved issue. `head` and
 /// `gated` are as for [`settle_conn`].
 pub(crate) async fn owed_now(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     head: Option<&str>,
     gated: bool,
@@ -1419,7 +1425,7 @@ pub(crate) async fn owed_now(
 /// dead-air silence, so the next miss is asked afresh. A gated node's episode
 /// ends at its next submission instead (`merge_requests::submission`).
 pub(crate) async fn artifact_written_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     at: i64,
 ) -> DbResult<()> {
@@ -1447,7 +1453,7 @@ pub(crate) async fn artifact_written_conn(
 /// gated node's logical head. `gated` says the node is under the submission
 /// contract.
 pub(crate) async fn settle_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
     run_id: &str,
     head: Option<&str>,

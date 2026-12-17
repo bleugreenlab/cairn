@@ -44,7 +44,7 @@ fn create_child_task_inner(
         let dbs = orch.db.clone();
         let parent_job_id = input.parent_job_id.clone();
         async move {
-            crate::execution::routing::owning_db_for_job(&dbs, &parent_job_id)
+            cairn_core_base::routing::owning_db_for_job(&dbs, &parent_job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -245,7 +245,7 @@ fn create_child_task_inner(
             execution_id,
             turn_id,
             start_reason: TurnStartReason::Initial,
-            origin: crate::storage::LaunchOrigin::Background,
+            origin: cairn_core_base::storage::LaunchOrigin::Background,
             launch_claim: None,
         },
         None,

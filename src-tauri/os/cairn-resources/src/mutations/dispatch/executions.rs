@@ -261,16 +261,15 @@ pub(super) async fn dispatch(
                         original.start, filing.resolution.line()
                     )));
                 }
-                let agent = cairn_core::internal::callback::run_context::authenticated_agent(
-                    &orch.db, request,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
+                let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
                 let (author, appearance) = agent
                     .appearance(orch.services.clock.now())
                     .map_err(|error| build_failure(index, item, error))?;
-                let authorship = cairn_core::issues::crud::IssueAuthorship::new(author, appearance)
-                    .map_err(|error| build_failure(index, item, error.to_string()))?;
+                let authorship =
+                    cairn_core_base::issues::authorship::IssueAuthorship::new(author, appearance)
+                        .map_err(|error| build_failure(index, item, error.to_string()))?;
                 let outcome = cairn_core::internal::issues::mutations::create_issue_in_project(
                     orch,
                     project,

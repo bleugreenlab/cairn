@@ -14,6 +14,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
+use sha2::{Digest, Sha256};
+
 use crate::pack_index::{index_pack, IndexBounds, IndexError};
 use crate::packfile::{pack_scratch_dir, ExecutionPack};
 
@@ -30,6 +32,56 @@ pub fn frame_pack(pack: &[u8], index: &[u8]) -> Vec<u8> {
     framed.extend_from_slice(pack);
     framed.extend_from_slice(index);
     framed
+}
+
+#[derive(Clone)]
+pub struct ValidatedObjectPack {
+    pub pack: Vec<u8>,
+    pub index: Vec<u8>,
+    pub framed: Vec<u8>,
+    pub content_hash: String,
+    pub pack_checksum: String,
+}
+
+pub fn validate_pack_bytes(pack: Vec<u8>) -> Result<ValidatedObjectPack, String> {
+    let validated = validate_pack(&pack, PackLimits::default(), &std::env::temp_dir())
+        .map_err(|error| format!("validate object pack: {error}"))?;
+    let index = validated.index;
+    let framed = frame_pack(&pack, &index);
+    Ok(ValidatedObjectPack {
+        content_hash: content_sha256(&framed),
+        pack_checksum: validated.manifest.pack_checksum,
+        pack,
+        index,
+        framed,
+    })
+}
+
+pub fn content_sha256(bytes: &[u8]) -> String {
+    hex_hash(hash_bytes(bytes))
+}
+
+/// [`content_sha256`] over bytes that arrive in pieces, so a body streamed to
+/// disk is hashed without ever being held whole.
+#[derive(Default)]
+pub struct ContentHasher(Sha256);
+
+impl ContentHasher {
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(self) -> String {
+        hex_hash(self.0.finalize().into())
+    }
+}
+
+fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
+    Sha256::digest(bytes).into()
+}
+
+fn hex_hash(hash: [u8; 32]) -> String {
+    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// Decode the canonical frame. The legacy two-length envelope remains readable
@@ -1596,6 +1648,11 @@ fn validate_oid(oid: &str) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::testutil::{commit_all, git, init_repo, write_file};
+
+    #[test]
+    fn canonical_validator_rejects_corrupt_pack_bytes() {
+        assert!(validate_pack_bytes(b"not a git pack".to_vec()).is_err());
+    }
 
     fn objects_dir(repo: &Path) -> PathBuf {
         repo.join(".git/objects")

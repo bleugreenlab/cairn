@@ -188,7 +188,7 @@ pub struct Fact<'a> {
 }
 
 pub use crate::orchestrator::wakes::MutedDelivery;
-pub use crate::storage::LogDedupe;
+pub use cairn_core_base::storage::LogDedupe;
 
 /// What kind of address a field's value is, when it is one a sink can deliver
 /// to. A sink address bound to a field is refused at load unless the field
@@ -226,8 +226,8 @@ pub struct FieldSpec {
 
 /// A source-owned passive engagement check over an event's observation window.
 pub type EngagementSignal = for<'a> fn(
-    &'a crate::storage::LocalDb,
-    &'a crate::storage::FactRow,
+    &'a cairn_core_base::storage::LocalDb,
+    &'a cairn_core_base::storage::FactRow,
     &'a str,
     i64,
     i64,

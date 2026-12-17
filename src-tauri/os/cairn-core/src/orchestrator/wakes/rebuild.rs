@@ -74,7 +74,7 @@ use cairn_common::adjustment::Adjustment;
 use crate::orchestrator::build_change::BuildChange;
 use crate::orchestrator::Orchestrator;
 use crate::runs::branch::{commit_revision, not_reachable_on_main, CommitRefusal};
-use crate::storage::{RowExt, WakeMatch, WakeWindow};
+use cairn_core_base::storage::{RowExt, WakeMatch, WakeWindow};
 
 use super::store::{fact_clause_ref, list_subscriptions_for_job, subscribe_one_shot};
 use super::types::*;
@@ -299,7 +299,7 @@ impl Containment for StoreContainment<'_> {
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
             let db = self.orch.db.for_project(project).await;
-            let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
+            let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
             let store =
                 crate::runs::branch::resolve_for_project_read(self.orch, &project_id, "main")
                     .await?
@@ -317,7 +317,7 @@ impl Containment for StoreContainment<'_> {
     ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
         Box::pin(async move {
             let db = self.orch.db.for_project(project).await;
-            let project_id = crate::callback::run_context::project_id_by_key(&db, project)
+            let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
                 .await
                 .map_err(CommitRefusal::Unresolvable)?;
             crate::runs::branch::resolve_project_commit(self.orch, &project_id, revision).await
@@ -681,7 +681,7 @@ async fn judge(
 
 /// The project a subscriber job belongs to, as (id, key).
 async fn subscriber_project(orch: &Orchestrator, job_id: &str) -> Option<(String, String)> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     db.query_opt(

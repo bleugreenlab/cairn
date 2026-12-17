@@ -9,10 +9,10 @@ use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackR
 use cairn_core::internal::issues::mutations as issues;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::internal::text_edits::text_replacement::TextReplacement;
 use cairn_core::issues::comments;
 use cairn_core::issues::criteria::{self, payload::ParsedSuccess};
 use cairn_core::issues::filing_receipt;
+use cairn_core_base::text_edits::text_replacement::TextReplacement;
 use cairn_uri::CairnResource;
 
 /// The `success` key (or a spelling with only its meaning) of an issue
@@ -236,16 +236,15 @@ pub(super) async fn dispatch(
                     None => format!("Would create issue in project {project}: {title}"),
                 }
             } else {
-                let agent = cairn_core::internal::callback::run_context::authenticated_agent(
-                    &orch.db, request,
-                )
-                .await
-                .map_err(|error| build_failure(index, item, error))?;
+                let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                    .await
+                    .map_err(|error| build_failure(index, item, error))?;
                 let (author, appearance) = agent
                     .appearance(orch.services.clock.now())
                     .map_err(|error| build_failure(index, item, error))?;
-                let authorship = cairn_core::issues::crud::IssueAuthorship::new(author, appearance)
-                    .map_err(|error| build_failure(index, item, error.to_string()))?;
+                let authorship =
+                    cairn_core_base::issues::authorship::IssueAuthorship::new(author, appearance)
+                        .map_err(|error| build_failure(index, item, error.to_string()))?;
                 let description = match description {
                     Some(description) => Some(
                         cairn_core::internal::durable_content::normalize_text(
@@ -370,7 +369,7 @@ pub(super) async fn dispatch(
                 let comment_id =
                     resolve_issue_comment_id(&db, index, item, project, *number, *comment_seq)
                         .await?;
-                cairn_core::issues::comments::update(&db, &comment_id, content)
+                cairn_core_base::issues::comments::update(&db, &comment_id, content)
                     .await
                     .map_err(|error| build_failure(index, item, error.to_string()))?;
                 format!("Edited comment {comment_seq} on issue {project}/{number}")
@@ -391,7 +390,7 @@ pub(super) async fn dispatch(
                 let comment_id =
                     resolve_issue_comment_id(&db, index, item, project, *number, *comment_seq)
                         .await?;
-                cairn_core::issues::comments::delete(&db, &comment_id)
+                cairn_core_base::issues::comments::delete(&db, &comment_id)
                     .await
                     .map_err(|error| build_failure(index, item, error.to_string()))?;
                 format!("Deleted comment {comment_seq} on issue {project}/{number}")
@@ -1021,7 +1020,7 @@ fn parse_issue_text_edit(
 /// issue or comment to a clean not-found failure. The member URI embeds the
 /// issue number, so a seq that belongs to a different issue is rejected too.
 async fn resolve_issue_comment_id(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     index: usize,
     item: &ChangeItem,
     project: &str,
@@ -1032,7 +1031,7 @@ async fn resolve_issue_comment_id(
         .await
         .map_err(|error| build_failure(index, item, error.to_string()))?
         .ok_or_else(|| build_failure(index, item, format!("Issue {project}/{number} not found")))?;
-    cairn_core::issues::comments::id_for_issue_seq(db, &issue_id, comment_seq as i64)
+    cairn_core_base::issues::comments::id_for_issue_seq(db, &issue_id, comment_seq as i64)
         .await
         .map_err(|error| build_failure(index, item, error.to_string()))?
         .ok_or_else(|| {
@@ -1258,10 +1257,10 @@ fn parse_create_execution_spec(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
     use std::sync::Arc;
 
     fn test_orchestrator(db: LocalDb) -> Orchestrator {
@@ -1334,7 +1333,7 @@ mod tests {
             let error = parse_endorse(0, &item, item.payload.as_ref().unwrap()).unwrap_err();
             assert!(error.error.contains("endorse takes true or false"));
         }
-        let db = cairn_core::internal::storage::migrated_test_db("endorsement-dispatch.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("endorsement-dispatch.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,next_issue_number,created_at,updated_at)
@@ -1470,7 +1469,7 @@ mod tests {
 
     #[tokio::test]
     async fn appending_children_to_both_thread_addresses_records_the_thread_edge() {
-        let db = cairn_core::internal::storage::migrated_test_db("thread-child-dispatch.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("thread-child-dispatch.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, next_issue_number, created_at, updated_at)

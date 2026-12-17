@@ -135,8 +135,7 @@ pub(super) async fn writer(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err("This write requires the desktop operator or an authenticated run".into());
     }
-    let agent =
-        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
     Ok(Writer::Run {
         job_id: agent.job_id,
         home: agent.home,
@@ -957,7 +956,7 @@ pub async fn dispatch_resource_change_under_store(
         let page = crate::browsers::render_browser(
             orch,
             &resource,
-            cairn_core::browsers::BridgeFormat::Markdown,
+            cairn_core_base::browsers::BridgeFormat::Markdown,
             cairn_web::Mode::Full,
         )
         .await

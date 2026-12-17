@@ -15,10 +15,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use cairn_core::internal::callback::run_context::RunContext;
 use cairn_core::internal::gateway::{McpProgress, McpProgressSink};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::EventEmitter;
+use cairn_core_base::run_context::RunContext;
+use cairn_core_base::services::EventEmitter;
 
 use super::types::{RunCompletePayload, RunOutputPayload};
 

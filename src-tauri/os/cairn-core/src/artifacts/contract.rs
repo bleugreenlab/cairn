@@ -4,7 +4,7 @@
 
 use crate::models::ConfirmPolicy;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, DbResult, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, RowExt};
 
 /// Resolve the artifact schema *shape* for a node (its own schema, else inherited
 /// from a downstream context-edge target). `None` means no schema to validate
@@ -16,7 +16,7 @@ async fn resolve_artifact_schema(
 ) -> Option<crate::models::OutputSchemaInfo> {
     let node_id = node_id.to_string();
     let execution_id = execution_id.to_string();
-    let Ok(db) = crate::execution::routing::owning_db_for_execution(&orch.db, &execution_id).await
+    let Ok(db) = cairn_core_base::routing::owning_db_for_execution(&orch.db, &execution_id).await
     else {
         return None;
     };
@@ -42,7 +42,7 @@ async fn resolve_artifact_schema(
 async fn resolve_is_delivery(orch: &Orchestrator, node_id: &str, execution_id: &str) -> bool {
     let node_id = node_id.to_string();
     let execution_id = execution_id.to_string();
-    let Ok(db) = crate::execution::routing::owning_db_for_execution(&orch.db, &execution_id).await
+    let Ok(db) = cairn_core_base::routing::owning_db_for_execution(&orch.db, &execution_id).await
     else {
         return false;
     };
@@ -66,7 +66,7 @@ async fn resolve_ctx_self_schemas(
 ) -> Vec<crate::models::OutputSchemaInfo> {
     let node_id = node_id.to_string();
     let execution_id = execution_id.to_string();
-    let Ok(db) = crate::execution::routing::owning_db_for_execution(&orch.db, &execution_id).await
+    let Ok(db) = cairn_core_base::routing::owning_db_for_execution(&orch.db, &execution_id).await
     else {
         return Vec::new();
     };
@@ -275,7 +275,7 @@ async fn job_node_execution(
     job_id: &str,
 ) -> DbResult<Option<(Option<String>, Option<String>)>> {
     let job_id = job_id.to_string();
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
         .await
         .map_err(|e| DbError::internal(e.to_string()))?;
     db.read(|conn| {

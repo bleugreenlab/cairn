@@ -23,8 +23,8 @@ use tokio::sync::mpsc;
 use crate::messages::delivery::{latest_run_for_job, queue_system_direct};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use crate::services::GitClient;
-use crate::storage::RowExt;
+use cairn_core_base::services::GitClient;
+use cairn_core_base::storage::RowExt;
 
 pub mod home_owner;
 
@@ -538,7 +538,7 @@ pub async fn resolve_launch_coordinate(
             .ok_or_else(|| DevInstanceLaunchFailure::InvalidProject {
                 diagnostic: format!("project '{}' has no local repository", request.project_id),
             })?;
-    let managed_store = crate::jj::project_store_dir(&orch.config_dir, &repository_path);
+    let managed_store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository_path);
     // The store's git backend is the project's own `.git`, but its view of refs
     // is only as current as its last import: a commit that reached the checkout
     // after the last job provisioning is otherwise unresolvable here. Preparing
@@ -548,10 +548,10 @@ pub async fn resolve_launch_coordinate(
     // The import writes local bookmarks, so it runs under the per-store lock: an
     // import inside another writer's rollback window would be rewound by that
     // rollback (see `docs/jj-migration.md`).
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = managed_store.clone();
     let repository = repository_path.clone();
-    let journal = crate::execution::routing::owning_db_for_project(&orch.db, &request.project_id)
+    let journal = cairn_core_base::routing::owning_db_for_project(&orch.db, &request.project_id)
         .await
         .map_err(|error| DevInstanceLaunchFailure::InvalidProject {
             diagnostic: error.to_string(),
@@ -567,7 +567,7 @@ pub async fn resolve_launch_coordinate(
         // The bracket owns the guard on its own task, so a cancelled launcher
         // cannot release the writer exclusion while the import still runs.
         orch.bracket_store_mutation(store_guard, None, journal, &request.project_id, move || {
-            crate::jj::ensure_project_store(&jj, &store, &repository)
+            cairn_core_base::jj::ensure_project_store(&jj, &store, &repository)
         })
         .await
         .map(|(_guard, ())| ())
@@ -634,7 +634,10 @@ pub async fn resolve_launch_coordinate(
                     match checkout_provenance_branch(orch, &request.project_id, &source).await {
                         Some(branch) => branch,
                         None => {
-                            let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+                            let jj = cairn_core_base::jj::environment(
+                                &orch.jj_binary_path,
+                                &orch.config_dir,
+                            );
                             let store = managed_store.clone();
                             let commit = checkout.commit.clone();
                             let default_branch = row.1.clone();
@@ -1033,12 +1036,12 @@ fn cell_job_for_checkout(
 /// branch's code. Past that it is the first name in sorted order, so repeated
 /// launches of one checkout always agree on which instance they are.
 fn branch_naming_commit(
-    jj: &crate::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
     commit: &str,
     default_branch: Option<&str>,
 ) -> Option<String> {
-    let mut bookmarks = crate::jj::local_bookmarks_at(jj, store, commit).ok()?;
+    let mut bookmarks = cairn_core_base::jj::local_bookmarks_at(jj, store, commit).ok()?;
     bookmarks.sort();
     let default = default_branch
         .map(str::trim)
@@ -1622,11 +1625,11 @@ fn unix_time_ms() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::DbState;
-    use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::services::RealGitClient;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::services::RealGitClient;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
 
     #[test]
     fn legacy_dev_runner_discovery_is_narrow_and_hold_aware() {
@@ -1851,7 +1854,8 @@ mod tests {
             ],
         );
 
-        let db = crate::storage::migrated_test_db("dev-instance-caller-checkout.db").await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("dev-instance-caller-checkout.db").await;
         registered_project(&db, checkout.path()).await;
         let (orch, _config) = test_orchestrator(db, bin);
 
@@ -1936,7 +1940,7 @@ mod tests {
             "the fixture only means anything if the cell's head is detached"
         );
 
-        let db = crate::storage::migrated_test_db("dev-instance-detached.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("dev-instance-detached.db").await;
         registered_project(&db, checkout.path()).await;
         let (orch, _config) = test_orchestrator(db, bin);
 
@@ -2157,7 +2161,7 @@ mod tests {
             "the fixture only means anything if the job's tip and main's are one commit"
         );
 
-        let db = crate::storage::migrated_test_db("dev-instance-shared-tip.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("dev-instance-shared-tip.db").await;
         registered_project(&db, checkout.path()).await;
         db.write(|conn| {
             Box::pin(async move {
@@ -2263,7 +2267,7 @@ mod tests {
             ],
         );
 
-        let db = crate::storage::migrated_test_db("dev-instance-shared-tip.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("dev-instance-shared-tip.db").await;
         registered_project(&db, checkout.path()).await;
         let (orch, _config) = test_orchestrator(db, bin);
 
@@ -2315,7 +2319,7 @@ mod tests {
         let checkout = tempfile::TempDir::new().unwrap();
         init_project(checkout.path());
         commit_runtime_entrypoint(checkout.path());
-        let db = crate::storage::migrated_test_db("dev-instance-implicit.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("dev-instance-implicit.db").await;
         registered_project(&db, checkout.path()).await;
         let (orch, _config) = test_orchestrator(db, bin);
 
@@ -2370,7 +2374,7 @@ mod tests {
         };
         let checkout = tempfile::TempDir::new().unwrap();
         git(checkout.path(), &["init", "-q", "-b", "main"]);
-        let db = crate::storage::migrated_test_db("dev-instance-unproven.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("dev-instance-unproven.db").await;
         registered_project(&db, checkout.path()).await;
         let (orch, _config) = test_orchestrator(db, bin);
 
@@ -2417,7 +2421,7 @@ mod tests {
     async fn orchestrator_with_a_builder_node(
         db_name: &str,
     ) -> (Orchestrator, tempfile::TempDir, tempfile::TempDir) {
-        let db = crate::storage::migrated_test_db(db_name).await;
+        let db = cairn_core_base::storage::migrated_test_db(db_name).await;
         let checkout = tempfile::TempDir::new().unwrap();
         registered_project(&db, checkout.path()).await;
         db.write(|conn| {
@@ -2500,7 +2504,7 @@ mod tests {
         // before a lease is acquired.
         let checkout = tempfile::TempDir::new().unwrap();
         init_project(checkout.path());
-        let db = crate::storage::migrated_test_db("dev-instance-foreign-repo.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("dev-instance-foreign-repo.db").await;
         registered_project(&db, checkout.path()).await;
         let (orch, _config) = test_orchestrator(db, bin);
 

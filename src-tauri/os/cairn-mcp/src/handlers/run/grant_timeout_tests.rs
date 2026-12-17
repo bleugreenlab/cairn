@@ -245,12 +245,9 @@ async fn claim_to_commit(
             grant_widening: None,
             request: call.clone(),
             run_context: Some(
-                cairn_core::internal::callback::run_context::lookup_run_by_id(
-                    &orch.db.local,
-                    "run-feature",
-                )
-                .await
-                .unwrap(),
+                cairn_core_base::run_context::lookup_run_by_id(&orch.db.local, "run-feature")
+                    .await
+                    .unwrap(),
             ),
             resolved: vec![super::testing::shell(None)],
             tool_use_id: "grant-timeout-call".into(),
@@ -589,7 +586,7 @@ async fn restart_after_landed_commit_before_restore_settles_lost(bench: &mut Ben
     // claiming machine reconnects and reports that it holds nothing.
     let restarted = Orchestrator::builder(
         bench.orch.db.clone(),
-        Arc::new(cairn_core::internal::services::testing::TestServicesBuilder::new().build()),
+        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         bench.fx.home().to_path_buf(),
         cairn_core::surface_testing::surface_ports(),
     )

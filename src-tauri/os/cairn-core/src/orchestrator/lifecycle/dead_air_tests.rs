@@ -8,7 +8,7 @@ use super::handoff_followup_tests::{
 use crate::execution::dead_air::{ESCALATE_BASE_SECS, OPERATOR_AFTER_SECS};
 use crate::execution::handoff_followup::MissingHandoff;
 use crate::orchestrator::Orchestrator;
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 use cairn_db::turso::params;
 
 const HOUR: i64 = 60 * 60;

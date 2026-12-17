@@ -3,12 +3,12 @@ use super::file_mutations::FileChangePayload;
 use super::types::{mode_name, AppliedChange, TargetHash};
 use cairn_common::executor_paths::parse_node_scratch_target;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::git::diff::parse_patch_envelope;
 use cairn_core::internal::node_scratch::{
     owner::{self, NodeScratch},
     put::{put_checked, CheckedPutFile, PutBatch, PutMode, PutOptions},
 };
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::git::diff::parse_patch_envelope;
 use std::collections::BTreeMap;
 
 pub(super) const HASH_KIND: &str = "node-scratch-head";
@@ -38,10 +38,9 @@ impl Plan {
         if request.run_id.as_deref().is_none_or(str::is_empty) {
             return Ok(Self::default());
         }
-        let (run, db) =
-            cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
-                .await
-                .map_err(|error| (first, error))?;
+        let (run, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .map_err(|error| (first, error))?;
         let Some(owner) = owner::owner_for_job(&db, &run.job_id)
             .await
             .map_err(|error| (first, error))?

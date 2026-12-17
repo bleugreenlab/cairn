@@ -7,8 +7,8 @@ use crate::common;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::messages::send::append_direct_message;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
-use cairn_core::messages::db as msg_db;
+use cairn_core_base::messages as msg_db;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::collections::HashMap;
 use std::sync::Mutex;
@@ -110,7 +110,7 @@ pub async fn latest_direct_to(db: &LocalDb, recipient_run_id: &str) -> Option<St
             rows.next()
                 .await?
                 .map(|row| {
-                    use cairn_core::internal::storage::RowExt;
+                    use cairn_core_base::storage::RowExt;
                     row.text(0)
                 })
                 .transpose()

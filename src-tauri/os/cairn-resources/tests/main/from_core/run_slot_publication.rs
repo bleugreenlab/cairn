@@ -1,7 +1,6 @@
 //! Moved from cairn-core `mcp/handlers/run/mod.rs` (`slot_publication_tests`).
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::jj::tests::git_stdout;
 use cairn_core::internal::runs::batches::output::run_envelope;
 use cairn_core::internal::runs::batches::settlement::{BatchAnswer, RunFailure};
 use cairn_core::internal::runs::batches::{detached, BatchControl};
@@ -9,6 +8,7 @@ use cairn_core::internal::runs::publication::testing::*;
 use cairn_core::internal::runs::publication::{
     delta_barrier, prepare_slot_publication, SlotPublicationError,
 };
+use cairn_core_base::jj::tests::git_stdout;
 use cairn_mcp::handlers::run::slot_publication_testing::verify_queued_grant_binding;
 use cairn_mcp::handlers::run::*;
 

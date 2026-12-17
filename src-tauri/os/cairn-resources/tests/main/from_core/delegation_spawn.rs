@@ -96,14 +96,14 @@ async fn a_task_delegates_a_grandchild_under_itself_on_its_branch() {
     );
     assert_eq!(*executor.started.lock().unwrap(), vec![task.job_id.clone()]);
     assert_eq!(
-        cairn_core::jobs::queries::home_uri_for_job(&orch.db.local, &task.job_id)
+        cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, &task.job_id)
             .await
             .unwrap()
             .as_deref(),
         Some(nested)
     );
     assert_eq!(
-        cairn_core::jobs::queries::job_id_for_node_coordinate(
+        cairn_core_base::jobs::queries::job_id_for_node_coordinate(
             &orch.db.local,
             "prj",
             7,
@@ -423,7 +423,7 @@ async fn a_replaced_task_message_resumes_the_parked_parent_once() {
            FROM delegated_packets WHERE result_artifact_job_id = '{child}'"
     );
     let packet = text(&orch, &packet_sql).await.expect("the task's packet");
-    let home = cairn_core::jobs::queries::home_uri_for_job(&db, &child)
+    let home = cairn_core_base::jobs::queries::home_uri_for_job(&db, &child)
         .await
         .unwrap()
         .expect("the task's address");
@@ -543,7 +543,7 @@ async fn a_replaced_task_message_resumes_the_parked_parent_once() {
         "the same packet, anchor and task: {settled} vs {packet}"
     );
     assert_eq!(
-        cairn_core::jobs::queries::home_uri_for_job(&db, &child)
+        cairn_core_base::jobs::queries::home_uri_for_job(&db, &child)
             .await
             .unwrap()
             .as_deref(),

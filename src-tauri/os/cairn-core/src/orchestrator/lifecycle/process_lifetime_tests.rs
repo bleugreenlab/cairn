@@ -4,7 +4,7 @@ use super::warm_completion_tests::test_orchestrator;
 use super::{retire_unowned_idle, sweep_process_lifetimes, NotRetired, RetireCause, RetireGrounds};
 use crate::agent_process::process::RunHandle;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
+use cairn_core_base::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
 use std::time::{Duration, Instant};
 
 async fn fixture(
@@ -300,10 +300,10 @@ async fn process_lifetime_rechecks_facts_after_candidate_snapshot() {
         }
         register(&orch, 7200);
         let db = orch.db.local.clone();
-        let mut clock = crate::services::testing::MockClock::new();
+        let mut clock = cairn_core_base::services::testing::MockClock::new();
         clock.expect_now().times(1).returning(move || {
             let db = db.clone();
-            crate::storage::run_db_blocking(move || async move {
+            cairn_core_base::storage::run_db_blocking(move || async move {
                 let sql = if change == "turn" {
                     "INSERT INTO turns(id,job_id,session_id,run_id,sequence,state,start_reason,created_at,updated_at)
                      VALUES('turn','job','session','run',1,'pending','initial',1,1)"
@@ -317,7 +317,7 @@ async fn process_lifetime_rechecks_facts_after_candidate_snapshot() {
             10000
         });
         orch.services = std::sync::Arc::new(
-            crate::services::testing::TestServicesBuilder::new()
+            cairn_core_base::services::testing::TestServicesBuilder::new()
                 .with_clock(clock)
                 .build(),
         );
@@ -332,7 +332,7 @@ async fn process_lifetime_rechecks_facts_after_candidate_snapshot() {
 
 struct ObservedChild(std::sync::Arc<std::sync::atomic::AtomicBool>);
 
-impl crate::services::ChildProcess for ObservedChild {
+impl cairn_core_base::services::ChildProcess for ObservedChild {
     fn id(&self) -> u32 {
         i32::MAX as u32
     }
@@ -368,9 +368,9 @@ async fn process_lifetime_teardown_releases_admission_and_keeps_terminal() {
              VALUES('request','private-runtime','codex','ordinary:run','{"residentProcessUnits":1,"logicalStreamUnits":1}',0,1,'active','owner',7,9999999999,1,1);"#
     ).await.unwrap();
     let killed = Arc::new(AtomicBool::new(false));
-    let child = Arc::new(Mutex::new(Some(
-        Box::new(ObservedChild(killed.clone())) as Box<dyn crate::services::ChildProcess>
-    )));
+    let child =
+        Arc::new(Mutex::new(Some(Box::new(ObservedChild(killed.clone()))
+            as Box<dyn cairn_core_base::services::ChildProcess>)));
     let mut handle = RunHandle::new(
         child.clone(),
         Arc::new(Mutex::new(None)),

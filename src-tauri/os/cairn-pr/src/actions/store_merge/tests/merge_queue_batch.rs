@@ -30,7 +30,7 @@ landing:
 async fn fixture(bin: &str) -> MergeFixture {
     let fx = setup_clean_merge_seeded(
         bin,
-        cairn_core::internal::services::RealGitClient,
+        cairn_core_base::services::RealGitClient,
         &[
             (".cairn/config.yaml", CONFIG),
             ("migrations/0001_init.sql", "SELECT 1;\n"),
@@ -69,7 +69,7 @@ fn repo(fx: &MergeFixture) -> String {
 }
 
 fn base(fx: &MergeFixture) -> String {
-    cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap()
+    cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap()
 }
 
 fn origin_main(fx: &MergeFixture) -> String {
@@ -249,8 +249,7 @@ async fn a_candidate_sealed_in_the_store_is_accepted_by_execution_with_its_seale
         .expect("pinning the same candidate again is a no-op");
     assert!(pin_merge_queue_candidate(&repo(&fx), &batch.id, &base(&fx)).is_err());
     assert_eq!(
-        cairn_core::internal::jj::logical_tree_hash(&fx.jj, &fx.store, &sealed.candidate_sha)
-            .unwrap(),
+        cairn_core_base::jj::logical_tree_hash(&fx.jj, &fx.store, &sealed.candidate_sha).unwrap(),
         sealed.tree_oid
     );
     let filed = submit_merge_queue_batch(

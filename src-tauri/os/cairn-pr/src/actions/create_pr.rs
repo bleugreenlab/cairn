@@ -1,7 +1,7 @@
 //! Sync an edited `create-pr` artifact's prose into the PR it already produced.
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 use cairn_core::merge_requests::context::{db_error, query_mr_context_for_create_pr_artifact_job};
@@ -80,10 +80,8 @@ async fn publish_merge_request_branch(
     mr_id: &str,
 ) -> Result<(String, Option<String>), String> {
     let branch = source_branch_for_merge_request(&orch.db.local, mr_id).await?;
-    let store = cairn_core::internal::jj::project_store_dir(
-        &orch.config_dir,
-        std::path::Path::new(repo_path),
-    );
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(repo_path));
     let head = cairn_core::internal::orchestrator::base_advance::publish_managed_branch_from_host(
         orch, &store, &branch,
     )
@@ -261,7 +259,7 @@ pub async fn ensure_pr_artifact_writable(
     live: bool,
     act: GatedAct,
 ) -> Result<PrGate, String> {
-    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let owned_job_id = job_id.to_string();
@@ -512,7 +510,7 @@ async fn publish_pr_branch_past_barrier(
         .await
         .map_err(|error| format!("{error}. {}", publish_failure_remedy(&error)))?;
 
-    let origin_tip = cairn_core::internal::git::origin_branch_tip(
+    let origin_tip = cairn_core_base::git::origin_branch_tip(
         &*orch.services.git,
         std::path::Path::new(&mr.repo_path),
         &branch,
@@ -578,7 +576,7 @@ pub(super) async fn latest_artifact_version(
     job_id: &str,
     output_name: &str,
 ) -> Result<(String, i32, serde_json::Value), String> {
-    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let (job_id, output_name) = (job_id.to_string(), output_name.to_string());
@@ -1020,7 +1018,7 @@ pub mod prose_edit_seam {
         body: Option<&str>,
     ) -> Option<Result<(), String>> {
         let (script, probes) = SEAMS.lock().unwrap().get(repo_path).cloned()?;
-        let store = cairn_core::internal::jj::project_store_dir(
+        let store = cairn_core_base::jj::project_store_dir(
             &orch.config_dir,
             std::path::Path::new(repo_path),
         );
@@ -1048,8 +1046,8 @@ mod tests {
         migrated_db, seed_local_open_merge_request, seed_remote_open_merge_request,
         test_orchestrator,
     };
-    use cairn_core::internal::services::testing::MockGitClient;
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::services::testing::MockGitClient;
+    use cairn_core_base::storage::RowExt;
 
     #[tokio::test(flavor = "current_thread")]
     async fn sync_create_pr_artifact_updates_local_merge_request_cache() {

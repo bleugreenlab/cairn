@@ -322,7 +322,7 @@ async fn a_tail_cut_off_after_the_settle_is_finished_at_boot() {
             cairn_db::stored_status::notifications::FailureOwner::Operator,
         ));
         let db = orch.db.local.clone();
-        crate::storage::run_db_blocking(move || async move {
+        cairn_core_base::storage::run_db_blocking(move || async move {
             db.execute(
                 "INSERT INTO turn_end_tails_owed (turn_id, job_id, run_id, owed_at_ms)
                  VALUES ('child-turn-1', ?1, 'run-child', ?2)",

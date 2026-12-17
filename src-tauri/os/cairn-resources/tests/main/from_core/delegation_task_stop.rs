@@ -42,7 +42,7 @@ async fn patch_task(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_spawner_stops_its_blocking_task_and_its_parked_call_returns() {
     let (orch, child, _requests) = spawn_and_park("spawner-stops-task.db").await;
-    let task_uri = cairn_core::jobs::queries::home_uri_for_job(&orch.db.local, &child)
+    let task_uri = cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, &child)
         .await
         .unwrap()
         .expect("the task's address");
@@ -146,7 +146,7 @@ async fn a_spawner_stops_its_blocking_task_and_its_parked_call_returns() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_stop_interrupts_and_ends_the_live_processes_of_a_task_and_its_sub_task() {
     let (orch, child, _requests) = spawn_and_park("spawner-stops-live-task.db").await;
-    let task_uri = cairn_core::jobs::queries::home_uri_for_job(&orch.db.local, &child)
+    let task_uri = cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, &child)
         .await
         .unwrap()
         .expect("the task's address");

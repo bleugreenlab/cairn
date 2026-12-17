@@ -6,7 +6,7 @@ use cairn_core::internal::resource_support::query::find_query_value;
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{record_end, ReadLimits, RecordPage};
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// The default page of a message stream.
 const DEFAULT_MESSAGE_LIMIT: i64 = 50;
@@ -191,10 +191,10 @@ async fn read_channel_page(
     channel_id: &str,
     query: &MessageQuery,
     limit: Option<i64>,
-) -> Result<cairn_core::messages::db::ChannelPage, String> {
+) -> Result<cairn_core_base::messages::ChannelPage, String> {
     let before = resolve_cursor(db, query.before.as_deref()).await?;
     let after = resolve_cursor(db, query.after.as_deref()).await?;
-    cairn_core::messages::db::query_channel(
+    cairn_core_base::messages::query_channel(
         db,
         channel_type,
         channel_id,
@@ -214,7 +214,7 @@ async fn read_channel_page(
 /// lower bound. `base` is the channel's resource address.
 fn earlier_line(
     base: &str,
-    page: &cairn_core::messages::db::ChannelPage,
+    page: &cairn_core_base::messages::ChannelPage,
     query: &MessageQuery,
     limit: Option<i64>,
 ) -> String {
@@ -468,7 +468,7 @@ pub(super) async fn read_project_message(
         Err(error) => return Err(format!("Failed to read {received}: {error}")),
     };
     let uri = cairn_uri::build_message_uri(project_key, resolved.number);
-    let msg = match cairn_core::messages::db::get_message_by_id_async(db, &resolved.id).await {
+    let msg = match cairn_core_base::messages::get_message_by_id_async(db, &resolved.id).await {
         Ok(Some(msg)) => msg,
         Ok(None) => return Err(not_found()),
         Err(error) => return Err(format!("Failed to read {uri}: {error}")),
@@ -511,7 +511,7 @@ pub(super) async fn read_project_message(
 /// Symmetric with the `/messages` append target: `task_name = None` reads the
 /// home's own direct messages, `Some` reads a sub-task's. Returns the direct
 /// messages where the resolved job is sender or recipient across all of its
-/// runs, oldest first, windowed as [`cairn_core::messages::db::query_directs_for_job`]
+/// runs, oldest first, windowed as [`cairn_core_base::messages::query_directs_for_job`]
 /// describes.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_node_messages(
@@ -570,7 +570,7 @@ pub(super) async fn node_messages_page(
         )
         .await?;
 
-    let page = cairn_core::messages::db::query_directs_for_job(
+    let page = cairn_core_base::messages::query_directs_for_job(
         db,
         &job_id,
         query.since,
@@ -657,7 +657,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn message_time_bounds_filter_before_counting_and_paging() {
         use cairn_common::query::QueryParam;
-        let db = cairn_core::internal::storage::migrated_test_db("message-time-bounds.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("message-time-bounds.db").await;
         let start = cairn_core::internal::clock::parse_time_bound(
             cairn_core::internal::clock::host(),
             "since",
@@ -710,7 +710,7 @@ mod tests {
                 assert_eq!((query.since, query.until), (Some(start), Some(end)));
             }
             let query = super::parse_message_query(&params, true).unwrap();
-            let page = cairn_core::messages::db::query_channel(
+            let page = cairn_core_base::messages::query_channel(
                 &db,
                 &cairn_core::models::ChannelType::Project,
                 "p",
@@ -748,7 +748,7 @@ mod tests {
     /// headed by the thread's own address.
     #[tokio::test(flavor = "current_thread")]
     async fn a_threads_messages_show_its_newest_directs_across_runs_with_urgency() {
-        let db = cairn_core::internal::storage::migrated_test_db("thread-node-messages.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("thread-node-messages.db").await;
         let mut script = String::from(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
@@ -899,7 +899,7 @@ mod tests {
     /// A project board and an issue channel of sixty messages each, written
     /// in order a second apart.
     async fn channels_of_sixty() -> cairn_core::internal::orchestrator::Orchestrator {
-        let db = cairn_core::internal::storage::migrated_test_db("channel-pages.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("channel-pages.db").await;
         let mut script = String::from(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);",

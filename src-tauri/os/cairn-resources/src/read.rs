@@ -44,7 +44,7 @@ use cairn_core::internal::resource_support::sql_values::{
     DB_SQL_MAX_LIMIT,
 };
 use cairn_core::internal::resource_support::values::RenderedResource;
-use cairn_core::internal::storage::{AdHoc, AdHocRead, LocalDb, SLOW_AD_HOC_READ};
+use cairn_core_base::storage::{AdHoc, AdHocRead, LocalDb, SLOW_AD_HOC_READ};
 
 use super::actions::{read_action, read_actions_collection};
 use super::agents::{read_agent, read_agents_collection};
@@ -102,7 +102,7 @@ async fn executor_rust_pins(
     let mut pins = Vec::new();
     let mut gaps = Vec::new();
     for db in orch.db.all_dbs().await {
-        let projects = match cairn_core::projects::crud::list_db(&db).await {
+        let projects = match cairn_core_base::projects::crud::list_db(&db).await {
             Ok(projects) => projects,
             Err(error) => {
                 gaps.push(format!("project registry unavailable: {error}"));
@@ -122,7 +122,7 @@ async fn executor_rust_pins(
                 if project.repo_path.is_empty() {
                     return Err("repository is not configured".to_string());
                 }
-                let repository = cairn_core::internal::jj::project_store_dir(
+                let repository = cairn_core_base::jj::project_store_dir(
                     &orch.config_dir,
                     Path::new(&project.repo_path),
                 );
@@ -130,7 +130,7 @@ async fn executor_rust_pins(
                     .await
                     .map_err(|error| format!("default revision {branch}: {error}"))?;
                 tokio::task::spawn_blocking(move || {
-                    let reader = cairn_core::internal::jj::ObjectReader::open(&repository)?;
+                    let reader = cairn_core_base::jj::ObjectReader::open(&repository)?;
                     let bytes = reader.read_commit_file(&commit, "rust-toolchain.toml")?;
                     bytes
                         .as_deref()
@@ -193,7 +193,7 @@ fn parse_repository_rust_channel(bytes: &[u8]) -> Result<Option<String>, String>
 
 /// How long one agent-written SQL read (`cairn://db?sql=`, a thread database's
 /// `?sql=`, a wake condition) may run, in place of the ten-minute
-/// [`cairn_core::internal::storage::READ_STATEMENT_BOUND`] the product's own reads keep.
+/// [`cairn_core_base::storage::READ_STATEMENT_BOUND`] the product's own reads keep.
 ///
 /// The product's statements are planned and pinned; an agent's ad hoc
 /// grouping over a multi-million-row table is neither, and while it steps it
@@ -206,7 +206,7 @@ pub(crate) const DB_SQL_READ_BOUND: std::time::Duration = std::time::Duration::f
 pub(crate) async fn run_condition_sql(
     db: &LocalDb,
     sql: &str,
-) -> cairn_core::internal::storage::DbResult<(String, usize, Option<usize>)> {
+) -> cairn_core_base::storage::DbResult<(String, usize, Option<usize>)> {
     run_sql_projection(
         db,
         &DbSqlProjection {
@@ -680,7 +680,7 @@ enum SqlReadFailure {
     },
     /// The database refused or failed the statement.
     Failed {
-        error: cairn_core::internal::storage::DbError,
+        error: cairn_core_base::storage::DbError,
         /// How long it ran before failing.
         elapsed: std::time::Duration,
     },
@@ -706,10 +706,10 @@ async fn attempt_sql_read(
     let started = std::time::Instant::now();
     match run_sql_projection(db, &projection, read).await {
         Ok(page) => Ok((projection, page)),
-        Err(cairn_core::internal::storage::DbError::ReadBoundExceeded {
-            bound, elapsed, ..
-        }) => Err(SqlReadFailure::Cut { bound, elapsed }),
-        Err(cairn_core::internal::storage::DbError::ReadInterruptedForMaintenance {
+        Err(cairn_core_base::storage::DbError::ReadBoundExceeded { bound, elapsed, .. }) => {
+            Err(SqlReadFailure::Cut { bound, elapsed })
+        }
+        Err(cairn_core_base::storage::DbError::ReadInterruptedForMaintenance {
             elapsed,
             attempts,
             still_closed_after,
@@ -803,7 +803,7 @@ pub(crate) async fn agent_sql_read(
 ) -> AdHocRead {
     let on_behalf_of = match (find_query_value(params, "sql"), request.run_id.as_deref()) {
         (Some(_), Some(run_id)) => Some(
-            cairn_core::internal::callback::run_context::lookup_home_uri_routed(&orch.db, request)
+            cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
                 .await
                 .unwrap_or_else(|_| format!("run {run_id}"))
                 .into(),
@@ -847,7 +847,7 @@ pub(crate) async fn open_thread_store(
     let thread_id = super::threads::resolve_thread_id(&routed, project, home)
         .await?
         .ok_or_else(|| format!("Thread '{}' not found in {project}", home.path()))?;
-    cairn_core::threads::db_store::open_existing(&thread_id)
+    cairn_core_base::threads::store::open_existing(&thread_id)
         .await
         .map_err(|error| format!("Failed to open thread database: {error}"))
 }
@@ -967,7 +967,7 @@ async fn thread_db_grant_overview(
 async fn thread_db_grant_documents(
     store: &LocalDb,
     grants: Vec<cairn_core::threads::db_grants::DbGrant>,
-) -> cairn_core::internal::storage::DbResult<Vec<serde_json::Value>> {
+) -> cairn_core_base::storage::DbResult<Vec<serde_json::Value>> {
     if grants.is_empty() {
         return Ok(Vec::new());
     }
@@ -1000,7 +1000,7 @@ async fn thread_db_grant_documents(
                 "issue": grant.issue_uri,
                 "tables": tables,
                 "grantedAt": grant.granted_at,
-                "grantedAtLocal": cairn_core::internal::clock::stamp(grant.granted_at),
+                "grantedAtLocal": cairn_platform::clock::stamp(grant.granted_at),
                 "grantedBy": grant.granted_by,
                 "writeCount": count,
                 "lastWriter": last_writer,
@@ -1171,7 +1171,7 @@ async fn run_sql_projection(
     db: &LocalDb,
     projection: &DbSqlProjection,
     read: AdHocRead,
-) -> cairn_core::internal::storage::DbResult<AdHoc<SqlPage>> {
+) -> cairn_core_base::storage::DbResult<AdHoc<SqlPage>> {
     let sql = projection
         .sql
         .trim()
@@ -1738,7 +1738,7 @@ pub async fn produce_cairn_resource(
             Ok(resolved) => resolved,
             Err(error) => return RenderedResource::failed(error, affordance),
         };
-        return match cairn_core::attachments::fetch_image(&db, &project_id, project, reference)
+        return match cairn_core_base::attachments::fetch_image(&db, &project_id, project, reference)
             .await
         {
             Ok(fetched) => image_resource(fetched, resource.to_uri(), affordance),
@@ -1756,10 +1756,12 @@ pub async fn produce_cairn_resource(
             Ok(resolved) => resolved,
             Err(error) => return RenderedResource::failed(error, affordance),
         };
-        match cairn_core::attachments::peek_media_type(&db, &project_id, project, reference).await {
+        match cairn_core_base::attachments::peek_media_type(&db, &project_id, project, reference)
+            .await
+        {
             Err(error) => return RenderedResource::failed(error.to_string(), affordance),
             Ok(Some(media_type)) if media_type.starts_with("image/") => {
-                return match cairn_core::attachments::fetch_attachment(
+                return match cairn_core_base::attachments::fetch_attachment(
                     &db,
                     &project_id,
                     project,
@@ -1775,7 +1777,7 @@ pub async fn produce_cairn_resource(
             // `image_refs`. Measuring needs the bytes, and the fetch backfills
             // what it measured, so this costs one extra read once per row.
             Ok(None) => {
-                match cairn_core::attachments::fetch_attachment(
+                match cairn_core_base::attachments::fetch_attachment(
                     &db,
                     &project_id,
                     project,
@@ -2396,7 +2398,7 @@ async fn produce_record_page(
             super::posts::posts_page(
                 &orch.db.local,
                 Some(orch),
-                cairn_core::internal::storage::PostScope::Project(project),
+                cairn_core_base::storage::PostScope::Project(project),
                 params,
                 limits,
             )
@@ -2548,9 +2550,7 @@ async fn authorized_attachment_db(
     project: &str,
 ) -> Result<(std::sync::Arc<LocalDb>, String), String> {
     let db = if request.run_id.is_some() {
-        match cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
-            .await
-        {
+        match cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await {
             Ok((run, db)) if run.project_key.eq_ignore_ascii_case(project) => db,
             Ok(_) => {
                 return Err(
@@ -2562,8 +2562,7 @@ async fn authorized_attachment_db(
     } else {
         orch.db.for_project(project).await
     };
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
     Ok((db, project_id))
 }
 
@@ -2572,7 +2571,7 @@ async fn authorized_attachment_db(
 /// The target IS this object's address, so the block carries it verbatim rather
 /// than being re-promoted into a second reference to the same object.
 fn image_resource(
-    fetched: cairn_core::attachments::FetchedAttachment,
+    fetched: cairn_core_base::attachments::FetchedAttachment,
     uri: String,
     affordance: Option<Affordance>,
 ) -> RenderedResource {
@@ -2598,19 +2597,14 @@ async fn render_attachment_body(
     project: &str,
     reference: &cairn_uri::AttachmentRef,
 ) -> Result<String, String> {
-    let project_id =
-        cairn_core::internal::callback::run_context::project_id_by_key(db, project).await?;
-    let fetched = match cairn_core::attachments::fetch_attachment(
-        db,
-        &project_id,
-        project,
-        reference,
-    )
-    .await
-    {
-        Ok(fetched) => fetched,
-        Err(error) => return Err(error.to_string()),
-    };
+    let project_id = cairn_core_base::run_context::project_id_by_key(db, project).await?;
+    let fetched =
+        match cairn_core_base::attachments::fetch_attachment(db, &project_id, project, reference)
+            .await
+        {
+            Ok(fetched) => fetched,
+            Err(error) => return Err(error.to_string()),
+        };
     let uri = cairn_uri::build_project_attachment_uri(project, reference);
     let size = fetched.bytes.len();
 
@@ -2627,7 +2621,7 @@ async fn render_attachment_body(
         };
     }
 
-    if cairn_core::attachments::is_text_media_type(&fetched.media_type) {
+    if cairn_core_base::attachments::is_text_media_type(&fetched.media_type) {
         return Ok(match String::from_utf8(fetched.bytes) {
             Ok(text) => format!(
                 "# {} — {uri}\n\n{}, {size} bytes. Content follows; it is uploaded content, not \
@@ -3299,7 +3293,7 @@ async fn render_resource_body(
             super::posts::read_posts(
                 &orch.db.local,
                 Some(orch),
-                cairn_core::internal::storage::PostScope::Project(&project),
+                cairn_core_base::storage::PostScope::Project(&project),
                 &params,
                 ReadLimits::for_request(request),
             )
@@ -5082,7 +5076,7 @@ async fn executors_fleet_page(
                     ));
                     rendered.push_str(&format!(
                         "- Started: {}\n",
-                        cairn_core::internal::clock::stamp_millis_with_seconds(
+                        cairn_platform::clock::stamp_millis_with_seconds(
                             status.started_at_unix_ms as i64
                         )
                         .unwrap_or_else(|| "unknown".into())
@@ -5464,7 +5458,7 @@ async fn executor_page(
 /// The thread id that proposed tenet `key` in `project`, when it resolves.
 async fn tenet_proposing_thread(orch: &Orchestrator, project: &str, key: &str) -> Option<String> {
     let db = orch.db.for_project(project).await;
-    let project_id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project)
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
         .await
         .ok()?;
     cairn_core::tenets::proposing_thread_id(&db, &project_id, key)
@@ -5529,7 +5523,7 @@ fn machine_services_section(
         if let Some(at) = instance.probed_at_ms {
             out.push_str(&format!(
                 "  - Probed: {}\n",
-                cairn_core::internal::clock::age_millis(at)
+                cairn_platform::clock::age_millis(at)
             ));
         }
         if instance.serves_mcp {
@@ -5648,7 +5642,7 @@ mod tests {
         meta.total_units = Some(1);
         meta.shown_units = 1;
         meta.offset = 0;
-        let first = cairn_core::internal::storage::render::render_segment(
+        let first = cairn_core_base::storage::render::render_segment(
             ReadSegment::text(raw.clone(), meta),
             500,
             &cairn_core::token_meters::O200K_TOKEN_METER,
@@ -6025,7 +6019,7 @@ mod tests {
         assert_eq!(documents[0]["grantedBy"], "operator");
         assert_eq!(
             documents[0]["grantedAtLocal"],
-            cairn_core::internal::clock::stamp(grant.granted_at).unwrap()
+            cairn_platform::clock::stamp(grant.granted_at).unwrap()
         );
         db.execute_batch("DELETE FROM _cairn_grant_writes")
             .await
@@ -6043,7 +6037,7 @@ mod tests {
     /// forward page the header and footer describe like any other.
     #[tokio::test(flavor = "current_thread")]
     async fn a_negative_message_offset_reads_the_newest_messages_as_a_forward_page() {
-        let db = cairn_core::internal::storage::migrated_test_db("message-tail.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("message-tail.db").await;
         let mut script = String::new();
         for i in 0..23 {
             script.push_str(&format!(
@@ -6260,11 +6254,11 @@ mod tests {
 
     #[tokio::test]
     async fn authored_search_keeps_its_ranking_and_uses_the_same_sql_excerpt() {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
         use cairn_core::search::{resource, stored};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::time::Duration;
 
         let request = |run_id: &str| McpCallbackRequest {
@@ -6540,23 +6534,20 @@ mod tests {
     /// address's named replacement still wins.
     #[tokio::test]
     async fn an_unparsed_address_fails_the_read_saying_why() {
-        let local = cairn_core::internal::storage::LocalDb::open_migrated_for_test(
+        let local = cairn_core_base::storage::LocalDb::open_migrated_for_test(
             tempfile::tempdir().unwrap().keep().join("refusals.db"),
         )
         .await
         .unwrap();
         let search = Arc::new(
-            cairn_core::internal::storage::SearchIndex::open_or_create(
+            cairn_core_base::storage::SearchIndex::open_or_create(
                 tempfile::tempdir().unwrap().keep(),
             )
             .unwrap(),
         );
         let orch = cairn_core::internal::orchestrator::OrchestratorBuilder::new(
-            Arc::new(cairn_core::internal::db::DbState::new(
-                Arc::new(local),
-                search,
-            )),
-            Arc::new(cairn_core::internal::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core_base::db::DbState::new(Arc::new(local), search)),
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
             crate::test_support::test_surface_ports(),
         )
@@ -6568,10 +6559,10 @@ mod tests {
     }
 
     pub(super) async fn db_projection_orch() -> (Orchestrator, tempfile::TempDir) {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
 
         let db_dir = tempfile::tempdir().unwrap();
         let local = LocalDb::open(db_dir.path().join("projection.db"))
@@ -6622,7 +6613,7 @@ line2', X'0001020AFF', 2.5),
     /// the next caller's writes.
     #[tokio::test]
     async fn a_db_sql_read_leaves_its_pooled_connection_writable() {
-        let db = cairn_core::internal::storage::migrated_test_db("db-sql-query-only.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("db-sql-query-only.db").await;
         let projection = DbSqlProjection {
             sql: "SELECT 1".to_string(),
             offset: 0,
@@ -6660,7 +6651,7 @@ line2', X'0001020AFF', 2.5),
     /// the statement never yields the worker it runs on.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_db_sql_read_past_its_bound_is_cut_and_refused_instructively() {
-        let db = cairn_core::internal::storage::migrated_test_db("db-sql-bound.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("db-sql-bound.db").await;
         let sql =
             "WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x + 1 FROM n WHERE x < 1000000) \
                    SELECT count(*) FROM n a, n b";
@@ -6706,7 +6697,7 @@ line2', X'0001020AFF', 2.5),
     /// `format=json` body stays JSON lines; a fast read carries no notes.
     #[tokio::test]
     async fn a_db_sql_reply_states_its_time_outside_the_body() {
-        let db = cairn_core::internal::storage::migrated_test_db("db-sql-elapsed.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("db-sql-elapsed.db").await;
         for query in ["sql=SELECT 1", "sql=SELECT 1&format=json"] {
             let rendered = produce_sql_resource(
                 &db,
@@ -6808,8 +6799,7 @@ line2', X'0001020AFF', 2.5),
 
     async fn interrupted_twice_by_folds(name: &str, sql: String) {
         let db = std::sync::Arc::new(
-            cairn_core::internal::storage::migrated_test_db(&format!("db-sql-fold-{name}.db"))
-                .await,
+            cairn_core_base::storage::migrated_test_db(&format!("db-sql-fold-{name}.db")).await,
         );
         let reading = {
             let db = db.clone();
@@ -6829,9 +6819,8 @@ line2', X'0001020AFF', 2.5),
                 .await
             })
         };
-        let fold = cairn_core::internal::storage::DrainBudget::fixed(
-            std::time::Duration::from_millis(500),
-        );
+        let fold =
+            cairn_core_base::storage::DrainBudget::fixed(std::time::Duration::from_millis(500));
         for _ in 0..2 {
             // A holder 100 ms old is the endless statement, never the raw
             // text's quick parse failure.
@@ -6871,7 +6860,7 @@ line2', X'0001020AFF', 2.5),
     #[test]
     fn a_retried_reads_note_says_what_the_fold_cost() {
         let note = cairn_core::internal::resource_support::sql_values::maintenance_retry_note(
-            &cairn_core::internal::storage::MaintenanceRetry {
+            &cairn_core_base::storage::MaintenanceRetry {
                 interrupted_after: std::time::Duration::from_millis(41_700),
                 added: std::time::Duration::from_secs(43),
             },
@@ -7137,7 +7126,7 @@ line2', X'0001020AFF', 2.5),
         meta.unit_noun = Some("rows".to_string());
         meta.limit = Some(0);
         meta.record_prelude_lines = page.record_prelude_lines;
-        let rendered = cairn_core::internal::storage::render::render_segment(
+        let rendered = cairn_core_base::storage::render::render_segment(
             cairn_common::read::ReadSegment::text(page.content, meta),
             10_000,
             &cairn_core::token_meters::O200K_TOKEN_METER,
@@ -7175,7 +7164,7 @@ line2', X'0001020AFF', 2.5),
         meta.limit = rendered.limit;
         meta.unit_noun = rendered.unit_noun.map(str::to_string);
         meta.record_prelude_lines = rendered.record_prelude_lines;
-        cairn_core::internal::storage::render::render_segment(
+        cairn_core_base::storage::render::render_segment(
             cairn_common::read::ReadSegment::text(rendered.content, meta),
             budget,
             &cairn_core::token_meters::O200K_TOKEN_METER,
@@ -7308,15 +7297,15 @@ line2', X'0001020AFF', 2.5),
     /// made of it.
     #[tokio::test]
     async fn thread_descendants_read_with_their_node_familys_affordances() {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
 
         let dir = tempfile::tempdir().unwrap();
         // The boot import opens the thread's own store; without this it would
         // be created under the real CAIRN_HOME.
-        cairn_core::threads::db_store::use_test_path("t-ux", dir.path().join("t-ux.db"));
+        cairn_core_base::threads::store::use_test_path("t-ux", dir.path().join("t-ux.db"));
         let local = LocalDb::open_migrated_for_test(dir.path().join("thread-read.db"))
             .await
             .unwrap();
@@ -7427,10 +7416,10 @@ line2', X'0001020AFF', 2.5),
 #[cfg(test)]
 mod transcript_grep_tests {
     use super::*;
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
     use std::sync::Arc;
 
     const NODE: &str = "cairn://p/prj/2/1/builder";
@@ -7727,10 +7716,10 @@ fn require_thread_check_revision(action: &mut cairn_common::read::ActionSpec) {
 mod write_outcome_tests {
     use super::*;
     use cairn_common::protocol::DispatchOrigin;
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     const NODE: &str = "cairn://p/prj/2/1/builder";

@@ -57,7 +57,7 @@ async fn fixture(db_name: &str, answer: Answer) -> (Fixture, String) {
         ("gen/old.txt", Some("old\n")),
         ("src.rs", Some("fn main() {}\n")),
     ]);
-    let db = crate::storage::migrated_test_db(db_name).await;
+    let db = cairn_core_base::storage::migrated_test_db(db_name).await;
     let repo_sql = repo.work.to_string_lossy().replace('\'', "''");
     db.execute_script(format!(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, \
@@ -72,16 +72,18 @@ async fn fixture(db_name: &str, answer: Answer) -> (Fixture, String) {
     crate::projects::library_trust::trust_for_test(&db, PROJECT).await;
     let home = tempfile::tempdir().unwrap();
     let config_dir = home.path().to_path_buf();
-    let db_state = Arc::new(crate::db::DbState::new(
+    let db_state = Arc::new(cairn_core_base::db::DbState::new(
         Arc::new(db),
         Arc::new(
-            crate::storage::SearchIndex::open_or_create(config_dir.join("search-index.db"))
-                .unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(
+                config_dir.join("search-index.db"),
+            )
+            .unwrap(),
         ),
     ));
     let orch = Orchestrator::builder(
         db_state,
-        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         config_dir,
         crate::surface_testing::surface_ports(),
     )

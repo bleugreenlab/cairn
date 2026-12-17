@@ -23,7 +23,7 @@ use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 
 use crate::models::{Camp, CreatePost, CreatePostComment, Post, PostComment};
 use crate::orchestrator::Orchestrator;
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 /// Where a post is filed.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +96,7 @@ async fn check_camp_target(
     camp_id: &str,
     actor_job_id: Option<&str>,
 ) -> Result<Camp, PublishError> {
-    let db = crate::projects::crud::owning_db(&orch.db, project_id)
+    let db = cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
         .await
         .map_err(internal)?;
     let camp = {
@@ -233,7 +233,7 @@ pub async fn publish_comment(
         .map_err(internal)?
         .ok_or_else(|| PublishError::Refused(format!("post {} does not exist", input.post_id)))?;
     if let (Some(project_id), Some(camp_id)) = (&post.project_id, &post.camp_id) {
-        let db = crate::projects::crud::owning_db(&orch.db, project_id)
+        let db = cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
             .await
             .map_err(internal)?;
         let camp_id = camp_id.clone();
@@ -286,7 +286,7 @@ pub async fn publish_comment(
 /// at hand. One camp listing per project, however many posts.
 pub(crate) async fn camps_for_posts(
     orch: Option<&Orchestrator>,
-    fallback: &crate::storage::LocalDb,
+    fallback: &cairn_core_base::storage::LocalDb,
     posts: &[Post],
 ) -> std::collections::HashMap<String, Camp> {
     let mut projects: Vec<&str> = posts
@@ -299,7 +299,7 @@ pub(crate) async fn camps_for_posts(
     let mut camps = std::collections::HashMap::new();
     for project_id in projects {
         let owning = match orch {
-            Some(orch) => crate::projects::crud::owning_db(&orch.db, project_id)
+            Some(orch) => cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
                 .await
                 .ok(),
             None => None,
@@ -360,7 +360,7 @@ pub async fn camp_target(
     project_id: &str,
     slug: &str,
 ) -> Result<PostTarget, PublishError> {
-    let db = crate::projects::crud::owning_db(&orch.db, project_id)
+    let db = cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
         .await
         .map_err(internal)?;
     let camp = db.camp_by_slug(project_id, slug).await.map_err(internal)?;
@@ -377,7 +377,7 @@ pub async fn camp_target(
 /// a rendering names the camp as it is now called.
 pub(crate) async fn post_camp_uri(orch: &Orchestrator, post: &Post) -> Option<String> {
     let (project_id, camp_id) = (post.project_id.as_deref()?, post.camp_id.clone()?);
-    let db = crate::projects::crud::owning_db(&orch.db, project_id)
+    let db = cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
         .await
         .ok()?;
     let key = db

@@ -5,10 +5,10 @@ use cairn_db::turso::params;
 
 use crate::callback::types::McpCallbackRequest;
 use crate::issues::relations;
-use crate::labels::attach;
 use crate::models::{Issue, Label};
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
-use crate::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
+use cairn_core_base::labels::attach;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::text_edits::text_replacement::{FieldNoun, FieldSearch, TextReplacement};
 
 // ============================================================================
 // Handlers
@@ -64,7 +64,7 @@ async fn insert_issue_with_context(
     parent_uri: Option<String>,
     labels: Option<Vec<String>>,
     caller_run_id: Option<String>,
-    authorship: crate::issues::crud::IssueAuthorship,
+    authorship: cairn_core_base::issues::authorship::IssueAuthorship,
 ) -> Result<Issue, String> {
     let services = &orch.services;
     let embed_text = crate::embeddings::resources::issue_embed_text(&title, description.as_deref());
@@ -74,7 +74,7 @@ async fn insert_issue_with_context(
     // back from (CAIRN-2181).
     let (parent_job_id, inferred_parent_thread_id) = match caller_run_id.as_deref() {
         Some(run_id) => {
-            let execution_db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
+            let execution_db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
                 .await
                 .map_err(|e| format!("Failed to resolve creating run: {e}"))?;
             let parent_job_id = execution_db
@@ -105,7 +105,7 @@ async fn insert_issue_with_context(
     };
     let (issue, created_labels) = crate::issues::crud::create_with_context(
         owning_db,
-        &crate::services::RealClock,
+        &cairn_core_base::services::RealClock,
         input,
         authorship,
         crate::issues::crud::IssueCreationContext {
@@ -183,7 +183,7 @@ pub async fn create_issue_in_project(
     execution: Option<CreateExecutionSpec>,
     parent_uri: Option<String>,
     caller_run_id: Option<String>,
-    authorship: crate::issues::crud::IssueAuthorship,
+    authorship: cairn_core_base::issues::authorship::IssueAuthorship,
 ) -> Result<CreatedIssueOutcome, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let ctx = lookup_project_by_key(&owning_db, project_key).await?;
@@ -1028,7 +1028,7 @@ pub async fn update_issue_by_project_number(
         // run-id context lookup to the owning DB so it doesn't error `No run
         // found` against the private DB. An ambient request stays on the private DB.
         let lookup_db = match request.run_id.as_deref() {
-            Some(run_id) => crate::execution::routing::routing_db_for_id(&orch.db, run_id)
+            Some(run_id) => cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
                 .await
                 .map_err(|e| e.to_string())?,
             None => orch.db.local.clone(),
@@ -1251,13 +1251,13 @@ mod tests {
     use super::*;
     use std::sync::Arc;
 
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("issues-handler.db").await
+        cairn_core_base::storage::migrated_test_db("issues-handler.db").await
     }
 
     /// Seed a project, a coordinator (recipe-root) job, a delegated sub-task
@@ -1527,7 +1527,11 @@ mod tests {
             None,
             Some("cairn://p/proj/1".to_string()),
             Some("run-coordinator".to_string()),
-            crate::issues::crud::installation_machine_authorship("test-installation", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "test-installation",
+                1,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -1559,7 +1563,11 @@ mod tests {
             None,
             Some("cairn://p/proj/1".to_string()),
             Some("run-subtask".to_string()),
-            crate::issues::crud::installation_machine_authorship("test-installation", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "test-installation",
+                1,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -1602,7 +1610,11 @@ mod tests {
             None,
             Some("cairn://p/proj/1".to_string()),
             Some("run-subtask".to_string()),
-            crate::issues::crud::installation_machine_authorship("test-installation", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "test-installation",
+                1,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -1644,7 +1656,11 @@ mod tests {
             None,
             Some("cairn://p/proj/1".to_string()),
             None,
-            crate::issues::crud::installation_machine_authorship("test-installation", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "test-installation",
+                1,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();
@@ -1662,7 +1678,11 @@ mod tests {
             None,
             None,
             Some("run-coord".to_string()),
-            crate::issues::crud::installation_machine_authorship("test-installation", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "test-installation",
+                1,
+            )
+            .unwrap(),
         )
         .await
         .unwrap();

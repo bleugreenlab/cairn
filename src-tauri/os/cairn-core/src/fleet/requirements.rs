@@ -28,7 +28,7 @@ impl Fleet {
     /// Lock order for everything below: `connections`, then
     /// `preparation_refusals`, both held across a transition, so the held
     /// state and each connection's copy of it change together.
-    pub(crate) fn attach_preparation_store(&self, db: Arc<crate::storage::LocalDb>) {
+    pub(crate) fn attach_preparation_store(&self, db: Arc<cairn_core_base::storage::LocalDb>) {
         let (writer, writes) = mpsc::unbounded_channel();
         self.preparation_refusals.lock().unwrap().attach(writer);
         // Weak on purpose: the fleet owns the writer's sender, so a task that
@@ -65,7 +65,10 @@ impl Fleet {
     /// Give learned project requirements a durable store, and adopt what it
     /// holds. Like the preparation store, optional by construction: a bare
     /// `Fleet::default()` learns in memory only.
-    pub(crate) fn attach_learned_requirements_store(&self, db: Arc<crate::storage::LocalDb>) {
+    pub(crate) fn attach_learned_requirements_store(
+        &self,
+        db: Arc<cairn_core_base::storage::LocalDb>,
+    ) {
         let learned = self.learned_requirements.clone();
         crate::orchestrator::spawn_onto(
             tokio::runtime::Handle::try_current().ok().as_ref(),
@@ -125,7 +128,7 @@ impl Fleet {
     /// population root. This is the set preparation stamps on each request.
     pub(crate) fn project_requirements_at(
         &self,
-        db: &crate::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
         home: &Path,
         project_id: &str,
         project_path: &Path,

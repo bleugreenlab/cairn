@@ -2,8 +2,8 @@
 
 use cairn_core::internal::execution::queue::testing::*;
 use cairn_core::internal::execution::queue::*;
-use cairn_core::internal::storage::LocalDb;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::LocalDb;
+use cairn_core_base::storage::RowExt;
 use std::collections::{HashMap, HashSet};
 
 /// Drive a seeded random sequence of production writes over a few executions
@@ -14,7 +14,7 @@ async fn stored_activity_tracks_the_rule_through_a_random_sequence_of_writes() {
     use cairn_core::models::{JobStatus, TurnStartReason, TurnState, TurnYieldReason};
 
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core::internal::storage::migrated_test_db("run-queue-sequence.db").await,
+        cairn_core_base::storage::migrated_test_db("run-queue-sequence.db").await,
     );
     let db = orch.db.local.clone();
     let emitter = orch.services.emitter.clone();
@@ -249,7 +249,7 @@ async fn stored_activity_tracks_the_rule_through_a_random_sequence_of_writes() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core::internal::storage::migrated_test_db("run-queue-unblock-held.db").await,
+        cairn_core_base::storage::migrated_test_db("run-queue-unblock-held.db").await,
     );
     orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
@@ -309,7 +309,7 @@ async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message() {
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core::internal::storage::migrated_test_db("run-queue-launch.db").await,
+        cairn_core_base::storage::migrated_test_db("run-queue-launch.db").await,
     );
     orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
@@ -396,7 +396,7 @@ async fn displaced_jobs(db: &LocalDb) -> Vec<String> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn() {
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core::internal::storage::migrated_test_db("run-queue-lowered-cap.db").await,
+        cairn_core_base::storage::migrated_test_db("run-queue-lowered-cap.db").await,
     );
     orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(3),
@@ -580,7 +580,7 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
     use cairn_db::turso::Value;
 
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core::internal::storage::migrated_test_db("run-queue-history.db").await,
+        cairn_core_base::storage::migrated_test_db("run-queue-history.db").await,
     );
     let db = orch.db.local.clone();
     let device = orch.anon_device_manager.device_id();
@@ -717,7 +717,7 @@ async fn placement_evidence_tables_read_through_the_db_resource() {
     use cairn_resources::testing::produce_cairn_resource;
 
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core::internal::storage::migrated_test_db("placement-evidence-db-route.db").await,
+        cairn_core_base::storage::migrated_test_db("placement-evidence-db-route.db").await,
     );
     let tables = [
         ("queue_placements", "(id) VALUES('row-{k}')"),

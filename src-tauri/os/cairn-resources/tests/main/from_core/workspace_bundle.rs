@@ -4,9 +4,9 @@ use cairn_config::library::{LibraryRoots, Origin};
 use cairn_core::config::pack;
 use cairn_core::config::pack::lock as pack_lock;
 use cairn_core::config::pack::PackItemKind;
-use cairn_core::internal::services::{RealFileSystem, RealGitClient};
 use cairn_core::internal::workspace::bundle::testing::*;
 use cairn_core::internal::workspace::bundle::*;
+use cairn_core_base::services::{RealFileSystem, RealGitClient};
 use tempfile::TempDir;
 
 /// The acceptance path, exercised against the packs this repository actually

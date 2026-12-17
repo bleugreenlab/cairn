@@ -96,7 +96,7 @@ pub struct PlacementStage {
     /// What it waits for while it is not admitted, in a sentence.
     pub(crate) waiting: Option<String>,
     /// The database of its detached row, once the row is written.
-    pub row: Option<std::sync::Arc<crate::storage::LocalDb>>,
+    pub row: Option<std::sync::Arc<cairn_core_base::storage::LocalDb>>,
 }
 
 const SETTLE_RUNNING: u8 = 0;
@@ -536,7 +536,10 @@ impl BatchControl {
     /// call was parked, so the batch's own admission moves it from parked to
     /// running. A batch admitted between that write and this one is admitted
     /// here instead, exactly as [`record_detached`] does for a row it writes.
-    pub(crate) async fn adopt_converted_row(&self, db: std::sync::Arc<crate::storage::LocalDb>) {
+    pub(crate) async fn adopt_converted_row(
+        &self,
+        db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    ) {
         if self.row_written(db.clone()) {
             self.mark_row_admitted(&db).await;
         }
@@ -900,7 +903,7 @@ impl BatchControl {
     }
 
     /// Copy the settled comparison after a late detachment has written its row.
-    pub async fn persist_snapshot(&self, db: &crate::storage::LocalDb) {
+    pub async fn persist_snapshot(&self, db: &cairn_core_base::storage::LocalDb) {
         let attribution = self.snapshot_attribution.lock().unwrap().clone();
         if let Some(attribution) = attribution {
             if let Err(error) = detached::record_snapshot(db, &self.request_id, &attribution).await
@@ -976,7 +979,7 @@ impl BatchControl {
         }
     }
 
-    pub async fn mark_row_admitted(&self, db: &crate::storage::LocalDb) {
+    pub async fn mark_row_admitted(&self, db: &cairn_core_base::storage::LocalDb) {
         if let Err(error) = detached::mark_admitted(db, &self.request_id, self.holds_branch()).await
         {
             log::warn!(
@@ -989,13 +992,13 @@ impl BatchControl {
     /// Remember the detached row's database. `true` when the batch was
     /// admitted by now, so a row written as parked must be admitted by the
     /// writer: the batch's own admission found no row to update.
-    pub fn row_written(&self, db: std::sync::Arc<crate::storage::LocalDb>) -> bool {
+    pub fn row_written(&self, db: std::sync::Arc<cairn_core_base::storage::LocalDb>) -> bool {
         let mut stage = self.stage();
         stage.row = Some(db);
         stage.admitted
     }
 
-    pub fn recorded_db(&self) -> Option<std::sync::Arc<crate::storage::LocalDb>> {
+    pub fn recorded_db(&self) -> Option<std::sync::Arc<cairn_core_base::storage::LocalDb>> {
         self.stage().row.clone()
     }
 
@@ -1388,7 +1391,7 @@ impl BatchControl {
     // cancels can already patch the row themselves.
     pub(crate) async fn persist_cancel_notes(
         &self,
-        db: &crate::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
     ) -> Result<(), String> {
         if let Some(note) = self.late_cancel_note() {
             detached::note_on_settlement(
@@ -1410,7 +1413,7 @@ impl BatchControl {
     /// revokes it: the notes are retried, stay in memory for the live
     /// settlement, and are re-flushed by the settlement write before placement.
     /// Only a restart before then loses who cancelled.
-    pub async fn flush_admitted_cancel_notes(&self, db: &crate::storage::LocalDb) {
+    pub async fn flush_admitted_cancel_notes(&self, db: &cairn_core_base::storage::LocalDb) {
         let mut attempt = 1;
         loop {
             let Err(error) = self.persist_cancel_notes(db).await else {

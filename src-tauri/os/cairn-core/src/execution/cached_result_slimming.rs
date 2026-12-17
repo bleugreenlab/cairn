@@ -23,7 +23,7 @@ use std::time::Duration;
 use cairn_db::turso::params;
 
 use crate::execution::check_parsers::without_plain_passes;
-use crate::storage::{
+use cairn_core_base::storage::{
     fold_if_due, DbError, DbResult, FoldTally, LocalDb, RowExt, FOLD_AT_LOG_BYTES,
 };
 

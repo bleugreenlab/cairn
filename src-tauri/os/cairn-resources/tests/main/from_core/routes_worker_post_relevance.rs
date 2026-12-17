@@ -3,10 +3,10 @@
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::decide_fixtures::{self};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::RowExt;
 use cairn_core::models::{Post, PostRouting};
 use cairn_core::routes::worker::post_relevance_testing::*;
 use cairn_core::routes::worker::posts_testing::{agent, human};
+use cairn_core_base::storage::RowExt;
 use cairn_uri::build_thread_uri;
 use serde_json::json;
 use serde_json::Value;
@@ -176,7 +176,7 @@ async fn a_post_naming_the_thread_wakes_it_by_mention_and_asks_no_decision() {
     assert_eq!(server.calls(), 0, "no decision was asked");
     assert_eq!(
         published.row.route_state,
-        cairn_core::internal::storage::route_state::UNMATCHED
+        cairn_core_base::storage::route_state::UNMATCHED
     );
     assert!(firings(&orch).await.is_empty());
     assert_nothing_delivered(&orch).await;
@@ -389,10 +389,10 @@ async fn a_reply_to_a_client_is_read_and_watched_from_its_inbox() {
     assert_eq!(event["messages"][0]["content"], "Not blocked; ship it.");
     let cursor = event["updated_at"].as_i64().unwrap();
     assert!(
-        cairn_core::messages::db::query_client_inbox(
+        cairn_core_base::messages::query_client_inbox(
             &orch.db.local,
             uri.rsplit('/').next().unwrap(),
-            cairn_core::messages::db::InboxSide::Replies,
+            cairn_core_base::messages::InboxSide::Replies,
             Some(cursor),
             Some(10),
         )

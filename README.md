@@ -19,6 +19,7 @@ the dependency versions Cairn ships.
 | Crate | Purpose |
 |---|---|
 | `cairn-core` | Orchestration engine: recipe-based DAG execution, agent backend processes, configuration resolution, memory capture, and the business logic, with no Tauri dependency |
+| `cairn-core-base` | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
 | `cairn-resources` | The `cairn://` resource surface: read and write dispatch and every resource renderer, above `cairn-core`, which calls it through its `ResourcePort` |
 | `cairn-workflow` | Durable recipe advancement, effect processing, and workflow persistence |
 | `cairn-session` | Agent session runtime and provider process protocols |

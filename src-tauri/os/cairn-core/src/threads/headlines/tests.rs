@@ -1,5 +1,4 @@
 use super::*;
-use crate::threads::db_store;
 
 const FAR: &str = "2099-01-01T00:00:00Z";
 
@@ -12,7 +11,7 @@ fn operator() -> PrincipalRef {
 /// A project with three active threads and one closed one, each with its own
 /// store under `dir`.
 async fn fixture(dir: &std::path::Path, name: &str) -> LocalDb {
-    let db = crate::storage::migrated_test_db(name).await;
+    let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(format!(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
          VALUES ('p-hl', 'default', 'Headlines', 'hl', '/tmp/hl', 1, 1);
@@ -27,14 +26,16 @@ async fn fixture(dir: &std::path::Path, name: &str) -> LocalDb {
     .unwrap();
     for suffix in ["a", "b", "c", "z"] {
         let id = format!("{name}-{suffix}");
-        db_store::use_test_path(&id, dir.join(format!("{id}.db")));
+        cairn_core_base::threads::store::use_test_path(&id, dir.join(format!("{id}.db")));
     }
     db
 }
 
 /// Insert `(ts, line, until)` rows into a thread's store, in order.
 async fn lines(thread_id: &str, rows: &[(&str, &str, &str)]) {
-    let store = db_store::open(thread_id).await.unwrap();
+    let store = cairn_core_base::threads::store::open(thread_id)
+        .await
+        .unwrap();
     for (ts, line, until) in rows {
         store
             .execute(

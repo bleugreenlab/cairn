@@ -24,7 +24,7 @@ use crate::execution::terminal_refs as terminal_ref;
 use crate::models::{TurnState, TurnYieldReason};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::types::TerminalWaitEvent;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
@@ -720,7 +720,7 @@ pub(crate) fn steer_gate_feedback(
     job_id: &str,
     message: &crate::messages::delivery::MessageRef,
 ) -> Result<Option<(Vec<String>, Record)>, String> {
-    let parked = crate::storage::run_db_blocking({
+    let parked = cairn_core_base::storage::run_db_blocking({
         let (db, job_id) = (db.clone(), job_id.to_string());
         move || async move {
             db.read(|c| {
@@ -826,7 +826,7 @@ fn steer_with(
     turn_id: &str,
     claim: ParkClaim,
 ) -> Result<Option<Vec<String>>, String> {
-    let claimed = crate::storage::run_db_blocking({
+    let claimed = cairn_core_base::storage::run_db_blocking({
         let (db, job_id, turn_id) = (db.clone(), job_id.to_string(), turn_id.to_string());
         move || async move { claim_parked_waits(&db, &job_id, &turn_id, &claim).await }
     })?;
@@ -2720,7 +2720,7 @@ pub async fn cancel_run_waits_conn(
     // are install-local and live in this same database.
     for (job_id, request_id, contribution_id, settled_attempts) in &requests {
         let legacy_home = if contribution_id.is_none() {
-            crate::jobs::queries::home_uri_for_job_conn(c, job_id).await?
+            cairn_core_base::jobs::queries::home_uri_for_job_conn(c, job_id).await?
         } else {
             None
         };
@@ -5059,7 +5059,9 @@ mod activity_tests {
     #[tokio::test(flavor = "current_thread")]
     async fn wait_writers_store_the_activity_they_leave() {
         use crate::execution::queue::tests::{assert_activity, seed_project, seed_turn_job};
-        let db = std::sync::Arc::new(crate::storage::migrated_test_db("wait-activity.db").await);
+        let db = std::sync::Arc::new(
+            cairn_core_base::storage::migrated_test_db("wait-activity.db").await,
+        );
         seed_project(&db).await;
         seed_turn_job(&db, 1, "running", "yielded").await;
         db.execute_script(
@@ -5134,20 +5136,20 @@ pub mod testing {
         .await
     }
 
-    use crate::db::DbState;
     use crate::runs::batches::PersistedSettlement;
     use cairn_common::executor_protocol::CellOutcome;
     use cairn_common::executor_protocol::ExecutorMessage;
     use cairn_common::executor_protocol::MutationDelta;
     use cairn_common::executor_protocol::ProcessBatchItemOutcome;
+    use cairn_core_base::db::DbState;
     use tokio::sync::mpsc::UnboundedReceiver;
 
-    use crate::internal::services::testing::CapturingEmitter;
+    use cairn_core_base::services::testing::CapturingEmitter;
 
     use crate::messages::delivery::MessageRef;
 
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     /// Full continue-ready seed: an open session, a live run, and a `running`
     /// predecessor turn wired as the job's current turn. `insert` yields the
@@ -5161,7 +5163,7 @@ pub mod testing {
     /// orchestrator announced.
     pub struct SharedCapturingEmitter(Arc<CapturingEmitter>);
 
-    impl crate::services::EventEmitter for SharedCapturingEmitter {
+    impl cairn_core_base::services::EventEmitter for SharedCapturingEmitter {
         fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String> {
             self.0.emit(event, payload)
         }
@@ -5598,7 +5600,7 @@ mod tests {
         McpCallOutcome, McpGateway, McpResourceDef, McpTaskOutcome, McpToolCallResult,
         McpToolCatalog,
     };
-    use crate::internal::services::testing::CapturingEmitter;
+    use cairn_core_base::services::testing::CapturingEmitter;
 
     use async_trait::async_trait;
     use std::collections::VecDeque;
@@ -5910,7 +5912,7 @@ mod tests {
     async fn queue_deferred_replay(orch: &Orchestrator) {
         let db = &orch.db.local;
         let repo = orch.config_dir.join("repo");
-        let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
         std::fs::create_dir_all(&store).unwrap();
         db.execute(
             "UPDATE projects SET repo_path=?1 WHERE id='p'",

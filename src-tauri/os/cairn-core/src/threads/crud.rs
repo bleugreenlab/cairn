@@ -2,43 +2,13 @@
 
 use crate::error::CairnError;
 use crate::models::{CreateThread, Thread, UpdateThread};
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_common::ids;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+#[cfg(test)]
+use cairn_core_base::threads::queries::list;
+use cairn_core_base::threads::queries::{get, get_conn, home_of, list_children_conn};
 use cairn_db::turso::params;
 use cairn_uri::thread_name::validate_thread_name;
-
-const COLUMNS: &str = "id, project_id, name, jurisdiction, status, attention,
-    definition, created_at, updated_at,
-    (SELECT MAX(i.updated_at) FROM issues i
-     WHERE i.parent_thread_id = threads.id AND i.dismissed_at IS NULL),
-    (SELECT COUNT(*) FROM issues i
-     WHERE i.parent_thread_id = threads.id AND i.dismissed_at IS NULL
-       AND i.status IN ('active', 'waiting')),
-    parent_thread_id,
-    (SELECT parent.name FROM threads parent WHERE parent.id = threads.parent_thread_id)";
-
-fn from_row(row: &cairn_db::turso::Row) -> DbResult<Thread> {
-    Ok(Thread {
-        id: row.text(0)?,
-        project_id: row.text(1)?,
-        name: row.text(2)?,
-        jurisdiction: row.opt_text(3)?,
-        status: crate::models::ThreadStatus::parse(&row.text(4)?).map_err(DbError::Row)?,
-        attention: row.text(5)?,
-        definition: row.opt_text(6)?,
-        created_at: row.i64(7)?,
-        updated_at: row.i64(8)?,
-        last_child_activity_at: row.opt_i64(9)?,
-        active_child_count: row.i64(10)?,
-        parent_thread_id: row.opt_text(11)?,
-        parent_name: row.opt_text(12)?,
-    })
-}
-
-/// A thread row's address home: `name`, or `parent/name` for a child.
-pub fn home_of(thread: &Thread) -> cairn_uri::ThreadHome {
-    cairn_db::lineage::thread_home(thread.name.clone(), thread.parent_name.clone())
-}
 
 /// The refusal for a child thread whose parent is closed.
 pub(crate) fn closed_parent_refusal(parent: &str) -> String {
@@ -213,67 +183,6 @@ pub(crate) fn resolve_model_for_project(
         )));
     }
     Ok(resolved)
-}
-
-pub(crate) async fn get_conn(
-    conn: &cairn_db::storage::TrackedConnection,
-    id: &str,
-) -> DbResult<Option<Thread>> {
-    let sql = format!("SELECT {COLUMNS} FROM threads WHERE id = ?1");
-    let mut rows = conn.query(&sql, params![id]).await?;
-    rows.next().await?.map(|row| from_row(&row)).transpose()
-}
-
-pub async fn get(db: &LocalDb, id: &str) -> Result<Option<Thread>, CairnError> {
-    let id = id.to_string();
-    db.read(|conn| {
-        let id = id.clone();
-        Box::pin(async move { get_conn(conn, &id).await })
-    })
-    .await
-    .map_err(CairnError::from)
-}
-
-/// Every thread in a project, closed ones included.
-///
-/// Deliberately unfiltered: this is the lookup that resolves a thread by name
-/// for a rename, a reopen, or a delete, and a closed thread that could not be
-/// found could never be reopened. Surfaces that enumerate threads for ATTENTION
-/// — the sidebar, the `cairn://p/<project>/threads` collection, the injected
-/// Project Threads block — apply the active predicate themselves.
-pub async fn list(db: &LocalDb, project_id: &str) -> Result<Vec<Thread>, CairnError> {
-    let project_id = project_id.to_string();
-    db.read(|conn| {
-        let project_id = project_id.clone();
-        Box::pin(async move {
-            let sql = format!("SELECT {COLUMNS} FROM threads WHERE project_id = ?1 ORDER BY name");
-            let mut rows = conn.query(&sql, params![project_id]).await?;
-            let mut threads = Vec::new();
-            while let Some(row) = rows.next().await? {
-                threads.push(from_row(&row)?);
-            }
-            Ok(threads)
-        })
-    })
-    .await
-    .map_err(CairnError::from)
-}
-
-/// The project's thread at `home`, closed ones included (see [`list`]).
-pub async fn by_home(
-    db: &LocalDb,
-    project_id: &str,
-    home: &cairn_uri::ThreadHome,
-) -> Result<Thread, String> {
-    let not_found = || format!("Thread '{}' not found", home.path());
-    let id = super::thread_id_in_project(db, project_id, home)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(not_found)?;
-    get(db, &id)
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(not_found)
 }
 
 /// The shape the server allocates when a create arrives with no name.
@@ -478,7 +387,7 @@ pub(crate) async fn prepare_store(
 /// Remove the store of a birth whose transaction did not commit; it confers
 /// no address, so it belongs to nothing.
 pub(crate) async fn discard_store(id: &str, store_path: &std::path::Path) {
-    if let Err(cleanup_error) = super::db_store::remove_path(store_path).await {
+    if let Err(cleanup_error) = cairn_core_base::threads::store::remove_path(store_path).await {
         tracing::error!(thread_id = %id, %cleanup_error, "failed to remove database for rolled-back thread creation");
     }
 }
@@ -765,19 +674,7 @@ pub async fn update_by(
             // resolving.
             let renamed_child_rows = if previous.parent_thread_id.is_none() && name != previous.name
             {
-                let mut rows = conn
-                    .query(
-                        &format!(
-                            "SELECT {COLUMNS} FROM threads WHERE parent_thread_id = ?1 ORDER BY name"
-                        ),
-                        params![id.as_str()],
-                    )
-                    .await?;
-                let mut before = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    before.push(from_row(&row)?);
-                }
-                before
+                list_children_conn(conn, &id).await?
             } else {
                 Vec::new()
             };
@@ -918,7 +815,7 @@ pub async fn update_by(
 /// deleted child's questions, closed as moot here, for the caller to deliver.
 pub async fn delete(
     db: &LocalDb,
-    emitter: &dyn crate::services::EventEmitter,
+    emitter: &dyn cairn_core_base::services::EventEmitter,
     process_state: &std::sync::Arc<crate::agent_process::process::AgentProcessState>,
     id: &str,
     device_id: &str,
@@ -993,7 +890,7 @@ pub async fn delete(
         released.announce(emitter);
     }
     for thread in deleted {
-        if let Err(error) = super::db_store::remove(&thread).await {
+        if let Err(error) = cairn_core_base::threads::store::remove(&thread).await {
             tracing::error!(thread_id = %thread, %error, "failed to remove deleted thread database");
         }
     }
@@ -1011,9 +908,14 @@ async fn delete_thread_rows_conn(
     // First, so a thread whose tenets carry verdicts is refused before
     // anything else it owns is touched.
     let released_tenets = crate::tenets::release_deleted_thread_conn(conn, id).await?;
-    let released_endorsements =
-        crate::issues::endorsement::release_for_thread(conn, id, "thread_deleted", now, device_id)
-            .await?;
+    let released_endorsements = cairn_core_base::issues::endorsement::release_for_thread(
+        conn,
+        id,
+        "thread_deleted",
+        now,
+        device_id,
+    )
+    .await?;
     conn.execute(
         "UPDATE issues SET parent_thread_id = NULL WHERE parent_thread_id = ?1",
         params![id],
@@ -1029,8 +931,12 @@ async fn delete_thread_rows_conn(
         params![id],
     )
     .await?;
-    crate::jobs::cleanup::delete_owned_jobs(conn, crate::jobs::cleanup::JobOwner::Thread, id)
-        .await?;
+    cairn_core_base::jobs::cleanup::delete_owned_jobs(
+        conn,
+        cairn_core_base::jobs::cleanup::JobOwner::Thread,
+        id,
+    )
+    .await?;
     for table in ["wake_conditions", "wake_schedules", "wake_measures"] {
         conn.execute(
             &format!("DELETE FROM {table} WHERE home_kind = 'thread' AND home_id = ?1"),
@@ -1064,7 +970,7 @@ mod tests {
     use super::*;
 
     async fn db(name: &str) -> LocalDb {
-        crate::storage::migrated_test_db(name).await
+        cairn_core_base::storage::migrated_test_db(name).await
     }
 
     async fn seed_project(db: &LocalDb, id: &str) {
@@ -1109,7 +1015,7 @@ mod tests {
     }
 
     async fn resolve(db: &LocalDb, home: &cairn_uri::ThreadHome) -> Option<String> {
-        super::super::thread_id_in_project(db, "project-a", home)
+        cairn_core_base::threads::address::thread_id_in_project(db, "project-a", home)
             .await
             .unwrap()
     }
@@ -1424,7 +1330,7 @@ mod tests {
 
         let _ = delete(
             &db,
-            &crate::services::testing::CapturingEmitter::default(),
+            &cairn_core_base::services::testing::CapturingEmitter::default(),
             &std::sync::Arc::default(),
             &parent.id,
             "device",
@@ -1466,7 +1372,7 @@ mod tests {
 
         let refused = delete(
             &db,
-            &crate::services::testing::CapturingEmitter::default(),
+            &cairn_core_base::services::testing::CapturingEmitter::default(),
             &std::sync::Arc::default(),
             &parent.id,
             "device",
@@ -1502,7 +1408,7 @@ mod tests {
             let existing = create(&db, child("project-a", &parent, "existing"))
                 .await
                 .unwrap();
-            let emitter = crate::services::testing::CapturingEmitter::default();
+            let emitter = cairn_core_base::services::testing::CapturingEmitter::default();
             let process_state = std::sync::Arc::default();
             let (created, deleted) = tokio::join!(
                 create(&db, child("project-a", &parent, "racer")),
@@ -1568,7 +1474,9 @@ mod tests {
             .join(format!("{}.db", thread.id));
         assert!(path.is_file(), "thread creation must mint its database");
 
-        let store = crate::threads::db_store::open_path(path).await.unwrap();
+        let store = cairn_core_base::threads::store::open_path(path)
+            .await
+            .unwrap();
         let shape = store
             .query_one(
                 "SELECT
@@ -1685,7 +1593,7 @@ mod tests {
         assert_eq!(deleted.name, "thread-3");
         let _ = delete(
             &db,
-            &crate::services::testing::CapturingEmitter::new(),
+            &cairn_core_base::services::testing::CapturingEmitter::new(),
             &std::sync::Arc::default(),
             &deleted.id,
             "test-device",
@@ -1968,12 +1876,19 @@ mod tests {
                 .await
                 .unwrap();
         let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
-                .unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(
+                tempfile::tempdir().unwrap().keep(),
+            )
+            .unwrap(),
         );
         let orch = crate::orchestrator::OrchestratorBuilder::new(
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(local), search)),
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            std::sync::Arc::new(cairn_core_base::db::DbState::new(
+                std::sync::Arc::new(local),
+                search,
+            )),
+            std::sync::Arc::new(
+                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+            ),
             tempfile::tempdir().unwrap().keep(),
             crate::surface_testing::surface_ports(),
         )
@@ -2175,7 +2090,7 @@ mod tests {
         assert!(
             delete(
                 &db,
-                &crate::services::testing::CapturingEmitter::new(),
+                &cairn_core_base::services::testing::CapturingEmitter::new(),
                 &std::sync::Arc::default(),
                 &thread.id,
                 "test-device",

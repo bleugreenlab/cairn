@@ -17,7 +17,7 @@ use cairn_common::query::QueryParam;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core::internal::storage::{LocalDb, PostScope};
+use cairn_core_base::storage::{LocalDb, PostScope};
 
 /// The page a model-facing read of a posts collection gets without `limit`,
 /// and the most it gets with one.
@@ -98,7 +98,7 @@ fn options(params: &[QueryParam]) -> Result<PostsQuery, String> {
 /// project through an inner join on `jobs.project_id` — so "resolved but
 /// project-less" is not a reachable state and is not special-cased into one.
 ///
-/// [`lookup_run_routed`]: cairn_core::internal::callback::run_context::lookup_run_routed
+/// [`lookup_run_routed`]: cairn_core_base::run_context::lookup_run_routed
 async fn corpus_window(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -110,14 +110,13 @@ async fn corpus_window(
     {
         return Ok(None);
     }
-    let (run, _) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (run, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
     // A post's scope is a `projects` row in the LOCAL database — posts are
     // workspace-private and do not sync — so the id the window compares against
     // must come from the same database `create_post` stamped it from, not from
     // the (possibly team) replica that owns the run's rows. Same derivation the
     // feed uses, for the same reason.
-    cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, &run.project_key)
+    cairn_core_base::run_context::project_id_by_key(&orch.db.local, &run.project_key)
         .await
         .map(Some)
 }
@@ -374,7 +373,7 @@ mod tests {
     }
 
     async fn fixture() -> LocalDb {
-        let db = cairn_core::internal::storage::migrated_test_db("posts-rendering.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("posts-rendering.db").await;
         db.execute_script(format!(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('{PROJECT}', 'default', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);"

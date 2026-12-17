@@ -43,16 +43,16 @@ mod tests;
 pub mod testing {
     use super::*;
 
-    use crate::services::testing::CapturingEmitter;
-    use crate::storage::LocalDb;
     use cairn_common::identity::PrincipalRef;
+    use cairn_core_base::services::testing::CapturingEmitter;
+    use cairn_core_base::storage::LocalDb;
 
     pub const PROJECT: &str = "p";
 
     pub const DESIGN: &str = "t-design";
 
     pub async fn fixture(name: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
@@ -253,7 +253,7 @@ pub mod testing {
 use cairn_common::identity::PrincipalRef;
 use serde::{Deserialize, Serialize};
 
-use crate::services::EventEmitter;
+use cairn_core_base::services::EventEmitter;
 
 pub use policy::{
     load_policy, operator_only_policy_refusal, release_label, set_release, TenetPolicy,
@@ -599,7 +599,7 @@ pub struct TenetRow {
 /// caller holding an orchestrator.
 pub async fn answer_and_wake(
     orch: &crate::orchestrator::Orchestrator,
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
     number: i64,
     verdict: Answer,

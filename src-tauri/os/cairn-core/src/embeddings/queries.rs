@@ -9,8 +9,8 @@
 use std::collections::HashMap;
 
 use crate::config::slugify_resource_segment;
-use crate::storage::events::history::{HistoryReader, PackedVibe};
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::events::history::{HistoryReader, PackedVibe};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Row, Value};
 
 #[derive(Debug, Clone)]
@@ -606,7 +606,7 @@ mod tests {
     use super::*;
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("cairn-embeddings-queries.db").await
+        cairn_core_base::storage::migrated_test_db("cairn-embeddings-queries.db").await
     }
 
     async fn exec(db: &LocalDb, sql: &'static str) {
@@ -823,7 +823,9 @@ mod tests {
         use cairn_db::storage::history_pack::testing::{
             archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
         };
-        let db = std::sync::Arc::new(crate::storage::migrated_test_db("vibes-archived.db").await);
+        let db = std::sync::Arc::new(
+            cairn_core_base::storage::migrated_test_db("vibes-archived.db").await,
+        );
         let names = seed_fixture_execution(&db, "vibes").await;
         // A second session's vibe, ordered after the first's in the lineage.
         db.execute(

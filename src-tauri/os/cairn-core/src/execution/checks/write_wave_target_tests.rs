@@ -1,6 +1,6 @@
 use super::*;
-use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
 use crate::runs::branch::BranchResolution;
+use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 
 fn commit(repo: &Path, files: &[(&str, &str)], message: &str) -> String {
     for (path, content) in files {
@@ -49,13 +49,15 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
         "the write",
     );
 
-    let jj = crate::jj::environment(&bin, home.path());
+    let jj = cairn_core_base::jj::environment(&bin, home.path());
     let coordinates = {
         let (jj, home, repo) = (jj.clone(), home.path().to_path_buf(), repo.clone());
-        tokio::task::spawn_blocking(move || crate::jj::coordinate_repository(&jj, &home, &repo))
-            .await
-            .unwrap()
-            .unwrap()
+        tokio::task::spawn_blocking(move || {
+            cairn_core_base::jj::coordinate_repository(&jj, &home, &repo)
+        })
+        .await
+        .unwrap()
+        .unwrap()
     };
     let prepared_against = BranchResolution {
         project_id: "project".into(),
@@ -75,7 +77,7 @@ async fn a_sealed_write_plans_its_checks_against_the_commit_it_sealed() {
     .expect("a sealed target resolves without the session");
     assert_eq!(evaluated.commit_id, sealed);
 
-    let db = Arc::new(crate::storage::migrated_test_db("write-wave-target.db").await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("write-wave-target.db").await);
     let plan_at = |head: &str| {
         let contract = checks_contract_at_commit(
             &ProjectConfigSource::InTree { checkout: &repo },
@@ -204,7 +206,7 @@ fn rename(repo: &Path, from: &str, to: &str, message: &str) -> String {
 }
 
 fn coordinate(jj: &JjEnv, home: &Path, repo: &Path) -> PathBuf {
-    crate::jj::coordinate_repository(jj, home, repo).unwrap()
+    cairn_core_base::jj::coordinate_repository(jj, home, repo).unwrap()
 }
 
 fn wave_planning(
@@ -300,14 +302,14 @@ async fn a_pure_rename_ships_its_destination_and_any_source_the_base_had() {
         "and rename one the base had",
     );
 
-    let jj = crate::jj::environment(&bin, home.path());
+    let jj = cairn_core_base::jj::environment(&bin, home.path());
     let coordinates = {
         let (jj, home, repo) = (jj.clone(), home.path().to_path_buf(), repo.clone());
         tokio::task::spawn_blocking(move || coordinate(&jj, &home, &repo))
             .await
             .unwrap()
     };
-    let db = Arc::new(crate::storage::migrated_test_db("rename-transport.db").await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("rename-transport.db").await);
     for (head, expected) in [
         (renamed_own, vec![migration("NEXT_x.sql")]),
         (
@@ -384,14 +386,14 @@ async fn a_fix_landing_on_a_moved_head_re_verifies_with_that_heads_change() {
         "fix: apply write-check changes",
     );
 
-    let jj = crate::jj::environment(&bin, home.path());
+    let jj = cairn_core_base::jj::environment(&bin, home.path());
     let coordinates = {
         let (jj, home, repo) = (jj.clone(), home.path().to_path_buf(), repo.clone());
         tokio::task::spawn_blocking(move || coordinate(&jj, &home, &repo))
             .await
             .unwrap()
     };
-    let db = Arc::new(crate::storage::migrated_test_db("moved-head-fold.db").await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("moved-head-fold.db").await);
     let plan = |head: &str| {
         let planning = wave_planning(&jj, &coordinates, &repo, &db, &base, head);
         async move {
@@ -515,7 +517,7 @@ async fn an_unrelated_write_requests_a_verdict_when_the_checkout_runtime_refuses
         &[("README.md", "unrelated\n")],
         "B changes only documentation",
     );
-    let jj = crate::jj::environment(&bin, f.root.path());
+    let jj = cairn_core_base::jj::environment(&bin, f.root.path());
     let store = coordinate(&jj, f.root.path(), &repo);
     // A newly initialized jj workspace may materialize the checkout's pin.
     // The resident logical store in this specimen has no checkout pin.

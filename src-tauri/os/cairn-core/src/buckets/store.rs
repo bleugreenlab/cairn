@@ -29,7 +29,7 @@ use cairn_storage::s3::S3Backend;
 use tokio::sync::Semaphore;
 
 use crate::security::broker::slot::SlotS3Binding;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 use super::BucketError;
 
@@ -224,9 +224,9 @@ async fn open(
         );
         return Ok(store);
     }
-    let (_, storage_prefix) = crate::object_storage::s3_bucket_prefix(settings)?
+    let (_, storage_prefix) = cairn_core_base::object_storage::s3_bucket_prefix(settings)?
         .ok_or_else(|| "storage.backend is not S3".to_string())?;
-    let device_id = crate::account::anon_device::installation_device_id(local)
+    let device_id = cairn_core_base::account::device::installation_device_id(local)
         .await
         .map_err(|error| format!("this installation's machine id: {error}"))?;
     // The orchestrator's own bucket requests (verification reads, promotion

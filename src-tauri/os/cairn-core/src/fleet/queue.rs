@@ -2358,7 +2358,7 @@ impl ExecutionQueue {
 /// sweep's promise true rather than merely usual: the row recording the
 /// generation end and every requeue it caused land together or not at all.
 pub(crate) fn spawn_queue_journal(
-    db: std::sync::Arc<crate::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
     runner_incarnation: String,
     queue: std::sync::Arc<ExecutionQueue>,
 ) {
@@ -2550,10 +2550,10 @@ pub(crate) struct IncarnationSweep {
 /// transaction. A sweep that fails part-way keeps what it closed, and the next
 /// start resumes at the first incarnation it did not.
 pub(crate) async fn expire_previous_incarnations(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     runner_incarnation: &str,
 ) -> Result<IncarnationSweep, String> {
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
 
     fn failed(error: impl std::fmt::Display) -> String {
         format!("closing a previous runner's queue entries failed: {error}")
@@ -2833,17 +2833,17 @@ impl super::Fleet {
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::storage::RowExt;
     use cairn_common::executor_protocol::{
         CellCommandClass, MutationPolicy, PlacementMobility, PlacementWorkClass, RepositoryLocator,
     };
     use cairn_common::wire_vocabulary::CellPriority;
+    use cairn_core_base::storage::RowExt;
 
     /// Journal rows for `entries` entries of `incarnation`, each queued then
     /// offered, then completed, except every `open_every`th entry (counting
     /// from the first), which stops at claimed and so is left open.
     async fn seed_incarnation(
-        db: &crate::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
         incarnation: &str,
         entries: usize,
         open_every: usize,
@@ -2887,7 +2887,7 @@ pub(super) mod tests {
     /// closed, so the next start sweeps only what came after.
     #[tokio::test]
     async fn a_start_closes_exactly_the_entries_earlier_incarnations_left_open() {
-        let db = crate::storage::migrated_test_db("queue_expiry_semantics.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("queue_expiry_semantics.db").await;
         seed_incarnation(&db, "runner-1", 4, 2).await; // entries 0 and 2 open
         seed_incarnation(&db, "runner-2", 3, 3).await; // entry 0 open
         seed_incarnation(&db, "runner-3", 2, 1).await; // this start's own
@@ -3001,7 +3001,7 @@ pub(super) mod tests {
     /// thing in the journal); a state row's small scoring is kept.
     #[tokio::test]
     async fn restart_expiry_does_not_copy_the_snapshot() {
-        let db = crate::storage::migrated_test_db("queue_expiry_snapshot.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("queue_expiry_snapshot.db").await;
         db.execute(
             "INSERT INTO execution_queue(
                  event_id, entry_id, sequence, runner_incarnation, request_id, attempt_id,
@@ -3039,7 +3039,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn a_sweep_finds_outside_any_write_and_writes_once_per_incarnation() {
-        let db = crate::storage::migrated_test_db("queue_expiry_writes.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("queue_expiry_writes.db").await;
         seed_incarnation(&db, "runner-1", 20, 5).await;
         seed_incarnation(&db, "runner-2", 10, 5).await;
         seed_incarnation(&db, "runner-3", 10, 100).await;
@@ -4295,7 +4295,7 @@ pub(super) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let db = std::sync::Arc::new(runtime.block_on(crate::storage::migrated_test_db(
+        let db = std::sync::Arc::new(runtime.block_on(cairn_core_base::storage::migrated_test_db(
             "queue_restart_identity.db",
         )));
         let landed = |request: &str, incarnation: &str| {
@@ -4337,7 +4337,7 @@ pub(super) mod tests {
             enqueue(&second, "marker", PlacementMobility::SpillEligible);
         landed("marker", "runner-2");
         assert_ne!(first_id, second_id);
-        let rows = |db: &crate::storage::LocalDb| {
+        let rows = |db: &cairn_core_base::storage::LocalDb| {
             runtime
                 .block_on(db.query_all(
                     "SELECT entry_id, state, runner_incarnation FROM execution_queue
@@ -4408,9 +4408,9 @@ pub(super) mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let db = std::sync::Arc::new(
-            runtime.block_on(crate::storage::migrated_test_db("sync_queue_journal.db")),
-        );
+        let db = std::sync::Arc::new(runtime.block_on(cairn_core_base::storage::migrated_test_db(
+            "sync_queue_journal.db",
+        )));
         let db_lifetime = std::sync::Arc::downgrade(&db);
         let queue = std::sync::Arc::new(ExecutionQueue::default());
         assert!(tokio::runtime::Handle::try_current().is_err());

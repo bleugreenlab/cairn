@@ -395,7 +395,7 @@ impl Orchestrator {
             .query_opt(
                 "SELECT key FROM projects WHERE id = ?1",
                 (project_id?.to_string(),),
-                |row| crate::storage::RowExt::text(row, 0),
+                |row| cairn_core_base::storage::RowExt::text(row, 0),
             )
             .await
             .ok()

@@ -10,7 +10,7 @@
 //! thread is created or reopened for the text.
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 /// Where the default project came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -117,10 +117,10 @@ mod tests {
     /// `roadmap` born earlier than both; `old`'s only thread is closed and
     /// `empty` has none. `settings` is the settings file's text.
     async fn orchestrator(settings: &str) -> Orchestrator {
-        use crate::db::DbState;
         use crate::orchestrator::OrchestratorBuilder;
-        use crate::services::testing::TestServicesBuilder;
-        use crate::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
         let local =
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("t.db"))

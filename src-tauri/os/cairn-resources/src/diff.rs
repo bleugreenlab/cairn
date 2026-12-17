@@ -12,10 +12,10 @@ use super::common::{find_node_job, read_resource};
 use super::files::{
     binary_change_cell, dedupe_file_changes_by_path, push_file_change_table_with, FileChangeRow,
 };
-use cairn_core::diff::ResolvedNodeRange;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core::internal::storage::{
+use cairn_core_base::diff::ResolvedNodeRange;
+use cairn_core_base::storage::{
     count_commits_ahead, list_range_commits, render_range_patch, ObjectStore, RangePatch, RowExt,
 };
 
@@ -64,7 +64,7 @@ struct CheckData {
     workspace_state: String,
     dirty_paths: Vec<String>,
     conflicted_files: Vec<String>,
-    conflicted_commits: Vec<cairn_core::internal::jj::ConflictedCommit>,
+    conflicted_commits: Vec<cairn_core_base::jj::ConflictedCommit>,
     marker_findings: Vec<LineFinding>,
     marker_total: usize,
     whitespace_findings: Vec<LineFinding>,
@@ -249,9 +249,13 @@ pub(super) async fn read_node_diff(
 
     // The one range every rendering of "what this node changed" resolves, live
     // or archived; summary, patch, commits, check, and symbols all read it.
-    let resolved =
-        cairn_core::diff::resolve_node_range(&db, &job_id, &orch.jj_binary_path, &orch.config_dir)
-            .await;
+    let resolved = cairn_core_base::diff::resolve_node_range(
+        &db,
+        &job_id,
+        &orch.jj_binary_path,
+        &orch.config_dir,
+    )
+    .await;
     let mut data = match resolved {
         Ok(Some(range)) => match range_data(range, limits) {
             Ok(data) => data,
@@ -845,7 +849,7 @@ pub(super) fn filter_patch(
     split_patch_sections(patch)
         .into_iter()
         .filter(|section| {
-            let files = cairn_core::internal::jj::parse_git_patch(section);
+            let files = cairn_core_base::jj::parse_git_patch(section);
             files.iter().any(|change| {
                 let exact = file
                     .map(|path| {
@@ -900,7 +904,7 @@ fn scan_added_lines(patch: &str, kind: ScanKind, cap: Option<usize>) -> (Vec<Lin
     let mut findings = Vec::new();
     let mut total = 0;
     for section in split_patch_sections(patch) {
-        let path = cairn_core::internal::jj::parse_git_patch(section)
+        let path = cairn_core_base::jj::parse_git_patch(section)
             .into_iter()
             .next()
             .map(|change| change.path)

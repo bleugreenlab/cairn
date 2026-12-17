@@ -1,7 +1,7 @@
 //! Reserve, seal, and retire operator-request branches in the shared store.
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use std::path::{Path, PathBuf};
 
@@ -21,7 +21,7 @@ pub async fn retire_request_branch(
     landed_commit: &str,
 ) -> Result<(), String> {
     let (jj, target, landed) = (
-        crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         target.to_string(),
         landed_commit.to_string(),
     );
@@ -32,16 +32,16 @@ pub async fn retire_request_branch(
         branch,
         "retire a landed request branch",
         move |store| {
-            let state = crate::jj::read_local_branch_state(store, &name)?;
+            let state = cairn_core_base::jj::read_local_branch_state(store, &name)?;
             if state.bookmark.as_deref() != Some(landed.as_str())
-                || !crate::jj::bookmark_landed_in(&jj, store, &name, &target)
+                || !cairn_core_base::jj::bookmark_landed_in(&jj, store, &name, &target)
             {
-                return Ok(crate::jj::Retirement::Refused(format!(
+                return Ok(cairn_core_base::jj::Retirement::Refused(format!(
                 "`{name}` is not exactly its landed commit {landed} on `{target}` (it is at {:?})",
                 state.bookmark
             )));
             }
-            crate::jj::retire_bookmark_expecting(store, &name, &state)
+            cairn_core_base::jj::retire_bookmark_expecting(store, &name, &state)
         },
     )
     .await
@@ -50,7 +50,7 @@ pub async fn retire_request_branch(
 /// Discard a request branch whose commit did not land (the base moved, or the
 /// attempt failed after its seal), while it is still exactly `expected_head`
 /// and that head carries this attempt's trailer
-/// (`crate::jj::discard_unlanded_bookmark_expecting`).
+/// (`cairn_core_base::jj::discard_unlanded_bookmark_expecting`).
 pub async fn discard_request_branch(
     orch: &Orchestrator,
     project_id: &str,
@@ -63,7 +63,7 @@ pub async fn discard_request_branch(
         project_id,
         branch,
         "discard an unlanded request branch",
-        move |store| crate::jj::discard_unlanded_bookmark_expecting(store, &name, &head),
+        move |store| cairn_core_base::jj::discard_unlanded_bookmark_expecting(store, &name, &head),
     )
     .await
 }
@@ -81,10 +81,12 @@ pub(crate) async fn discard_sync_branch(
     expected_head: &str,
     upstream_branch: Option<&str>,
 ) -> Result<(), String> {
-    if !crate::jj::request_attempt_of(branch).is_some_and(crate::jj::is_upstream_sync_attempt) {
+    if !cairn_core_base::jj::request_attempt_of(branch)
+        .is_some_and(cairn_core_base::jj::is_upstream_sync_attempt)
+    {
         return Err(format!("`{branch}` is not an upstream sync's branch"));
     }
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (name, head) = (branch.to_string(), expected_head.to_string());
     let kept_by = upstream_branch.map(|upstream| {
         format!(
@@ -99,24 +101,27 @@ pub(crate) async fn discard_sync_branch(
         "discard an unlanded upstream sync branch",
         move |store| {
             let upstreams = kept_by.is_some_and(|kept_by| {
-                crate::jj::revset_commit(&jj, store, &format!("{head} & ::({kept_by})")).is_some()
+                cairn_core_base::jj::revset_commit(&jj, store, &format!("{head} & ::({kept_by})"))
+                    .is_some()
             });
             if !upstreams {
-                return crate::jj::discard_unlanded_bookmark_expecting(store, &name, &head);
+                return cairn_core_base::jj::discard_unlanded_bookmark_expecting(
+                    store, &name, &head,
+                );
             }
-            let state = crate::jj::read_local_branch_state(store, &name)?;
+            let state = cairn_core_base::jj::read_local_branch_state(store, &name)?;
             if state.bookmark.as_deref() != Some(head.as_str())
                 || state
                     .git_ref
                     .as_deref()
                     .is_some_and(|git_ref| git_ref != head)
             {
-                return Ok(crate::jj::Retirement::Refused(format!(
+                return Ok(cairn_core_base::jj::Retirement::Refused(format!(
                     "`{name}` is not at {head} (bookmark {:?}, git ref {:?})",
                     state.bookmark, state.git_ref
                 )));
             }
-            crate::jj::retire_bookmark_expecting(store, &name, &state)
+            cairn_core_base::jj::retire_bookmark_expecting(store, &name, &state)
         },
     )
     .await
@@ -127,7 +132,7 @@ async fn project_store(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<(std::sync::Arc<LocalDb>, PathBuf), String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let repo_path = db
@@ -138,7 +143,7 @@ async fn project_store(
         .await
         .map_err(|error| format!("the project is unreadable: {error}"))?
         .ok_or_else(|| format!("project {project_id} is gone"))?;
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
     Ok((db, store))
 }
 
@@ -154,7 +159,7 @@ pub struct SealedEdits<T> {
 
 /// A plan for [`seal_request_edits`]: the commit message, the edits, and what
 /// the caller keeps about them; `None` when the tip needs nothing.
-pub(crate) type PlannedEdits<T> = Option<(String, Vec<crate::jj::LandingTreeEdit>, T)>;
+pub(crate) type PlannedEdits<T> = Option<(String, Vec<cairn_core_base::jj::LandingTreeEdit>, T)>;
 
 /// Seal one commit on the fresh request branch `branch` whose only parent is
 /// `target`'s tip, its edits planned by `plan` against that tip. The plan and
@@ -167,7 +172,7 @@ pub(crate) async fn seal_request_edits<T>(
     project_id: &str,
     branch: &str,
     target: &str,
-    plan: impl FnOnce(&crate::jj::JjEnv, &Path, &str) -> Result<PlannedEdits<T>, String>,
+    plan: impl FnOnce(&cairn_core_base::jj::JjEnv, &Path, &str) -> Result<PlannedEdits<T>, String>,
 ) -> Result<Option<SealedEdits<T>>, String> {
     sealing(
         orch,
@@ -175,13 +180,14 @@ pub(crate) async fn seal_request_edits<T>(
         branch,
         "seal a request commit",
         |jj, store| {
-            let base = crate::jj::bookmark_commit(jj, store, target)
+            let base = cairn_core_base::jj::bookmark_commit(jj, store, target)
                 .ok_or_else(|| format!("the store has no `{target}`"))?;
             let Some((message, edits, planned)) = plan(jj, store, &base)? else {
                 return Ok(None);
             };
-            let commit =
-                crate::jj::commit_edits_on_new_bookmark(store, branch, &base, &message, &edits)?;
+            let commit = cairn_core_base::jj::commit_edits_on_new_bookmark(
+                store, branch, &base, &message, &edits,
+            )?;
             Ok(Some(SealedEdits {
                 commit,
                 base,
@@ -202,7 +208,7 @@ pub async fn seal_request_head<T>(
     project_id: &str,
     branch: &str,
     target: &str,
-    plan: impl FnOnce(&crate::jj::JjEnv, &Path, &str) -> Result<Result<String, T>, String>,
+    plan: impl FnOnce(&cairn_core_base::jj::JjEnv, &Path, &str) -> Result<Result<String, T>, String>,
 ) -> Result<Result<SealedEdits<()>, T>, String> {
     sealing(
         orch,
@@ -210,11 +216,11 @@ pub async fn seal_request_head<T>(
         branch,
         "seal an upstream sync",
         |jj, store| {
-            let base = crate::jj::bookmark_commit(jj, store, target)
+            let base = cairn_core_base::jj::bookmark_commit(jj, store, target)
                 .ok_or_else(|| format!("the store has no `{target}`"))?;
             match plan(jj, store, &base)? {
                 Ok(commit) => {
-                    crate::jj::create_bookmark_at_commit(store, branch, &commit)?;
+                    cairn_core_base::jj::create_bookmark_at_commit(store, branch, &commit)?;
                     Ok(Ok(SealedEdits {
                         commit,
                         base,
@@ -236,9 +242,9 @@ async fn sealing<R>(
     project_id: &str,
     branch: &str,
     what: &str,
-    seal: impl FnOnce(&crate::jj::JjEnv, &Path) -> Result<R, String>,
+    seal: impl FnOnce(&cairn_core_base::jj::JjEnv, &Path) -> Result<R, String>,
 ) -> Result<R, String> {
-    if !crate::jj::is_request_branch(branch) {
+    if !cairn_core_base::jj::is_request_branch(branch) {
         return Err(format!(
             "refusing to seal `{branch}`: it is not a request branch"
         ));
@@ -254,7 +260,7 @@ async fn sealing<R>(
             format!("{what}: {branch}"),
         )
         .await;
-    let _lease = crate::jj::StoreObjectLease::for_store(&store)?;
+    let _lease = cairn_core_base::jj::StoreObjectLease::for_store(&store)?;
     let _permit = guard
         .branch_write_permit(
             &db,
@@ -265,7 +271,7 @@ async fn sealing<R>(
         )
         .await
         .map_err(|refusal| refusal.to_string())?;
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     guard.blocking_phase(what, || seal(&jj, &store))
 }
 
@@ -276,9 +282,9 @@ async fn end_request_branch(
     project_id: &str,
     branch: &str,
     what: &str,
-    end: impl FnOnce(&Path) -> Result<crate::jj::Retirement, String>,
+    end: impl FnOnce(&Path) -> Result<cairn_core_base::jj::Retirement, String>,
 ) -> Result<(), String> {
-    if !crate::jj::is_request_branch(branch) {
+    if !cairn_core_base::jj::is_request_branch(branch) {
         return Err(format!(
             "refusing to {what}: `{branch}` is not a request branch"
         ));
@@ -294,7 +300,7 @@ async fn end_request_branch(
             format!("{what}: {branch}"),
         )
         .await;
-    let _lease = crate::jj::StoreObjectLease::for_store(&store)?;
+    let _lease = cairn_core_base::jj::StoreObjectLease::for_store(&store)?;
     let _permit = guard
         .branch_write_permit(
             &db,
@@ -306,8 +312,9 @@ async fn end_request_branch(
         .await
         .map_err(|refusal| refusal.to_string())?;
     match guard.blocking_phase("end a request branch", || end(&store))? {
-        crate::jj::Retirement::Retired => Ok(()),
-        crate::jj::Retirement::Refused(why) | crate::jj::Retirement::Partial(why) => {
+        cairn_core_base::jj::Retirement::Retired => Ok(()),
+        cairn_core_base::jj::Retirement::Refused(why)
+        | cairn_core_base::jj::Retirement::Partial(why) => {
             Err(format!("`{branch}` was not ended ({what}): {why}"))
         }
     }

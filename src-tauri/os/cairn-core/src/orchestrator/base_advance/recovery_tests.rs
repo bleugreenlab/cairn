@@ -18,10 +18,10 @@ async fn make_due(h: &Harness) {
         .unwrap();
 }
 
-fn store_coordinates() -> crate::jj::RecoveryCoordinates {
-    crate::jj::RecoveryCoordinates {
-        scope: crate::jj::RecoveryScope::Store,
-        phase: crate::jj::RollbackFailurePhase::RestoreOutcomeUnknown,
+fn store_coordinates() -> cairn_core_base::jj::RecoveryCoordinates {
+    cairn_core_base::jj::RecoveryCoordinates {
+        scope: cairn_core_base::jj::RecoveryScope::Store,
+        phase: cairn_core_base::jj::RollbackFailurePhase::RestoreOutcomeUnknown,
         pre_op: Some("0".repeat(40)),
         pre_view: None,
         pre_git: None,
@@ -88,7 +88,7 @@ async fn an_unrecorded_recovery_survives_a_restart_until_upkeep_records_it() {
     assert!(!marker.exists(), "recorded, so the marker is gone");
     let fences = branch_recovery::fences(&h.db, &h.store).await.unwrap();
     assert_eq!(fences.len(), 1, "the recovery now stands in the table");
-    assert_eq!(fences[0].scope, crate::jj::RecoveryScope::Store);
+    assert_eq!(fences[0].scope, cairn_core_base::jj::RecoveryScope::Store);
     fenced_refusal(&h, PreparationPurpose::OwnerCommit).await;
 
     // An unreadable marker refuses rather than reading as absent.
@@ -155,7 +155,7 @@ async fn merged_missing_recovery_fixture(h: &Harness) -> String {
     let squash = h.commit(&h.main_ws, MAIN_LINE, "own.txt", "own\n");
     h.set_bookmark("main", &squash);
     h.set_bookmark(RETIRED, &own);
-    crate::jj::export_git_verified(
+    cairn_core_base::jj::export_git_verified(
         &h.jj,
         &h.store,
         true,
@@ -170,27 +170,33 @@ async fn merged_missing_recovery_fixture(h: &Harness) -> String {
         git(&h.repo, &["rev-parse", &format!("{squash}^{{tree}}")])
     );
     h.set_bookmark(BRANCH, &squash);
-    crate::jj::export_git_verified(&h.jj, &h.store, true, "failed export", &[(BRANCH, &squash)])
-        .unwrap();
+    cairn_core_base::jj::export_git_verified(
+        &h.jj,
+        &h.store,
+        true,
+        "failed export",
+        &[(BRANCH, &squash)],
+    )
+    .unwrap();
     git(
         &h.repo,
         &["update-ref", "-d", &format!("refs/heads/{RETIRED}")],
     );
-    let coordinates = crate::jj::RecoveryCoordinates {
-        scope: crate::jj::RecoveryScope::Branch,
-        phase: crate::jj::RollbackFailurePhase::ExportUnverified,
-        pre_op: Some(crate::jj::operation_id(&h.jj, &h.store).unwrap()),
+    let coordinates = cairn_core_base::jj::RecoveryCoordinates {
+        scope: cairn_core_base::jj::RecoveryScope::Branch,
+        phase: cairn_core_base::jj::RollbackFailurePhase::ExportUnverified,
+        pre_op: Some(cairn_core_base::jj::operation_id(&h.jj, &h.store).unwrap()),
         pre_view: None,
         pre_git: None,
         failed_view: None,
         bookmarks: vec![
-            crate::jj::BookmarkRecovery {
+            cairn_core_base::jj::BookmarkRecovery {
                 bookmark: BRANCH.into(),
                 pre: cairn_vcs::BookmarkState::normal(&own),
                 pre_git: Some(own.clone()),
                 failed: cairn_vcs::BookmarkState::normal(&squash),
             },
-            crate::jj::BookmarkRecovery {
+            cairn_core_base::jj::BookmarkRecovery {
                 bookmark: RETIRED.into(),
                 pre: cairn_vcs::BookmarkState::normal(&own),
                 pre_git: Some(own.clone()),

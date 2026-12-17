@@ -17,8 +17,8 @@ use serde::Serialize;
 use super::{job_for, now_ms, remove_tree, JobContext, DB_SUBJECT};
 use crate::orchestrator::Orchestrator;
 use crate::security::broker::slot::storage_use::StorageCause;
-use crate::storage::RowExt;
 use cairn_common::authorization::{OperationRef, StorageUsePurpose};
+use cairn_core_base::storage::RowExt;
 
 #[derive(Debug, Clone, Default)]
 pub struct RestoreOptions {

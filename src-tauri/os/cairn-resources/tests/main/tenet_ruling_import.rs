@@ -5,10 +5,9 @@ use crate::common;
 use crate::common::orchestrator;
 use crate::tenet_ruling_import_fixtures::*;
 use cairn_common::identity::PrincipalRef;
-use cairn_core::internal::db::DbState;
-use cairn_core::internal::storage::{LocalDb, SearchIndex};
 use cairn_core::tenets::{AnswerSource, TenetOrigin, TenetStatus};
-use cairn_core::threads::db_store;
+use cairn_core_base::db::DbState;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -42,10 +41,11 @@ async fn fixture() -> Fixture {
         ))
         .await
         .unwrap();
-        db_store::use_test_path(&id, store_path(&temp, letter));
+        cairn_core_base::threads::store::use_test_path(&id, store_path(&temp, letter));
     }
 
-    let a = db_store::stage_store_for_test(&store_path(&temp, "a"), "0001").await;
+    let a = cairn_core_base::threads::store::stage_store_for_test(&store_path(&temp, "a"), "0001")
+        .await;
     ruling_row(&a, "shared-slug", "Leases decide placement", "accepted", 10).await;
     ruling_row(&a, "no-reassign", "Reassign on expiry", "rejected", 20).await;
     ruling_row(&a, "old-timeouts", "Fixed timeouts", "superseded", 30).await;
@@ -54,7 +54,8 @@ async fn fixture() -> Fixture {
         .unwrap();
     drop(a);
 
-    let b = db_store::stage_store_for_test(&store_path(&temp, "b"), "0001").await;
+    let b = cairn_core_base::threads::store::stage_store_for_test(&store_path(&temp, "b"), "0001")
+        .await;
     ruling_row(&b, "shared-slug", "Packs resolve by name", "accepted", 15).await;
     drop(b);
 
@@ -70,7 +71,8 @@ async fn fixture() -> Fixture {
     )
     .await;
 
-    let d = db_store::stage_store_for_test(&store_path(&temp, "d"), "0001").await;
+    let d = cairn_core_base::threads::store::stage_store_for_test(&store_path(&temp, "d"), "0001")
+        .await;
     d.execute_script("INSERT INTO _cairn_arc_imports(id) VALUES (1)")
         .await
         .unwrap();
@@ -83,7 +85,8 @@ async fn fixture() -> Fixture {
     )
     .await;
 
-    let e = db_store::stage_store_for_test(&store_path(&temp, "e"), "0002").await;
+    let e = cairn_core_base::threads::store::stage_store_for_test(&store_path(&temp, "e"), "0002")
+        .await;
     e.execute_script("INSERT INTO _cairn_arc_imports(id) VALUES (1)")
         .await
         .unwrap();
@@ -219,7 +222,9 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
 
     // A's store is now imported, so its first open applies 0002 and drops the
     // rulings table while keeping its open questions.
-    let a = db_store::open(&thread("a")).await.unwrap();
+    let a = cairn_core_base::threads::store::open(&thread("a"))
+        .await
+        .unwrap();
     assert_eq!(
         count(
             &a,

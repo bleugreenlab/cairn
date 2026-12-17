@@ -39,7 +39,7 @@ use super::{
     apply_retention, backup_error, list_snapshots, remove_tree, BackupJob, JobContext,
     RestoreOptions, SnapshotSummary, Subject,
 };
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 pub struct JjJob;
 
@@ -437,7 +437,7 @@ fn write_cache(ctx: &JobContext, project_id: &str, snapshot: &SnapshotId, index:
 }
 
 fn jj_version(ctx: &JobContext, cwd: &Path) -> String {
-    crate::jj::environment(&ctx.orch.jj_binary_path, &ctx.orch.config_dir)
+    cairn_core_base::jj::environment(&ctx.orch.jj_binary_path, &ctx.orch.config_dir)
         .run(cwd, &["--version"], "jj --version")
         .unwrap_or_else(|_| "unknown".into())
 }
@@ -453,7 +453,7 @@ impl JjJob {
             Ok(repo) => repo,
             Err(error) => return failed("project", error),
         };
-        let store = crate::jj::project_store_dir(&ctx.home, &repo);
+        let store = cairn_core_base::jj::project_store_dir(&ctx.home, &repo);
         let layout = match StoreLayout::resolve(&store) {
             Ok(layout) => layout,
             Err(error) => return failed("store", error),
@@ -867,7 +867,7 @@ async fn restore_into(
             return Err(format!("the restored store lacks operation head {head}"));
         }
     }
-    let jj = crate::jj::environment(&ctx.orch.jj_binary_path, &ctx.orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&ctx.orch.jj_binary_path, &ctx.orch.config_dir);
     let store_for = store.clone();
     let op = tokio::task::spawn_blocking(move || {
         jj.run(
@@ -914,7 +914,7 @@ impl BackupJob for JjJob {
         Ok(rows
             .into_iter()
             .filter(|(_, _, repo)| {
-                crate::jj::project_store_dir(&ctx.home, Path::new(repo))
+                cairn_core_base::jj::project_store_dir(&ctx.home, Path::new(repo))
                     .join(".jj")
                     .is_dir()
             })
@@ -990,7 +990,7 @@ impl BackupJob for JjJob {
         let into = publish_as;
         let live = project_repo(ctx, subject)
             .await
-            .map(|repo| crate::jj::project_store_dir(&ctx.home, &repo));
+            .map(|repo| cairn_core_base::jj::project_store_dir(&ctx.home, &repo));
         report.push_str(&format!(
             "To swap it in (nothing live was changed):\n\
              1. Stop Cairn.\n\

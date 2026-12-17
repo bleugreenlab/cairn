@@ -3,11 +3,11 @@
 use super::stop::{teardown_process, TerminalPolicy};
 use super::{finalize_run, set_exit_reason};
 use crate::agent_process::process::WarmProcess;
-use crate::db::DbState;
-use crate::execution::routing::routing_db_for_id;
 use crate::models::RunStatus;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{run_db_blocking, LocalDb, RowExt};
+use cairn_core_base::db::DbState;
+use cairn_core_base::routing::routing_db_for_id;
+use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 use cairn_models::continuation::{
     prefix_cache_state, prompt_cache_horizon_secs, PrefixCacheState, ResumeBackend,
 };
@@ -420,7 +420,7 @@ pub fn retire_unowned_idle(
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.query_opt_text("SELECT exit_reason FROM runs WHERE id = ?1", (run_id,))

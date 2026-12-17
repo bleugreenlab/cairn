@@ -351,3 +351,29 @@ mod tests {
         }
     }
 }
+
+/// The stored value of `projects.config_source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSourceKind {
+    /// The checkout's `.cairn/`, read live or at a code commit.
+    InTree,
+    /// The append-only store under `<cairn-home>/project-config/<project-id>/`.
+    Workspace,
+}
+
+impl ConfigSourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InTree => "in_tree",
+            Self::Workspace => "workspace",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "in_tree" => Ok(Self::InTree),
+            "workspace" => Ok(Self::Workspace),
+            other => Err(format!("unknown project config source '{other}'")),
+        }
+    }
+}

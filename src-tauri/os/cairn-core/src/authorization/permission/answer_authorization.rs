@@ -135,7 +135,7 @@ async fn check_agent(
     else {
         return Err("This answer is not from an authenticated agent run.".to_string());
     };
-    let agent = crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
+    let agent = cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
     if &agent.home != node {
         return Err("The answer's agent home does not match its stored run.".to_string());
     }

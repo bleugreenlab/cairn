@@ -45,7 +45,7 @@ use crate::orchestrator::session::{
     persist_system_prompt_event,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, RowExt};
+use cairn_core_base::storage::{DbError, RowExt};
 use cairn_models::interface::session::{
     AgyHome, AgySpec, ProviderSpec, SecretEnv, SessionError, SessionSpec, SessionStart,
 };
@@ -441,7 +441,7 @@ pub(crate) fn refuse_off_provider(backend: &str, model: Option<&str>) -> Result<
 /// the host was recorded, agy ran only on the machine of the Cairn that owns
 /// this database, so an unrecorded conversation is already this machine's.
 fn settle_residence(
-    run_db: &Arc<crate::storage::LocalDb>,
+    run_db: &Arc<cairn_core_base::storage::LocalDb>,
     start: &SessionStart,
     here: &str,
 ) -> Result<(), String> {
@@ -507,7 +507,7 @@ fn agy_residence(working_dir: &str) -> String {
 /// entry reports, and the git identity commits are authored with.
 fn launch_env(
     run_id: &str,
-    user: Option<crate::identity::UserIdentity>,
+    user: Option<cairn_core_base::identity::UserIdentity>,
 ) -> BTreeMap<String, String> {
     let mut env = BTreeMap::from([("CAIRN_RUN_ID".to_string(), run_id.to_string())]);
     if let Some(user) = user {
@@ -536,7 +536,7 @@ impl std::ops::Deref for AgyReaderHost {
 
 fn hold_run_for_refusal(
     orch: &Orchestrator,
-    run_db: &Arc<crate::storage::LocalDb>,
+    run_db: &Arc<cairn_core_base::storage::LocalDb>,
     run_id: &str,
     refusal: &ProviderRefusal,
     evidence: &str,
@@ -1567,13 +1567,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let local_db = crate::storage::LocalDb::open_migrated_for_test(root.join("orch.db"))
-            .await
-            .unwrap();
-        let search =
-            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
-        let db_state = Arc::new(crate::db::DbState::new(Arc::new(local_db), search));
-        let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
+        let local_db =
+            cairn_core_base::storage::LocalDb::open_migrated_for_test(root.join("orch.db"))
+                .await
+                .unwrap();
+        let search = Arc::new(
+            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+        );
+        let db_state = Arc::new(cairn_core_base::db::DbState::new(
+            Arc::new(local_db),
+            search,
+        ));
+        let services =
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
         let base_runtime = crate::orchestrator::models::ModelRuntime::local(
             services.process.clone(),
             cairn_models::managed::ManagedTools::for_host(),
@@ -1938,13 +1944,19 @@ mod tests {
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let local_db = crate::storage::LocalDb::open_migrated_for_test(root.join("orch.db"))
-            .await
-            .unwrap();
-        let search =
-            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
-        let db_state = Arc::new(crate::db::DbState::new(Arc::new(local_db), search));
-        let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
+        let local_db =
+            cairn_core_base::storage::LocalDb::open_migrated_for_test(root.join("orch.db"))
+                .await
+                .unwrap();
+        let search = Arc::new(
+            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+        );
+        let db_state = Arc::new(cairn_core_base::db::DbState::new(
+            Arc::new(local_db),
+            search,
+        ));
+        let services =
+            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
         let host = Arc::new(AcpPipeHost {
             frames: Arc::new(Mutex::new(Vec::new())),
             spawned: Mutex::new(Vec::new()),

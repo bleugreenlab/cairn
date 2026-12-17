@@ -5,7 +5,7 @@ use crate::fleet::seat::CheckSeat;
 use crate::merge_requests::lane_snapshot::{classify_lane, NoVerdict, LANE_SNAPSHOT_BOUND};
 use crate::orchestrator::Orchestrator;
 use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 pub(crate) struct RequestedSeat {
     pub seat: CheckSeat,
@@ -248,7 +248,7 @@ async fn reason_at_head(
     judged_commit: &str,
 ) -> SeatReason {
     use SeatReason::*;
-    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return ProjectionUnreadable;
     };
     match crate::orchestrator::lifecycle::job_has_handed_off(&db, job_id).await {

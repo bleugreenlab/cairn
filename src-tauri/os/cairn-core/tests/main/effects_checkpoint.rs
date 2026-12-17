@@ -4,11 +4,11 @@ use crate::common;
 
 use std::sync::Arc;
 
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::effects::checkpoint::approve_job_pure;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::TestServicesBuilder;
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use tempfile::{tempdir, TempDir};
 
@@ -158,7 +158,7 @@ async fn job_status(db: &LocalDb, id: &str) -> String {
             let row = rows
                 .next()
                 .await?
-                .ok_or_else(|| cairn_core::internal::storage::DbError::Row("missing job".into()))?;
+                .ok_or_else(|| cairn_core_base::storage::DbError::Row("missing job".into()))?;
             row.text(0)
         })
     })

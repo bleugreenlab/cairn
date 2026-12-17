@@ -76,10 +76,10 @@ pub fn placed_process_env(
 /// than refusing the spawn.
 pub async fn job_home_uri(orch: &Orchestrator, run_id: &str, job_id: &str) -> Option<String> {
     let resolved = async {
-        let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
+        let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
             .await
             .map_err(|error| error.to_string())?;
-        crate::jobs::queries::home_uri_for_job(&db, job_id)
+        cairn_core_base::jobs::queries::home_uri_for_job(&db, job_id)
             .await
             .map_err(|error| error.to_string())
     }

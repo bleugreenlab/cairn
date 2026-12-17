@@ -6,13 +6,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use cairn_core::internal::execution::creation::create_jobs_for_execution;
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::models::{
     AgentGitConfig, AgentNodeConfig, BranchMode, DelegatedOutputContract, DelegatedOwnershipScope,
     DelegatedSessionStrategy, DelegatedStatus, DelegatedWorkPacket, DelegationOrigin,
     ExecutionSnapshot, Job, JobStatus, NodePosition, OutputSchema, RecipeEdge, RecipeEdgeType,
     RecipeNode, RecipeNodeType, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
 };
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
 fn node(id: &str, node_type: RecipeNodeType, agent_config_id: Option<&str>) -> RecipeNode {
@@ -226,7 +226,7 @@ async fn a_task_delegated_by_a_thread_session_is_listed_under_that_thread() {
         .find(|job| job.recipe_node_id.as_deref() == Some(agent_node_id))
         .expect("the delegated agent node materializes a job");
 
-    let listed = cairn_core::internal::jobs::queries::list_jobs_for_thread(&db, "th")
+    let listed = cairn_core_base::jobs::queries::list_jobs_for_thread(&db, "th")
         .await
         .unwrap();
     assert!(

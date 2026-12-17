@@ -47,7 +47,7 @@ use crate::notifications::{ExpectedRelease, Hold, HoldSource, HOLDS_TABLE, RECEN
 use crate::orchestrator::landing::transaction::{RequestLandingError, SyncShape};
 use crate::orchestrator::upstream_sync::{UpstreamSyncRegistry, UPSTREAM_REMOTE};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 const HOLD_SOURCE: &str = "upstream-sync";
@@ -122,7 +122,7 @@ pub(crate) async fn admit_publication(
             "an upstream switch changed after the sync was sealed",
         ));
     }
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| refused(&format!("the project's database is unavailable: {error}")))?;
     match load_consent(&db, project_id).await {
@@ -277,7 +277,7 @@ struct Consent {
 }
 
 async fn load_consent(db: &LocalDb, project_id: &str) -> Option<Consent> {
-    let project = crate::projects::crud::get_db(db, project_id)
+    let project = cairn_core_base::projects::crud::get_db(db, project_id)
         .await
         .ok()
         .flatten()?;
@@ -399,11 +399,11 @@ async fn attempt_once(
     else {
         return Ok(Attempted::Done);
     };
-    let store = crate::jj::project_store_dir(&orch.config_dir, &consent.repo);
-    if !crate::jj::is_jj_dir(&store) {
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &consent.repo);
+    if !cairn_core_base::jj::is_jj_dir(&store) {
         return Ok(Attempted::Done);
     }
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     // Attempts are one at a time per project, so any sync branch standing now
     // is a leftover of one that stopped before it journaled a publication.
     sweep_orphans(orch, db, project_id, &jj, &store, &default, &consent.branch).await;
@@ -432,9 +432,9 @@ async fn attempt_once(
         );
         let (fork, upstream) = tokio::task::spawn_blocking(move || {
             let upstream =
-                crate::jj::remote_bookmark_target(&read_store, UPSTREAM_REMOTE, &branch)?;
+                cairn_core_base::jj::remote_bookmark_target(&read_store, UPSTREAM_REMOTE, &branch)?;
             Ok::<_, String>((
-                crate::jj::bookmark_commit(&read_jj, &read_store, &target),
+                cairn_core_base::jj::bookmark_commit(&read_jj, &read_store, &target),
                 upstream,
             ))
         })
@@ -486,7 +486,7 @@ async fn attempt_once(
         tokio::task::spawn_blocking(move || -> Result<Relation, String> {
             let contains = |ancestor: &str, descendant: &str| {
                 ancestor == descendant
-                    || crate::jj::revset_commit(
+                    || cairn_core_base::jj::revset_commit(
                         &jj,
                         &store,
                         &format!("{ancestor} & ::{descendant}"),
@@ -502,7 +502,7 @@ async fn attempt_once(
             // jj's virtual root is every commit's ancestor, so it is no
             // evidence of a shared history. `latest` names one commit, which
             // is what a single-commit read resolves.
-            let shared = crate::jj::revset_commit(
+            let shared = cairn_core_base::jj::revset_commit(
                 &jj,
                 &store,
                 &format!("latest((::{fork} & ::{upstream}) ~ root())"),
@@ -577,10 +577,10 @@ async fn attempt_once(
 
     let attempt_id = format!(
         "{}{}",
-        crate::jj::UPSTREAM_SYNC_ATTEMPT_PREFIX,
+        cairn_core_base::jj::UPSTREAM_SYNC_ATTEMPT_PREFIX,
         uuid::Uuid::new_v4()
     );
-    let branch = crate::jj::request_branch(&attempt_id);
+    let branch = cairn_core_base::jj::request_branch(&attempt_id);
     let title = format!(
         "Merge {} {} ({}) into {default}",
         consent.full_name,
@@ -589,7 +589,7 @@ async fn attempt_once(
     );
     let message = format!(
         "{title}\n\nCairn-Upstream-Sync: {upstream}\n{}",
-        crate::jj::request_attempt_trailer(&attempt_id)
+        cairn_core_base::jj::request_attempt_trailer(&attempt_id)
     );
     let sealed = crate::orchestrator::landing::request_branch::seal_request_head(
         orch,
@@ -604,9 +604,11 @@ async fn attempt_once(
                 return Ok(Ok(upstream.clone()));
             }
             Ok(
-                match crate::jj::plan_upstream_merge(jj, store, base, &upstream, &message)? {
-                    crate::jj::UpstreamMerge::Clean { commit } => Ok(commit),
-                    crate::jj::UpstreamMerge::Conflicted { paths } => {
+                match cairn_core_base::jj::plan_upstream_merge(
+                    jj, store, base, &upstream, &message,
+                )? {
+                    cairn_core_base::jj::UpstreamMerge::Clean { commit } => Ok(commit),
+                    cairn_core_base::jj::UpstreamMerge::Conflicted { paths } => {
                         Err(Unsealed::Conflicted(paths))
                     }
                 },
@@ -851,10 +853,10 @@ pub async fn discard_sync_branch(
     branch: &str,
     head: &str,
 ) -> Result<(), String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    let upstream_branch = crate::projects::crud::get_db(&db, project_id)
+    let upstream_branch = cairn_core_base::projects::crud::get_db(&db, project_id)
         .await
         .map_err(|error| error.to_string())?
         .and_then(|project| project.upstream_default_branch);
@@ -898,7 +900,7 @@ async fn close_episode_settled_by(
         return;
     };
     let settled = open.last_upstream == landed || {
-        let repo = crate::projects::crud::get_db(db, project_id)
+        let repo = cairn_core_base::projects::crud::get_db(db, project_id)
             .await
             .ok()
             .flatten()
@@ -906,11 +908,13 @@ async fn close_episode_settled_by(
             .filter(|repo| !repo.is_empty());
         match repo {
             Some(repo) => {
-                let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-                let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo));
+                let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+                let store =
+                    cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo));
                 let (tip, landed) = (open.last_upstream.clone(), landed.to_string());
                 tokio::task::spawn_blocking(move || {
-                    crate::jj::revset_commit(&jj, &store, &format!("{tip} & ::{landed}")).is_some()
+                    cairn_core_base::jj::revset_commit(&jj, &store, &format!("{tip} & ::{landed}"))
+                        .is_some()
                 })
                 .await
                 .unwrap_or(false)
@@ -938,14 +942,17 @@ async fn sweep_orphans(
     orch: &Orchestrator,
     db: &LocalDb,
     project_id: &str,
-    jj: &crate::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
     default: &str,
     upstream_branch: &str,
 ) {
     let pattern = format!(
         "glob:{}",
-        crate::jj::request_branch(&format!("{}*", crate::jj::UPSTREAM_SYNC_ATTEMPT_PREFIX))
+        cairn_core_base::jj::request_branch(&format!(
+            "{}*",
+            cairn_core_base::jj::UPSTREAM_SYNC_ATTEMPT_PREFIX
+        ))
     );
     let listed = jj.run(
         store,
@@ -969,8 +976,8 @@ async fn sweep_orphans(
         .collect();
     names.dedup();
     for name in names {
-        let Some(attempt) = crate::jj::request_attempt_of(name)
-            .filter(|attempt| crate::jj::is_upstream_sync_attempt(attempt))
+        let Some(attempt) = cairn_core_base::jj::request_attempt_of(name)
+            .filter(|attempt| cairn_core_base::jj::is_upstream_sync_attempt(attempt))
         else {
             continue;
         };
@@ -980,10 +987,10 @@ async fn sweep_orphans(
         ) {
             continue;
         }
-        let Some(head) = crate::jj::bookmark_commit(jj, store, name) else {
+        let Some(head) = cairn_core_base::jj::bookmark_commit(jj, store, name) else {
             continue;
         };
-        let ended = if crate::jj::bookmark_landed_in(jj, store, name, default) {
+        let ended = if cairn_core_base::jj::bookmark_landed_in(jj, store, name, default) {
             crate::orchestrator::landing::request_branch::retire_request_branch(
                 orch, project_id, name, default, &head,
             )
@@ -1408,7 +1415,7 @@ async fn sync_issue(
         "Sync with upstream: merge {}@{} into {default}",
         consent.full_name, consent.branch
     );
-    let authorship = crate::issues::crud::installation_machine_authorship(
+    let authorship = cairn_core_base::issues::authorship::installation_machine_authorship(
         orch.anon_device_manager.device_id(),
         orch.services.clock.now(),
     )
@@ -1486,9 +1493,9 @@ async fn filed_unlinked(
     project_id: &str,
     episode_id: &str,
     title: &str,
-    authorship: &crate::issues::crud::IssueAuthorship,
+    authorship: &cairn_core_base::issues::authorship::IssueAuthorship,
 ) -> Result<Option<String>, String> {
-    let (author, _) = crate::issues::crud::encode_issue_authorship(authorship)
+    let (author, _) = cairn_core_base::issues::authorship::encode_issue_authorship(authorship)
         .map_err(|error| error.to_string())?;
     db.query_opt_text(
         "SELECT i.id FROM issues i

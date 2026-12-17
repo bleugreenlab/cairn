@@ -15,7 +15,7 @@
 use super::*;
 use crate::agent_process::process::{GoalPause, GoalPauseOwner, JobPauseState};
 use crate::backends::stdin::GoalObservation;
-use crate::storage::run_db_blocking;
+use cairn_core_base::storage::run_db_blocking;
 use cairn_models::wire::codex_app_server::goal::GoalStatus;
 
 /// Whether a job's native goal may continue on its own after a turn ends.
@@ -78,7 +78,7 @@ struct GoalFacts {
 }
 
 async fn goal_facts_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<GoalFacts>> {
     let mut rows = conn
@@ -115,7 +115,7 @@ fn load_goal_facts(orch: &Orchestrator, job_id: &str) -> Result<Option<GoalFacts
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())?;
         db.read(|conn| {
@@ -132,7 +132,7 @@ pub(crate) fn goal_intent_for_job(orch: &Orchestrator, job_id: &str) -> Result<G
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())?;
         db.query_opt_text("SELECT goal_intent FROM jobs WHERE id = ?1", (job_id,))
@@ -148,7 +148,7 @@ pub(crate) fn goal_intent_for_run(orch: &Orchestrator, run_id: &str) -> Result<G
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
             .await
             .map_err(|error| error.to_string())?;
         db.query_opt_text(
@@ -170,7 +170,7 @@ pub(crate) fn record_goal_intent(
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     let change = run_db_blocking(move || async move {
-        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
+        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())?;
         db.execute(
@@ -293,9 +293,9 @@ pub fn set_job_goal_intent(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{migrated_test_db, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{migrated_test_db, SearchIndex};
     use serde_json::Value;
     use std::sync::Mutex;
 

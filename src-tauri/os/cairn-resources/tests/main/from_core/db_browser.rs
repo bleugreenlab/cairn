@@ -3,7 +3,7 @@
 use crate::from_core::pages::{attempt_count, operator, read, seeded_for_writes, ATTEMPTS};
 use cairn_core::db_browser::*;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 use serde_json::{json, Value};
 
 /// The read envelope's segment bodies, in target order.

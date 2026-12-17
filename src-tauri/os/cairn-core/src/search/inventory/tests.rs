@@ -5,7 +5,7 @@ use cairn_uri::{parse_uri, CairnResource, ResourceKind};
 
 use super::*;
 use crate::search::resource::Names;
-use crate::storage::{RowExt, SearchIndex};
+use cairn_core_base::storage::{RowExt, SearchIndex};
 
 /// Every line of the inventory: each resource kind's, then each source's.
 fn lines() -> Vec<(String, Coverage)> {
@@ -68,15 +68,18 @@ impl cairn_db::storage::ExternalSource for OneOfEachLibraryKind {
         &SearchContentType::LIBRARY
     }
     /// The workspace's (bare addresses) and project `p`'s (project addresses).
-    async fn scopes(&self, _db: &crate::storage::LocalDb) -> crate::storage::DbResult<Vec<String>> {
+    async fn scopes(
+        &self,
+        _db: &cairn_core_base::storage::LocalDb,
+    ) -> cairn_core_base::storage::DbResult<Vec<String>> {
         Ok(vec![String::new(), "p".to_string()])
     }
     async fn documents(
         &self,
-        _db: &crate::storage::LocalDb,
+        _db: &cairn_core_base::storage::LocalDb,
         _scope: &str,
         _keys: Option<&[String]>,
-    ) -> crate::storage::DbResult<Vec<cairn_db::storage::ExternalDoc>> {
+    ) -> cairn_core_base::storage::DbResult<Vec<cairn_db::storage::ExternalDoc>> {
         Ok(SearchContentType::LIBRARY
             .into_iter()
             .map(|content_type| cairn_db::storage::ExternalDoc {
@@ -95,7 +98,7 @@ impl cairn_db::storage::ExternalSource for OneOfEachLibraryKind {
 /// inventory line claims that content type.
 #[tokio::test]
 async fn every_hit_address_parses_to_its_claimed_kind() {
-    let db = crate::storage::migrated_test_db("search-inventory-addresses.db").await;
+    let db = cairn_core_base::storage::migrated_test_db("search-inventory-addresses.db").await;
     db.execute_script(
         "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
          INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -136,8 +139,8 @@ async fn every_hit_address_parses_to_its_claimed_kind() {
     .unwrap();
     let store_dir = tempfile::tempdir().unwrap();
     let store_path = store_dir.path().join("thread.db");
-    crate::threads::db_store::use_test_path("th-a", store_path.clone());
-    crate::threads::db_store::open_path(store_path)
+    cairn_core_base::threads::store::use_test_path("th-a", store_path.clone());
+    cairn_core_base::threads::store::open_path(store_path)
         .await
         .unwrap();
 

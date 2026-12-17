@@ -1,3 +1,3 @@
 //! Re-export AccountManager for use via Orchestrator.
 
-pub use crate::account::AccountManager;
+pub use cairn_core_base::account::AccountManager;

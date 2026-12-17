@@ -1,7 +1,7 @@
 use crate::models::JobStatus;
-use crate::storage::events::history::{EventFilter, HistoryError, HistoryReader};
-use crate::storage::{LocalDb, RowExt};
 use cairn_common::protocol::CallbackResponse;
+use cairn_core_base::storage::events::history::{EventFilter, HistoryError, HistoryReader};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::common::{latest_run_for_job, select_optional_text};
 
@@ -138,7 +138,7 @@ pub(super) enum TaskResult {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct FailureCause {
     /// The recorded cause, made safe to quote
-    /// ([`crate::security::sanitize::failure_cause`]).
+    /// ([`cairn_core_base::security::sanitize::failure_cause`]).
     pub(super) text: String,
     /// The child never reached its work: Cairn could not prepare or start it,
     /// so the failure is the infrastructure's, not the task's.
@@ -184,7 +184,7 @@ async fn recorded_failure_cause(
         // trace rather than flattening it and dropping everything after 2 KiB.
         crate::backends::workflow::sanitize_workflow_diagnostic(&message)
     } else {
-        crate::security::sanitize::failure_cause(&message)?
+        cairn_core_base::security::sanitize::failure_cause(&message)?
     };
     Some(FailureCause {
         text,
@@ -495,7 +495,7 @@ pub(super) async fn build_task_callback_response(
             };
         }
     };
-    let home = crate::jobs::queries::home_uri_for_job(db, job_id)
+    let home = cairn_core_base::jobs::queries::home_uri_for_job(db, job_id)
         .await
         .ok()
         .flatten();
@@ -534,7 +534,7 @@ fn failure_text(
 /// does not have: every task a thread spawned reported no URI at all, leaving
 /// the caller unable to address the task it had just minted.
 pub(super) async fn task_artifact_uri(db: &LocalDb, task_job_id: &str) -> Option<String> {
-    let home = crate::jobs::queries::home_uri_for_job(db, task_job_id)
+    let home = cairn_core_base::jobs::queries::home_uri_for_job(db, task_job_id)
         .await
         .ok()
         .flatten()?;
@@ -683,7 +683,7 @@ mod callback_response_tests {
     use super::{
         build_task_callback_response, latest_nonempty_assistant_content, task_result, TaskResult,
     };
-    use crate::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     async fn respond(db: &LocalDb) -> cairn_common::protocol::CallbackResponse {
         build_task_callback_response(db, "j-task", "explore it", "return").await
@@ -707,7 +707,7 @@ mod callback_response_tests {
     /// child job is `complete` and its artifact is written, while its run row
     /// is still `live` because the warm process never exited.
     async fn warm_completed_child() -> LocalDb {
-        let db = crate::storage::migrated_test_db("delegated-result.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("delegated-result.db").await;
         db.execute_script(
             r#"INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p1', 'default', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);
@@ -946,7 +946,7 @@ mod callback_response_tests {
 
     #[tokio::test]
     async fn delegated_last_assistant_keeps_main_one_statement_one_checkout() {
-        use crate::storage::history_pack::testing::publish_for_test;
+        use cairn_core_base::storage::history_pack::testing::publish_for_test;
         let db = fallback_child().await;
         say(&db, "last assistant").await;
         for cataloged in [false, true] {
@@ -973,8 +973,10 @@ mod callback_response_tests {
 
     #[tokio::test]
     async fn fallback_keeps_only_the_last_twenty_assistant_rows_across_sources() {
-        use crate::storage::events::{compress, CODEC_ZSTD_V1};
-        use crate::storage::history_pack::testing::{evict_all, publish_for_test, read_both};
+        use cairn_core_base::storage::events::{compress, CODEC_ZSTD_V1};
+        use cairn_core_base::storage::history_pack::testing::{
+            evict_all, publish_for_test, read_both,
+        };
 
         for boundary in [Some("the twentieth assistant"), None] {
             let db = fallback_child().await;
@@ -1058,17 +1060,17 @@ mod callback_response_tests {
 
     impl Drop for Quarantined {
         fn drop(&mut self) {
-            crate::storage::quarantine::quarantine().install_for(
+            cairn_core_base::storage::quarantine::quarantine().install_for(
                 &self.0,
-                crate::storage::quarantine::QuarantineSet::default(),
+                cairn_core_base::storage::quarantine::QuarantineSet::default(),
             );
         }
     }
 
     #[tokio::test]
     async fn fallback_regates_quarantine_after_packing() {
-        use crate::storage::history_pack::testing::{publish_for_test, read_both};
-        use crate::storage::quarantine::{
+        use cairn_core_base::storage::history_pack::testing::{publish_for_test, read_both};
+        use cairn_core_base::storage::quarantine::{
             quarantine, QuarantineSet, TRANSCRIPT_EVENT_SINK, WITHHELD_PREFIX,
         };
 
@@ -1110,8 +1112,8 @@ mod callback_response_tests {
 
     #[tokio::test]
     async fn fallback_archive_errors_are_not_empty_task_results() {
-        use crate::storage::events::history::{HistoryError, HistorySource};
-        use crate::storage::history_pack::testing::publish_for_test;
+        use cairn_core_base::storage::events::history::{HistoryError, HistorySource};
+        use cairn_core_base::storage::history_pack::testing::publish_for_test;
 
         let db = fallback_child().await;
         say(&db, "hot content must not mask an unavailable pack").await;
@@ -1219,7 +1221,7 @@ mod callback_response_tests {
         };
         assert_eq!(
             recorded.text.chars().count(),
-            crate::security::sanitize::MAX_FAILURE_CAUSE_CHARS
+            cairn_core_base::security::sanitize::MAX_FAILURE_CAUSE_CHARS
         );
         let result = respond(&db).await.result;
         assert!(!result.contains("rt-live-secret"), "{result}");

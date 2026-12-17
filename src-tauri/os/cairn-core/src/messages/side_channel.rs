@@ -4,7 +4,7 @@ use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{run_db_blocking, LocalDb, RowExt};
+use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", tag = "type")]
@@ -64,7 +64,7 @@ pub async fn queue_owed_notice(
     source_ref: &str,
     content: &str,
     now_secs: i64,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     c.execute(
         "INSERT OR IGNORE INTO suppressed_wakes (id, subscription_id, job_id, source_kind, source_ref, fact_kind, occurrences, latest_detail_uri, content, created_at, updated_at, delivered_at) VALUES (?1, NULL, ?2, ?3, ?4, ?5, 1, NULL, ?6, ?7, ?7, NULL)",
         params![
@@ -348,7 +348,7 @@ async fn record_issue_side_channel_async(
     // `db.local` here would silently return `Ok(0)` for a team issue and skip
     // notifying its live agents. Fail-closed: an unopened team replica errors
     // rather than mis-recording against private (the caller logs and continues).
-    let db = crate::issues::crud::owning_db_for_issue(&orch.db, issue_id)
+    let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|error| error.to_string())?;
 
@@ -356,7 +356,7 @@ async fn record_issue_side_channel_async(
         return Ok(0);
     };
 
-    let job_ids = crate::jobs::queries::active_agent_job_ids_for_issue(&db, issue_id)
+    let job_ids = cairn_core_base::jobs::queries::active_agent_job_ids_for_issue(&db, issue_id)
         .await
         .map_err(|error| error.to_string())?;
 
@@ -509,7 +509,7 @@ pub(crate) async fn job_id_for_run(db: &LocalDb, run_id: &str) -> Option<String>
                     params![run_id.as_str()],
                 )
                 .await?;
-            crate::storage::next_opt_text(&mut rows, 0).await
+            cairn_core_base::storage::next_opt_text(&mut rows, 0).await
         })
     })
     .await
@@ -563,7 +563,7 @@ async fn issue_id_for_key_number(
                     params![project_key.as_str(), issue_number],
                 )
                 .await?;
-            crate::storage::next_text(&mut rows, 0).await
+            cairn_core_base::storage::next_text(&mut rows, 0).await
         })
     })
     .await
@@ -575,13 +575,13 @@ mod tests {
     use std::sync::Arc;
 
     use super::*;
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use tempfile::tempdir;
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("side-channel.db").await
+        cairn_core_base::storage::migrated_test_db("side-channel.db").await
     }
 
     fn test_orchestrator(db: LocalDb) -> Orchestrator {
@@ -738,9 +738,10 @@ mod tests {
         seed_issue_job_run(&db, "job-complete", "run-complete", "complete").await;
         seed_issue_job_run(&db, "job-live", "run-live-2", "live").await;
 
-        let job_ids = crate::jobs::queries::active_agent_job_ids_for_issue(&db, "issue-1")
-            .await
-            .unwrap();
+        let job_ids =
+            cairn_core_base::jobs::queries::active_agent_job_ids_for_issue(&db, "issue-1")
+                .await
+                .unwrap();
         assert_eq!(
             job_ids,
             vec!["job-live".to_string(), "job-starting".to_string()]

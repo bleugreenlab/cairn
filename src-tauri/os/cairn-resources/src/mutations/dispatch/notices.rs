@@ -24,7 +24,7 @@ async fn author(
             "SELECT p.key,t.name FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.id=?1",
             (actor.thread_id.clone(),),
             |row| {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 Ok((row.text(0)?, row.text(1)?))
             },
         ).await.map_err(|error| error.to_string())?;

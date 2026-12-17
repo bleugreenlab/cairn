@@ -108,7 +108,7 @@ impl Orchestrator {
         }
         let db = self.db.local.clone();
         let pending = held.clone();
-        let written = crate::storage::run_db_blocking(move || async move {
+        let written = cairn_core_base::storage::run_db_blocking(move || async move {
             reconcile_periods(&db, &pending, now)
                 .await
                 .map_err(|error| format!("could not record subscription periods: {error}"))
@@ -135,10 +135,10 @@ mod tests {
     use cairn_models::accounts::{ApiProvider, ProviderAuth};
     use cairn_models::subscription::ModelHost;
 
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
 
     #[tokio::test(flavor = "multi_thread")]
     async fn agy_observations_reconcile_without_credentials_and_never_backdate() {

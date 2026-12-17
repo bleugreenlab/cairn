@@ -171,8 +171,7 @@ async fn duplicate_tool_input_archives_without_either_payload() {
         .await
         .unwrap();
     let remainder =
-        String::from_utf8(cairn_core::internal::storage::decompress(&codec, &blob).unwrap())
-            .unwrap();
+        String::from_utf8(cairn_core_base::storage::decompress(&codec, &blob).unwrap()).unwrap();
     assert!(
         !remainder.contains("HEAVYPAYLOAD"),
         "archived remainder drops both payload copies"
@@ -379,8 +378,7 @@ async fn archived_session_text_is_still_searchable() {
     );
 
     let index_dir = tempfile::tempdir().unwrap();
-    let index =
-        cairn_core::internal::storage::SearchIndex::open_or_create(index_dir.path()).unwrap();
+    let index = cairn_core_base::storage::SearchIndex::open_or_create(index_dir.path()).unwrap();
     index.rebuild(&db).await.unwrap();
     assert_eq!(
         index.search("zephyr", None).unwrap().len(),

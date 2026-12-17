@@ -8,7 +8,6 @@ use crate::publication::{
 use cairn_core::github::api;
 use cairn_core::github::credentials::get_owner_repo_for_pr;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::merge_requests::helpers::{
     compute_checks_status, fetch_checks_via_api, fetch_pr_via_api, ParsedPrDetails,
 };
@@ -22,6 +21,7 @@ use cairn_core::merge_requests::snapshot::{
 };
 use cairn_core::models::{Check, CheckState, MergeableState, PrCache, PrState};
 use cairn_core::security::broker::github::installation_authority;
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -604,8 +604,7 @@ async fn settle_landing_follow_up(orch: &Orchestrator, job_id: &str, snapshot: &
             super::landing_record::settle_github_best_effort(orch, job_id).await;
         }
         Some(LandingFollowUp::Recover) => {
-            let db = match cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id).await
-            {
+            let db = match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
                 Ok(db) => db,
                 Err(error) => {
                     log::warn!("landing recovery for {job_id}: {error}");
@@ -682,11 +681,10 @@ async fn open_pulls_into(
 /// refreshed live, and that refresh's observation resolves it (and restores
 /// its record if it was written over meanwhile).
 pub async fn observe_external_resolutions(orch: &Orchestrator, project_id: &str, branch: &str) {
-    let pulls =
-        match cairn_core::execution::routing::owning_db_for_project(&orch.db, project_id).await {
-            Ok(db) => open_pulls_into(&db, project_id, branch).await,
-            Err(error) => Err(error.to_string()),
-        };
+    let pulls = match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await {
+        Ok(db) => open_pulls_into(&db, project_id, branch).await,
+        Err(error) => Err(error.to_string()),
+    };
     let pulls = match pulls {
         Ok(pulls) if pulls.is_empty() => return,
         Ok(pulls) => pulls,
@@ -879,7 +877,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     // producing job live wholly in that database; reading `orch.db.local` for a
     // team job would miss the row. GitHub credentials stay on the private DB
     // below: `github_credentials` is a private, un-synced table.
-    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let mr_context = resolve_mr_context_for_job(&db, job_id).await?;
@@ -1174,7 +1172,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
 }
 
 async fn hydrate_conflict_wake(orch: &Orchestrator, job_id: &str, cache: &mut PrCache) {
-    let Ok(db) = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return;
     };
     let Ok(context) = resolve_mr_context_for_job(&db, job_id).await else {
@@ -1645,8 +1643,8 @@ async fn read_store_diff(
     db: &LocalDb,
     job_id: &str,
     diff_full: bool,
-) -> Result<Arc<cairn_core::diff::NodeDiff>, String> {
-    cairn_core::diff::node_cached_diff(
+) -> Result<Arc<cairn_core_base::diff::NodeDiff>, String> {
+    cairn_core_base::diff::node_cached_diff(
         db,
         job_id,
         &orch.jj_binary_path,
@@ -1668,7 +1666,7 @@ fn binary_file_sizes(file: &cairn_codec::diff::NodeDiffFile) -> String {
 
 fn render_store_files(
     out: &mut String,
-    diff: &Result<Arc<cairn_core::diff::NodeDiff>, String>,
+    diff: &Result<Arc<cairn_core_base::diff::NodeDiff>, String>,
     diff_uri: Option<&str>,
     diff_full: bool,
 ) {
@@ -1751,7 +1749,7 @@ pub async fn render_live_pr_section(
     // section rather than a wrong read against the private DB. This resolve is a
     // single indexed row read and answers "is there a PR here at all", which has
     // to be decided before entering the coordinator.
-    let db = match cairn_core::execution::routing::routing_db_for_id(&orch.db, job_id).await {
+    let db = match cairn_core_base::routing::routing_db_for_id(&orch.db, job_id).await {
         Ok(db) => db,
         Err(_) => return None,
     };
@@ -2055,9 +2053,9 @@ mod tests {
         String,
         String,
     ) {
-        use cairn_core::internal::jj::testing::{git, git_stdout, init_project};
-        use cairn_core::internal::services::testing::{MockHttpClient, TestServicesBuilder};
-        use cairn_core::internal::services::HttpResponse;
+        use cairn_core_base::jj::testing::{git, git_stdout, init_project};
+        use cairn_core_base::services::testing::{MockHttpClient, TestServicesBuilder};
+        use cairn_core_base::services::HttpResponse;
 
         let repo = tempfile::tempdir().unwrap();
         init_project(repo.path());
@@ -2089,11 +2087,11 @@ mod tests {
         .unwrap();
         db.execute("UPDATE merge_requests SET is_local=?1, github_pr_url='https://github.com/octo/widget/pull/5' WHERE id='mr-u'", params![i64::from(!provider)]).await.unwrap();
         let config = tempfile::tempdir().unwrap().keep();
-        let jj_binary = cairn_core::internal::jj::testing::jj_bin()
+        let jj_binary = cairn_core_base::jj::testing::jj_bin()
             .expect("jj required for exact-head refresh tests");
-        let jj = cairn_core::internal::jj::environment(&jj_binary, &config);
-        let store = cairn_core::internal::jj::project_store_dir(&config, repo.path());
-        cairn_core::internal::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+        let jj = cairn_core_base::jj::environment(&jj_binary, &config);
+        let store = cairn_core_base::jj::project_store_dir(&config, repo.path());
+        cairn_core_base::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
         if base_conflicted {
             jj.run(
                 &store,
@@ -2121,7 +2119,7 @@ mod tests {
             .unwrap();
         }
         if native {
-            cairn_core::internal::jj::testing::rebase_recording_conflict(
+            cairn_core_base::jj::testing::rebase_recording_conflict(
                 &jj,
                 &store,
                 "agent/proj-1-builder",
@@ -2170,9 +2168,8 @@ mod tests {
             })
         });
         let search =
-            cairn_core::internal::storage::SearchIndex::open_or_create(config.join("search"))
-                .unwrap();
-        let state = Arc::new(cairn_core::internal::db::DbState::new(
+            cairn_core_base::storage::SearchIndex::open_or_create(config.join("search")).unwrap();
+        let state = Arc::new(cairn_core_base::db::DbState::new(
             Arc::new(db),
             Arc::new(search),
         ));
@@ -2204,7 +2201,7 @@ mod tests {
     async fn assert_conflict_refresh(provider: bool, native: bool, overlap: bool) {
         let (_repo, orch, store, source, base) =
             conflict_refresh_fixture(provider, native, overlap).await;
-        let before = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+        let before = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir)
             .pin_settled_read(&store)
             .unwrap()
             .run(
@@ -2315,7 +2312,7 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
-        let after = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+        let after = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir)
             .pin_settled_read(&store)
             .unwrap()
             .run(
@@ -2387,7 +2384,7 @@ mod tests {
     #[tokio::test]
     async fn provider_refresh_divergent_heads_does_not_observe_a_conflict() {
         let (_repo, orch, store, _, _) = conflict_refresh_fixture(true, false, true).await;
-        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         jj.run(
             &store,
             &[
@@ -2436,7 +2433,7 @@ mod tests {
     /// request meets when another one lands: GitHub's `base.sha` still names the
     /// old tip, because it moves only when the pull request itself does.
     fn advance_store_main(orch: &Orchestrator, store: &std::path::Path) -> String {
-        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         jj.run(
             store,
             &[
@@ -2462,7 +2459,7 @@ mod tests {
             "advance main bookmark",
         )
         .unwrap();
-        cairn_core::internal::jj::bookmark_commit_checked(
+        cairn_core_base::jj::bookmark_commit_checked(
             &jj.pin_settled_read(store).unwrap(),
             store,
             "main",
@@ -2517,7 +2514,7 @@ mod tests {
     #[tokio::test]
     async fn a_provider_conflict_against_another_base_is_not_observed() {
         let (_repo, orch, store, source, _) = conflict_refresh_fixture(true, false, true).await;
-        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         jj.run(
             &store,
             &[
@@ -2560,7 +2557,7 @@ mod tests {
     #[tokio::test]
     async fn clean_tip_with_conflicted_intermediates_does_not_wake() {
         let (_repo, orch, store, _, _) = conflict_refresh_fixture(false, true, true).await;
-        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         jj.run(
             &store,
             &["new", "agent/proj-1-builder", "--ignore-working-copy"],
@@ -2958,9 +2955,9 @@ mod tests {
         migrated_db, test_orchestrator, test_orchestrator_with_emitter,
     };
     use crate::publication::DiscoveredPr;
-    use cairn_core::internal::services::testing::MockGitClient;
-    use cairn_core::internal::services::GitOutput;
     use cairn_core::models::PrState;
+    use cairn_core_base::services::testing::MockGitClient;
+    use cairn_core_base::services::GitOutput;
     use cairn_db::turso::params;
     use std::sync::Arc;
 
@@ -3183,7 +3180,7 @@ mod tests {
 
     struct ReopenClock(i64);
 
-    impl cairn_core::internal::services::Clock for ReopenClock {
+    impl cairn_core_base::services::Clock for ReopenClock {
         fn now(&self) -> i64 {
             self.0
         }
@@ -3758,7 +3755,7 @@ mod tests {
     }
 
     fn merge_request_events(
-        emitter: &cairn_core::internal::services::testing::CapturingEmitter,
+        emitter: &cairn_core_base::services::testing::CapturingEmitter,
     ) -> usize {
         emitter
             .events_named("db-change")

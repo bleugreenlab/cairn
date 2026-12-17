@@ -1,10 +1,10 @@
 //! Moved from cairn-core `routes/worker_ambient_tests.rs`.
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::RowExt;
 use cairn_core::routes::decision::revision;
 use cairn_core::routes::worker::ambient_tests::*;
 use cairn_core::routes::worker::*;
+use cairn_core_base::storage::RowExt;
 use cairn_uri::build_thread_uri;
 use serde_json::json;
 use serde_json::Value;
@@ -263,7 +263,7 @@ async fn assert_ack_journal(
         (
             "fired",
             Some(inbound.conversation),
-            cairn_core::internal::storage::firing_snapshot(&ack.text),
+            cairn_core_base::storage::firing_snapshot(&ack.text),
             "channel_message",
             Some(routed.row.id),
             Some("p"),
@@ -371,7 +371,7 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
                 &cairn_uri::ThreadHome::top("devops")
             )),
             // The journal keeps the trimmed snapshot of what was delivered.
-            cairn_core::internal::storage::firing_snapshot(&body).as_deref(),
+            cairn_core_base::storage::firing_snapshot(&body).as_deref(),
             Some(routed.row.id),
         )
     );
@@ -485,7 +485,7 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
                     PROJECT,
                     &cairn_uri::ThreadHome::top("devops")
                 )),
-                cairn_core::internal::storage::firing_snapshot(&body)
+                cairn_core_base::storage::firing_snapshot(&body)
             ),
             (
                 "fired".to_string(),
@@ -494,7 +494,7 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
                     PROJECT,
                     &cairn_uri::ThreadHome::top("docs")
                 )),
-                cairn_core::internal::storage::firing_snapshot(&body)
+                cairn_core_base::storage::firing_snapshot(&body)
             ),
         ]
     );
@@ -508,7 +508,7 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
         .unwrap();
     assert_eq!((report.inserted, report.unrecorded), (2, 0));
     for name in ["devops", "docs"] {
-        let row = cairn_core::internal::storage::route_feedback::find(
+        let row = cairn_core_base::storage::route_feedback::find(
             &orch.db.local,
             PROJECT,
             routed.row.id,

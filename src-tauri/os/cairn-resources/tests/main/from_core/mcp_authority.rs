@@ -13,7 +13,7 @@ async fn two_items_needing_approval_in_one_write_each_raise_a_card() {
         testing::{desktop_approval, seed_allow_all_permission, test_orchestrator},
         PermissionAnswer, PermissionDecision,
     };
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
 
     let orch = test_orchestrator().await;
     seed_allow_all_permission(&orch).await;
@@ -112,7 +112,7 @@ async fn next_card(
     write: &tokio::task::JoinHandle<String>,
     card: usize,
 ) -> String {
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     loop {
         let pending = orch
@@ -177,7 +177,7 @@ async fn a_re_dispatched_write_takes_an_answer_given_inside_the_inline_budget() 
         },
         PermissionAnswer, PermissionDecision,
     };
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
 
     let orch = test_orchestrator().await;
     seed_allow_all_permission(&orch).await;
@@ -288,7 +288,7 @@ async fn an_answer_whose_call_lost_its_process_fails_the_write_and_tells_the_job
         },
         PermissionAnswer, PermissionDecision,
     };
-    use cairn_core::internal::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
 
     let orch = test_orchestrator().await;
     seed_allow_all_permission(&orch).await;

@@ -13,7 +13,7 @@ fn event_data(event_type: &str, content: &str) -> String {
 /// session, a thread `execution`, and one stored turn per `turns` entry, each a
 /// list of `(event_type, content)`.
 async fn fixture(name: &str, turns: &[&[(&str, &str)]]) -> Orchestrator {
-    let db = cairn_core::internal::storage::migrated_test_db(name).await;
+    let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','proj','/tmp',1,1);

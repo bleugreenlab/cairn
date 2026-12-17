@@ -46,8 +46,8 @@ use crate::backends::{
     CompletionRole, SessionConfig, SessionStart,
 };
 use crate::credentials::{ActualTargetKind, ApiProvider, ClaudeAuth, CodexAuth, ProviderAuth};
-use crate::identity::UserIdentity;
 use crate::models::{Fence, Model};
+use cairn_core_base::identity::UserIdentity;
 
 const CLAUDE_KEY: &str = "sk-ant-coverage-claude-key";
 const CODEX_KEY: &str = "sk-coverage-codex-key";
@@ -1632,7 +1632,7 @@ async fn claude_and_codex_serve_responses_through_the_facet() {
     )
     .await
     .unwrap();
-    let rows = crate::storage::list_response_invocations(
+    let rows = cairn_core_base::storage::list_response_invocations(
         &orch.db.local,
         "workspace",
         "builtin:coverage",
@@ -1757,7 +1757,7 @@ async fn a_refused_claude_one_shot_names_the_account_it_ran_on() {
     let refused = refused.to_string();
     assert!(refused.contains(TERMS_SENTENCE), "{refused}");
     assert!(refused.contains(&profile.id), "{refused}");
-    let rows = crate::storage::list_response_invocations(
+    let rows = cairn_core_base::storage::list_response_invocations(
         &orch.db.local,
         "workspace",
         "builtin:refused",

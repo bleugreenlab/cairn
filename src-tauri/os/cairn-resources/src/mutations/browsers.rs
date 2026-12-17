@@ -14,11 +14,11 @@ use crate::browsers::{
     await_browser_nav, browser_bridge_roundtrip, browser_clear_data_roundtrip,
     resolve_browser_target, BRIDGE_TIMEOUT,
 };
-use cairn_core::browsers::{
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::browsers::{
     ensure_open_browser, find_browser_by_scope_and_slug, mark_browser_closed, BridgeRequest,
     BrowserCommand, JobBrowser,
 };
-use cairn_core::internal::orchestrator::Orchestrator;
 
 /// Default page-side budget for a `waitFor` poll when the caller omits one.
 const DEFAULT_WAIT_FOR_MS: u64 = 5000;
@@ -470,7 +470,11 @@ pub(super) async fn apply_browser_delete(
         .ok_or_else(|| format!("No browser open at slug '{slug}'"))?;
     let now = chrono::Utc::now().timestamp();
     mark_browser_closed(&orch.db.local, &browser.id, now).await?;
-    cairn_core::browsers::release_live_browser(orch, &browser);
+    cairn_core_base::browsers::release_live_browser(
+        &orch.browser_network,
+        orch.browser_command_tx.as_ref(),
+        &browser,
+    );
     emit_db_change(orch, "delete");
     Ok(format!("Closed browser '{slug}'"))
 }
@@ -658,13 +662,13 @@ mod tests {
         assert!(budget > Duration::from_millis(3000));
     }
 
-    use cairn_core::browsers::{
+    use cairn_core::internal::orchestrator::OrchestratorBuilder;
+    use cairn_core_base::browsers::{
         ensure_open_browser, list_browsers_by_scope, BrowserNavEvent, BrowserScope, NavPhase,
     };
-    use cairn_core::internal::db::DbState;
-    use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
     use tokio::sync::mpsc::UnboundedReceiver;
 

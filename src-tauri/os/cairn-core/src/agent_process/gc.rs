@@ -34,9 +34,9 @@
 
 use crate::agent_process::memory::{MemoryProbe, OsMemoryProbe};
 use crate::agent_process::process::{AgentProcessState, WarmProcess};
-use crate::db::DbState;
-use crate::execution::routing::routing_db_for_id;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::db::DbState;
+use cairn_core_base::routing::routing_db_for_id;
+use cairn_core_base::storage::{LocalDb, RowExt};
 pub use cairn_session::agent_process::gc::EvictionPlan;
 pub use cairn_session::agent_process::gc::SpawnRoom;
 #[cfg(test)]
@@ -539,7 +539,7 @@ impl WarmProcessGC {
 async fn load_session_id_for_run(
     db: &LocalDb,
     run_id: &str,
-) -> Result<Option<String>, crate::storage::DbError> {
+) -> Result<Option<String>, cairn_core_base::storage::DbError> {
     let run_id = run_id.to_string();
     db.read(move |conn| {
         Box::pin(async move {
@@ -563,7 +563,7 @@ async fn load_session_id_for_run(
 async fn load_job_relevance(
     db: &LocalDb,
     job_id: &str,
-) -> Result<Option<String>, crate::storage::DbError> {
+) -> Result<Option<String>, cairn_core_base::storage::DbError> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
         Box::pin(async move {
@@ -582,7 +582,7 @@ async fn load_job_relevance(
 async fn parent_has_active_children(
     db: &LocalDb,
     job_id: &str,
-) -> Result<bool, crate::storage::DbError> {
+) -> Result<bool, cairn_core_base::storage::DbError> {
     let job_id = job_id.to_string();
     db.read(move |conn| {
         Box::pin(async move {
@@ -681,7 +681,7 @@ struct RelevanceBonuses {
 /// evictions acting on it.
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use crate::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
     use std::sync::{Arc, Mutex};
 
     /// Receives the run id the collector is about to stop.
@@ -742,9 +742,9 @@ mod tests {
     use super::*;
     use crate::agent_process::memory::{StubMemoryProbe, SystemMemory};
     use crate::agent_process::process::{AgentProcessState, RunHandle};
-    use crate::services::testing::MockChildProcess;
-    use crate::services::ChildProcess;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::services::testing::MockChildProcess;
+    use cairn_core_base::services::ChildProcess;
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
     use tempfile::TempDir;
 

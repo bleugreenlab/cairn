@@ -32,7 +32,7 @@
 use crate::execution::checks::requests::NOT_PLACED_BOUND_MS;
 use crate::fleet::PlacementStall;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use std::sync::Arc;
 
 /// How long a batch goes unplaced before the job that made it is told: the
@@ -170,7 +170,7 @@ impl StalledBatch {
             let Some((job_id, number, parent_job_id, issue_id)) = row else {
                 continue;
             };
-            let home = crate::jobs::queries::home_uri_for_job(&db, &job_id)
+            let home = cairn_core_base::jobs::queries::home_uri_for_job(&db, &job_id)
                 .await
                 .ok()
                 .flatten();

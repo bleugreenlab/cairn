@@ -8,7 +8,7 @@ use crate::models::ContextTokenState;
 use crate::orchestrator::lifecycle::{apply_codex_turn_completion, CodexTurnContext};
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_models::codex::app_server::AppServerClient;
 use cairn_models::codex::token_requests::{standing_refusal_notice, token_request_reply};
 use cairn_models::codex::tokens::CodexAuthState;
@@ -20,7 +20,7 @@ use std::time::Duration;
 
 pub(super) use cairn_session::backends::codex::runtime::*;
 fn goal_job_id_for_run(db: &Arc<LocalDb>, run_id: &str) -> Result<Option<String>, String> {
-    let run = crate::storage::run_db_blocking({
+    let run = cairn_core_base::storage::run_db_blocking({
         let db = db.clone();
         let run_id = run_id.to_string();
         move || async move {
@@ -131,7 +131,7 @@ fn admit_native_goal_turn(
         current.as_deref(),
     )?;
     if let crate::execution::jobs::CodexGoalTurnAdmission::Admitted(turn_id) = &admission {
-        let state = crate::storage::run_db_blocking({
+        let state = cairn_core_base::storage::run_db_blocking({
             let db = db.clone();
             let turn_id = turn_id.clone();
             move || async move {
@@ -190,7 +190,7 @@ fn capacity_retry_target(
 ) -> Result<Option<CapacityRetryTarget>, String> {
     let run_id = owner.run_id();
     let cairn_turn_id = owner.turn_id().to_string();
-    crate::storage::run_db_blocking({
+    cairn_core_base::storage::run_db_blocking({
         let db = db.clone();
         let run_id = run_id.to_string();
         let cairn_turn_id = cairn_turn_id.clone();
@@ -444,7 +444,7 @@ fn hold_at_capacity(
         boundary_account_id: None,
         now: chrono::Utc::now().timestamp(),
     };
-    let armed = crate::storage::run_db_blocking({
+    let armed = cairn_core_base::storage::run_db_blocking({
         let db = run_db.clone();
         move || async move {
             crate::orchestrator::wakes::yield_and_arm_provider_limit_hold(&db, observation).await
@@ -476,7 +476,7 @@ fn hold_at_capacity(
 /// is the operator's.
 fn give_up_capacity_retry(run_db: &Arc<LocalDb>, turn_id: &str) {
     let turn_id = turn_id.to_string();
-    let given_up = crate::storage::run_db_blocking({
+    let given_up = cairn_core_base::storage::run_db_blocking({
         let db = run_db.clone();
         move || async move {
             db.write(|conn| {
@@ -609,7 +609,7 @@ impl CodexBackend {
     #[allow(clippy::too_many_arguments)]
     pub fn reader_thread_app_server(
         orch: &Orchestrator,
-        emitter: &Arc<dyn crate::services::EventEmitter>,
+        emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
         run_id: &str,
         session_id: Option<String>,
         notifications: crossbeam_channel::Receiver<Value>,
@@ -1052,10 +1052,10 @@ impl CodexHost for CodexReaderHost {
 pub mod testing {
     use super::*;
     use crate::agent_process::process::RunHandle;
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     use serde_json::json;
 
@@ -1078,7 +1078,7 @@ pub mod testing {
     /// `job_sql`), session `s` on native thread `native-thread`, live run `r`
     /// serving Cairn turn `t`, which maps to provider turn `p1`.
     pub async fn persistent_codex_turn(name: &str, job_sql: &str) -> (Arc<LocalDb>, Orchestrator) {
-        let db = Arc::new(crate::storage::migrated_test_db(name).await);
+        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
         db.execute_script(format!(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
@@ -1280,10 +1280,10 @@ mod tests {
         }
     }
     use crate::agent_process::process::RunHandle;
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use serde_json::json;
     #[tokio::test(flavor = "multi_thread")]
     async fn terminal_notifications_flush_buffered_text_before_the_result_and_turn_transition() {
@@ -1298,7 +1298,9 @@ mod tests {
                 "interrupted",
             ),
         ] {
-            let db = Arc::new(crate::storage::migrated_test_db("completion-stream-order").await);
+            let db = Arc::new(
+                cairn_core_base::storage::migrated_test_db("completion-stream-order").await,
+            );
             db.execute_script(
                 "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
                  INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
@@ -1413,7 +1415,9 @@ mod tests {
     /// turn in its own words; the run must still hear Cairn's.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_failing_after_a_refused_token_request_reports_the_refusal() {
-        let db = Arc::new(crate::storage::migrated_test_db("codex-refused-token-request").await);
+        let db = Arc::new(
+            cairn_core_base::storage::migrated_test_db("codex-refused-token-request").await,
+        );
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
@@ -1535,7 +1539,8 @@ mod tests {
     /// what it refused for the calls it serves.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_pool_remembers_the_token_request_it_refused() {
-        let db = Arc::new(crate::storage::migrated_test_db("codex-pool-refused-token").await);
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("codex-pool-refused-token").await);
         let (orch, auth) = refusing_orchestrator(db);
         let host = super::super::pool::pool_host(&orch, Some(auth));
         let sent = Arc::new(Mutex::new(Vec::new()));
@@ -1569,7 +1574,7 @@ mod tests {
                 ["session disagrees", "job disagrees", "run disagrees"],
             ),
         ] {
-            let db = Arc::new(crate::storage::migrated_test_db("codex-unstarted-launch-turn").await);
+            let db = Arc::new(cairn_core_base::storage::migrated_test_db("codex-unstarted-launch-turn").await);
             db.execute_script(format!(
                 "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
                  INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
@@ -2312,7 +2317,7 @@ mod tests {
         on_marker: Arc<Mutex<Option<RetirementReaderHook>>>,
         on_db_change: Arc<Mutex<Option<RetirementDbChangeHook>>>,
     }
-    impl crate::services::EventEmitter for RetirementReaderEmitter {
+    impl cairn_core_base::services::EventEmitter for RetirementReaderEmitter {
         fn emit(&self, event: &str, payload: Value) -> Result<(), String> {
             self.events.lock().unwrap().push(event.to_string());
             if event == "db-change"
@@ -2477,7 +2482,7 @@ mod tests {
                 if phase == "retire" {
                     if stop {
                         if settlement_fails {
-                            crate::storage::run_db_blocking({
+                            cairn_core_base::storage::run_db_blocking({
                                 let db = action_db.clone();
                                 move || async move {
                                     db.execute_script("CREATE TRIGGER reject_stop BEFORE UPDATE OF state ON turns WHEN NEW.id='t' AND NEW.state='interrupted' BEGIN SELECT RAISE(ABORT,'injected stop settlement failure'); END;")
@@ -2516,7 +2521,7 @@ mod tests {
                                     assert!(raced
                                         .process_state
                                         .is_turn_owner_current(&predecessor));
-                                    let answered = crate::storage::run_db_blocking({
+                                    let answered = cairn_core_base::storage::run_db_blocking({
                                         let db = raced_db.clone();
                                         move || async move {
                                             db.query_opt_i64(
@@ -2533,7 +2538,7 @@ mod tests {
                                         Some(1),
                                         "inject only after Stop answers P's pending tool"
                                     );
-                                    crate::storage::run_db_blocking(move || async move {
+                                    cairn_core_base::storage::run_db_blocking(move || async move {
                                     raced_db.execute_script(
                                         "UPDATE turns SET state='complete' WHERE id='t';
                                          INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,start_reason,created_at,started_at,updated_at)
@@ -2577,7 +2582,7 @@ mod tests {
                                 action.process_state.get_current_turn_id("r").as_deref(),
                                 Some("t")
                             );
-                            crate::storage::run_db_blocking({
+                            cairn_core_base::storage::run_db_blocking({
                                 let db = action_db.clone();
                                 move || async move {
                                     db.execute_script("DROP TRIGGER reject_stop;")
@@ -2588,7 +2593,7 @@ mod tests {
                             .unwrap();
                         }
                     } else {
-                        crate::storage::run_db_blocking({
+                        cairn_core_base::storage::run_db_blocking({
                             let db = action_db.clone();
                             move || async move {
                                 db.execute_script(
@@ -2620,7 +2625,7 @@ mod tests {
                         }
                     );
                 } else if phase == "attach" {
-                    crate::storage::run_db_blocking({
+                    cairn_core_base::storage::run_db_blocking({
                         let db = action_db.clone();
                         move || async move {
                             db.execute_script(
@@ -2639,7 +2644,7 @@ mod tests {
                         if successor { Some("successor") } else { None }
                     );
                     assert!(action.job_launch_lock("j").try_lock().is_ok());
-                    let lease = crate::storage::run_db_blocking({
+                    let lease = cairn_core_base::storage::run_db_blocking({
                         let db = action_db.clone();
                         move || async move {
                             db.query_opt_text("SELECT state FROM codex_watchdog_leases WHERE provider_turn_id='p1'", ())
@@ -2648,7 +2653,7 @@ mod tests {
                     }).unwrap();
                     assert_eq!(lease.as_deref(), Some("disarmed"));
                     if successor {
-                        let successor_lease = crate::storage::run_db_blocking({
+                        let successor_lease = cairn_core_base::storage::run_db_blocking({
                             let db = action_db.clone();
                             move || async move {
                                 db.query_opt_text("SELECT state FROM codex_watchdog_leases WHERE provider_turn_id='p2'", ())
@@ -2658,7 +2663,7 @@ mod tests {
                         assert_eq!(successor_lease.as_deref(), Some("active"));
                     }
                     if successor {
-                        let buffered = crate::storage::run_db_blocking({
+                        let buffered = cairn_core_base::storage::run_db_blocking({
                             let db = action_db.clone();
                             move || async move {
                                 db.query_opt_i64(
@@ -2718,7 +2723,8 @@ mod tests {
                 tx.send(notification).unwrap();
             }
             drop(tx);
-            let reader_emitter: Arc<dyn crate::services::EventEmitter> = Arc::new(emitter.clone());
+            let reader_emitter: Arc<dyn cairn_core_base::services::EventEmitter> =
+                Arc::new(emitter.clone());
             CodexBackend::reader_thread_app_server(
                 &orch,
                 &reader_emitter,
@@ -3517,7 +3523,7 @@ mod tests {
                 Seam::TurnEndTailStep("reduce_nodeless_child"),
                 Arc::new(move || {
                     let db = hook_db.clone();
-                    crate::storage::run_db_blocking(move || async move {
+                    cairn_core_base::storage::run_db_blocking(move || async move {
                         db.execute("UPDATE jobs SET status = ?1 WHERE id = 'j'", (derived,))
                             .await
                             .map_err(|error| error.to_string())
@@ -4355,7 +4361,8 @@ mod tests {
     }
     #[tokio::test]
     async fn nodeless_run_does_not_enter_goal_turn_admission() {
-        let db = Arc::new(crate::storage::migrated_test_db("nodeless-goal-admission").await);
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("nodeless-goal-admission").await);
         db.execute(
             "INSERT INTO runs (id, status, created_at, updated_at)
                VALUES ('project-chat', 'live', 1, 1)",

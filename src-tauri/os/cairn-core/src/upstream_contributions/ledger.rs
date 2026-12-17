@@ -9,7 +9,7 @@ use cairn_vcs::jj::StoreGit;
 
 use crate::db_records::DbProject;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 #[cfg(not(test))]
 const CHUNK_SIZE: usize = 2000;
@@ -46,7 +46,10 @@ impl ProjectRefs {
             return Ok(None);
         };
         Ok(Some(Self {
-            store: crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path)),
+            store: cairn_core_base::jj::project_store_dir(
+                &orch.config_dir,
+                Path::new(&project.repo_path),
+            ),
             fork_branch,
             upstream_branch,
         }))
@@ -54,7 +57,7 @@ impl ProjectRefs {
 
     async fn read(self) -> Result<Option<History>, String> {
         tokio::task::spawn_blocking(move || {
-            if !crate::jj::is_jj_dir(&self.store) {
+            if !cairn_core_base::jj::is_jj_dir(&self.store) {
                 return Ok(None);
             }
             let targets = cairn_vcs::local_bookmark_targets(&self.store, &self.fork_branch)?;
@@ -68,9 +71,9 @@ impl ProjectRefs {
                     ))
                 }
             };
-            let Some(upstream) = crate::jj::remote_bookmark_target(
+            let Some(upstream) = cairn_core_base::jj::remote_bookmark_target(
                 &self.store,
-                crate::jj::READ_ONLY_REMOTE,
+                cairn_core_base::jj::READ_ONLY_REMOTE,
                 &self.upstream_branch,
             )?
             else {
@@ -457,7 +460,7 @@ pub async fn scan_projects(orch: &Orchestrator, db: &LocalDb) {
     };
     for id in projects {
         let result = async {
-            if let Some(project) = crate::projects::crud::get_db(db, &id)
+            if let Some(project) = cairn_core_base::projects::crud::get_db(db, &id)
                 .await
                 .map_err(|e| e.to_string())?
             {

@@ -18,7 +18,7 @@ const PROJECT: &str = "proj-1";
 /// The fixture with a real git client: a request landing reads and repairs
 /// the project checkout, and releases its pin, through it.
 async fn real_git_fixture(bin: &str) -> MergeFixture {
-    setup_clean_merge_with_git(bin, cairn_core::internal::services::RealGitClient).await
+    setup_clean_merge_with_git(bin, cairn_core_base::services::RealGitClient).await
 }
 
 /// The command's result as an executor cell hands it back: a commit on `base`
@@ -126,7 +126,7 @@ fn request_delta(
 fn sealed_message(attempt: &str) -> String {
     format!(
         "Bump version to 1.2.3\n\nCairn-Request-Act: act-digest\n{}",
-        cairn_core::internal::jj::request_attempt_trailer(attempt)
+        cairn_core_base::jj::request_attempt_trailer(attempt)
     )
 }
 
@@ -141,7 +141,7 @@ async fn seal(
     message: &str,
     files: &[(&str, &str)],
 ) -> Result<cairn_core::runs::publication::SealedRequestCommit, String> {
-    let tip = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let tip = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let (request, delta) = request_delta(fx, request_id, &tip, files);
     cairn_core::runs::publication::seal_request_delta(
         &fx.orch,
@@ -176,8 +176,8 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
     let fx = real_git_fixture(&bin).await;
     let repo_path = fx._proj.path().to_string_lossy().into_owned();
     let attempt = "att-spike-c-land";
-    let branch = cairn_core::internal::jj::request_branch(attempt);
-    let bookmark = |name: &str| cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, name);
+    let branch = cairn_core_base::jj::request_branch(attempt);
+    let bookmark = |name: &str| cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, name);
     let rows_before = (
         count(&fx, "SELECT COUNT(*) FROM merge_requests WHERE ?1 = ?1", "").await,
         count(&fx, "SELECT COUNT(*) FROM jobs WHERE ?1 = ?1", "").await,
@@ -225,7 +225,7 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         &["log", "-1", "--format=%B", &first.commit],
     );
     assert!(
-        message.contains(&cairn_core::internal::jj::request_attempt_trailer(attempt)),
+        message.contains(&cairn_core_base::jj::request_attempt_trailer(attempt)),
         "{message}"
     );
     assert_eq!(
@@ -270,7 +270,7 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
     assert_eq!(bookmark("main").as_deref(), Some(moved.as_str()));
 
     // Discarded only as this attempt's own sealed commit.
-    let foreign = cairn_core::internal::jj::discard_unlanded_bookmark_expecting(
+    let foreign = cairn_core_base::jj::discard_unlanded_bookmark_expecting(
         &fx.store,
         &fx.ctx.source_branch,
         &bookmark(&fx.ctx.source_branch).unwrap(),
@@ -282,7 +282,7 @@ async fn a_request_commit_seals_at_the_tip_lands_exactly_and_reseals_when_the_ti
         .expect("the unlanded request branch is discarded");
     assert_eq!(bookmark(&branch), None);
     assert_eq!(
-        cairn_core::internal::jj::read_local_branch_state(&fx.store, &branch)
+        cairn_core_base::jj::read_local_branch_state(&fx.store, &branch)
             .unwrap()
             .git_ref,
         None
@@ -383,8 +383,8 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
     let Some(bin) = jj_bin() else { return };
     let fx = real_git_fixture(&bin).await;
     let attempt = "att-spike-c-recover";
-    let branch = cairn_core::internal::jj::request_branch(attempt);
-    let tip = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let branch = cairn_core_base::jj::request_branch(attempt);
+    let tip = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let sealed = seal(
         &fx,
         "req-recover",
@@ -411,8 +411,7 @@ async fn an_unknown_request_publication_settles_through_the_request_arm() {
         )
         .unwrap();
     let tree =
-        cairn_core::internal::jj::sealed_tree_hash_via_git(&fx.jj, &fx.store, &sealed.commit)
-            .unwrap();
+        cairn_core_base::jj::sealed_tree_hash_via_git(&fx.jj, &fx.store, &sealed.commit).unwrap();
     let publication_id = format!("{attempt}-gate-publication-1");
     let journal = MergeAttemptJournal {
         attempt_id: &publication_id,
@@ -579,7 +578,7 @@ mod declared_lands {
     async fn fixture(bin: &str) -> MergeFixture {
         let fx = setup_clean_merge_seeded(
             bin,
-            cairn_core::internal::services::RealGitClient,
+            cairn_core_base::services::RealGitClient,
             &[
                 (".cairn/config.yaml", CONFIG),
                 ("package.json", &package("1.2.3")),
@@ -592,7 +591,7 @@ mod declared_lands {
 
     /// The act a filing of `bump <asked>` freezes at the store's tip now.
     fn frozen(fx: &MergeFixture, asked: &str) -> FencedCommandAct {
-        let tip = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+        let tip = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
         let (settings, _) =
             cairn_core::config::project_settings::parse_project_settings(CONFIG).unwrap();
         let spec = settings.approved_commands.unwrap().remove("bump").unwrap();
@@ -603,8 +602,7 @@ mod declared_lands {
             &tip,
             &|path, key| {
                 let text =
-                    cairn_core::internal::jj::text_at_revision(&fx.jj, &fx.store, &tip, path)?
-                        .unwrap();
+                    cairn_core_base::jj::text_at_revision(&fx.jj, &fx.store, &tip, path)?.unwrap();
                 let value: serde_json::Value = serde_json::from_str(&text).unwrap();
                 Ok(value[key].as_str().unwrap().to_string())
             },
@@ -709,7 +707,7 @@ mod declared_lands {
         }
     }
 
-    fn set_main(jj: &cairn_core::internal::jj::JjEnv, store: &Path, commit: &str) {
+    fn set_main(jj: &cairn_core_base::jj::JjEnv, store: &Path, commit: &str) {
         jj.run(
             store,
             &[
@@ -734,8 +732,7 @@ mod declared_lands {
     async fn main_moving_inside_the_seal_reruns_the_command_on_the_new_tip() {
         let Some(bin) = jj_bin() else { return };
         let fx = fixture(&bin).await;
-        let bookmark =
-            |name: &str| cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, name);
+        let bookmark = |name: &str| cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, name);
         let sm = frozen(&fx, "sm");
         let before = bookmark("main").unwrap();
         // Main really moves on origin and is fetched; the store's `main` is
@@ -763,7 +760,7 @@ mod declared_lands {
         assert_eq!(base.as_deref(), Some(moved.as_str()));
         assert_eq!(parents_of(&fx, commit), vec![moved.clone()]);
         assert_eq!(
-            bookmark(&cairn_core::internal::jj::request_branch("att-bump-seal")),
+            bookmark(&cairn_core_base::jj::request_branch("att-bump-seal")),
             None
         );
     }
@@ -780,8 +777,7 @@ mod declared_lands {
     async fn a_declared_bump_lands_once_reruns_when_main_moves_and_is_adopted_after() {
         let Some(bin) = jj_bin() else { return };
         let fx = fixture(&bin).await;
-        let bookmark =
-            |name: &str| cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, name);
+        let bookmark = |name: &str| cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, name);
         let rows_before = (
             count(&fx, "SELECT COUNT(*) FROM merge_requests WHERE ?1 = ?1", "").await,
             count(&fx, "SELECT COUNT(*) FROM jobs WHERE ?1 = ?1", "").await,
@@ -818,13 +814,11 @@ mod declared_lands {
             message.contains(&format!(
                 "Cairn-Request-Act: {}",
                 declared::act_sha(&sm).unwrap()
-            )) && message.contains(&cairn_core::internal::jj::request_attempt_trailer(
-                "att-bump-1"
-            )),
+            )) && message.contains(&cairn_core_base::jj::request_attempt_trailer("att-bump-1")),
             "{message}"
         );
         assert_eq!(
-            bookmark(&cairn_core::internal::jj::request_branch("att-bump-1")),
+            bookmark(&cairn_core_base::jj::request_branch("att-bump-1")),
             None
         );
         declared::verify_landed(&fx.orch, &sm, commit)
@@ -878,7 +872,7 @@ mod declared_lands {
             );
             assert_eq!(run.runs(), 1);
             assert_eq!(
-                bookmark(&cairn_core::internal::jj::request_branch(attempt)),
+                bookmark(&cairn_core_base::jj::request_branch(attempt)),
                 None
             );
             assert_eq!(&git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);

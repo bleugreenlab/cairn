@@ -1,13 +1,14 @@
 use crate::common;
 
-use cairn_core::internal::services::Clock;
-use cairn_core::internal::storage::{LocalDb, RowExt};
-use cairn_core::issues::{comments, crud};
+use cairn_core::issues::crud;
 use cairn_core::models::{
     CommentSource, CreateComment, CreateIssue, Issue, IssueAttention, IssueProgress, IssueStatus,
     UpdateIssue,
 };
 use cairn_core::transitions::Resolution;
+use cairn_core_base::issues::comments;
+use cairn_core_base::services::Clock;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 struct FixedClock(i64);
@@ -43,7 +44,11 @@ async fn create_issue_at(db: &LocalDb, project_id: &str, title: &str, now: i64) 
         db,
         &FixedClock(now),
         create_issue_input(project_id, title),
-        crud::installation_machine_authorship("test-installation", now).unwrap(),
+        cairn_core_base::issues::authorship::installation_machine_authorship(
+            "test-installation",
+            now,
+        )
+        .unwrap(),
     )
     .await
     .unwrap()
@@ -78,9 +83,13 @@ async fn create_list_and_get_issues_use_project_numbering() {
 
     crud::get(&db, &first.id).await.unwrap().unwrap();
 
-    crud::list_page(&db, &project_id, &crud::IssueListQuery::default())
-        .await
-        .unwrap();
+    crud::list_page(
+        &db,
+        &project_id,
+        &cairn_core_base::issues::queries::IssueListQuery::default(),
+    )
+    .await
+    .unwrap();
 }
 
 #[tokio::test]

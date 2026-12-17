@@ -24,9 +24,9 @@ use cairn_db::turso::params;
 use cairn_core::config::project_settings::{CheckCommand, PinBumpSpec};
 use cairn_core::execution::check_parsers::ParsedCheckResult;
 use cairn_core::execution::checks_status::{verdict_evidence, VerdictEvidence};
-use cairn_core::internal::jj::GraphFileChange;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::jj::GraphFileChange;
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 use cairn_core::merge_requests::context::MergeMrContext;
 
@@ -893,20 +893,20 @@ pub(crate) async fn collect_inputs(
     base_branch: &str,
     policy: HumanBaseMergePolicyReadState,
 ) -> PinBumpInputs {
-    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = cairn_core::internal::jj::project_store_dir(
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = cairn_core_base::jj::project_store_dir(
         &orch.config_dir,
         Path::new(&merge_context.mr.repo_path),
     );
     let resolve = |branch: &str| {
-        cairn_core::internal::jj::bookmark_commit_checked(&jj, &store, branch)?
+        cairn_core_base::jj::bookmark_commit_checked(&jj, &store, branch)?
             .ok_or_else(|| format!("the bookmark `{branch}` does not exist in the store"))
     };
     let head = resolve(&merge_context.source_branch);
     let target_tip = resolve(&merge_context.target_branch);
 
     let merge_base = match (&head, &target_tip) {
-        (Ok(head), Ok(target_tip)) => cairn_core::internal::jj::revset_commit_checked(
+        (Ok(head), Ok(target_tip)) => cairn_core_base::jj::revset_commit_checked(
             &jj,
             &store,
             &format!("heads(::{head} & ::{target_tip})"),
@@ -918,7 +918,7 @@ pub(crate) async fn collect_inputs(
     };
     let changed_files = match (&head, &merge_base) {
         (Ok(head), Ok(merge_base)) => {
-            cairn_core::internal::jj::logical_changed_files(&jj, &store, merge_base, head)
+            cairn_core_base::jj::logical_changed_files(&jj, &store, merge_base, head)
                 .map_err(|error| format!("jj could not diff {merge_base}..{head}: {error}"))
         }
         (Err(error), _) | (_, Err(error)) => Err(error.clone()),
@@ -950,9 +950,7 @@ pub(crate) async fn collect_inputs(
         revision
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|revision| {
-                cairn_core::internal::jj::text_at_revision(&jj, &store, revision, path)
-            })
+            .and_then(|revision| cairn_core_base::jj::text_at_revision(&jj, &store, revision, path))
     };
     let (base_pin, head_pin, required) = match &matched {
         Some((spec, required)) => (

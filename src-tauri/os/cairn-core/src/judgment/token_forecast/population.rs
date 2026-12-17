@@ -15,7 +15,7 @@ use cairn_db::turso::params;
 
 use super::applicability::maker;
 use super::fit::PopulationIssue;
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 /// Every issue created on or after `floor` with at least one execution.
 pub async fn load(db: &LocalDb, floor: i64) -> DbResult<Vec<PopulationIssue>> {

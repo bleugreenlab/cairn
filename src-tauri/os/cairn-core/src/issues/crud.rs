@@ -2,210 +2,36 @@
 
 use crate::error::CairnError;
 use crate::issues::relations;
-use crate::labels::attach;
 use crate::models::{
     CreateIssue, Issue, IssueAttention, IssueProgress, IssueStatus, Label, UpdateIssue,
 };
-use crate::services::Clock;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use crate::transitions::Resolution;
-use cairn_common::identity::{
-    Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalPosition,
-    PrincipalRef, VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
-};
+#[cfg(test)]
+use cairn_common::identity::AppearanceSnapshot;
+use cairn_common::identity::PrincipalRef;
 use cairn_common::ids;
+#[cfg(test)]
+use cairn_core_base::issues::authorship::decode_issue_authorship;
+#[cfg(test)]
+use cairn_core_base::issues::authorship::installation_machine_authorship;
+use cairn_core_base::issues::authorship::{encode_issue_authorship, IssueAuthorship};
+#[cfg(test)]
+use cairn_core_base::issues::queries::{
+    ids_list_sql, IssueListCursor, FINISHED_AT, FINISHED_STATUSES, LIST_COLUMNS,
+};
+use cairn_core_base::issues::queries::{
+    issue_from_row, issue_project_conn, list_page_conn, IssueListPage, IssueListQuery,
+    ISSUE_COLUMNS,
+};
+use cairn_core_base::labels::attach;
+use cairn_core_base::services::Clock;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_workflow::advancement::{close_job_sessions_conn, SessionCloseReason};
 use std::sync::Arc;
 
-const ISSUE_COLUMNS: &str = "id, project_id, number, title, description, status, progress,
-    attention, priority, completed_at, dismissed_at, created_at, updated_at, model,
-    merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
-    appearance_snapshot_json, done_at, done_artifact_uri, done_title";
-
-/// [`ISSUE_COLUMNS`] with `description` read as NULL, in the same positions
-/// so one row decoder serves both. The list never carries a description
-/// (cairn's are 24 MB together); an issue's own read does.
-const LIST_COLUMNS: &str = "id, project_id, number, title, NULL, status, progress,
-    attention, priority, completed_at, dismissed_at, created_at, updated_at, model,
-    merged_at, closed_at, parent_issue_id, parent_thread_id, author_principal_json,
-    appearance_snapshot_json, done_at, done_artifact_uri, done_title";
-
-/// `n` listed issues of a project (`?1`), the ids bound one per placeholder
-/// so each is one seek on the `id` key. Read through `json_each`, Turso
-/// reaches `issues` through `idx_issues_project_id` and walks the whole
-/// project, whether the list is an `IN` subquery or the outer side of a join.
-/// `+project_id` keeps the planner off `idx_issues_project_number`, which it
-/// otherwise prefers to the `id` key.
-fn ids_list_sql(n: usize) -> String {
-    format!(
-        "SELECT {LIST_COLUMNS} FROM issues WHERE +project_id = ? AND id IN ({})",
-        cairn_db::sql::placeholders(n)
-    )
-}
-
-/// The project an issue belongs to, for announcing a stored change to that
-/// project's readers. An issue's project never changes.
-pub(crate) async fn issue_project_conn(
-    conn: &crate::storage::TrackedConnection,
-    issue_id: &str,
-) -> DbResult<Option<String>> {
-    crate::storage::query_opt_text_conn(
-        conn,
-        "SELECT project_id FROM issues WHERE id = ?1",
-        params![issue_id],
-    )
-    .await
-}
-
 fn db_internal(message: impl Into<String>) -> DbError {
     DbError::internal(message.into())
-}
-
-/// Capture authorship for a decision made autonomously by this Cairn installation.
-///
-/// The stable installation device is the actor. `LocalInvoke` records that the
-/// decision arose inside the local process, while an unverified record avoids
-/// fabricating a human, agent, credential, or external authentication event.
-pub fn installation_machine_authorship(
-    device_id: impl Into<String>,
-    decided_at: i64,
-) -> DbResult<IssueAuthorship> {
-    let author = PrincipalRef::Machine {
-        device_id: device_id.into(),
-    };
-    let verification = VerificationRecord::new(
-        VerificationMethod::DesktopCredential,
-        VerificationStatus::None,
-        None,
-        None,
-        None,
-        None,
-        VerificationStrength::new("local_process")
-            .map_err(|e| db_internal(format!("invalid installation verification: {e}")))?,
-        decided_at,
-        Vec::new(),
-    )
-    .map_err(|e| db_internal(format!("invalid installation verification: {e}")))?;
-    let evidence = AppearanceEvidence::new(
-        AppearanceTransport::LocalInvoke,
-        Address::None,
-        verification,
-        decided_at,
-        None,
-    )
-    .map_err(|e| db_internal(format!("invalid installation appearance evidence: {e}")))?;
-    let appearance = AppearanceSnapshot::new(author.clone(), evidence, vec![], None)
-        .map_err(|e| db_internal(format!("invalid installation appearance snapshot: {e}")))?;
-    IssueAuthorship::new(author, appearance)
-}
-
-/// Validated, immutable provenance captured when an issue is created.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssueAuthorship {
-    pub author: PrincipalRef,
-    pub appearance: AppearanceSnapshot,
-}
-
-impl IssueAuthorship {
-    pub fn new(author: PrincipalRef, appearance: AppearanceSnapshot) -> DbResult<Self> {
-        author
-            .validate_at(PrincipalPosition::DecisionActor)
-            .map_err(|e| db_internal(format!("invalid issue author: {e}")))?;
-        appearance
-            .validate()
-            .map_err(|e| db_internal(format!("invalid issue appearance snapshot: {e}")))?;
-        if appearance.principal() != &author {
-            return Err(db_internal(
-                "issue author does not match appearance snapshot principal",
-            ));
-        }
-        Ok(Self { author, appearance })
-    }
-}
-
-pub fn encode_issue_authorship(authorship: &IssueAuthorship) -> DbResult<(String, String)> {
-    let validated = IssueAuthorship::new(authorship.author.clone(), authorship.appearance.clone())?;
-    let author_json = serde_json::to_string(&validated.author)
-        .map_err(|e| db_internal(format!("issue author is not serializable: {e}")))?;
-    let appearance_json = serde_json::to_string(&validated.appearance).map_err(|e| {
-        db_internal(format!(
-            "issue appearance snapshot is not serializable: {e}"
-        ))
-    })?;
-    Ok((author_json, appearance_json))
-}
-
-pub fn decode_issue_authorship(
-    author_json: Option<String>,
-    appearance_json: Option<String>,
-) -> DbResult<Option<IssueAuthorship>> {
-    match (author_json, appearance_json) {
-        (None, None) => Ok(None),
-        (Some(author_json), Some(appearance_json)) => {
-            let author = serde_json::from_str::<PrincipalRef>(&author_json)
-                .map_err(|e| db_internal(format!("unreadable issue author: {e}")))?;
-            let appearance = serde_json::from_str::<AppearanceSnapshot>(&appearance_json)
-                .map_err(|e| db_internal(format!("unreadable issue appearance snapshot: {e}")))?;
-            IssueAuthorship::new(author, appearance).map(Some)
-        }
-        _ => Err(db_internal(
-            "issue authorship must contain both author and appearance snapshot or neither",
-        )),
-    }
-}
-
-/// Return only the rows that can contribute to the Nav/tray active projection.
-///
-/// Callers merge one bounded result from each open database and truncate the
-/// global ordering. Keeping the visibility predicate and ordering in this one
-/// query prevents the tray from developing a second definition of the Nav list.
-pub async fn list_sidebar_active(
-    db: &LocalDb,
-    limit: usize,
-) -> Result<Vec<crate::models::SidebarActiveIssue>, CairnError> {
-    db.query_all(
-        "SELECT p.id, p.name, i.number, i.title,
-                CASE i.status WHEN 'active' THEN 0 ELSE 1 END
-         FROM projects p
-         JOIN issues i ON i.project_id = p.id
-         WHERE p.hidden = 0
-           AND NOT (p.is_workspace != 0 AND p.workspace_id != 'default')
-           AND i.dismissed_at IS NULL
-           AND i.status IN ('active', 'waiting')
-         ORDER BY p.name ASC,
-                  CASE i.status WHEN 'active' THEN 0 ELSE 1 END ASC,
-                  i.number DESC
-         LIMIT ?1",
-        params![limit as i64],
-        |row| {
-            Ok(crate::models::SidebarActiveIssue {
-                project_id: row.text(0)?,
-                project_name: row.text(1)?,
-                issue_number: row.i64(2)? as i32,
-                issue_title: row.text(3)?,
-                status_rank: row.i64(4)? as i32,
-            })
-        },
-    )
-    .await
-    .map_err(CairnError::from)
-}
-
-/// Resolve the database that owns the issue with this `id`. An O(1) prefix parse,
-/// fail-closed.
-///
-/// Delegates to [`crate::execution::routing::routing_db_for_id`]: a bare (local)
-/// issue id routes to the private database exactly as the prior `&db.local` path
-/// did, while a `{team}~…` id routes to that team's open replica. Fail-closed — a
-/// team-prefixed id whose replica is not open returns an error rather than
-/// silently falling back to the private database (the CAIRN-2170 split-brain
-/// class).
-pub async fn owning_db_for_issue(
-    dbs: &crate::db::DbState,
-    issue_id: &str,
-) -> Result<Arc<LocalDb>, CairnError> {
-    crate::execution::routing::routing_db_for_id(dbs, issue_id).await
 }
 
 pub async fn list_children(db: &LocalDb, parent_issue_id: &str) -> Result<Vec<Issue>, CairnError> {
@@ -232,38 +58,6 @@ pub async fn list_children(db: &LocalDb, parent_issue_id: &str) -> Result<Vec<Is
     .map_err(CairnError::from)
 }
 
-fn issue_from_row(row: &cairn_db::turso::Row) -> DbResult<Issue> {
-    let authorship = decode_issue_authorship(row.opt_text(18)?, row.opt_text(19)?)?;
-    Ok(Issue {
-        id: row.text(0)?,
-        project_id: row.text(1)?,
-        number: row.i64(2)? as i32,
-        title: row.text(3)?,
-        description: row.opt_text(4)?.unwrap_or_default(),
-        status: row.text(5)?.parse().unwrap_or(IssueStatus::Backlog),
-        progress: row.text(6)?.parse().unwrap_or(IssueProgress::Backlog),
-        attention: row.text(7)?.parse().unwrap_or(IssueAttention::None),
-        priority: row.opt_i64(8)?.unwrap_or(0) as i32,
-        completed_at: row.opt_i64(9)?,
-        dismissed_at: row.opt_i64(10)?,
-        created_at: row.i64(11)?,
-        updated_at: row.i64(12)?,
-        author: authorship.map(|value| value.author),
-        author_display: None,
-        backend_override: row.opt_text(13)?,
-        merged_at: row.opt_i64(14)?,
-        closed_at: row.opt_i64(15)?,
-        done_at: row.opt_i64(20)?,
-        done_artifact_uri: row.opt_text(21)?,
-        done_title: row.opt_text(22)?,
-        parent_issue_id: row.opt_text(16)?,
-        parent_thread_id: row.opt_text(17)?,
-        held_executions: Vec::new(),
-        wont_start_executions: Vec::new(),
-        labels: Vec::new(),
-    })
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RelationQuery {
     Labels,
@@ -271,14 +65,14 @@ enum RelationQuery {
 }
 
 async fn hydrate_issue_relations(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     issues: &mut [Issue],
 ) -> DbResult<()> {
     hydrate_issue_relations_with_observer(conn, issues, &mut |_| {}).await
 }
 
 async fn hydrate_issue_relations_with_observer(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     issues: &mut [Issue],
     observe_query: &mut impl FnMut(RelationQuery),
 ) -> DbResult<()> {
@@ -316,7 +110,7 @@ fn attach_relations(
 }
 
 async fn load_optional_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     id: &str,
 ) -> DbResult<Option<Issue>> {
     let sql = format!("SELECT {ISSUE_COLUMNS} FROM issues WHERE id = ?1");
@@ -333,7 +127,7 @@ async fn load_optional_conn(
 }
 
 pub(crate) async fn load_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     id: &str,
 ) -> DbResult<Issue> {
     load_optional_conn(conn, id)
@@ -522,7 +316,7 @@ pub async fn create_with_context(
 
 /// Canonical issue insert within an existing transaction; never starts execution.
 pub(crate) async fn create_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     id: &str,
     input: CreateIssue,
     authorship: IssueAuthorship,
@@ -647,75 +441,6 @@ pub async fn get_by_number(
     .map_err(CairnError::from)
 }
 
-/// Finished issues leave the unbounded working set; failed and complete do not.
-const FINISHED_STATUSES: &str = concat!("(", cairn_db::resolved_issue_statuses_sql!(), ")");
-const FINISHED_AT: &str =
-    "MAX(COALESCE(merged_at, 0), COALESCE(closed_at, 0), COALESCE(done_at, 0))";
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct IssueListCursor {
-    pub finished_at: i64,
-    pub number: i32,
-}
-
-impl std::str::FromStr for IssueListCursor {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        let invalid = || "older must be a finished-at:number cursor".to_string();
-        let (at, number) = value.split_once(':').ok_or_else(invalid)?;
-        if at.is_empty()
-            || number.is_empty()
-            || !at.bytes().all(|b| b.is_ascii_digit())
-            || !number.bytes().all(|b| b.is_ascii_digit())
-        {
-            return Err(invalid());
-        }
-        let finished_at = at.parse::<i64>().map_err(|_| invalid())?;
-        let number = number.parse::<i32>().map_err(|_| invalid())?;
-        if number < 1 {
-            return Err(invalid());
-        }
-        Ok(Self {
-            finished_at,
-            number,
-        })
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum IssueListQuery {
-    Head {
-        limit: usize,
-    },
-    Older {
-        cursor: IssueListCursor,
-        limit: usize,
-    },
-    Ids(Vec<String>),
-}
-
-impl Default for IssueListQuery {
-    fn default() -> Self {
-        Self::Head { limit: 100 }
-    }
-}
-
-#[derive(Debug, Default, Clone, serde::Serialize)]
-pub struct FinishedTotals {
-    pub merged: i64,
-    pub closed: i64,
-    pub done: i64,
-}
-
-#[derive(Debug, Clone, serde::Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct IssueListPage<T> {
-    pub issues: Vec<T>,
-    pub older_cursor: Option<String>,
-    pub finished_totals: FinishedTotals,
-}
-
 /// Read a bounded finished window plus all unfinished, non-dismissed issues.
 /// Descriptions are omitted and only returned ids have their relations hydrated.
 pub async fn list_page(
@@ -729,76 +454,15 @@ pub async fn list_page(
         let project_id = project_id.clone();
         let query = query.clone();
         Box::pin(async move {
-            let mut totals = FinishedTotals::default();
-            let mut counts = conn.query(
-                &format!("SELECT status, COUNT(*) FROM issues WHERE project_id = ?1 AND status IN {FINISHED_STATUSES} AND dismissed_at IS NULL GROUP BY status"),
-                params![project_id.as_str()],
-            ).await?;
-            while let Some(row) = counts.next().await? {
-                match row.text(0)?.as_str() {
-                    "merged" => totals.merged = row.i64(1)?,
-                    "closed" => totals.closed = row.i64(1)?,
-                    "done" => totals.done = row.i64(1)?,
-                    _ => {}
-                }
-            }
-            drop(counts);
-            let mut issues = Vec::new();
-            let mut older_cursor = None;
-            if let IssueListQuery::Ids(ids) = &query {
-                use cairn_db::turso::Value as SqlValue;
-                for chunk in ids.chunks(cairn_db::sql::IN_LIST_CHUNK) {
-                    let params = std::iter::once(SqlValue::Text(project_id.to_string()))
-                        .chain(chunk.iter().map(|id| SqlValue::Text(id.clone())))
-                        .collect::<Vec<_>>();
-                    let mut rows = conn.query(&ids_list_sql(chunk.len()), params).await?;
-                    while let Some(row) = rows.next().await? {
-                        issues.push(issue_from_row(&row)?);
-                    }
-                }
-                issues.sort_by_key(|issue| std::cmp::Reverse(issue.number));
-            } else {
-                if matches!(query, IssueListQuery::Head { .. }) {
-                    let mut rows = conn.query(
-                        &format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND status NOT IN {FINISHED_STATUSES} AND dismissed_at IS NULL ORDER BY number DESC"),
-                        params![project_id.as_str()],
-                    ).await?;
-                    while let Some(row) = rows.next().await? {
-                        issues.push(issue_from_row(&row)?);
-                    }
-                }
-                let (limit, cursor) = match &query {
-                    IssueListQuery::Head { limit } => (*limit, None),
-                    IssueListQuery::Older { cursor, limit } => (*limit, Some(cursor)),
-                    IssueListQuery::Ids(_) => unreachable!(),
-                };
-                let limit = limit.clamp(1, 500);
-                let predicate = cursor.map(|_| format!(" AND ({FINISHED_AT} < ?3 OR ({FINISHED_AT} = ?3 AND number < ?4))")).unwrap_or_default();
-                let sql = format!("SELECT {LIST_COLUMNS} FROM issues WHERE project_id = ?1 AND status IN {FINISHED_STATUSES} AND dismissed_at IS NULL{predicate} ORDER BY {FINISHED_AT} DESC, number DESC LIMIT ?2");
-                let mut rows = if let Some(cursor) = cursor {
-                    conn.query(&sql, params![project_id.as_str(), (limit + 1) as i64, cursor.finished_at, cursor.number]).await?
-                } else {
-                    conn.query(&sql, params![project_id.as_str(), (limit + 1) as i64]).await?
-                };
-                let mut finished = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    finished.push(issue_from_row(&row)?);
-                }
-                if finished.len() > limit {
-                    finished.truncate(limit);
-                    let last = finished.last().expect("nonempty finished page");
-                    debug_assert!(last.status.is_finished());
-                    let finished_at = last.merged_at.unwrap_or(0).max(last.closed_at.unwrap_or(0)).max(last.done_at.unwrap_or(0));
-                    older_cursor = Some(format!("{finished_at}:{}", last.number));
-                }
-                issues.extend(finished);
-            }
-            for chunk in issues.chunks_mut(cairn_db::sql::IN_LIST_CHUNK) {
+            let mut page = list_page_conn(conn, &project_id, &query).await?;
+            for chunk in page.issues.chunks_mut(cairn_db::sql::IN_LIST_CHUNK) {
                 hydrate_issue_relations(conn, chunk).await?;
             }
-            Ok(IssueListPage { issues, older_cursor, finished_totals: totals })
+            Ok(page)
         })
-    }).await.map_err(CairnError::from)
+    })
+    .await
+    .map_err(CairnError::from)
 }
 
 /// One issue as the list carries it on the wire: every field of [`Issue`]
@@ -901,13 +565,13 @@ impl<'a> From<&'a Issue> for IssueListRow<'a> {
 /// frames and on the `issue_list` announcement a stored gate standing or
 /// issue status change makes on commit.
 pub async fn list_page_for_wire(
-    dbs: &crate::db::DbState,
+    dbs: &cairn_core_base::db::DbState,
     project_id: &str,
     query: &IssueListQuery,
 ) -> Result<Arc<serde_json::value::RawValue>, CairnError> {
-    let db = crate::projects::crud::owning_db(dbs, project_id).await?;
+    let db = cairn_core_base::projects::crud::owning_db(dbs, project_id).await?;
     let mut page = list_page(&db, project_id, query).await?;
-    crate::identity::display::resolve_author_displays(&dbs.local, &mut page.issues).await;
+    cairn_core_base::identity::display::resolve_author_displays(&dbs.local, &mut page.issues).await;
     let wire = IssueListPage {
         issues: page.issues.iter().map(IssueListRow::from).collect(),
         older_cursor: page.older_cursor,
@@ -943,7 +607,7 @@ pub(crate) async fn measure_list_pages(db: &LocalDb, project_id: &str) {
         })
     }).await.unwrap();
     let mut displayed = before.clone();
-    crate::identity::display::resolve_author_displays(db, &mut displayed).await;
+    cairn_core_base::identity::display::resolve_author_displays(db, &mut displayed).await;
     let mut encode_us = 0;
     let mut length = 0;
     for _ in 0..5 {
@@ -991,7 +655,7 @@ pub(crate) async fn measure_list_pages(db: &LocalDb, project_id: &str) {
             let start = Instant::now();
             let mut page = list_page(db, project_id, &query).await.unwrap();
             read_us += start.elapsed().as_micros();
-            crate::identity::display::resolve_author_displays(db, &mut page.issues).await;
+            cairn_core_base::identity::display::resolve_author_displays(db, &mut page.issues).await;
             let start = Instant::now();
             let wire = IssueListPage {
                 issues: page.issues.iter().map(IssueListRow::from).collect(),
@@ -1306,8 +970,14 @@ pub(crate) async fn resolve_recording(
                 )
                 .await?;
             }
-            super::endorsement::release_for_issue(conn, &id, resolution.status(), now, &device_id)
-                .await?;
+            cairn_core_base::issues::endorsement::release_for_issue(
+                conn,
+                &id,
+                resolution.status(),
+                now,
+                &device_id,
+            )
+            .await?;
             let reason = SessionCloseReason::from(resolution);
 
             // Live work was stopped before this write, while the issue was
@@ -1586,9 +1256,10 @@ pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<
         let issue_id = issue_id.clone();
         let device_id = device_id.clone();
         Box::pin(async move {
-            let released =
-                super::endorsement::release_for_issue(conn, &issue_id, "deleted", now, &device_id)
-                    .await?;
+            let released = cairn_core_base::issues::endorsement::release_for_issue(
+                conn, &issue_id, "deleted", now, &device_id,
+            )
+            .await?;
             // Owner-specific references that are not rooted at a job.
             conn.execute(
                 "DELETE FROM execution_trigger_sources
@@ -1601,9 +1272,9 @@ pub async fn delete_db(db: &LocalDb, issue_id: &str, device_id: &str) -> Result<
                 params![issue_id.as_str()],
             )
             .await?;
-            crate::jobs::cleanup::delete_owned_jobs(
+            cairn_core_base::jobs::cleanup::delete_owned_jobs(
                 conn,
-                crate::jobs::cleanup::JobOwner::Issue,
+                cairn_core_base::jobs::cleanup::JobOwner::Issue,
                 &issue_id,
             )
             .await?;
@@ -1628,7 +1299,7 @@ mod tests {
     };
 
     async fn window_db() -> LocalDb {
-        let db = crate::storage::migrated_test_db("issue-window.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-window.db").await;
         let mut sql = String::from("INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES('p', 'default', 'P', 'P', '/tmp/p', 1, 1);");
         for (n, status) in [
             "backlog", "queued", "parked", "active", "waiting", "complete", "failed",
@@ -1858,7 +1529,7 @@ mod tests {
 
     #[tokio::test]
     async fn repeated_resolution_preserves_its_timestamp_and_evidence() {
-        let db = crate::storage::migrated_test_db("resolution-retry.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("resolution-retry.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -1868,7 +1539,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let mut clock = crate::services::testing::MockClock::new();
+        let mut clock = cairn_core_base::services::testing::MockClock::new();
         clock.expect_now().times(1).return_const(100_i64);
         assert!(
             resolve(&db, &clock, "i", Resolution::Merged, "device")
@@ -1884,7 +1555,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let mut later = crate::services::testing::MockClock::new();
+        let mut later = cairn_core_base::services::testing::MockClock::new();
         later.expect_now().times(1).return_const(200_i64);
         assert!(
             !resolve(&db, &later, "i", Resolution::Merged, "device")
@@ -2005,7 +1676,7 @@ mod tests {
     /// with no parent edge records no filer.
     #[tokio::test]
     async fn canonical_create_retains_the_authenticated_filer_on_thread_children() {
-        let db = crate::storage::migrated_test_db("issue-create-thread-filer.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-create-thread-filer.db").await;
         db.execute_script(
             "
             INSERT INTO projects(id, workspace_id, name, key, repo_path, next_issue_number, created_at, updated_at)
@@ -2034,7 +1705,7 @@ mod tests {
             {
                 let (issue, _) = create_with_context(
                     db,
-                    &crate::services::RealClock,
+                    &cairn_core_base::services::RealClock,
                     CreateIssue {
                         project_id: "p".into(),
                         title: "Filed".into(),
@@ -2086,7 +1757,7 @@ mod tests {
 
     #[tokio::test]
     async fn sidebar_active_query_is_visible_ordered_and_bounded() {
-        let db = crate::storage::migrated_test_db("sidebar-active-query.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("sidebar-active-query.db").await;
         db.execute_script(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at)
@@ -2108,14 +1779,16 @@ mod tests {
         .await
         .unwrap();
 
-        let rows = list_sidebar_active(&db, 2).await.unwrap();
+        let rows = cairn_core_base::issues::queries::list_sidebar_active(&db, 2)
+            .await
+            .unwrap();
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].issue_title, "Active low");
         assert_eq!(rows[1].issue_title, "Waiting high");
     }
 
     async fn seeded_relation_db() -> LocalDb {
-        let db = crate::storage::migrated_test_db("issue-list-relations.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-list-relations.db").await;
         db.execute_script(
             "
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -2207,7 +1880,7 @@ mod tests {
     /// is never touched.
     #[tokio::test]
     async fn adoption_sets_a_thread_edge_only_where_none_exists() {
-        let db = crate::storage::migrated_test_db("issue-adopt-conditional.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-adopt-conditional.db").await;
         db.execute_script(
             "
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -2305,7 +1978,7 @@ mod tests {
     /// only the struct field: the camelCase key is what crosses the wire.
     #[tokio::test]
     async fn listed_issues_carry_their_parent_thread_on_the_wire() {
-        let db = crate::storage::migrated_test_db("issue-parent-thread.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-parent-thread.db").await;
         db.execute_script(
             "
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -2380,7 +2053,7 @@ mod tests {
     #[tokio::test]
     async fn a_list_read_runs_only_its_stored_reads() {
         use crate::execution::gates::census::{oracle, test_support::hold_execution};
-        let db = crate::storage::migrated_test_db("issue-list-statements.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-list-statements.db").await;
         let mut script = String::from(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);",
@@ -2502,7 +2175,7 @@ mod tests {
         // Regression: a worked-on issue has runs/sessions/turns plus a PR and a
         // trigger source. Those reference the subtree without ON DELETE CASCADE,
         // so a naive delete hit "foreign key constraint failed".
-        let db = crate::storage::migrated_test_db("issue-delete-full-subtree.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-delete-full-subtree.db").await;
         db.execute_script(
             "
             INSERT OR IGNORE INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -2590,7 +2263,7 @@ mod tests {
     }
     #[tokio::test]
     async fn delete_db_removes_issue_run_without_job() {
-        let db = crate::storage::migrated_test_db("issue-delete-jobless-run.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-delete-jobless-run.db").await;
         db.execute_script(
             "
             INSERT OR IGNORE INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -2626,7 +2299,7 @@ mod tests {
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod endorsement_lifecycle_tests {
-    use crate::storage::{LocalDb, RowExt};
+    use cairn_core_base::storage::{LocalDb, RowExt};
     use cairn_db::turso::params;
 
     pub async fn seed(db: &LocalDb, issue_id: &str) {

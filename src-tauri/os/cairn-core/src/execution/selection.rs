@@ -21,7 +21,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use crate::config::project_settings::CheckCommand;
 use crate::execution::inputs::{InputSelector, ResolvedInputs, RustCompileProof};
-use crate::jj::GraphFileChange;
+use cairn_core_base::jj::GraphFileChange;
 
 /// Placeholder in a `related`-mode command, substituted with the relevant
 /// changed files.

@@ -1,15 +1,15 @@
 use super::*;
-use crate::db::DbState;
 use crate::operator_requests as requests;
 use crate::orchestrator::OrchestratorBuilder;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::{LocalDb, SearchIndex};
 use cairn_common::identity::{
     Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
     VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
 };
 use cairn_common::protocol::CallbackRequest;
 use cairn_common::requests::{FileOperatorRequest, OperatorRequest};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use std::sync::Mutex;
 
 fn commit(letter: char) -> String {

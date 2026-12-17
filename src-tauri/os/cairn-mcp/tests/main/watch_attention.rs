@@ -9,7 +9,7 @@ use crate::runner::{create_project, orchestrator};
 use crate::watch_attention_fixtures::{insert_issue, seed_open_pr, set_status};
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use cairn_mcp::handlers::watch::handle_watch;
 use serde_json::json;

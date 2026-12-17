@@ -1,8 +1,8 @@
 use crate::issues::crud;
 use crate::merge_requests::lane_snapshot::LaneSnapshot;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
 use crate::transitions::Resolution;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Who is driving a status resolution. This gates exactly one check: the
@@ -182,7 +182,7 @@ pub async fn check_resolution(
                 "duplicate_of closes the issue as a duplicate, so it goes with status \"closed\" (or no status), not \"{status}\"."
             )));
         }
-        let db = crud::owning_db_for_issue(&orch.db, id)
+        let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, id)
             .await
             .map_err(|error| error.to_string())?;
         let (id, owner_id) = (id.to_string(), owner_id.to_string());
@@ -231,7 +231,7 @@ pub async fn check_resolution(
         // which records the report as what resolved the issue. The write
         // boundary carries that confirmation out for a caller who may confirm;
         // a status patch that reaches here without it would bypass the gate.
-        let db = crud::owning_db_for_issue(&orch.db, id)
+        let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, id)
             .await
             .map_err(|error| error.to_string())?;
         if let Some(report) = crate::execution::report_resolution::pending_report(&db, id).await? {
@@ -339,7 +339,7 @@ async fn update_status_under(
     // project, the team replica for a team project (CAIRN-2181). resolve/unresolve
     // mutate that row (and close sessions that, for a team project, are empty in
     // the replica), so they must target the same DB the row is read from.
-    let owning_db = crud::owning_db_for_issue(&orch.db, id)
+    let owning_db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, id)
         .await
         .map_err(|e| e.to_string())?;
 
@@ -453,7 +453,7 @@ async fn update_status_under(
                 .guild_id
                 .parse::<u64>()
                 .map_err(|_| "Discord guild ID must be an unsigned integer".to_string())?;
-            let project = crate::projects::crud::get_db(&owning_db, &issue.project_id)
+            let project = cairn_core_base::projects::crud::get_db(&owning_db, &issue.project_id)
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| {
@@ -1873,7 +1873,8 @@ where
     let Some(repo_path) = repo_path.filter(|path| !path.trim().is_empty()) else {
         return Ok(None);
     };
-    let store = crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo_path));
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo_path));
     Ok(Some(
         orch.acquire_jj_store_lock_for_edge(
             &store,
@@ -2202,7 +2203,7 @@ async fn stop_live_work(
     live_work: &[LiveJob],
     resolution: Resolution,
 ) -> Result<(), ResolutionRefusal> {
-    let db = crud::owning_db_for_issue(&orch.db, issue_id)
+    let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|error| ResolutionRefusal::Rejected(error.to_string()))?;
     let before =
@@ -2218,7 +2219,7 @@ async fn stop_live_work(
 }
 
 pub async fn settlement_uri_for_job(db: &LocalDb, job_id: &str) -> String {
-    match crate::jobs::queries::home_uri_for_job(db, job_id).await {
+    match cairn_core_base::jobs::queries::home_uri_for_job(db, job_id).await {
         Ok(Some(uri)) => uri,
         _ => issue_uri_for_job(db, job_id).await,
     }
@@ -2230,7 +2231,7 @@ pub async fn pending_for_job(
     resolution: Resolution,
     error: String,
 ) -> SettlementReport {
-    let uri = match crate::execution::routing::routing_db_for_id(&orch.db, job_id).await {
+    let uri = match cairn_core_base::routing::routing_db_for_id(&orch.db, job_id).await {
         Ok(db) => settlement_uri_for_job(&db, job_id).await,
         Err(_) => "cairn://".to_string(),
     };
@@ -2277,7 +2278,7 @@ pub async fn live_work_for_issue(
     orch: &Orchestrator,
     issue_id: &str,
 ) -> Result<Vec<LiveJob>, String> {
-    let owning_db = crud::owning_db_for_issue(&orch.db, issue_id)
+    let owning_db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|error| error.to_string())?;
     let issue_id = issue_id.to_string();
@@ -2347,19 +2348,19 @@ fn live_work_census_sql() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::DbState;
     use crate::issues::resolution_tests::{self as fixture, OnTerm};
     use crate::orchestrator::lifecycle::resolution_kill_gate;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
     use std::time::Duration;
 
     /// An orchestrator over a migrated database with one project, one issue, and
     /// one queued job on it.
     async fn orch_with_queued_job() -> Orchestrator {
-        let db = crate::storage::migrated_test_db("issue-status-stop.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-status-stop.db").await;
         db.execute_script(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
@@ -2726,7 +2727,7 @@ mod tests {
         assert_eq!(resources[0].outcome, SettlementOutcome::Cancelled);
         assert!(resources[0].diagnostic.is_none());
 
-        let broken = crate::storage::migrated_test_db("postcondition-census.db").await;
+        let broken = cairn_core_base::storage::migrated_test_db("postcondition-census.db").await;
         broken
             .execute_script("ALTER TABLE turns RENAME TO unavailable_turns;")
             .await
@@ -3316,8 +3317,10 @@ mod tests {
     async fn a_resolution_waits_for_a_publication_holding_the_store_lock() {
         use crate::runs::branch::{publication_authority_in, PublicationAuthority};
         let orch = orch_with_queued_job().await;
-        let store =
-            crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new("/tmp/proj"));
+        let store = cairn_core_base::jj::project_store_dir(
+            &orch.config_dir,
+            std::path::Path::new("/tmp/proj"),
+        );
         let publisher = orch
             .acquire_jj_store_lock(
                 &store,
@@ -3385,10 +3388,10 @@ mod tests {
 #[cfg(test)]
 mod projection_tests {
     use super::*;
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
 
     fn snapshot_json() -> String {
@@ -3426,7 +3429,7 @@ mod projection_tests {
     ///
     /// plus a superseded earlier execution whose builder the supersession froze.
     async fn orch_with_execution() -> Orchestrator {
-        let db = crate::storage::migrated_test_db("issue-status-projection.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("issue-status-projection.db").await;
         db.execute_script(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
@@ -3780,7 +3783,7 @@ mod projection_tests {
     /// leaves every other job's sessions alone.
     #[tokio::test]
     async fn the_migration_closes_the_sessions_of_cancelled_jobs() {
-        use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(dir.path().join("cancelled-sessions.db"))
             .await
@@ -3880,7 +3883,7 @@ mod projection_tests {
     /// issue's sessions and already-closed sessions alone.
     #[tokio::test]
     async fn the_migration_closes_the_sessions_of_resolved_issues() {
-        use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
         let db = LocalDb::open_unsynced_for_test(dir.path().join("resolved-sessions.db"))
             .await
@@ -3972,7 +3975,7 @@ mod projection_tests {
 
     struct FixedClock(i64);
 
-    impl crate::services::Clock for FixedClock {
+    impl cairn_core_base::services::Clock for FixedClock {
         fn now(&self) -> i64 {
             self.0
         }
@@ -4019,7 +4022,7 @@ mod projection_tests {
     #[tokio::test]
     async fn a_resolution_retires_its_issues_review_pushes() {
         use cairn_attention::push::{push, Boundary, Wake};
-        let db = crate::storage::migrated_test_db("resolution-retires-reviews.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("resolution-retires-reviews.db").await;
         // The project key is stored capitalized; push keys are canonical.
         db.execute_script(
             "
@@ -4095,7 +4098,7 @@ mod projection_tests {
     /// other row as it was.
     #[tokio::test]
     async fn the_migration_retires_review_pushes_of_resolved_issues() {
-        use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
         for name in [
             "retire_review_pushes_of_resolved_issues",
             "retire_late_reviews_of_resolved_issues",

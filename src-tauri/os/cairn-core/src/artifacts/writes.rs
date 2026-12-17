@@ -1,8 +1,8 @@
 //! Persist artifact versions and capture structured outputs against the same schema.
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, RowExt};
 use cairn_common::ids;
+use cairn_core_base::storage::{DbError, RowExt};
 use cairn_db::turso::params;
 
 /// The artifact type a recipe's review verdict is stored under. It is reserved
@@ -45,7 +45,7 @@ pub async fn load_job_output_contract(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Option<crate::models::DelegatedOutputContract> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     let json = db
@@ -81,7 +81,7 @@ pub(crate) async fn capture_call_structured_output(
     mut value: serde_json::Value,
 ) -> Result<bool, String> {
     // run_id -> job_id (a call's run may live in a team replica).
-    let owning = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
+    let owning = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|e| e.to_string())?;
     let Some(job_id) = owning
@@ -153,7 +153,7 @@ pub(crate) async fn capture_call_structured_output(
         seen_at: None,
         confirmed: true,
     };
-    let artifact_db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
+    let artifact_db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
         .await
         .map_err(|e| e.to_string())?;
     orch.notifier.artifact(&artifact_db, &artifact).await;
@@ -199,7 +199,7 @@ pub async fn load_latest_artifact(
 ) -> Option<(serde_json::Value, bool)> {
     let job_id = job_id.to_string();
     let output_name = output_name.to_string();
-    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, &job_id).await else {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await else {
         return None;
     };
     let row: Option<(String, i64)> = db
@@ -235,7 +235,7 @@ pub async fn load_latest_artifact(
 /// head resolution refuses the write anyway.
 async fn verdict_store_lock(
     orch: &Orchestrator,
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
 ) -> Result<Option<crate::orchestrator::JjStoreGuard>, String> {
     let project_id = db
@@ -248,15 +248,17 @@ async fn verdict_store_lock(
     let Some(project_id) = project_id else {
         return Ok(None);
     };
-    let repository = crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &project_id)
-        .await
-        .ok()
-        .and_then(|(path, _)| path)
-        .filter(|path| !path.trim().is_empty());
+    let repository =
+        cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, &project_id)
+            .await
+            .ok()
+            .and_then(|(path, _)| path)
+            .filter(|path| !path.trim().is_empty());
     let Some(repository) = repository else {
         return Ok(None);
     };
-    let store = crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repository));
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repository));
     crate::orchestrator::acquire_store_lock(
         orch,
         Some(&store),
@@ -349,7 +351,7 @@ pub async fn store_artifact_version(
     let artifact_type = artifact_type.to_string();
     let output_name = output_name.to_string();
     let written_by_job_id = written_by_job_id.map(str::to_string);
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id).await?;
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await?;
     let is_verdict = artifact_type == REVIEW_VERDICT_TYPE;
     // Lock order: the store lock, then the database write, as every store
     // writer that journals its move takes them. Held until this returns.
@@ -452,7 +454,7 @@ pub async fn append_restored_artifact_versions(
     job_id: &str,
     versions: Vec<(String, serde_json::Value, bool)>,
 ) -> Result<Vec<i32>, String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await?;
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await?;
     let encoded = versions
         .iter()
         .map(|(name, data, confirmed)| {
@@ -644,8 +646,8 @@ pub fn enforce_artifact_schema(
     // artifact already carrying stray keys stays editable. Only a patch executes
     // `{old_string, new_string}` as an operation; on a create those are just
     // keys the caller sent, and are held to the vocabulary like any other.
-    let replaced_text =
-        is_patch && crate::text_edits::text_replacement::TextReplacement::requested(payload);
+    let replaced_text = is_patch
+        && cairn_core_base::text_edits::text_replacement::TextReplacement::requested(payload);
     let submitted_fields = if replaced_text {
         None
     } else {
@@ -746,10 +748,10 @@ pub fn reject_undeclared_artifact_keys(
 mod capture_tests {
     //! Server-side capture of a schema-constrained call's native structured
     //! output as its return artifact (CAIRN-2505).
-    use crate::db::DbState;
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, RowExt, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
     use cairn_db::turso::params;
     use serde_json::json;
     use std::sync::Arc;
@@ -859,10 +861,10 @@ mod capture_tests {
         let baseline = git(&["rev-parse", "HEAD"]);
         git(&["commit", "--allow-empty", "-q", "-m", "checkout ahead"]);
         let checkout_head = git(&["rev-parse", "HEAD"]);
-        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = crate::jj::project_store_dir(&orch.config_dir, checkout.path());
-        crate::jj::ensure_project_store(&jj, &store, checkout.path()).unwrap();
-        crate::jj::create_bookmark_at(&jj, &store, "producer", &baseline).unwrap();
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, checkout.path());
+        cairn_core_base::jj::ensure_project_store(&jj, &store, checkout.path()).unwrap();
+        cairn_core_base::jj::create_bookmark_at(&jj, &store, "producer", &baseline).unwrap();
         db.execute(
             "UPDATE projects SET repo_path = ?1 WHERE id = 'p'",
             params![checkout.path().to_str().unwrap()],
@@ -915,7 +917,7 @@ mod capture_tests {
             false,
             false,
         ).await.unwrap();
-        crate::jj::set_bookmark_at(&jj, &store, "producer", &checkout_head).unwrap();
+        cairn_core_base::jj::set_bookmark_at(&jj, &store, "producer", &checkout_head).unwrap();
         let v2 = super::store_artifact(
             &orch,
             "j-call",
@@ -1039,10 +1041,10 @@ mod capture_tests {
         let d = commit("proven replay");
         let e = commit("unreadable replay");
         let f = commit("moved during a verdict write");
-        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = crate::jj::project_store_dir(&orch.config_dir, checkout.path());
-        crate::jj::ensure_project_store(&jj, &store, checkout.path()).unwrap();
-        crate::jj::create_bookmark_at(&jj, &store, "builder-branch", &a).unwrap();
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, checkout.path());
+        cairn_core_base::jj::ensure_project_store(&jj, &store, checkout.path()).unwrap();
+        cairn_core_base::jj::create_bookmark_at(&jj, &store, "builder-branch", &a).unwrap();
         db.execute(
             "UPDATE projects SET repo_path = ?1 WHERE id = 'p'",
             params![checkout.path().to_str().unwrap()],
@@ -1152,7 +1154,7 @@ mod capture_tests {
         )
         .await
         .unwrap();
-        crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &b).unwrap();
+        cairn_core_base::jj::set_bookmark_at(&jj, &store, "builder-branch", &b).unwrap();
         start(2, "follow_up").await; // task return, no round request
         assert_eq!(anchor().await.unwrap(), (1, a.clone()));
         let refusal = store_verdict(approval.clone())
@@ -1181,7 +1183,7 @@ mod capture_tests {
         .await
         .unwrap();
 
-        crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &c).unwrap();
+        cairn_core_base::jj::set_bookmark_at(&jj, &store, "builder-branch", &c).unwrap();
         start(3, "follow_up").await; // system notice, also not a round request
         assert_eq!(anchor().await.unwrap(), (1, b));
         db.execute(
@@ -1213,11 +1215,11 @@ mod capture_tests {
              VALUES('p','/store','builder-branch','{c}','{d}','unchanged',NULL,3),
                    ('p','/store','builder-branch','{d}','{e}','unreadable','unavailable',4);"
         )).await.unwrap();
-        crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &d).unwrap();
+        cairn_core_base::jj::set_bookmark_at(&jj, &store, "builder-branch", &d).unwrap();
         let replayed = store_verdict(approval.clone()).await.unwrap();
         assert_eq!(replayed.version, 2);
         assert_eq!(anchor().await.unwrap(), (2, d));
-        crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &e).unwrap();
+        cairn_core_base::jj::set_bookmark_at(&jj, &store, "builder-branch", &e).unwrap();
         let unreadable = store_verdict(approval.clone()).await.err().unwrap();
         assert!(unreadable.contains("unreadable replay"), "{unreadable}");
 
@@ -1314,7 +1316,7 @@ mod capture_tests {
                         "test bookmark move",
                     )
                     .await;
-                crate::jj::set_bookmark_at(&jj, &store, "builder-branch", &f).unwrap();
+                cairn_core_base::jj::set_bookmark_at(&jj, &store, "builder-branch", &f).unwrap();
             }
         });
         let written = store_verdict(approval).await.unwrap();
@@ -1328,7 +1330,7 @@ mod capture_tests {
             .unwrap();
         assert_eq!(stamp.as_deref(), Some(e.as_str()));
         assert_eq!(
-            crate::jj::bookmark_commit(&jj, &store, "builder-branch").as_deref(),
+            cairn_core_base::jj::bookmark_commit(&jj, &store, "builder-branch").as_deref(),
             Some(f.as_str())
         );
         let gate = |head: String| {

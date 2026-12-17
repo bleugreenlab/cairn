@@ -1,10 +1,10 @@
 use super::*;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::base_advance::preparation::held_by_parent_conflict;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::TestServicesBuilder;
-use cairn_core::internal::storage::SearchIndex;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::SearchIndex;
 use cairn_uri::CairnResource;
 use cairn_vcs::jj::testing::{git, git_stdout, init_project, rebase_recording_conflict};
 use std::sync::Arc;
@@ -16,7 +16,7 @@ struct Fixture {
     _home: tempfile::TempDir,
     _repo: tempfile::TempDir,
     store: std::path::PathBuf,
-    jj: cairn_core::internal::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     db: Arc<LocalDb>,
     orch: Orchestrator,
     source: String,
@@ -53,11 +53,11 @@ impl Fixture {
         git(p, &["add", "-A"]);
         git(p, &["commit", "-q", "-m", "current parent"]);
         let base = git_stdout(p, &["rev-parse", "HEAD"]);
-        let jj = cairn_core::internal::jj::environment(&bin, home.path());
-        let store = cairn_core::internal::jj::project_store_dir(home.path(), p);
-        cairn_core::internal::jj::ensure_project_store(&jj, &store, p).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let store = cairn_core_base::jj::project_store_dir(home.path(), p);
+        cairn_core_base::jj::ensure_project_store(&jj, &store, p).unwrap();
         rebase_recording_conflict(&jj, &store, CHILD, "bad");
-        let flagged = cairn_core::internal::jj::bookmark_commit(&jj, &store, CHILD).unwrap();
+        let flagged = cairn_core_base::jj::bookmark_commit(&jj, &store, CHILD).unwrap();
         jj.run(
             &store,
             &[
@@ -72,18 +72,12 @@ impl Fixture {
             "hold original grandchild",
         )
         .unwrap();
-        assert!(cairn_core::internal::jj::branch_has_conflict(&jj, &store, CHILD).unwrap());
-        cairn_core::internal::jj::require_clean_tree(
-            &jj,
-            &store,
-            GRANDCHILD,
-            "fixture held grandchild",
-        )
-        .unwrap();
+        assert!(cairn_core_base::jj::branch_has_conflict(&jj, &store, CHILD).unwrap());
+        cairn_core_base::jj::require_clean_tree(&jj, &store, GRANDCHILD, "fixture held grandchild")
+            .unwrap();
 
-        let db = Arc::new(
-            cairn_core::internal::storage::migrated_test_db("rebuild-acceptance.db").await,
-        );
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("rebuild-acceptance.db").await);
         let repo_sql = p.to_string_lossy().replace('\'', "''");
         db.execute_script(format!(
             "INSERT INTO projects (id,workspace_id,name,key,repo_path,default_branch,created_at,updated_at)
@@ -152,7 +146,7 @@ impl Fixture {
         };
         // The child's session records an obsolete parent the current base no
         // longer carries.
-        assert!(!cairn_core::internal::jj::revset_descends_from(
+        assert!(!cairn_core_base::jj::revset_descends_from(
             &f.jj,
             &f.store,
             &f.base,
@@ -252,7 +246,7 @@ impl Fixture {
     async fn assert_descendant_and_observers_unchanged(&self, grandchild: &[Item]) {
         assert_eq!(self.metadata(GRANDCHILD).await, grandchild);
         assert_eq!(
-            cairn_core::internal::jj::bookmark_commit(&self.jj, &self.store, GRANDCHILD).as_deref(),
+            cairn_core_base::jj::bookmark_commit(&self.jj, &self.store, GRANDCHILD).as_deref(),
             Some(self.grandchild.as_str())
         );
         for (id, expected) in [("task", "task-base"), ("observer", "observer-base")] {
@@ -329,7 +323,7 @@ async fn rebuild_refuses_a_branch_held_behind_its_parents_open_conflict_session(
     if let Err(error) = f.rebuild_node("child", rebuild, false).await {
         assert!(error.contains("Metadata accepted"), "{error}");
     }
-    let rebuilt = cairn_core::internal::jj::bookmark_commit(&f.jj, &f.store, CHILD).unwrap();
+    let rebuilt = cairn_core_base::jj::bookmark_commit(&f.jj, &f.store, CHILD).unwrap();
     assert_ne!(rebuilt, f.flagged);
     for (id, expected) in [
         ("mr-owner", rebuilt.as_str()),

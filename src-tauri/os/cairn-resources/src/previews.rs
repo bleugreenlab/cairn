@@ -10,9 +10,9 @@ use crate::common::{
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core::internal::storage::RowExt;
 use cairn_core::previews::lifecycle::{self, PreviewError, PreviewView};
 use cairn_core::previews::refresh::SeedRefreshStatus;
+use cairn_core_base::storage::RowExt;
 use cairn_uri::CairnResource;
 use std::fmt::Write as _;
 

@@ -1,7 +1,7 @@
 //! Withdrawal is a held-only transition, never a provider stop.
 use crate::orchestrator::Orchestrator;
-use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_common::protocol::CallbackRequest;
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
 /// Stable authenticated identity. Runs are deliberately not authorization keys.
@@ -23,9 +23,9 @@ pub(crate) async fn request_actor(
             id: None,
         });
     }
-    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await.map_err(|error| format!("Cannot authorize execution withdrawal: {error}. Use the verified operator or the execution's filing node/actual parent thread."))?;
-    let (context, _) = crate::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (context, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
     // The thread's own session, top-level or a child; a task it spawned acts
     // as the node it is.
     let direct_thread = cairn_uri::parse_uri(&agent.home)
@@ -170,7 +170,9 @@ async fn validate_conn(
         drop(rows);
         let mut nodes = Vec::new();
         for id in ids {
-            if let Some(uri) = crate::jobs::queries::home_uri_for_job_conn(conn, &id).await? {
+            if let Some(uri) =
+                cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &id).await?
+            {
                 nodes.push(format!("{uri} PATCH {{action:\"stop\"}}"));
             }
         }
@@ -262,7 +264,7 @@ async fn withdraw_conn(
     )
     .await?;
     // Its gates are gone, so it leaves the census altogether.
-    let project_id = crate::issues::crud::issue_project_conn(conn, &issue).await?;
+    let project_id = cairn_core_base::issues::queries::issue_project_conn(conn, &issue).await?;
     let _ =
         cairn_db::stored_status::executions::set_ungated(conn, execution, project_id.as_deref())
             .await?;

@@ -14,7 +14,7 @@ use super::watchdog_recovery::test_hooks::{self, Seam};
 use crate::fleet::runner_events::RunnerEventKind;
 use crate::orchestrator::lifecycle::transition_to_warm_state;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{run_db_blocking, RowExt};
+use cairn_core_base::storage::{run_db_blocking, RowExt};
 
 const HOLD: Duration = Duration::from_secs(10);
 

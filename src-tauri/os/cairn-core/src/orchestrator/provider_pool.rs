@@ -7,7 +7,7 @@ use cairn_models::types::pool::{
 };
 
 use super::Orchestrator;
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 impl Orchestrator {
     /// One provider's pooled capacity, as settings renders it.
@@ -77,7 +77,7 @@ impl Orchestrator {
     /// `job_id`'s active hold on its provider, if it has one. Held queue
     /// seats are the queue's, not the provider's, and are not one.
     pub async fn job_provider_hold(&self, job_id: &str) -> Option<JobProviderHold> {
-        let db = match crate::execution::routing::owning_db_for_job(&self.db, job_id).await {
+        let db = match cairn_core_base::routing::owning_db_for_job(&self.db, job_id).await {
             Ok(db) => db,
             Err(error) => {
                 log::warn!("Could not find job {job_id}'s database: {error}");
@@ -155,10 +155,10 @@ fn summarize_holds(rows: &[(Option<String>, Option<i64>)]) -> Vec<ProviderHold> 
 mod tests {
     use super::*;
     use crate::credentials::{ApiProvider, ProviderAuth};
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use cairn_models::types::pool::{ProviderPoolAccountState, ProviderPoolSegmentState};
     use cairn_models::types::usage::ProviderUsageSnapshot;
     use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};

@@ -17,11 +17,11 @@ use std::sync::Arc;
 use cairn_common::executor_protocol::{ExecutorMessage, NodeScratchReplica};
 
 use super::owner::{self, NodeScratch};
-use super::store;
-use crate::db::DbState;
 use crate::fleet::{Fleet, NodeScratchEvent};
 use crate::orchestrator::object_plane::ObjectPlaneState;
 use crate::orchestrator::Orchestrator;
+use cairn_core_base::db::DbState;
+use cairn_core_base::node_scratch::store;
 
 /// What scratch lifecycle work touches. Deliberately not the orchestrator: the
 /// fleet's subscriber must not keep the fleet (or anything holding it) alive.
@@ -453,12 +453,12 @@ mod tests {
     };
 
     use super::{reconcile_advertised, Lifecycle};
-    use crate::db::DbState;
     use crate::node_scratch::owner::{self, NodeScratch, Replica, ScratchOwner};
     use crate::node_scratch::report::settle;
     use crate::orchestrator::Orchestrator;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
 
     const MACHINE: &str = "machine-a";
     const REFUSED: u64 = 2 * 1024 * 1024 + 5;

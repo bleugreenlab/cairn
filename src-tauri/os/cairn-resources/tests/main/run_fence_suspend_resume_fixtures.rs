@@ -3,7 +3,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// An authenticated desktop operator's approval.
 pub fn operator_approval() -> cairn_core::internal::authorization::permission::OperatorApproval {

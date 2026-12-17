@@ -10,7 +10,7 @@ use cairn_db::storage::security_key_ceremonies::{SecretStoreAct, SlotSupplyCerem
 use cairn_db::storage::security_key_effect_claims::{self as claims, ClaimOutcome};
 
 use super::*;
-use crate::storage::migrated_test_db;
+use cairn_core_base::storage::migrated_test_db;
 
 fn scope() -> SecurityKeyScope {
     SecurityKeyScope::new("install-1", DESKTOP_OPERATOR_CREDENTIAL_REF).unwrap()

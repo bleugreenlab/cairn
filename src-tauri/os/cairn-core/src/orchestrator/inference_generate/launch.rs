@@ -35,7 +35,7 @@ use super::{
 };
 use crate::models::{ConfirmPolicy, ExecutionSnapshot, RecipeNode, RecipeNodeType};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The shipped recipe a generation's issue runs.
 pub const RECIPE: &str = "inference-generate";
@@ -376,7 +376,7 @@ async fn record(
                     )
                     .await?;
                 if bound != 1 {
-                    return Err(crate::storage::DbError::Row(format!(
+                    return Err(cairn_core_base::storage::DbError::Row(format!(
                         "run {run} ended or was bound to another generation"
                     )));
                 }
@@ -443,17 +443,17 @@ pub async fn launch(
         return Err(refusal);
     }
 
-    let owning = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let owning = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    let project_key = crate::projects::crud::get_db(&owning, project_id)
+    let project_key = cairn_core_base::projects::crud::get_db(&owning, project_id)
         .await
         .map_err(|error| error.to_string())?
         .map(|project| project.key)
         .ok_or_else(|| format!("project {project_id} not found"))?;
     let id = uuid::Uuid::new_v4().to_string();
     let pool_key = detected.key.0.clone();
-    let authorship = crate::issues::crud::installation_machine_authorship(
+    let authorship = cairn_core_base::issues::authorship::installation_machine_authorship(
         orch.anon_device_manager.device_id(),
         orch.services.clock.now(),
     )
@@ -524,7 +524,7 @@ pub async fn launch(
     let clock = &*orch.services.clock;
     let regenerating = target.as_ref().map(|target| target.profile_id.as_str());
     if let Some(target) = &target {
-        let preserved = crate::issues::comments::create(
+        let preserved = cairn_core_base::issues::comments::create(
             &owning,
             clock,
             crate::models::CreateComment {
@@ -604,7 +604,7 @@ pub async fn launch(
 /// The ordinary issue a generation runs on, by its canonical URI.
 pub async fn issue_uri(orch: &Orchestrator, generation: &GenerationRow) -> Option<String> {
     let issue_id = generation.issue_id.clone()?;
-    let owning = crate::execution::routing::owning_db_for_project(&orch.db, &generation.project_id)
+    let owning = cairn_core_base::routing::owning_db_for_project(&orch.db, &generation.project_id)
         .await
         .ok()?;
     owning
@@ -690,7 +690,7 @@ async fn tell_unrecorded(
 async fn end_starting(
     private: &LocalDb,
     owning: &LocalDb,
-    clock: &dyn crate::services::Clock,
+    clock: &dyn cairn_core_base::services::Clock,
     generation: &GenerationRow,
     reason: &str,
 ) -> Result<bool, String> {
@@ -727,7 +727,7 @@ async fn end_starting(
 /// says whether the generation's row exists to carry `launchFailed`.
 async fn note_failed_launch(
     owning: &LocalDb,
-    clock: &dyn crate::services::Clock,
+    clock: &dyn cairn_core_base::services::Clock,
     issue_id: &str,
     generation_id: &str,
     recorded: bool,
@@ -751,7 +751,7 @@ async fn note_failed_launch(
         "**Launch failed.** {ended}: {reason}. No agent works on this issue.{kept} To try \
          again, start a new generation from Settings > Inference."
     );
-    crate::issues::comments::create(
+    cairn_core_base::issues::comments::create(
         owning,
         clock,
         crate::models::CreateComment {
@@ -859,7 +859,7 @@ pub(crate) async fn admit_launch(
     let Some(generation) = generation_for_execution(&orch.db.local, execution_id).await? else {
         return Ok(());
     };
-    let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| format!("generation {}: {error}", generation.id))?;
     let admitted = admit(
@@ -882,7 +882,7 @@ pub(crate) async fn admit_launch(
 async fn admit(
     private: &LocalDb,
     owning: &LocalDb,
-    clock: &dyn crate::services::Clock,
+    clock: &dyn cairn_core_base::services::Clock,
     generation: &GenerationRow,
     execution_id: &str,
     job_id: &str,
@@ -960,7 +960,7 @@ async fn bind(
     if let Some(why) = native_tools_refusal(&model, backend) {
         return Err(Refusal::Ends(why));
     }
-    let node_uri = crate::jobs::queries::home_uri_for_job(owning, job_id)
+    let node_uri = cairn_core_base::jobs::queries::home_uri_for_job(owning, job_id)
         .await
         .map_err(|error| Refusal::Job(error.to_string()))?
         .ok_or_else(|| Refusal::Job(format!("job {job_id} has no node address")))?;
@@ -1139,7 +1139,7 @@ pub(super) async fn settle_starting(
     orch: &Orchestrator,
     generation: &GenerationRow,
 ) -> Result<bool, String> {
-    let owning = crate::execution::routing::owning_db_for_project(&orch.db, &generation.project_id)
+    let owning = cairn_core_base::routing::owning_db_for_project(&orch.db, &generation.project_id)
         .await
         .map_err(|error| error.to_string())?;
     let reason = match generation.execution_id.as_deref() {
@@ -1493,7 +1493,7 @@ mod tests {
     }
 
     async fn seeded(name: &str) -> LocalDb {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         let snapshot = shipped_snapshot();
         let agent_node = sole_agent(&snapshot).unwrap().id.clone();
         let snapshot = snapshot.to_json().unwrap();
@@ -1578,7 +1578,7 @@ mod tests {
         admit(
             db,
             db,
-            &crate::services::RealClock,
+            &cairn_core_base::services::RealClock,
             &generation,
             "exec-1",
             job,
@@ -1588,7 +1588,7 @@ mod tests {
     }
 
     async fn issue_comments(db: &LocalDb) -> Vec<String> {
-        crate::issues::comments::list(db, "issue-1")
+        cairn_core_base::issues::comments::list(db, "issue-1")
             .await
             .unwrap()
             .into_iter()
@@ -1627,11 +1627,11 @@ mod tests {
     /// one, that nothing was recorded and the saved profile is untouched.
     #[tokio::test]
     async fn an_unrecorded_regeneration_tells_its_issue_in_the_owning_database() {
-        let private = crate::storage::migrated_test_db("generation-note-private").await;
+        let private = cairn_core_base::storage::migrated_test_db("generation-note-private").await;
         let owning = seeded("generation-note-owning").await;
         note_failed_launch(
             &owning,
-            &crate::services::RealClock,
+            &cairn_core_base::services::RealClock,
             "issue-1",
             "g1",
             false,

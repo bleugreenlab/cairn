@@ -22,7 +22,7 @@ use crate::callback::types::ChangeItem;
 
 /// The one local workspace. Multi-workspace resolution, when it exists, belongs
 /// here rather than at each call site.
-pub use crate::labels::crud::DEFAULT_WORKSPACE_ID as WORKSPACE_ID;
+pub use cairn_core_base::labels::crud::DEFAULT_WORKSPACE_ID as WORKSPACE_ID;
 
 /// A target that cannot be named as a place at all.
 ///

@@ -81,12 +81,12 @@ mod tests {
     use cairn_inference::InferenceProfileId;
 
     use super::*;
-    use crate::db::DbState;
     use crate::orchestrator::inference::{load_inventory, write_inventory, Authoring, Removals};
     use crate::orchestrator::inference_generate::promotion::surface_of;
     use crate::orchestrator::inference_verify::digest;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -125,7 +125,7 @@ machines:
     async fn a_promoted_draft_appears_without_restart_and_a_removed_one_goes() {
         let root = tempfile::tempdir().unwrap().keep();
         let state = Arc::new(DbState::new(
-            Arc::new(crate::storage::migrated_test_db("inference-catalog-refresh").await),
+            Arc::new(cairn_core_base::storage::migrated_test_db("inference-catalog-refresh").await),
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
         let orch = Orchestrator::builder(

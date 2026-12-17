@@ -44,7 +44,7 @@ struct Fake {
     runs: AtomicUsize,
     /// Each run takes one permit first, so a test decides when it starts.
     gate: Option<Arc<tokio::sync::Semaphore>>,
-    jj: crate::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     ws: PathBuf,
     store: PathBuf,
 }
@@ -153,7 +153,7 @@ impl RegenerationRunner for Fake {
 struct FakeDelta {
     /// The row's stale path, which a passing regeneration rewrites.
     path: String,
-    jj: crate::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     ws: PathBuf,
     store: PathBuf,
     head: String,
@@ -165,21 +165,21 @@ struct FakeDelta {
 
 /// Commit `content` to `file` in the branch workspace, on the branch's tip.
 fn seal_file(
-    jj: &crate::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     ws: &std::path::Path,
     file: &str,
     content: &str,
     message: &str,
     author: Option<&cairn_vcs::PublicationIdentity>,
 ) {
-    let _ = crate::jj::update_stale(jj, ws);
+    let _ = cairn_core_base::jj::update_stale(jj, ws);
     std::fs::write(ws.join(file), content).unwrap();
-    if let Err(error) = crate::jj::seal(jj, ws, message, author) {
+    if let Err(error) = cairn_core_base::jj::seal(jj, ws, message, author) {
         assert!(error.contains("behind its branch tip"), "seal: {error}");
         jj.run(ws, &["new", BRANCH], "start on the bookmark tip")
             .unwrap();
         std::fs::write(ws.join(file), content).unwrap();
-        crate::jj::seal(jj, ws, message, author).unwrap();
+        cairn_core_base::jj::seal(jj, ws, message, author).unwrap();
     }
 }
 
@@ -212,7 +212,7 @@ impl RegeneratedDelta for FakeDelta {
                     seal_file(&self.jj, &self.ws, file, content, "owner commit", None);
                     return Ok(None);
                 }
-                if crate::jj::bookmark_commit(&self.jj, &self.store, &branch).as_deref()
+                if cairn_core_base::jj::bookmark_commit(&self.jj, &self.store, &branch).as_deref()
                     != Some(self.head.as_str())
                 {
                     return Ok(None);
@@ -229,7 +229,11 @@ impl RegeneratedDelta for FakeDelta {
                     &message,
                     Some(&author),
                 );
-                Ok(crate::jj::bookmark_commit(&self.jj, &self.store, &branch))
+                Ok(cairn_core_base::jj::bookmark_commit(
+                    &self.jj,
+                    &self.store,
+                    &branch,
+                ))
             })
             .await
             .unwrap()

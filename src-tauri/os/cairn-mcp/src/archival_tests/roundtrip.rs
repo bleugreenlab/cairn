@@ -312,7 +312,7 @@ async fn keystone_roundtrip() {
         .await
         .unwrap();
     let decompressed = String::from_utf8(
-        cairn_core::internal::storage::decompress(&remainder_a_w1.1, &remainder_a_w1.0).unwrap(),
+        cairn_core_base::storage::decompress(&remainder_a_w1.1, &remainder_a_w1.0).unwrap(),
     )
     .unwrap();
     assert!(
@@ -394,10 +394,10 @@ async fn live_read_batch_round_trips_through_archival() {
     use crate::handlers::read::handle_read_batch;
     use cairn_common::read::ReadBatchEnvelope;
     use cairn_core::internal::callback::types::McpCallbackRequest;
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
 
     // A real repo at one clean commit; the live worktree is a fresh clone
@@ -576,7 +576,7 @@ async fn a_promoted_image_read_round_trips_through_archival() {
 
     // The live read: the producer's segments, the image's address recorded
     // on its block as promotion records it, through the live composer.
-    use cairn_core::internal::storage::event_fixture::{mixed_render_targets, MixedSection};
+    use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
     let stored = mixed_render_targets(
         crate::handlers::read::archived_file_renderer(),
         &[
@@ -635,7 +635,7 @@ async fn a_promoted_image_read_round_trips_through_archival() {
 /// resource stays verbatim in the skeleton, and reconstruction is byte-exact.
 #[tokio::test]
 async fn mixed_read_batch_archives_hybrid() {
-    use cairn_core::internal::storage::event_fixture::{mixed_render_targets, MixedSection};
+    use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     init_repo(repo);
@@ -710,7 +710,7 @@ async fn mixed_read_batch_archives_hybrid() {
 /// leaves the other verbatim, recording exactly that section index.
 #[tokio::test]
 async fn hybrid_read_degrades_unresolvable_file_sections_verbatim() {
-    use cairn_core::internal::storage::event_fixture::{mixed_render_targets, MixedSection};
+    use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     init_repo(repo);
@@ -787,7 +787,7 @@ async fn hybrid_read_degrades_unresolvable_file_sections_verbatim() {
 /// zstd, never hybrid, and round-trips its stored bytes verbatim.
 #[tokio::test]
 async fn pure_resource_batch_falls_to_zstd() {
-    use cairn_core::internal::storage::event_fixture::{mixed_render_targets, MixedSection};
+    use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     init_repo(repo);
@@ -851,7 +851,7 @@ async fn pure_resource_batch_falls_to_zstd() {
 /// mismatch), and the stored bytes round-trip.
 #[tokio::test]
 async fn branch_read_goes_straight_to_zstd() {
-    use cairn_core::internal::storage::event_fixture::{mixed_render_targets, MixedSection};
+    use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
     let fx = build_fixture();
     let db = migrated_test_db("archival-branch-read.db").await;
     seed_chain(&db, fx.repo.to_str().unwrap(), false).await;
@@ -905,7 +905,7 @@ async fn branch_read_goes_straight_to_zstd() {
 /// verification meets no render failure.
 #[tokio::test]
 async fn branch_section_of_a_mixed_read_stays_verbatim() {
-    use cairn_core::internal::storage::event_fixture::{mixed_render_targets, MixedSection};
+    use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path();
     init_repo(repo);

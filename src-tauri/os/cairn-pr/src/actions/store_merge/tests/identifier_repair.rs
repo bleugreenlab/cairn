@@ -29,7 +29,7 @@ async fn fixture(bin: &str) -> MergeFixture {
     let base_protocol = protocol(&["1 a"]);
     setup_clean_merge_seeded(
         bin,
-        cairn_core::internal::services::RealGitClient,
+        cairn_core_base::services::RealGitClient,
         &[
             (".cairn/config.yaml", CONFIG),
             (&first, "SELECT 1;\n"),
@@ -63,7 +63,7 @@ fn merge_on_github(fx: &MergeFixture, files: &[(&str, &str)]) -> String {
 /// origin ahead.
 fn take_origin_main(fx: &MergeFixture, commit: &str) {
     git(fx._proj.path(), &["fetch", "-q", "origin", "main"]);
-    let local = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let local = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let (recorded, _) = cairn_vcs::recorded_origin_bookmark(&fx.store, "main").unwrap();
     cairn_vcs::record_origin_bookmarks(
         &fx.store,
@@ -77,7 +77,7 @@ fn take_origin_main(fx: &MergeFixture, commit: &str) {
     )
     .unwrap();
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
         Some(commit)
     );
 }
@@ -129,7 +129,7 @@ async fn an_outside_merge_carrying_next_identifiers_is_bound_once() {
     let bind = &binds[0];
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), *bind);
     assert_eq!(
-        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
         Some(bind.as_str())
     );
     assert_eq!(parents_of(&fx, bind), vec![merged.clone()]);

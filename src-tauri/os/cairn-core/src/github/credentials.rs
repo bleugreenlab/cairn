@@ -11,7 +11,7 @@
 //! App's: it lives in [`crate::ingress::channel`].
 
 use super::crypto;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// GitHub credentials stored in DB.
@@ -204,7 +204,7 @@ pub async fn get_installation_for_owner(db: &LocalDb, owner: &str) -> Result<Opt
                     params![owner.as_str()],
                 )
                 .await?;
-            crate::storage::next_i64(&mut rows, 0).await
+            cairn_core_base::storage::next_i64(&mut rows, 0).await
         })
     })
     .await
@@ -251,7 +251,7 @@ pub async fn installation_identity(db: &LocalDb, owner: &str) -> Result<(i64, i6
 /// Get owner/repo from a repository path using git remote.
 pub fn get_owner_repo(repo_path: &str) -> Result<(String, String), String> {
     let remote_url = super::api::get_repo_remote(repo_path)?;
-    super::api::parse_repo_from_url(&remote_url)
+    cairn_core_base::projects::remote::parse_repo_from_url(&remote_url)
 }
 
 /// Resolve repository identity from durable PR metadata before consulting a

@@ -11,7 +11,7 @@ use serde::Serialize;
 use super::capture::{list_captures, RouteCapture};
 use super::lifecycle::{self, EnsureRequest, PreviewSource, PreviewView};
 use crate::orchestrator::Orchestrator;
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 /// How long opening from the card waits for `ready` or `failed`: the
 /// resource's default ensure wait. A branch that builds its own runner can
@@ -45,7 +45,7 @@ struct Subject {
 }
 
 async fn subject(orch: &Orchestrator, job_id: &str) -> Result<Subject, String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let context =

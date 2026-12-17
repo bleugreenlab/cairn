@@ -306,7 +306,7 @@ impl SourceProvider for OwnerSources {
     ) -> Result<Arc<dyn ServiceSource>, String> {
         match owner {
             ServiceOwner::Project => {
-                let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+                let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
                     .await
                     .map_err(|error| error.to_string())?;
                 let context = crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -331,7 +331,7 @@ impl SourceProvider for OwnerSources {
                 }
             }
             ServiceOwner::Thread { .. } => {
-                let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+                let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
                     .await
                     .map_err(|error| error.to_string())?;
                 let key = project_key(orch, project_id).await?;
@@ -727,7 +727,7 @@ async fn log(
     let Ok(db) = cell_db(orch, &cell.project_id).await else {
         return;
     };
-    let policy = crate::security::redaction_policy(&orch.config_dir);
+    let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
     let entry = LogEntry {
         project_id: &cell.project_id,
         owner_thread: cell.owner.key(),
@@ -747,11 +747,11 @@ async fn log(
 async fn cell_db(
     orch: &Orchestrator,
     project_id: &str,
-) -> Result<Arc<crate::storage::LocalDb>, String> {
+) -> Result<Arc<cairn_core_base::storage::LocalDb>, String> {
     if project_id.is_empty() {
         return Ok(orch.db.local.clone());
     }
-    crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -807,7 +807,7 @@ async fn end_run(orch: &Orchestrator, project_id: &str, run_id: &str, reason: &s
         );
     }
     let finalized =
-        match crate::execution::routing::owning_db_for_project(&orch.db, project_id).await {
+        match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await {
             Ok(db) => rows::finalize_run(&db, run_id, reason).await,
             Err(error) => Err(error.to_string()),
         };
@@ -835,7 +835,7 @@ async fn end_run(orch: &Orchestrator, project_id: &str, run_id: &str, reason: &s
 }
 
 async fn default_branch(orch: &Orchestrator, project_id: &str) -> String {
-    match crate::execution::routing::owning_db_for_project(&orch.db, project_id).await {
+    match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await {
         Ok(db) => crate::orchestrator::base_advance::load_project_default_branch(
             &db,
             &orch.config_dir,
@@ -1814,7 +1814,7 @@ async fn replace(
 }
 
 async fn project_key(orch: &Orchestrator, project_id: &str) -> Result<String, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     db.query_opt_text(
@@ -2142,7 +2142,7 @@ pub(crate) async fn apply_source(
             })
         })
         .collect();
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string());
     // A listing that failed to parse keeps its rows: an invalid declaration
@@ -2300,11 +2300,8 @@ fn wake_schedule(orch: &Orchestrator, cell: &Arc<Cell>) {
 async fn run_schedule(orch: Orchestrator, cell: Arc<Cell>) {
     loop {
         let epoch = cell.schedule_task.lock().unwrap().epoch;
-        let rows = match crate::execution::routing::owning_db_for_project(
-            &orch.db,
-            &cell.project_id,
-        )
-        .await
+        let rows = match cairn_core_base::routing::owning_db_for_project(&orch.db, &cell.project_id)
+            .await
         {
             Ok(db) => schedule::list(&db, &cell.project_id, &cell.owner, &cell.service).await,
             Err(error) => Err(error.to_string()),
@@ -2399,8 +2396,7 @@ async fn fire_occurrence(
         }
         return false;
     }
-    let db = match crate::execution::routing::owning_db_for_project(&orch.db, &cell.project_id)
-        .await
+    let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, &cell.project_id).await
     {
         Ok(db) => db,
         Err(error) => {
@@ -2515,7 +2511,7 @@ async fn fire_occurrence(
 async fn retry_unplaced(
     orch: &Orchestrator,
     cell: &Arc<Cell>,
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     row: &ScheduleRow,
     due: i64,
     error: &CallError,
@@ -2574,7 +2570,7 @@ async fn retry_unplaced(
 #[cfg(test)]
 pub(crate) async fn run_due(orch: &Orchestrator, target: &ServiceRef, now: i64) -> usize {
     let cell = target.cell(orch);
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &cell.project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &cell.project_id)
         .await
         .unwrap();
     let rows = schedule::list(&db, &cell.project_id, &cell.owner, &cell.service)
@@ -2720,7 +2716,7 @@ async fn apply_owner_at_boot(orch: &Orchestrator, project_id: &str, owner: &Serv
 /// yet. A project service's occurrences defer until the project pass.
 async fn resume_schedules(orch: &Orchestrator) {
     for (project_id, _) in project_repositories(orch).await {
-        let db = match crate::execution::routing::owning_db_for_project(&orch.db, &project_id).await
+        let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id).await
         {
             Ok(db) => db,
             Err(error) => {
@@ -2762,7 +2758,7 @@ pub(crate) async fn start_project_launch_services(orch: &Orchestrator) {
     }
     for (project_id, repo_path) in project_repositories(orch).await {
         let context =
-            match crate::execution::routing::owning_db_for_project(&orch.db, &project_id).await {
+            match cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id).await {
                 Ok(db) => {
                     crate::config::project_source_context::ProjectSourceContext::load_in(
                         &db,
@@ -2827,8 +2823,8 @@ async fn project_repositories(orch: &Orchestrator) -> Vec<(String, String)> {
                 let mut out = Vec::new();
                 while let Some(row) = rows.next().await? {
                     out.push((
-                        crate::storage::RowExt::text(&row, 0)?,
-                        crate::storage::RowExt::text(&row, 1)?,
+                        cairn_core_base::storage::RowExt::text(&row, 0)?,
+                        cairn_core_base::storage::RowExt::text(&row, 1)?,
                     ));
                 }
                 Ok(out)
@@ -2922,7 +2918,7 @@ pub(crate) async fn call_recording(orch: &Orchestrator, request: CallRequest) ->
 /// A service's error text is untrusted output headed for a page, an agent's
 /// change report, and the call logs: redacted and capped like its values.
 fn sanitized(orch: &Orchestrator, error: CallError) -> CallError {
-    let policy = crate::security::redaction_policy(&orch.config_dir);
+    let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
     let mut sanitizer = crate::security::Sanitizer::structural(&policy);
     let (mut code, mut message) = (error.code, error.message);
     sanitizer.text_in_place(&mut code);
@@ -3163,7 +3159,7 @@ async fn delegate(
     timeout: Duration,
     audience: &crate::security::LeaseAudience,
 ) -> Result<Delegation, CallError> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &cell.project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &cell.project_id)
         .await
         .map_err(|error| CallError::new("service_unavailable", error.to_string()))?;
     let job_id = rows::ensure_service_job(&db, &cell.project_id, &cell.owner, &cell.service)

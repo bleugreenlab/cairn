@@ -14,7 +14,7 @@ use cairn_common::authorization::{
 };
 use cairn_core::internal::authorization::{self, normalize, GrantIssue, WORKSPACE_ID};
 use cairn_core::internal::orchestrator::served_api::clients;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use serde_json::json;
 

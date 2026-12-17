@@ -8,10 +8,11 @@ use cairn_core::internal::orchestrator::landing::record::{comment_on_issue, inse
 use cairn_core::internal::orchestrator::landing::request_branch::LANDING_RESERVATION_WAIT;
 use cairn_core::internal::orchestrator::landing::store_merge::prepared_landing_holds;
 use cairn_core::internal::orchestrator::{BranchReservation, Orchestrator};
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext};
-use cairn_core::merge_requests::landing_journal::{Publication, PublicationOutcome};
+use cairn_core::merge_requests::landing_journal::PublicationOutcome;
 use cairn_core::security::broker::github::installation_authority;
+use cairn_core_base::landing::Publication;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
 use super::human_approval::{
@@ -51,7 +52,7 @@ pub(super) async fn land_on_default_with_approval(
     gate: ApprovalGate<'_>,
 ) -> Result<(DefaultLanding, Option<String>), String> {
     let journal = human_approval::AttemptJournal::new(gate.db, gate.attempt, 1);
-    let credential = match cairn_core::api::runner_credential() {
+    let credential = match cairn_core_base::api::runner_credential() {
         Ok(credential) => credential,
         Err(error) => {
             journal
@@ -298,7 +299,7 @@ impl LandingWorld for GatedLanding<'_> {
             .ok_or_else(|| {
                 format!("`{source}` has no commits to merge that the base does not already hold")
             })?;
-        let merge_base_oid = cairn_core::internal::jj::revset_commit_checked(
+        let merge_base_oid = cairn_core_base::jj::revset_commit_checked(
             &self.store.jj,
             &self.store.path,
             &format!("heads(::{target_tip} & ::{source_tip})"),
@@ -387,8 +388,8 @@ impl LandingWorld for GatedLanding<'_> {
         {
             return Execution::BoundStateChanged {
                 observed: serde_json::json!({
-                    "sourceOid": cairn_core::internal::jj::bookmark_commit(&store.jj, &store.path, source),
-                    "targetOid": cairn_core::internal::jj::bookmark_commit(&store.jj, &store.path, target),
+                    "sourceOid": cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, source),
+                    "targetOid": cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target),
                     "moved": moved,
                 }),
             };
@@ -436,7 +437,7 @@ impl LandingWorld for GatedLanding<'_> {
             shape: publication_shape(self.method),
             merge_parent: None,
         };
-        let db = match cairn_core::execution::routing::owning_db_for_project(
+        let db = match cairn_core_base::routing::owning_db_for_project(
             &self.orch.db,
             &self.merge_context.project_id,
         )
@@ -631,7 +632,7 @@ pub async fn reconcile_approved_merges(orch: &Orchestrator) {
     if attempts.is_empty() {
         return;
     }
-    let credential = match cairn_core::api::runner_credential() {
+    let credential = match cairn_core_base::api::runner_credential() {
         Ok(credential) => credential,
         Err(error) => {
             log::warn!(
@@ -736,7 +737,7 @@ async fn landing_evidence(
     // advanced with this attempt's fold or did not.
     let store = store_of(orch, &LandingSubject::from(&context));
     let Some(tip) =
-        cairn_core::internal::jj::bookmark_commit(&store.jj, &store.path, &context.target_branch)
+        cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, &context.target_branch)
     else {
         return LandingEvidence::Unknown("the target bookmark is unreadable".to_string());
     };

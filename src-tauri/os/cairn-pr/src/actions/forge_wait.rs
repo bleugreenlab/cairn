@@ -24,8 +24,8 @@
 
 use cairn_core::github::reachability::{self, ForgeUnreachable};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::messages::queued::DeliveryUrgency;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_workflow::pr_publish_attempts::{list_publish_attempts, PublishAttemptRow};
 
@@ -128,7 +128,7 @@ async fn merge_request_for_job(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<(std::sync::Arc<LocalDb>, super::MrContext), String> {
-    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let owned = job_id.to_string();
@@ -221,7 +221,7 @@ async fn clear_through(
 /// unpublished version, or after one was left unpublished because the pull
 /// request resolved first.
 pub async fn prose_hold_line(orch: &Orchestrator, job_id: &str) -> Option<String> {
-    let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, job_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, job_id)
         .await
         .ok()?;
     let row = db
@@ -630,7 +630,7 @@ async fn update_waiters(
     db.write(|conn| {
         let (mr_id, change) = (mr_id.clone(), change.clone());
         Box::pin(async move {
-            let current = cairn_core::internal::storage::query_opt_text_conn(
+            let current = cairn_core_base::storage::query_opt_text_conn(
                 conn,
                 "SELECT forge_waiters FROM merge_requests WHERE id = ?1",
                 (mr_id.as_str(),),
@@ -691,7 +691,7 @@ pub async fn wait_for_forge(
     pr_job_id: &str,
     caller_job: &str,
 ) -> Result<(), String> {
-    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, pr_job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, pr_job_id)
         .await
         .map_err(|error| error.to_string())?;
     let mr = super::try_resolve_mr_context_for_job(&db, pr_job_id)

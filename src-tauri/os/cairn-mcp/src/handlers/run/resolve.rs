@@ -5,9 +5,9 @@ use base64::Engine as _;
 
 use super::types::{McpCallSpec, McpRoute, RunItem, RunSpec};
 use crate::handlers::skills_resources;
-use cairn_core::internal::callback::run_context::RunContext;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core_base::run_context::RunContext;
 use cairn_uri::CairnResource;
 
 /// Resolve a single run item into a header + executable spec, or a per-item

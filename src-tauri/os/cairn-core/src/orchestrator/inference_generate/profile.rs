@@ -30,7 +30,7 @@ use crate::orchestrator::inference_control::{load_history, LoadRow};
 use crate::orchestrator::inference_verify::{load_verification, VerificationRow};
 use crate::orchestrator::inference_wording::{bytes, duration};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The artifact a generation's agent writes once its trial passes.
 pub const PROFILE_ARTIFACT: &str = super::launch::PROFILE_ARTIFACT;
@@ -195,7 +195,7 @@ pub async fn render_for_write(
             "verification {verification_id} did not run the draft as it stands; verify the current draft, and once it passes write cairn:~/profile {{}}"
         ));
     }
-    let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let latest = latest_profile_artifact(&owning, job_id).await?;
@@ -759,7 +759,6 @@ mod tests {
 
         use super::super::*;
         use crate::artifacts::writes::store_artifact;
-        use crate::db::DbState;
         use crate::execution::checkpoints::{confirm_gated_artifact, Confirmed, Confirmer};
         use crate::orchestrator::inference_generate::launch::AGENT_MODE;
         use crate::orchestrator::inference_generate::promotion::load_owned;
@@ -768,8 +767,9 @@ mod tests {
         };
         use crate::orchestrator::inference_models::tests::FakeHub;
         use crate::orchestrator::inference_models::{register, HUGGING_FACE};
-        use crate::services::testing::TestServicesBuilder;
-        use crate::storage::{migrated_test_db, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{migrated_test_db, SearchIndex};
 
         const HOME: &str = "cairn://p/prj/7/1/generator";
         const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";

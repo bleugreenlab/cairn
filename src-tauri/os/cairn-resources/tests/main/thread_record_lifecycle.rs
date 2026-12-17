@@ -20,8 +20,8 @@
 
 use crate::common;
 
-use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::tenets::{AnswerSource, NewTenet, TenetOrigin, TenetStatus};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use serde_json::json;
 
 const PROJECT: &str = "rec";
@@ -39,7 +39,7 @@ async fn fixture(
 ) {
     let (temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     common::seed_authenticated_thread_run(&db, &format!("project-{PROJECT}"), THREAD, run).await;
-    cairn_core::threads::db_store::use_test_path(
+    cairn_core_base::threads::store::use_test_path(
         &thread_id(run),
         temp.path().join(format!("{run}-store.db")),
     );
@@ -55,7 +55,7 @@ fn db_uri(path: &str) -> String {
 }
 
 async fn store(run: &str) -> std::sync::Arc<LocalDb> {
-    cairn_core::threads::db_store::open(&thread_id(run))
+    cairn_core_base::threads::store::open(&thread_id(run))
         .await
         .unwrap()
 }

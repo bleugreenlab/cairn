@@ -31,9 +31,9 @@ use crate::config::project_settings::{
     MergeQueueSelection, MergeQueueSettings, ProjectSettingsFile,
 };
 use crate::execution::inputs::{BlobReader, InputSelector, ResolvedInputs, TreeSnapshot};
-use crate::jj::GraphFileChange;
 use crate::orchestrator::landing::bind::rules_touched;
 use crate::orchestrator::landing::path_matches;
+use cairn_core_base::jj::GraphFileChange;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(120);
 

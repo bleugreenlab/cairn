@@ -10,8 +10,8 @@ use cairn_common::query::QueryParam;
 use cairn_uri::{build_node_era_uri, build_node_eras_uri};
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
 use cairn_core::threads::eras::{self, EraChild, ThreadEra};
+use cairn_core_base::storage::LocalDb;
 
 use super::common::read_resource;
 use cairn_core::internal::resource_support::paging::{sql_limit, ReadLimits, RecordPage};
@@ -140,9 +140,9 @@ fn render_child_line(child: &EraChild) -> String {
 async fn resolve_chat_uri(db: &LocalDb, node_id: &str, job_id: &str) -> Result<String, String> {
     let job = job_id.to_owned();
     let home = read_resource(db, move |conn| {
-        Box::pin(
-            async move { Ok(cairn_core::jobs::queries::home_uri_for_job_conn(conn, &job).await) },
-        )
+        Box::pin(async move {
+            Ok(cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job).await)
+        })
     })
     .await?;
     match home {

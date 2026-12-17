@@ -3,12 +3,12 @@
 use std::sync::Arc;
 
 use super::common::{parse_optional_usize_param, read_resource, resolve_issue_id};
-use cairn_core::diff::NodeDiff;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core_base::diff::NodeDiff;
 
 use cairn_common::query::QueryParam;
-use cairn_core::internal::storage::{LocalDb, NodeDiffFile, RowExt};
+use cairn_core_base::storage::{LocalDb, NodeDiffFile, RowExt};
 
 // ============================================================================
 // File Changes Readers
@@ -335,7 +335,7 @@ async fn resolve_issue_change(
     let Some(node) = node else {
         return Ok(IssueChange::NoChangeNode { executions });
     };
-    match cairn_core::diff::node_cached_diff(
+    match cairn_core_base::diff::node_cached_diff(
         db,
         &node.job_id,
         &orch.jj_binary_path,

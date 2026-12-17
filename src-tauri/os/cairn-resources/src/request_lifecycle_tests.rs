@@ -4,7 +4,7 @@ use cairn_core::internal::runs::batches::ledger::{self, testing as seed, Descrip
 const REQUEST: &str = "472b219b-3852-4a74-867a-df41db86dfa2";
 
 async fn fixture(name: &str) -> LocalDb {
-    let db = cairn_core::internal::storage::migrated_test_db(name).await;
+    let db = cairn_core_base::storage::migrated_test_db(name).await;
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p', 'default', 'P', 'prj', '/tmp/p', 1, 1);
          INSERT INTO jobs (id, project_id, status, node_name, uri_segment, created_at, updated_at) VALUES ('job', 'p', 'running', 'builder', 'builder', 1, 1);
@@ -162,16 +162,12 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     ).await.unwrap();
     let db = std::sync::Arc::new(db);
     let search = std::sync::Arc::new(
-        cairn_core::internal::storage::SearchIndex::open_or_create(
-            tempfile::tempdir().unwrap().keep(),
-        )
-        .unwrap(),
+        cairn_core_base::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+            .unwrap(),
     );
     let orch = cairn_core::internal::orchestrator::OrchestratorBuilder::new(
-        std::sync::Arc::new(cairn_core::internal::db::DbState::new(db.clone(), search)),
-        std::sync::Arc::new(
-            cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
-        ),
+        std::sync::Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
+        std::sync::Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
         tempfile::tempdir().unwrap().keep(),
         crate::test_support::test_surface_ports(),
     )

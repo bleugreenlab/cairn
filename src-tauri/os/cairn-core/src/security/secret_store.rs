@@ -23,7 +23,7 @@ use cairn_secret_store::{
 };
 
 use crate::notifications::{ExpectedRelease, Hold, HoldSource, HOLDS_TABLE, RECENT_WINDOW_SECS};
-use crate::services::EventEmitter;
+use cairn_core_base::services::EventEmitter;
 
 const SOURCE: &str = "secret_store_key";
 const HOLD_PREFIX: &str = "secret-store:";

@@ -7,10 +7,10 @@ use cairn_uri::{build_thread_uri, parse_uri, CairnResource};
 use serde_json::Value;
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::route_feedback::{
+use cairn_core_base::storage::route_feedback::{
     self as feedback, addresses_from, NewRouteFeedback, RouteFeedbackRow,
 };
-use crate::storage::{route_state, FactRow, LocalDb, RouteFiringRecord, RowExt};
+use cairn_core_base::storage::{route_state, FactRow, LocalDb, RouteFiringRecord, RowExt};
 
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(5 * 60);
 /// How long after an event its passive engagement is judged.
@@ -369,11 +369,11 @@ pub(crate) async fn routings_for_subjects(
     subjects: &[String],
 ) -> Result<HashMap<String, Vec<crate::models::PostRouting>>, String> {
     let local = &orch.db.local;
-    let facts = crate::storage::facts_for_subjects(local, source, subjects)
+    let facts = cairn_core_base::storage::facts_for_subjects(local, source, subjects)
         .await
         .map_err(|e| e.to_string())?;
     let ids: Vec<i64> = facts.iter().map(|fact| fact.id).collect();
-    let firings = crate::storage::list_firings_for_facts(local, &ids)
+    let firings = cairn_core_base::storage::list_firings_for_facts(local, &ids)
         .await
         .map_err(|e| e.to_string())?;
     let now = orch.services.clock.now();
@@ -687,7 +687,7 @@ async fn sweep_outcomes(orch: &Orchestrator, now: i64) -> Result<SweepReport, St
         .await
         .map_err(|error| error.to_string())?;
     loop {
-        let facts = crate::storage::list_all_facts_after(local, cursor, BATCH)
+        let facts = cairn_core_base::storage::list_all_facts_after(local, cursor, BATCH)
             .await
             .map_err(|error| error.to_string())?;
         let mut rows = Vec::new();
@@ -705,7 +705,7 @@ async fn sweep_outcomes(orch: &Orchestrator, now: i64) -> Result<SweepReport, St
                 }
                 _ => {}
             }
-            let raw = crate::storage::list_firings_for_fact(local, fact.id)
+            let raw = cairn_core_base::storage::list_firings_for_fact(local, fact.id)
                 .await
                 .map_err(|e| e.to_string())?;
             let raw_missing = raw.is_empty();
@@ -920,7 +920,7 @@ pub(crate) async fn thread_id_for_uri(
     if !project.eq_ignore_ascii_case(project_key) {
         return None;
     }
-    crate::threads::crud::by_home(db, project_id, &home)
+    cairn_core_base::threads::queries::by_home(db, project_id, &home)
         .await
         .ok()
         .map(|thread| thread.id)
@@ -983,9 +983,10 @@ async fn check_engagement(orch: &Orchestrator, now: i64) -> Result<u64, String> 
                         let cited = recipient_id.as_ref().is_some_and(|id| citing.contains(id));
                         let mut engaged = cited;
                         if !engaged {
-                            if let Some(fact) = crate::storage::get_fact(local, row.event_id)
-                                .await
-                                .map_err(|e| e.to_string())?
+                            if let Some(fact) =
+                                cairn_core_base::storage::get_fact(local, row.event_id)
+                                    .await
+                                    .map_err(|e| e.to_string())?
                             {
                                 if let Some(spec) = registry.source(&fact.source) {
                                     for signal in spec.engagement_signals {
@@ -1005,13 +1006,13 @@ async fn check_engagement(orch: &Orchestrator, now: i64) -> Result<u64, String> 
                     }
                     None => match citing.first() {
                         Some(thread_id) => {
-                            let by = crate::threads::crud::get(&db, thread_id)
+                            let by = cairn_core_base::threads::queries::get(&db, thread_id)
                                 .await
                                 .map_err(|error| error.to_string())?
                                 .map(|thread| {
                                     build_thread_uri(
                                         &row.project_key,
-                                        &crate::threads::crud::home_of(&thread),
+                                        &cairn_core_base::threads::queries::home_of(&thread),
                                     )
                                 });
                             (true, by)
@@ -1083,7 +1084,7 @@ pub async fn labeller(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err(RUN_LESS_LABEL_REFUSAL.to_string());
     }
-    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a chartered thread or the operator can label a decision routing, and this write's run could not be resolved: {error}")
@@ -1194,7 +1195,7 @@ async fn labelled_fact(
         Some(project) => crate::routes::fact_row_uri(Some(project), id),
         None => format!("event {id}"),
     };
-    let fact = crate::storage::get_fact(&orch.db.local, id)
+    let fact = cairn_core_base::storage::get_fact(&orch.db.local, id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("{uri_named} is not in this runner's event log."))?;
@@ -1270,7 +1271,7 @@ async fn reroute_target(
             "A thread cannot re-route a message to itself; {uri} is the labelling thread."
         ));
     }
-    let thread = crate::threads::crud::by_home(db, project_id, &home)
+    let thread = cairn_core_base::threads::queries::by_home(db, project_id, &home)
         .await
         .map_err(|_| format!("{uri} is not a thread of project {project_key}."))?;
     if let Some(reason) = crate::routes::decision::unroutable_reason(&thread) {
@@ -1325,7 +1326,7 @@ pub async fn apply_label(
         Some(to) => Some(reroute_target(&db, &project_id, &project_key, to, labeller).await?),
         None => None,
     };
-    let raw = crate::storage::list_firings_for_fact(local, fact.id)
+    let raw = cairn_core_base::storage::list_firings_for_fact(local, fact.id)
         .await
         .map_err(|e| e.to_string())?;
     let routes = current_routes(orch, &fact, now).await?;
@@ -1486,7 +1487,7 @@ mod tests;
 pub mod testing {
     use super::*;
 
-    use crate::storage::{LogDedupe, NewFact, NewRouteFiring};
+    use cairn_core_base::storage::{LogDedupe, NewFact, NewRouteFiring};
 
     use serde_json::json;
 
@@ -1536,7 +1537,7 @@ pub mod testing {
             "sender": "ada", "bindingKind": binding_kind, "addressed": false,
             "target": "cairn://p/cairn", "receivedAt": at * 1000,
         });
-        let id = crate::storage::insert_fact(
+        let id = cairn_core_base::storage::insert_fact(
             local,
             NewFact {
                 project_id: Some("p".into()),
@@ -1562,7 +1563,7 @@ pub mod testing {
         .await
         .unwrap()
         .unwrap();
-        crate::storage::finish_fact(local, id, state, None)
+        cairn_core_base::storage::finish_fact(local, id, state, None)
             .await
             .unwrap();
         id
@@ -1631,7 +1632,7 @@ pub mod testing {
         sink_kind: &str,
         sink: &str,
     ) {
-        crate::storage::insert_route_firing(
+        cairn_core_base::storage::insert_route_firing(
             &orch.db.local,
             NewRouteFiring {
                 route_id: route.into(),

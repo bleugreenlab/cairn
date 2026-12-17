@@ -11,8 +11,8 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use super::*;
-use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
 use crate::upstream_contributions::cut::{self, CutSourceRef, OPEN_UNAVAILABLE};
+use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 
 const BRANCH: &str = "agent/project-1-builder-1";
 
@@ -22,7 +22,7 @@ struct Cut {
     checkout: PathBuf,
     origin: PathBuf,
     upstream_git: PathBuf,
-    jj: crate::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
     /// Issue 2's two landings on the fork's `main`, in first-parent order,
     /// which upstream lacks: the issue was reopened and merged again.
@@ -46,8 +46,9 @@ fn import_upstream(fx: &Cut) {
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                crate::jj::ensure_project_store(&fx.jj, &fx.store, &fx.checkout).unwrap();
-                crate::jj::import_remote_bookmark(&fx.jj, &fx.store, "upstream", "main").unwrap();
+                cairn_core_base::jj::ensure_project_store(&fx.jj, &fx.store, &fx.checkout).unwrap();
+                cairn_core_base::jj::import_remote_bookmark(&fx.jj, &fx.store, "upstream", "main")
+                    .unwrap();
             })
             .join()
             .unwrap()
@@ -117,8 +118,8 @@ async fn forked() -> Option<Cut> {
         ))
         .await
         .unwrap();
-    let jj = crate::jj::environment(&bin, &orch.config_dir);
-    let store = crate::jj::project_store_dir(&orch.config_dir, &checkout);
+    let jj = cairn_core_base::jj::environment(&bin, &orch.config_dir);
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &checkout);
     let fx = Cut {
         orch,
         root,
@@ -145,11 +146,12 @@ async fn resolve(fx: &Cut, numbers: &[&str]) -> Result<cut::ResolvedCut, String>
 fn commit(fx: &Cut, file: &str, message: &str) -> String {
     let workspace = fx.root.path().join("cut");
     if !workspace.exists() {
-        crate::jj::add_workspace(&fx.jj, &fx.store, &workspace, BRANCH, BRANCH, None).unwrap();
+        cairn_core_base::jj::add_workspace(&fx.jj, &fx.store, &workspace, BRANCH, BRANCH, None)
+            .unwrap();
     }
     std::fs::write(workspace.join(file), "pub fn feature() {}\n").unwrap();
-    crate::jj::seal(&fx.jj, &workspace, message, None).unwrap();
-    crate::jj::bookmark_commit(&fx.jj, &fx.store, BRANCH).unwrap()
+    cairn_core_base::jj::seal(&fx.jj, &workspace, message, None).unwrap();
+    cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, BRANCH).unwrap()
 }
 
 async fn merge_requests(orch: &Orchestrator) -> i64 {
@@ -159,7 +161,7 @@ async fn merge_requests(orch: &Orchestrator) -> i64 {
             "SELECT COUNT(*) FROM merge_requests WHERE job_id NOT LIKE 'source-job-%'",
             (),
             |row| {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.i64(0)
             },
         )
@@ -319,7 +321,7 @@ async fn a_cut_reaches_the_contribution_seam_with_nothing_pushed_and_no_pull_req
     .expect("the cut's branch is minted");
     assert_eq!(prepared.branch.as_deref(), Some(BRANCH));
     assert_eq!(
-        crate::jj::bookmark_commit(&fx.jj, &fx.store, BRANCH).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, BRANCH).as_deref(),
         Some(upstream_tip.as_str()),
         "the cut starts at upstream's tip, not the prior fork branch"
     );

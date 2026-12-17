@@ -22,12 +22,12 @@ use crate::execution::inputs::{
     any_check_declares_inputs, ResolvedInputs, TreeBlobs, TreeSnapshot,
 };
 use crate::execution::selection::plan_checks;
-use crate::jj::{logical_changed_files, logical_tree_hash};
 use crate::orchestrator::generation_cache::GenerationCache;
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::types::CheckStatusEntry;
-use crate::storage::{LocalDb, RowExt};
 use cairn_config::project_source::ConfigRevision;
+use cairn_core_base::jj::{logical_changed_files, logical_tree_hash};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::path::Path;
@@ -401,14 +401,14 @@ pub(crate) fn entry_evidence(row: &CheckResultCacheEntry) -> VerdictEvidence {
 /// no two of them can name one row differently. `None` when the row no longer
 /// answers its lane. Computed on read and never written back.
 pub(crate) async fn judged_row_verdict_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     verdict_platforms: &[String],
     row: CheckResultCacheEntry,
     reader: Option<crate::execution::lint_baseline::ReaderBase<'_>>,
     workspace: bool,
-) -> crate::storage::DbResult<Option<(CheckResultCacheEntry, VerdictEvidence)>> {
+) -> cairn_core_base::storage::DbResult<Option<(CheckResultCacheEntry, VerdictEvidence)>> {
     let judged = crate::execution::lint_baseline::judge_recorded_row_conn(
         conn,
         project_id,
@@ -491,10 +491,10 @@ const OBSERVATION_REPORT_LINES: usize = 40;
 /// run's declaration is read from its structured result, never from the
 /// observation's `verdict` column, which records the exit.
 pub async fn observation_verdict_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     observation: RecordedObservation<'_>,
-) -> crate::storage::DbResult<ObservationVerdict> {
+) -> cairn_core_base::storage::DbResult<ObservationVerdict> {
     let row = match crate::execution::cache::check_result_for_observation_conn(
         conn,
         project_id,
@@ -622,10 +622,10 @@ pub async fn observation_verdict_by_id(
 
 /// The verdict of the first observation `filter` selects.
 async fn stored_observation_verdict_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     filter: &str,
     params: impl cairn_db::turso::IntoParams,
-) -> crate::storage::DbResult<Option<ObservationVerdict>> {
+) -> cairn_core_base::storage::DbResult<Option<ObservationVerdict>> {
     let mut rows = conn
         .query(
             &format!(
@@ -728,7 +728,7 @@ pub fn list_latest_check_verdicts_for_project(
                         reason,
                     });
                 }
-                Ok::<_, crate::storage::DbError>(out)
+                Ok::<_, cairn_core_base::storage::DbError>(out)
             })
         })
         .await
@@ -2052,7 +2052,7 @@ async fn recorded_node_check_statuses(
     // already be gone, and its cached applicability is not evidence about the
     // last recorded head. Both the page and wait must read that head directly.
     if let Some(retired) = node_retirement(orch, job_id).await {
-        let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+        let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
             .await
             .ok()?;
         let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
@@ -2094,7 +2094,7 @@ struct BaseConflictRead {
 /// `None` when the job's coordinates or its source head cannot be read; a
 /// base that cannot be named or resolved is no recorded conflict.
 async fn base_conflict_read(orch: &Orchestrator, job_id: &str) -> Option<BaseConflictRead> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
@@ -2113,7 +2113,10 @@ async fn base_conflict_read(orch: &Orchestrator, job_id: &str) -> Option<BaseCon
         .ok()
         .flatten(),
     };
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&coords.repository_path));
+    let store = cairn_core_base::jj::project_store_dir(
+        &orch.config_dir,
+        Path::new(&coords.repository_path),
+    );
     // All DB reads above have released their connections before store work.
     let head = cairn_vcs::resolve_coordinate(&store, &coords.branch)
         .await
@@ -2206,7 +2209,7 @@ async fn compute_node_check_statuses(
     // job coordinates and cached check results for a team node live in its
     // replica. A closed replica yields no statuses rather than a wrong read
     // against the private DB.
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     clock.lap("owning_db");
@@ -2294,7 +2297,7 @@ fn append_notice(status: &mut NodeCheckStatus, message: &str) {
 /// Whether a wave for `job_id` ever recorded a plan. An unreadable record
 /// counts as one: it is still a wave the node had.
 pub(crate) async fn has_recorded_wave(orch: &Orchestrator, job_id: &str) -> bool {
-    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return false;
     };
     !matches!(latest_recorded_wave_plan(&db, job_id).await, Ok(None))
@@ -2324,11 +2327,15 @@ async fn live_statuses(
         return settled_statuses(orch, job_id, db, coords, cadence, clock).await;
     };
     let plan = &status.plan;
-    let live_range =
-        crate::diff::live_job_branch_range(db, job_id, &orch.jj_binary_path, &orch.config_dir)
-            .await
-            .ok()
-            .flatten();
+    let live_range = cairn_core_base::diff::live_job_branch_range(
+        db,
+        job_id,
+        &orch.jj_binary_path,
+        &orch.config_dir,
+    )
+    .await
+    .ok()
+    .flatten();
     clock.lap("live_range");
     if !live_range
         .as_ref()
@@ -2483,7 +2490,7 @@ pub(crate) async fn retired_node_in(
 
 /// [`retired_node_in`] against the database that owns the job.
 pub(crate) async fn node_retirement(orch: &Orchestrator, job_id: &str) -> Option<RetiredNode> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     retired_node_in(&db, job_id)
@@ -2579,7 +2586,7 @@ fn recorded_lanes(
 fn applicable_check_names(
     checks: &HashMap<String, CheckCommand>,
     inputs: &ResolvedInputs,
-    changed: &[crate::jj::GraphFileChange],
+    changed: &[cairn_core_base::jj::GraphFileChange],
     project_root: &Path,
     workspace: bool,
     main: bool,
@@ -2624,14 +2631,18 @@ pub(crate) async fn declared_and_applicable_at(
             head,
         )
         .await?;
-    let base =
-        crate::diff::live_job_branch_range(db, job_id, &orch.jj_binary_path, &orch.config_dir)
-            .await
-            .inspect_err(|error| log::debug!("node {job_id}: no live fork point ({error})"))
-            .ok()
-            .flatten()
-            .map(|range| range.base)
-            .filter(|base| base != head);
+    let base = cairn_core_base::diff::live_job_branch_range(
+        db,
+        job_id,
+        &orch.jj_binary_path,
+        &orch.config_dir,
+    )
+    .await
+    .inspect_err(|error| log::debug!("node {job_id}: no live fork point ({error})"))
+    .ok()
+    .flatten()
+    .map(|range| range.base)
+    .filter(|base| base != head);
     let applicable = match base {
         Some(base) => applicable_names_at(orch, coords, head, &base).await,
         None => None,
@@ -2649,7 +2660,7 @@ pub(crate) async fn applicable_names_at(
     head: &str,
     base: &str,
 ) -> Option<HashSet<String>> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &coords.project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &coords.project_id)
         .await
         .ok()?;
     let project_root = std::path::PathBuf::from(&coords.repository_path);
@@ -2663,8 +2674,8 @@ pub(crate) async fn applicable_names_at(
             head,
         )
         .await?;
-    let repository = crate::jj::project_store_dir(&orch.config_dir, &project_root);
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let repository = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_root);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (head, base) = (head.to_string(), base.to_string());
     tokio::task::spawn_blocking(move || {
         let jj = jj
@@ -2673,7 +2684,7 @@ pub(crate) async fn applicable_names_at(
             .ok()?;
         let checks = &contract.contract.checks;
         let entries = if any_check_declares_inputs(checks.values()) {
-            crate::jj::tree_entries(&jj, &repository, &head).ok()
+            cairn_core_base::jj::tree_entries(&jj, &repository, &head).ok()
         } else {
             None
         };
@@ -2705,7 +2716,7 @@ pub(crate) async fn applicable_names_at(
 
 /// A head's files read through the store, each read once.
 struct CommitSources<'a> {
-    reader: &'a crate::jj::ObjectReader,
+    reader: &'a cairn_core_base::jj::ObjectReader,
     head: &'a str,
     read: std::cell::RefCell<HashMap<String, Option<String>>>,
 }
@@ -2754,7 +2765,7 @@ pub(crate) async fn platform_gaps_at(
         return gaps.as_ref().clone();
     }
     let Ok(db) =
-        crate::execution::routing::owning_db_for_project(&orch.db, &coords.project_id).await
+        cairn_core_base::routing::owning_db_for_project(&orch.db, &coords.project_id).await
     else {
         return Vec::new();
     };
@@ -2772,8 +2783,8 @@ pub(crate) async fn platform_gaps_at(
     else {
         return Vec::new();
     };
-    let repository = crate::jj::project_store_dir(&orch.config_dir, &project_root);
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let repository = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_root);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (head, base) = (head.to_string(), base.to_string());
     let gaps = tokio::task::spawn_blocking(move || {
         let started = Instant::now();
@@ -2781,12 +2792,12 @@ pub(crate) async fn platform_gaps_at(
             .pin_immutable_read(&repository, &[head.as_str(), base.as_str()])
             .inspect_err(|error| log::debug!("platform gaps: store read unavailable: {error}"))
             .ok()?;
-        let patch = crate::jj::logical_range_patch(&jj, &repository, &base, &head)
+        let patch = cairn_core_base::jj::logical_range_patch(&jj, &repository, &base, &head)
             .inspect_err(|error| log::debug!("platform gaps: {base}..{head} unreadable: {error}"))
             .ok()?;
         let checks = &contract.contract.checks;
         let entries = if any_check_declares_inputs(checks.values()) {
-            crate::jj::tree_entries(&jj, &repository, &head).ok()
+            cairn_core_base::jj::tree_entries(&jj, &repository, &head).ok()
         } else {
             None
         };
@@ -2796,7 +2807,7 @@ pub(crate) async fn platform_gaps_at(
         };
         let snapshot = TreeSnapshot::new(entries.as_deref(), &blobs);
         let inputs = ResolvedInputs::resolve(checks, &contract.contract.extra_inputs, &snapshot);
-        let reader = crate::jj::ObjectReader::open(&repository)
+        let reader = cairn_core_base::jj::ObjectReader::open(&repository)
             .inspect_err(|error| log::debug!("platform gaps: object store unavailable: {error}"))
             .ok()?;
         let sources = CommitSources {
@@ -2811,7 +2822,7 @@ pub(crate) async fn platform_gaps_at(
             let entries = listing.get_or_init(|| {
                 entries
                     .clone()
-                    .or_else(|| crate::jj::tree_entries(&jj, &repository, &head).ok())
+                    .or_else(|| cairn_core_base::jj::tree_entries(&jj, &repository, &head).ok())
                     .unwrap_or_default()
             });
             let prefix = format!("{dir}/");
@@ -2832,9 +2843,9 @@ pub(crate) async fn platform_gaps_at(
         let workspace = contract.workspace_policy.is_some();
         let gaps =
             crate::execution::platform_gaps::platform_gaps(&patch, &tree, checks, &|files| {
-                let changed: Vec<crate::jj::GraphFileChange> = files
+                let changed: Vec<cairn_core_base::jj::GraphFileChange> = files
                     .iter()
-                    .map(|path| crate::jj::GraphFileChange {
+                    .map(|path| cairn_core_base::jj::GraphFileChange {
                         path: path.clone(),
                         previous_path: None,
                         status: "modified".to_string(),
@@ -2875,7 +2886,7 @@ pub(crate) async fn platform_gaps_for_job(
     job_id: &str,
     head: Option<&str>,
 ) -> Vec<crate::execution::platform_gaps::PlatformGap> {
-    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return Vec::new();
     };
     let Ok(Some(coords)) = resolve_job_coords(&db, job_id).await else {
@@ -2914,8 +2925,10 @@ async fn settled_statuses(
 ) -> Option<Vec<NodeCheckStatus>> {
     // Inspection never initializes or imports a store. Symbolic resolution
     // refuses a split operation log instead of settling it through the CLI.
-    let logical_repository =
-        crate::jj::project_store_dir(&orch.config_dir, Path::new(&coords.repository_path));
+    let logical_repository = cairn_core_base::jj::project_store_dir(
+        &orch.config_dir,
+        Path::new(&coords.repository_path),
+    );
     let logical_head = cairn_vcs::resolve_coordinate(&logical_repository, &coords.branch)
         .await
         .ok()?;
@@ -2923,14 +2936,18 @@ async fn settled_statuses(
     // The same live fork point the review cadence gates on. Reading the
     // recorded `jobs.base_commit` here would show a node checks that its own
     // suite never planned, because that row does not follow a base advance.
-    let live_range =
-        crate::diff::live_job_branch_range(db, job_id, &orch.jj_binary_path, &orch.config_dir)
-            .await
-            .map_err(|error| {
-                log::debug!("node {job_id} check status: no live base coordinate ({error})");
-            })
-            .ok()
-            .flatten();
+    let live_range = cairn_core_base::diff::live_job_branch_range(
+        db,
+        job_id,
+        &orch.jj_binary_path,
+        &orch.config_dir,
+    )
+    .await
+    .map_err(|error| {
+        log::debug!("node {job_id} check status: no live base coordinate ({error})");
+    })
+    .ok()
+    .flatten();
     clock.lap("live_range");
     let base = live_range.map(|range| range.base);
     // A head the target already contains has no change left to measure: a
@@ -2995,7 +3012,7 @@ pub async fn node_check_statuses_at_head(
     head: &str,
 ) -> Option<Vec<NodeCheckStatus>> {
     let mut clock = PhaseClock::start();
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     let coords = resolve_job_coords(&db, job_id).await.ok().flatten()?;
@@ -3011,7 +3028,7 @@ pub async fn node_check_statuses_at_head(
     };
     let base = match planned_base {
         Some(base) => Some(base),
-        None => crate::diff::job_range_at_head(
+        None => cairn_core_base::diff::job_range_at_head(
             &db,
             job_id,
             &orch.jj_binary_path,
@@ -3078,7 +3095,8 @@ async fn statuses_at_range(
     clock: &mut PhaseClock,
 ) -> Option<Vec<NodeCheckStatus>> {
     let project_root = std::path::PathBuf::from(&coords.repository_path);
-    let logical_repository = crate::jj::project_store_dir(&orch.config_dir, &project_root);
+    let logical_repository =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_root);
     if let Some(base) = &base {
         orch.node_check_status_cache
             .remember_projected_range(job_id, &logical_head, base);
@@ -3112,7 +3130,7 @@ async fn statuses_at_range(
     let status_job_id = job_id.to_string();
     let status_project_id = coords.project_id.clone();
     let status_contract = contract.clone();
-    let status_jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let status_jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let ranges = orch.node_check_status_cache.ranges.clone();
     clock.tag("head", short_commit(&logical_head));
     clock.tag("base", base.as_deref().map_or("none", short_commit));
@@ -3284,7 +3302,7 @@ fn timed<T>(
 /// that indexes both of its commits.
 #[derive(Clone, Copy)]
 struct RangeSource<'a> {
-    jj: &'a crate::jj::JjEnv,
+    jj: &'a cairn_core_base::jj::JjEnv,
     repository: &'a Path,
     project_root: &'a Path,
     head: &'a str,
@@ -3328,7 +3346,7 @@ fn derive_range_keys(
     let needs_entries = workspace || any_check_declares_inputs(checks.values());
     let entries = timed(phases, "blocking.tree_entries", || {
         needs_entries
-            .then(|| crate::jj::tree_entries(jj, repository, head).ok())
+            .then(|| cairn_core_base::jj::tree_entries(jj, repository, head).ok())
             .flatten()
     });
     let tree_blobs = TreeBlobs { jj, repository };
@@ -4364,7 +4382,7 @@ const WAKE_ROLLUP_NAMES: usize = 12;
 /// planned, the wake still speaks about the head that wave judged; the URI in
 /// the wake header is the live surface.
 pub(crate) async fn check_wake_body(orch: &Orchestrator, job_id: &str) -> Option<String> {
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     let plan = latest_recorded_wave_plan(&db, job_id)
@@ -5176,7 +5194,7 @@ mod tests {
     /// read seeks each listed id rather than walking the project's ledger.
     #[tokio::test]
     async fn citations_name_each_numbered_observation_of_the_project_only() {
-        let db = crate::storage::migrated_test_db("citations.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("citations.db").await;
         const COLUMNS: &str =
             "INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,
             check_name,input_hash,environment_fingerprint,exit_code,verdict,complete,reusable,
@@ -6855,8 +6873,8 @@ pub(crate) mod complete_input_projection_tests {
         }
     }
 
-    fn changed(path: &str) -> crate::jj::GraphFileChange {
-        crate::jj::GraphFileChange {
+    fn changed(path: &str) -> cairn_core_base::jj::GraphFileChange {
+        cairn_core_base::jj::GraphFileChange {
             path: path.into(),
             previous_path: None,
             status: "added".into(),
@@ -6865,7 +6883,7 @@ pub(crate) mod complete_input_projection_tests {
         }
     }
 
-    fn against(changed: &[crate::jj::GraphFileChange]) -> ChangeBasis<'_> {
+    fn against(changed: &[cairn_core_base::jj::GraphFileChange]) -> ChangeBasis<'_> {
         ChangeBasis::Against {
             changed,
             base_entries: None,
@@ -7484,7 +7502,7 @@ mod moved_wave_projection_tests {
     use super::projection_testing::{captured_keys, Fixture};
     use super::*;
 
-    use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
+    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
 
     // Use real store bookmarks and the live/settled selector. A completed
     // captured result answers current consumers only through complete-input
@@ -7533,8 +7551,9 @@ mod moved_wave_projection_tests {
                VALUES('job-a','project-a','issue-a','exec-a','running','builder','builder','review-branch','main',1,1);"
         ).await.unwrap();
         f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
-        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let keys = captured_keys(&f, &jj, &store, &head, &original_base);
         f.observe(&keys, true, "green-before-conflict");
         let green = node_check_statuses(&f.orch, "job-a").await.unwrap();
@@ -7697,8 +7716,9 @@ mod moved_wave_projection_tests {
              UPDATE jobs SET current_session_id='session-a', current_turn_id='turn-a' WHERE id='job-a';",
         ).await.unwrap();
         f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
-        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let keys = captured_keys(&f, &jj, &store, &head, &base);
         let target = ChecksTarget {
             uri: "cairn://p/P/1/1/builder/checks".into(),
@@ -7967,8 +7987,9 @@ mod moved_wave_projection_tests {
         ).await.unwrap();
 
         f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
-        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         let carried = captured_keys(&f, &jj, &store, &landed, &target);
         assert_eq!(judged.input_hashes, carried.input_hashes);
@@ -8137,8 +8158,9 @@ mod moved_wave_projection_tests {
         .unwrap();
 
         f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
-        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         let plan = WavePlan {
             changed_paths: None,
@@ -8171,7 +8193,7 @@ mod moved_wave_projection_tests {
         git(&repo, &["commit", "-qm", "squash of the judged change"]);
         let landed = git_stdout(&repo, &["rev-parse", "HEAD"]);
         git(&repo, &["update-ref", "refs/heads/review-branch", &landed]);
-        crate::jj::import_git(&jj, &store).unwrap();
+        cairn_core_base::jj::import_git(&jj, &store).unwrap();
         assert_ne!(landed, head);
         assert_eq!(
             cairn_vcs::resolve_coordinate(&store, "review-branch")
@@ -8278,8 +8300,9 @@ mod moved_wave_projection_tests {
         .unwrap();
 
         f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
-        let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+        let store =
+            cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
         let judged = captured_keys(&f, &jj, &store, &head, &base);
         // The head declares four lanes; the change selected two of them.
         let plan = WavePlan {
@@ -8403,7 +8426,7 @@ mod moved_wave_projection_tests {
         f: Fixture,
         repo: std::path::PathBuf,
         store: std::path::PathBuf,
-        jj: crate::jj::JjEnv,
+        jj: cairn_core_base::jj::JjEnv,
         head: String,
         base: String,
     }
@@ -8458,9 +8481,9 @@ mod moved_wave_projection_tests {
         .await
         .unwrap();
         f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-        let jj = crate::jj::environment(&bin, &f.orch.config_dir);
-        crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
-        let store = crate::jj::project_store_dir(&f.orch.config_dir, &repo);
+        let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
+        cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+        let store = cairn_core_base::jj::project_store_dir(&f.orch.config_dir, &repo);
         Some(RangeFixture {
             f,
             repo,
@@ -8480,14 +8503,14 @@ mod moved_wave_projection_tests {
             return;
         };
         let first = node_check_statuses(&f.orch, "job-a").await.unwrap();
-        let reads = crate::jj::repository_reads(&store);
+        let reads = cairn_core_base::jj::repository_reads(&store);
         assert!(reads > 0, "the first read derives the range from the store");
         for round in 0..5 {
             f.orch.invalidate_project_check_results("project-a");
             let again = node_check_statuses(&f.orch, "job-a").await.unwrap();
             assert_eq!(again, first, "round {round}");
             assert_eq!(
-                crate::jj::repository_reads(&store),
+                cairn_core_base::jj::repository_reads(&store),
                 reads,
                 "round {round} re-derived an unchanged range from the store"
             );
@@ -8519,13 +8542,13 @@ mod moved_wave_projection_tests {
         };
         let warm = node_check_statuses(&f.orch, "job-a").await.unwrap();
         assert_eq!(lane(&warm), NodeCheckState::Pending);
-        let reads = crate::jj::repository_reads(&store);
+        let reads = cairn_core_base::jj::repository_reads(&store);
 
         f.observe(&keys, true, "migrations-pass");
         f.orch.invalidate_project_check_results("project-a");
         let answered = node_check_statuses(&f.orch, "job-a").await.unwrap();
         assert_eq!(lane(&answered), NodeCheckState::Passed);
-        assert_eq!(crate::jj::repository_reads(&store), reads);
+        assert_eq!(cairn_core_base::jj::repository_reads(&store), reads);
     }
 
     /// A wave holds the node before its plan is published, or while it
@@ -8604,7 +8627,7 @@ mod moved_wave_projection_tests {
         let read = || async {
             f.orch.invalidate_project_check_results("project-a");
             let statuses = node_check_statuses(&f.orch, "job-a").await.unwrap();
-            (statuses, crate::jj::repository_reads(&store))
+            (statuses, cairn_core_base::jj::repository_reads(&store))
         };
         let state = |statuses: &[NodeCheckStatus], name: &str| {
             statuses
@@ -8778,7 +8801,7 @@ mod moved_wave_projection_tests {
         )
         .unwrap();
         git(&repo, &["commit", "-qam", "more branch work"]);
-        crate::jj::import_git(&jj, &store).unwrap();
+        cairn_core_base::jj::import_git(&jj, &store).unwrap();
         let (_, moved) = read().await;
         assert!(moved > landed, "a moved head re-derives its keys");
         let trees: HashSet<_> = cache
@@ -8855,7 +8878,7 @@ mod moved_wave_projection_tests {
         )
         .await
         .unwrap();
-        let reads = crate::jj::repository_reads(&store);
+        let reads = cairn_core_base::jj::repository_reads(&store);
         f.orch.invalidate_project_check_results("project-a");
         let statuses = node_check_statuses(&f.orch, "job-a").await.unwrap();
         let rust_lint = statuses
@@ -8874,7 +8897,7 @@ mod moved_wave_projection_tests {
             )),
             "the wave's other lanes are still to come: {statuses:#?}"
         );
-        assert_eq!(crate::jj::repository_reads(&store), reads);
+        assert_eq!(cairn_core_base::jj::repository_reads(&store), reads);
         drop(slot);
     }
 
@@ -8887,10 +8910,10 @@ mod moved_wave_projection_tests {
             return;
         };
         node_check_statuses(&f.orch, "job-a").await.unwrap();
-        let first = crate::jj::repository_reads(&store);
+        let first = cairn_core_base::jj::repository_reads(&store);
         f.orch.invalidate_project_check_results("project-a");
         node_check_statuses(&f.orch, "job-a").await.unwrap();
-        assert!(crate::jj::repository_reads(&store) > first);
+        assert!(cairn_core_base::jj::repository_reads(&store) > first);
         assert!(f
             .orch
             .node_check_status_cache

@@ -642,7 +642,7 @@ async fn granted_write_without_grant_evidence_settles_lost_and_is_not_replaced()
 async fn a_write_row_bound_to_another_suites_lane_settles_lost() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = accepted(&orch, "cross-wired", WriteLanePhase::Verifier).await;
-    let sibling = crate::storage::check_lane_adoptions::Claim {
+    let sibling = cairn_core_base::storage::check_lane_adoptions::Claim {
         request_id: "sibling-physical".into(),
         check_names: vec!["git-init-branch".into()],
         consumer: "write".into(),
@@ -651,7 +651,7 @@ async fn a_write_row_bound_to_another_suites_lane_settles_lost() {
         evidence: Some("cancelled by restart".into()),
         ..lane()
     };
-    crate::storage::check_lane_adoptions::insert(&orch.db.local, &sibling)
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(&orch.db.local, &sibling, &[])
         .await
         .unwrap();
     orch.db
@@ -761,7 +761,7 @@ async fn returned_delta_checkpoint_rejects_a_different_second_result() {
 async fn write_request_settles_lost_only_from_its_granted_death_evidence() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = accepted(&orch, "death-evidence", WriteLanePhase::Fixer).await;
-    let claim = crate::storage::check_lane_adoptions::Claim {
+    let claim = cairn_core_base::storage::check_lane_adoptions::Claim {
         executor_protocol_version: None,
         request_id: "dead-physical".into(),
         attempt_id: "attempt".into(),
@@ -782,7 +782,7 @@ async fn write_request_settles_lost_only_from_its_granted_death_evidence() {
         observation_id: None,
         updated_ms: 2,
     };
-    crate::storage::check_lane_adoptions::insert(&orch.db.local, &claim)
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(&orch.db.local, &claim, &[])
         .await
         .unwrap();
     orch.db
@@ -819,8 +819,8 @@ async fn write_request_settles_lost_only_from_its_granted_death_evidence() {
 }
 
 /// The physical lane `returned()` names, led by another request's consumer.
-fn lane() -> crate::storage::check_lane_adoptions::Claim {
-    crate::storage::check_lane_adoptions::Claim {
+fn lane() -> cairn_core_base::storage::check_lane_adoptions::Claim {
+    cairn_core_base::storage::check_lane_adoptions::Claim {
         executor_protocol_version: None,
         request_id: "physical".into(),
         attempt_id: "attempt".into(),
@@ -844,11 +844,11 @@ fn lane() -> crate::storage::check_lane_adoptions::Claim {
 }
 
 fn lane_consumer(
-    lane: &crate::storage::check_lane_adoptions::Claim,
+    lane: &cairn_core_base::storage::check_lane_adoptions::Claim,
     consumer_ref: &str,
     state: &str,
-) -> crate::storage::check_lane_adoptions::Waiter {
-    crate::storage::check_lane_adoptions::Waiter {
+) -> cairn_core_base::storage::check_lane_adoptions::Waiter {
+    cairn_core_base::storage::check_lane_adoptions::Waiter {
         request_id: lane.request_id.clone(),
         attempt_id: lane.attempt_id.clone(),
         check_name: "fix".into(),
@@ -896,7 +896,7 @@ async fn a_request_whose_lane_consumer_is_already_terminal_is_driven_once() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "terminal-consumer").await;
     let lane = lane();
-    crate::storage::check_lane_adoptions::insert_grant(
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(
         &orch.db.local,
         &lane,
         &[lane_consumer(&lane, &id, "recorded_undelivered")],
@@ -905,10 +905,13 @@ async fn a_request_whose_lane_consumer_is_already_terminal_is_driven_once() {
     .unwrap();
     drive_to_completion(&orch, &id).await;
     assert_eq!(drive_passes_for_test(&id), 1);
-    let consumers =
-        crate::storage::check_lane_adoptions::waiters(&orch.db.local, "physical", "attempt")
-            .await
-            .unwrap();
+    let consumers = cairn_core_base::storage::check_lane_adoptions::waiters(
+        &orch.db.local,
+        "physical",
+        "attempt",
+    )
+    .await
+    .unwrap();
     assert_eq!(consumers[0].state, "recorded_undelivered");
     let row = load_request_by_id(&orch.db.local, &id)
         .await
@@ -926,7 +929,7 @@ async fn a_refused_delivery_ends_the_request_instead_of_retrying_it() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "refused-consumer").await;
     let lane = lane();
-    crate::storage::check_lane_adoptions::insert_grant(
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(
         &orch.db.local,
         &lane,
         &[lane_consumer(&lane, "another-request", "recorded")],
@@ -947,8 +950,8 @@ async fn a_refused_delivery_ends_the_request_instead_of_retrying_it() {
 }
 
 /// `lane()` while its machine still holds the result: no consumer has taken it.
-fn running_lane() -> crate::storage::check_lane_adoptions::Claim {
-    crate::storage::check_lane_adoptions::Claim {
+fn running_lane() -> cairn_core_base::storage::check_lane_adoptions::Claim {
+    cairn_core_base::storage::check_lane_adoptions::Claim {
         state: "running".into(),
         stopped_at_ms: None,
         evidence: None,
@@ -957,7 +960,7 @@ fn running_lane() -> crate::storage::check_lane_adoptions::Claim {
 }
 
 async fn claim_state(orch: &Orchestrator) -> String {
-    crate::storage::check_lane_adoptions::lookup(&orch.db.local, "physical", "attempt")
+    cairn_core_base::storage::check_lane_adoptions::lookup(&orch.db.local, "physical", "attempt")
         .await
         .unwrap()
         .unwrap()
@@ -967,8 +970,8 @@ async fn claim_state(orch: &Orchestrator) -> String {
 async fn consumer_of(
     orch: &Orchestrator,
     id: &str,
-) -> crate::storage::check_lane_adoptions::Waiter {
-    crate::storage::check_lane_adoptions::waiters(&orch.db.local, "physical", "attempt")
+) -> cairn_core_base::storage::check_lane_adoptions::Waiter {
+    cairn_core_base::storage::check_lane_adoptions::waiters(&orch.db.local, "physical", "attempt")
         .await
         .unwrap()
         .into_iter()
@@ -985,13 +988,17 @@ async fn a_result_recorded_without_its_lane_identity_still_reaches_its_consumer(
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "unstamped-consumer").await;
     let lane = running_lane();
-    let consumer = crate::storage::check_lane_adoptions::Waiter {
+    let consumer = cairn_core_base::storage::check_lane_adoptions::Waiter {
         observation_id: None,
         ..lane_consumer(&lane, &id, "running")
     };
-    crate::storage::check_lane_adoptions::insert_grant(&orch.db.local, &lane, &[consumer])
-        .await
-        .unwrap();
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(
+        &orch.db.local,
+        &lane,
+        &[consumer],
+    )
+    .await
+    .unwrap();
     drive_to_completion(&orch, &id).await;
     let consumer = consumer_of(&orch, &id).await;
     assert_eq!(consumer.state, "delivered");
@@ -1008,13 +1015,17 @@ async fn a_refused_delivery_withdraws_its_lane_consumer() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "refused-own-consumer").await;
     let lane = running_lane();
-    let consumer = crate::storage::check_lane_adoptions::Waiter {
+    let consumer = cairn_core_base::storage::check_lane_adoptions::Waiter {
         observation_id: Some("another-observation".into()),
         ..lane_consumer(&lane, &id, "recorded")
     };
-    crate::storage::check_lane_adoptions::insert_grant(&orch.db.local, &lane, &[consumer])
-        .await
-        .unwrap();
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(
+        &orch.db.local,
+        &lane,
+        &[consumer],
+    )
+    .await
+    .unwrap();
     drive_to_completion(&orch, &id).await;
     let refused = context(&orch.db.local, &id)
         .await
@@ -1038,13 +1049,17 @@ async fn a_refused_requests_withdrawal_is_retried_until_its_lane_settles() {
     let (_root, orch) = super::super::tests::row_fixture().await;
     let id = recorded_verifier(&orch, "refused-settlement-retry").await;
     let lane = running_lane();
-    let consumer = crate::storage::check_lane_adoptions::Waiter {
+    let consumer = cairn_core_base::storage::check_lane_adoptions::Waiter {
         observation_id: Some("another-observation".into()),
         ..lane_consumer(&lane, &id, "recorded")
     };
-    crate::storage::check_lane_adoptions::insert_grant(&orch.db.local, &lane, &[consumer])
-        .await
-        .unwrap();
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(
+        &orch.db.local,
+        &lane,
+        &[consumer],
+    )
+    .await
+    .unwrap();
     orch.db
         .local
         .execute_script("CREATE TRIGGER reject_physical_record BEFORE UPDATE OF state ON check_lane_adoptions WHEN NEW.state='recorded' BEGIN SELECT RAISE(ABORT,'reject physical record'); END;")
@@ -1092,13 +1107,17 @@ async fn an_already_refused_request_withdraws_its_running_consumer() {
     .await
     .unwrap();
     let lane = running_lane();
-    let consumer = crate::storage::check_lane_adoptions::Waiter {
+    let consumer = cairn_core_base::storage::check_lane_adoptions::Waiter {
         observation_id: None,
         ..lane_consumer(&lane, &id, "running")
     };
-    crate::storage::check_lane_adoptions::insert_grant(&orch.db.local, &lane, &[consumer])
-        .await
-        .unwrap();
+    cairn_core_base::storage::check_lane_adoptions::insert_grant(
+        &orch.db.local,
+        &lane,
+        &[consumer],
+    )
+    .await
+    .unwrap();
     drive_to_completion(&orch, &id).await;
     let consumer = consumer_of(&orch, &id).await;
     assert_eq!(consumer.state, "cancelled");

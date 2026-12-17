@@ -27,7 +27,7 @@ use cairn_common::ids;
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{run_db_blocking, DbResult, LocalDb, RowExt};
 
 /// Canonical delivery urgency for inbound job-bound content. Defined in
 /// `models::message`; re-exported here (and aliased as [`Delivery`]) so the
@@ -113,7 +113,8 @@ impl ClaimFilter {
 }
 
 fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<QueuedMessage> {
-    let delivery = Delivery::parse(&row.text(3)?).map_err(crate::storage::DbError::Row)?;
+    let delivery =
+        Delivery::parse(&row.text(3)?).map_err(cairn_core_base::storage::DbError::Row)?;
     Ok(QueuedMessage {
         id: row.text(0)?,
         job_id: row.text(1)?,
@@ -125,7 +126,7 @@ fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<QueuedMessage> {
             "operator" => QueuedMessageKind::Operator,
             "question_answer" => QueuedMessageKind::QuestionAnswer,
             kind => {
-                return Err(crate::storage::DbError::Row(format!(
+                return Err(cairn_core_base::storage::DbError::Row(format!(
                     "unknown queued kind: {kind}"
                 )))
             }
@@ -134,7 +135,7 @@ fn message_from_row(row: &cairn_db::turso::Row) -> DbResult<QueuedMessage> {
             .opt_text(7)?
             .map(|json| {
                 serde_json::from_str(&json)
-                    .map_err(|error| crate::storage::DbError::Row(error.to_string()))
+                    .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))
             })
             .transpose()?,
     })
@@ -287,7 +288,7 @@ async fn record_operator_message(
                     let stored_provenance = stored.as_ref().map(|row| row.opt_text(0)).transpose()?.flatten();
                     let stored_source = stored.as_ref().map(|row| row.opt_text(1)).transpose()?.flatten();
                     if stored_provenance != author_provenance || stored_source != source_payload {
-                        return Err(crate::storage::DbError::Row(
+                        return Err(cairn_core_base::storage::DbError::Row(
                             "queued-message request id belongs to different source authority".into(),
                         ));
                     }
@@ -296,7 +297,7 @@ async fn record_operator_message(
                         || existing.content != content
                         || existing.delivery != delivery
                     {
-                        return Err(crate::storage::DbError::Row(
+                        return Err(cairn_core_base::storage::DbError::Row(
                             "queued-message request id was reused for different content"
                                 .to_string(),
                         ));
@@ -417,7 +418,7 @@ pub(crate) async fn insert_question_answer_conn(
         resolved_at: now * 1000,
     };
     let resolution = serde_json::to_string(&resolution)
-        .map_err(|error| crate::storage::DbError::Row(error.to_string()))?;
+        .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))?;
     conn.execute(
         "INSERT OR IGNORE INTO queued_messages
          (id, job_id, content, delivery, created_at, delivered_at, kind, resolution)
@@ -566,7 +567,7 @@ pub fn set_delivery(db: &LocalDb, id: &str, delivery: Delivery) -> Result<String
                     )
                     .await?;
                 let Some(row) = rows.next().await? else {
-                    return Err(crate::storage::DbError::Row(
+                    return Err(cairn_core_base::storage::DbError::Row(
                         "pending queued message not found".to_string(),
                     ));
                 };
@@ -835,10 +836,9 @@ async fn peek_waking_pending_count_for_job_async(
                     params![job_id.as_str()],
                 )
                 .await?;
-            let row = rows
-                .next()
-                .await?
-                .ok_or_else(|| crate::storage::DbError::Row("missing queued count".to_string()))?;
+            let row = rows.next().await?.ok_or_else(|| {
+                cairn_core_base::storage::DbError::Row("missing queued count".to_string())
+            })?;
             Ok(row.i64(0)? as usize)
         })
     })
@@ -851,7 +851,7 @@ mod tests {
     use super::*;
 
     async fn migrated_db() -> LocalDb {
-        let db = crate::storage::migrated_test_db("queued-messages.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("queued-messages.db").await;
         // Operator sends advance job-owned history through the queue insert trigger.
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);

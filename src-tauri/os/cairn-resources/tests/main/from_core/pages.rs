@@ -2,11 +2,11 @@
 
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::CapturingEmitter;
-use cairn_core::internal::storage::RowExt;
 use cairn_core::pages::read::envelope_or_error;
 use cairn_core::pages::testing::*;
 use cairn_core::pages::*;
+use cairn_core_base::services::testing::CapturingEmitter;
+use cairn_core_base::storage::RowExt;
 use headless::render;
 use headless::PageCallAnswerer;
 use headless::RenderLimits;
@@ -1186,7 +1186,7 @@ async fn a_page_origin_reaches_only_its_owners_rows_in_the_write_path() {
             page: WRITE_PAGE.to_string(),
             version: 1,
         },
-        owner_thread_id: cairn_core::threads::crud::list(&orch.db.local, "p")
+        owner_thread_id: cairn_core_base::threads::queries::list(&orch.db.local, "p")
             .await
             .unwrap()
             .into_iter()

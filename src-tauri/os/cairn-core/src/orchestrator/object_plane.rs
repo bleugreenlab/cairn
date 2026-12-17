@@ -28,33 +28,6 @@ const RETIRED_CREDENTIAL_CAP: usize = 256;
 /// counted into the next.
 const REFUSAL_REPORT_INTERVAL: Duration = Duration::from_secs(10);
 
-#[derive(Clone)]
-pub struct ValidatedObjectPack {
-    pub pack: Vec<u8>,
-    pub(crate) index: Vec<u8>,
-    pub(crate) framed: Vec<u8>,
-    pub(crate) content_hash: String,
-    pub pack_checksum: String,
-}
-
-pub fn validate_pack_bytes(pack: Vec<u8>) -> Result<ValidatedObjectPack, String> {
-    let validated = cairn_codec::transfer::validate_pack(
-        &pack,
-        cairn_codec::transfer::PackLimits::default(),
-        &std::env::temp_dir(),
-    )
-    .map_err(|error| format!("validate object pack: {error}"))?;
-    let index = validated.index.clone();
-    let framed = cairn_codec::transfer::frame_pack(&pack, &index);
-    Ok(ValidatedObjectPack {
-        content_hash: content_sha256(&framed),
-        pack_checksum: validated.manifest.pack_checksum,
-        pack,
-        index,
-        framed,
-    })
-}
-
 /// Beneath the runner's home: `spools/`, where each fetch's build spools its
 /// listing and candidate packs, and `packs/`, the fetch coalescer's cache of
 /// completed builds. Only `spools/` is swept by age; the coalescer owns
@@ -1167,31 +1140,8 @@ pub fn upload_staging_dir(config_dir: &Path) -> PathBuf {
     config_dir.join(UPLOAD_STAGING_DIR)
 }
 
-pub fn content_sha256(bytes: &[u8]) -> String {
-    hex_hash(hash_bytes(bytes))
-}
-
-/// [`content_sha256`] over bytes that arrive in pieces, so a body streamed to
-/// disk is hashed without ever being held whole.
-#[derive(Default)]
-pub struct ContentHasher(Sha256);
-
-impl ContentHasher {
-    pub fn update(&mut self, bytes: &[u8]) {
-        self.0.update(bytes);
-    }
-
-    pub fn finish(self) -> String {
-        hex_hash(self.0.finalize().into())
-    }
-}
-
 fn hash_bytes(bytes: &[u8]) -> [u8; 32] {
     Sha256::digest(bytes).into()
-}
-
-fn hex_hash(hash: [u8; 32]) -> String {
-    hash.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 fn unix_time_ms() -> u64 {
@@ -1211,12 +1161,8 @@ fn constant_time_eq(left: &[u8; 32], right: &[u8; 32]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_codec::transfer::content_sha256;
     use cairn_common::executor_protocol::{GitObjectFormat, RepositoryIdentity};
-
-    #[test]
-    fn canonical_validator_rejects_corrupt_pack_bytes() {
-        assert!(validate_pack_bytes(b"not a git pack".to_vec()).is_err());
-    }
 
     fn coordinate(generation: u64) -> ObjectTransferCoordinate {
         ObjectTransferCoordinate {
@@ -1580,7 +1526,8 @@ mod tests {
     fn orphaned_upload_staging_is_reclaimed_at_startup() {
         let config = tempfile::tempdir().unwrap();
         let staging = upload_staging_dir(config.path());
-        let uploads = crate::node_scratch::store::store_root(config.path()).join(".uploads");
+        let uploads =
+            cairn_core_base::node_scratch::store::store_root(config.path()).join(".uploads");
         std::fs::create_dir_all(&staging).unwrap();
         std::fs::create_dir_all(&uploads).unwrap();
         let long_ago = std::time::SystemTime::now()

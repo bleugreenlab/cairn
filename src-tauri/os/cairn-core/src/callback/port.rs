@@ -55,7 +55,7 @@ pub trait CallbackPort: Send + Sync {
 
     fn ensure_discord_thread_surface<'a>(
         &'a self,
-        db: &'a crate::storage::LocalDb,
+        db: &'a cairn_core_base::storage::LocalDb,
         guild_id: u64,
         project_id: &'a str,
         thread_name: &'a str,

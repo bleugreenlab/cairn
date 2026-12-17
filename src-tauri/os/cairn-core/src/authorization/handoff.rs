@@ -7,9 +7,9 @@ use crate::runs::host_wait_successor::{
     continue_into_host_wait_successor, ensure_host_wait_successor_conn, ensure_successor_turn,
     run_turn_context, HostWaitAnswer, HostWaitKind, HostWaitSuccessor, SuccessorTurnUpdate,
 };
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
 use cairn_common::identity::{AppearanceTransport, PrincipalRef};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// What the runner observed that closed a fence wait's handoff: the executor

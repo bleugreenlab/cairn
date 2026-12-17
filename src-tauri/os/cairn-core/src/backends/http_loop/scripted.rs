@@ -25,7 +25,7 @@ use crate::backends::{AgentPermissions, SessionConfig, SessionStart};
 use crate::models::Fence;
 use crate::orchestrator::models::ModelRuntime;
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_models::interface::complete::{
     Complete, CompletionCall, CompletionError, CompletionReply,
 };
@@ -78,10 +78,10 @@ impl Complete for ScriptedComplete {
 pub(in crate::backends) async fn orchestrator(
     complete: Arc<dyn Complete>,
 ) -> (Orchestrator, tempfile::TempDir) {
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::SearchIndex;
 
     let db_dir = tempfile::tempdir().unwrap();
     let db = LocalDb::open_migrated_for_test(db_dir.path().join("scripted.db"))

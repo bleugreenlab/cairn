@@ -1,13 +1,13 @@
 //! Plan library edits without reading or writing the project checkout.
 mod definitions;
 use cairn_config::library::{LibraryKind, LibraryKindLayout};
-use cairn_core::internal::callback::run_context;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::{
     ResourceFileMutation, ResourceFilePlan, ResourceMutationFailure,
 };
 use cairn_core::internal::runs::branch;
+use cairn_core_base::run_context;
 use cairn_uri::CairnResource;
 use std::collections::BTreeMap;
 
@@ -766,13 +766,11 @@ mod tests {
     #[tokio::test]
     async fn workspace_library_plan_is_ordered_branchless_and_preview_only() {
         use cairn_common::identity::PrincipalRef;
-        use cairn_core::config::project_config_store::ProjectConfigStore;
-        use cairn_core::internal::{
-            db::DbState,
-            orchestrator::OrchestratorBuilder,
-            services::{testing::TestServicesBuilder, RealClock},
-            storage::{LocalDb, SearchIndex},
-        };
+        use cairn_core::internal::orchestrator::OrchestratorBuilder;
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::project_config_store::ProjectConfigStore;
+        use cairn_core_base::services::{testing::TestServicesBuilder, RealClock};
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
         let temp = tempfile::tempdir().unwrap();
         let home = temp.path().join("home");
@@ -789,7 +787,7 @@ mod tests {
                 .await
                 .unwrap(),
         );
-        let project = cairn_core::projects::crud::create_db(
+        let project = cairn_core_base::projects::crud::create_db(
             &db,
             &RealClock,
             &cairn_core::models::CreateProject {

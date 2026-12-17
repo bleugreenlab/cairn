@@ -55,7 +55,7 @@ use crate::embeddings::turns::{
 };
 use crate::models::{Excerpt, SearchContentType, SearchFilters, SearchResult};
 use crate::resource_support::paging::ReadLimits;
-use crate::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex, SearchIndexHit};
 use cairn_db::sql::IN_LIST_CHUNK;
 use cairn_db::turso::{Row, Value};
 use cairn_uri::{
@@ -307,7 +307,7 @@ fn task_segment(nav: Option<&JobNav>) -> Option<&str> {
 ///
 /// `limits` reads `filters.limit` as [`search_content`] does.
 pub async fn search_content_across(
-    dbs: &crate::db::DbState,
+    dbs: &cairn_core_base::db::DbState,
     query: &str,
     filters: Option<SearchFilters>,
     limits: ReadLimits,
@@ -320,7 +320,7 @@ pub async fn search_content_across(
     );
     let db = &dbs.local;
     let result: Result<Vec<SearchResult>, String> = async {
-        let mut projects = crate::navigation::project_authority(db)
+        let mut projects = cairn_core_base::navigation::project_authority(db)
             .await
             .map_err(|e| e.to_string())?;
         projects.push(String::new());
@@ -1283,7 +1283,7 @@ async fn load_archived_event_locations(
     db: &LocalDb,
     hits: &[&(String, Option<String>)],
 ) -> Result<HashMap<String, EventLocation>, String> {
-    use crate::storage::events::history::{archived_run_sql, HistoryReader};
+    use cairn_core_base::storage::events::history::{archived_run_sql, HistoryReader};
 
     let job_ids = unique(hits.iter().map(|(_, job)| job.as_ref()));
     let archived = archived_run_sql(db, "run.id");
@@ -1418,7 +1418,7 @@ pub(crate) async fn asking_turn_keys(
         return Vec::new();
     }
     let Ok((ctx, run_db)) =
-        crate::callback::run_context::lookup_run_routed(&orch.db, request).await
+        cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await
     else {
         return Vec::new();
     };
@@ -1469,11 +1469,11 @@ async fn asking_turn_events(db: &LocalDb, turn_id: &str) -> Result<Vec<String>, 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use tempfile::tempdir;
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("cairn-search-content-turso.db").await
+        cairn_core_base::storage::migrated_test_db("cairn-search-content-turso.db").await
     }
 
     fn node_nav(segment: &str, exec_seq: i32) -> JobNav {

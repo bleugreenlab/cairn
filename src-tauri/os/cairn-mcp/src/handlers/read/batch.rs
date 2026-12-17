@@ -230,12 +230,8 @@ pub async fn compose_read(
     // store and record its durable URI on the block, so the composed text carries
     // a reference the transcript keeps and the frontend can resolve. Runs after
     // affordance collapse, which leaves every segment's body and images intact.
-    cairn_core::internal::durable_content::images::promote_read_images(
-        orch,
-        request,
-        &mut segments,
-    )
-    .await;
+    cairn_core_base::durable_content::images::promote_read_images(&orch.db, request, &mut segments)
+        .await;
 
     let meter = request
         .run_id
@@ -698,7 +694,7 @@ fn is_missing_path(segment: &ReadSegment) -> bool {
     segment.meta.kind == SegmentKind::Error
         && segment
             .body
-            .contains(cairn_core::internal::git::file_targets::MISSING_PATH)
+            .contains(cairn_core_base::git::file_targets::MISSING_PATH)
 }
 
 /// The refusal of a bare target whose path is not in the project: the path
@@ -773,7 +769,7 @@ fn unique_suffix_resolution(
     if segment.meta.kind != SegmentKind::Error {
         return None;
     }
-    let marker = cairn_core::internal::git::file_targets::UNIQUE_SUFFIX_LINE;
+    let marker = cairn_core_base::git::file_targets::UNIQUE_SUFFIX_LINE;
     let at = segment.body.find(marker)?;
     let path = segment.body[at + marker.len()..].lines().next()?.trim();
     if path.is_empty() {
@@ -1012,14 +1008,10 @@ async fn read_caller(
     if !judged || request.run_id.is_none() {
         return Default::default();
     }
-    match cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await
-    {
+    match cairn_core_base::run_context::authenticated_agent(&orch.db, request).await {
         Ok(agent) => cairn_common::read::ReadCaller {
             is_agent: true,
-            acting_thread: cairn_core::internal::callback::run_context::acting_thread_id(
-                &orch.db, &agent,
-            )
-            .await,
+            acting_thread: cairn_core_base::run_context::acting_thread_id(&orch.db, &agent).await,
         },
         Err(_) => Default::default(),
     }
@@ -1609,10 +1601,10 @@ pub mod testing {
     /// An orchestrator whose config directory, where project stores live, is
     /// `config_dir`.
     pub async fn orch_in(config_dir: std::path::PathBuf) -> Orchestrator {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
 
         let local =
@@ -1998,10 +1990,10 @@ mod tests {
     }
     #[tokio::test]
     async fn read_batch_composes_real_file_targets() {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
 
         let worktree = tempfile::tempdir().unwrap();
@@ -2539,7 +2531,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     #[serial_test::serial(jj)]
     async fn a_bare_project_path_reads_as_its_file_target() {
-        use cairn_core::internal::jj::tests::{git, init_project, jj_bin};
+        use cairn_core_base::jj::tests::{git, init_project, jj_bin};
         let Some(bin) = jj_bin() else {
             return;
         };
@@ -2564,8 +2556,8 @@ mod tests {
         std::fs::write(repo.join("docs/guide.md"), "the other revision\n").unwrap();
         git(repo, &["commit", "-q", "-am", "other"]);
         git(repo, &["checkout", "-q", "main"]);
-        let jj = cairn_core::internal::jj::environment_with_binary(bin, home.path());
-        cairn_core::internal::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+        let jj = cairn_core_base::jj::environment_with_binary(bin, home.path());
+        cairn_core_base::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
 
         let orch = orch_in(home.path().to_path_buf()).await;
         seed_home_run_at(&orch, &repo.display().to_string()).await;
@@ -2684,15 +2676,15 @@ mod tests {
     }
     #[tokio::test]
     async fn live_terminal_ring_gap_and_transcript_views() {
-        use cairn_core::execution_outputs::announce_in_terminal;
-        use cairn_core::execution_outputs::{self, ExpiryBasis, NewCapture, TerminalLog};
-        use cairn_core::internal::services::testing::transcript_session_for_test;
+        use cairn_core_base::execution_outputs::announce_in_terminal;
+        use cairn_core_base::execution_outputs::{self, ExpiryBasis, NewCapture, TerminalLog};
+        use cairn_core_base::services::testing::transcript_session_for_test;
 
         const URI: &str = "cairn://p/rb/terminal/ci";
         const HEAD: &str = "first-line\nsecond-line\nthird-line\nfourth-line\nfifth-line";
         let orch = seeded_orch().await;
         seed_project_terminal(&orch).await;
-        transcript_session_for_test(&orch, "sess-rb");
+        transcript_session_for_test(&orch.pty_state, "sess-rb");
         let id = execution_outputs::attach(
             &orch.db.local,
             "term-rb",
@@ -2719,15 +2711,24 @@ mod tests {
             .lock()
             .unwrap() = Some(TerminalLog::open(&id));
 
-        assert!(announce_in_terminal(&orch, "sess-rb", &format!("{HEAD}\n")));
+        assert!(announce_in_terminal(
+            &orch.pty_state,
+            &*orch.services.emitter,
+            "sess-rb",
+            &format!("{HEAD}\n")
+        ));
         let small = read_batch_text(&orch, serde_json::json!([URI])).await;
         assert!(small.contains(&format!("]\n\n{HEAD}")), "{small}");
         assert!(!small.contains("not in the live buffer"), "{small}");
 
         let burst = "later-line\n".repeat(7_000);
-        assert!(announce_in_terminal(&orch, "sess-rb", &burst));
-        let dropped =
-            HEAD.len() + 1 + burst.len() - cairn_core::internal::services::MAX_BUFFER_SIZE;
+        assert!(announce_in_terminal(
+            &orch.pty_state,
+            &*orch.services.emitter,
+            "sess-rb",
+            &burst
+        ));
+        let dropped = HEAD.len() + 1 + burst.len() - cairn_core_base::services::MAX_BUFFER_SIZE;
         for target in [URI.to_string(), format!("{URI}?new=true")] {
             let result = read_batch_text(&orch, serde_json::json!([target])).await;
             let banner = result
@@ -2858,10 +2859,10 @@ omega-24')",
         assert!(text.contains("ready"), "{text}");
     }
     async fn orch_with_config(config: &std::path::Path) -> Orchestrator {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
 
         let local =

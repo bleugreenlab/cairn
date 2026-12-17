@@ -154,7 +154,7 @@ async fn notice_mutation_attributes_operator_and_thread_and_rejects_unverified()
             "SELECT author FROM resource_notices ORDER BY author",
             (),
             |row| {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.text(0)
             },
         )

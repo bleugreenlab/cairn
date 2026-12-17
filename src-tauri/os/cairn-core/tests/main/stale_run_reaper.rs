@@ -22,7 +22,7 @@ use cairn_core::internal::runs::reap::{
     read_pending_launch_claims, reap_stale_runs, reap_stale_runs_for_job,
     reap_stale_runs_for_job_reading_claims, STALE_RUN_EXIT_REASON,
 };
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use cairn_models::session::claude::ClaudeControl;
 
@@ -391,7 +391,7 @@ async fn a_call_that_registers_between_the_reapers_checks_is_left_alone() {
     let settled = reap_stale_runs_for_job_reading_claims(&orch, &db, "job-1", |orch| {
         // The promoter finishes the start while the reaper is between looks.
         register_process(orch, "run-call");
-        cairn_core::internal::storage::run_db_blocking({
+        cairn_core_base::storage::run_db_blocking({
             let db = orch.db.local.clone();
             move || async move {
                 db.execute(

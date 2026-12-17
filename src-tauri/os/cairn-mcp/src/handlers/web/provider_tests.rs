@@ -4,10 +4,10 @@
 //! cairn-core's tests cannot reach the callback surface.
 
 use cairn_core::config::secrets::mock_keychain;
-use cairn_core::internal::services::RealFileSystem;
-use cairn_core::internal::services::RealGitClient;
 use cairn_core::web_providers::testing::*;
 use cairn_core::web_providers::*;
+use cairn_core_base::services::RealFileSystem;
+use cairn_core_base::services::RealGitClient;
 use cairn_packs::provider::{CredentialKind, Slot};
 use std::path::PathBuf;
 use tempfile::TempDir;

@@ -41,8 +41,8 @@ async fn project(orch: &Orchestrator, project: &str) -> Result<(String, String),
             (project.to_string(),),
             |row| {
                 Ok((
-                    cairn_core::internal::storage::RowExt::text(row, 0)?,
-                    cairn_core::internal::storage::RowExt::text(row, 1)?,
+                    cairn_core_base::storage::RowExt::text(row, 0)?,
+                    cairn_core_base::storage::RowExt::text(row, 1)?,
                 ))
             },
         )
@@ -497,7 +497,7 @@ mod tests {
     use cairn_core::routes::fixture::orchestrator;
     use serde_json::json;
 
-    async fn endpoint(db: &cairn_core::internal::storage::LocalDb, name: &str, granted: bool) {
+    async fn endpoint(db: &cairn_core_base::storage::LocalDb, name: &str, granted: bool) {
         ingress::upsert_endpoint(
             db,
             &EndpointRecord {

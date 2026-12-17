@@ -15,8 +15,8 @@ use cairn_core::internal::execution::jobs::{continue_job_or_enqueue, resume_job_
 use cairn_core::internal::orchestrator::attention_push::{
     has_pending_waking_live, list_pending, push, Boundary, Wake,
 };
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::messages::queued::{enqueue_idempotent, DeliveryUrgency};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 async fn seed_thread_session(db: &LocalDb, status: &str) {

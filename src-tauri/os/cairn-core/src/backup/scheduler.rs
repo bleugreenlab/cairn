@@ -61,7 +61,7 @@ pub(crate) fn next_due_ms(
 /// The passes that settle a subject's schedule: its newest committed or
 /// skipped pass, and the failures since.
 pub(crate) async fn schedule_state(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     stream: BackupStream,
     subject: &str,
 ) -> Result<(Option<BackupRun>, u32, Option<BackupRun>), String> {

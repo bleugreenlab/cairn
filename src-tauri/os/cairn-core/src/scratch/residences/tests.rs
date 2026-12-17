@@ -3,8 +3,8 @@ use std::sync::Arc;
 use super::*;
 use crate::agent_process::process::RunHandle;
 use crate::node_scratch::owner::{self as scratch_owner, Replica, ScratchOwner};
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::SearchIndex;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::SearchIndex;
 
 const HOUR_MS: u64 = 60 * 60 * 1_000;
 const DAY_MS: u64 = 24 * HOUR_MS;

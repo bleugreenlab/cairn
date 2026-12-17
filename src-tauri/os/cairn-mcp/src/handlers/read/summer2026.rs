@@ -20,7 +20,7 @@
 //! The fair-share estimate of the same era lives with the composer, in
 //! `storage::render`. Delete this module with `ReadComposition::Summer2026`.
 //!
-//! [`ReadComposition::Summer2026`]: cairn_core::internal::storage::render::ReadComposition::Summer2026
+//! [`ReadComposition::Summer2026`]: cairn_core_base::storage::render::ReadComposition::Summer2026
 
 use std::collections::HashSet;
 use std::sync::LazyLock;

@@ -2,7 +2,7 @@
 
 use std::{collections::HashSet, path::Path, time::Duration};
 
-use crate::storage::{DbError, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::storage::TrackedConnection;
 
 use super::review_rounds::VERDICT_TYPE;
@@ -303,7 +303,7 @@ async fn round_review_conn(
     };
     let (job_id, stopped) = (row.text(0)?, row.i64(1)? != 0);
     drop(rows);
-    let reviewer_node = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id)
+    let reviewer_node = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id)
         .await?
         .unwrap_or_else(|| node.name.clone());
     Ok(Some((reviewer_node, stopped)))
@@ -419,7 +419,7 @@ pub async fn require_approval(
                     "Review node {job_id} does not declare the stored verdict output"
                 )));
             }
-            let reviewer_node = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id)
+            let reviewer_node = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id)
                 .await?
                 .ok_or_else(|| DbError::internal(format!("Review node {job_id} has no URI")))?;
             let verdict_uri = crate::embeddings::resources::artifact_embed_uri_at(
@@ -489,7 +489,7 @@ mod tests {
 
     #[tokio::test]
     async fn approval_requires_the_latest_verdict_and_proof_for_each_replay() {
-        let db = crate::storage::migrated_test_db("review-approval.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("review-approval.db").await;
         let recipe = crate::models::RecipeFile::from_yaml(include_str!(
             "../../../../packs/core/recipes/build.yaml"
         ))

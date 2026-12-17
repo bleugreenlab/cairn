@@ -46,7 +46,7 @@ use cairn_core::approvals_client::{
 use cairn_core::execution::checks_status::{
     lane_existence, LaneExistence, NodeCheckState, NodeCheckStatus, WaveCadence,
 };
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 use super::merge::{journal_merge_attempt_event, JournalEntry, MergeAttemptJournal};
 
@@ -1509,7 +1509,7 @@ pub(super) async fn unsettled_attempts(db: &LocalDb) -> Result<Vec<UnsettledAtte
     let rows = db
         .read(|conn| {
             Box::pin(async move {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 let mut rows = conn
                     .query(
                         r#"SELECT e.attempt_id, e.project_id, e.merge_request_id, e.job_id,
@@ -1638,7 +1638,7 @@ async fn attempt_details(
         .read(move |conn| {
             let attempt = attempt.clone();
             Box::pin(async move {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 let mut rows = conn
                     .query(
                         "SELECT state, detail FROM merge_attempt_events

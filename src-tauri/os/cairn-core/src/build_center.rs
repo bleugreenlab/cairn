@@ -11,7 +11,7 @@
 //! while that rebuild is acting; a settled rebuild's log is evidence for the
 //! ledger record, not a live view.
 
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 use cairn_db::storage::rebuilds::{RebuildRecord, RebuildStall};
 use serde::Serialize;
 use std::path::{Path, PathBuf};

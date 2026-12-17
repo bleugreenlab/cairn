@@ -11,7 +11,7 @@ use crate::backends::{
 };
 use crate::models::{Model, Preset, PresetOptionValue};
 use crate::orchestrator::Orchestrator;
-use crate::storage::NewResponseInvocation;
+use cairn_core_base::storage::NewResponseInvocation;
 use cairn_models::types::catalog::VerbKind;
 
 #[derive(Debug, Clone)]
@@ -878,7 +878,7 @@ async fn record_attempt(
     let now = chrono::Utc::now().timestamp_millis();
     match attempt.result {
         Ok(outcome) => {
-            let record = crate::storage::insert_response_invocation(
+            let record = cairn_core_base::storage::insert_response_invocation(
                 &orch.db.local,
                 NewResponseInvocation {
                     response_id: response_id.to_string(),
@@ -923,7 +923,7 @@ async fn record_attempt(
             })
         }
         Err(AttemptFailure { error, account_id }) => {
-            let journaled = crate::storage::insert_response_invocation(
+            let journaled = cairn_core_base::storage::insert_response_invocation(
                 &orch.db.local,
                 NewResponseInvocation {
                     response_id: response_id.to_string(),
@@ -1629,11 +1629,11 @@ impl ResponseDefinition {
             }
         }
         let mut rendered = String::new();
-        for token in crate::text_template::tokens(&self.template) {
+        for token in cairn_core_base::text_template::tokens(&self.template) {
             match token {
-                crate::text_template::Token::Literal(text) => rendered.push_str(text),
-                crate::text_template::Token::Placeholder { name, source } => {
-                    if crate::text_template::is_response_name(name) {
+                cairn_core_base::text_template::Token::Literal(text) => rendered.push_str(text),
+                cairn_core_base::text_template::Token::Placeholder { name, source } => {
+                    if cairn_core_base::text_template::is_response_name(name) {
                         rendered.push_str(values.get(name).map(String::as_str).unwrap_or_default());
                     } else {
                         rendered.push_str(source);
@@ -1704,11 +1704,11 @@ fn example_output_text(output: &Value, schema: Option<&Value>) -> Result<String,
 }
 
 fn template_variables(template: &str) -> Vec<String> {
-    crate::text_template::tokens(template)
+    cairn_core_base::text_template::tokens(template)
         .into_iter()
         .filter_map(|token| match token {
-            crate::text_template::Token::Placeholder { name, .. }
-                if crate::text_template::is_response_name(name) =>
+            cairn_core_base::text_template::Token::Placeholder { name, .. }
+                if cairn_core_base::text_template::is_response_name(name) =>
             {
                 Some(name.to_owned())
             }
@@ -1753,9 +1753,9 @@ pub mod test_completion {
 mod tests {
     use super::*;
     use crate::backends::CompletionOutcome;
-    use crate::db::DbState;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -1843,7 +1843,7 @@ mod tests {
         // catalog seeded below (a failed Codex discovery marks the entry
         // errored, hiding its models) and fetch real provider listings.
         let mut store = orch.get_credential_store().unwrap_or_else(|| {
-            crate::identity::local::credential_store_from_git_config(&orch.config_dir)
+            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir)
         });
         store.add_account(
             crate::credentials::ApiProvider::OpenAI,
@@ -1909,7 +1909,7 @@ mod tests {
             }
             other => panic!("expected selection's refusal, got {other:?}"),
         }
-        let journal = crate::storage::list_response_invocations(
+        let journal = cairn_core_base::storage::list_response_invocations(
             &orch.db.local,
             "workspace",
             "image-pinned",
@@ -2097,7 +2097,7 @@ mod tests {
             }))
         );
 
-        assert!(crate::storage::list_response_invocations(
+        assert!(cairn_core_base::storage::list_response_invocations(
             &orch.db.local,
             "workspace",
             "draft",
@@ -2106,12 +2106,15 @@ mod tests {
         .await
         .unwrap()
         .is_empty());
-        assert!(
-            crate::storage::list_route_firings(&orch.db.local, "workspace", "draft", 10,)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(cairn_core_base::storage::list_route_firings(
+            &orch.db.local,
+            "workspace",
+            "draft",
+            10,
+        )
+        .await
+        .unwrap()
+        .is_empty());
     }
 
     fn pinned(timeout_secs: u64) -> ResponseDefinition {
@@ -2296,7 +2299,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(lines_for("tail-detached").len(), 1, "exactly one line");
-        let journal = crate::storage::list_response_invocations(
+        let journal = cairn_core_base::storage::list_response_invocations(
             &orch.db.local,
             "workspace",
             "tail-detached",
@@ -2434,10 +2437,14 @@ mod tests {
         let journaled = |id: &'static str| {
             let orch = orch.clone();
             async move {
-                let mut rows =
-                    crate::storage::list_response_invocations(&orch.db.local, "workspace", id, 10)
-                        .await
-                        .unwrap();
+                let mut rows = cairn_core_base::storage::list_response_invocations(
+                    &orch.db.local,
+                    "workspace",
+                    id,
+                    10,
+                )
+                .await
+                .unwrap();
                 assert_eq!(rows.len(), 1, "{id}");
                 rows.remove(0)
             }

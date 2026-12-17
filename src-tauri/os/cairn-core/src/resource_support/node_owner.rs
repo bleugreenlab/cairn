@@ -1,6 +1,6 @@
 //! Resolving a node or task coordinate to the job that owns it.
 
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// What to say when a node coordinate resolves to no job, in the terms of
 /// whoever owns it.
@@ -45,7 +45,7 @@ pub async fn resolve_node_or_task_job_id_for_read(
     node_name: &str,
     task_name: Option<&str>,
 ) -> Result<String, String> {
-    crate::jobs::queries::job_id_for_node_coordinate(
+    cairn_core_base::jobs::queries::job_id_for_node_coordinate(
         db,
         project_key,
         number,

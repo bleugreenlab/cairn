@@ -108,9 +108,7 @@ pub mod mac_key_enrollment;
 pub mod mac_key_notices;
 pub mod mac_key_verification;
 pub mod mcp_oauth;
-pub mod prose_scrub;
 pub mod remediation;
-pub mod sanitize;
 pub mod secret_store;
 pub mod secret_store_escrow;
 pub mod security_key_acts;
@@ -133,6 +131,7 @@ pub use crossing::{
 };
 // `registry` itself — both the module and the accessor function — already
 // arrives with the re-export above.
+pub use cairn_common::security::sanitize::{RedactionPolicy, SanitizeMode, Sanitizer};
 pub use lease::{
     leases, CredentialLease, LeaseAudience, LeaseBook, LeaseDenied, LeaseId, LeaseRecord,
     LeaseTerms, Presented,
@@ -142,7 +141,6 @@ pub use registry::{
     SecretRegistry,
 };
 pub use remediation::{Disclosure, Response as DisclosureResponse, SinkKind};
-pub use sanitize::{redaction_policy, RedactionPolicy, SanitizeMode, Sanitizer};
 pub use secret::{BrokeredSecret, MatchRule, SecretCategory, SecretId, SecretMaterial};
 pub use stream::StreamingScrubber;
 

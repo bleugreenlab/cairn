@@ -27,9 +27,9 @@ use cairn_common::wire_vocabulary::Measurement;
 
 use super::tests::targeted_request;
 use super::*;
-use crate::db::DbState;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::{LocalDb, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 
 const GIB: u64 = 1 << 30;
 /// How long each loop is watched.

@@ -360,7 +360,7 @@ pub async fn channel_reader(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err(RUN_LESS_REFUSAL.to_string());
     }
-    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a live thread or issue node reaches channel conversations, and this request's run could not be authenticated: {error}")
@@ -574,7 +574,7 @@ async fn last_read_headlines_ms(orch: &Orchestrator) -> Option<i64> {
             "SELECT MAX(seen_at) FROM headline_read_cursors WHERE reader = ?1",
             cairn_db::turso::params![cairn_core::threads::headlines::OPERATOR_READER],
             |row| {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.opt_i64(0)
             },
         )
@@ -827,7 +827,7 @@ async fn project_keys(orch: &Orchestrator) -> Result<Vec<String>, String> {
     for db in orch.db.all_dbs().await {
         keys.extend(
             db.query_all("SELECT key FROM projects", (), |row| {
-                use cairn_core::internal::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.text(0)
             })
             .await
@@ -1268,7 +1268,7 @@ fn inbound_rejection(reason: &str, default_project: Option<&str>) -> String {
 /// The typed address an ambient message opened with, as a reader knows it:
 /// a Discord channel mention `<#id>` becomes `#name` through its binding.
 async fn render_addressed_by(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     conversation: &str,
     addressed_by: &str,
 ) -> String {
@@ -1314,7 +1314,7 @@ async fn render_addressed_by(
 /// `cairn://operator` URI, anything else by its `out` id, with when it was
 /// sent. `None` when the row is no longer in the ledger.
 async fn outbound_reference(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     outbound: &str,
 ) -> (String, Option<String>) {
     let record = ledger::get_by_id(db, outbound).await.ok().flatten();
@@ -1332,7 +1332,7 @@ async fn outbound_reference(
 
 /// Why an inbound reached `target`, from its `addressed_by` token.
 async fn inbound_reason(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     provider: ConversationProvider,
     conversation: &str,
     target: &str,
@@ -1814,8 +1814,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ancient_failure_the_provider_has_sent_past_reads_ready() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("channels-ancient-failure.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("channels-ancient-failure.db").await;
         let outbound =
             |id: &'static str, binding_ref: &'static str, created_at| ledger::NewOutbound {
                 id,
@@ -1912,8 +1911,8 @@ mod tests {
     #[tokio::test]
     async fn the_operator_grant_moves_agent_text_and_refuses_what_cannot_deliver() {
         use cairn_core::channels::bindings::BindingKind;
-        let db = cairn_core::internal::storage::migrated_test_db("channels-operator-agent-text.db")
-            .await;
+        let db =
+            cairn_core_base::storage::migrated_test_db("channels-operator-agent-text.db").await;
         assert!(ledger::bind_target(
             &db,
             "discord",
@@ -1964,7 +1963,7 @@ mod tests {
     #[tokio::test]
     async fn ambient_conversations_are_marked_sendable_and_fixed() {
         use cairn_core::channels::bindings::BindingKind;
-        let db = cairn_core::internal::storage::migrated_test_db("channels-ambient-row.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("channels-ambient-row.db").await;
         assert!(ledger::bind_target(
             &db,
             "discord",
@@ -2089,10 +2088,10 @@ mod tests {
     /// A project `prj` with a `channels` thread, Discord enabled, its ambient
     /// channel `discord:1/9`, and `#channels` at `discord:1/2`.
     async fn conversation_orchestrator() -> Orchestrator {
-        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
         let local =
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("t.db"))
@@ -2231,8 +2230,7 @@ mod tests {
     /// id; one provider's conversation never shows the other's rows.
     #[tokio::test]
     async fn a_colliding_bare_alias_stays_within_its_provider() {
-        let db =
-            cairn_core::internal::storage::migrated_test_db("channels-alias-collision.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("channels-alias-collision.db").await;
         for (id, channel) in [("o-imessage", "imessage"), ("o-telegram", "telegram")] {
             assert!(ledger::insert_intent(
                 &db,
@@ -2285,7 +2283,7 @@ mod tests {
     }
 
     async fn inbound(
-        db: &cairn_core::internal::storage::LocalDb,
+        db: &cairn_core_base::storage::LocalDb,
         id: &str,
         text: &str,
         target: &str,

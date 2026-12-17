@@ -9,12 +9,12 @@
 //! not at all and no checkout commit is involved. Each item then reports its own
 //! share of that one store commit.
 
-use cairn_core::config::project_config_store::ProjectConfigStore;
 use cairn_core::internal::callback::types::{ChangeItem, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::{
     ResourceAppliedChange, ResourceMutationFailure, ResourceMutationResult, ResourceStorePlan,
 };
+use cairn_core_base::project_config_store::ProjectConfigStore;
 
 const DEFAULT_MESSAGE: &str = "Edit project library definitions";
 
@@ -229,8 +229,8 @@ fn report(
 
 #[cfg(test)]
 mod tests {
-    use cairn_core::config::project_config_store::StoreEffect;
     use cairn_core::internal::resource_support::values::{ResourceFileMutation, ResourceStorePlan};
+    use cairn_core_base::project_config_store::StoreEffect;
 
     fn plan(sha: &str, meta: &str) -> ResourceStorePlan {
         let write = |path: &str, bytes: &str| ResourceFileMutation {

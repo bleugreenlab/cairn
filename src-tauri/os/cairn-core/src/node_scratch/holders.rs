@@ -13,7 +13,7 @@ use cairn_common::executor_protocol::{ResidencyHolder, ScratchSyncEstimate};
 
 use super::owner;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// How far below the node its tasks may nest.
 const MAX_TASK_DEPTH: usize = 16;
@@ -46,7 +46,7 @@ pub async fn sharing_jobs(db: &LocalDb, owner_job_id: &str) -> Vec<String> {
             for child in children {
                 // Only a task shares its parent's scratch; anything else under a
                 // job is a node of its own.
-                let is_task = crate::jobs::queries::home_uri_for_job(db, &child)
+                let is_task = cairn_core_base::jobs::queries::home_uri_for_job(db, &child)
                     .await
                     .ok()
                     .flatten()

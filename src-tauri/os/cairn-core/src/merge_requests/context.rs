@@ -2,7 +2,7 @@
 //! queries that resolve a producing job to its `merge_requests` row.
 
 use crate::models::{ExecutionSnapshot, RecipeNodeType};
-use crate::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 pub use crate::merge_requests::resolution::PrNodeResolution;

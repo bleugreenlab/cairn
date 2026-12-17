@@ -10,7 +10,7 @@ use cairn_inference::DeploymentId;
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core::internal::storage::migrated_test_db("inference-run-cancel").await,
+        cairn_core_base::storage::migrated_test_db("inference-run-cancel").await,
     );
     let db = &orch.db.local;
     let request_for = |run: i64, pool: &'static str| async move {

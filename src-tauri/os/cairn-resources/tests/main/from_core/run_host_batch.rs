@@ -466,11 +466,9 @@ async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
     let control = BatchControl::new(false);
     control.set_owner(detached::BatchOwner {
         job_id: job.clone(),
-        home: cairn_core::internal::callback::run_context::lookup_home_uri_routed(
-            &orch.db, &request,
-        )
-        .await
-        .ok(),
+        home: cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, &request)
+            .await
+            .ok(),
     });
     let deadlines = CallDeadlines::new(
         tokio::time::Instant::now(),

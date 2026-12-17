@@ -31,7 +31,7 @@ use rand::RngCore;
 use crate::github::credentials;
 use crate::ingress::{channel, custody, endpoints, EndpointRecord};
 use crate::orchestrator::Orchestrator;
-use crate::services::HttpClient;
+use cairn_core_base::services::HttpClient;
 
 /// The api's ceiling. GitHub does not retry a delivery refused with a 429.
 const RATE_PER_MIN: i64 = 600;
@@ -300,7 +300,7 @@ pub async fn maintain(orch: Orchestrator, relay_url: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::services::{testing::MockHttpClient, HttpMethod, HttpResponse};
+    use cairn_core_base::services::{testing::MockHttpClient, HttpMethod, HttpResponse};
     use serde_json::{json, Value};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
@@ -441,7 +441,11 @@ mod tests {
         url
     }
 
-    async fn connect_app(db: &crate::storage::LocalDb, app_id: i64, secret: Option<&str>) {
+    async fn connect_app(
+        db: &cairn_core_base::storage::LocalDb,
+        app_id: i64,
+        secret: Option<&str>,
+    ) {
         credentials::update_github_credentials(db, |creds| {
             creds.app_id = Some(app_id);
             creds.app_slug = Some("cairn-app".into());
@@ -454,7 +458,7 @@ mod tests {
 
     struct World {
         orch: Orchestrator,
-        db: Arc<crate::storage::LocalDb>,
+        db: Arc<cairn_core_base::storage::LocalDb>,
         relay: Shared,
         relay_url: String,
     }

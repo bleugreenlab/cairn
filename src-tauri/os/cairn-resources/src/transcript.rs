@@ -13,10 +13,10 @@ use cairn_models::continuation::{
 };
 use serde::Serialize;
 
-use cairn_core::internal::storage::events::history::{
+use cairn_core_base::storage::events::history::{
     gather_hot_page, EventFilter, HistoryReader, HistoryRow, HotPage, HotRow,
 };
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 /// A loaded transcript event with the turn and timestamp coordinates the digest
 /// renderer groups by. The verbose `raw`/`turn` formatters consume the legacy
@@ -37,7 +37,7 @@ pub(super) struct EventRow {
 /// UI projection: user and assistant prose remain intact, while tool events
 /// retain the target and outcome that made the turn meaningful.
 pub(crate) async fn era_source_digest(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     start_block: i64,
     end_block: i64,
@@ -176,7 +176,7 @@ pub(super) fn format_raw_transcript(events: &[EventRow], format: RawTranscriptFo
 ///   `sequence` is unreliable on cold resume
 ///
 /// The caller must not hold a connection of its own across this call. It reads
-/// in pages of [`cairn_core::internal::storage::RECONSTRUCT_BATCH_ROWS`], each in its own
+/// in pages of [`cairn_core_base::storage::RECONSTRUCT_BATCH_ROWS`], each in its own
 /// short pooled read and reconstructed before the next is fetched, so no
 /// transaction stays open across a whole job's history. A digest preview of a
 /// long session used to hold one for up to fifteen minutes, which blocked the
@@ -189,9 +189,9 @@ pub(super) fn format_raw_transcript(events: &[EventRow], format: RawTranscriptFo
 /// would rotate a session onto it: a truncated digest is worse than none. A
 /// row that reads but does not parse is still skipped, as it always was.
 pub(super) async fn load_job_events_ordered(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
-) -> cairn_core::internal::storage::DbResult<Vec<EventRow>> {
+) -> cairn_core_base::storage::DbResult<Vec<EventRow>> {
     load_job_events_with_mode(
         db,
         job_id,
@@ -201,10 +201,10 @@ pub(super) async fn load_job_events_ordered(
 }
 
 pub(super) async fn load_job_events_with_mode(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     mode: cairn_core::transcripts::history::HistoryMode,
-) -> cairn_core::internal::storage::DbResult<Vec<EventRow>> {
+) -> cairn_core_base::storage::DbResult<Vec<EventRow>> {
     Ok(
         cairn_core::transcripts::history::load_job_history(db, job_id, mode)
             .await?
@@ -260,7 +260,7 @@ pub(super) async fn gather_turn_rows(
 /// belong to the new turn. That load rechecks the journal, so an edit installed
 /// after the resolving read fails it rather than showing a stale turn.
 pub(super) async fn finish_turn_rows(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     turn_id: &str,
     gathered: TurnGather,
@@ -294,7 +294,7 @@ pub(super) async fn gather_single_event(
     }
     gather_hot_page(
         conn,
-        &cairn_core::internal::storage::events::history::statements::run_sequence(),
+        &cairn_core_base::storage::events::history::statements::run_sequence(),
         vec![run_id.to_string().into(), i64::from(event_seq).into()],
     )
     .await
@@ -306,7 +306,7 @@ pub(super) async fn gather_single_event(
 /// connection because the read takes its own short reads and may fetch from the
 /// content store, neither of which may happen inside the caller's read.
 async fn turn_event_rows(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     turn_id: &str,
 ) -> Result<Vec<EventRow>, String> {
     let page = HistoryReader::new(db)
@@ -346,7 +346,7 @@ pub(super) async fn get_nth_run_id(
 /// name then reads the run's assistant events to find it, since the name lives
 /// on their reconstructed bodies. Call once the caller's read has released.
 pub(super) async fn render_single_event(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     run_id: &str,
     event_seq: i32,
     hot: Result<Option<HotPage>, String>,
@@ -398,7 +398,7 @@ pub(super) async fn render_single_event(
 /// call's own input; one recorded by a different input under the same id, or
 /// one that cannot be verified, is left out rather than shown under this call.
 async fn append_recorded_write_reports(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     run_id: &str,
     data: &str,
     rendered: &mut String,
@@ -2029,7 +2029,7 @@ pub(super) async fn chat_turn_target(
 
 /// IDs only: archives retain these coordinates even when bodies are offloaded.
 pub(crate) async fn navigation_passage_event_id(
-    db: &cairn_core::internal::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     turn: Option<i32>,
     event: Option<(i32, i32)>,
@@ -2063,7 +2063,7 @@ pub(crate) async fn navigation_passage_event_id(
 mod tests {
     use super::*;
     use cairn_common::query::QueryParam;
-    use cairn_core::internal::storage::LocalDb;
+    use cairn_core_base::storage::LocalDb;
 
     /// A failed run call marks the items its opening line names, not item 0;
     /// a failure with no such line is shown once, on the first row.
@@ -2286,7 +2286,7 @@ mod tests {
         })
         .to_string();
         let live = serde_json::json!({ "content": "live" }).to_string();
-        let blob = cairn_core::internal::storage::compress(archived.as_bytes()).unwrap();
+        let blob = cairn_core_base::storage::compress(archived.as_bytes()).unwrap();
         db.write(move |conn| {
             let blob = blob.clone();
             let live = live.clone();
@@ -2348,9 +2348,9 @@ mod tests {
     /// live as long as the returned guard.
     async fn canonical_transcript_fixture() -> (
         LocalDb,
-        cairn_core::internal::storage::events::reconstruct_fixture::Fixture,
+        cairn_core_base::storage::events::reconstruct_fixture::Fixture,
     ) {
-        use cairn_core::internal::storage::events::reconstruct_fixture::{
+        use cairn_core_base::storage::events::reconstruct_fixture::{
             build_fixture, migrated_db, read_event, seed_chain,
         };
         let fx = build_fixture();
@@ -2371,7 +2371,7 @@ mod tests {
 
         let read = read_event(&fx.tip, &["file:a.txt"]);
         let zstd =
-            cairn_core::internal::storage::compress(b"{\"content\":\"from the archive\"}").unwrap();
+            cairn_core_base::storage::compress(b"{\"content\":\"from the archive\"}").unwrap();
         // (id, run, created_at, data, storage_mode, content_commit, data_blob)
         type FixtureRow<'a> = (
             String,
@@ -2443,7 +2443,7 @@ mod tests {
             };
             let codec = blob
                 .as_ref()
-                .map(|_| cairn_core::internal::storage::CODEC_ZSTD_V1);
+                .map(|_| cairn_core_base::storage::CODEC_ZSTD_V1);
             db.execute(
                 "INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at,
                                     storage_mode, content_commit, data_blob, codec)
@@ -2469,7 +2469,7 @@ mod tests {
 
     #[tokio::test]
     async fn canonical_job_source_preserves_order_archives_and_quarantine() {
-        use cairn_core::internal::storage::quarantine::{
+        use cairn_core_base::storage::quarantine::{
             quarantine, QuarantineSet, TRANSCRIPT_EVENT_SINK,
         };
         let (db, _fx) = canonical_transcript_fixture().await;
@@ -2493,7 +2493,7 @@ mod tests {
         assert!(rows[0].data.contains("ALPHA"));
         assert!(!rows[0]
             .data
-            .contains(cairn_core::internal::storage::events::reconstruct::STUB_PREFIX));
+            .contains(cairn_core_base::storage::events::reconstruct::STUB_PREFIX));
         assert!(rows[1].data.contains("from the archive"));
         assert!(!rows[2].data.contains("sk-paged-secret"));
         let run_c: Vec<String> = rows[3..13].iter().map(|row| row.data.clone()).collect();
@@ -2506,10 +2506,10 @@ mod tests {
 
     #[tokio::test]
     async fn tool_name_stops_at_first_chronological_matching_page() {
-        use cairn_core::internal::storage::history_pack::testing::{
+        use cairn_core_base::storage::history_pack::testing::{
             evict_all, publish_for_test, seed_fixture_execution,
         };
-        let db = cairn_core::internal::storage::migrated_test_db("core-tool-early-stop").await;
+        let db = cairn_core_base::storage::migrated_test_db("core-tool-early-stop").await;
         seed_fixture_execution(&db, "core-tool-early-stop").await;
         db.write(|conn| Box::pin(async move {
             for n in 0..1200i64 {
@@ -2518,7 +2518,7 @@ mod tests {
                 let data = serde_json::json!({"toolUses": [
                     {"id": "needle", "name": format!("tool-{n}")}
                 ]}).to_string();
-                let blob = cairn_core::internal::storage::compress(data.as_bytes()).unwrap();
+                let blob = cairn_core_base::storage::compress(data.as_bytes()).unwrap();
                 conn.execute("INSERT INTO events(id,run_id,session_id,sequence,timestamp,event_type,data,created_at,storage_mode,data_blob,codec)
                     VALUES(?1,'run-1','sess-1',?2,?3,'assistant','{}',?3,'zstd',?4,'zstd_v1')",
                     params![format!("tool-page-{n}"), n + 100, created, blob]).await?;
@@ -2562,7 +2562,7 @@ mod tests {
 
     #[tokio::test]
     async fn core_transcript_runlist_plans_stay_job_indexed() {
-        let db = cairn_core::internal::storage::migrated_test_db("core-runlist-plans").await;
+        let db = cairn_core_base::storage::migrated_test_db("core-runlist-plans").await;
         for (sql, binds) in [
             (
                 cairn_db::storage::address_lookup::RUN_BY_SEQ.sql,
@@ -2570,7 +2570,7 @@ mod tests {
             ),
             (TASK_RUN_SESSIONS, vec!["job".into()]),
         ] {
-            let plan = cairn_core::internal::storage::query_plan(&db, sql, binds).await;
+            let plan = cairn_core_base::storage::query_plan(&db, sql, binds).await;
             assert!(
                 plan.contains("SEARCH runs") && plan.contains("job_id"),
                 "{sql}: {plan}"
@@ -2581,8 +2581,8 @@ mod tests {
 
     #[tokio::test]
     async fn chat_turn_target_preserves_session_semantics_and_tracks_every_statement() {
-        use cairn_core::internal::storage::history_pack::testing::seed_fixture_execution;
-        let db = cairn_core::internal::storage::migrated_test_db("chat-turn-target-tracked").await;
+        use cairn_core_base::storage::history_pack::testing::seed_fixture_execution;
+        let db = cairn_core_base::storage::migrated_test_db("chat-turn-target-tracked").await;
         seed_fixture_execution(&db, "chat-turn-target-tracked").await;
 
         async fn check(
@@ -2631,7 +2631,7 @@ mod tests {
             .unwrap();
         check(&db, "job-1", 1, true, "no-session", 1).await;
 
-        let plan = cairn_core::internal::storage::query_plan(
+        let plan = cairn_core_base::storage::query_plan(
             &db,
             cairn_db::storage::address_lookup::TURN_BY_SEQUENCE.sql,
             vec!["sess-1".into(), 1i64.into()],
@@ -2651,7 +2651,7 @@ mod tests {
         let db = LocalDb::open_migrated_for_test(path).await.unwrap();
 
         let original = "{\"eventType\":\"user\",\"content\":\"archived turn content\"}";
-        let blob = cairn_core::internal::storage::compress(original.as_bytes()).unwrap();
+        let blob = cairn_core_base::storage::compress(original.as_bytes()).unwrap();
         db.write(move |conn| {
             let blob = blob.clone();
             Box::pin(async move {
@@ -2804,7 +2804,7 @@ mod tests {
 
     async fn assert_turn_view_does_not_restore_abandoned_suffix(
         db: &LocalDb,
-        fixture: &cairn_core::internal::storage::history_pack::testing::FixtureEvents,
+        fixture: &cairn_core_base::storage::history_pack::testing::FixtureEvents,
     ) {
         use cairn_core::transcripts::history::{load_job_history, HistoryMode};
         db.execute_script(
@@ -2868,11 +2868,11 @@ mod tests {
 
     #[tokio::test]
     async fn exact_prefix_excludes_spanning_stream_with_archived_rowid_parity() {
-        use cairn_core::internal::storage::history_pack::testing::{
+        use cairn_core::transcripts::history::{load_job_history_reporting, HistoryMode};
+        use cairn_core_base::storage::history_pack::testing::{
             evict_all, publish_for_test, seed_fixture_execution,
         };
-        use cairn_core::transcripts::history::{load_job_history_reporting, HistoryMode};
-        let db = cairn_core::internal::storage::migrated_test_db("stream-prefix-parity").await;
+        let db = cairn_core_base::storage::migrated_test_db("stream-prefix-parity").await;
         let fixture = seed_fixture_execution(&db, "other-job-history").await;
         assert_turn_view_does_not_restore_abandoned_suffix(&db, &fixture).await;
         db.execute_script(

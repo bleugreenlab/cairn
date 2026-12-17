@@ -8,17 +8,17 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::callback::write_replay::{
     gate_resource_item, gate_settled_delivery, ItemPhase,
 };
-use cairn_core::internal::db::DbState;
-use cairn_core::internal::jj;
 use cairn_core::internal::orchestrator::lifecycle;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{MockHttpClient, TestServicesBuilder};
-use cairn_core::internal::services::{HttpResponse, RealGitClient};
-use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeSnapshot, RecipeTrigger, TriggerContext,
     TriggerType,
 };
+use cairn_core_base::db::DbState;
+use cairn_core_base::jj;
+use cairn_core_base::services::testing::{MockHttpClient, TestServicesBuilder};
+use cairn_core_base::services::{HttpResponse, RealGitClient};
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use cairn_mcp::handlers::read::handle_read_file;
 use cairn_mcp::handlers::write::handle_write;

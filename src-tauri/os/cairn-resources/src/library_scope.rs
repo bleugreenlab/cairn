@@ -13,10 +13,10 @@ use cairn_config::library::LibraryRoots;
 use cairn_core::config::contextual_packages::ContextualPackagesConfig;
 use cairn_core::config::library_roots;
 use cairn_core::config::project_source_context::ProjectSourceContext;
-use cairn_core::internal::callback::run_context;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::run_context;
+use cairn_core_base::storage::LocalDb;
 
 pub(crate) struct LibraryScope {
     /// The addressed project's source context; `None` for the workspace alone.

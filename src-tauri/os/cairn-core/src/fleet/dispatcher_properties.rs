@@ -351,7 +351,7 @@ fn sample(n: usize) -> MachineSample {
 async fn parked_entries_cost_nothing_while_their_machines_post() {
     const PARKED: usize = 200;
     const MACHINES: usize = 10;
-    let db = Arc::new(crate::storage::migrated_test_db("dispatcher-property-1.db").await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("dispatcher-property-1.db").await);
     let fleet = Fleet::default();
     let full = room(0, 500);
     let machines: Vec<(String, u64)> = (0..MACHINES)
@@ -437,7 +437,7 @@ async fn parked_entries_cost_nothing_while_their_machines_post() {
 #[tokio::test]
 async fn a_burst_of_profile_writes_refigures_each_named_entry_once_and_no_other() {
     const EACH: usize = 3;
-    let db = Arc::new(crate::storage::migrated_test_db("dispatcher-refigure.db").await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db("dispatcher-refigure.db").await);
     let fleet = Fleet::default();
     refusing(&fleet, "m", "linux", room(0, 500));
     let x = CommandResourceIdentity {
@@ -1229,7 +1229,8 @@ async fn a_machine_attached_while_an_entry_joins_becomes_its_candidate() {
 /// a write naming the entry's identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_re_figure_from_an_older_snapshot_keeps_a_machine_attached_since() {
-    let db = Arc::new(crate::storage::migrated_test_db("dispatcher-refigure-race.db").await);
+    let db =
+        Arc::new(cairn_core_base::storage::migrated_test_db("dispatcher-refigure-race.db").await);
     let fleet = Fleet::default();
     refusing(&fleet, "a", "linux", room(0, 500));
     let request = compile("learns-during-attach", "test:race");
@@ -1470,7 +1471,7 @@ async fn shared_host(
     );
     refusing(fleet, "refuge", "linux", braked());
 
-    let db = Arc::new(crate::storage::migrated_test_db(db_name).await);
+    let db = Arc::new(cairn_core_base::storage::migrated_test_db(db_name).await);
     let identity = CommandResourceIdentity {
         version: 1,
         key: "rust-tests:publish-sized".into(),

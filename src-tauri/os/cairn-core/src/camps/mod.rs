@@ -8,10 +8,10 @@
 //! the notices a camp's own changes mint, the boot backfill, and resolving
 //! the thread a run acts for. See `docs/camps.md`.
 
-use crate::db::DbState;
 use crate::error::CairnError;
 use crate::models::{Camp, BASE_CAMP_SLUG};
-use crate::storage::LocalDb;
+use cairn_core_base::db::DbState;
+use cairn_core_base::storage::LocalDb;
 
 pub mod view;
 
@@ -189,7 +189,7 @@ pub async fn parse_member(
         }
     };
     let name = home.path();
-    let thread_id = crate::threads::thread_id_in_project(db, project_id, &home)
+    let thread_id = cairn_core_base::threads::address::thread_id_in_project(db, project_id, &home)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("no thread `{name}` in this project"))?;
@@ -288,7 +288,7 @@ pub struct BaseCampBootstrap {
 pub async fn bootstrap_base_camps(dbs: &DbState) -> BaseCampBootstrap {
     let mut report = BaseCampBootstrap::default();
     for db in dbs.all_dbs().await {
-        let projects = match crate::projects::crud::list_db(&db).await {
+        let projects = match cairn_core_base::projects::crud::list_db(&db).await {
             Ok(projects) => projects,
             Err(error) => {
                 report.errors.push(format!(
@@ -338,8 +338,8 @@ pub async fn acting_thread(
     request: &crate::callback::types::McpCallbackRequest,
     project: &str,
 ) -> Result<ActingThread, String> {
-    use crate::storage::RowExt;
-    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request)
+    use cairn_core_base::storage::RowExt;
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("camps are a thread's act and need its authenticated run: {error}")
@@ -358,7 +358,7 @@ pub async fn acting_thread(
     let Some((thread_id, thread_project)) = lineage else {
         return Err(NON_THREAD_REFUSAL.to_string());
     };
-    let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
+    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
     if thread_project != project_id {
         return Err("a thread is a member of its own project's camps only".to_string());
     }

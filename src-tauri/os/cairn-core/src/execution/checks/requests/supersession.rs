@@ -21,7 +21,7 @@ pub(super) async fn record_candidates(
     conn: &cairn_db::storage::TrackedConnection,
     open_key: &str,
     filing_sha: Option<&str>,
-) -> crate::storage::DbResult<()> {
+) -> cairn_core_base::storage::DbResult<()> {
     // An exact own-head join reconstructs the same immutable filing key.
     conn.execute(
         "UPDATE check_requests SET filing_sha=?2 WHERE open_key=?1 AND filing_sha IS NULL

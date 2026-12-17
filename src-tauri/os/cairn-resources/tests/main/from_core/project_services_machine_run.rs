@@ -145,8 +145,8 @@ async fn served_harness(
     )
     .unwrap();
     cairn_packs::sync_one_pack(
-        &cairn_core::internal::services::RealGitClient,
-        &cairn_core::internal::services::RealFileSystem,
+        &cairn_core_base::services::RealGitClient,
+        &cairn_core_base::services::RealFileSystem,
         resources.path(),
         &m.h.orch.config_dir,
         "kit",

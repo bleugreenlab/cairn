@@ -1255,7 +1255,7 @@ fn repo_path_of(target: &str) -> Option<&str> {
 }
 
 fn is_ignored(resolution: &BranchResolution, repo_path: &str) -> bool {
-    cairn_core::internal::git::object_read::ObjectReadService::new(
+    cairn_core_base::git::object_read::ObjectReadService::new(
         resolution.object_repository_path.clone(),
         resolution.commit_id.clone(),
         repo_path.to_string(),

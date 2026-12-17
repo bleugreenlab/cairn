@@ -2,7 +2,6 @@
 //! `merge_requests` status transitions, and downstream execution advancement.
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::issues::status::SettlementReport;
 #[cfg(test)]
 use cairn_core::merge_requests::lane_snapshot::{
@@ -17,6 +16,7 @@ use cairn_core::merge_requests::lane_snapshot::{
 pub(super) use cairn_core::merge_requests::resolution::GitHubProse;
 pub use cairn_core::merge_requests::resolution::{resolution_actor_label, PrResolutionAttribution};
 use cairn_core::transitions::Resolution;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 use cairn_core::merge_requests::context::{
@@ -332,7 +332,7 @@ pub async fn provenance_links(
     owner_id: &str,
     snapshot: &LaneSnapshot,
 ) -> ProvenanceLinks {
-    let checks = cairn_core::jobs::queries::home_uri_for_job(db, owner_id)
+    let checks = cairn_core_base::jobs::queries::home_uri_for_job(db, owner_id)
         .await
         .ok()
         .flatten()
@@ -612,7 +612,7 @@ pub(super) async fn recorded_resolution_owed(
     orch: &Orchestrator,
     owner_id: &str,
 ) -> Result<bool, String> {
-    let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
         .await
         .map_err(|error| error.to_string())?;
     let owed = db
@@ -799,7 +799,7 @@ pub(crate) async fn resolve_pr_node_landed_judged(
     judged_source: Option<String>,
 ) -> Result<SettlementReport, String> {
     let result = async {
-        let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
+        let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
             .await
             .map_err(|error| error.to_string())?;
         let context = resolve_merge_mr_context_for_job(&db, owner_id).await?;
@@ -866,7 +866,7 @@ pub(super) async fn resolve_recovered_landing(
     attribution: PrResolutionAttribution,
     landed: Landed<'_>,
 ) -> Result<SettlementReport, String> {
-    let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
         .await
         .map_err(|error| error.to_string())?;
     let context = resolve_merge_mr_context_for_job(&db, owner_id).await?;
@@ -1038,7 +1038,7 @@ async fn resolve_pr_node_in_context(
     // the merge/close already hit GitHub or the local jj fold, so reading the
     // private DB for a team job would error with “No merge request found” and
     // strand the team replica's PR (and its blocked action run) unresolved.
-    let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
         .await
         .map_err(|e| e.to_string())?;
     let expected_generation = pin.as_ref().and_then(|pin| pin.generation);
@@ -1761,7 +1761,7 @@ pub async fn advance_producing_execution_after_pr_resolution(
     // Route to the owning database (team replica or private DB); the PR's
     // producing job/action_run and execution live there. Best-effort: a routing
     // failure logs and no-ops, matching the swallow-errors contract below.
-    let db = match cairn_core::execution::routing::routing_db_for_id(&orch.db, mr_id).await {
+    let db = match cairn_core_base::routing::routing_db_for_id(&orch.db, mr_id).await {
         Ok(db) => db,
         Err(e) => {
             log::warn!(
@@ -1823,9 +1823,9 @@ mod tests {
     use super::*;
     use crate::actions::test_support::{migrated_db, test_orchestrator};
     use cairn_core::execution::resolution_cleanups::testing as cleanup_testing;
-    use cairn_core::internal::services::testing::MockGitClient;
     use cairn_core::merge_requests::lane_snapshot::{MainOwn, NoVerdict};
     use cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
+    use cairn_core_base::services::testing::MockGitClient;
 
     /// Another job on the PR node fixture's issue. `recipe_node_id` stays NULL so
     /// it is extra work on the issue rather than a second claimant of a snapshot
@@ -1903,7 +1903,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let caller_uri = cairn_core::jobs::queries::home_uri_for_job(&db, "merge-caller")
+        let caller_uri = cairn_core_base::jobs::queries::home_uri_for_job(&db, "merge-caller")
             .await
             .unwrap()
             .expect("the caller fixture has a canonical address");
@@ -2062,10 +2062,8 @@ mod tests {
         let db = migrated_db().await;
         seed_pr_node_merge_request_for_artifact_job(&db).await;
         let orch = test_orchestrator(db, MockGitClient::new());
-        let store = cairn_core::internal::jj::project_store_dir(
-            &orch.config_dir,
-            std::path::Path::new("/repo"),
-        );
+        let store =
+            cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new("/repo"));
         let cleanup_blocker = orch
             .hold_jj_store_lock_on_another_task(
                 &store,
@@ -2931,7 +2929,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_new_pr_after_reopen_keeps_interrupted_cascade_recovery() {
         struct FixedClock(i64);
-        impl cairn_core::internal::services::Clock for FixedClock {
+        impl cairn_core_base::services::Clock for FixedClock {
             fn now(&self) -> i64 {
                 self.0
             }
@@ -4756,7 +4754,7 @@ mod tests {
     /// detail from rows journaled before, and keeps every lane's state.
     #[tokio::test]
     async fn the_migration_shrinks_journaled_lane_snapshots() {
-        use cairn_core::internal::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
         let db = LocalDb::open(dir.path().join("lane-snapshots.db"))
             .await

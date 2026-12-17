@@ -10,7 +10,7 @@ use cairn_uri::{parse_uri, CairnResource};
 
 use crate::issues::{crud, relations};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub(super) struct FilingIssue {
     pub(super) db: Arc<LocalDb>,
@@ -128,7 +128,7 @@ pub(crate) async fn reconcile(
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    crate::storage::DbError::Row("frozen filing issue disappeared".into())
+                    cairn_core_base::storage::DbError::Row("frozen filing issue disappeared".into())
                 })?;
                 Ok((row.i64(0)?, row.i64(1)? != 0, row.text(2)?))
             })

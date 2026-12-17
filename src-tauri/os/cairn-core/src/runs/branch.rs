@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use cairn_db::turso::params;
 use cairn_uri::{parse_uri, CairnResource};
 
-use crate::callback::run_context::{self, RunContext};
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use crate::storage::RowExt;
+use cairn_core_base::run_context::{self, RunContext};
+use cairn_core_base::storage::RowExt;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BranchResolution {
@@ -27,6 +27,18 @@ pub struct BranchResolution {
     /// The project's configured default branch, which `rev` names when the
     /// caller asked for `main`.
     pub default_branch: String,
+}
+
+/// Resolve the runner-owned store lock from authenticated run identity. Process
+/// cwd is deliberately irrelevant: it is only a scratch residence.
+pub async fn resolve_store_lock(
+    orch: &crate::orchestrator::Orchestrator,
+    request: &cairn_common::protocol::CallbackRequest,
+) -> Option<std::path::PathBuf> {
+    resolve_current_for_read(orch, request)
+        .await
+        .ok()
+        .map(|resolution| resolution.repository_path)
 }
 
 /// Resolve the durable logical coordinate owned by the current run. This is the
@@ -47,7 +59,7 @@ pub(crate) async fn resolve_current_for_run(
     orch: &Orchestrator,
     run_id: &str,
 ) -> Result<BranchResolution, String> {
-    let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
     let run = run_context::lookup_run_by_id(&db, run_id).await?;
@@ -57,7 +69,7 @@ pub(crate) async fn resolve_current_for_run(
 async fn resolve_run_coordinate(
     orch: &Orchestrator,
     run: RunContext,
-    db: std::sync::Arc<crate::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
 ) -> Result<BranchResolution, String> {
     let project = project_context_by_id_in_db(&db, &orch.config_dir, &run.project_id).await?;
     let job_id = run.job_id.clone();
@@ -74,7 +86,10 @@ async fn resolve_run_coordinate(
                 rows.next()
                     .await?
                     .map(|row| {
-                        Ok::<_, crate::storage::DbError>((row.opt_text(0)?, row.opt_text(1)?))
+                        Ok::<_, cairn_core_base::storage::DbError>((
+                            row.opt_text(0)?,
+                            row.opt_text(1)?,
+                        ))
                     })
                     .transpose()
             })
@@ -87,7 +102,7 @@ async fn resolve_run_coordinate(
     let project_path = project
         .project_path
         .ok_or_else(|| format!("project '{}' has no local repository", project.project_id))?;
-    let repository_path = crate::jj::project_store_dir(&orch.config_dir, &project_path);
+    let repository_path = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_path);
     let commit_id = match cairn_vcs::resolve_coordinate(&repository_path, &rev).await {
         Ok(commit_id) => commit_id,
         Err(error) => {
@@ -128,7 +143,7 @@ pub(crate) async fn project_repository_path(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<PathBuf, String> {
-    let db = crate::execution::routing::routing_db_for_id(&orch.db, project_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     let project = project_context_by_id_in_db(&db, &orch.config_dir, project_id).await?;
@@ -157,7 +172,7 @@ pub async fn current_base_branch(
                         params![job_id],
                     )
                     .await?;
-                Ok::<_, crate::storage::DbError>(match rows.next().await? {
+                Ok::<_, cairn_core_base::storage::DbError>(match rows.next().await? {
                     Some(row) => row.opt_text(0)?,
                     None => None,
                 })
@@ -225,7 +240,7 @@ pub async fn capture_publication_base(
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    crate::storage::DbError::Row("publication job is missing".to_string())
+                    cairn_core_base::storage::DbError::Row("publication job is missing".to_string())
                 })?;
                 row.opt_text(0)
             })
@@ -277,7 +292,7 @@ fn map_own_coordinate_error(
 /// name while the branch name itself does not resolve. `None` when no open
 /// pull request tracks the branch or the lookup fails.
 async fn last_accepted_head(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
     branch: &str,
 ) -> Option<String> {
@@ -533,7 +548,7 @@ async fn live_branch_owner(
     project_id: &str,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    let db = crate::execution::routing::routing_db_for_id(&orch.db, project_id)
+    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     crate::orchestrator::base_advance::preparation::live_branch_owner(&db, project_id, branch).await
@@ -988,8 +1003,8 @@ pub(crate) async fn capture_revision(
 /// The store a branch-scoped run resolves in: the managed store when one
 /// exists, otherwise the project checkout.
 pub(crate) fn run_revision_store(orch: &Orchestrator, project_path: &Path) -> PathBuf {
-    let managed_store = crate::jj::project_store_dir(&orch.config_dir, project_path);
-    if crate::jj::is_jj_dir(&managed_store) {
+    let managed_store = cairn_core_base::jj::project_store_dir(&orch.config_dir, project_path);
+    if cairn_core_base::jj::is_jj_dir(&managed_store) {
         managed_store
     } else {
         project_path.to_path_buf()
@@ -1158,19 +1173,19 @@ pub enum PublicationAuthority {
 /// this with a job its authenticated run already resolved. `branch` names the
 /// branch in the refusal; `None` uses the job's own.
 pub(crate) async fn publication_authority(
-    dbs: &crate::db::DbState,
+    dbs: &cairn_core_base::db::DbState,
     job_id: &str,
     run_id: Option<&str>,
     branch: Option<&str>,
 ) -> PublicationAuthority {
-    match crate::execution::routing::routing_db_for_id(dbs, job_id).await {
+    match cairn_core_base::routing::routing_db_for_id(dbs, job_id).await {
         Ok(db) => publication_authority_in(&db, job_id, run_id, branch).await,
         Err(error) => PublicationAuthority::Unknown(error.to_string()),
     }
 }
 
 pub async fn publication_authority_in(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     job_id: &str,
     run_id: Option<&str>,
     branch: Option<&str>,
@@ -1311,11 +1326,11 @@ pub(crate) async fn merge_queue_hold(
 /// the work stays reachable by hand. Asked in addition to
 /// [`publication_authority`], which still judges job and issue.
 pub(crate) async fn unattributed_held_authority(
-    dbs: &crate::db::DbState,
+    dbs: &cairn_core_base::db::DbState,
     job_id: &str,
     branch: &str,
 ) -> PublicationAuthority {
-    let db = match crate::execution::routing::routing_db_for_id(dbs, job_id).await {
+    let db = match cairn_core_base::routing::routing_db_for_id(dbs, job_id).await {
         Ok(db) => db,
         Err(error) => return PublicationAuthority::Unknown(error.to_string()),
     };
@@ -1704,7 +1719,7 @@ async fn resolve_read_in_project(
     let project_path = project
         .project_path
         .ok_or_else(|| format!("project '{}' has no local repository", project.project_id))?;
-    let repository_path = crate::jj::project_store_dir(&orch.config_dir, &project_path);
+    let repository_path = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_path);
     let requested = branch.to_string();
     let commit_id = cairn_vcs::resolve_coordinate(&repository_path, &rev)
         .await
@@ -1757,7 +1772,7 @@ async fn project_context_by_id(
 /// with a checkout whose source cannot be resolved is an error rather than a
 /// read of that checkout's `.cairn/` in its place.
 async fn project_context_by_id_in_db(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     home: &Path,
     project_id: &str,
 ) -> Result<ProjectBranchContext, String> {
@@ -1773,7 +1788,7 @@ async fn project_context_by_id_in_db(
                     )
                     .await?;
                 let Some(row) = rows.next().await? else {
-                    return Err(crate::storage::DbError::Row(format!(
+                    return Err(cairn_core_base::storage::DbError::Row(format!(
                         "No project found with id '{project_id}'"
                     )));
                 };
@@ -1853,7 +1868,7 @@ async fn job_by_node_uri(
                 let mut rows = if let Some(task_name) = task_name {
                     // A task path resolves one generation at a time, however
                     // deep the task sits beneath its node.
-                    let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
+                    let job_id = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
                         conn,
                         &project,
                         number,
@@ -1891,7 +1906,7 @@ async fn job_by_node_uri(
                     .map(|row| job_context_from_row(&row))
                     .transpose()?
                     .ok_or_else(|| {
-                        crate::storage::DbError::Row(format!(
+                        cairn_core_base::storage::DbError::Row(format!(
                             "No job found for branch node URI '{project}/{number}/{exec_seq}/{node_id}'"
                         ))
                     })
@@ -1901,7 +1916,9 @@ async fn job_by_node_uri(
         .map_err(|e| e.to_string())
 }
 
-fn job_context_from_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<JobBranchContext> {
+fn job_context_from_row(
+    row: &cairn_db::turso::Row,
+) -> cairn_core_base::storage::DbResult<JobBranchContext> {
     Ok(JobBranchContext {
         branch: row.opt_text(0)?,
         project_id: row.text(1)?,
@@ -1958,8 +1975,11 @@ mod tests {
         assert!(untold.contains("Nobody was told"), "{untold}");
     }
 
-    async fn authority_db(issue_status: &str, job_status: &str) -> crate::storage::LocalDb {
-        let db = crate::storage::migrated_test_db("publication-authority.db").await;
+    async fn authority_db(
+        issue_status: &str,
+        job_status: &str,
+    ) -> cairn_core_base::storage::LocalDb {
+        let db = cairn_core_base::storage::migrated_test_db("publication-authority.db").await;
         db.execute_script(format!(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);

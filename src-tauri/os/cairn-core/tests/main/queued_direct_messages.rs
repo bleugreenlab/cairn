@@ -2,7 +2,7 @@ use crate::common;
 use crate::queued_direct_messages_fixtures::*;
 
 use cairn_core::internal::messages::send::append_direct_message;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// COUNT(*) FROM turns for the recipient job. The queue path must not create

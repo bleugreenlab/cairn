@@ -13,7 +13,7 @@
 //! at a former address is carried out at the current one, and the reply
 //! carries one `Adjusted:` line naming both.
 
-use crate::storage::{DbError, DbResult, RowExt};
+use cairn_core_base::storage::{DbError, DbResult, RowExt};
 use cairn_db::lineage::AliasKind;
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
@@ -233,7 +233,7 @@ pub(crate) async fn record_conn(
 /// A channel binding or Discord surface keeps the address it was made at, so
 /// matching one against this set matches by thread identity while the stored
 /// string stays as written, which is what a takeover check reads.
-pub async fn thread_addresses(db: &crate::storage::LocalDb, target: &str) -> Vec<String> {
+pub async fn thread_addresses(db: &cairn_core_base::storage::LocalDb, target: &str) -> Vec<String> {
     let mut addresses = vec![target.to_string()];
     let Some((project, home)) = cairn_uri::parse_uri(target)
         .as_ref()
@@ -314,7 +314,7 @@ async fn addresses_conn(
 /// a scope, for the reply of a create. The create's own transaction is what
 /// refuses or deletes it; this only words the notice.
 pub async fn former_holder(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     project_id: &str,
     parent_thread_id: Option<&str>,
     name: &str,
@@ -380,7 +380,7 @@ pub fn alias_adjustment(
 /// resolved by the one resolver; only the home prefix the grammar read is
 /// swapped, and the result is re-read to prove it now names the current home.
 pub async fn canonical_target(
-    db: &crate::db::DbState,
+    db: &cairn_core_base::db::DbState,
     target: &str,
 ) -> Option<(String, cairn_common::adjustment::Adjustment)> {
     let identity = target
@@ -447,7 +447,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_alias_measure_queries_count_former_address_hits_and_not_found_failures() {
-        let db = crate::storage::migrated_test_db("thread-alias-measure.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("thread-alias-measure.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p', 'default', 'P', 'proj', '/tmp/p', 1, 1);",

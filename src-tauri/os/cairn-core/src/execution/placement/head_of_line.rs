@@ -34,7 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::execution::main_incidents_store::OPEN_INCIDENT_ISSUE_SQL;
 use crate::execution::queue::{ExecutionFact, StoredRow};
-use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
 /// Which eligible kind of main red the incident is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

@@ -19,10 +19,10 @@ use cairn_core::internal::execution::operator_compact::{
     compact_job, test_hooks, ColdCompact, CompactResult, OperatorCompactOutcome,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
     ExecutionSnapshot, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
 };
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_models::session::claude::ClaudeControl;
 

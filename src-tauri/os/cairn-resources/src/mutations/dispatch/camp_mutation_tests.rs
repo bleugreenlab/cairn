@@ -3,11 +3,11 @@
 //! and leaves, and posts to it.
 
 use super::*;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
-use cairn_core::internal::services::testing::{CapturingEmitter, TestServicesBuilder};
-use cairn_core::internal::storage::{LocalDb, SearchIndex};
 use cairn_core::models::CreateThread;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use std::sync::Arc;
 
 async fn orch_with_project() -> (Orchestrator, Arc<CapturingEmitter>) {
@@ -122,8 +122,8 @@ async fn woken(orch: &Orchestrator) -> std::collections::BTreeMap<String, i64> {
             (),
             |row| {
                 Ok((
-                    cairn_core::internal::storage::RowExt::text(row, 0)?,
-                    cairn_core::internal::storage::RowExt::i64(row, 1)?,
+                    cairn_core_base::storage::RowExt::text(row, 0)?,
+                    cairn_core_base::storage::RowExt::i64(row, 1)?,
                 ))
             },
         )

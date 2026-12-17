@@ -1,12 +1,12 @@
 //! Remote retained results must earn their acknowledgement through the recorder.
 use super::*;
-use crate::db::DbState;
 use crate::execution::check_placement::EffectiveCheckPlacement;
 use crate::execution::selection::CheckScope;
 use crate::runs::batches::adopted::{adopt, Adoption};
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::{check_lane_adoptions as claims, RowExt, SearchIndex};
 use cairn_common::executor_protocol::{ExecutorMessage, ProcessBatchItemOutcome};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{check_lane_adoptions as claims, RowExt, SearchIndex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::sync::mpsc;
 
@@ -83,7 +83,7 @@ pub(super) async fn boot(home: &Path, local: Arc<LocalDb>) -> Orchestrator {
         crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
-    .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
+    .jj_binary_path(cairn_core_base::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
     orch.fleet.await_restart_adoptions_loaded().await;
     orch
@@ -174,7 +174,7 @@ fn contract(orch: &Orchestrator, home: &Path) -> CheckContractSnapshot {
         ),
         repository_path: home.to_string_lossy().into_owned(),
         change: BaseRelativeChange {
-            jj: crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+            jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
             repository: home.to_path_buf(),
             base: "original-base".into(),
             head: "original-commit".into(),
@@ -301,30 +301,31 @@ async fn adopted_result_is_recorded_before_ack(state: &str) {
             assert_eq!((request, attempt), (REQUEST, ATTEMPT));
             // This runs synchronously BEFORE the frame is sent. A separate checkout
             // cannot see the writer's uncommitted row, unlike checking after recv().
-            let (observations, cached, settled) = crate::storage::run_db_blocking(|| async {
-                let observations = probe_db.query_opt(
+            let (observations, cached, settled) =
+                cairn_core_base::storage::run_db_blocking(|| async {
+                    let observations = probe_db.query_opt(
                 "SELECT COUNT(*) FROM check_result_observations WHERE project_id='project-a'
                  AND commit_sha='original-commit' AND check_name='smoke' AND verdict='passed'
                  AND executor_id='retained-check-remote'
                  AND executor_device_id='device-retained-check-remote'",
                 (), |row| row.i64(0)).await.map_err(|e| e.to_string())?.unwrap();
-                let cached = probe_db
-                    .query_opt(
-                        "SELECT COUNT(*) FROM check_result_cache WHERE project_id='project-a'
+                    let cached = probe_db
+                        .query_opt(
+                            "SELECT COUNT(*) FROM check_result_cache WHERE project_id='project-a'
                  AND input_hash='original-input' AND check_name='smoke' AND passed=1",
-                        (),
-                        |row| row.i64(0),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .unwrap();
-                let settled = claims::lookup(&local, REQUEST, ATTEMPT)
-                    .await
-                    .map_err(|e| e.to_string())?
-                    .unwrap();
-                Ok((observations, cached, settled))
-            })
-            .unwrap();
+                            (),
+                            |row| row.i64(0),
+                        )
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .unwrap();
+                    let settled = claims::lookup(&local, REQUEST, ATTEMPT)
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .unwrap();
+                    Ok((observations, cached, settled))
+                })
+                .unwrap();
             assert_eq!(
                 observations, 1,
                 "the observation must commit before ResultAck"
@@ -399,7 +400,7 @@ async fn noncadence_stray_result_commits_loss_before_ack_frame() {
     let seen = probes.clone();
     orch.fleet
         .set_result_ack_probe_for_test(Arc::new(move |request, attempt| {
-            let claim = crate::storage::run_db_blocking(|| async {
+            let claim = cairn_core_base::storage::run_db_blocking(|| async {
                 claims::lookup(&local, request, attempt)
                     .await
                     .map_err(|e| e.to_string())
@@ -575,7 +576,7 @@ async fn replay_after_observation_commit_before_claim_commit_reuses_the_original
     restarted
         .fleet
         .set_result_ack_probe_for_test(Arc::new(move |_, _| {
-            let count = crate::storage::run_db_blocking(|| async {
+            let count = cairn_core_base::storage::run_db_blocking(|| async {
                 probe_db
                     .query_opt(
                         "SELECT COUNT(*) FROM check_result_observations",
@@ -1456,7 +1457,7 @@ async fn shared_manual_grant(
     cancelled_manual: bool,
     reject_finalization: bool,
 ) {
-    use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
+    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
     jj_bin().expect("this mandatory adoption regression requires the pinned jj tool");
     let home = tempfile::tempdir().unwrap();
     let repo = home.path().join("repo");
@@ -1899,7 +1900,7 @@ async fn shared_manual_grant(
         let store = local.clone();
         restarted.fleet.set_result_ack_probe_for_test(Arc::new(move |request, attempt| {
             assert_eq!((request, attempt), (REQUEST, ATTEMPT));
-            crate::storage::run_db_blocking(|| async {
+            cairn_core_base::storage::run_db_blocking(|| async {
                 let lost = claims::lookup(&store, REQUEST, ATTEMPT).await.map_err(|e| e.to_string())?.unwrap();
                 assert_eq!(lost.state, "lost");
                 assert!(claims::waiters(&store, REQUEST, ATTEMPT).await.map_err(|e| e.to_string())?
@@ -1941,7 +1942,7 @@ async fn shared_manual_grant(
     let probe_db = local.clone();
     restarted.fleet.set_result_ack_probe_for_test(Arc::new(move |request, attempt| {
         assert_eq!((request, attempt), (REQUEST, ATTEMPT));
-        let (observations, cached, manual, cadence) = crate::storage::run_db_blocking(|| async {
+        let (observations, cached, manual, cadence) = cairn_core_base::storage::run_db_blocking(|| async {
             let count = |sql: &'static str| {
                 let db = probe_db.clone();
                 async move {
@@ -1967,7 +1968,7 @@ async fn shared_manual_grant(
         assert_eq!((observations, cached, manual, cadence), (1, 1, 1, 1),
             "ResultAck must follow the observation/cache and every consumer's durable disposition");
         if cancelled_manual {
-            crate::storage::run_db_blocking(|| async {
+            cairn_core_base::storage::run_db_blocking(|| async {
                 assert_eq!(probe_db.query_opt(
                     "SELECT COUNT(*) FROM check_requests WHERE project_id='p' AND outcome_json=?1",
                     (r#"{"cancelled":true}"#.to_string(),), |row| row.i64(0),
@@ -2270,7 +2271,7 @@ async fn direct_write_settlement(withdraw_first: bool, reject_settlement: bool) 
             assert_eq!((request, attempt), (REQUEST, ATTEMPT));
             // Runs synchronously before the frame is sent, on a separate
             // checkout: only committed rows are visible here.
-            let (settled, consumers) = crate::storage::run_db_blocking(|| async {
+            let (settled, consumers) = cairn_core_base::storage::run_db_blocking(|| async {
                 let settled = claims::lookup(&probe_db, REQUEST, ATTEMPT)
                     .await
                     .map_err(|e| e.to_string())?
@@ -2685,7 +2686,7 @@ impl Drop for RetryListener {
 pub(super) struct HeldConflict(cairn_db::storage::TrackedConnection);
 
 impl HeldConflict {
-    pub(super) async fn hold(db: &crate::storage::LocalDb, row: i64) -> Self {
+    pub(super) async fn hold(db: &cairn_core_base::storage::LocalDb, row: i64) -> Self {
         db.execute_script(format!(
             "CREATE TABLE IF NOT EXISTS fixture_conflict(id INTEGER PRIMARY KEY, n INTEGER NOT NULL);
              INSERT OR IGNORE INTO fixture_conflict(id, n) VALUES ({row}, 0);"
@@ -2913,7 +2914,7 @@ async fn write_delta_returned_before_checkpoint_survives_a_fresh_runner_without_
         crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
-    .jj_binary_path(crate::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
+    .jj_binary_path(cairn_core_base::jj::tests::jj_bin().unwrap_or_else(|| "jj".into()))
     .build();
     second.fleet.await_restart_adoptions_loaded().await;
     let mut frames = second.fleet.attach_unreported_machine_for_test(REMOTE);

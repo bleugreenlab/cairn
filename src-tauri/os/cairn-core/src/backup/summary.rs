@@ -101,7 +101,7 @@ pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
         .query_opt(
             "SELECT instance_id FROM backup_instance WHERE singleton = 1",
             (),
-            |row| crate::storage::RowExt::text(row, 0),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
         .map_err(|error| error.to_string())?;

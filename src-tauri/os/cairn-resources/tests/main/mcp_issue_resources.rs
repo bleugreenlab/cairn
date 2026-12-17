@@ -4,7 +4,7 @@ use std::sync::Arc;
 use crate::callback_fixtures::change_resource_as_run as change_as_run;
 use crate::callback_fixtures::read_resource;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::{build_issue_uri, build_project_issues_uri, build_project_uri};
 use serde_json::json;
@@ -744,7 +744,7 @@ async fn latest_artifact_data_and_version(db: &LocalDb, job_id: &str) -> (serde_
             let row = rows.next().await?.unwrap();
             let data = row.text(0)?;
             let version = row.i64(1)?;
-            Ok::<_, cairn_core::internal::storage::DbError>((
+            Ok::<_, cairn_core_base::storage::DbError>((
                 serde_json::from_str(&data).unwrap(),
                 version,
             ))

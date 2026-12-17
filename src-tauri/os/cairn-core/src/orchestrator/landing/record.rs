@@ -2,7 +2,7 @@
 
 use super::bind;
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// Add a Cairn-written comment to `issue_id`. A failure is logged: the comment
 /// reports something already done.
@@ -12,7 +12,7 @@ pub async fn comment_on_issue(orch: &Orchestrator, db: &LocalDb, issue_id: &str,
         .write(move |conn| {
             let (issue, text) = (issue.clone(), text.clone());
             Box::pin(async move {
-                crate::issues::comments::insert_conn(
+                cairn_core_base::issues::comments::insert_conn(
                     conn,
                     &cairn_common::ids::mint_child(&issue),
                     &issue,

@@ -1,4 +1,4 @@
-use crate::storage::{DbResult, LocalDb};
+use cairn_core_base::storage::{DbResult, LocalDb};
 use std::collections::HashSet;
 
 /// What correlating a callback with its own provider tool invocation found. The
@@ -301,7 +301,7 @@ fn input_of(event_data: &[String], tool_use_id: &str) -> Option<serde_json::Valu
     })
 }
 
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 #[cfg(test)]
 mod tests {

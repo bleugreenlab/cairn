@@ -66,8 +66,10 @@ use super::space::{Reconciled, SpaceKeeper, Trigger};
 use super::turn_index::{self, TurnIndex};
 use super::vector;
 use super::{extract_embeddable_text, truncate_chars, EMBED_TEXT_BUDGET};
-use crate::storage::events::history::{archived_run_sql, archived_session_sql, HistoryReader};
-use crate::storage::{DbResult, LocalDb, RowExt};
+use cairn_core_base::storage::events::history::{
+    archived_run_sql, archived_session_sql, HistoryReader,
+};
+use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Value};
 
 /// Ceiling on turns per embedding call.
@@ -646,7 +648,7 @@ pub async fn embed_pending(
         Scope::Live { .. } => Lane::Interactive,
         Scope::History { .. } | Scope::Deferred { .. } => Lane::Background,
     };
-    let loading = |error: crate::storage::DbError| {
+    let loading = |error: cairn_core_base::storage::DbError| {
         SweepError::Storage(format!("loading pending turns: {error}"))
     };
     let (pending, walk, mut summary) = match scope {
@@ -1354,7 +1356,7 @@ async fn load_turn_texts(
     let events = load_turn_events(db, &turn_ids).await?;
 
     let (ids, events): (Vec<String>, Vec<crate::models::Event>) = events.into_iter().unzip();
-    let events = crate::storage::reconstruct_events_reporting(db, events).await;
+    let events = cairn_core_base::storage::reconstruct_events_reporting(db, events).await;
 
     let mut parts: HashMap<String, Vec<String>> = HashMap::new();
     let mut uncertain: HashMap<String, bool> = HashMap::new();
@@ -1374,7 +1376,7 @@ async fn load_turn_texts(
             // tool-call-only turns deferred and retried forever.
             None => {
                 let entry = uncertain.entry(turn_id).or_insert(false);
-                *entry |= outcome == crate::storage::Reconstruction::Undecodable;
+                *entry |= outcome == cairn_core_base::storage::Reconstruction::Undecodable;
             }
         }
     }
@@ -1460,7 +1462,7 @@ pub async fn turn_excerpts(
             }
         };
         let (ids, events): (Vec<String>, Vec<crate::models::Event>) = events.into_iter().unzip();
-        let events = crate::storage::reconstruct_events(db, events).await;
+        let events = cairn_core_base::storage::reconstruct_events(db, events).await;
         candidates.extend(ids.into_iter().zip(events));
     }
     let mut reader = HistoryReader::new(db);
@@ -2301,7 +2303,7 @@ mod tests {
     use crate::embeddings::embedder::stub::StubEmbed;
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("cairn-turn-embeddings-turso.db").await
+        cairn_core_base::storage::migrated_test_db("cairn-turn-embeddings-turso.db").await
     }
 
     /// An install with no embedding credential at all.
@@ -2666,7 +2668,7 @@ mod tests {
     /// Archive one event of `turn_id` as a real `zstd` row: the original `data`
     /// compressed into `data_blob`, a label stub left inline.
     async fn archive_as_zstd(db: &LocalDb, event_id: &str, original: &str) {
-        let blob = crate::storage::compress(original.as_bytes()).unwrap();
+        let blob = cairn_core_base::storage::compress(original.as_bytes()).unwrap();
         db.execute(
             "UPDATE events SET storage_mode = 'zstd', codec = 'zstd_v1', data_blob = ?1,
                                data = '{\"archived\":\"zstd\"}'
@@ -2821,7 +2823,7 @@ mod tests {
             archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
             seed_hot_tail,
         };
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         seed_fixture_execution(&db, name).await;
         resolve_fixture_issue(&db, 1).await;
         publish_for_test(&db, "exec-1").await;
@@ -2917,7 +2919,7 @@ mod tests {
         use cairn_db::storage::history_pack::testing::{
             archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
         };
-        let db = crate::storage::migrated_test_db("turn-excerpts-archived.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("turn-excerpts-archived.db").await;
         seed_fixture_execution(&db, "excerpt").await;
         resolve_fixture_issue(&db, 1).await;
         publish_for_test(&db, "exec-1").await;

@@ -21,7 +21,7 @@ use serde_json::Value;
 use super::vocabulary::{GateContext, GateOutcome, GateVocabulary, GATE_CLAUSE_EXAMPLE};
 use crate::issues::relations::{canonicalize_issue_uri, issue_uri_for_id};
 use crate::routes::{FactRegistry, TriggerClause};
-use crate::storage::{DbError, DbResult};
+use cairn_core_base::storage::{DbError, DbResult};
 use cairn_workflow::gates::store::waited_edge;
 
 /// The edge facts (of [`cairn_workflow::gates::store::ISSUE_EDGE_FACTS`]) another execution of the SAME issue can satisfy ("build held
@@ -322,9 +322,9 @@ fn cycle_refusal(path: &[String]) -> String {
 /// check of each other, and it is accepted rather than locked against. A
 /// project this host cannot see is a dead end for the walk, not an error.
 pub async fn refuse_cycles_conn(
-    conn: &crate::storage::TrackedConnection,
-    dbs: &crate::db::DbState,
-    own_db: &std::sync::Arc<crate::storage::LocalDb>,
+    conn: &cairn_core_base::storage::TrackedConnection,
+    dbs: &cairn_core_base::db::DbState,
+    own_db: &std::sync::Arc<cairn_core_base::storage::LocalDb>,
     issue_id: &str,
     excluding: Option<&str>,
     predicates: &[String],
@@ -334,7 +334,7 @@ pub async fn refuse_cycles_conn(
     // whatever the execution being patched has already latched.
     let mut satisfied = satisfied.clone();
     if let Some(execution_id) = excluding {
-        use crate::storage::RowExt;
+        use cairn_core_base::storage::RowExt;
         let mut rows = conn
             .query(
                 "SELECT predicate_json FROM execution_gates
@@ -367,7 +367,7 @@ pub async fn refuse_cycles_conn(
         }
     }
     if waits_on_itself
-        && crate::storage::query_opt_text_conn(
+        && cairn_core_base::storage::query_opt_text_conn(
             conn,
             LIVE_PRODUCER_SQL,
             cairn_db::turso::params![issue_id, excluding.unwrap_or("")],
@@ -416,7 +416,7 @@ pub async fn refuse_cycles_conn(
 /// "Issue X waits on issue Y" for every unsatisfied gate of every held
 /// execution in one database, keyed by X's canonical URI.
 async fn waiting_edges_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     excluding: Option<&str>,
 ) -> DbResult<HashMap<String, Vec<String>>> {
     let mut issue_uris: HashMap<String, Option<String>> = HashMap::new();
@@ -461,7 +461,7 @@ pub struct HoldState {
 }
 
 async fn hold_state_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     execution_id: &str,
 ) -> DbResult<HoldState> {
     let mut rows = conn
@@ -487,7 +487,7 @@ async fn hold_state_conn(
         .next()
         .await?
         .ok_or_else(|| DbError::Internal(format!("execution {execution_id} not found")))?;
-    use crate::storage::RowExt;
+    use cairn_core_base::storage::RowExt;
     Ok(HoldState {
         released_at: row.opt_i64(0)?,
         superseded: row.i64(1)? != 0,
@@ -499,7 +499,7 @@ async fn hold_state_conn(
 }
 
 pub async fn hold_state(
-    db: &crate::storage::LocalDb,
+    db: &cairn_core_base::storage::LocalDb,
     execution_id: &str,
 ) -> Result<HoldState, String> {
     let execution_id = execution_id.to_string();
@@ -654,7 +654,7 @@ async fn write_gates(
 ) -> Result<String, String> {
     use cairn_workflow::gates::store;
 
-    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
     let now = orch.services.clock.now();
@@ -716,15 +716,15 @@ async fn write_gates(
                     // transaction), so its jobs are unclaimed rows and the
                     // queue holds that kept them waiting for a seat. A held
                     // execution has no jobs; its release mints them afresh.
-                    crate::jobs::cleanup::delete_owned_jobs(
+                    cairn_core_base::jobs::cleanup::delete_owned_jobs(
                         conn,
-                        crate::jobs::cleanup::JobOwner::Execution,
+                        cairn_core_base::jobs::cleanup::JobOwner::Execution,
                         &execution_id,
                     )
                     .await?;
                 }
                 let (issue_id, project_id) = {
-                    use crate::storage::RowExt;
+                    use cairn_core_base::storage::RowExt;
                     let mut rows = conn
                         .query(
                             "SELECT e.issue_id, i.project_id

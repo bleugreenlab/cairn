@@ -6,8 +6,8 @@
 
 use crate::common;
 
-use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::transitions::outcome::recompute_issue_status_conn;
+use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Seed `(project, issue, running execution, complete builder job, open PR)`.

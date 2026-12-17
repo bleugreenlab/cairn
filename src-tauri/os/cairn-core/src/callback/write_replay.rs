@@ -64,7 +64,7 @@ use crate::orchestrator::Orchestrator;
 use crate::runs::tool_use_correlation::{
     try_claim_available_tool_use_id, try_claim_tool_use_id, Claim,
 };
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 tokio::task_local! {
     /// The delivery before resource-specific payload adjustments. Nested writes
@@ -300,14 +300,14 @@ async fn resolve_write_call(orch: &Orchestrator, request: &McpCallbackRequest) -
         return Ok(None);
     };
     let unavailable = |what: &str, error: String| IdentityUnavailable(format!("{what}: {error}"));
-    let (ctx, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request)
+    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
         .await
         .map_err(|error| unavailable("its run could not be resolved", error))?;
     // Without the home, neither this input's digest nor the transcript match
     // can be computed. A home that could not be READ refuses here, before any
     // row exists, so a transient failure never records a row no redelivery
     // could verify. A run that provably has no home has no identity at all.
-    let home_uri = match crate::callback::run_context::resolve_home_uri_by_run_id(&db, &ctx.run_id)
+    let home_uri = match cairn_core_base::run_context::resolve_home_uri_by_run_id(&db, &ctx.run_id)
         .await
         .map_err(|error| unavailable("its run's home could not be read", error.to_string()))?
     {
@@ -1295,7 +1295,7 @@ pub async fn recorded_write_report(
     tool_use_id: &str,
     recorded_input: &serde_json::Value,
 ) -> Option<String> {
-    let home_uri = crate::callback::run_context::lookup_home_uri_by_run_id(db, run_id)
+    let home_uri = cairn_core_base::run_context::lookup_home_uri_by_run_id(db, run_id)
         .await
         .ok()?;
     let call = WriteCall {
@@ -1323,7 +1323,7 @@ pub async fn record_write_report_for_test(
     input: &serde_json::Value,
     report: &str,
 ) {
-    let home_uri = crate::callback::run_context::lookup_home_uri_by_run_id(db, run_id)
+    let home_uri = cairn_core_base::run_context::lookup_home_uri_by_run_id(db, run_id)
         .await
         .expect("the run has a home");
     let identity = change_identity(input, &home_uri).expect("the input is a change batch");
@@ -2379,7 +2379,7 @@ pub mod testing {
     use serde_json::json;
 
     pub async fn identity_orch() -> (Orchestrator, tempfile::TempDir) {
-        let db = crate::storage::migrated_test_db("write-delivery-identity.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("write-delivery-identity.db").await;
         for sql in [
             "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1)",
             "INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES ('p','w','P','prj','/tmp/p',1,1)",
@@ -2391,11 +2391,16 @@ pub mod testing {
         ] { db.execute(sql, ()).await.unwrap(); }
         let dir = tempfile::tempdir().unwrap();
         let index = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(dir.path().join("idx")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(dir.path().join("idx")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), index)),
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            std::sync::Arc::new(cairn_core_base::db::DbState::new(
+                std::sync::Arc::new(db),
+                index,
+            )),
+            std::sync::Arc::new(
+                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+            ),
             dir.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -2712,7 +2717,7 @@ mod tests {
     /// the insert fails its foreign key and `record_report` reports `NotClaimed`
     /// — which is the correct behavior, and would make these tests vacuous.
     async fn ledger_db(name: &str) -> (LocalDb, WriteCall) {
-        let db = crate::storage::migrated_test_db(name).await;
+        let db = cairn_core_base::storage::migrated_test_db(name).await;
         db.execute(
             "INSERT INTO runs(id, status, created_at, updated_at) VALUES ('run-1', 'running', 1, 1)",
             (),

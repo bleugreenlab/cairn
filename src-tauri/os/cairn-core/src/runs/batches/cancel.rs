@@ -41,7 +41,7 @@
 use super::{adopted, detached};
 use crate::orchestrator::Orchestrator;
 use crate::responses::Interruption;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// How long a cancel waits for its batch to leave this runner and the fleet
 /// before answering that it is still stopping.
@@ -526,7 +526,7 @@ pub(crate) async fn settle_owned_batches(
         }
     }
     for (id, job) in requests {
-        let home = crate::jobs::queries::home_uri_for_job(db, &job)
+        let home = cairn_core_base::jobs::queries::home_uri_for_job(db, &job)
             .await
             .ok()
             .flatten();

@@ -18,9 +18,9 @@ use super::db_job::DbJob;
 use super::jj_job::JjJob;
 use super::scheduler::run_pass;
 use super::*;
-use crate::db::DbState;
-use crate::services::testing::TestServicesBuilder;
-use crate::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::TestServicesBuilder;
+use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 
 async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
     let root = tempfile::tempdir().unwrap().keep();
@@ -116,7 +116,7 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
 /// Rows across tables, and enough incompressible bytes that the upload is
 /// multipart.
 async fn seed(db: &LocalDb) {
-    db.execute_script(crate::storage::TEST_PROJECT_SQL)
+    db.execute_script(cairn_core_base::storage::TEST_PROJECT_SQL)
         .await
         .unwrap();
     db.execute_batch("CREATE TABLE backup_fill(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
@@ -519,9 +519,9 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
     std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
     git(&repo, &["tag", "v1"]);
     git(&repo, &["branch", "feature"]);
-    let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
     orch.db
         .local
         .execute(
@@ -583,7 +583,7 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
     std::fs::write(repo.join("new.rs"), "fn new() {}\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "second"]);
-    crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+    cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
     let head = cairn_vcs::jj::testing::git_stdout(&repo, &["rev-parse", "HEAD"]);
     s3.clear_requests();
     let second = run_pass(

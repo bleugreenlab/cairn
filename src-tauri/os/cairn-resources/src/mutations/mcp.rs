@@ -19,10 +19,10 @@ use cairn_core::config::mcp_servers::{
 };
 use cairn_core::config::mcp_tools::{self, ToolScope};
 use cairn_core::config::project_source_context::ProjectSourceContext;
-use cairn_core::internal::callback::run_context;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::security::mcp_oauth::store::{self as oauth_store, ProviderRevocation};
+use cairn_core_base::run_context;
 use cairn_uri::{parse_uri, CairnResource};
 
 /// Where a `cairn://mcp` mutation lands.
@@ -772,9 +772,9 @@ mod tests {
     }
 
     async fn test_orchestrator(config_dir: &std::path::Path) -> Orchestrator {
-        use cairn_core::internal::db::DbState;
-        use cairn_core::internal::services::testing::TestServicesBuilder;
-        use cairn_core::internal::storage::{LocalDb, SearchIndex};
+        use cairn_core_base::db::DbState;
+        use cairn_core_base::services::testing::TestServicesBuilder;
+        use cairn_core_base::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
         let local = LocalDb::open_migrated_for_test(config_dir.join("mcp.db"))
             .await

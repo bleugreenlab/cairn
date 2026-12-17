@@ -10,8 +10,8 @@
 
 use std::sync::{Arc, Mutex, Weak};
 
-use crate::db::DbState;
-use crate::services::EventEmitter;
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::EventEmitter;
 
 /// The emitter for announcements no transaction carries (a headline expiring,
 /// the thread stores finishing their warm-up). Thread stores are a process-wide

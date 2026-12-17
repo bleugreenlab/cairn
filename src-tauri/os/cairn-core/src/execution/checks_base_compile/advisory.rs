@@ -12,9 +12,9 @@ use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
 use crate::execution::main_incidents_store::{
     compile_incident_links, filed_compile_observations, FiledCompileObservation,
 };
-use crate::jj::{self, JjEnv};
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::jj::{self, JjEnv};
+use cairn_core_base::storage::LocalDb;
 
 use super::evaluator::{
     compile_pass_crates, fingerprint_sites, normalize_fingerprint, pass_covers, source_resolver,

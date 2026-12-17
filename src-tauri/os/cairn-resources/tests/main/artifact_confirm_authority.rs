@@ -16,10 +16,10 @@ use std::sync::Arc;
 
 use cairn_core::internal::execution::checkpoints::{confirm_gated_artifact, Confirmed, Confirmer};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
     ExecutionSnapshot, RecipeFile, RecipeNodeType, RecipeSnapshot, TriggerContext, TriggerType,
 };
+use cairn_core_base::storage::{LocalDb, RowExt};
 use serde_json::json;
 
 const PLAN_URI: &str = "cairn://p/cfa/1/1/planner/plan";

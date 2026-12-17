@@ -35,7 +35,7 @@ use crate::github::cli::{OriginRepo, UpstreamRepo};
 use crate::models::{BranchTarget, Continuity, ContributionTarget, LaunchCustomization};
 use crate::operator_requests::{Filer, OperatorOrigin};
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 const NOTHING_FILED: &str = "Nothing was filed.";
 
@@ -297,7 +297,7 @@ pub async fn check(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Project {project_key} not found. {NOTHING_FILED}"))?;
-    let project = crate::projects::crud::get_db(&db, &project_id)
+    let project = cairn_core_base::projects::crud::get_db(&db, &project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("Project {project_key} not found. {NOTHING_FILED}"))?;
@@ -400,17 +400,17 @@ fn round_is_live(pr: &str, round: &store::LiveRound, issue_id: Option<&str>) -> 
 pub(crate) async fn remembered_for_issue(
     db: &LocalDb,
     issue_id: &str,
-) -> crate::storage::DbResult<Option<ContributionRef>> {
+) -> cairn_core_base::storage::DbResult<Option<ContributionRef>> {
     let issue_id = issue_id.to_owned();
     db.read(move |conn| Box::pin(async move { remembered_conn(conn, &issue_id).await }))
         .await
 }
 
 pub(crate) async fn remembered_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     issue_id: &str,
-) -> crate::storage::DbResult<Option<ContributionRef>> {
-    use crate::storage::RowExt;
+) -> cairn_core_base::storage::DbResult<Option<ContributionRef>> {
+    use cairn_core_base::storage::RowExt;
 
     // A durable steward row can stand in for its offloaded snapshot. Compare
     // sequences so an older, still-local round cannot hide the newer one.
@@ -433,7 +433,7 @@ pub(crate) async fn remembered_conn(
     match rows.next().await? {
         Some(row) => match row.opt_text(0)? {
             Some(snapshot) => remembered_in(&snapshot)
-                .map_err(|error| crate::storage::DbError::internal(error.to_string())),
+                .map_err(|error| cairn_core_base::storage::DbError::internal(error.to_string())),
             None => Ok(Some(ContributionRef {
                 repository: Some(row.text(1)?),
                 number: row.i64(2)?,
@@ -457,8 +457,8 @@ fn remembered_in(snapshot: &str) -> Result<Option<ContributionRef>, serde_json::
         }))
 }
 
-pub(crate) fn plain_launch_refusal() -> crate::storage::DbError {
-    crate::storage::DbError::internal(
+pub(crate) fn plain_launch_refusal() -> cairn_core_base::storage::DbError {
+    cairn_core_base::storage::DbError::internal(
         "This issue stewards an upstream pull request. Start a stewarding round with Build instead. Automatic starts cannot file the operator's adoption request. Nothing was filed.",
     )
 }
@@ -490,7 +490,7 @@ pub async fn prepare_round(
     let db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
         crate::execution::filing::resolve_project_and_issue(&db, project_key, number).await?;
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id)
         .await
         .map_err(|error| error.to_string())?;
     let named = match explicit {
@@ -543,7 +543,7 @@ pub async fn check_round_after(
     let db = orch.db.for_project(project_key).await;
     let (project_id, issue_id, _) =
         crate::execution::filing::resolve_project_and_issue(&db, project_key, number).await?;
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id)
         .await
         .map_err(|error| error.to_string())?;
     let satisfied = authoring::already_satisfied(orch, &predicates).await;
@@ -635,7 +635,7 @@ pub async fn prepare_composer_round(
     branch: Option<BranchTarget>,
     seeded: bool,
 ) -> Result<Option<ComposerRound>, ComposerRefusal> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     let Some(named) = remembered_for_issue(&db, issue_id)
@@ -708,7 +708,7 @@ async fn issue_address(db: &LocalDb, issue_id: &str) -> Result<(String, i32), St
     db.read(move |conn| {
         let issue_id = issue_id.clone();
         Box::pin(async move {
-            use crate::storage::RowExt;
+            use cairn_core_base::storage::RowExt;
             let mut rows = conn
                 .query(
                     "SELECT p.key, i.number FROM issues i JOIN projects p ON p.id = i.project_id
@@ -742,7 +742,7 @@ pub async fn file_composer_round(
     placement: LaunchPlacement,
 ) -> Result<crate::models::Execution, ComposerRefusal> {
     let ComposerRound { checked, operator } = round;
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, &checked.project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &checked.project_id)
         .await
         .map_err(|error| error.to_string())?;
     let (key, number) = issue_address(&db, issue_id).await?;
@@ -800,7 +800,7 @@ pub async fn check_recipe(
     let mut snapshot =
         crate::execution::recipe::snapshot_for_launch(orch, project_id, recipe_id).await?;
     crate::execution::branch_target::prune_for_contribution(&mut snapshot)?;
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     crate::execution::review_verdicts::require_verdict_node(&db, &snapshot).await

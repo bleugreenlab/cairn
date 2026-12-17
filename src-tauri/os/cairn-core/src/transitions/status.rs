@@ -1,6 +1,6 @@
 use crate::issues::crud;
-use crate::services::{EventEmitter, RealClock};
-use crate::storage::LocalDb;
+use cairn_core_base::services::{EventEmitter, RealClock};
+use cairn_core_base::storage::LocalDb;
 pub use cairn_workflow::transitions::status::*;
 
 pub async fn unresolve_issue(

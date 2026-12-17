@@ -3,11 +3,11 @@
 //! database, with the `db-change` events every thread write emits.
 
 use crate::common;
-use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::services::testing::{CapturingEmitter, TestServicesBuilder};
-use cairn_core::internal::services::EventEmitter;
-use cairn_core::internal::storage::{LocalDb, SearchIndex};
+use cairn_core_base::db::DbState;
+use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
+use cairn_core_base::services::EventEmitter;
+use cairn_core_base::storage::{LocalDb, SearchIndex};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -63,7 +63,7 @@ async fn fixture() -> Fixture {
     let intruder_run = unique_run("intruder");
     for (thread, run) in [(THREAD, run.as_str()), (INTRUDER, intruder_run.as_str())] {
         common::seed_authenticated_thread_run(&db, &project_id, thread, run).await;
-        cairn_core::threads::db_store::use_test_path(
+        cairn_core_base::threads::store::use_test_path(
             &format!("thread-{run}"),
             temp.path().join(format!("{run}.db")),
         );
@@ -1246,20 +1246,20 @@ async fn read_through(fixture: &Fixture, id: i64) {
 }
 
 async fn live_ids(fixture: &Fixture) -> Vec<i64> {
-    cairn_core::threads::db_store::open(&thread_id(fixture))
+    cairn_core_base::threads::store::open(&thread_id(fixture))
         .await
         .unwrap()
         .query_all(
             "SELECT id FROM headlines WHERE until > strftime('%Y-%m-%dT%H:%M:%SZ','now') ORDER BY id",
             (),
-            |row| cairn_core::internal::storage::RowExt::i64(row, 0),
+            |row| cairn_core_base::storage::RowExt::i64(row, 0),
         )
         .await
         .unwrap()
 }
 
 async fn store_text(fixture: &Fixture, sql: &str) -> String {
-    cairn_core::threads::db_store::open(&thread_id(fixture))
+    cairn_core_base::threads::store::open(&thread_id(fixture))
         .await
         .unwrap()
         .query_opt_text(sql, ())
@@ -1289,7 +1289,7 @@ fn seconds_from_now(stamp: &str) -> i64 {
 async fn an_append_past_the_cap_retires_the_oldest_read_headline_on_an_existing_store() {
     let fixture = fixture().await;
     let path = fixture._temp.path().join(format!("{}.db", fixture.run));
-    drop(cairn_core::threads::db_store::stage_store_for_test(&path, "0007").await);
+    drop(cairn_core_base::threads::store::stage_store_for_test(&path, "0007").await);
     ten_headlines(&fixture).await;
     read_through(&fixture, 3).await;
 

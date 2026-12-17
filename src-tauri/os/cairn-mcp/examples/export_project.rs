@@ -1,7 +1,7 @@
 //! Export one project from a Cairn database file, outside the running app.
 //!
 //! The same export `write cairn://p/PROJECT {action:"export", path}` performs
-//! (`cairn_core::projects::export`), driven against a database file instead of
+//! (`cairn_core_base::projects::export`), driven against a database file instead of
 //! the live instance. Use it when the app is quit, or against a copy-on-write
 //! clone of the live file set (`cp -c cairn.db cairn.db-log cairn.db-wal DIR/`
 //! on APFS, with `DIR` on the database's volume), which never opens the live
@@ -18,8 +18,8 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cairn_core::internal::storage::LocalDb;
-use cairn_core::projects::export::export_project;
+use cairn_core_base::projects::export::export_project;
+use cairn_core_base::storage::LocalDb;
 use cairn_mcp::handlers::read::archived_file_renderer;
 
 /// The export reports progress per table through `log`; print it.

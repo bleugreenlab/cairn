@@ -6,12 +6,12 @@
 //!
 //! Resolving an issue is also the transcript immutability boundary: before its
 //! branches are deleted, every execution of the issue is archived
-//! ([`crate::archival`]) against its landed or live range. Project deletion and
+//! ([`cairn_core_base::archival`]) against its landed or live range. Project deletion and
 //! issue deletion skip archival because the rows are deleted with them.
 
-use crate::archival::{ArchiveRange, ArchiveTarget};
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::archival::{ArchiveRange, ArchiveTarget};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -34,7 +34,7 @@ pub(crate) async fn release_issue_dev_instances(
     orch: &Orchestrator,
     issue_id: &str,
 ) -> Result<(), String> {
-    let db = crate::issues::crud::owning_db_for_issue(&orch.db, issue_id)
+    let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|error| error.to_string())?;
     let (job_ids, targets) = issue_targets(&db, issue_id).await?;
@@ -264,7 +264,10 @@ pub(crate) async fn rows_for_jobs<T: Send + 'static>(
     db: &LocalDb,
     sql: &str,
     job_ids: &[String],
-    map: impl Fn(&cairn_db::turso::Row) -> crate::storage::DbResult<T> + Send + Clone + 'static,
+    map: impl Fn(&cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<T>
+        + Send
+        + Clone
+        + 'static,
 ) -> Result<Vec<T>, String> {
     let lists = sql.matches("{jobs}").count();
     let mut out = Vec::new();
@@ -305,7 +308,7 @@ impl JobHomes {
         if let Some(home) = self.0.get(job_id) {
             return home.clone();
         }
-        let home = crate::jobs::queries::home_uri_for_job(db, job_id)
+        let home = cairn_core_base::jobs::queries::home_uri_for_job(db, job_id)
             .await
             .ok()
             .flatten();
@@ -1249,7 +1252,7 @@ async fn teardown_owed(
     reason: TeardownReason,
 ) -> Result<(), String> {
     use crate::execution::resolution_cleanups as cleanups;
-    let db = crate::issues::crud::owning_db_for_issue(&orch.db, issue_id)
+    let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
         .await
         .map_err(|e| e.to_string())?;
     let resources_settled = resources_settled(&db, issue_id).await;
@@ -1385,7 +1388,7 @@ pub async fn cleanup_issue_jobs(
             generation,
         } => (issue_id, generation),
         TeardownScope::DeletedIssue(issue_id) => {
-            let db = crate::issues::crud::owning_db_for_issue(&orch.db, &issue_id)
+            let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, &issue_id)
                 .await
                 .map_err(|e| e.to_string())?;
             return teardown_jobs(orch, &db, &issue_id, reason, Teardown::Deleted)
@@ -1393,7 +1396,7 @@ pub async fn cleanup_issue_jobs(
                 .map(|_| ());
         }
     };
-    let db = crate::issues::crud::owning_db_for_issue(&orch.db, &issue_id)
+    let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, &issue_id)
         .await
         .map_err(|e| e.to_string())?;
     let _guard = crate::issues::crud::lock_resolution(&db, &issue_id).await;
@@ -1522,8 +1525,9 @@ async fn retire_branch(
             }
         }
     };
-    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&target.repo_path));
-    if !crate::jj::is_jj_dir(&store) {
+    let store =
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&target.repo_path));
+    if !cairn_core_base::jj::is_jj_dir(&store) {
         return keep(
             "the project has no branch store to retire it from by compare-and-swap".into(),
         );
@@ -1664,7 +1668,7 @@ pub(crate) async fn retire_local_copies(
             .map_err(|error| Kept::new("landing-record-unreadable", error))?,
         None => None,
     };
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     // Admission immediately before the decision and the delete: the branch is
     // reserved by this caller and owes no acceptance (a write whose acceptance
     // is unsettled may or may not be in its bookmark, so its content is not
@@ -1684,7 +1688,7 @@ pub(crate) async fn retire_local_copies(
     // off from the runtime, rather than on a pooled task.
     // Timed as a store-lock phase, so its cost under the lock is in the log.
     let outcome = guard.blocking_phase("judge and retire a branch's local copies", || {
-        crate::jj::in_place_blocking(|| {
+        cairn_core_base::jj::in_place_blocking(|| {
             retire_locally(
                 &jj,
                 &store,
@@ -1722,15 +1726,16 @@ async fn retire_remote_copy(
     reservation: &crate::orchestrator::BranchReservation,
 ) {
     let (jj, path, name, expected) = (
-        crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         store.to_path_buf(),
         branch.to_string(),
         origin.to_string(),
     );
     let pushed = tokio::task::spawn_blocking(move || {
-        let heads = crate::jj::retire_remote_branch_unrecorded(&jj, &path, &name, &expected)
-            .map_err(|error| error.to_string())?;
-        let readback = crate::jj::readback_leased_push(&jj, &path, &heads).err();
+        let heads =
+            cairn_core_base::jj::retire_remote_branch_unrecorded(&jj, &path, &name, &expected)
+                .map_err(|error| error.to_string())?;
+        let readback = cairn_core_base::jj::readback_leased_push(&jj, &path, &heads).err();
         Ok::<_, String>((heads, readback))
     })
     .await;
@@ -1790,10 +1795,10 @@ async fn retire_remote_copy(
                 );
             }
         };
-        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        crate::jj::in_place_blocking(|| {
+        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        cairn_core_base::jj::in_place_blocking(|| {
             let _admitted = &permit;
-            crate::jj::record_leased_push(&jj, store, &heads)
+            cairn_core_base::jj::record_leased_push(&jj, store, &heads)
         })
     };
     drop(guard);
@@ -1881,7 +1886,7 @@ pub(crate) enum LocalRetirement {
 /// bookmark holds the source commit the landing recorded; a row that names none
 /// falls back to the ancestry proof alone.
 fn retire_locally(
-    jj: &crate::jj::JjEnv,
+    jj: &cairn_core_base::jj::JjEnv,
     store: &Path,
     branch: &str,
     merge_target: Option<&str>,
@@ -1896,12 +1901,13 @@ fn retire_locally(
         ));
     }
     let state = {
-        let _lease = crate::jj::StoreObjectLease::for_store(store)?;
-        let state = crate::jj::read_local_branch_state(store, branch)?;
+        let _lease = cairn_core_base::jj::StoreObjectLease::for_store(store)?;
+        let state = cairn_core_base::jj::read_local_branch_state(store, branch)?;
         let landed = || match recorded {
             Some(recorded) => state.bookmark.as_deref() == Some(recorded),
-            None => merge_target
-                .is_some_and(|target| crate::jj::bookmark_landed_in(jj, store, branch, target)),
+            None => merge_target.is_some_and(|target| {
+                cairn_core_base::jj::bookmark_landed_in(jj, store, branch, target)
+            }),
         };
         if let Some(why) = retirement_refusal(&state, merge_target.is_some(), landed) {
             return Ok(LocalRetirement::Kept(why));
@@ -1909,19 +1915,19 @@ fn retire_locally(
         state
     };
     Ok(
-        match crate::jj::retire_bookmark_expecting(store, branch, &state)? {
-            crate::jj::Retirement::Retired => LocalRetirement::Retired {
+        match cairn_core_base::jj::retire_bookmark_expecting(store, branch, &state)? {
+            cairn_core_base::jj::Retirement::Retired => LocalRetirement::Retired {
                 tracked_origin: state.tracked_origin,
             },
-            crate::jj::Retirement::Refused(why) => LocalRetirement::Kept(why),
-            crate::jj::Retirement::Partial(why) => LocalRetirement::Partial(why),
+            cairn_core_base::jj::Retirement::Refused(why) => LocalRetirement::Kept(why),
+            cairn_core_base::jj::Retirement::Partial(why) => LocalRetirement::Partial(why),
         },
     )
 }
 
 /// Why the local copies in `state` must be kept, if anything says so.
 fn retirement_refusal(
-    state: &crate::jj::LocalBranchState,
+    state: &cairn_core_base::jj::LocalBranchState,
     merged: bool,
     landed: impl FnOnce() -> bool,
 ) -> Option<String> {
@@ -2012,7 +2018,7 @@ async fn archive_issue_executions(orch: &Orchestrator, db: &LocalDb, issue_id: &
             execution_id: execution_id.clone(),
             ranges,
         };
-        match crate::archival::archive_execution(db, target).await {
+        match cairn_core_base::archival::archive_execution(db, target).await {
             Ok(summary) => {
                 log::info!("Teardown: archived execution {execution_id} ({summary})");
                 if summary.all_reads_mismatched() {
@@ -2037,26 +2043,28 @@ async fn resolve_archive_range(
     orch: &Orchestrator,
     db: &LocalDb,
     job: &ArchivalJob,
-    history: std::sync::Arc<crate::merge_requests::landing_journal::LandingHistoryCache>,
+    history: std::sync::Arc<cairn_core_base::landing::LandingHistoryCache>,
 ) -> Option<ArchiveRange> {
-    let repo_path =
-        match crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &job.project_id)
-            .await
-        {
-            Ok((Some(path), _)) if !path.is_empty() => PathBuf::from(path),
-            Ok(_) => {
-                log::info!(
-                    "Teardown: no local repository for project {}; archiving without a range",
-                    job.project_id
-                );
-                return None;
-            }
-            Err(error) => {
-                log::warn!("Teardown: resolving repository for archival: {error}");
-                return None;
-            }
-        };
-    let landing = match crate::merge_requests::landing_journal::recorded_node_landing_range(
+    let repo_path = match cairn_core_base::projects::crud::resolve_local_repo_path_and_key(
+        &orch.db,
+        &job.project_id,
+    )
+    .await
+    {
+        Ok((Some(path), _)) if !path.is_empty() => PathBuf::from(path),
+        Ok(_) => {
+            log::info!(
+                "Teardown: no local repository for project {}; archiving without a range",
+                job.project_id
+            );
+            return None;
+        }
+        Err(error) => {
+            log::warn!("Teardown: resolving repository for archival: {error}");
+            return None;
+        }
+    };
+    let landing = match cairn_core_base::landing::recorded_node_landing_range(
         db,
         &job.job_id,
         &repo_path,
@@ -2066,7 +2074,7 @@ async fn resolve_archive_range(
     )
     .await
     {
-        Ok(crate::merge_requests::landing_journal::NodeLanding::Proved(landing)) => Some(landing),
+        Ok(cairn_core_base::landing::NodeLanding::Proved(landing)) => Some(landing),
         Ok(_) => None,
         Err(error) => {
             log::warn!(
@@ -2080,7 +2088,7 @@ async fn resolve_archive_range(
         .branch
         .as_deref()
         .or_else(|| landing.as_ref().map(|range| range.source.as_str()))?;
-    let range = match crate::diff::live_branch_range(
+    let range = match cairn_core_base::diff::live_branch_range(
         &orch.jj_binary_path,
         &orch.config_dir,
         &repo_path,
@@ -2095,7 +2103,7 @@ async fn resolve_archive_range(
                 log::info!("Teardown: branch `{branch}` has no live range ({error}); archiving without one");
                 return None;
             };
-            crate::diff::BranchRange {
+            cairn_core_base::diff::BranchRange {
                 base: landing.base.clone(),
                 tip: landing.tip.clone(),
                 target_head: landing.tip.clone(),
@@ -2107,7 +2115,7 @@ async fn resolve_archive_range(
     let durable_head = if landing.is_none() && job.integration_target == job.default_branch {
         range.target_head.clone()
     } else {
-        match crate::diff::live_branch_range(
+        match cairn_core_base::diff::live_branch_range(
             &orch.jj_binary_path,
             &orch.config_dir,
             &repo_path,
@@ -2176,7 +2184,7 @@ pub async fn cleanup_project_jobs(orch: &Orchestrator, project_id: &str) -> Resu
     for run_id in &run_ids {
         let _ = crate::orchestrator::lifecycle::kill_session(orch, run_id);
     }
-    crate::execution_outputs::expire_for_project(
+    cairn_core_base::execution_outputs::expire_for_project(
         &orch.db.local,
         project_id,
         chrono::Utc::now().timestamp(),
@@ -2189,9 +2197,13 @@ pub async fn cleanup_project_jobs(orch: &Orchestrator, project_id: &str) -> Resu
     };
     if let Some(fence) = orch.fleet.residency_fence(&holder) {
         if release_confirms_pty_shutdown(orch, fence).await {
-            crate::execution_outputs::finish_released_terminals(orch, None, Some(project_id))
-                .await
-                .map_err(|error| error.to_string())?;
+            cairn_core_base::execution_outputs::finish_released_terminals(
+                orch.output_access(),
+                None,
+                Some(project_id),
+            )
+            .await
+            .map_err(|error| error.to_string())?;
         }
     }
     kill_repls_for_jobs(orch, &job_ids).await;
@@ -2315,7 +2327,7 @@ async fn retain_execution_outputs(
     job_ids: &[String],
     resolved_at: i64,
 ) -> Result<(), String> {
-    crate::execution_outputs::record_resolution(&orch.db.local, job_ids, resolved_at)
+    cairn_core_base::execution_outputs::record_resolution(&orch.db.local, job_ids, resolved_at)
         .await
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -2351,9 +2363,13 @@ async fn kill_terminals_for_jobs(
     if job_ids.is_empty() {
         return Ok(());
     }
-    crate::execution_outputs::expire_for_jobs(db, job_ids, chrono::Utc::now().timestamp())
-        .await
-        .map_err(|error| format!("Could not file capture cleanup for deleted jobs: {error}"))?;
+    cairn_core_base::execution_outputs::expire_for_jobs(
+        db,
+        job_ids,
+        chrono::Utc::now().timestamp(),
+    )
+    .await
+    .map_err(|error| format!("Could not file capture cleanup for deleted jobs: {error}"))?;
 
     // Stop live executor-hosted PTYs before releasing their lease authority.
     match load_running_terminals_for_jobs(&orch.db.local, job_ids).await {
@@ -2383,9 +2399,13 @@ async fn kill_terminals_for_jobs(
         };
         if let Some(fence) = orch.fleet.residency_fence(&holder) {
             if release_confirms_pty_shutdown(orch, fence).await {
-                crate::execution_outputs::finish_released_terminals(orch, Some(job_id), None)
-                    .await
-                    .map_err(|error| error.to_string())?;
+                cairn_core_base::execution_outputs::finish_released_terminals(
+                    orch.output_access(),
+                    Some(job_id),
+                    None,
+                )
+                .await
+                .map_err(|error| error.to_string())?;
             }
         }
     }
@@ -2408,22 +2428,26 @@ async fn kill_terminals_for_jobs(
 /// Close live native webviews for the given jobs and delete their browser rows.
 ///
 /// The live `Webview` handles live app-side; core reaches them only by sending
-/// [`BrowserCommand::Close`](crate::browsers::BrowserCommand) over the channel.
+/// [`BrowserCommand::Close`](cairn_core_base::browsers::BrowserCommand) over the channel.
 /// On hosts without a webview layer the channel is `None` and only the rows are
 /// cleared.
 async fn close_browsers_for_jobs(orch: &Orchestrator, db: &LocalDb, job_ids: &[String]) {
     if job_ids.is_empty() {
         return;
     }
-    match crate::browsers::list_running_browsers_for_jobs(db, job_ids).await {
+    match cairn_core_base::browsers::list_running_browsers_for_jobs(db, job_ids).await {
         Ok(running) => {
             for browser in &running {
-                crate::browsers::release_live_browser(orch, browser);
+                cairn_core_base::browsers::release_live_browser(
+                    &orch.browser_network,
+                    orch.browser_command_tx.as_ref(),
+                    browser,
+                );
             }
         }
         Err(e) => log::warn!("Teardown: failed to load running browsers: {e}"),
     }
-    if let Err(e) = crate::browsers::delete_all_browser_rows_for_jobs(db, job_ids).await {
+    if let Err(e) = cairn_core_base::browsers::delete_all_browser_rows_for_jobs(db, job_ids).await {
         log::warn!("Teardown: failed to delete browser rows: {e}");
     }
     let _ = orch.services.emitter.emit(
@@ -2485,7 +2509,7 @@ mod tests {
 
     #[tokio::test]
     async fn retry_finds_resolved_source_of_branch_dependent_descendants() {
-        let db = crate::storage::migrated_test_db("dependent-resource-retry.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("dependent-resource-retry.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -2516,7 +2540,7 @@ mod tests {
 
     #[tokio::test]
     async fn project_process_ids_include_thread_and_project_runs() {
-        let db = crate::storage::migrated_test_db("project-process-ids.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("project-process-ids.db").await;
         db.execute_batch(
             r#"
             INSERT INTO workspaces(id, name, created_at, updated_at)
@@ -2562,25 +2586,26 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial(jj)]
     async fn a_resolved_branch_is_retired_only_as_its_landing_recorded_it() {
-        let Some(bin) = crate::jj::tests::jj_bin() else {
+        let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
             eprintln!("skipping: jj not resolvable");
             return;
         };
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let workspaces = tempfile::tempdir().unwrap();
-        crate::jj::tests::init_project(project.path());
-        let jj = crate::jj::environment(&bin, home.path());
-        let store = crate::jj::project_store_dir(home.path(), project.path());
-        crate::jj::ensure_project_store(&jj, &store, project.path()).unwrap();
+        cairn_core_base::jj::tests::init_project(project.path());
+        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let store = cairn_core_base::jj::project_store_dir(home.path(), project.path());
+        cairn_core_base::jj::ensure_project_store(&jj, &store, project.path()).unwrap();
         let sealed = |branch: &str, file: &str| {
             let node = workspaces.path().join(branch.replace('/', "-"));
             if !node.exists() {
-                crate::jj::add_workspace(&jj, &store, &node, branch, "main", None).unwrap();
+                cairn_core_base::jj::add_workspace(&jj, &store, &node, branch, "main", None)
+                    .unwrap();
             }
             std::fs::write(node.join(file), format!("{file}\n")).unwrap();
-            crate::jj::seal(&jj, &node, file, None).unwrap();
-            crate::jj::head_commit(&jj, &node).unwrap()
+            cairn_core_base::jj::seal(&jj, &node, file, None).unwrap();
+            cairn_core_base::jj::head_commit(&jj, &node).unwrap()
         };
         let (landed, moved, unrecorded) = ("agent/landed", "agent/moved", "agent/unrecorded");
         let landed_at = sealed(landed, "landed.rs");
@@ -2589,7 +2614,7 @@ mod tests {
         sealed(unrecorded, "unrecorded.rs");
         jj.run(&store, &["git", "export"], "export the fixture")
             .unwrap();
-        let git_dir = crate::jj::store_git_dir(&store).unwrap();
+        let git_dir = cairn_core_base::jj::store_git_dir(&store).unwrap();
         let update_ref = |branch: &str, to: &str| {
             let status = std::process::Command::new("git")
                 .arg(format!("--git-dir={}", git_dir.display()))
@@ -2599,7 +2624,7 @@ mod tests {
             assert!(status.success());
         };
 
-        let db = crate::storage::migrated_test_db("teardown-retire.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("teardown-retire.db").await;
         db.execute_script(format!(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('ws','w',1,1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
@@ -2619,13 +2644,18 @@ mod tests {
         .await
         .unwrap();
         let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
+                .unwrap(),
         );
-        let db_state =
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search));
+        let db_state = std::sync::Arc::new(cairn_core_base::db::DbState::new(
+            std::sync::Arc::new(db),
+            search,
+        ));
         let orch = crate::orchestrator::OrchestratorBuilder::new(
             db_state,
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            std::sync::Arc::new(
+                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+            ),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -2643,9 +2673,10 @@ mod tests {
             let orch = &orch;
             async move { retire_branch(orch, &orch.db.local, "issue", &target, reason).await }
         };
-        let state = |branch: &str| crate::jj::read_local_branch_state(&store, branch).unwrap();
+        let state =
+            |branch: &str| cairn_core_base::jj::read_local_branch_state(&store, branch).unwrap();
 
-        let main = crate::jj::bookmark_commit(&jj, &store, "main").unwrap();
+        let main = cairn_core_base::jj::bookmark_commit(&jj, &store, "main").unwrap();
         update_ref(landed, &main);
         retire(landed, TeardownReason::Merged).await;
         assert!(
@@ -2735,14 +2766,14 @@ mod tests {
             Some("agent/fenced"),
             crate::orchestrator::branch_recovery::BUDGET_AUTOMATIC,
             "fixture",
-            vec![crate::jj::RecoveryCoordinates {
-                scope: crate::jj::RecoveryScope::Branch,
-                phase: crate::jj::RollbackFailurePhase::ExportUnverified,
+            vec![cairn_core_base::jj::RecoveryCoordinates {
+                scope: cairn_core_base::jj::RecoveryScope::Branch,
+                phase: cairn_core_base::jj::RollbackFailurePhase::ExportUnverified,
                 pre_op: None,
                 pre_view: None,
                 pre_git: None,
                 failed_view: None,
-                bookmarks: vec![crate::jj::BookmarkRecovery {
+                bookmarks: vec![cairn_core_base::jj::BookmarkRecovery {
                     bookmark: "agent/fenced".into(),
                     pre: fenced_state.clone(),
                     pre_git: Some(fenced.clone()),
@@ -2766,7 +2797,7 @@ mod tests {
     async fn teardown_preserves_a_head_held_by_a_recovery_fence() {
         use crate::orchestrator::branch_recovery;
         let home = tempfile::tempdir().unwrap();
-        let db = crate::storage::migrated_test_db("teardown-recovery-fence.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("teardown-recovery-fence.db").await;
         let repo = home.path().join("repo");
         db.execute_script(format!(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
@@ -2778,14 +2809,18 @@ mod tests {
             repo.to_string_lossy().replace('\'', "''"),
         )).await.unwrap();
         let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
+                .unwrap(),
         );
-        let mut git = crate::services::testing::MockGitClient::new();
+        let mut git = cairn_core_base::services::testing::MockGitClient::new();
         git.expect_branch_exists().times(0);
         let orch = crate::orchestrator::OrchestratorBuilder::new(
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
+            std::sync::Arc::new(cairn_core_base::db::DbState::new(
+                std::sync::Arc::new(db),
+                search,
+            )),
             std::sync::Arc::new(
-                crate::services::testing::TestServicesBuilder::new()
+                cairn_core_base::services::testing::TestServicesBuilder::new()
                     .with_git(git)
                     .build(),
             ),
@@ -2793,16 +2828,16 @@ mod tests {
             crate::surface_testing::surface_ports(),
         )
         .build();
-        let store = crate::jj::project_store_dir(home.path(), &repo);
+        let store = cairn_core_base::jj::project_store_dir(home.path(), &repo);
         let state = cairn_vcs::BookmarkState::normal(&"a".repeat(40));
-        let coordinates = crate::jj::RecoveryCoordinates {
-            scope: crate::jj::RecoveryScope::Branch,
-            phase: crate::jj::RollbackFailurePhase::ExportUnverified,
+        let coordinates = cairn_core_base::jj::RecoveryCoordinates {
+            scope: cairn_core_base::jj::RecoveryScope::Branch,
+            phase: cairn_core_base::jj::RollbackFailurePhase::ExportUnverified,
             pre_op: None,
             pre_view: None,
             pre_git: None,
             failed_view: None,
-            bookmarks: vec![crate::jj::BookmarkRecovery {
+            bookmarks: vec![cairn_core_base::jj::BookmarkRecovery {
                 bookmark: "agent/fenced".into(),
                 pre: state.clone(),
                 pre_git: Some("a".repeat(40)),
@@ -2843,10 +2878,13 @@ mod tests {
     /// either way, so only the plan witnesses the regression.
     #[tokio::test]
     async fn protection_seeks_jobs_on_project_and_branch() {
-        let db = crate::storage::migrated_test_db("teardown-protection-plan.db").await;
-        let plan =
-            crate::storage::query_plan(&db, PROTECTION_SQL, vec!["p".into(), "agent/x".into()])
-                .await;
+        let db = cairn_core_base::storage::migrated_test_db("teardown-protection-plan.db").await;
+        let plan = cairn_core_base::storage::query_plan(
+            &db,
+            PROTECTION_SQL,
+            vec!["p".into(), "agent/x".into()],
+        )
+        .await;
         assert!(
             plan.lines().any(|step| step
                 == "SEARCH j USING INDEX idx_jobs_project_branch (project_id=? AND branch=?)"),
@@ -2858,7 +2896,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn deleted_issue_teardown_does_not_archive() {
         let home = tempfile::tempdir().unwrap();
-        let db = crate::storage::migrated_test_db("teardown-delete-no-archival.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("teardown-delete-no-archival.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('ws','w',1,1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
@@ -2878,17 +2916,22 @@ mod tests {
             "u1",
             1,
             "user",
-            &crate::storage::event_fixture::user_text("hi"),
+            &cairn_core_base::storage::event_fixture::user_text("hi"),
         )
         .await;
         let search = std::sync::Arc::new(
-            crate::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+            cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search"))
+                .unwrap(),
         );
-        let db_state =
-            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search));
+        let db_state = std::sync::Arc::new(cairn_core_base::db::DbState::new(
+            std::sync::Arc::new(db),
+            search,
+        ));
         let orch = crate::orchestrator::OrchestratorBuilder::new(
             db_state,
-            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
+            std::sync::Arc::new(
+                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+            ),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -2902,7 +2945,7 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(
-            crate::archival::testing::event_columns(&orch.db.local, "u1")
+            cairn_core_base::archival::testing::event_columns(&orch.db.local, "u1")
                 .await
                 .0
                 .as_deref(),

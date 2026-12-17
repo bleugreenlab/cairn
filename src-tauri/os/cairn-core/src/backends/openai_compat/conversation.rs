@@ -60,10 +60,10 @@ fn load_prior_chat_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use crate::services::testing::TestServicesBuilder;
-    use crate::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     fn test_orchestrator(db: LocalDb) -> Orchestrator {
@@ -164,7 +164,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_later_run_replays_the_launch_prompt_it_was_started_on() {
         for launch_type in ["user", crate::transcripts::LAUNCH_EVENT_TYPE] {
-            let db = crate::storage::migrated_test_db("openai-compat-replay.db").await;
+            let db = cairn_core_base::storage::migrated_test_db("openai-compat-replay.db").await;
             seed_prior_run(&db, launch_type).await;
             let orch = test_orchestrator(db);
 

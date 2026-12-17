@@ -7,7 +7,7 @@ use futures_util::{stream, StreamExt};
 use super::{ancestry_answer, capped, escape_table, AncestryAnswer, Orchestrator, QUERY_LIMIT};
 use crate::common::read_resource;
 use crate::thread_seed::ChildSelection;
-use cairn_core::internal::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub(crate) enum BranchSummaryScope {
     Issue(i32),
@@ -124,7 +124,7 @@ pub(crate) async fn branch_summaries(
         return format!("\n## {heading}\n\nNo recorded branches.\n");
     }
     let store = repo_path.map(|repo| {
-        cairn_core::internal::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo))
+        cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo))
     });
     let deadline = tokio::time::Instant::now() + QUERY_LIMIT;
     let names = branch_names(&rows);

@@ -69,14 +69,10 @@ async fn fixture_b_fans_out_to_each_admitted_thread_and_acknowledges_once() {
         ["discord:1/2"],
         "exactly one acknowledgement, to the bound conversation"
     );
-    let firings = cairn_core::internal::storage::list_route_firings(
-        &orch.db.local,
-        "workspace",
-        "ambient",
-        20,
-    )
-    .await
-    .unwrap();
+    let firings =
+        cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", "ambient", 20)
+            .await
+            .unwrap();
     let mut delivered: Vec<(&str, &str)> = firings
         .iter()
         .filter(|firing| firing.sink_kind == "message")
@@ -163,12 +159,12 @@ async fn a_fan_out_carries_one_event_to_every_address() {
         .query_all(
             "SELECT content FROM messages WHERE channel_type = 'thread' AND sender_name = 'route:ambient'",
             (),
-            |row| cairn_core::internal::storage::RowExt::text(row, 0),
+            |row| cairn_core_base::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap();
     assert_eq!(delivered, vec![format!("Re {uri}"); 2]);
-    let firings: Vec<_> = cairn_core::internal::storage::list_firings_for_fact(&orch.db.local, id)
+    let firings: Vec<_> = cairn_core_base::storage::list_firings_for_fact(&orch.db.local, id)
         .await
         .unwrap()
         .into_iter()
@@ -201,7 +197,7 @@ async fn a_bound_conversation_that_is_not_configured_is_dropped_as_undeliverable
         .unwrap();
     assert!(submissions.is_empty());
     let firings =
-        cairn_core::internal::storage::list_route_firings(&orch.db.local, "workspace", "ack", 5)
+        cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", "ack", 5)
             .await
             .unwrap();
     let [row] = firings.as_slice() else {

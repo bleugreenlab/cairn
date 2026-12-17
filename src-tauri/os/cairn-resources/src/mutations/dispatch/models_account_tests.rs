@@ -195,7 +195,7 @@ async fn journal(
         .unwrap()
 }
 
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_sign_in_start_without_a_grant_is_refused_naming_the_scope() {

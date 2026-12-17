@@ -130,10 +130,9 @@ async fn invoking_run_call(orch: &Orchestrator, request: &McpCallbackRequest) ->
     if let Some(id) = request.tool_use_id.clone() {
         return Some(id);
     }
-    let (ctx, db) =
-        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
-            .await
-            .ok()?;
+    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+        .await
+        .ok()?;
     let turn_id = orch.process_state.get_current_turn_id(&ctx.run_id)?;
     // A workflow target is enforced to be the sole item in its batch, so the
     // recorded call's identity is as crisp as a `waitFor`'s. The claim is still
@@ -161,10 +160,10 @@ async fn invoking_run_call(orch: &Orchestrator, request: &McpCallbackRequest) ->
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use serde_json::{json, Value};
     use std::sync::Arc;
 

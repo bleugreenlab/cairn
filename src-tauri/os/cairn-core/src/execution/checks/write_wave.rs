@@ -690,7 +690,7 @@ async fn run_write_checks_after_seal_for_suite(
     .await;
     if let Some(summary) = &answer {
         if let Ok(db) =
-            crate::execution::routing::owning_db_for_job(&inline_orch.db, inline_ticket.job_id())
+            cairn_core_base::routing::owning_db_for_job(&inline_orch.db, inline_ticket.job_id())
                 .await
         {
             // A pending response cannot acknowledge a future summary.
@@ -1104,7 +1104,7 @@ pub(super) async fn deliver_late_write_check_summary(
     use crate::execution::late_write_checks::LateDisposition;
     use crate::messages::queued::DeliveryUrgency;
     let job_id = ticket.job_id().to_string();
-    let owning_db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
+    let owning_db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
         .await
         .ok();
     let durable_id = match &owning_db {
@@ -1137,7 +1137,7 @@ pub(super) async fn deliver_late_write_check_summary(
         DeliveryUrgency::Passive
     };
     if urgency != DeliveryUrgency::Passive {
-        let live = match crate::execution::routing::owning_db_for_job(&orch.db, &job_id).await {
+        let live = match cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await {
             Ok(db) => crate::execution::canonical::fence_for_job(&db, &job_id)
                 .await
                 .is_ok_and(|fence| !fence.is_superseded()),
@@ -1380,7 +1380,7 @@ pub(super) async fn run_write_checks_after_seal_filtered(
     origin: Option<bool>,
 ) -> Option<String> {
     let run = run_context?;
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &run.job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &run.job_id)
         .await
         .ok()?;
     let id = durable::resolve_key(&db, &run.job_id, ticket.wave_id()).await;
@@ -1449,7 +1449,7 @@ async fn complete_owned_write_wave(
     summary: Option<&str>,
 ) {
     if let Some(run) = run_context {
-        if let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, &run.job_id).await {
+        if let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, &run.job_id).await {
             let id = durable::resolve_key(&db, &run.job_id, ticket.wave_id()).await;
             if let Ok(Some(snapshot)) = durable::load(&db, &id).await {
                 for index in snapshot.split.fixers {
@@ -1503,7 +1503,7 @@ pub(super) async fn drive_write_wave(
     let tool_use_id = ticket.wave_id();
     // No run context ⇒ no run id to stream against and no job to anchor the diff.
     let run_context = run_context?;
-    let owning_db = crate::execution::routing::owning_db_for_job(&orch.db, &run_context.job_id)
+    let owning_db = cairn_core_base::routing::owning_db_for_job(&orch.db, &run_context.job_id)
         .await
         .ok()?;
     let project_id = owning_db
@@ -1627,7 +1627,7 @@ pub(super) async fn drive_write_wave(
     // repository, and its change is read against the same base.
     let repository_path = logical.repository_path.clone();
     let planning_base = live_base.unwrap_or_else(|| logical.default_commit_id.clone());
-    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let planning = WriteWavePlanning {
         jj: jj.clone(),
         repository: repository_path.clone(),
@@ -2758,7 +2758,7 @@ async fn fold_fixer_delta(
         }
     }
     let author = PublicationIdentity::new("Cairn checks", "checks@cairn.local");
-    let db = crate::execution::routing::owning_db_for_job(&orch.db, &fold.run_context.job_id)
+    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &fold.run_context.job_id)
         .await
         .map_err(|error| {
             FixerFoldFailure::Retryable(format!("resolve write-check fold database: {error}"))
@@ -3220,7 +3220,7 @@ pub(super) async fn rekey_wave_onto_fix(
     claims: &mut WaveClaims,
 ) -> Result<FixedWave, String> {
     let planning = FixReplanning {
-        jj: crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         repository: fold.repository.to_path_buf(),
         object_repository: fold.object_repository.to_path_buf(),
         base: fold.base.to_string(),

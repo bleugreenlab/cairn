@@ -11,7 +11,7 @@ use crate::models::{
     RecipeTrigger, TriggerContext, TriggerType, TurnEndReason,
 };
 use crate::orchestrator::Orchestrator;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 const THREAD: &str = "t-roadmap";

@@ -15,10 +15,10 @@ pub use cairn_attention::direct::{
     insert_system_direct_push_with_key_conn,
 };
 
-use crate::execution::routing::{owning_db_for_job, owning_db_for_run};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use crate::storage::{run_db_blocking, DbError, LocalDb, RowExt};
+use cairn_core_base::routing::{owning_db_for_job, owning_db_for_run};
+use cairn_core_base::storage::{run_db_blocking, DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Who a thread message is from. The sender decides how its wake presents the
@@ -127,7 +127,7 @@ pub async fn append_thread_message(
         _ => None,
     };
     let message_id = if let Some(author) = operator_author {
-        crate::messages::db::insert_operator_thread_message(
+        cairn_core_base::messages::insert_operator_thread_message(
             db,
             thread_id,
             &job_id,
@@ -138,7 +138,7 @@ pub async fn append_thread_message(
         .await?
         .id
     } else {
-        crate::messages::db::insert_message_stamped(
+        cairn_core_base::messages::insert_message_stamped(
             db,
             &crate::models::ChannelType::Thread,
             Some(thread_id),
@@ -231,7 +231,7 @@ pub async fn latest_run_for_job_async(
                     params![job_id.as_str()],
                 )
                 .await?;
-            crate::storage::next_text(&mut rows, 0).await
+            cairn_core_base::storage::next_text(&mut rows, 0).await
         })
     })
     .await
@@ -525,7 +525,7 @@ async fn head_turn_row(db: &LocalDb, job_id: &str) -> Result<Option<HeadTurnRow>
             "SELECT ht.id, ht.state, ht.yield_reason, ht.run_id
              FROM jobs j {}
              WHERE j.id = ?1 AND ht.id IS NOT NULL",
-            crate::jobs::queries::JOB_HEAD_JOIN_SQL
+            cairn_core_base::jobs::queries::JOB_HEAD_JOIN_SQL
         ),
         (job_id.to_string(),),
         |row| {
@@ -1019,7 +1019,7 @@ fn head_turn_sync(db: &LocalDb, job_id: &str) -> HeadTurn {
 /// Used by the checks-settlement predicate, which asks whether a node is still
 /// working before it will believe that node's lanes have stopped.
 pub(crate) async fn head_turn_for_job_async(orch: &Orchestrator, job_id: &str) -> HeadTurn {
-    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
         return HeadTurn::Idle;
     };
     head_turn(&db, job_id).await.unwrap_or(HeadTurn::Idle)
@@ -1028,9 +1028,9 @@ pub(crate) async fn head_turn_for_job_async(orch: &Orchestrator, job_id: &str) -
 /// The recipient job's node URI, used as a `direct:` push's wake-card link. The
 /// message body resolves from the messages row at drain, so this is only the UI
 /// link; `None` when the job can't be resolved (the caller falls back). The
-/// query itself lives in [`crate::jobs::queries::home_uri_for_job`].
+/// query itself lives in [`cairn_core_base::jobs::queries::home_uri_for_job`].
 pub async fn node_uri_for_job(db: &LocalDb, job_id: &str) -> Option<String> {
-    crate::jobs::queries::home_uri_for_job(db, job_id)
+    cairn_core_base::jobs::queries::home_uri_for_job(db, job_id)
         .await
         .ok()
         .flatten()
@@ -1040,7 +1040,7 @@ async fn node_uri_for_job_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> Result<Option<String>, DbError> {
-    crate::jobs::queries::home_uri_for_job_conn(conn, job_id).await
+    cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id).await
 }
 
 /// The id of the one system direct a given idempotency key may ever insert.
@@ -2804,9 +2804,9 @@ fn waiting_steered_message_sync(db: &LocalDb, job_id: &str) -> Option<MessageRef
 mod tests {
     use super::*;
     use crate::agent_process::process::RunHandle;
-    use crate::db::DbState;
-    use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-    use crate::storage::SearchIndex;
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+    use cairn_core_base::storage::SearchIndex;
     use cairn_db::turso::params;
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -2822,7 +2822,7 @@ mod tests {
     }
 
     async fn migrated_db() -> LocalDb {
-        crate::storage::migrated_test_db("delivery-flush.db").await
+        cairn_core_base::storage::migrated_test_db("delivery-flush.db").await
     }
 
     /// Every wake of a job in the middle of its calls, and every parked job's
@@ -2845,7 +2845,7 @@ mod tests {
                 "queued_messages",
             ),
         ] {
-            let plan = crate::storage::query_plan(
+            let plan = cairn_core_base::storage::query_plan(
                 &db,
                 sql,
                 vec![cairn_db::turso::Value::Text("r".into())],
@@ -4741,7 +4741,7 @@ mod tests {
     /// job whose session still reads open reports the bare cancel.
     #[tokio::test]
     async fn a_closed_session_outranks_the_bare_cancelled_refusal() {
-        let db = crate::storage::migrated_test_db("delivery-refusal-order.db").await;
+        let db = cairn_core_base::storage::migrated_test_db("delivery-refusal-order.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('proj-1','default','P','proj','/tmp/p',1,1);

@@ -17,7 +17,7 @@ use cairn_uri::{parse_uri, LabelContext};
 
 use cairn_core::authorization;
 use cairn_core::authorization::revoke::{describe_principal, GrantHolder, OPERATOR_REVOKE_SURFACE};
-use cairn_core::internal::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 fn render_uuid_id(id: &str) -> String {
     uuid::Uuid::parse_str(id)

@@ -20,9 +20,9 @@ use cairn_db::storage::upstream_contributions as rows;
 
 use super::fenced_command_acceptance::{accept_as, device_owner};
 use super::*;
-use crate::jj::tests::{git, git_stdout};
 use crate::upstream_contributions::filing::{self, ContributionRef};
 use crate::upstream_contributions::testing::{Fork, HEAD_REF, ORIGIN, PR};
+use cairn_core_base::jj::tests::{git, git_stdout};
 const BRANCH: &str = "agent/project-1-builder-1";
 
 /// A round whose `adopt` act the operator accepted and whose branch is
@@ -38,7 +38,7 @@ struct Steward {
     /// GitHub double is its own.
     upstream: String,
     gh_log: PathBuf,
-    jj: crate::jj::JjEnv,
+    jj: cairn_core_base::jj::JjEnv,
     store: PathBuf,
     contribution_id: String,
     adopt_id: String,
@@ -244,7 +244,7 @@ async fn adopted() -> Option<Steward> {
     .expect("the adopted round's branch is minted");
     assert_eq!(prepared.branch.as_deref(), Some(BRANCH));
     assert_eq!(
-        crate::jj::bookmark_commit(&jj, &store, BRANCH).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&jj, &store, BRANCH).as_deref(),
         Some(tip.as_str()),
         "the round starts at the PR's fork tip"
     );
@@ -296,7 +296,7 @@ async fn adopted() -> Option<Steward> {
 fn commit(steward: &Steward, file: &str, contents: &str) -> String {
     let workspace = steward.root.path().join("round");
     if !workspace.exists() {
-        crate::jj::add_workspace(
+        cairn_core_base::jj::add_workspace(
             &steward.jj,
             &steward.store,
             &workspace,
@@ -307,8 +307,8 @@ fn commit(steward: &Steward, file: &str, contents: &str) -> String {
         .unwrap();
     }
     std::fs::write(workspace.join(file), contents).unwrap();
-    crate::jj::seal(&steward.jj, &workspace, &format!("write {file}"), None).unwrap();
-    let head = crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
+    cairn_core_base::jj::seal(&steward.jj, &workspace, &format!("write {file}"), None).unwrap();
+    let head = cairn_core_base::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
     assert_ne!(head, steward.tip);
     head
 }
@@ -380,7 +380,7 @@ async fn update_cards(steward: &Steward) -> i64 {
             "SELECT COUNT(*) FROM requests WHERE coalescing_key = ?1",
             ("upstream_contribution:update:execution".to_string(),),
             |row| {
-                use crate::storage::RowExt;
+                use cairn_core_base::storage::RowExt;
                 row.i64(0)
             },
         )
@@ -398,7 +398,7 @@ fn review_of(card: &OperatorRequest) -> (serde_json::Value, Option<String>) {
 }
 
 async fn reviewer_node(steward: &Steward) -> String {
-    crate::jobs::queries::home_uri_for_job(&steward.orch.db.local, "reviewer")
+    cairn_core_base::jobs::queries::home_uri_for_job(&steward.orch.db.local, "reviewer")
         .await
         .unwrap()
         .unwrap()
@@ -672,7 +672,7 @@ async fn a_pr_head_moved_during_the_round_is_merged_in_and_update_then_fast_forw
     );
 
     let merged = merge_origin(&steward).await.unwrap();
-    let head = crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
+    let head = cairn_core_base::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
     let parents = git_stdout(
         &steward.checkout,
         &["rev-list", "--parents", "-n", "1", &head],
@@ -732,7 +732,7 @@ async fn a_conflicting_pr_head_move_is_refused_naming_paths_and_moves_nothing() 
         "{refused}"
     );
     assert_eq!(
-        crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
         Some(round.as_str())
     );
     assert_eq!(origin_head(&steward), theirs);
@@ -773,7 +773,7 @@ async fn merge_origin_on_a_round_that_already_contains_the_pr_head_merges_nothin
     let answer = merge_origin(&steward).await.unwrap();
     assert!(answer.contains("nothing to merge"), "{answer}");
     assert_eq!(
-        crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
         Some(round.as_str())
     );
     assert_no_foreign_ref(&steward);
@@ -787,14 +787,14 @@ async fn merge_origin_on_a_round_that_already_contains_the_pr_head_merges_nothin
     let refused = tokio::task::spawn_blocking(move || {
         // Read at the adopted tip, but the bookmark has since moved to the
         // round's commit.
-        crate::jj::advance_local_bookmark(&jj, &store, BRANCH, &tip, &stale, &[])
+        cairn_core_base::jj::advance_local_bookmark(&jj, &store, BRANCH, &tip, &stale, &[])
     })
     .await
     .unwrap()
     .unwrap_err();
     assert!(refused.contains("moved after it was judged"), "{refused}");
     assert_eq!(
-        crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
+        cairn_core_base::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).as_deref(),
         Some(round.as_str())
     );
 }
@@ -814,12 +814,12 @@ async fn a_round_that_moves_between_plan_and_install_is_not_overwritten() {
         .lock()
         .unwrap() = Some(Box::new(move || {
         std::fs::write(workspace.join("late.rs"), "pub fn late() {}\n").unwrap();
-        crate::jj::seal(&jj, &workspace, "write late.rs", None).unwrap();
+        cairn_core_base::jj::seal(&jj, &workspace, "write late.rs", None).unwrap();
     }));
 
     let refused = merge_origin(&steward).await.unwrap_err();
     assert!(refused.contains("moved after it was judged"), "{refused}");
-    let late = crate::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
+    let late = cairn_core_base::jj::bookmark_commit(&steward.jj, &steward.store, BRANCH).unwrap();
     assert_ne!(late, round, "the hook moved the round");
     assert_eq!(
         git_stdout(&steward.checkout, &["rev-parse", &format!("{late}^")]),
@@ -844,13 +844,13 @@ async fn a_refused_adoption_verification_deletes_its_observation_ref() {
     };
     let (store, id) = (steward.store.clone(), steward.contribution_id.clone());
     let observed = tokio::task::spawn_blocking(move || {
-        crate::jj::fetch_contribution_observation(&store, &id, HEAD_REF)
+        cairn_core_base::jj::fetch_contribution_observation(&store, &id, HEAD_REF)
     })
     .await
     .unwrap()
     .unwrap();
     assert_eq!(observed.as_deref(), Some(steward.tip.as_str()));
-    let observation = crate::jj::contribution_observation_ref(&steward.contribution_id);
+    let observation = cairn_core_base::jj::contribution_observation_ref(&steward.contribution_id);
     let backing = git_stdout(&steward.checkout, &["for-each-ref", "--format=%(refname)"]);
     assert!(backing.contains(&observation), "{backing}");
 
@@ -956,8 +956,9 @@ async fn a_stale_adopt_card_whose_reservation_was_taken_over_adopts_nothing() {
         matches!(claimed, rows::Claim::Reserved { .. }),
         "{claimed:?}"
     );
-    crate::jj::delete_contribution_observation(&steward.store, &steward.contribution_id).unwrap();
-    let observation = crate::jj::contribution_observation_ref(&steward.contribution_id);
+    cairn_core_base::jj::delete_contribution_observation(&steward.store, &steward.contribution_id)
+        .unwrap();
+    let observation = cairn_core_base::jj::contribution_observation_ref(&steward.contribution_id);
     let acts_before = rows::acts(db, &steward.contribution_id).await.unwrap();
 
     let card = get(orch, &stale.id).await.unwrap().unwrap();
@@ -1758,7 +1759,9 @@ async fn diverge(steward: &Steward) -> (String, String) {
     let (jj, store) = (&steward.jj, &steward.store);
     std::thread::scope(|scope| {
         scope
-            .spawn(|| crate::jj::import_remote_bookmark(jj, store, "upstream", "main").unwrap())
+            .spawn(|| {
+                cairn_core_base::jj::import_remote_bookmark(jj, store, "upstream", "main").unwrap()
+            })
             .join()
             .unwrap()
     });
@@ -1822,7 +1825,7 @@ async fn release_and_mint(
     })
     .expect("the round's branch is minted");
     assert_eq!(prepared.branch.as_deref(), Some(branch));
-    let minted = crate::jj::bookmark_commit(&steward.jj, &steward.store, branch)
+    let minted = cairn_core_base::jj::bookmark_commit(&steward.jj, &steward.store, branch)
         .expect("the round's branch names a commit");
     let mode = crate::orchestrator::catch_up::mode_for(db, "project", &steward.store, branch)
         .await

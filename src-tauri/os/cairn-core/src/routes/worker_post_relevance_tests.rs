@@ -323,7 +323,7 @@ async fn publish_minted(orch: &Orchestrator, author: &str) -> Published {
     .unwrap()
     .expect("a post_created row");
     drain_fact_log(orch).await;
-    let row = crate::storage::get_fact(&orch.db.local, id)
+    let row = cairn_core_base::storage::get_fact(&orch.db.local, id)
         .await
         .unwrap()
         .unwrap();
@@ -531,17 +531,17 @@ async fn same_second_replies_are_each_read_once_across_pages() {
             recipients: Vec::new(),
             sender_client: None,
         };
-        crate::messages::db::insert_client_reply(&orch.db.local, direct, &client_id)
+        cairn_core_base::messages::insert_client_reply(&orch.db.local, direct, &client_id)
             .await
             .unwrap();
     }
     let mut cursor = None;
     let mut seen = Vec::new();
     loop {
-        let (page, last) = crate::messages::db::query_client_inbox(
+        let (page, last) = cairn_core_base::messages::query_client_inbox(
             &orch.db.local,
             &client_id,
-            crate::messages::db::InboxSide::Replies,
+            cairn_core_base::messages::InboxSide::Replies,
             cursor,
             Some(1),
         )

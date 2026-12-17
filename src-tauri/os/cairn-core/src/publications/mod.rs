@@ -75,7 +75,7 @@ use crate::fleet::{CellPriority, KnownMachinePlatform};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::checks::CheckExecResult;
 use crate::security::RedactionPolicy;
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 use plan::{LegVerdict, TargetSpec, ALL_TARGETS};
 
 pub use cairn_db::storage::publications::{Publication, PublicationLeg, Started, TargetState};
@@ -524,7 +524,7 @@ async fn config_source(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<crate::config::project_source_context::ProjectSourceContext, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -926,7 +926,7 @@ struct ProjectContext {
 }
 
 async fn project_context(orch: &Orchestrator, project_id: &str) -> Result<ProjectContext, String> {
-    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
+    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     let (project_key, repository, default_branch) = db
@@ -945,8 +945,8 @@ async fn project_context(orch: &Orchestrator, project_id: &str) -> Result<Projec
         let config_dir = orch.config_dir.clone();
         let project_repo = std::path::PathBuf::from(&repository);
         tokio::task::spawn_blocking(move || {
-            let jj = crate::jj::environment(&jj_binary_path, &config_dir);
-            crate::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+            let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
+            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
         })
         .await
         .map_err(|error| format!("coordinate repository task failed: {error}"))??
@@ -981,7 +981,7 @@ impl LegPlacer for FleetPlacer {
             // as its checks do; dispatch refuses a Workspace check-class cell
             // without one.
             let db =
-                crate::execution::routing::owning_db_for_project(&self.0.db, &request.project_id)
+                cairn_core_base::routing::owning_db_for_project(&self.0.db, &request.project_id)
                     .await
                     .map_err(|error| error.to_string())?;
             request.item.sealed_workspace_check = seal_workspace_command(
@@ -1057,7 +1057,7 @@ impl Actor {
         Self {
             db: orch.db.local.clone(),
             config_dir: orch.config_dir.clone(),
-            policy: crate::security::redaction_policy(&orch.config_dir),
+            policy: cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir),
             placer: Arc::new(FleetPlacer(orch.clone())),
             name_of: Arc::new(move |executor: &str| fleet.fleet.executor_name_for_text(executor)),
             machines: Arc::new(move || machines.fleet.known_machine_platforms()),
@@ -2183,7 +2183,7 @@ fn builder_name(actor: &Actor, ran: &CheckExecResult) -> Option<String> {
 
 async fn publication_project_key(orch: &Orchestrator, publication: &Publication) -> String {
     let id = publication.project_id.clone();
-    match crate::execution::routing::owning_db_for_project(&orch.db, &id).await {
+    match cairn_core_base::routing::owning_db_for_project(&orch.db, &id).await {
         Ok(db) => db
             .query_opt(
                 "SELECT key FROM projects WHERE id = ?1",
@@ -2613,7 +2613,7 @@ mod tests {
             let actor = Actor {
                 db: db.clone(),
                 config_dir: dir.path().to_path_buf(),
-                policy: crate::security::redaction_policy(dir.path()),
+                policy: cairn_core_base::security::sanitize::redaction_policy(dir.path()),
                 placer: placer.clone(),
                 name_of: Arc::new(|id: &str| id.to_string()),
                 machines: Arc::new(move || fleet.lock().unwrap().clone()),
@@ -3352,9 +3352,9 @@ mod tests {
 
         mod desktop_release {
             use super::*;
-            use crate::jj::ReleaseTag;
             use crate::messages::queued::DeliveryUrgency;
             use cairn_common::executor_protocol::PublicationKind;
+            use cairn_core_base::jj::ReleaseTag;
             use std::sync::atomic::AtomicUsize;
 
             const WIN: &str = desktop::WINDOWS;

@@ -27,12 +27,12 @@ use std::sync::OnceLock;
 
 use cairn_db::turso::params;
 
-use crate::storage::{LocalDb, RowExt};
+use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The api's relay, which every install's channel lives on. Follows
 /// `CAIRN_API_URL`, so a dev instance can be pointed at a local api.
 pub fn relay_url() -> String {
-    crate::api::ApiConfig::default().relay_url()
+    cairn_core_base::api::ApiConfig::default().relay_url()
 }
 
 /// The one HTTP client every relay call goes through: sync, registration, key
@@ -103,7 +103,9 @@ impl EndpointRecord {
 
 const ENDPOINT_COLUMNS: &str = "id,channel_id,project_id,name,provider,topic,status,granted_at,created_at,revoked_at,url,rejected_count,orphaned_at";
 
-fn endpoint_from_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<EndpointRecord> {
+fn endpoint_from_row(
+    row: &cairn_db::turso::Row,
+) -> cairn_core_base::storage::DbResult<EndpointRecord> {
     Ok(EndpointRecord {
         id: row.text(0)?,
         channel_id: row.text(1)?,
@@ -418,7 +420,9 @@ pub struct IngressEventRow {
 
 const EVENT_COLUMNS: &str = "id,endpoint_id,endpoint_name,project_id,relay_event_id,delivery_id,delivery_key,type,verification,sender_json,body,received_at,recorded_at,status,note";
 
-fn event_from_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<IngressEventRow> {
+fn event_from_row(
+    row: &cairn_db::turso::Row,
+) -> cairn_core_base::storage::DbResult<IngressEventRow> {
     Ok(IngressEventRow {
         id: row.i64(0)?,
         endpoint_id: row.text(1)?,

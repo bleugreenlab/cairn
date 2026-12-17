@@ -48,8 +48,8 @@ fn the_slice_matches_the_listing_the_key_is_hashed_from() {
     let globs = selector(&["pins/**", "scripts/check.ts"]);
 
     let config = tempfile::tempdir().unwrap();
-    let jj = crate::jj::environment("jj", config.path());
-    let production = crate::jj::tree_entries(&jj, repo.path(), &commit).unwrap();
+    let jj = cairn_core_base::jj::environment("jj", config.path());
+    let production = cairn_core_base::jj::tree_entries(&jj, repo.path(), &commit).unwrap();
     let keyed: Vec<String> = selected_entries(&production, &globs)
         .into_iter()
         .map(|(path, _)| path.clone())

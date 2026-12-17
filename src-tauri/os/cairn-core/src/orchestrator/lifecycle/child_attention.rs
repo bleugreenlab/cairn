@@ -10,7 +10,7 @@
 use cairn_attention::push::{Boundary, Wake};
 
 use crate::orchestrator::Orchestrator;
-use crate::storage::LocalDb;
+use cairn_core_base::storage::LocalDb;
 
 /// One fact about a child node, as the push that carries it.
 pub(crate) struct ChildFact<'a> {

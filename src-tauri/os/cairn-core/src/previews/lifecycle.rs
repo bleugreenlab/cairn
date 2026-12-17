@@ -43,7 +43,7 @@ use super::select::{self, RunnerChoice};
 pub use super::store::Route;
 use super::store::{self, EventKind, PreviewEvent, PreviewRecord};
 use crate::orchestrator::Orchestrator;
-use crate::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 /// UI-only previews held at once: bound by memory, one Vite on the full
 /// checkout being a 2.1 GB footprint.
@@ -1432,13 +1432,18 @@ pub(crate) async fn branch_changes(
     repo: &Path,
     branch: &str,
     main: &str,
-) -> Result<(crate::diff::BranchRange, Vec<String>), String> {
-    let range =
-        crate::diff::live_branch_range(&orch.jj_binary_path, &orch.config_dir, repo, branch, main)
-            .await?;
-    let store = crate::storage::ObjectStore::new(repo, None)
+) -> Result<(cairn_core_base::diff::BranchRange, Vec<String>), String> {
+    let range = cairn_core_base::diff::live_branch_range(
+        &orch.jj_binary_path,
+        &orch.config_dir,
+        repo,
+        branch,
+        main,
+    )
+    .await?;
+    let store = cairn_core_base::storage::ObjectStore::new(repo, None)
         .map_err(|error| format!("opening the object store: {error}"))?;
-    let changed = crate::storage::range_changed_paths(&store, &range.base, &range.tip)?;
+    let changed = cairn_core_base::storage::range_changed_paths(&store, &range.base, &range.tip)?;
     Ok((range, changed))
 }
 
@@ -1778,7 +1783,7 @@ async fn launch(orch: &Orchestrator, id: &str) -> Result<(), Failure> {
 }
 
 fn backend_key_at(repo: &Path, commit: &str) -> Result<String, String> {
-    let store = crate::storage::ObjectStore::new(repo, None)
+    let store = cairn_core_base::storage::ObjectStore::new(repo, None)
         .map_err(|error| format!("opening the object store: {error}"))?;
     select::backend_tree_key(&store, commit)
 }
@@ -2714,7 +2719,7 @@ async fn install_dependencies(
 }
 
 fn commit_has_path(repo: &Path, commit: &str, path: &str) -> Result<bool, String> {
-    let store = crate::storage::ObjectStore::new(repo, None)
+    let store = cairn_core_base::storage::ObjectStore::new(repo, None)
         .map_err(|error| format!("opening the object store: {error}"))?;
     select::commit_has_path(&store, commit, path)
 }

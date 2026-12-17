@@ -4,8 +4,8 @@
 use super::corroboration::{self, Decision, HoldReason};
 use super::*;
 use crate::execution::main_incidents_store::{self, IncidentDraft};
-use crate::issues::crud::IssueAuthorship;
-use crate::storage::{DbError, DbResult};
+use cairn_core_base::issues::authorship::IssueAuthorship;
+use cairn_core_base::storage::{DbError, DbResult};
 use sha2::{Digest, Sha256};
 
 fn digest(parts: &[&str]) -> String {
@@ -470,7 +470,7 @@ async fn configuration_attribution(
     // Compare the configuration-only projection, not the full hash (which also
     // contains code inputs). Snapshot lookup never consults current store HEAD.
     let changed = tokio::task::spawn_blocking(move || {
-        use crate::config::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
+        use cairn_core_base::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
         fn projection(snapshot: &WorkspaceSnapshot, check: &str) -> Result<Option<String>, String> {
             let Some(bytes) = snapshot.file("config.yaml")? else {
                 return Ok(None);
@@ -1166,7 +1166,11 @@ mod tests {
             "proj",
             "testing",
             &report,
-            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "fixture-device",
+                1,
+            )
+            .unwrap(),
             None,
             &names,
             None,
@@ -1207,7 +1211,11 @@ mod tests {
             "proj",
             "testing",
             &report,
-            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "fixture-device",
+                1,
+            )
+            .unwrap(),
             None,
             &names,
             home,
@@ -1235,7 +1243,7 @@ mod tests {
     #[tokio::test]
     async fn workspace_config_red_is_not_a_tree_failure_without_a_prior_green() {
         let (_temp, db) = fixture().await;
-        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
+        use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
         let home = tempfile::tempdir().unwrap();
         let principal = cairn_common::identity::PrincipalRef::Machine {
             device_id: "fixture-device".into(),
@@ -1416,7 +1424,11 @@ mod tests {
             "proj",
             "testing",
             &exit_report,
-            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "fixture-device",
+                1,
+            )
+            .unwrap(),
             None,
             &names,
             Some(home.path()),
@@ -2575,7 +2587,11 @@ mod tests {
             "proj",
             "testing",
             &report,
-            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "fixture-device",
+                1,
+            )
+            .unwrap(),
             None,
             &names,
             None,
@@ -2682,7 +2698,11 @@ mod tests {
             "proj",
             "testing",
             &report,
-            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "fixture-device",
+                1,
+            )
+            .unwrap(),
             Some((attempt, at_ms)),
             &names,
             None,
@@ -2860,7 +2880,11 @@ mod tests {
             "proj",
             "testing",
             &report,
-            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "fixture-device",
+                1,
+            )
+            .unwrap(),
             Some(("ambiguous-upgrade", 50_000)),
             &names,
             None,
@@ -2978,7 +3002,11 @@ mod tests {
             "proj",
             "testing",
             &report,
-            crate::issues::crud::installation_machine_authorship("fixture-device", 1).unwrap(),
+            cairn_core_base::issues::authorship::installation_machine_authorship(
+                "fixture-device",
+                1,
+            )
+            .unwrap(),
             Some((attempt, 5)),
             &names,
             None,

@@ -36,10 +36,10 @@ use reqwest_oauth as reqwest;
 
 use cairn_web::PageKind;
 
-use cairn_core::internal::browsers::{self, RenderFor};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::web_providers::choices::{self, Gap};
 use cairn_core::web_providers::{self, McpOutcome, Resolved, LIBRARY_LOCATION};
+use cairn_core_base::browsers::{self, RenderFor};
 
 /// Convert an `http(s)://` target to markdown via the active fetch provider.
 /// `mode` reaches every path that converts HTML itself; a provider that
@@ -118,9 +118,14 @@ async fn regular_fetch(
     };
     let attempt = match render_target_allowed(url).await {
         Err(refusal) => Err(format!("refused: {refusal}")),
-        Ok(()) => browsers::render_page(orch, url, reason)
-            .await
-            .map_err(|cause| format!("unavailable: {cause}")),
+        Ok(()) => browsers::render_page(
+            orch.browser_command_tx.as_ref(),
+            &orch.browser_bridge_responses,
+            url,
+            reason,
+        )
+        .await
+        .map_err(|cause| format!("unavailable: {cause}")),
     };
     let rendered = match attempt {
         Ok(rendered) => rendered,

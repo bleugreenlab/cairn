@@ -137,7 +137,7 @@ async fn send(
             ))
         }
     };
-    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             build_failure(
@@ -218,10 +218,10 @@ async fn send(
 mod tests {
     use super::super::dispatch_resource_change;
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
-    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use cairn_core::internal::services::testing::TestServicesBuilder;
-    use cairn_core::internal::storage::{LocalDb, SearchIndex};
+    use cairn_core_base::db::DbState;
+    use cairn_core_base::services::testing::TestServicesBuilder;
+    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     /// A project `prj` with threads `general` (whose session has a live run)
@@ -572,6 +572,7 @@ mod tests {
         let mut found = Vec::new();
         visit(&manifest.join("src"), &mut found);
         visit(&manifest.join("../cairn-core/src"), &mut found);
+        visit(&manifest.join("../cairn-core-base/src"), &mut found);
         assert!(
             found
                 .iter()
@@ -667,7 +668,7 @@ mod tests {
                 "SELECT reply_to, reply_to_guid FROM channel_outbound WHERE rendered_text = 'answer'",
                 (),
                 |row| {
-                    use cairn_core::internal::storage::RowExt;
+                    use cairn_core_base::storage::RowExt;
                     Ok((row.opt_text(0)?, row.opt_text(1)?))
                 },
             )

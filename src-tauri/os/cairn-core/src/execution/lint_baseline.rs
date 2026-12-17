@@ -71,8 +71,8 @@ use crate::execution::check_parsers::{
 };
 use crate::execution::checks::{check_input_hash, checks_contract_at_commit};
 use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot, WitnessedBlobs};
-use crate::jj::{logical_tree_hash, tree_entries, JjEnv};
-use crate::storage::LocalDb;
+use cairn_core_base::jj::{logical_tree_hash, tree_entries, JjEnv};
+use cairn_core_base::storage::LocalDb;
 
 /// The transport variable the runner sets; the executor writes it to the file
 /// named by [`LINT_BASELINE_ENV`].
@@ -751,14 +751,14 @@ pub(crate) struct ReaderBase<'a> {
 /// a base it found without one it is no verdict saying so. Every row it is
 /// given comes back; the `Option` is for callers that read it as an answer.
 pub(crate) async fn judge_recorded_row_conn(
-    conn: &crate::storage::TrackedConnection,
+    conn: &cairn_core_base::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     verdict_platforms: &[String],
     row: CheckResultCacheEntry,
     reader: Option<ReaderBase<'_>>,
     workspace: bool,
-) -> crate::storage::DbResult<Option<CheckResultCacheEntry>> {
+) -> cairn_core_base::storage::DbResult<Option<CheckResultCacheEntry>> {
     let Some(parser) = finding_set_parser(check_name) else {
         return Ok(Some(row));
     };
@@ -1310,8 +1310,9 @@ mod tests {
     #[tokio::test]
     async fn a_run_of_its_own_base_ships_the_own_base_document() {
         let dir = tempfile::tempdir().unwrap();
-        let db = Arc::new(crate::storage::migrated_test_db("lint-baseline-own-base.db").await);
-        let jj = crate::jj::environment("jj", dir.path());
+        let db =
+            Arc::new(cairn_core_base::storage::migrated_test_db("lint-baseline-own-base.db").await);
+        let jj = cairn_core_base::jj::environment("jj", dir.path());
         let governing = BaselineGoverning::InTree;
         let source = LintBaselineSource {
             governing: &governing,

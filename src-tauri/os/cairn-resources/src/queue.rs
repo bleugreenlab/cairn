@@ -4,7 +4,7 @@ use cairn_core::internal::execution::placement::head_of_line::HeadOfLine;
 use cairn_core::internal::execution::queue::QueuePlace;
 use cairn_core::internal::execution::queue::{self, Activity, QueueItem};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::internal::storage::RowExt;
+use cairn_core_base::storage::RowExt;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -216,7 +216,7 @@ async fn view_items(
                 let endorsed_by: Vec<String> = stored.map(|row| row.text(1)).transpose()?
                     .filter(|value| !value.is_empty())
                     .map(|value| serde_json::from_str(&value)).transpose()
-                    .map_err(|error| cairn_core::internal::storage::DbError::Row(error.to_string()))?
+                    .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))?
                     .unwrap_or_default();
                 drop(demands);
                 let mut pending = conn.query(
@@ -811,7 +811,7 @@ mod tests {
             seed_execution, seed_job, seed_project, seed_stored_status,
         };
         let orch = crate::test_support::test_orchestrator(
-            cairn_core::internal::storage::migrated_test_db("queue-operator-drops.db").await,
+            cairn_core_base::storage::migrated_test_db("queue-operator-drops.db").await,
         );
         let db = &orch.db.local;
         seed_project(db).await;

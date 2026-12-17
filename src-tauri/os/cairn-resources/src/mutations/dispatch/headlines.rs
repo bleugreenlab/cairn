@@ -32,11 +32,9 @@ use cairn_common::adjustment::Adjustment;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core::internal::storage::{LocalDb, RowExt};
-use cairn_core::threads::db_store::{
-    self, RowAction, RowKey, RowTarget, WriteScope, WriteStatement,
-};
+use cairn_core::threads::db_store::{RowAction, RowKey, RowTarget, WriteScope, WriteStatement};
 use cairn_core::threads::headlines;
+use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::Value;
 use cairn_uri::CairnResource;
 
@@ -96,7 +94,7 @@ struct LiveLine {
 
 /// The thread's live lines, oldest first.
 async fn live_lines(thread_id: &str) -> Result<Vec<LiveLine>, String> {
-    db_store::open(thread_id)
+    cairn_core_base::threads::store::open(thread_id)
         .await?
         .query_all(
             format!("SELECT id, line FROM headlines WHERE until > {NOW_SQL} ORDER BY id"),
@@ -112,7 +110,7 @@ async fn live_lines(thread_id: &str) -> Result<Vec<LiveLine>, String> {
         .map_err(|error| {
             format!(
                 "failed to read the live headlines: {}",
-                db_store::sanitize_error(error)
+                cairn_core_base::threads::store::sanitize_error(error)
             )
         })
 }
@@ -244,7 +242,7 @@ pub(super) async fn parent_seen(
     let through = seen_through(payload)?;
     let child_uri = cairn_uri::build_thread_uri(project, home);
     let (db, _) = super::threads::project_id(orch, project).await?;
-    let child_id = cairn_core::threads::thread_id_by_home(&db, project, home)
+    let child_id = cairn_core_base::threads::address::thread_id_by_home(&db, project, home)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("{child_uri} not found"))?;
@@ -370,7 +368,7 @@ pub(super) async fn still_live(
         return None;
     }
     let id: i64 = pk.parse().ok()?;
-    let was_live = db_store::open(thread_id)
+    let was_live = cairn_core_base::threads::store::open(thread_id)
         .await
         .ok()?
         .query_opt_i64(

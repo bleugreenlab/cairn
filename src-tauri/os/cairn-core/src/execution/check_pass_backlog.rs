@@ -3,7 +3,7 @@
 //! million rows on the 12-09 store, which the retention rule alone, one page
 //! a turn, would never have reached (cairn/8866).
 //!
-//! A startup task runs [`crate::storage::check_passes::drain_backlog`] with
+//! A startup task runs [`cairn_core_base::storage::check_passes::drain_backlog`] with
 //! the production pacing. Each page is one short write sized by the holds the
 //! pages before it measured, and moves the stored cursor in that same write,
 //! so a restart resumes rather than rescans and a finished walk makes every
@@ -17,9 +17,11 @@
 //! freed pages stay inside the database file for reuse until the operator next
 //! compacts it. [`BACKLOG_ENV`] set to `off` keeps it from starting.
 
-use crate::storage::check_passes::{backlog_state, drain_backlog, DrainPacing, DrainReport};
-use crate::storage::retention::evictor_enabled;
-use crate::storage::{DbResult, LocalDb};
+use cairn_core_base::storage::check_passes::{
+    backlog_state, drain_backlog, DrainPacing, DrainReport,
+};
+use cairn_core_base::storage::retention::evictor_enabled;
+use cairn_core_base::storage::{DbResult, LocalDb};
 
 /// `off` (or `0`, `false`, `no`) keeps the drain from starting at the next
 /// start, the way `CAIRN_RETENTION_EVICTOR` stops the evictor. The retention
