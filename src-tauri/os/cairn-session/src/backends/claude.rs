@@ -1,4 +1,3 @@
-//! Claude stream-json session driver and stream assembly.
 use crate::agent_process::completion::{ClaudeTurnContext, ClaudeTurnOutcome};
 use crate::agent_process::memory::{MemoryProbe, OsMemoryProbe};
 use crate::agent_process::process::{AgentProcessState, RunOccupancy};
@@ -37,30 +36,17 @@ use std::{
 };
 use uuid::Uuid;
 
-/// Application reactions to provider evidence. One host is bound to one run.
-/// The driver owns native protocol ordering; the host owns jobs and credentials.
 pub trait ClaudeHost: Send + Sync {
     fn transcripts(&self) -> &dyn crate::transcripts::TranscriptHost;
     fn error(&self, message: &str);
-    /// Stop the process through host-owned admission release policy.
     fn stop_process(&self);
     fn startup_rejected(&self, message: &str);
-    /// The process wrote its first stdout line: its spawn has finished warming
-    /// up. Called once, from the reader, and must not block it.
     fn first_output(&self);
     fn initialized(&self);
     fn capture_output(&self, output: serde_json::Value);
     fn rate_limit(&self, snapshot: ProviderUsageSnapshot, info: Option<&RateLimitInfo>) -> bool;
-    /// Hold a turn the provider refused for a structured usage limit, without
-    /// completing it: a terminal HTTP 429, or a terminal error result after the
-    /// CLI's synthetic credits message. Called before any completion of that
-    /// turn, so account health and any replacement pin are durable before
-    /// queued work can dispatch. Returns whether the account's health was
-    /// persisted.
     fn provider_limit_result(&self, report: ProviderLimitReport<'_>) -> bool;
     fn context_snapshot(&self, snapshot: ContextTokenState);
-    /// The CLI compacted the conversation itself (`system`/`compact_boundary`).
-    /// The boundary is still recorded in the transcript as any system event is.
     fn native_compaction(&self, compaction: NativeCompaction);
     fn complete(&self, outcome: ClaudeTurnOutcome, context: ClaudeTurnContext);
     fn artifact_handoff(&self);
@@ -70,43 +56,25 @@ pub trait ClaudeHost: Send + Sync {
         identity: &crate::runs::watchdog_ledger::WatchdogIdentity,
         now: i64,
     ) -> Result<(), String>;
-    /// The CLI was refused with a 401 and is retrying; with its 401 wait set it
-    /// is waiting for a different token to be pushed. Must not block the reader.
     fn credential_rejected(&self);
-    /// The CLI acknowledged a pushed credential of `generation`.
     fn credential_acknowledged(&self, generation: u64);
 
     fn eof(&self, report: ClaudeEof);
 }
 
-/// What the reader observed about a turn the provider refused for a usage limit.
 #[derive(Debug, Clone, Copy)]
 pub struct ProviderLimitReport<'a> {
-    /// The terminal result's text, the only place the CLI states a reset clock.
     pub result_text: Option<&'a str>,
-    /// The turn's classification: credit exhaustion or a Consumer Terms
-    /// refusal, reported by an earlier structured error, wins over a bare
-    /// rolling-window 429.
     pub depletion: ProviderDepletion,
-    /// This turn's blocking `rate_limit_event` already persisted the provider's
-    /// own block, which a reset-less re-probe quarantine must not overwrite.
     pub block_recorded: bool,
-    /// The reset that blocking event declared.
     pub blocking_reset: Option<i64>,
-    /// A tool call was issued and its result never reached the stream before the
-    /// refusal. The CLI may already have run it, so resuming without an operator
-    /// could run it again.
     pub tool_in_flight: bool,
     pub now: i64,
 }
 
-/// A compaction the CLI ran on its own conversation, as its `compact_boundary`
-/// event's `compact_metadata` reported it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeCompaction {
-    /// `auto` when the CLI's auto-compact window fired, `manual` for `/compact`.
     pub trigger: Option<String>,
-    /// The context occupancy the CLI compacted from.
     pub pre_tokens: Option<i64>,
 }
 
@@ -126,16 +94,10 @@ impl NativeCompaction {
 pub struct ClaudeEof {
     pub evidence: StreamEvidence,
     pub persisted_rate_limit_quarantine: bool,
-    /// The depletion classified during the last turn, if any.
     pub pending_depletion: Option<ProviderDepletion>,
-    /// Whether a terminal result already handed that turn to
-    /// [`ClaudeHost::provider_limit_result`].
     pub depletion_handled: bool,
-    /// Whether the last turn's blocking `rate_limit_event` persisted a block.
     pub turn_block_recorded: bool,
-    /// The reset that blocking event declared.
     pub blocking_reset: Option<i64>,
-    /// As [`ProviderLimitReport::tool_in_flight`], at the moment stdout closed.
     pub tool_in_flight: bool,
     pub terminal_tool_called: bool,
     pub backend_failure: Option<BackendFailure>,
@@ -156,10 +118,6 @@ impl ClaudeRuntime {
     }
 }
 pub const CLAUDE_BACKEND_NAME: &str = "Claude";
-/// A reset-less terminal 429 proves the account is unavailable now, but says
-/// nothing about a permanent exhaustion window. Quarantine briefly, then route
-/// one launch back as a re-probe rather than inventing immediate recovery or
-/// requiring a manual refresh to escape the snapshot forever.
 pub const TERMINAL_429_REPROBE_AFTER: Duration = Duration::from_secs(5 * 60);
 pub(crate) const TOOL_INPUT_PREVIEW_MAX_CHARS: usize = 512;
 pub(crate) const CLAUDE_TURN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
@@ -187,12 +145,6 @@ pub(crate) fn replace_claude_watchdog_lease(
     Ok(())
 }
 
-/// The provider ended `turn_id`: stop its clock, tombstone it so a lingering
-/// current-turn marker cannot re-arm it, and disarm its lease. The clock lock
-/// is held throughout, as the worker holds it while it decides to re-arm, so
-/// settlement and re-arming never interleave. A slot holding another turn's
-/// lease is left alone, and the disarm is a compare-and-set on a live lease,
-/// so a lease recovery has already claimed is untouched.
 pub(crate) fn settle_claude_watchdog_turn(
     db: Arc<LocalDb>,
     progress_watchdog: &Arc<Mutex<ClaudeTurnProgressWatchdog>>,
@@ -216,10 +168,6 @@ pub(crate) fn settle_claude_watchdog_turn(
     drop(clock);
 }
 
-/// A reader's clock and lease slot, as the run's witness of the turns Cairn
-/// settles. A Claude lease names the Cairn turn itself, so the host's
-/// settlement goes through the same settle the reader uses at a provider
-/// boundary; whichever comes first disarms, and the other finds nothing.
 pub(crate) struct ClaudeLeaseSettler {
     db: Arc<LocalDb>,
     clock: Arc<Mutex<ClaudeTurnProgressWatchdog>>,
@@ -238,7 +186,6 @@ impl crate::agent_process::host_calls::TurnSettleWitness for ClaudeLeaseSettler 
     }
 }
 
-/// Holds a reader's settler registered for its run until the reader ends.
 struct ClaudeSettleRegistration {
     process_state: Arc<AgentProcessState>,
     run_id: String,
@@ -273,32 +220,19 @@ impl Drop for ClaudeSettleRegistration {
     }
 }
 
-/// The process a Claude watchdog arms its leases for.
 pub(crate) struct ClaudeWatchdogProcess<'a> {
     pub run_id: &'a str,
     pub session_id: Option<&'a str>,
     pub boot_id: &'a str,
 }
 
-/// What one watchdog poll decided.
 #[derive(Debug, PartialEq)]
 pub(crate) enum ClaudeWatchdogPoll {
-    /// Nothing to act on.
     Quiet,
-    /// The turn outlasted the clock; this is its lease, read under the same
-    /// clock lock as the decision, so it names exactly the turn that expired.
     Expired(crate::runs::watchdog_ledger::WatchdogIdentity),
-    /// The turn outlasted the clock but no lease was ever armed for it.
     Unleased(String),
 }
 
-/// One watchdog poll, under the clock lock: follow the host's current turn,
-/// arm a lease for a turn that lacks one unless the reader settled it, and
-/// decide whether the watched turn's silence has outlasted the clock.
-///
-/// Settlement takes the same lock, so a turn the reader settles first never
-/// expires, and one it settles after this decision loses at the ledger: its
-/// disarm and the worker's expiry are both compare-and-sets on the live lease.
 pub(crate) fn poll_claude_watchdog(
     clock: &mut ClaudeTurnProgressWatchdog,
     current_turn: Option<&str>,
@@ -346,8 +280,6 @@ pub(crate) fn poll_claude_watchdog(
     }
 }
 
-/// Expire a lease the worker found silent. `Ok(false)` when the lease is no
-/// longer live: the reader settled its turn, or recovery already claimed it.
 pub(crate) fn expire_claude_watchdog_lease(
     db: Arc<LocalDb>,
     identity: &crate::runs::watchdog_ledger::WatchdogIdentity,
@@ -485,13 +417,11 @@ pub fn arm_claude_watchdog_lease(
     .ok_or_else(|| "Claude watchdog lease was not armed".to_string())
 }
 
-// The ledger's progress coalescing is derived from the shortest phase deadline.
 const _: () = assert!(
     CLAUDE_TURN_NO_PROGRESS_TIMEOUT.as_secs() as i64
         >= crate::runs::watchdog_ledger::WATCHDOG_SHORTEST_PHASE_SECS
 );
 
-/// Write the lease's phase and deadline now, uncoalesced.
 pub fn update_claude_watchdog_lease(
     db: Arc<LocalDb>,
     identity: &crate::runs::watchdog_ledger::WatchdogIdentity,
@@ -500,9 +430,6 @@ pub fn update_claude_watchdog_lease(
     refresh_claude_watchdog_lease(db, &mut Default::default(), identity, phase);
 }
 
-/// Refresh the lease for one provider event, through the reader's coalescer:
-/// the stream reports every delta, and the lease needs at most one write per
-/// write interval.
 pub(crate) fn refresh_claude_watchdog_lease(
     db: Arc<LocalDb>,
     writer: &mut crate::runs::watchdog_ledger::WatchdogProgressWriter,
@@ -525,13 +452,6 @@ pub(crate) fn refresh_claude_watchdog_lease(
     }
 }
 
-/// The lease phase after a streamed delta. A delta shows the provider emitting,
-/// so it ends a post-tool continuation: recovery reads `PostToolContinuation`
-/// as "the provider never resumed after a tool result", and a lease that kept
-/// it through the whole response would be recovered down that branch. Under an
-/// outstanding tool (a subagent streaming beneath it) the phase stays
-/// `ToolOutstanding`, which recovery treats like progress, so it costs no
-/// write per subagent message.
 fn claude_lease_phase_after_delta(
     phase: crate::runs::watchdog_ledger::WatchdogPhase,
 ) -> crate::runs::watchdog_ledger::WatchdogPhase {
@@ -542,7 +462,6 @@ fn claude_lease_phase_after_delta(
     }
 }
 
-/// The lease phase after a full (non-delta) event's tool bookkeeping.
 fn claude_lease_phase_after_event(
     tools_pending: bool,
 ) -> crate::runs::watchdog_ledger::WatchdogPhase {
@@ -568,8 +487,7 @@ fn mcp_tool_inventory_diagnostic(tools: &[&str]) -> String {
         .iter()
         .take(MAX_NAMES)
         .map(|name| {
-            // Redact before truncating so a cut credential cannot evade matching.
-            // Debug quoting keeps untrusted names from injecting diagnostic lines.
+            // WHY: redact before truncating so a cut credential cannot evade matching.
             let quoted = format!("{:?}", sanitize_mcp_diagnostic(name));
             let mut chars = quoted.chars();
             let mut bounded: String = chars.by_ref().take(MAX_NAME_CHARS).collect();
@@ -614,11 +532,6 @@ pub fn validate_claude_init(
     ))
 }
 
-/// Bounds a provider turn that has started but emits no further protocol
-/// progress. Tool calls are excluded: their host-owned execution has its own
-/// deadlines and may legitimately remain silent for much longer than a model
-/// inference. This specifically covers a resumed Claude process that accepts a
-/// launch but never emits even an init/result event (CAIRN-3561).
 #[derive(Debug)]
 pub(crate) struct ClaudeTurnProgressWatchdog {
     active_turn_id: Option<String>,
@@ -626,10 +539,7 @@ pub(crate) struct ClaudeTurnProgressWatchdog {
     timeout: Duration,
     pending_tool_count: usize,
     fired: bool,
-    // Turns the reader saw the provider end. The host can leave its
-    // current-turn marker on a turn for a moment after the reader settles it,
-    // and a poll that read the marker before settlement can arrive after it;
-    // neither may re-arm the turn. Kept for the life of the process.
+    // WHY: the host's marker and a pre-settlement poll can both arrive after settlement.
     settled_turns: HashSet<String>,
 }
 
@@ -645,8 +555,6 @@ impl ClaudeTurnProgressWatchdog {
         }
     }
 
-    /// Record that the provider ended `turn_id`. The clock stops watching it
-    /// if it is the active turn, and never watches it again.
     pub fn settle(&mut self, turn_id: &str, now: Instant) {
         self.settled_turns.insert(turn_id.to_owned());
         if self.active_turn_id.as_deref() == Some(turn_id) {
@@ -658,8 +566,6 @@ impl ClaudeTurnProgressWatchdog {
         self.settled_turns.contains(turn_id)
     }
 
-    /// Follow the host's current turn; `true` when the watched turn changed.
-    /// A settled turn is ignored and leaves the clock as it is.
     pub fn observe_turn(&mut self, turn_id: Option<&str>, now: Instant) -> bool {
         if turn_id.is_some_and(|id| self.is_settled(id)) {
             return false;
@@ -697,30 +603,14 @@ impl ClaudeTurnProgressWatchdog {
     }
 }
 
-/// Estimated resident memory of one `claude` process, the claim every Claude
-/// launch (ordinary session or ephemeral call) is admitted against. Claude is
-/// permanently CLI-bound, so each is a dedicated process carrying a Node.js
-/// runtime; ~450 MB is the steady-state RSS observed for one (CAIRN-2543, where
-/// a per-call fan-out of dozens reached tens of GB aggregate and OS-killed the
-/// runner). Admission measures the host and charges this only for spawns the
-/// probe cannot see yet, so it needs the right order of magnitude, not a
-/// per-process reading.
 pub const CLAUDE_PROCESS_RSS_ESTIMATE: u64 = 450 * 1024 * 1024;
 
-/// How many ephemeral Claude calls may run at once. Measured host memory is
-/// the admission decision; these bound only what memory cannot. The cap keeps
-/// process count and file descriptors sane however much memory a host has, and
-/// an unmeasurable host admits at most `unmeasured_host` so it stays protected
-/// (CAIRN-2557 and CAIRN-2548 are the lane's history).
 pub const CLAUDE_CALL_CONCURRENCY: crate::config::CallConcurrency =
     crate::config::CallConcurrency {
         cap: 64,
         unmeasured_host: 4,
     };
 
-/// The operator-facing line describing what the Claude ephemeral-call lane
-/// admits against on this host, from one memory reading. Logged at startup;
-/// the lane measures again on every lease.
 pub fn claude_call_admission_line(
     system: Option<crate::agent_process::memory::SystemMemory>,
 ) -> String {
@@ -750,11 +640,6 @@ pub fn claude_call_admission_line(
     }
 }
 
-/// Claude CLI can report a terminal failure as a `Result` whose subtype is still
-/// `success`. `is_error` is authoritative; this helper turns the structured
-/// failure into a named node-visible diagnosis. Only an actual HTTP 429 is called
-/// a rate limit. The generic case stays neutral because a terminal result can
-/// arrive before or after a tool call and this payload does not prove which.
 pub(crate) fn terminal_result_error_message(data: &serde_json::Value) -> &'static str {
     if result_is_rate_limited(data) {
         "The provider refused the request because its rate limit was reached (HTTP 429). The turn is interrupted and resumable once provider capacity is available."
@@ -763,7 +648,6 @@ pub(crate) fn terminal_result_error_message(data: &serde_json::Value) -> &'stati
     }
 }
 
-/// Log [`claude_call_admission_line`] for this host's memory now.
 pub fn log_claude_call_admission() {
     log::info!(
         "{}",
@@ -771,25 +655,14 @@ pub fn log_claude_call_admission() {
     );
 }
 
-/// State for tracking a durable streaming message.
 #[derive(Debug)]
 pub struct StreamingState {
     stream_id: String,
     version: i32,
     acc: StreamAccumulator,
-    /// When the message stream opened, used to measure reasoning duration.
     opened_at: std::time::Instant,
-    /// Thinking-phase duration in ms, captured at the thinking→content boundary
-    /// (first content delta / consolidated assistant event). None until thinking
-    /// ends; lets finalize report thinking time rather than whole-turn time.
     thinking_ms: Option<i64>,
-    /// Backend wall-clock anchor (epoch ms) for the thinking phase, set once on
-    /// the first non-zero thinking-token count. Emitted on every `streaming-update`
-    /// so any client (including one that opens mid-think) ticks the live duration
-    /// from the true start instead of its own client clock.
     thinking_started_at_ms: Option<i64>,
-    /// Non-persisted live context for a tool call whose JSON input is currently
-    /// being constructed by the backend stream.
     tool_write: Option<StreamingToolWrite>,
 }
 
@@ -806,19 +679,12 @@ impl StreamingState {
         }
     }
 
-    /// Record the thinking→content boundary once, the first time content (a text
-    /// delta or the consolidated assistant message) follows the thinking phase.
-    /// Idempotent: later calls are no-ops so the duration stays the thinking time.
     pub fn capture_thinking_done(&mut self) {
         if self.thinking_ms.is_none() {
             self.thinking_ms = Some(self.opened_at.elapsed().as_millis() as i64);
         }
     }
 
-    /// Record the backend wall-clock start of the thinking phase, once, the first
-    /// time a non-zero thinking-token count is observed for this stream. Idempotent
-    /// and gated on `tokens > 0` so the anchor lands on the first real thinking
-    /// count and never moves afterward.
     pub fn record_thinking_started(&mut self, tokens: Option<u32>) {
         if self.thinking_started_at_ms.is_none() && tokens.map(|t| t > 0).unwrap_or(false) {
             self.thinking_started_at_ms = Some(chrono::Utc::now().timestamp_millis());
@@ -859,8 +725,6 @@ pub(crate) fn trace_claude_first_nonempty_delta(
     let current_turn = host.process_state.get_current_turn_id(run_id);
     let turn_gate = current_turn.as_deref().unwrap_or("untracked");
     if crate::timing::mark_first(format!("claude-nonempty:{run_id}:{turn_gate}")) {
-        // This marks the first visible prose/thinking payload, not first-token latency:
-        // a tool-first turn may not reach it until after one or more tools finish.
         let mut timing = crate::timing::ResumeTimingEvent::new("claude_first_nonempty_delta");
         timing.run_id = Some(run_id);
         timing.session_id = session_id;
@@ -891,9 +755,6 @@ pub(crate) fn trace_claude_first_any_delta(
     }
 }
 
-/// Emit a true-delta `streaming-update`: only the newly-produced scalar tail,
-/// plus the current absolute lengths so the frontend can detect gaps and
-/// self-heal against the DB snapshot.
 #[allow(clippy::too_many_arguments)]
 pub fn emit_streaming_delta(
     host: &ClaudeRuntime,
@@ -942,19 +803,15 @@ pub fn emit_streaming_delta(
     );
 }
 
-/// Evidence belonging to this turn, reset when the next user input arrives.
 #[derive(Default)]
 pub struct ClaudeResultContext {
     pub pending_depletion: Option<ProviderDepletion>,
     pub block_recorded: bool,
     pub terminal_interrupt_ack_pending: bool,
     pub blocking_reset: Option<i64>,
-    /// Some tool_use of this stream has no tool_result yet.
     pub tool_in_flight: bool,
 }
 
-/// The production Result decision boundary. The clock is supplied so recorded
-/// provider payloads can exercise the same routing without waiting on a provider.
 pub fn dispatch_claude_result(
     host: &dyn ClaudeHost,
     is_error: bool,
@@ -962,8 +819,7 @@ pub fn dispatch_claude_result(
     context: ClaudeResultContext,
     now: i64,
 ) -> bool {
-    // Every structured depletion holds: a terminal 429, and a terminal error
-    // after the CLI's synthetic credits message, whose result text is generic.
+    // WHY: completion can flush a queued reply into a launch that must see this depletion.
     if let Some(depletion) = terminal_provider_depletion(is_error, data, context.pending_depletion)
     {
         return host.provider_limit_result(ProviderLimitReport {
@@ -1002,13 +858,6 @@ pub(crate) fn claude_context_used_tokens(usage: &Usage) -> i64 {
         + usage.output_tokens as i64
 }
 
-/// Build a context-token snapshot from a single inference's usage. The Claude
-/// CLI's `message_delta` usage carries the full per-inference occupancy
-/// (prompt + cache + output), so the summed figure is the live context fill for
-/// the current model call. The window is the one the CLI reported, else the
-/// one for the model it resolved at init, else for `model`, the effective
-/// model ([`claude_session_window`]). Pure (no orchestrator), so it can be
-/// unit-tested.
 pub(crate) fn build_claude_context_snapshot(
     run_id: &str,
     session_id: Option<&str>,
@@ -1037,10 +886,6 @@ pub(crate) fn build_claude_context_snapshot(
     }
 }
 
-/// Resolve the run's model and push a context-token snapshot to the frontend.
-/// Shared by the live `message_delta` path (fires once per inference within a
-/// turn) and the end-of-turn `Result` path. Key on the durable `session_id`
-/// variable so resume/fork runs stay attributed to the same gauge.
 pub(crate) fn emit_claude_context_snapshot(
     host: &ClaudeRuntime,
     run_id: &str,
@@ -1059,9 +904,6 @@ pub(crate) fn emit_claude_context_snapshot(
     ));
 }
 
-/// Keep the context window a turn's `result` reports for the session's model
-/// (`modelUsage[model].contextWindow`): the CLI's own answer, which depends on
-/// its version as much as on the model, outranks any table.
 fn record_claude_reported_window(host: &ClaudeRuntime, run_id: &str, result: &serde_json::Value) {
     let (resolved, _) = host.process_state.reported_model_and_window(run_id);
     if let Some(window) = result
@@ -1073,12 +915,6 @@ fn record_claude_reported_window(host: &ClaudeRuntime, run_id: &str, result: &se
     }
 }
 
-/// Build a coarse usage snapshot from a `rate_limit_event`. The CLI reports a
-/// status + reset windows, not a precise usage percent, so this surfaces one
-/// window carrying the reset time and a status-derived remaining figure
-/// (allowed -> 100%, blocking -> 0%). Coarse, but it gives the live usage panel
-/// a real signal where Claude previously had none. `source` distinguishes it
-/// from the precise PTY-probe snapshot.
 pub(crate) fn claude_rate_limit_snapshot(info: &RateLimitInfo) -> ProviderUsageSnapshot {
     let remaining_percent = if info.is_blocking() { 0.0 } else { 100.0 };
     let status = if info.status.is_empty() {
@@ -1115,9 +951,6 @@ pub(crate) fn claude_rate_limit_snapshot(info: &RateLimitInfo) -> ProviderUsageS
     }
 }
 
-/// The backend failure a stderr failure means for the session: a `--resume`
-/// handle the CLI could not find, or a fresh `--session-id` the CLI had
-/// already created a conversation under.
 fn backend_failure(failure: StderrFailure) -> BackendFailure {
     match failure {
         StderrFailure::SessionUnresolvable => BackendFailure::SessionUnresolvable,
@@ -1125,14 +958,6 @@ fn backend_failure(failure: StderrFailure) -> BackendFailure {
     }
 }
 
-/// The stderr drain for a spawned agent process plus any failure it classified.
-///
-/// [`StderrWatch::settle`] joins the drain before reading, so a diagnosis the
-/// process printed on its way out is never lost to a race with stdout EOF.
-/// Joining is bounded rather than polled: the read loop that just ended proves
-/// the child closed stdout, and stderr is closed by the same process exit, so
-/// the drain is already finishing. A timeout here would either race the
-/// classification or tax every crash path with a fixed wait.
 pub struct StderrWatch {
     join: thread::JoinHandle<()>,
     failure: Arc<Mutex<Option<BackendFailure>>>,
@@ -1140,8 +965,6 @@ pub struct StderrWatch {
 }
 
 impl StderrWatch {
-    /// Drain `stderr` on a background thread, logging every line as today and
-    /// recording the first line that classifies as a typed backend failure.
     pub fn spawn(stderr: Box<dyn BufRead + Send>) -> Self {
         let failure = Arc::new(Mutex::new(None));
         let thread_failure = failure.clone();
@@ -1174,7 +997,6 @@ impl StderrWatch {
         }
     }
 
-    /// Join the drain, then report whatever it classified.
     pub fn settle(self) -> Option<BackendFailure> {
         self.settle_with_diagnostics().0
     }
@@ -1197,9 +1019,6 @@ pub(crate) fn finalize_streaming_message(
     host: &ClaudeRuntime,
     db: &Arc<LocalDb>,
     run_id: &str,
-    // The finalize emit is owned by `finalize_stream_emit` (it scopes from the
-    // finalized stream's own run/session), so this path no longer reads the
-    // passed session id; kept in the signature for call-site symmetry.
     _session_id: Option<&str>,
     streaming_state: &mut Option<StreamingState>,
     mut final_event: Option<TranscriptEvent>,
@@ -1208,8 +1027,6 @@ pub(crate) fn finalize_streaming_message(
     let Some(mut state) = streaming_state.take() else {
         return;
     };
-    // Flush buffered chunks before finalize: finalize_stream reconstructs the
-    // final content from the chunk rows, so unflushed tokens would be lost.
     if !state.acc.pending_is_empty() {
         match append_chunks(
             db.clone(),
@@ -1226,8 +1043,6 @@ pub(crate) fn finalize_streaming_message(
             ),
         }
     }
-    // Force the live slot to catch up to the full content before the streaming
-    // snapshot is swapped for the final assistant event.
     if state.acc.has_unemitted() {
         let delta = state.acc.take_emit_delta();
         emit_streaming_delta(
@@ -1241,12 +1056,6 @@ pub(crate) fn finalize_streaming_message(
             state.tool_write.as_ref(),
         );
     }
-    // Stamp reasoning duration on the finalized event when this message carried
-    // thinking. The duration is the thinking phase only — stream open to the
-    // thinking→content boundary captured during streaming — not the whole turn.
-    // Fall back to elapsed-at-finalize only when the boundary was never seen
-    // (e.g. a thinking-only message with no following content). Non-reasoning
-    // messages leave it unset so they carry no duration.
     if counts.thinking.map(|tokens| tokens > 0).unwrap_or(false) {
         if let Some(event) = final_event.as_mut() {
             let ms = state
@@ -1271,14 +1080,7 @@ pub(crate) fn finalize_streaming_message(
     }
 }
 
-/// Fold a newly-arrived consolidated assistant event into one already parked
-/// for deferred finalization. claude-code can emit more than one consolidated
-/// `assistant` event under a single stream before the trailing `message_delta`
-/// (a batched multi-tool turn); parking is a single slot, so without merging
-/// the earlier event's tool calls are lost. Dedup by tool id so this is correct
-/// whether the events are cumulative or disjoint.
 pub fn merge_pending_assistant(parked: &mut TranscriptEvent, incoming: &TranscriptEvent) {
-    // tool_uses: append, skipping ids already present.
     let mut uses = parked.tool_uses.take().unwrap_or_default();
     if let Some(incoming_uses) = incoming.tool_uses.as_ref() {
         for u in incoming_uses {
@@ -1287,8 +1089,6 @@ pub fn merge_pending_assistant(parked: &mut TranscriptEvent, incoming: &Transcri
             }
         }
     }
-    // content: keep parked unless empty; append new only if distinct (guards the
-    // cumulative case where incoming repeats the parked text).
     match (&parked.content, &incoming.content) {
         (None, Some(c)) => parked.content = Some(c.clone()),
         (Some(p), Some(c)) if c != p && !p.contains(c.as_str()) && !c.contains(p.as_str()) => {
@@ -1297,13 +1097,9 @@ pub fn merge_pending_assistant(parked: &mut TranscriptEvent, incoming: &Transcri
         (Some(p), Some(c)) if c.contains(p.as_str()) => parked.content = Some(c.clone()),
         _ => {}
     }
-    // thinking: keep parked unless empty. `Some("")` counts as empty -- a parked
-    // message carrying only private reasoning has no prose to protect, and
-    // treating it as present would swallow the visible prose arriving behind it.
     if parked.thinking.as_deref().unwrap_or("").is_empty() {
         parked.thinking = incoming.thinking.clone();
     }
-    // Recompute legacy single-tool fields to match from_claude_event semantics.
     if uses.len() == 1 {
         parked.tool_name = Some(uses[0].name.clone());
         parked.tool_input = Some(uses[0].input.clone());
@@ -1314,20 +1110,6 @@ pub fn merge_pending_assistant(parked: &mut TranscriptEvent, incoming: &Transcri
     parked.tool_uses = if uses.is_empty() { None } else { Some(uses) };
 }
 
-/// Commit a genuine, fully-emitted assistant message that is still awaiting
-/// deferred finalization, before a suppression path would discard the in-flight
-/// stream (CAIRN-1611).
-///
-/// The reader parks the consolidated `assistant` event in
-/// `pending_final_assistant_event` until its trailing `message_delta` usage
-/// arrives (the order Opus-class models emit). A terminal-tool or host-interrupt
-/// guard must commit that parked message rather than null it: it is a real
-/// transcript event the model produced, never transport noise.
-///
-/// Normally the pending message is paired with its still-open streaming row and
-/// is finalized in place. If that pairing was already broken (the stream row is
-/// gone but a pending event remains), the message is inserted directly so it is
-/// never silently dropped.
 pub fn flush_pending_assistant_before_suppress(
     host: &ClaudeRuntime,
     db: &Arc<LocalDb>,
@@ -1353,9 +1135,6 @@ pub fn flush_pending_assistant_before_suppress(
         );
         return;
     }
-    // Defensive: the streaming row is already gone, so finalize_streaming_message
-    // would early-return and silently drop this message. Insert it directly so a
-    // genuine assistant event is never lost.
     let now = chrono::Utc::now().timestamp() as i32;
     let data = serde_json::to_string(&pending).unwrap_or_default();
     let current_turn = host.process_state.get_current_turn_id(run_id);
@@ -1391,7 +1170,6 @@ pub fn flush_pending_assistant_before_suppress(
 }
 
 impl ClaudeRuntime {
-    /// Reader thread: reads Claude's stream-json stdout and stores events in the database.
     #[allow(clippy::too_many_arguments)]
     pub fn reader_thread(
         host: &ClaudeRuntime,
@@ -1413,10 +1191,7 @@ impl ClaudeRuntime {
         let mut read_failures: usize = 0;
         let mut boundary_checker = TurnBoundaryChecker::new();
         let mut terminal_tool_suspended = false;
-        // Set when we send the terminal-tool boundary interrupt to end a work
-        // turn; consumed by the next `Result{is_error}` (the interrupt ack) so
-        // that stray ack is not misread as a crash of the turn that has since
-        // resumed on this warm process (a follow-up turn). See CAIRN-1576.
+        // WHY: the boundary interrupt's delayed `Result{is_error}` ack is not a follow-up crash.
         let mut terminal_interrupt_ack_pending = false;
         let mut streaming_state: Option<StreamingState> = None;
         let mut last_thinking_tokens: Option<u32> = None;
@@ -1439,9 +1214,6 @@ impl ClaudeRuntime {
             },
         );
         let mut lease_progress = crate::runs::watchdog_ledger::WatchdogProgressWriter::default();
-        // The phase the lease should hold: full events' tool bookkeeping moves
-        // it to a tool phase, and a streamed delta moves a post-tool phase back
-        // to `ProviderProgress` (see `claude_lease_phase_after_delta`).
         let mut lease_phase = crate::runs::watchdog_ledger::WatchdogPhase::ProviderProgress;
         if let Ok(mut watchdog) = progress_watchdog.lock() {
             let current_turn = host.process_state.get_current_turn_id(run_id);
@@ -1535,8 +1307,6 @@ impl ClaudeRuntime {
                                 );
                             }
                         }
-                        // The reader settled the turn, or recovery claimed its
-                        // lease, after the poll decided: not a silent turn.
                         Ok(false) => log::info!(
                             "Claude watchdog expiry for turn {turn_id} found its lease no longer live"
                         ),
@@ -1544,16 +1314,10 @@ impl ClaudeRuntime {
                             "Failed to persist Claude watchdog expiry for turn {turn_id}: {error}"
                         ),
                     }
-                    // Keep watching: a recovery that interrupts the turn keeps
-                    // this process for a successor turn, which needs a watchdog
-                    // as well. This turn does not fire again, and a recovery
-                    // that ends the process ends the reader, and this loop.
                 }
             });
         }
 
-        // Grab the terminal_tool_called flag for this process.
-        // When set, we stop storing events — the session is complete.
         let terminal_tool_flag = host
             .process_state
             .processes
@@ -1562,17 +1326,9 @@ impl ClaudeRuntime {
             .and_then(|p| p.get(run_id).map(|proc| proc.terminal_tool_called.clone()))
             .unwrap_or_else(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
 
-        // EOF-classification signals, observed purely within this reader thread
-        // (set in the loop, read at EOF in the same thread) — plain locals, no
-        // atomics needed. The stream evidence makes a Result-then-EOF a clean
-        // completion regardless of occupancy, and its rate-limit flags drive the
-        // recoverable-exit path and the crash diagnostic. Whether the host
-        // persisted a quarantine is the host's answer, not stream evidence.
         let mut evidence = StreamEvidence::default();
         let mut persisted_rate_limit_quarantine = false;
-        // The CLI reports credit exhaustion as a structured assistant error and
-        // only then a generic error result, so the classification is carried to
-        // the turn's Result. A new user message starts a new turn.
+        // WHY: the CLI reports credit exhaustion as an assistant error before a generic result.
         let mut pending_depletion: Option<ProviderDepletion> = None;
         let mut depletion_handled = false;
         let mut turn_block_recorded = false;
@@ -1660,7 +1416,6 @@ impl ClaudeRuntime {
                                     turn_id,
                                     &host.boot_id,
                                 ) {
-                                    // The new turn's lease is armed in `ProviderProgress`.
                                     Ok(()) => {
                                         lease_phase =
                                             crate::runs::watchdog_ledger::WatchdogPhase::ProviderProgress;
@@ -1684,17 +1439,8 @@ impl ClaudeRuntime {
                             );
                         }
                     }
-                    // A terminal Result seen at any point means the turn completed
-                    // (recorded in `evidence` above, before any branch, so a later
-                    // EOF finalizes Exited).
                     if event.is_terminal() {
-                        // A schema-constrained call returns its result through the
-                        // CLI's StructuredOutput tool, surfaced on the terminal
-                        // result event as `structured_output`. Store it as the
-                        // call's return artifact server-side (CAIRN-2505) BEFORE the
-                        // run finalizes below, so the parent resumes to a
-                        // schema-valid artifact instead of relying on the model to
-                        // have written `cairn:~/return`. Best-effort + idempotent.
+                        // WHY: stored before the run finalizes so the parent resumes onto a valid artifact.
                         if let Some(structured) = raw
                             .get("structured_output")
                             .filter(|v| !v.is_null())
@@ -1706,9 +1452,7 @@ impl ClaudeRuntime {
 
                     if let ClaudeEvent::System { subtype, data, .. } = &event {
                         if subtype == "init" && validate_claude_init(data, &[]).is_err() {
-                            // Close the child first so both output pipes reach
-                            // EOF, then join stderr. Snapshotting the parallel
-                            // drain here would race the actionable MCP error.
+                            // WHY: snapshotting the stderr drain before the child closes would race the MCP error.
                             host.host.stop_process();
                             let diagnostics = stderr_watch
                                 .take()
@@ -1726,10 +1470,6 @@ impl ClaudeRuntime {
                             break;
                         }
                         if subtype == "init" {
-                            // A valid init is direct evidence that Claude Code
-                            // successfully launched on this account. Re-probe now
-                            // so routing and the provider card converge without
-                            // an operator refresh.
                             host.host.initialized();
                             if let Some(model) = data
                                 .get("model")
@@ -1744,8 +1484,6 @@ impl ClaudeRuntime {
                         }
                     }
 
-                    // The facet's one rule for credential events; the host
-                    // routes both into the credential coordinator.
                     match cairn_models::session::events::claude::credential_event(&event) {
                         Some(SessionEvent::CredentialRejected) => {
                             log::info!(
@@ -1792,15 +1530,10 @@ impl ClaudeRuntime {
                         }
                     }
 
-                    // The `init` event reports the tools the CLI actually
-                    // declared to the model. Under `--tools ""` that is only
-                    // MCP tools; anything else means the CLI broke the
-                    // contract, and the tripwire logs it.
                     if let Some(init) = Init::of(&event) {
                         crate::agent_process::toolkits::report_declared_surface(run_id, &init);
                     }
 
-                    // Handle control responses
                     if let ClaudeEvent::ControlResponse {
                         request_id,
                         response,
@@ -1826,9 +1559,6 @@ impl ClaudeRuntime {
                         continue;
                     }
 
-                    // Account rate-limit update: log it (legibility) and surface
-                    // it live to the usage panel. Not stored as a transcript
-                    // event. A blocking status arms the recoverable-exit path.
                     if let ClaudeEvent::RateLimitEvent { rate_limit_info } = &event {
                         log::info!(
                             "Rate-limit event for run {}: status={} type={:?} resets_at={:?} overage_resets_at={:?}",
@@ -1875,12 +1605,10 @@ impl ClaudeRuntime {
                             continue;
                         }
                     }
-                    // Unmodeled event type: ignore cleanly (no warn, no store).
                     if matches!(&event, ClaudeEvent::Unknown) {
                         continue;
                     }
 
-                    // Handle streaming events (skip if session ended via terminal tool)
                     if let ClaudeEvent::StreamEvent {
                         inner,
                         parent_tool_use_id,
@@ -1888,11 +1616,6 @@ impl ClaudeRuntime {
                     } = &event
                     {
                         if terminal_tool_flag.load(std::sync::atomic::Ordering::Acquire) {
-                            // Commit any assistant message parked for deferred
-                            // finalization before discarding the post-boundary
-                            // stream (CAIRN-1611). The `message_delta` that would
-                            // normally finalize it is one of the events this guard
-                            // skips, so flush here or the tool-call event is lost.
                             flush_pending_assistant_before_suppress(
                                 host,
                                 &run_db,
@@ -2115,12 +1838,6 @@ impl ClaudeRuntime {
                                 pending_delta_usage = usage.as_ref().and_then(|usage| {
                                     serde_json::from_value::<Usage>(usage.clone()).ok()
                                 });
-                                // Live context-gauge update. Each inference's
-                                // message_delta usage is the full per-inference
-                                // occupancy, so push a snapshot now rather than
-                                // waiting for the end-of-turn Result. Guard out
-                                // subagent streams so they don't overwrite the
-                                // primary session's gauge.
                                 if parent_tool_use_id.is_none() {
                                     if let Some(usage) = pending_delta_usage.as_ref() {
                                         emit_claude_context_snapshot(
@@ -2152,21 +1869,12 @@ impl ClaudeRuntime {
                         continue;
                     }
 
-                    // After a terminal artifact/tool has armed suspension, keep storing
-                    // tool_result + Result events so native history is complete, but suppress
-                    // any assistant/transport continuation the agent starts before our boundary
-                    // interrupt lands.
                     if terminal_tool_flag.load(std::sync::atomic::Ordering::Acquire)
                         && !matches!(
                             &event,
                             ClaudeEvent::User { .. } | ClaudeEvent::Result { .. }
                         )
                     {
-                        // Commit a genuine assistant message still parked for
-                        // deferred finalization before this guard discards its
-                        // stream (CAIRN-1611). The flush takes the paired stream
-                        // when it commits, so the abort below only fires for an
-                        // orphaned post-boundary placeholder with no real message.
                         flush_pending_assistant_before_suppress(
                             host,
                             &run_db,
@@ -2176,7 +1884,6 @@ impl ClaudeRuntime {
                             &mut pending_final_assistant_event,
                             pending_delta_usage.as_ref(),
                         );
-                        // Delete any streaming placeholder that started after the flag.
                         if let Some(state) = streaming_state.take() {
                             let _ = abort_stream(
                                 run_db.clone(),
@@ -2189,21 +1896,12 @@ impl ClaudeRuntime {
                         continue;
                     }
 
-                    // The terminal-tool boundary interrupt's ack is the next
-                    // Result after we sent it, whichever path below it takes.
-                    // Consume the expectation once, on any Result, so it can
-                    // never leak into a later turn's outcome or settlement.
                     let result_ack_pending = matches!(&event, ClaudeEvent::Result { .. })
                         && std::mem::take(&mut terminal_interrupt_ack_pending);
 
                     if terminal_tool_flag.load(std::sync::atomic::Ordering::Acquire)
                         && matches!(&event, ClaudeEvent::Result { .. })
                     {
-                        // Still process Result for lifecycle (warm transition, finalization).
-                        // After a successful turn-ending tool like `return`, Claude can emit a
-                        // terminal Result with `is_error=true` because we intentionally interrupt
-                        // the session. At that point the tool side effects are already committed,
-                        // so the Result is only transport cleanup and must not overwrite success.
                         if let ClaudeEvent::Result { is_error, data, .. } = &event {
                             if *is_error {
                                 log::info!(
@@ -2211,9 +1909,6 @@ impl ClaudeRuntime {
                                     &run_id[..run_id.len().min(8)]
                                 );
                             }
-                            // An acknowledgement of the boundary interrupt ends
-                            // a turn already settled at its handoff; the current
-                            // marker may name a follow-up turn by now.
                             if !result_ack_pending {
                                 if let Some(turn_id) =
                                     host.process_state.get_current_turn_id(run_id)
@@ -2239,7 +1934,6 @@ impl ClaudeRuntime {
                         continue;
                     }
 
-                    // Finalize streaming placeholder before Result event
                     if matches!(&event, ClaudeEvent::Result { .. }) {
                         finalize_streaming_message(
                             host,
@@ -2299,17 +1993,11 @@ impl ClaudeRuntime {
                         );
                     }
 
-                    // Handle Assistant events during streaming
                     let is_assistant = matches!(&event, ClaudeEvent::Assistant { .. });
                     let has_content =
                         transcript_event.content.is_some() || transcript_event.tool_uses.is_some();
                     let has_thinking = transcript_event.thinking.is_some();
 
-                    // Partial Assistant event: reasoning complete, no content yet. The
-                    // reasoning may be visible prose or PRIVATE (withheld, so the
-                    // message carries no prose at all); both mark the same boundary,
-                    // so this keys on the absence of content rather than the presence
-                    // of prose.
                     if streaming_state.is_some() && is_assistant && !has_content {
                         if let Some(ref mut state) = streaming_state {
                             state.capture_thinking_done();
@@ -2329,17 +2017,11 @@ impl ClaudeRuntime {
                         continue;
                     }
 
-                    // An assistant message carrying only private reasoning has nothing
-                    // to persist: its volume rides the turn's `thinking_tokens`, and a
-                    // row here would be an empty orphan in the transcript.
                     if is_assistant && !has_content && !has_thinking {
                         continue;
                     }
 
-                    // Complete Assistant event (has content or tool_uses) - finalize placeholder.
-                    // Claude Opus can emit the consolidated assistant event before the
-                    // message_delta usage that carries exact thinking tokens, so hold the
-                    // assistant event briefly and finalize when message_delta arrives.
+                    // WHY: Claude can emit the assistant event before the `message_delta` with thinking tokens.
                     if streaming_state.is_some() && is_assistant && has_content {
                         if let Some(state) = streaming_state.as_mut() {
                             state.capture_thinking_done();
@@ -2356,11 +2038,7 @@ impl ClaudeRuntime {
                                 counts,
                             );
                         } else {
-                            // claude-code can emit a second consolidated assistant
-                            // event before the trailing message_delta (a batched
-                            // multi-tool turn). Merge into the parked slot rather
-                            // than overwriting it, or the earlier event's tool
-                            // calls are lost (CAIRN-2249).
+                            // WHY: a batched multi-tool turn can emit a second consolidated event before that delta.
                             match pending_final_assistant_event.as_mut() {
                                 Some(parked) => merge_pending_assistant(parked, &transcript_event),
                                 None => {
@@ -2372,33 +2050,11 @@ impl ClaudeRuntime {
                         continue;
                     }
 
-                    // After a host-initiated interrupt (durable dependency wait
-                    // via suspend_run_for_durable_wait, or user stop_session) the
-                    // CLI cancels the in-flight tool call and emits an interrupt
-                    // notice ("[Request interrupted by user]") + an error
-                    // tool_result ("The user doesn't want to proceed..."). Those
-                    // are transport artifacts of our own interrupt, not real agent
-                    // output, so suppress them. The window opens when occupancy
-                    // flips to Idle and closes when the run resumes (begin_turn /
-                    // transition_to_active). Let Result fall through to its handler
-                    // below so the warm transition logic stays unchanged.
-                    //
-                    // The terminal-tool boundary interrupt is the same thing with
-                    // a tighter race: it warms the work turn and a follow-up turn
-                    // can resume before its own interrupt notice arrives,
-                    // so occupancy is no longer Idle by then. `terminal_interrupt_
-                    // ack_pending` covers exactly that window, so the work turn's
-                    // "[Request interrupted by user]" notice is suppressed instead
-                    // of being stored against the now-current follow-up turn
-                    // (CAIRN-1576).
+                    // WHY: the interrupt notice and "doesn't want to proceed" tool_result are artifacts of
+                    // Cairn's own interrupt, including a boundary interrupt a follow-up turn outruns.
                     if (host.was_interrupted(run_id) || terminal_interrupt_ack_pending)
                         && !matches!(&event, ClaudeEvent::Result { .. })
                     {
-                        // The genuine assistant message that issued the
-                        // now-interrupted tool call may still be parked for
-                        // deferred finalization (its `message_delta` never arrived
-                        // before the abort). Commit it before discarding the
-                        // interrupt-notice stream (CAIRN-1611).
                         flush_pending_assistant_before_suppress(
                             host,
                             &run_db,
@@ -2420,7 +2076,6 @@ impl ClaudeRuntime {
                         continue;
                     }
 
-                    // Store event in database
                     {
                         let now = chrono::Utc::now().timestamp() as i32;
                         let event_id = ids::mint_child(run_id);
@@ -2469,10 +2124,6 @@ impl ClaudeRuntime {
                         let inserted = match inserted {
                             Ok(inserted) => inserted,
                             Err(error) => {
-                                // A dropped transcript write is silent data loss:
-                                // the event never reaches the chat, the digest, or
-                                // replay. Surface it rather than folding it into a
-                                // "nothing inserted" bool (CAIRN-3290).
                                 log::error!(
                                     "Failed to store {} event for run {}: {}",
                                     event_type,
@@ -2491,13 +2142,8 @@ impl ClaudeRuntime {
                                 event_counts,
                             );
                         }
-
-                        // Todos are written through the `write` tool against a job's
-                        // todos URI and stored directly in the todos table — no event
-                        // sniffing needed.
                     }
 
-                    // Check for turn completion
                     if let ClaudeEvent::Result { is_error, data, .. } = &event {
                         let depletion =
                             terminal_provider_depletion(*is_error, data, pending_depletion);
@@ -2506,11 +2152,6 @@ impl ClaudeRuntime {
                             evidence.record_terminal_rate_limit();
                         }
                         let ack_pending = result_ack_pending;
-                        // The provider ended its turn, whatever Cairn makes of
-                        // the Cairn turn. Read the marker before dispatch: the
-                        // host's warm transition clears it. An acknowledgement
-                        // ends a turn already settled at its handoff, and the
-                        // marker may name a follow-up turn by now.
                         if !ack_pending {
                             if let Some(turn_id) = host.process_state.get_current_turn_id(run_id) {
                                 settle_claude_watchdog_turn(
@@ -2557,10 +2198,6 @@ impl ClaudeRuntime {
                                 error
                             );
                         }
-                        // The interrupt produces a delayed Result{is_error} ack. The
-                        // work turn is warmed right here, and a follow-up turn may
-                        // resume before that ack arrives — flag it so the ack is
-                        // swallowed rather than crashing the follow-up turn.
                         terminal_interrupt_ack_pending = true;
                         if let Some(turn_id) = host.process_state.get_current_turn_id(run_id) {
                             settle_claude_watchdog_turn(
@@ -2593,7 +2230,6 @@ impl ClaudeRuntime {
         parse_summary.parse_failures = Some(parse_metrics.failures + read_failures);
         parse_summary.emit();
 
-        // Finalize any remaining durable stream on EOF
         finalize_streaming_message(
             host,
             &run_db,
@@ -2618,8 +2254,6 @@ impl ClaudeRuntime {
             backend_failure: stderr_watch.and_then(StderrWatch::settle),
         });
 
-        // EOF retries a transient release failure from finalization. The host
-        // retains the dead handle until the generation-fenced release succeeds.
         host.host.stop_process();
     }
 }
@@ -2687,8 +2321,6 @@ mod tests {
         assert_eq!(watchdog.expired(started + timeout * 3), None);
 
         assert!(watchdog.observe_turn(Some("turn-2"), started + timeout * 3));
-        // A poll that sampled the settled marker before settlement does not
-        // disturb the turn after it.
         assert!(!watchdog.observe_turn(Some("turn-1"), started + timeout * 3));
         assert_eq!(
             watchdog.expired(started + timeout * 4),
@@ -2713,8 +2345,6 @@ mod tests {
         };
         assert!(message.contains("HTTP 429"));
     }
-    /// CLI 2.1.302 resolves `sonnet` and `haiku` to the 5.5 generation, whose
-    /// window is 1M; the alias alone would read 200k.
     #[test]
     fn build_claude_context_snapshot_reads_5_5_windows_from_the_resolved_model() {
         let usage = Usage {
@@ -2743,10 +2373,6 @@ mod tests {
 
 #[cfg(test)]
 mod lease_phase_tests {
-    //! The reader's lease phase through the progress coalescer, event by event
-    //! as the reader handles them: every event refreshes at the per-event site
-    //! (a delta first moving the phase), and a full event refreshes again after
-    //! its tool bookkeeping.
     use super::*;
     use crate::runs::watchdog_ledger::{
         WatchdogIdentity, WatchdogPhase, WatchdogProgressWriter,
@@ -2755,9 +2381,7 @@ mod lease_phase_tests {
 
     enum Event {
         Delta,
-        /// A full event that leaves a tool outstanding (a tool call).
         ToolCall,
-        /// A full event with no tool outstanding (a tool result, a text block).
         Settled,
     }
 
@@ -2823,7 +2447,6 @@ mod lease_phase_tests {
         assert_eq!(reader.stored, WatchdogPhase::ProviderProgress);
         assert_eq!(reader.writes, writes + 1);
 
-        // A minute of further deltas writes once per coalescing interval.
         let writes = reader.writes;
         for now in 2..62 {
             for _ in 0..41 {
@@ -2833,7 +2456,6 @@ mod lease_phase_tests {
         assert_eq!(reader.stored, WatchdogPhase::ProviderProgress);
         assert!(reader.writes - writes <= (60 / WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS) as usize);
 
-        // The next tool event sets the tool phase again, at once.
         let writes = reader.writes;
         reader.handle(Event::ToolCall, 62);
         assert_eq!(reader.stored, WatchdogPhase::ToolOutstanding);
@@ -2850,11 +2472,6 @@ mod lease_phase_tests {
         assert_eq!(reader.writes, writes);
     }
 
-    /// Ten minutes at 41 deltas a second with a tool round every minute: a
-    /// full text-block event, the tool call, four silent seconds of tool, its
-    /// result, then deltas again. Each round changes phase five times (post-
-    /// tool, progress, tool outstanding, post-tool, progress), and each change
-    /// is one write; the rest is one write per coalescing interval.
     #[test]
     fn ten_minutes_of_streaming_with_a_tool_round_a_minute_stays_bounded() {
         let mut reader = Reader::new();
@@ -2947,16 +2564,11 @@ mod startup_inventory_tests {
 
 #[cfg(test)]
 mod depletion_order_tests {
-    //! The reader must hand a turn's depletion to the host before it completes
-    //! that turn: completion can flush a queued reply into a new launch, which
-    //! has to see the depleted account's health and the replacement pin.
     use super::*;
     use crate::transcripts::stream_store::FinalizedStream;
     use crate::transcripts::TranscriptHost;
     use cairn_db::storage::RowExt;
 
-    // Credit exhaustion arrives as a structured error before a generic 429
-    // result; the hold must learn it is credits, not a rolling window that heals.
     #[test]
     fn a_credit_depletion_reaches_the_terminal_hold_as_credits() {
         let host = RecordingHost::default();
@@ -3104,10 +2716,6 @@ mod depletion_order_tests {
         host
     }
 
-    /// One provider turn that ends in a `result` disarms its lease as the
-    /// provider's end, on the `result` itself, while the host's marker still
-    /// names the turn (this host never clears it), and the watchdog does not
-    /// re-arm it before the reader shuts down.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_turn_ending_in_a_result_leaves_no_live_lease() {
         let db = Arc::new(cairn_db::storage::migrated_test_db("claude-result-disarms.db").await);
@@ -3179,8 +2787,6 @@ mod depletion_order_tests {
         calls
     }
 
-    /// The CLI's own compaction reaches the host with what it reported, and is
-    /// still recorded as a transcript boundary.
     #[tokio::test]
     async fn a_cli_compaction_reaches_the_host_and_the_transcript() {
         let boundary = serde_json::json!({
@@ -3221,9 +2827,6 @@ mod depletion_order_tests {
         assert!(init.data.contains("claude-opus-4-7"));
     }
 
-    // A job that selected no model still runs on one: the CLI names it in its
-    // init. The live gauge reads the window from that reported model rather
-    // than inventing a default for a model it never saw.
     #[tokio::test]
     async fn the_live_gauge_reads_the_window_of_the_model_the_cli_reported() {
         let db = Arc::new(cairn_db::storage::migrated_test_db("claude-reported-model.db").await);
@@ -3285,9 +2888,6 @@ mod depletion_order_tests {
         assert_eq!(snapshot.context_window, Some(1_000_000));
     }
 
-    // The table reads `claude-sonnet-5` as 200k, the window CLI 2.1.220 gives
-    // it; a CLI that reports 1M for it in a turn's result is believed from then
-    // on, for every later inference of the process.
     #[tokio::test]
     async fn the_live_gauge_adopts_the_window_a_result_reports() {
         let db = Arc::new(cairn_db::storage::migrated_test_db("claude-reported-window.db").await);
@@ -3365,9 +2965,6 @@ mod depletion_order_tests {
         assert_eq!(windows.last(), Some(&Some(1_000_000)), "{windows:?}");
     }
 
-    // The credits shape: a structured synthetic error, then a generic error
-    // result with no 429 status. It holds like any other limit and never
-    // completes the turn.
     #[tokio::test]
     async fn a_credits_message_before_a_generic_error_result_holds() {
         let calls = run_script(&[
@@ -3384,10 +2981,6 @@ mod depletion_order_tests {
         );
     }
 
-    // An account whose owner has not accepted Anthropic's updated terms: a
-    // structured HTTP 400 and then the failed result repeating it. The turn
-    // holds as that refusal, so the host holds the account and repins the
-    // session the way a limit does, and never completes the turn.
     #[tokio::test]
     async fn a_consumer_terms_refusal_holds_as_terms_acceptance() {
         const REFUSAL: &str = "API Error: 400 We've updated our Consumer Terms and Privacy Policy. You'll need to accept them in claude.ai with the email in /status to continue.";
@@ -3411,7 +3004,6 @@ mod depletion_order_tests {
             ]
         );
 
-        // Any other 400 is the turn's failure, not the account's.
         let calls = run_script(&[
             r#"{"type":"result","subtype":"success","session_id":"s1","is_error":true,"api_error_status":400,"result":"API Error: 400 prompt is too long"}"#,
         ])
@@ -3419,8 +3011,6 @@ mod depletion_order_tests {
         assert_eq!(calls, ["complete", "eof:handled=false:blocking=false"]);
     }
 
-    // A blocking limit event and then the process exits with no result: the
-    // reader reports it at EOF, unhandled, for the host to hold.
     #[tokio::test]
     async fn a_blocking_exit_without_a_result_reaches_eof_unhandled() {
         let calls = run_script(&[
@@ -3449,9 +3039,6 @@ mod depletion_order_tests {
         );
     }
 
-    // Recorded 2026-09-03 (run ef12efb6): the CLI ran a tool and sent its
-    // follow-up request (`num_turns: 2`), which was refused, yet no tool_result
-    // reached the stream first. Automatic resume could repeat that tool call.
     #[tokio::test]
     async fn a_limit_with_an_unanswered_tool_call_reports_the_tool_in_flight() {
         let fixture = include_str!("../../tests/fixtures/claude_limit_tool_in_flight.jsonl");
@@ -3466,8 +3053,6 @@ mod depletion_order_tests {
         );
     }
 
-    // The clean ordering seen in 83 of the 86 recorded mid-turn limits: the
-    // tool's result is on the stream before the refused request.
     #[tokio::test]
     async fn a_limit_after_the_tool_result_does_not_report_a_tool_in_flight() {
         let fixture = include_str!("../../tests/fixtures/claude_limit_tool_answered.jsonl");
@@ -3517,9 +3102,6 @@ mod depletion_order_tests {
 
 #[cfg(test)]
 mod watchdog_settlement_tests {
-    //! The reader settles a turn when the provider ends it: the lease is
-    //! disarmed, and a current-turn marker the host leaves behind cannot re-arm
-    //! it. Settlement never reaches past the turn it names.
     use super::*;
     use crate::runs::watchdog_ledger::WatchdogIdentity;
     use cairn_db::storage::RowExt;
@@ -3561,7 +3143,6 @@ mod watchdog_settlement_tests {
         )
     }
 
-    /// The turn a poll expired, if it expired one with its lease in hand.
     fn poll(
         clock: &Clock,
         db: &Arc<LocalDb>,
@@ -3576,10 +3157,6 @@ mod watchdog_settlement_tests {
         }
     }
 
-    /// The reader settles a turn after the worker decided it was silent but
-    /// before the worker expired its lease. The settlement's disarm wins the
-    /// ledger, the expiry finds no live lease (so no recovery is started), and
-    /// the worker goes on to watch the next turn.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_result_settling_between_the_expiry_decision_and_the_expiry_wins() {
         let db = seeded_db("claude-settle-races-expiry.db").await;
@@ -3605,8 +3182,6 @@ mod watchdog_settlement_tests {
                     "turn-1",
                     "provider_turn_completed",
                 );
-                // Wall-clock times past every lease's deadline, so only the
-                // lease's state decides whether an expiry wins.
                 let late = chrono::Utc::now().timestamp() + 3_600;
                 let raced = expire_claude_watchdog_lease(db.clone(), &decided, late).unwrap();
 
@@ -3646,16 +3221,9 @@ mod watchdog_settlement_tests {
         assert_eq!(lifecycle_count(&db, "turn-2", "expired").await, 1);
     }
 
-    /// A host whose artifact handoff warms the work turn and starts a
-    /// follow-up on the same process, as a waiting message would. It records,
-    /// for each turn completion, whether it was the handoff's acknowledgement
-    /// and the follow-up lease's state at that moment.
     struct HandoffHost {
         process_state: Arc<AgentProcessState>,
         db: Arc<LocalDb>,
-        // Whether the follow-up starts with the terminal-tool flag cleared (the
-        // acknowledgement takes the ordinary Result path) or still set (it
-        // takes the terminal-tool Result path).
         clear_flag_at_handoff: bool,
         completes: Mutex<Vec<(bool, Option<String>)>>,
     }
@@ -3675,9 +3243,6 @@ mod watchdog_settlement_tests {
 
     impl crate::transcripts::TranscriptHost for HandoffHost {
         fn insert_event(&self, event: EventInsert) -> Result<bool, String> {
-            // The agent's terminal tool (a `return`, an artifact write) has
-            // set the flag by the time its result is stored, which the reader
-            // does before it checks for the turn boundary.
             if event.event_type == "tool_result" {
                 self.terminal_flag().store(true, Ordering::Release);
             }
@@ -3752,11 +3317,6 @@ mod watchdog_settlement_tests {
         fn eof(&self, _report: ClaudeEof) {}
     }
 
-    /// A terminal tool's boundary interrupt hands the work turn off and a
-    /// follow-up starts on the warm process before the interrupt's
-    /// acknowledging `result` arrives. The acknowledgement settles nothing, in
-    /// whichever Result path it takes, and is consumed there: the follow-up's
-    /// own `result` then settles the follow-up.
     async fn assert_handoff_ack_leaves_the_follow_up_to_its_own_result(
         clear_flag_at_handoff: bool,
     ) {
@@ -3902,8 +3462,6 @@ mod watchdog_settlement_tests {
         assert_eq!(lifecycle_count(&db, "turn-1", "disarmed").await, 1);
     }
 
-    /// A late settlement of an earlier turn leaves the next turn's lease and
-    /// clock alone, and a lease recovery has claimed stays recovery's.
     #[tokio::test(flavor = "multi_thread")]
     async fn settlement_reaches_only_the_live_lease_of_the_turn_it_names() {
         let db = seeded_db("claude-settled-watchdog-scope.db").await;

@@ -10,11 +10,6 @@ use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
-/// Persist positive evidence that Codex completed its post-tool response without
-/// producing a recordable item. This event is independent of recovery
-/// eligibility: artifact handoffs, uncertain classification, and a spent
-/// recovery budget must retain the evidence that the provider response itself
-/// completed empty.
 pub fn store_codex_zero_item_response_event(
     host: &CodexRuntime,
     run_id: &str,
@@ -74,8 +69,6 @@ pub fn store_event(
     );
 }
 
-/// Store `event` on Cairn turn `turn_id`, or on no turn when the provider turn
-/// it belongs to was untracked, rather than on whichever turn is current.
 pub(crate) fn store_event_for_turn(
     host: &CodexRuntime,
     run_id: &str,
@@ -95,8 +88,6 @@ pub(crate) fn store_event_for_turn(
     );
 }
 
-/// Emit a true-delta `streaming-update`: only the newly-produced scalar tail
-/// plus current absolute lengths so the frontend can detect gaps and self-heal.
 pub fn emit_streaming_delta(
     emitter: &Arc<dyn cairn_platform::services::emitter::EventEmitter>,
     run_id: &str,
@@ -116,8 +107,6 @@ pub fn emit_streaming_delta(
     );
 }
 
-/// Flush the accumulator's buffered chunks to the DB and advance the stream
-/// version. Caller ensures there is something to flush.
 fn flush_codex_pending(state: &mut StreamingState, run_db: &Arc<LocalDb>) -> Result<(), String> {
     let pending = state.acc.take_pending();
     let result = append_chunks(run_db.clone(), &state.stream_id, state.version, &pending)?;
@@ -305,8 +294,6 @@ pub fn store_usage_result_event(
         queued_message_id: None,
         raw,
     };
-    // A tracked Cairn turn has one provider terminal result, regardless of
-    // terminal notification kind or replay after the early handoff.
     let event_id = turn_id
         .map(|id| format!("{id}:codex-result"))
         .unwrap_or_else(|| ids::mint_child(run_id));
@@ -487,13 +474,8 @@ fn store_event_with_id_for_turn(
     explicit_turn_id: Option<Option<&str>>,
 ) {
     let now = chrono::Utc::now().timestamp() as i32;
-    // Transcript crossing (CAIRN-3822). Codex's discrete event path reaches the
-    // durable row and the frontend emission without passing through the
-    // streaming finalizer, so it needs the guard in its own right.
     let data = event.clone().observed().to_event_json();
 
-    // A completion carries its accepted owner, including an explicitly untracked
-    // turn. It must never acquire attribution from a successor's current pointer.
     let current_turn = match explicit_turn_id {
         Some(turn_id) => turn_id.map(str::to_string),
         None => host.process_state.get_current_turn_id(run_id),
@@ -537,8 +519,6 @@ fn finalize_streaming_with_event(
     let Some(mut state) = streaming_state.take() else {
         return;
     };
-    // Flush buffered chunks before finalize: finalize_stream reconstructs the
-    // final content from chunk rows, so unflushed tokens would be lost.
     if !state.acc.pending_is_empty() {
         if let Err(error) = flush_codex_pending(&mut state, run_db) {
             log::warn!(
@@ -548,7 +528,6 @@ fn finalize_streaming_with_event(
             );
         }
     }
-    // Force the live slot to the full content before the snapshot is swapped.
     if state.acc.has_unemitted() {
         let d = state.acc.take_emit_delta();
         emit_streaming_delta(emitter, &state.run_id, &state.stream_id, &d);

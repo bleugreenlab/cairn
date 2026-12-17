@@ -1,7 +1,6 @@
 use crate::agent_process::process::{AgentProcessState, ProcessIdentity, ProcessTurnOwner};
 use cairn_models::types::usage::ProviderUsageSnapshot;
 
-/// Host admission of a provider-initiated turn, after the host reconciles its job.
 pub enum GoalTurnAdmission {
     Admitted {
         owner: ProcessTurnOwner,
@@ -13,26 +12,12 @@ pub enum GoalTurnAdmission {
     },
 }
 
-/// Why a provider-started goal turn is fenced instead of admitted as the job's
-/// continuation. A fenced turn gets no Cairn turn: the host reasserts the goal
-/// pause and interrupts exactly that provider turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GoalTurnFence {
-    /// A durable wait owns the predecessor; its resolution starts the successor.
     DurableWait,
-    /// The predecessor ended in an operator Stop.
     UserStop,
-    /// The predecessor ended by handing off the terminal artifact.
     ArtifactHandoff,
-    /// Cairn has explicitly started a newer provider turn for the running
-    /// Cairn turn and has not yet bound its start: this start was queued
-    /// before that delivery, and the provider has already left it. Nothing is
-    /// paused or interrupted, since either would reach the delivered turn.
     Superseded,
-    /// The job has ended (complete, failed or cancelled), so nothing may
-    /// continue it. An idle or blocked job is not fenced: a delegated task
-    /// that waits on its own child goes idle between turns, and its goal
-    /// continuation is what carries it forward.
     JobEnded,
 }
 
@@ -57,8 +42,6 @@ pub trait CodexHost: Send + Sync {
         message: &Value,
         id: &Value,
     ) -> Result<(), String>;
-    /// Answer the server's request for fresh ChatGPT tokens. Spends a refresh
-    /// token, so it stays with the host.
     fn refresh_tokens(&self, id: &Value) -> Result<(), String>;
     fn capture_output(&self, output: Value);
     fn account_usage(&self, snapshot: ProviderUsageSnapshot);
@@ -68,23 +51,17 @@ pub trait CodexHost: Send + Sync {
         provider_turn_id: &str,
         registration: &ProcessIdentity,
     ) -> Result<Option<GoalTurnAdmission>, String>;
-    /// Interrupt the turn at its terminal tool's boundary, as a handoff.
     fn interrupt(
         &self,
         identity: &ProcessIdentity,
         owner: Option<&ProcessTurnOwner>,
     ) -> Result<(), String>;
-    /// Why Cairn interrupted `provider_turn_id`, consuming the record; `None`
-    /// when it never asked. Called once per terminal notification.
     fn take_interrupt_cause(&self, provider_turn_id: &str) -> Option<InterruptCause>;
     fn artifact_handoff(
         &self,
         identity: &ProcessIdentity,
         owner: Option<&ProcessTurnOwner>,
     ) -> bool;
-    /// Terminalize the run whose provider turn could not enter Cairn's
-    /// ownership. `evidence` says why, already reported through [`Self::error`];
-    /// the host keeps it as the run's failure cause.
     fn watchdog_arm_failed(&self, evidence: &str) -> Result<(), String>;
 
     fn recover_watchdog(
@@ -105,14 +82,6 @@ pub struct CodexRuntime {
     pub host: Arc<dyn CodexHost>,
 }
 
-/// Answer `message` through `host` if it is a server request: the token
-/// refresh from the session's login, anything else through the host's request
-/// handling. Says whether it was one.
-///
-/// A session's own server answers its thread-less requests here from its
-/// router as they arrive, even while a thread is still opening; its reader
-/// answers the rest (a turn's approvals) here too, in stream order behind the
-/// items they concern.
 fn answer_server_request(host: &dyn CodexHost, message: &Value) -> bool {
     match Notification::parse(message) {
         Notification::AuthTokensRefreshRequest { id } => {
@@ -132,10 +101,6 @@ fn answer_server_request(host: &dyn CodexHost, message: &Value) -> bool {
 }
 
 impl CodexRuntime {
-    /// Route a session's own app-server for it from now on, before its thread
-    /// opens: each thread-less server request (the token refresh) is answered
-    /// through this host as it arrives, and every other message reaches the
-    /// returned channel, in order, for the session's reader.
     pub fn own_server(
         &self,
         client: Arc<AppServerClient>,
@@ -190,9 +155,6 @@ use std::thread;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
 
-/// Normalize provider status without deciding the Cairn run or workflow state.
-/// An interrupted turn carries `interruption`, who stopped it; any other
-/// outcome drops it.
 pub(crate) fn codex_turn_completion(
     status: ProviderTurnStatus<'_>,
     usage: Option<Usage>,
@@ -220,7 +182,6 @@ pub(crate) const CODEX_TURN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(
 pub(crate) const CODEX_POST_TOOL_SILENCE_TIMEOUT: Duration = Duration::from_secs(120);
 pub(crate) const CODEX_TURN_WATCHDOG_POLL: Duration = Duration::from_secs(1);
 pub(crate) const CODEX_TURN_WATCHDOG_HEARTBEAT: Duration = Duration::from_secs(15);
-// The ledger's progress coalescing is derived from the shortest phase deadline.
 const _: () = assert!(
     CODEX_POST_TOOL_SILENCE_TIMEOUT.as_secs() as i64
         >= crate::runs::watchdog_ledger::WATCHDOG_SHORTEST_PHASE_SECS
@@ -297,9 +258,6 @@ pub(crate) fn watchdog_lifecycle(
     })
 }
 
-/// Disarm `identity`'s lease if it is still live, and record why. A lease that
-/// is no longer live (recovery claimed it, or another disarm won) is left to
-/// whoever took it, but a disarm that loses is worth a trace.
 fn disarm_codex_lease(
     db: &Arc<LocalDb>,
     identity: crate::runs::watchdog_ledger::WatchdogIdentity,
@@ -340,11 +298,6 @@ fn disarm_codex_lease(
     }
 }
 
-/// An owned watchdog's clock and lease slot, as the run's witness of the turns
-/// Cairn settles. The clock remembers which Cairn turn its provider turn was
-/// bound to when the lease was armed, and arming swaps the lease under the
-/// clock lock, so a settlement decided under that lock names exactly one
-/// lease: the one armed for the turn Cairn settled.
 pub(crate) struct CodexLeaseSettler {
     state: Arc<Mutex<CodexTurnProgressWatchdog>>,
     identity: Arc<Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>>,
@@ -352,12 +305,6 @@ pub(crate) struct CodexLeaseSettler {
 }
 
 impl CodexLeaseSettler {
-    /// Start watching the provider turn a durably armed `identity` names, bound
-    /// to `cairn_turn_id`. The lease and the turn it guards change together
-    /// under the clock lock, which is where a settlement decides what it
-    /// disarms. The reader captures the owner before it arms, so Cairn may
-    /// already have settled that turn (an operator stop on another thread):
-    /// such a lease is disarmed here instead of watched.
     fn install(
         &self,
         identity: crate::runs::watchdog_ledger::WatchdogIdentity,
@@ -396,7 +343,6 @@ impl crate::agent_process::host_calls::TurnSettleWitness for CodexLeaseSettler {
         let Ok(mut clock) = self.state.lock() else {
             return;
         };
-        // Remembered for a lease the reader has yet to install for this turn.
         clock.settled_cairn_turns.insert(cairn_turn_id.to_string());
         if clock.cairn_turn_id.as_deref() != Some(cairn_turn_id) {
             return;
@@ -419,9 +365,7 @@ impl crate::agent_process::host_calls::TurnSettleWitness for CodexLeaseSettler {
 
 pub(crate) struct OwnedCodexWatchdog {
     state: Arc<Mutex<CodexTurnProgressWatchdog>>,
-    /// `state`, as the run's witness of calls the gateway serves for it.
     host_call_witness: std::sync::Weak<dyn crate::agent_process::host_calls::HostCallWitness>,
-    /// Kept alive here; the run's turn-settle registry holds it weakly.
     settler: Arc<CodexLeaseSettler>,
     process_state: Arc<crate::agent_process::process::AgentProcessState>,
     identity: Arc<Mutex<Option<crate::runs::watchdog_ledger::WatchdogIdentity>>>,
@@ -479,8 +423,6 @@ impl OwnedCodexWatchdog {
             CODEX_TURN_NO_PROGRESS_TIMEOUT,
             CODEX_POST_TOOL_SILENCE_TIMEOUT,
         )));
-        // A call a functions.exec cell makes reaches the gateway with no item
-        // event, so the gateway itself tells this watchdog it is serving one.
         let host_call_witness: std::sync::Weak<
             dyn crate::agent_process::host_calls::HostCallWitness,
         > = Arc::downgrade(&state) as _;
@@ -490,9 +432,6 @@ impl OwnedCodexWatchdog {
         let identity = Arc::new(Mutex::new(
             None::<crate::runs::watchdog_ledger::WatchdogIdentity>,
         ));
-        // Cairn can settle a turn the provider keeps open (a terminal artifact
-        // ends the Cairn turn at a tool boundary), so the host tells this
-        // watchdog itself rather than waiting for the reader to notice.
         let settler = Arc::new(CodexLeaseSettler {
             state: state.clone(),
             identity: identity.clone(),
@@ -551,9 +490,6 @@ impl OwnedCodexWatchdog {
         }
     }
 
-    /// Arm a lease for provider turn `turn_id`, bound to Cairn turn
-    /// `cairn_turn_id` when the provider turn has one, so Cairn settling that
-    /// turn disarms it.
     pub fn arm(&self, turn_id: &str, cairn_turn_id: Option<&str>) -> Result<(), WatchdogArmError> {
         let session_id = required_watchdog_session(self.session_id.clone())?;
         self.disarm("provider_turn_replaced");
@@ -655,26 +591,17 @@ impl OwnedCodexWatchdog {
     }
 }
 
-/// What one poll of an owned watchdog's worker leaves the thread to do.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum WorkerTick {
     Continue,
-    /// The in-memory watchdog is unreadable; the thread exits and durable
-    /// reconciliation takes over the lease.
     StatePoisoned,
 }
 
-/// What an owned watchdog's worker thread carries from one poll to the next.
 pub(crate) struct WatchdogWorker {
     last_phase: Option<CodexTurnWatchdogPhase>,
     last_persisted_progress: u64,
     progress_writer: crate::runs::watchdog_ledger::WatchdogProgressWriter,
     last_heartbeat: Instant,
-    /// The lease generation this worker already expired. Its recovery owns
-    /// that lease from then on, and the worker carries on with the next turn
-    /// armed on the run: recovery often keeps the process (a post-tool
-    /// interrupt, an uncertain outcome), so a worker that stopped at its first
-    /// expiry would leave every later turn on the run armed but untended.
     expired_generation: Option<String>,
 }
 
@@ -691,13 +618,6 @@ impl Default for WatchdogWorker {
 }
 
 impl WatchdogWorker {
-    /// Persist the watched turn's phase and deadline when they move (coalesced
-    /// by the ledger's [`WatchdogProgressWriter`]), heartbeat the lease, and
-    /// on expiry hand it to `recover`. A coalesced refresh leaves the progress
-    /// unpersisted, so later polls retry it and the final deadline of a turn
-    /// that stopped progressing lands within one write interval.
-    ///
-    /// [`WatchdogProgressWriter`]: crate::runs::watchdog_ledger::WatchdogProgressWriter
     pub(crate) fn tick(
         &mut self,
         state: &Mutex<CodexTurnProgressWatchdog>,
@@ -705,8 +625,7 @@ impl WatchdogWorker {
         db: &Arc<LocalDb>,
         recover: impl FnOnce(&crate::runs::watchdog_ledger::WatchdogIdentity, i64),
     ) -> WorkerTick {
-        // Keep the snapshot and its durable write ordered with reader renewals.
-        // Recovery itself runs outside this lock: it may wait on the reader.
+        // WHY: recovery runs outside this lock because it may wait on the reader.
         let clock = state;
         let Ok(mut state) = clock.lock() else {
             return WorkerTick::StatePoisoned;
@@ -771,8 +690,6 @@ impl WatchdogWorker {
             }
         }
         drop(state);
-        // A retry can renew while the coalesced refresh is in flight. Its
-        // durable retry marker fences the ordinary write.
         if let Some((phase, deadline)) = phase.zip(deadline).filter(|(phase, _)| {
             refresh_ordinary
                 && (self.last_phase != Some(*phase) || self.last_persisted_progress != progress)
@@ -946,8 +863,6 @@ pub(crate) struct ProviderTurnFailureState {
     terminalized: bool,
 }
 
-/// The provider turn a notification belongs to: the id it names, else the turn
-/// this reader last saw start.
 pub fn provider_turn_id(
     msg: &Value,
     current_turn_id: &Arc<Mutex<Option<String>>>,
@@ -964,11 +879,6 @@ fn turn_id_or_cached(
         .or_else(|| current_turn_id.lock().ok().and_then(|guard| guard.clone()))
 }
 
-/// Whether a terminal notification names a provider turn other than the one
-/// this reader is serving. Such a notification arrives late, after Cairn
-/// settled that turn some other way (a recovery, an interrupt) and the run went
-/// on to a newer turn, so it may neither end the newer turn nor give the run
-/// its cause. A notification naming no turn belongs to the current one.
 pub(crate) fn names_a_superseded_turn(
     notification_turn_id: Option<&str>,
     current_turn_id: &Arc<Mutex<Option<String>>>,
@@ -1019,9 +929,6 @@ pub fn clear_cached_provider_turn_if_current(
     true
 }
 
-/// The context-gauge snapshot for a token-usage notification. Occupancy comes
-/// from the wire crate's reading of `tokenUsage.last`, never `total`. Records
-/// a valid reported window so delivery sizing does not depend on the catalog.
 pub(crate) fn codex_context_tokens_from_notification(
     process_state: &AgentProcessState,
     params: &Value,
@@ -1042,9 +949,7 @@ pub(crate) fn codex_context_tokens_from_notification(
         model,
         used_tokens: context.used_tokens,
         context_window: context.context_window,
-        // Codex only streams the effective modelContextWindow. Its separate
-        // auto-compact threshold is not on the notification, so leave this for
-        // a future Codex-protocol surface rather than guessing.
+        // WHY: Codex streams only the effective window, never its auto-compact threshold.
         auto_compact_limit: None,
         reasoning_tokens: Some(context.reasoning_tokens),
         last_output_tokens: Some(context.last_output_tokens),
@@ -1078,9 +983,6 @@ pub(crate) fn codex_tool_result_event(
     }
 }
 
-/// A tool call this reader saw start and has not yet seen complete, with the
-/// provider turn and Cairn turn it started in. A code-mode cell's call can
-/// outlive its turn, so its completion may arrive after both have moved on.
 struct OpenToolCall {
     provider_turn: Option<String>,
     cairn_turn: Option<String>,
@@ -1093,8 +995,6 @@ fn is_tool_item(item: &Value) -> bool {
     )
 }
 
-/// Remember the tool call `id` that `msg` started, bound to the turns it
-/// started in. Says whether the call is new.
 fn track_tool_call(
     open: &mut HashMap<String, OpenToolCall>,
     owners: &CodexReaderOwners,
@@ -1105,7 +1005,6 @@ fn track_tool_call(
         return false;
     }
     let provider_turn = notification_turn_id(msg);
-    // Captured now: the provider turn's binding is consumed at its end.
     let cairn_turn = owners
         .peek(provider_turn)
         .flatten()
@@ -1120,11 +1019,6 @@ fn track_tool_call(
     true
 }
 
-/// Record a completed tool item's result and close its call. `late_turn` is
-/// `Some` for a completion that arrived after its provider turn stopped being
-/// the live one: it is stored on the Cairn turn the call started in (`None`
-/// inside for an untracked turn) instead of the current one. Returns the
-/// call's id.
 #[allow(clippy::too_many_arguments)]
 fn record_tool_completion(
     host: &CodexRuntime,
@@ -1191,15 +1085,11 @@ pub(crate) struct CodexTurnWatchdogExpiry {
     turn_id: String,
     phase: CodexTurnWatchdogPhase,
     elapsed: Duration,
-    /// The last thing the provider said before going quiet, and how long
-    /// before the expiry it said it.
     last_notification: Option<(Cow<'static, str>, Duration)>,
     reasoning_items_since_tool: u32,
 }
 
 impl CodexTurnWatchdogExpiry {
-    /// What the expiry's lifecycle row records, so every expiry explains
-    /// itself: which phase, how long, and what was last heard.
     fn details(&self) -> Value {
         serde_json::json!({
             "provider_turn_id": self.turn_id,
@@ -1214,10 +1104,6 @@ impl CodexTurnWatchdogExpiry {
     }
 }
 
-/// A stable label for a notification, for the watchdog's record of the last
-/// thing the provider said. Items carry their type, and a method this reader
-/// does not model carries its method name, so an expiry after one can say
-/// what arrived.
 pub(crate) fn notification_label(notification: &Notification<'_>) -> Cow<'static, str> {
     fn item_label(prefix_started: bool, item: &Value) -> &'static str {
         let item_type = item.get("type").and_then(Value::as_str).unwrap_or("");
@@ -1274,11 +1160,7 @@ pub(crate) struct CodexTurnProgressWatchdog {
     retry: Option<CodexRetryEpisode>,
     retry_ended: bool,
     active_turn_id: Option<String>,
-    /// The Cairn turn the active provider turn was bound to when its lease
-    /// was armed.
     cairn_turn_id: Option<String>,
-    /// Cairn turns the host has settled on this run; no lease is installed
-    /// for one of them afterwards.
     settled_cairn_turns: HashSet<String>,
     last_forward_progress_at: Instant,
     general_timeout: Duration,
@@ -1287,9 +1169,7 @@ pub(crate) struct CodexTurnProgressWatchdog {
     outstanding_tool_ids: HashSet<String>,
     fired: bool,
     progress_sequence: u64,
-    /// The last notification the reader saw, whatever it was, and when.
     last_notification: Option<(Cow<'static, str>, Instant)>,
-    /// Reasoning items the provider started since the last tool boundary.
     reasoning_items_since_tool: u32,
 }
 
@@ -1326,17 +1206,10 @@ impl CodexTurnProgressWatchdog {
         self.reasoning_items_since_tool = 0;
     }
 
-    /// Note the last notification heard, for the expiry's diagnostics. It is
-    /// not progress: only what [`Self::record_forward_progress`] counts is.
     pub fn observe_notification(&mut self, label: impl Into<Cow<'static, str>>, now: Instant) {
         self.last_notification = Some((label.into(), now));
     }
 
-    /// The provider started or finished a reasoning item. A reasoning model
-    /// thinks between a tool result and its next action, and with reasoning
-    /// summaries off these item boundaries are all it shows of that thinking,
-    /// so they are forward progress: a visibly reasoning turn is judged by the
-    /// general timeout, not the post-tool one.
     pub fn record_reasoning_item(&mut self, started: bool, now: Instant) {
         if started && self.active_turn_id.is_some() {
             self.reasoning_items_since_tool = self.reasoning_items_since_tool.saturating_add(1);
@@ -1344,11 +1217,6 @@ impl CodexTurnProgressWatchdog {
         self.record_forward_progress(now);
     }
 
-    /// The provider started a context compaction. Codex compacts after a
-    /// turn's tools finish and before its follow-up request, sending nothing
-    /// until the compaction completes, which can take minutes. A running
-    /// compaction is progress, judged by the general timeout rather than the
-    /// post-tool one.
     pub fn record_compaction_started(&mut self, now: Instant) {
         self.record_forward_progress(now);
     }
@@ -1429,19 +1297,12 @@ impl CodexTurnProgressWatchdog {
         matched
     }
 
-    /// The gateway began serving a call for this run that no provider item
-    /// announced. It holds the turn in `ToolOutstanding` like any tool, and
-    /// returns the turn it was taken under; with no active turn it is ignored,
-    /// so a call never arms a cleared turn.
     pub fn start_host_call(&mut self, call_id: &str, now: Instant) -> Option<String> {
         let turn_id = self.active_turn_id.clone()?;
         self.start_tool(call_id.to_string(), now);
         Some(turn_id)
     }
 
-    /// The gateway answered a call it began under `turn_id`. Completes the
-    /// tool only while that turn is still the active one and still holds the
-    /// call, so a late answer cannot move a successor turn's phase.
     pub fn complete_host_call(&mut self, call_id: &str, turn_id: &str, now: Instant) -> bool {
         if self.active_turn_id.as_deref() != Some(turn_id)
             || !self.outstanding_tool_ids.contains(call_id)
@@ -1508,8 +1369,6 @@ impl crate::agent_process::host_calls::HostCallWitness for Mutex<CodexTurnProgre
     }
 }
 
-/// Provider identifiers bind once to the Cairn owner observed at admission.
-/// Consuming a binding precedes every callback which can launch another turn.
 struct CodexReaderOwners {
     identity: ProcessIdentity,
     one_shot: bool,
@@ -1553,9 +1412,6 @@ impl CodexReaderOwners {
         bindings
     }
 
-    /// A thread route is not a turn binding. Content needs both the explicit
-    /// provider identity and the still-live host owner; terminal/usage reports
-    /// retain their separate accounting path after retirement.
     fn accepts_content(
         &self,
         state: &AgentProcessState,
@@ -1637,8 +1493,6 @@ impl CodexReaderOwners {
     ) -> Option<Option<Usage>> {
         self.take_retired_usage(id).or_else(|| {
             owner.filter(|owner| owner.accounting_only()).map(|_| {
-                // A retirement can race terminal parsing. Only the accumulator
-                // still bound to this provider may supply the unfrozen usage.
                 if id == active_id {
                     active_usage.take_turn_usage()
                 } else {
@@ -1666,12 +1520,6 @@ impl CodexReaderOwners {
     }
 }
 
-/// One frame read after the reader's registration stopped being current. Only
-/// accounting is applied: usage accrues to the binding it names without moving
-/// the live gauge, and a terminal for a provider turn this reader already bound
-/// records that exact owner's result. Admission, interrupts, diagnostics and
-/// lifecycle belong to the registration's successor or its teardown. Returns
-/// whether a terminal was accounted.
 #[allow(clippy::too_many_arguments)]
 fn account_retired_notification(
     host: &CodexRuntime,
@@ -1730,8 +1578,6 @@ fn account_retired_notification(
     let Some(owner) = owners.accept(provider_turn_id.as_deref()) else {
         return false;
     };
-    // Every binding of a retired registration is retired; only the accumulator
-    // still bound to this provider may supply usage that was never frozen.
     let usage = owners
         .take_retired_usage(provider_turn_id.as_deref())
         .unwrap_or_else(|| {
@@ -1798,9 +1644,6 @@ impl CodexRuntime {
         current_turn_id: Arc<Mutex<Option<String>>>,
         backend_key: String,
         run_db: Arc<LocalDb>,
-        // True for a one-shot pooled attachment (a call): the reader ends at its
-        // first terminal turn. False for every session, dedicated or pooled,
-        // whose reader outlives its turns and ends only when its channel closes.
         ephemeral: bool,
         registration: ProcessIdentity,
     ) {
@@ -1820,17 +1663,11 @@ impl CodexRuntime {
         log::debug!("codex_app_server: reader started");
         let mut streaming_state: Option<StreamingState> = None;
         let mut usage_accumulator = CodexTurnUsageAccumulator::default();
-        // Unlike the client's cache, this moves only when this reader accepts
-        // a start. A host may already have sent S while P's reports are queued.
         let mut accounting_provider_id = current_turn_id.lock().ok().and_then(|id| id.clone());
         let mut last_agent_message_text: Option<String> = None;
         let mut open_tool_calls: HashMap<String, OpenToolCall> = HashMap::new();
         let mut tool_output_chars: HashMap<String, i32> = HashMap::new();
         let mut terminal_tool_suspended = false;
-        // `false` means the provider completed a response after returning a tool
-        // result without Cairn recording another response item. This is reset at
-        // the tool-result boundary, not at the provider-turn boundary: Codex can
-        // run several model responses inside one turn.
         let mut recorded_item_after_tool_result = true;
         let mut provider_turn_failures: HashMap<String, ProviderTurnFailureState> = HashMap::new();
         let mut deferred_goal_turns: HashSet<String> = HashSet::new();
@@ -1862,9 +1699,6 @@ impl CodexRuntime {
                 .process_state
                 .is_process_identity_current(&registration)
             {
-                // Host shutdown removes the handle before its process's last
-                // frames drain. Turns this reader bound still owe their usage;
-                // whoever retired the registration settles their lifecycle.
                 if account_retired_notification(
                     host,
                     &msg,
@@ -1905,8 +1739,6 @@ impl CodexRuntime {
             } = notification
             {
                 let cached = current_turn_id.lock().ok().and_then(|id| id.clone());
-                // A provider successor may enter after retirement or be deferred,
-                // but a different start cannot rename a still-live delivery.
                 if cached.as_deref().is_some_and(|id| id != turn_id)
                     && owners.accepts_content(
                         &host.process_state,
@@ -1917,13 +1749,7 @@ impl CodexRuntime {
                     continue;
                 }
             }
-            // A tool call's completion outlives the gate below: a code-mode
-            // cell keeps running after its turn ends, and its result belongs
-            // to the Cairn turn the call started in. Everything else from a
-            // turn that is no longer live is still dropped.
-            // A call this reader saw start completes only under the turn it
-            // started in, so a completion naming another turn (even the live
-            // one) cannot take it away from its own.
+            // WHY: a code-mode cell outlives its turn; its result belongs to the turn it started in.
             if let Notification::ItemCompleted { item, .. } = &notification {
                 let id = is_tool_item(item)
                     .then(|| json_string(item.pointer("/id")))
@@ -2012,8 +1838,6 @@ impl CodexRuntime {
                 () => {
                     if !terminal_tool_suspended
                         && {
-                            // Calls left open by an earlier turn do not hold
-                            // this one's boundary.
                             let current = current_turn_id.lock().ok().and_then(|id| id.clone());
                             !open_tool_calls
                                 .values()
@@ -2044,9 +1868,6 @@ impl CodexRuntime {
                             host, &run_db, emitter, &mut streaming_state, session_id.as_deref(),
                         );
                         if host.host.artifact_handoff(&registration, boundary_owner.as_ref()) {
-                            // Keep P's aggregate AND cumulative baseline on its binding.
-                            // S's first snapshot must use last, not a thread-total delta
-                            // which may include P usage that has not arrived yet.
                             owners.freeze_accounting(provider_id.as_deref(), std::mem::take(&mut usage_accumulator));
                             owned_watchdog.disarm_turn(provider_id.as_deref(), "artifact_handoff");
                             crate::backends::codex::events::emit_codex_run_turn_completed(emitter, run_id);
@@ -2056,7 +1877,6 @@ impl CodexRuntime {
             }
 
             match notification {
-                // Answered above, before the terminal-tool filter.
                 Notification::ServerRequest { .. }
                 | Notification::AuthTokensRefreshRequest { .. } => {}
                 Notification::TurnStarted { turn_id } => {
@@ -2429,9 +2249,6 @@ impl CodexRuntime {
                         &current_turn_id,
                         &progress_watchdog,
                     );
-                    // Taken on every terminal notification, so a cause never
-                    // outlives its turn: a turn that completed while its
-                    // interrupt was in flight drops it here.
                     let interrupt_cause = completed_provider_turn_id
                         .as_deref()
                         .and_then(|id| host.host.take_interrupt_cause(id));
@@ -2448,11 +2265,6 @@ impl CodexRuntime {
                     let Some(owner) = owners.accept(completed_provider_turn_id.as_deref()) else {
                         continue;
                     };
-                    // Codex closed the turn over tool calls it has not completed.
-                    // The host sets aside whatever of them is still open on its
-                    // side; this line is the provider's half of that evidence.
-                    // They stay tracked, so a completion that arrives later is
-                    // still recorded on this turn.
                     let mut open: Vec<&String> = open_tool_calls
                         .iter()
                         .filter(|(_, call)| call.provider_turn == completed_provider_turn_id)
@@ -2518,25 +2330,13 @@ impl CodexRuntime {
                         continue;
                     }
 
-                    // Publish provider terminality before finalization. Recovery
-                    // may be waiting for this exact notification while the
-                    // finalizer performs database and orchestration work.
+                    // WHY: published before finalization because recovery may be waiting for it.
                     log::info!(
                         "codex provider turn terminal notification observed: kind=turn/completed provider_turn_id={:?} observed_at_ms={}",
                         completed_provider_turn_id,
                         chrono::Utc::now().timestamp_millis()
                     );
-                    // Disarm before Cairn's own completion bookkeeping, which
-                    // marks the turn complete and parks the run warm. A lease
-                    // still active in that window is claimable by a reconciler
-                    // for a turn that has already ended.
-                    // Schema-constrained call (CAIRN-2505): when the turn's final
-                    // agent message is the native structured output, capture it as
-                    // the return artifact server-side BEFORE the run finalizes.
-                    // Self-guarding (a no-op for any run without an output
-                    // contract) and idempotent (a no-op if the model also wrote
-                    // cairn:~/return), so non-call turns and schema-less codex
-                    // sessions are unaffected.
+                    // WHY: a lease live while completion parks the run warm is claimable for an ended turn.
                     if owner_is_current && status == ProviderTurnStatus::Completed {
                         if let Some(value) = last_agent_message_text
                             .as_deref()
@@ -2607,14 +2407,9 @@ impl CodexRuntime {
                             owner,
                             process_identity: registration.clone(),
                             failure_disposition,
-                            // A provider status names no cause. A fatal error
-                            // reported before it already ended this turn and
-                            // carried its own.
                             fatal_cause: None,
                         },
                     );
-                    // A pooled call is a single one-shot turn: its turn/completed
-                    // is terminal, so stop consuming and let the thread exit.
                     if ephemeral {
                         break;
                     }
@@ -2690,8 +2485,6 @@ impl CodexRuntime {
                     {
                         continue;
                     }
-                    // Interrupt acknowledgement is the terminal notification,
-                    // not completion of Cairn's downstream finalization.
                     log::info!(
                         "codex provider turn terminal notification observed: kind=turn/aborted provider_turn_id={:?} observed_at_ms={}",
                         aborted_provider_turn_id,
@@ -2736,8 +2529,6 @@ impl CodexRuntime {
                     if let Some(turn_id) = aborted_provider_turn_id.as_deref() {
                         provider_turn_failures.remove(turn_id);
                     }
-                    // A pooled call's aborted turn is terminal (killed or
-                    // failed): stop consuming and exit the thread.
                     if ephemeral {
                         break;
                     }
@@ -2972,8 +2763,6 @@ impl CodexRuntime {
                         host.host.error(&fatal_cause);
 
                         if let Some(turn_id) = error_provider_turn_id.as_deref() {
-                            // The turn is over; a cause recorded for it has
-                            // nothing left to attribute.
                             host.host.take_interrupt_cause(turn_id);
                         }
                         host.host.complete(
@@ -2997,7 +2786,6 @@ impl CodexRuntime {
                                 .or_default()
                                 .terminalized = true;
                         }
-                        // A pooled call's fatal error is terminal: exit the thread.
                         if ephemeral {
                             break;
                         }
@@ -3014,8 +2802,6 @@ impl CodexRuntime {
                         };
                         if let Some(accumulator) = detached {
                             accumulator.observe(params);
-                            // Accounting for a settled binding cannot alter the live gauge
-                            // or move the active provider turn's cumulative baseline.
                             continue;
                         }
                         if let Some(id) = usage_id.as_deref() {
@@ -3082,11 +2868,6 @@ impl CodexRuntime {
             );
         }
 
-        // No reader serves the thread any more, so a pooled attachment lets it
-        // go. Only the attachment that holds the thread can, and a lost
-        // server's attachments belong to its loss, so this does nothing after a
-        // release or a server death. Reached whether the reader broke on a
-        // terminal turn or the channel closed under it.
         host.host.reader_closed();
     }
 }
@@ -3172,7 +2953,6 @@ mod tests {
         let second = state.rotate_turn_if_owned(&original, "second").unwrap();
         let third = state.rotate_turn_if_owned(&second, "third").unwrap();
         assert_eq!(owners.peek(Some("p1")).unwrap().unwrap(), third);
-        // An unnamed initial binding follows the same explicit authorization.
         let mut initial = CodexReaderOwners::new(&state, identity, &Mutex::new(None), false);
         let fourth = state.rotate_turn_if_owned(&third, "fourth").unwrap();
         assert_eq!(owners.accept(Some("p1")).unwrap().unwrap(), fourth);
@@ -3294,11 +3074,6 @@ mod tests {
             }
         }
     }
-    /// cairn/6410: after one expiry the run's worker must still tend the next
-    /// turn's lease. It used to stop at its first expiry, so on a run whose
-    /// recovery kept the process every later lease sat at its arming values, no
-    /// progress, phase or heartbeat ever persisted, until the periodic
-    /// reconciler claimed it.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_worker_keeps_tending_the_run_after_an_expiry() {
         use crate::runs::watchdog_ledger::{
@@ -3371,14 +3146,12 @@ mod tests {
                 .state,
             WatchdogLeaseState::Expired
         );
-        // A further poll on the expired lease leaves it to its recovery.
         assert_eq!(
             worker.tick(&state, &identity, &db, |id, _| recovered.push(id.clone())),
             WorkerTick::Continue
         );
         assert_eq!(recovered.len(), 1);
 
-        // Recovery kept the process, and the provider starts the next turn.
         let second = lease_for("provider-2", "generation-2");
         arm(second.clone()).await;
         *identity.lock().unwrap() = Some(second);
@@ -3561,10 +3334,6 @@ mod tests {
             CodexTurnWatchdogPhase::ProviderProgress
         );
     }
-    /// cairn/4634: a completed read, then the model reasons. Codex shows that
-    /// reasoning only as `reasoning` item boundaries (summaries are off), and
-    /// the post-tool window would cut it off. A reasoning item moves the turn
-    /// back to the general timeout.
     #[test]
     fn a_reasoning_item_after_a_completed_read_holds_the_turn_past_the_post_tool_window() {
         let start = Instant::now();
@@ -3646,10 +3415,6 @@ mod tests {
         );
     }
 
-    /// Codex compacts context after a turn's tools finish and before its
-    /// follow-up request, silent until the compaction completes. A started
-    /// compaction holds the turn past the post-tool window, and the general
-    /// timeout still catches one that never finishes.
     #[test]
     fn a_started_compaction_holds_the_turn_past_the_post_tool_window() {
         let started = json!({
@@ -3824,10 +3589,6 @@ mod tests {
             CodexTurnWatchdogPhase::PostToolContinuation
         );
     }
-    /// Cairn settling a turn disarms the lease armed for exactly that turn,
-    /// before the provider says anything, so the worker has nothing left to
-    /// expire; a settlement for any other turn, or one that arrives after
-    /// recovery claimed the lease, changes nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_cairn_settlement_disarms_only_the_lease_armed_for_its_turn() {
         use crate::agent_process::host_calls::TurnSettleWitness;
@@ -3917,7 +3678,6 @@ mod tests {
                 && event.reason.as_deref() == Some("turn_settled")));
         assert!(settler.identity.lock().unwrap().is_none());
 
-        // Past both deadlines, the worker finds nothing to expire.
         std::thread::sleep(Duration::from_millis(10));
         let mut recovered = Vec::new();
         WatchdogWorker::default().tick(&settler.state, &settler.identity, &db, |id, _| {
@@ -3929,8 +3689,6 @@ mod tests {
             WatchdogLeaseState::Disarmed
         );
 
-        // A late settlement of the earlier turn leaves the next one armed, and
-        // a settlement after recovery claimed the lease leaves it recovery's.
         let second = lease_for("provider-2");
         arm(second.clone()).await;
         settler.install(second.clone(), Some("cairn-2"));
@@ -3947,9 +3705,6 @@ mod tests {
             WatchdogLeaseState::RecoveryClaimed
         );
 
-        // Cairn settles a turn after the reader captured its owner but before
-        // the lease the reader arms for it is installed: the lease is
-        // disarmed on install, never watched.
         settler.turn_settled("cairn-3", "turn_settled");
         let third = lease_for("provider-3");
         arm(third.clone()).await;
@@ -3960,7 +3715,6 @@ mod tests {
         assert!(settler.identity.lock().unwrap().is_none());
         assert!(settler.state.lock().unwrap().active_turn_id.is_none());
 
-        // A lease with no Cairn turn is still watched.
         let fourth = lease_for("provider-4");
         arm(fourth.clone()).await;
         settler.install(fourth.clone(), None);

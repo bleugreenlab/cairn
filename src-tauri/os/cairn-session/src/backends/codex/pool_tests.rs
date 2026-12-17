@@ -39,8 +39,6 @@ fn active_goal(thread: &str) -> Value {
     })
 }
 
-/// A client that answers every release request as Codex does, recording
-/// each, and lists `loaded` for `thread/loaded/list`.
 fn releasing_client(
     requests: Arc<Mutex<Vec<Value>>>,
     loaded: Arc<Mutex<Vec<String>>>,
@@ -68,7 +66,6 @@ fn methods(requests: &Mutex<Vec<Value>>) -> Vec<String> {
         .collect()
 }
 
-/// Each request's method, with the turn it names if it names one.
 fn sent_turns(requests: &Mutex<Vec<Value>>) -> Vec<(String, Option<String>)> {
     lock(requests)
         .iter()
@@ -81,9 +78,6 @@ fn sent_turns(requests: &Mutex<Vec<Value>>) -> Vec<(String, Option<String>)> {
         .collect()
 }
 
-/// A build that panics under its key's init lock must not leave the key
-/// unusable, nor the lock behind once nobody holds it; a refused build frees
-/// its shard's id once its last ticket is gone, never to be reused.
 #[test]
 fn a_panicking_build_does_not_wedge_its_key() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -112,8 +106,6 @@ fn a_panicking_build_does_not_wedge_its_key() {
     );
 }
 
-// The host maps a pooled thread's threadId back to its authenticated run,
-// published before turn/start and ended by the release.
 #[test]
 fn a_binding_maps_its_run_and_ends_with_its_release() {
     let pool = CodexAppServerPool::default();
@@ -139,7 +131,6 @@ fn a_binding_maps_its_run_and_ends_with_its_release() {
     );
 }
 
-// A notification carrying threadId lands only on its owner's channel.
 #[test]
 fn deliver_routes_notifications_by_thread_id() {
     let server = PooledAppServer::for_test(scripted_client());
@@ -162,9 +153,6 @@ fn deliver_routes_notifications_by_thread_id() {
     assert_eq!(drained(&rx_b), ["turn/completed"]);
 }
 
-// A completion's thread routes its own notifications but binds no run: a
-// stray tool call on it resolves to nothing, and dropping its attachment
-// removes it.
 #[test]
 fn a_completion_routes_without_a_run_binding_and_cleans_up_on_drop() {
     let pool = CodexAppServerPool::default();
@@ -186,10 +174,6 @@ fn a_completion_routes_without_a_run_binding_and_cleans_up_on_drop() {
     assert!(!server.router.is_routed("thread-c"));
 }
 
-// A server death closes every route before the loss is handled. A reader that
-// unwinds through its attachment in between must not erase its binding, or
-// its run would never be reported; an attachment released on a live route
-// still ends its binding.
 #[test]
 fn a_route_closed_by_the_server_s_death_keeps_its_run_binding() {
     let host = Arc::new(TestPoolHost::default());
@@ -215,8 +199,6 @@ fn a_route_closed_by_the_server_s_death_keeps_its_run_binding() {
     );
 }
 
-// A server-scoped lookup answers only for that server's own threads, and
-// nothing answers for a server once it is lost.
 #[test]
 fn a_server_scoped_lookup_sees_only_that_server_s_threads() {
     let pool = CodexAppServerPool::default();
@@ -245,9 +227,6 @@ fn a_server_scoped_lookup_sees_only_that_server_s_threads() {
     );
 }
 
-// A finalized run's threads stop resolving on every server, retiring ones
-// included, while its neighbours and its threads' routes stay; a server lost
-// afterwards has nothing to report for it.
 #[test]
 fn releasing_a_run_ends_its_bindings_and_nothing_else() {
     let pool = CodexAppServerPool::default();
@@ -282,9 +261,6 @@ fn releasing_a_run_ends_its_bindings_and_nothing_else() {
     assert_eq!(runs, ["run-other"], "the finalized run is not reported");
 }
 
-// After a swap, a drained old server is shut down at once, a busy one keeps
-// serving its threads until the last is let go, and the current one is left
-// alone. A retired server shut down drained is closed, not lost.
 #[test]
 fn retiring_closes_old_servers_once_drained_and_keeps_the_current_one() {
     let pool = CodexAppServerPool::default();
@@ -323,10 +299,6 @@ fn retiring_closes_old_servers_once_drained_and_keeps_the_current_one() {
     assert!(!current.is_closed());
 }
 
-// Releasing a thread pauses an active goal, interrupts its live turn, and
-// only then unsubscribes it, with its binding already ended; a second release
-// sends nothing. The snapshot then reports the thread awaiting unload and
-// names its key only by digest.
 #[test]
 fn release_pauses_interrupts_then_unsubscribes_once_with_the_binding_ended() {
     let cell: Arc<Mutex<Option<Arc<PooledAppServer>>>> = Arc::default();
@@ -441,9 +413,6 @@ fn release_pauses_interrupts_then_unsubscribes_once_with_the_binding_ended() {
     assert!(!rendered.contains("secret-account"), "{rendered}");
 }
 
-// A goal turn Codex spawned just before the pause is one the reader never
-// named; the release keeps reading until it appears, and interrupts it
-// before unsubscribing.
 #[test]
 fn release_interrupts_a_goal_turn_that_appears_after_the_pause() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -516,9 +485,6 @@ fn release_interrupts_a_goal_turn_that_appears_after_the_pause() {
     );
 }
 
-// While a thread's release is unconfirmed it cannot be attached again on its
-// server: a late unsubscribe would land on the newer owner. Once confirmed it
-// can, and the older attachment can then neither release nor unbind it.
 #[test]
 fn a_thread_is_fenced_until_its_release_is_confirmed_and_a_stale_attachment_cannot_touch_its_successor(
 ) {
@@ -577,8 +543,6 @@ fn a_thread_is_fenced_until_its_release_is_confirmed_and_a_stale_attachment_cann
     assert!(server.router.is_routed("thread-y"));
 }
 
-// A thread an open reserved but never attached is let go: released on the
-// server when the open had reached it there, simply freed when it had not.
 #[test]
 fn a_reservation_dropped_unattached_releases_only_what_it_opened() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -604,9 +568,6 @@ fn a_reservation_dropped_unattached_releases_only_what_it_opened() {
     assert!(server.reserve_for_test("thread-opened").is_ok());
 }
 
-// A silent server bounds every request of a release: the binding still ends,
-// the thread is reported uncertain, and the attachment's next release
-// retries rather than doing nothing.
 #[test]
 fn a_silent_server_bounds_the_release_and_leaves_it_retryable() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -640,11 +601,6 @@ fn a_silent_server_bounds_the_release_and_leaves_it_retryable() {
     std::mem::forget(stuck);
 }
 
-// A server that stops reading its stdin blocks every write to it. A release
-// writes nothing itself, so it returns at once with the binding and route
-// gone; the release worker waits on the pipe instead. The barrier is the
-// gate: nothing is asserted about the binding until the release has
-// returned, and the release returns before the gate opens.
 #[test]
 fn a_server_that_stops_reading_cannot_hold_up_a_release() {
     let (unblock, gate) = crossbeam_channel::bounded::<()>(0);
@@ -683,10 +639,6 @@ fn a_server_that_stops_reading_cannot_hold_up_a_release() {
     drop(attachments);
 }
 
-// A retiring server is shut down only once its releases have run, so an
-// active goal is paused before the process goes. A release whose worker is
-// blocked in a write the server never reads still returns at once, and the
-// server stays up until that worker gives way.
 #[test]
 fn a_retiring_server_shuts_down_only_after_its_releases_ran() {
     let (unblock, gate) = crossbeam_channel::bounded::<()>(0);
@@ -717,10 +669,6 @@ fn a_retiring_server_shuts_down_only_after_its_releases_ran() {
     drop((a, b));
 }
 
-// Unsubscribing stops neither a turn nor a goal, so a confirmed unsubscribe
-// after an unconfirmed interrupt leaves the thread uncertain and fenced. The
-// sweep's retry still owes that turn its interrupt: it is fenced until Codex
-// says the turn is no longer running, however often the unsubscribe answers.
 #[test]
 fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fenced() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -776,7 +724,6 @@ fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fence
         Some(AttachRefused::ReleasePending { .. })
     ));
 
-    // The sweep retries, and the turn's interrupt is still unconfirmed.
     server.retry_uncertain_releases();
     assert!(server.settle_releases(Duration::from_secs(5)));
     let interrupted_turns: Vec<Option<String>> = sent_turns(&requests)
@@ -797,7 +744,6 @@ fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fence
         "still fenced: the turn may still be running"
     );
 
-    // Once Codex says the turn is not running, the fence lifts.
     server.retry_uncertain_releases();
     assert!(server.settle_releases(Duration::from_secs(5)));
     assert!(server.snapshot(false).release_uncertain.is_empty());
@@ -805,9 +751,6 @@ fn a_confirmed_unsubscribe_after_an_unconfirmed_interrupt_keeps_the_thread_fence
     std::mem::forget(session);
 }
 
-// A pause Codex applied but whose reply was lost leaves the search for a goal
-// turn spawned before it owed. The retry reads the goal paused, still
-// searches, and interrupts the spawned turn before the fence can lift.
 #[test]
 fn a_pause_whose_reply_was_lost_keeps_the_spawned_turn_search_owed() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -825,7 +768,6 @@ fn a_pause_whose_reply_was_lost_keeps_the_spawned_turn_search_owed() {
                     }
                     Ok(serde_json::json!({ "result": { "goal": goal } }))
                 }
-                // Codex applies the pause, but its answer never arrives.
                 Some("thread/goal/set") => {
                     goal_set.store(true, Ordering::SeqCst);
                     Err("codex app-server request thread/goal/set gave no answer before its deadline".to_string())
@@ -870,7 +812,6 @@ fn a_pause_whose_reply_was_lost_keeps_the_spawned_turn_search_owed() {
         "an unanswered pause leaves the thread fenced"
     );
 
-    // The goal turn the applied pause came too late for is now listed.
     spawned.store(true, Ordering::SeqCst);
     server.retry_uncertain_releases();
     assert!(server.settle_releases(Duration::from_secs(15)));
@@ -883,7 +824,6 @@ fn a_pause_whose_reply_was_lost_keeps_the_spawned_turn_search_owed() {
     std::mem::forget(session);
 }
 
-// A notification for a thread nobody holds is dropped, not routed elsewhere.
 #[test]
 fn deliver_drops_notifications_for_unknown_threads() {
     let server = PooledAppServer::for_test(scripted_client());
@@ -896,10 +836,6 @@ fn deliver_drops_notifications_for_unknown_threads() {
     );
 }
 
-// One unanswered probe makes a server suspect, never lost: a slow server is
-// not a dead one. A second in a row kills it and reports every bound
-// attachment once, calls and sessions alike, with the turn each was on. An
-// EOF arriving after that reports nothing more.
 #[test]
 fn two_unanswered_probes_in_a_row_lose_the_server_once() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -974,9 +910,6 @@ fn two_unanswered_probes_in_a_row_lose_the_server_once() {
     );
 }
 
-// A probe that answers clears the failure count, so failures must be
-// consecutive. Its answer also confirms which released threads the server
-// has unloaded.
 #[test]
 fn an_answered_probe_resets_failures_and_confirms_unloads() {
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -1040,7 +973,6 @@ fn an_answered_probe_resets_failures_and_confirms_unloads() {
     );
 }
 
-// Checks that arrive while a probe is in flight wait for it: one request.
 #[test]
 fn concurrent_health_checks_share_one_probe() {
     let probes = Arc::new(AtomicUsize::new(0));
@@ -1073,8 +1005,6 @@ fn concurrent_health_checks_share_one_probe() {
     assert_eq!(lock(&server.health).probes, 1);
 }
 
-// A probe whose write is blocked by a server that stopped reading still ends
-// at its deadline, so the check returns; two such checks lose the server.
 #[test]
 fn a_probe_blocked_on_an_unread_pipe_still_times_out() {
     let (_unblock, gate) = crossbeam_channel::bounded::<()>(0);
@@ -1102,8 +1032,6 @@ fn a_probe_blocked_on_an_unread_pipe_still_times_out() {
     assert_eq!(lock(&host.lost).len(), 1);
 }
 
-// A server collecting unconfirmed releases is drained: out of lookup, its
-// other threads left running and uninterrupted, shut down once they go.
 #[test]
 fn recurring_unconfirmed_releases_drain_the_server_without_touching_neighbours() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -1147,8 +1075,6 @@ fn recurring_unconfirmed_releases_drain_the_server_without_touching_neighbours()
     assert!(server.is_closed(), "drained once its last thread went");
 }
 
-// A session's attachment is counted as one in the snapshot and is not ended
-// by a turn's completion: only its release ends it.
 #[test]
 fn a_session_attachment_outlives_its_turns() {
     let server = PooledAppServer::for_test(scripted_client());
@@ -1173,8 +1099,6 @@ fn a_session_attachment_outlives_its_turns() {
     std::mem::forget(session);
 }
 
-/// A client whose notification stream stays open while the returned sender
-/// lives, answering a release as Codex does and anything else with `{}`.
 fn streaming_client() -> (Arc<AppServerClient>, crossbeam_channel::Sender<Value>) {
     let (client, stream) = AppServerClient::for_test_with_notifications(
         |request| match request["method"].as_str() {
@@ -1189,8 +1113,6 @@ fn streaming_client() -> (Arc<AppServerClient>, crossbeam_channel::Sender<Value>
     (Arc::new(client), stream)
 }
 
-/// Start `ticket`'s shard on a streaming client, keeping its stream open in
-/// `streams`.
 fn start_on(
     pool: &Arc<CodexAppServerPool>,
     ticket: &mut SlotTicket,
@@ -1207,10 +1129,6 @@ fn start_on(
     .unwrap()
 }
 
-/// The 64th slot on a key lands on its first server; the 65th mints a second
-/// shard, which later tickets join before it has started. A thread whose
-/// release is running or unconfirmed still counts toward the bound, and a
-/// ticket given back makes room again.
 #[test]
 fn the_sixty_fifth_slot_on_a_key_opens_a_second_shard() {
     let pool = Arc::new(CodexAppServerPool::new(7));
@@ -1237,7 +1155,6 @@ fn the_sixty_fifth_slot_on_a_key_opens_a_second_shard() {
             );
         }
     }
-    // 62 slots and one ticket: 63.
     let sixty_fourth = pool.reserve_slot(&key);
     assert!(!sixty_fourth.new_shard());
     assert_eq!(sixty_fourth.server_id(), server.id());
@@ -1331,9 +1248,6 @@ fn joinable_keys_name_only_keys_whose_next_slot_is_on_a_running_server() {
     drop(first);
 }
 
-/// A thread held on one shard of a key, in any state, is refused on its
-/// sibling, and the refused ticket gives its slot back; once its release is
-/// confirmed, the sibling takes it. The check runs both ways.
 #[test]
 fn a_thread_held_on_one_shard_is_refused_on_its_sibling_until_released() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -1435,11 +1349,6 @@ fn a_thread_held_on_one_shard_is_refused_on_its_sibling_until_released() {
     assert!(a.reserve("thread-t", a.ticket()).is_ok());
 }
 
-/// A thread still held on a retiring old-release server, whose key differs
-/// from its replacement's, is refused on the new server until the old one
-/// confirms its release; the old server then closes as before. A closed old
-/// server still holding an unconfirmed release survives a later retirement
-/// and fences the thread until its end drains it.
 #[test]
 fn a_thread_on_a_retiring_old_release_server_is_refused_on_the_new_one() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -1472,7 +1381,6 @@ fn a_thread_on_a_retiring_old_release_server_is_refused_on_the_new_one() {
         }))
     );
 
-    // A release that has not settled yet, held deterministically.
     let parked = std::mem::replace(
         lock(&old_server.threads).get_mut("thread-t").unwrap(),
         ThreadSlot::Uncertain {
@@ -1494,8 +1402,6 @@ fn a_thread_on_a_retiring_old_release_server_is_refused_on_the_new_one() {
     assert!(old_server.settle_releases(Duration::from_secs(5)));
     assert!(old_server.is_closed(), "the old server closes once let go");
 
-    // Closed, but holding a release Codex never confirmed, with its process
-    // not yet gone: a later retirement keeps it, so the thread stays fenced.
     lock(&old_server.threads).insert(
         "thread-t".to_string(),
         ThreadSlot::Uncertain {
@@ -1518,9 +1424,6 @@ fn a_thread_on_a_retiring_old_release_server_is_refused_on_the_new_one() {
         .is_ok());
 }
 
-/// A ticket becomes its thread's slot when the thread is reserved, so one
-/// thread is never charged twice; refused, or dropped unused, it gives the
-/// slot back.
 #[test]
 fn a_ticket_becomes_its_thread_s_slot_and_a_dropped_one_returns_it() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -1570,7 +1473,6 @@ fn a_ticket_becomes_its_thread_s_slot_and_a_dropped_one_returns_it() {
     drop(unused);
     assert_eq!(occupancy(&server), 1);
 
-    // An open that came back under another thread keeps its slot.
     let reservation = server
         .reserve("thread-stale", pool.reserve_slot(&key))
         .unwrap();
@@ -1591,9 +1493,6 @@ fn a_ticket_becomes_its_thread_s_slot_and_a_dropped_one_returns_it() {
     drop(attachment);
 }
 
-/// Across a release swap, no ticket lands on a retiring server; shards of the
-/// old release each close once their last thread is let go, a shard minted on
-/// the old key is never started, and the new release fills shards of its own.
 #[test]
 fn a_release_swap_retires_every_old_shard_and_fills_new_ones() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -1605,7 +1504,6 @@ fn a_release_swap_retires_every_old_shard_and_fills_new_ones() {
     for thread in ["thread-1", "thread-2"] {
         let mut ticket = pool.reserve_slot(&old);
         let server = start_on(&pool, &mut ticket, &mut streams);
-        // Fill the shard, so the next ticket opens another.
         {
             let mut slots = lock(&server.threads);
             for n in 0..SHARD_THREADS - 1 {
@@ -1660,7 +1558,6 @@ fn a_release_swap_retires_every_old_shard_and_fills_new_ones() {
     assert!(!current.is_closed());
 }
 
-/// A shard drained for recurring unconfirmed releases takes no new ticket.
 #[test]
 fn a_drained_shard_takes_no_ticket() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -1690,9 +1587,6 @@ fn a_drained_shard_takes_no_ticket() {
     assert!(pool.snapshot().servers[0].retiring);
 }
 
-/// A release retired while a new shard's handshake is in flight: the shard
-/// is never published in lookup, it is retiring, and it closes through the
-/// ordinary path once its last ticket is given back.
 #[test]
 fn a_shard_whose_release_is_retired_mid_start_is_never_published() {
     let pool = Arc::new(CodexAppServerPool::default());
@@ -1701,7 +1595,6 @@ fn a_shard_whose_release_is_retired_mid_start_is_never_published() {
     let joined = pool.reserve_slot(&old);
     let (client, _stream) = streaming_client();
     let refused = pool.start_shard(&mut ticket, |_| {
-        // The swap lands while this server is being started.
         pool.retire_versions_except("2");
         Ok((
             client,

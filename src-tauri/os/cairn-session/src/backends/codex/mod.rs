@@ -1,4 +1,3 @@
-//! Codex app-server protocol and process client.
 pub mod protocol;
 
 pub mod events;
