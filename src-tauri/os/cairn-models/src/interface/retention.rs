@@ -1,39 +1,15 @@
-//! What a call requires of where its text goes, how that requirement was met,
-//! and what the call cost.
-//!
-//! Zero data retention (ZDR) is the one requirement today: the call's text may
-//! reach only a deployment that keeps none of it once it has answered. Every
-//! verb takes it the same way, as [`Requirements`], and it is decided once per
-//! call, before anything is sent, by the backend that would serve the call.
-//! A requirement that backend cannot meet is refused, never sent in hope.
-//!
-//! Two things can require it of a call ([`RequiredBy`]): the call itself, for
-//! any provider, or the workspace's OpenRouter routing setting, for every call
-//! OpenRouter serves. The setting is a floor rather than a default a call can
-//! lower: it is the operator's, and a call saying nothing, or `false`, leaves
-//! it in force. It never reaches past OpenRouter, because that is all the
-//! setting has ever said.
-//!
-//! How a requirement was met ([`ZdrBasis`]) is stated in the reply, so the
-//! caller records the reason it may rely on rather than a bare `true`.
-
 use cairn_models_types::catalog::ModelPricing;
 use cairn_models_types::usage::MeteredUsage;
 use serde::{Deserialize, Serialize};
 
-/// What a call requires of the deployment that serves it. The one shape every
-/// verb's door takes as `requirements`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct Requirements {
-    /// Only a deployment that retains none of the call's text may serve it.
-    /// `false`, the default, leaves the workspace's OpenRouter floor in force.
     #[serde(default)]
     pub zero_data_retention: bool,
 }
 
 impl Requirements {
-    /// Requiring zero data retention.
     pub fn zero_data_retention() -> Self {
         Self {
             zero_data_retention: true,
@@ -45,48 +21,32 @@ impl Requirements {
     }
 }
 
-/// What required zero data retention of a call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum RequiredBy {
-    /// The call's own `requirements`.
     Call,
-    /// The workspace's OpenRouter routing setting, which requires it of every
-    /// call OpenRouter serves.
     #[serde(rename = "workspace-openrouter-setting")]
     WorkspaceOpenRouterSetting,
 }
 
-/// How a zero-data-retention requirement was met.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ZdrBasis {
-    /// OpenRouter lists a zero-retention endpoint for the model, and the
-    /// request carried `provider.zdr`, which routes only to such endpoints.
     #[serde(rename = "openrouter-zdr-routing")]
     OpenRouterZdrRouting,
-    /// The deployment runs on the operator's own hardware (Cairn's inference
-    /// deployments, an Ollama host): no provider is there to retain anything.
     OperatorHardware,
-    /// A custom endpoint on a loopback or private-network host.
     PrivateHost,
-    /// The operator declared this provider zero-retention
-    /// (`zeroDataRetentionProviders`).
     OperatorDeclaration,
 }
 
-/// A met requirement, as the reply states it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ZeroDataRetention {
     pub required_by: RequiredBy,
     pub satisfied_by: ZdrBasis,
-    /// The basis as a sentence: which endpoints, host, or declaration.
     pub detail: String,
 }
 
-/// What a call's requirements came to on one provider: whether zero data
-/// retention is required of it, and by what.
 pub fn zdr_required_by(
     requirements: &Requirements,
     provider: &str,
@@ -101,23 +61,15 @@ pub fn zdr_required_by(
     }
 }
 
-/// OpenRouter's backend key, the provider the workspace floor applies to.
 pub const OPENROUTER_PROVIDER_KEY: &str = "openrouter";
 
-/// Where a reply's cost came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum CostSource {
-    /// The provider reported what it charged.
     Provider,
-    /// The catalog's list price for the offer, times the quantities the
-    /// provider reported.
     Catalog,
 }
 
-/// A call's cost and where it came from: the provider's own figure when it
-/// gave one, else `usage` priced at `pricing`, else nothing. Never a guess:
-/// an unmeasured call or an unpriced meter leaves the cost absent.
 pub fn call_cost(
     usage: &MeteredUsage,
     pricing: Option<&ModelPricing>,
@@ -131,12 +83,6 @@ pub fn call_cost(
     }
 }
 
-/// Whether `host` (a URL's host, without its port) is this machine or a
-/// private network: loopback, an RFC 1918 or link-local IPv4 address, an IPv6
-/// loopback, unique-local or link-local address, `localhost`, or a `.local`,
-/// `.lan` or `.localhost` name. A public name or address is not, even when it
-/// happens to resolve somewhere private: what a name resolves to is not
-/// something the operator declared.
 pub fn is_private_host(host: &str) -> bool {
     let host = host.trim_start_matches('[').trim_end_matches(']');
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
@@ -144,11 +90,7 @@ pub fn is_private_host(host: &str) -> bool {
             std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
             std::net::IpAddr::V6(ip) => {
                 let first = ip.segments()[0];
-                ip.is_loopback()
-                    // fc00::/7, unique local.
-                    || (first & 0xfe00) == 0xfc00
-                    // fe80::/10, link local.
-                    || (first & 0xffc0) == 0xfe80
+                ip.is_loopback() || (first & 0xfe00) == 0xfc00 || (first & 0xffc0) == 0xfe80
             }
         };
     }

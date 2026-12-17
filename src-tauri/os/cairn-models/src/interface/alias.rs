@@ -1,21 +1,16 @@
-//! Session-observed identities for the Claude CLI's moving aliases.
-
 use cairn_models_types::identity;
 use serde::{Deserialize, Serialize};
 
 use super::CatalogProvider;
 
-/// How long a session observation may identify a moving alias, in seconds.
 pub const ALIAS_RESOLUTION_TTL_SECS: i64 = 7 * 24 * 60 * 60;
 
-/// An observed alias target, with the session and clock that supplied it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AliasResolution {
     pub alias: String,
     pub reported: String,
     pub canonical: Option<String>,
-    /// Unix seconds.
     pub observed_at: i64,
     pub session_id: String,
     #[serde(default)]
@@ -36,8 +31,6 @@ impl AliasResolution {
         )
     }
 
-    /// The verified target while this observation is fresh. Stored canonical
-    /// data is checked against the identity table rather than trusted.
     pub fn canonical_at(&self, now: i64) -> Option<&str> {
         let age = now.checked_sub(self.observed_at)?;
         if !known_alias(&self.alias)
@@ -58,7 +51,6 @@ impl AliasResolution {
         self.canonical_at(chrono::Utc::now().timestamp())
     }
 
-    /// Human-readable evidence, including stale or unrecognized observations.
     pub fn provenance_at(&self, now: i64) -> String {
         let state = if self.version_changed() {
             "stale: CLI version changed"
@@ -116,8 +108,6 @@ impl AliasResolution {
 }
 
 impl CatalogProvider {
-    /// Latest observation, even when it cannot currently identify the alias.
-    /// Equal timestamps use input order's last observation.
     pub fn alias_resolution(&self, model: &str) -> Option<&AliasResolution> {
         if self.descriptor.key != "claude" || !known_alias(model) {
             return None;
@@ -128,7 +118,6 @@ impl CatalogProvider {
             .max_by_key(|resolution| resolution.observed_at)
     }
 
-    /// Evidence behind a Claude alias's identity, or why no identity is known.
     pub fn identity_note(&self, model: &str) -> Option<String> {
         if self.descriptor.key != "claude" || !known_alias(model) {
             return None;

@@ -1,17 +1,3 @@
-//! The facet's relay door: an outside client's OpenAI-compatible or System One
-//! request sent to the provider that serves its model, with the provider's
-//! bytes returned unchanged but for one rename: where the route sent an
-//! internal name for the model ([`RelayRoute::reply_model`]), the reply's echo
-//! of it is replaced with the name the client asked by.
-//!
-//! The other verbs build their own bodies and read typed replies. A relay does
-//! neither, because an outside client sends the whole OpenAI surface (tools,
-//! `response_format`, images, logprobs) and a typed round trip would drop what
-//! the types do not name. What the facet still owns is everything around the
-//! bytes: which provider and account the call goes to ([`RelayRoute`], built by
-//! the backend's own endpoint code), and what it consumed ([`RelayUsage`], read
-//! by a tap as the bytes pass).
-
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -20,22 +6,16 @@ use serde_json::{Map, Value};
 
 pub use crate::relay::RelayBody;
 
-/// Which endpoint a client called.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum RelayDoor {
     ChatCompletions,
-    /// The legacy text completions endpoint, which OpenAI-compatible servers
-    /// answer beside chat.
     Completions,
     Responses,
     Embeddings,
-    /// TypeSafe's System One decision endpoint, which a decision server such
-    /// as oMLX answers beside its OpenAI routes.
     SystemOne,
 }
 
 impl RelayDoor {
-    /// The path below the provider's base URL (the URL ending `/v1`).
     pub fn path(self) -> &'static str {
         match self {
             Self::ChatCompletions => "chat/completions",
@@ -46,7 +26,6 @@ impl RelayDoor {
         }
     }
 
-    /// The verb the catalog must admit the model for.
     pub fn verb(self) -> VerbKind {
         match self {
             Self::Embeddings => VerbKind::Embed,
@@ -55,7 +34,6 @@ impl RelayDoor {
         }
     }
 
-    /// The protocol the door speaks.
     pub fn wire(self) -> Wire {
         match self {
             Self::ChatCompletions | Self::Completions => Wire::OpenAiChatCompletions,
@@ -65,10 +43,6 @@ impl RelayDoor {
         }
     }
 
-    /// Whether an offer that serves the door's verb over `wire` can answer
-    /// it. The OpenAI doors take any such offer, since every provider they
-    /// relay to speaks OpenAI's API whatever wire its offer names; a System
-    /// One body means nothing to a server that decides over chat logprobs.
     pub fn answered_over(self, wire: Wire) -> bool {
         match self {
             Self::SystemOne => wire == Wire::SystemOne,
@@ -76,13 +50,10 @@ impl RelayDoor {
         }
     }
 
-    /// Whether the door's reply is always one whole body, so a client asking
-    /// for a stream is refused.
     pub fn answers_whole(self) -> bool {
         matches!(self, Self::Embeddings | Self::SystemOne)
     }
 
-    /// The name usage rows and logs use.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ChatCompletions => "chat",
@@ -105,7 +76,6 @@ impl RelayDoor {
         .find(|candidate| candidate.as_str() == door)
     }
 
-    /// Why a stream cannot be asked of a door that [answers whole](Self::answers_whole).
     pub fn whole_only_refusal(self) -> String {
         match self {
             Self::Embeddings => {
@@ -118,35 +88,20 @@ impl RelayDoor {
         }
     }
 
-    /// Whether a streamed reply is read for usage chunk by chunk, with
-    /// `stream_options.include_usage` asked for on the client's behalf.
     fn streams_usage_chunks(self) -> bool {
         matches!(self, Self::ChatCompletions | Self::Completions)
     }
 }
 
-/// Where a relayed request goes, as the provider's own endpoint code builds it.
 #[derive(Clone)]
 pub struct RelayRoute {
-    /// The provider's OpenAI base URL, ending in its version segment
-    /// (`https://openrouter.ai/api/v1`, `http://spark:8000/v1`).
     pub base_url: String,
-    /// Headers the provider needs, credentials included.
     pub headers: Vec<(String, String)>,
     pub backend_key: String,
-    /// The provider's name as a person reads it.
     pub provider_name: String,
-    /// The model name the provider is sent, replacing the client's.
     pub sent_model: String,
-    /// The name the reply gives the model wherever the provider echoes
-    /// `sent_model` back: set when `sent_model` is an internal key Cairn
-    /// substituted (an engine's served name), so the client reads the name it
-    /// asked by. Any other id the provider answers with passes through.
     pub reply_model: Option<String>,
-    /// The account whose credential the headers carry, when one does.
     pub account_id: Option<String>,
-    /// Set when Cairn can withdraw what serves this route (one of its own
-    /// deployments): a withdrawn relay is cut off and its connection closed.
     pub withdrawal: Option<crate::wire::withdrawal::Withdrawal>,
 }
 
@@ -156,7 +111,6 @@ impl RelayRoute {
     }
 }
 
-/// Headers carry bearer keys; their values never reach a log.
 impl std::fmt::Debug for RelayRoute {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RelayRoute")
@@ -179,52 +133,35 @@ impl std::fmt::Debug for RelayRoute {
     }
 }
 
-/// One relayed request.
 pub struct RelayCall {
     pub door: RelayDoor,
     pub route: RelayRoute,
-    /// The client's body, as it sent it.
     pub body: Map<String, Value>,
-    /// Set when the client goes away; the read stops at the next chunk.
     pub cancel: Arc<AtomicBool>,
 }
 
-/// What the tap read from a relayed reply. Tokens are as the provider counts
-/// them: `input_tokens` is the whole prompt, with `cached_tokens` inside it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RelayUsage {
     pub input_tokens: Option<u64>,
     pub output_tokens: Option<u64>,
     pub cached_tokens: Option<u64>,
-    /// What the provider says the call cost, in USD (OpenRouter's `usage.cost`).
     pub cost: Option<f64>,
-    /// The provider's id for the request (`x-request-id`, `request-id` or
-    /// `x-generation-id`).
     pub upstream_request_id: Option<String>,
-    /// The bytes the client was sent.
     pub bytes: u64,
 }
 
-/// The provider's answer: its status and headers now, its body as the client
-/// reads it.
 pub struct Relayed {
     pub status: u16,
-    /// The provider's headers minus hop-by-hop headers and `content-length`
-    /// (the tap may shorten a stream).
+    // WHY: content-length is dropped because the usage tap may shorten a streamed body.
     pub headers: Vec<(String, String)>,
     pub body: RelayBody,
-    /// Whether the client asked for a stream.
     pub stream: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RelayError {
-    /// The client's request cannot be sent as it is (an embeddings stream).
     InvalidRequest(String),
-    /// The provider could not be reached or sent no answer.
     Unreachable(String),
-    /// The route's deployment is being stopped, so the request was not sent;
-    /// sent again, it goes wherever the model is served next.
     Withdrawn(String),
 }
 
@@ -240,19 +177,10 @@ impl std::fmt::Display for RelayError {
 
 impl std::error::Error for RelayError {}
 
-/// Sends relayed requests. The only implementation that reaches a provider is
-/// [`crate::complete::HttpComplete`].
 pub trait Relay: Send + Sync {
     fn relay(&self, call: RelayCall) -> Result<Relayed, RelayError>;
 }
 
-/// The body the provider is sent, and whether the tap removes the usage-only
-/// chunk Cairn asked for on the client's behalf.
-///
-/// Only `model` changes, except for a chat or completions stream whose client
-/// did not ask for usage: Cairn asks (`stream_options.include_usage`) so the
-/// call is metered, and the tap removes the extra chunk so the client reads
-/// what it would have read without Cairn in the path.
 pub fn prepare_body(
     door: RelayDoor,
     sent_model: &str,
