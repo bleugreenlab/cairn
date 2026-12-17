@@ -37,8 +37,12 @@ pub enum EmbeddingState {
     /// Every eligible turn and resource holds a vector of the active space,
     /// and the space's vibe axes are not being learned.
     Complete,
+    NotSet,
+    Verifying,
     /// The selection cannot be embedded with on this device.
-    Unavailable { reason: String },
+    Unavailable {
+        reason: String,
+    },
 }
 
 /// The health gate as a status read shows it. Times are epoch milliseconds.
@@ -55,9 +59,7 @@ pub struct HealthStatus {
 #[serde(rename_all = "camelCase")]
 pub struct EmbeddingStatus {
     /// The model, as `provider/model`.
-    pub selection: String,
-    /// Chosen by the operator, rather than the default an unset setting means.
-    pub explicit: bool,
+    pub selection: Option<String>,
     /// Whether history that predates this install is in scope.
     pub consented: bool,
     /// The space the selection embeds into, when it resolves.
@@ -122,35 +124,20 @@ fn state_of(
 /// `unavailable` says why, when the selection cannot be embedded with.
 pub async fn embedding_status(
     keeper: &SpaceKeeper,
-    selection: &str,
-    explicit: bool,
-    consented: bool,
-    unavailable: impl FnOnce(&EmbedHealth) -> String,
+    selection: Option<&str>,
+    unavailable: impl FnOnce(&str) -> Option<String>,
 ) -> EmbeddingStatus {
     let embedder = keeper.embedder();
-    let space = embedder.space();
-    let health = embedder.health();
+    let space = selection.and_then(|_| embedder.space());
+    let health = selection.map(|_| embedder.health()).unwrap_or_default();
     let turns = match space.as_ref() {
-        Some(space) => {
-            // Without consent only this install's own region counts; before
-            // the sweep has established where that begins, nothing does.
-            let since = if consented {
+        Some(space) => match keeper.turn_progress(&space.key(Corpus::Turns), None).await {
+            Ok(progress) => Some(progress),
+            Err(error) => {
+                log::debug!("embedding status: counting turns failed: {error}");
                 None
-            } else {
-                Some(
-                    super::turns::recorded_boundary(keeper.db())
-                        .await
-                        .unwrap_or(i64::MAX),
-                )
-            };
-            match keeper.turn_progress(&space.key(Corpus::Turns), since).await {
-                Ok(progress) => Some(progress),
-                Err(error) => {
-                    log::debug!("embedding status: counting turns failed: {error}");
-                    None
-                }
             }
-        }
+        },
         None => None,
     };
     let resources = space.as_ref().and(keeper.resource_progress());
@@ -159,20 +146,29 @@ pub async fn embedding_status(
         log::debug!("embedding status: reading the backfill pause failed: {error}");
         false
     });
-    let state = state_of(
-        space.as_ref(),
-        &health,
-        turns.as_ref(),
-        resources.as_ref(),
-        vibes.as_ref(),
-        backfill_paused,
-        SystemTime::now(),
-        || unavailable(&health),
-    );
+    let state = selection.map_or(EmbeddingState::NotSet, |selection| {
+        let reason = if space.is_none() || !health.configured {
+            let Some(reason) = unavailable(selection) else {
+                return EmbeddingState::Verifying;
+            };
+            reason
+        } else {
+            String::new()
+        };
+        state_of(
+            space.as_ref(),
+            &health,
+            turns.as_ref(),
+            resources.as_ref(),
+            vibes.as_ref(),
+            backfill_paused,
+            SystemTime::now(),
+            || reason,
+        )
+    });
     EmbeddingStatus {
-        selection: selection.to_string(),
-        explicit,
-        consented,
+        selection: selection.map(str::to_string),
+        consented: selection.is_some(),
         space,
         health: HealthStatus {
             configured: health.configured,
@@ -346,7 +342,14 @@ mod tests {
         let stub = Arc::new(StubEmbed::new("m", 4));
         stub.set_unresolved();
         let (keeper, _worker) = keeper(db, stub);
-        let status = embedding_status(&keeper, "x/y", true, true, |_| "x is offline".into()).await;
+        let unset = embedding_status(&keeper, None, |_| panic!("no model to diagnose")).await;
+        assert_eq!(unset.state, EmbeddingState::NotSet);
+        assert_eq!(unset.selection, None);
+        let verifying = embedding_status(&keeper, Some("x/y"), |_| None).await;
+        assert_eq!(verifying.state, EmbeddingState::Verifying);
+        assert_eq!(verifying.space, None);
+
+        let status = embedding_status(&keeper, Some("x/y"), |_| Some("x is offline".into())).await;
         assert_eq!(
             status.state,
             EmbeddingState::Unavailable {
@@ -365,7 +368,7 @@ mod tests {
         let stub = Arc::new(StubEmbed::new("m", 4));
         let (keeper, _worker) = keeper(db, stub);
         keeper.reconcile(Trigger::Startup).await.unwrap();
-        let status = embedding_status(&keeper, "p/m", true, true, |_| String::new()).await;
+        let status = embedding_status(&keeper, Some("p/m"), |_| None).await;
         assert_eq!(status.state, EmbeddingState::Running);
         assert_eq!(status.turns.map(|turns| turns.embedded), Some(0));
         assert_eq!(status.resources, None);

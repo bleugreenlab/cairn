@@ -362,6 +362,7 @@ pub fn spawn_turn_embedding_sweep(
 /// loop by loop.
 pub(crate) struct TurnSweep {
     keeper: Arc<SpaceKeeper>,
+    generation: u64,
     /// When the deferred retry last ran: `None` runs it on the next loop.
     last_retry: Option<std::time::Instant>,
     /// Where the deferred retry resumes; held here, never written.
@@ -371,6 +372,7 @@ pub(crate) struct TurnSweep {
 impl TurnSweep {
     pub(crate) fn new(keeper: Arc<SpaceKeeper>) -> Self {
         Self {
+            generation: keeper.generation(),
             keeper,
             last_retry: None,
             deferred_after: None,
@@ -384,18 +386,20 @@ impl TurnSweep {
         let embedder = self.keeper.embedder().clone();
         let embedder = embedder.as_ref();
         match self.keeper.reconcile(Trigger::Sweep).await {
-            // The walks were reset by the switch itself.
-            Ok(Reconciled::Switched) => {
-                self.last_retry = None;
-                self.deferred_after = None;
-            }
             // No offer to embed with: nothing to do until there is one.
             Ok(Reconciled::Unresolved) => return SWEEP_IDLE_SECS,
-            Ok(Reconciled::Unchanged | Reconciled::Recorded) => {}
+            Ok(Reconciled::Unchanged | Reconciled::Recorded | Reconciled::Switched) => {}
             Err(error) => {
                 log::warn!("turn embeddings: reconciling the embedding space failed: {error}");
                 return BOUNDARY_RETRY_SECS;
             }
+        }
+
+        let generation = self.keeper.generation();
+        if generation != self.generation {
+            self.generation = generation;
+            self.last_retry = None;
+            self.deferred_after = None;
         }
 
         // Everything below is scoped by this boundary, so an install that
@@ -550,19 +554,6 @@ pub(crate) async fn install_boundary(db: &LocalDb) -> Option<i64> {
     Some(newest)
 }
 
-/// The install boundary as recorded, without establishing one: for readers
-/// that must not write.
-pub(crate) async fn recorded_boundary(db: &LocalDb) -> Option<i64> {
-    db.query_one(
-        "SELECT install_boundary FROM embedding_state WHERE id = 1",
-        (),
-        |row| row.opt_i64(0),
-    )
-    .await
-    .ok()
-    .flatten()
-}
-
 /// Run one pass, logging what it did; the summary says whether work remains
 /// in that scope.
 async fn run_pass(
@@ -638,6 +629,7 @@ pub async fn embed_pending(
 
     // What a settled turn's row is labelled with. Asked once, so a switch
     // mid-pass cannot write one pass's rows under two models.
+    let generation = embedder.generation();
     let Some(key) = embedder.active(Corpus::Turns) else {
         return Ok(None);
     };
@@ -696,6 +688,7 @@ pub async fn embed_pending(
         embedder,
         lane,
         &key.model,
+        generation,
         &pending,
         retrying,
         &mut summary,
@@ -703,6 +696,9 @@ pub async fn embed_pending(
     )
     .await;
 
+    let Ok(_guard) = embedder.guard_generation(generation).await else {
+        return Ok(None);
+    };
     if let Some((epoch, mut next)) = walk {
         for turn in &pending {
             if !settled.contains(&turn.turn_id) {
@@ -733,6 +729,7 @@ async fn settle(
     embedder: &dyn Embed,
     lane: Lane,
     model: &str,
+    generation: u64,
     pending: &[PendingTurn],
     retrying: bool,
     summary: &mut SweepSummary,
@@ -767,6 +764,9 @@ async fn settle(
         }
     }
 
+    let Ok(guard) = embedder.guard_generation(generation).await else {
+        return Ok(false);
+    };
     for turn in &deferred {
         defer(db, turn, model, retrying, summary, settled).await;
     }
@@ -785,32 +785,59 @@ async fn settle(
         }
     }
 
+    drop(guard);
     for chunk in batches(&with_text, &texts) {
+        if embedder.generation() != generation {
+            return Ok(false);
+        }
         let batch: Vec<String> = chunk
             .iter()
             .map(|turn| texts.remove(&turn.turn_id).unwrap_or_default())
             .collect();
         match embedder
-            .embed(lane, Corpus::Turns, Purpose::Document, batch.clone())
+            .embed_at(
+                generation,
+                lane,
+                Corpus::Turns,
+                Purpose::Document,
+                batch.clone(),
+            )
             .await
         {
-            Ok(embedded) => store(db, chunk, &embedded, summary, settled).await,
+            Ok(embedded) => {
+                let Ok(_guard) = embedder.guard_generation(generation).await else {
+                    return Ok(false);
+                };
+                store(db, chunk, &embedded, summary, settled).await;
+            }
             // Embedding was switched off mid-pass: leave every remaining turn
             // pending and say so, rather than tombstoning turns we simply
             // could not reach.
-            Err(EmbedFailure::Unconfigured) => return Ok(false),
+            Err(EmbedFailure::Unconfigured | EmbedFailure::Superseded) => return Ok(false),
             // A text the provider will not take, however the facet cuts it,
             // must hold up neither the turns batched with it nor the walk
             // behind them. The call is asked again turn by turn, and a turn
             // refused on its own is deferred to the slow retry.
             Err(EmbedFailure::Rejected(reason)) => {
                 for (turn, text) in chunk.iter().zip(batch) {
+                    if embedder.generation() != generation {
+                        return Ok(false);
+                    }
                     let alone = if chunk.len() == 1 {
                         Err(EmbedFailure::Rejected(reason.clone()))
                     } else {
                         embedder
-                            .embed(lane, Corpus::Turns, Purpose::Document, vec![text])
+                            .embed_at(
+                                generation,
+                                lane,
+                                Corpus::Turns,
+                                Purpose::Document,
+                                vec![text],
+                            )
                             .await
+                    };
+                    let Ok(_guard) = embedder.guard_generation(generation).await else {
+                        return Ok(false);
                     };
                     match alone {
                         Ok(embedded) => {
@@ -825,7 +852,9 @@ async fn settle(
                             }
                             defer(db, turn, model, retrying, summary, settled).await;
                         }
-                        Err(EmbedFailure::Unconfigured) => return Ok(false),
+                        Err(EmbedFailure::Unconfigured | EmbedFailure::Superseded) => {
+                            return Ok(false)
+                        }
                         Err(failure) => return Err(SweepError::Embedding(failure)),
                     }
                 }
@@ -1886,7 +1915,7 @@ pub struct SemanticSearch {
 }
 
 /// A query's vector, by the space and the text it was embedded from.
-type RememberedQuery = (VectorKey, String, Arc<Vec<f32>>);
+type RememberedQuery = (u64, VectorKey, String, Arc<Vec<f32>>);
 
 impl Default for SemanticSearch {
     fn default() -> Self {
@@ -1927,16 +1956,17 @@ impl SemanticSearch {
         cairn_common::task::spawn(async move {
             let mut refreshes: u32 = 0;
             loop {
+                let generation = keeper.generation();
                 let space = keeper.embedder().active(Corpus::Turns);
                 let membership = refreshes % MEMBERSHIP_EVERY == MEMBERSHIP_EVERY - 1;
                 if let Err(error) = search
-                    .refresh(keeper.db(), space, keeper.generation(), membership)
+                    .refresh(keeper.db(), space, generation, membership)
                     .await
                 {
                     log::warn!("semantic search: refreshing the turn vectors failed: {error}");
                 }
                 refreshes = refreshes.wrapping_add(1);
-                tokio::time::sleep(REFRESH_EVERY).await;
+                keeper.rest(REFRESH_EVERY).await;
             }
         });
     }
@@ -1997,26 +2027,26 @@ impl SemanticSearch {
         Ok(())
     }
 
-    fn remembered(&self, space: &VectorKey, query: &str) -> Option<Arc<Vec<f32>>> {
+    fn remembered(&self, generation: u64, space: &VectorKey, query: &str) -> Option<Arc<Vec<f32>>> {
         let mut queries = self
             .queries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let at = queries
-            .iter()
-            .position(|(held, text, _)| held == space && text == query)?;
+        let at = queries.iter().position(|(epoch, held, text, _)| {
+            *epoch == generation && held == space && text == query
+        })?;
         let entry = queries.remove(at)?;
-        let vector = entry.2.clone();
+        let vector = entry.3.clone();
         queries.push_front(entry);
         Some(vector)
     }
 
-    fn remember(&self, space: &VectorKey, query: &str, vector: Arc<Vec<f32>>) {
+    fn remember(&self, generation: u64, space: &VectorKey, query: &str, vector: Arc<Vec<f32>>) {
         let mut queries = self
             .queries
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        queries.push_front((space.clone(), query.to_string(), vector));
+        queries.push_front((generation, space.clone(), query.to_string(), vector));
         queries.truncate(QUERY_VECTORS);
     }
 
@@ -2063,6 +2093,7 @@ impl SemanticSearch {
         if query.trim().is_empty() || top_k == Some(0) {
             return Ok(Vec::new());
         }
+        let generation = embedder.generation();
         let health = embedder.health();
         let Some(active) = embedder.active(Corpus::Turns).filter(|_| health.configured) else {
             return Err(Decline::Unconfigured);
@@ -2071,7 +2102,9 @@ impl SemanticSearch {
             return Err(Decline::Paused { retry_at });
         }
         let read = std::time::Instant::now();
-        let index = self.snapshot().filter(|index| index.serves(&active));
+        let index = self
+            .snapshot()
+            .filter(|index| index.generation() == generation && index.serves(&active));
         timing.vector_load_ms = Some(elapsed_ms(read));
         let Some(index) = index else {
             timing.cold = true;
@@ -2081,7 +2114,7 @@ impl SemanticSearch {
         if !index.holds(project_id) {
             return Err(Decline::NoVectors);
         }
-        let query_vector = match self.remembered(index.space(), query) {
+        let query_vector = match self.remembered(generation, index.space(), query) {
             Some(vector) => vector,
             None => {
                 timing.background_in_flight = embedder.background_in_flight();
@@ -2094,7 +2127,7 @@ impl SemanticSearch {
                     Err(EmbedFailure::TimedOut(within))
                 } else {
                     embedder
-                        .embed_query(Corpus::Turns, query.to_string(), within)
+                        .embed_query_at(generation, Corpus::Turns, query.to_string(), within)
                         .await
                 };
                 timing.embed_ms = Some(elapsed_ms(started));
@@ -2102,6 +2135,7 @@ impl SemanticSearch {
                     log::debug!("semantic search: the query did not embed: {failure}");
                     match failure {
                         EmbedFailure::Unconfigured => Decline::Unconfigured,
+                        EmbedFailure::Superseded => Decline::Warming,
                         EmbedFailure::Paused { retry_at } => Decline::Paused { retry_at },
                         EmbedFailure::TimedOut(_) => Decline::Slow {
                             bound: SEMANTIC_DEADLINE,
@@ -2118,15 +2152,19 @@ impl SemanticSearch {
                     return Err(Decline::Warming);
                 }
                 let vector = Arc::new(embedded.vectors.pop().ok_or(Decline::Failed)?);
-                self.remember(index.space(), query, vector.clone());
+                let _guard = embedder
+                    .guard_generation(generation)
+                    .await
+                    .map_err(|_| Decline::Warming)?;
+                self.remember(generation, index.space(), query, vector.clone());
                 vector
             }
         };
-        timing.query_vector = Some(QueryVector {
+        let query_embedding = QueryVector {
             values: query_vector.as_ref().clone(),
             model: index.space().model.clone(),
             dims: query_vector.len() as u32,
-        });
+        };
         let scan = std::time::Instant::now();
         let project = project_id.map(str::to_string);
         let scored = tokio::task::spawn_blocking(move || {
@@ -2134,6 +2172,11 @@ impl SemanticSearch {
         })
         .await
         .map_err(|_| Decline::Failed)?;
+        let _guard = embedder
+            .guard_generation(generation)
+            .await
+            .map_err(|_| Decline::Warming)?;
+        timing.query_vector = Some(query_embedding);
         timing.scan_ms = Some(elapsed_ms(scan));
         if scored.is_empty() {
             return Err(Decline::NoMatch);
@@ -3898,12 +3941,9 @@ mod tests {
         );
     }
 
-    /// The operator's pause holds the backward walk where it is; a turn that
-    /// ends meanwhile and a search query still embed, interactively; resuming
-    /// embeds exactly the history the walk had not reached.
     #[tokio::test(flavor = "current_thread")]
     async fn a_paused_backfill_holds_history_embeds_new_turns_and_resumes_where_it_stopped() {
-        use crate::embeddings::space::tests::keeper;
+        use crate::embeddings::space::tests::keeper as new_keeper;
 
         let db = std::sync::Arc::new(migrated_db().await);
         seed_project(&db).await;
@@ -3921,7 +3961,7 @@ mod tests {
             .await;
         }
         let stub = std::sync::Arc::new(StubEmbed::new("m1", 4));
-        let (keeper, _worker) = keeper(db.clone(), stub.clone());
+        let (keeper, worker) = new_keeper(db.clone(), stub.clone());
         let keeper = std::sync::Arc::new(keeper);
         keeper.reconcile(Trigger::Startup).await.unwrap();
         let mut sweep = TurnSweep::new(keeper.clone());
@@ -3937,7 +3977,16 @@ mod tests {
         let stopped_at = load_walk(&db).await.unwrap().tail;
 
         keeper.set_backfill_paused(true).await.unwrap();
+        drop(sweep);
+        drop(keeper);
+        drop(worker);
+
+        let (keeper, _worker) = new_keeper(db.clone(), stub.clone());
+        let keeper = std::sync::Arc::new(keeper);
+        keeper.reconcile(Trigger::Startup).await.unwrap();
         assert!(keeper.backfill_paused().await.unwrap());
+        assert_eq!(load_walk(&db).await.unwrap().tail, stopped_at);
+        let mut sweep = TurnSweep::new(keeper.clone());
         let before = stub.calls().len();
         seed_turn(
             &db,

@@ -178,7 +178,7 @@ pub fn spawn_vibe_axes_recompute(
         let mut rng = StdRng::from_entropy();
         loop {
             let wait = step(&keeper, &vibes, consented(), Budget::DEFAULT, &mut rng).await;
-            tokio::time::sleep(Duration::from_secs(wait)).await;
+            keeper.rest(Duration::from_secs(wait)).await;
         }
     });
 }
@@ -245,7 +245,9 @@ pub async fn embed_sample(
                 .ok_or("the install boundary is not established")?,
         )
     };
+    let axes_key = super::vibes::axis_key(&space.provider, &space.model, space.resource_dims);
     let target = Target {
+        axes_key: &axes_key,
         embedder: embedder.as_ref(),
         generation: keeper.generation(),
         model: &space.model,
@@ -298,7 +300,10 @@ pub(crate) async fn step(
     let Some(space) = embedder.space() else {
         return IDLE_SECS;
     };
-    if vibes.covers(&space.model, space.resource_dims) {
+    if vibes.covers(
+        &super::vibes::axis_key(&space.provider, &space.model, space.resource_dims),
+        space.resource_dims,
+    ) {
         keeper.set_vibe_progress(generation, VibeAxesProgress::Ready);
         return IDLE_SECS;
     }
@@ -324,7 +329,9 @@ pub(crate) async fn step(
         }
     };
 
+    let axes_key = super::vibes::axis_key(&space.provider, &space.model, space.resource_dims);
     let target = Target {
+        axes_key: &axes_key,
         embedder: embedder.as_ref(),
         generation,
         model: &space.model,
@@ -402,6 +409,7 @@ struct SampleRow {
 /// The space a recompute learns for, as the keeper held it when the recompute
 /// began; once the keeper's generation moves on, the recompute is superseded.
 struct Target<'a> {
+    axes_key: &'a str,
     embedder: &'a dyn Embed,
     generation: u64,
     model: &'a str,
@@ -416,12 +424,13 @@ async fn recompute(
     finish: Finish,
 ) -> DbResult<Outcome> {
     let Target {
+        axes_key,
         embedder,
         generation,
         model,
     } = target;
     let db = keeper.db().as_ref();
-    let mut rows = load_samples(db, model).await?;
+    let mut rows = load_samples(db, axes_key).await?;
     if rows.is_empty() {
         keeper.set_vibe_progress(generation, VibeAxesProgress::Sampling);
         log::info!(target: VIBES_TARGET, "vibe axes: sampling history to learn axes for {model}");
@@ -430,10 +439,10 @@ async fn recompute(
         if !counts.enough(budget.min_per_class) {
             return Ok(Outcome::NotEnough(counts));
         }
-        if keeper.generation() != generation {
+        let Some(_guard) = keeper.guard(generation).await else {
             return Ok(Outcome::Superseded);
-        }
-        insert_samples(db, model, &rows).await?;
+        };
+        insert_samples(db, axes_key, &rows).await?;
     }
 
     loop {
@@ -459,15 +468,22 @@ async fn recompute(
         // leaves the sample.
         let unreadable: Vec<String> = pending.into_iter().filter(|id| !ids.contains(id)).collect();
         if !unreadable.is_empty() {
-            delete_samples(db, model, &unreadable).await?;
+            let Some(_guard) = keeper.guard(generation).await else {
+                return Ok(Outcome::Superseded);
+            };
+            delete_samples(db, axes_key, &unreadable).await?;
             rows.retain(|row| !unreadable.contains(&row.event_id));
         }
         if ids.is_empty() {
             continue;
         }
 
+        if keeper.generation() != generation {
+            return Ok(Outcome::Superseded);
+        }
         match embedder
-            .embed(
+            .embed_at(
+                generation,
                 Lane::Background,
                 Corpus::Resources,
                 Purpose::Document,
@@ -476,7 +492,10 @@ async fn recompute(
             .await
         {
             Ok(reply) => {
-                if keeper.generation() != generation || reply.model != model {
+                let Some(guard) = keeper.guard(generation).await else {
+                    return Ok(Outcome::Superseded);
+                };
+                if reply.model != model {
                     return Ok(Outcome::Superseded);
                 }
                 // A width that moved mid-sample is a new space: start over.
@@ -484,10 +503,10 @@ async fn recompute(
                     .iter()
                     .any(|row| row.dims.is_some_and(|dims| dims != reply.dims))
                 {
-                    clear_samples(db, model).await?;
+                    clear_samples(db, axes_key).await?;
                     return Ok(Outcome::Superseded);
                 }
-                store_vectors(db, model, &ids, &reply.vectors, reply.dims).await?;
+                store_vectors(db, axes_key, &ids, &reply.vectors, reply.dims).await?;
                 let vectors: HashMap<&String, &Vec<f32>> = ids.iter().zip(&reply.vectors).collect();
                 for row in rows.iter_mut() {
                     if let Some(vector) = vectors.get(&row.event_id) {
@@ -495,8 +514,10 @@ async fn recompute(
                         row.dims = Some(reply.dims);
                     }
                 }
+                drop(guard);
                 tokio::time::sleep(budget.pause).await;
             }
+            Err(EmbedFailure::Superseded) => return Ok(Outcome::Superseded),
             Err(EmbedFailure::Unconfigured) => return Ok(Outcome::Wait(IDLE_SECS)),
             Err(
                 EmbedFailure::Paused { .. }
@@ -516,7 +537,10 @@ async fn recompute(
                     "vibe axes: {} sampled events were refused and leave the sample: {reason}",
                     ids.len()
                 );
-                delete_samples(db, model, &ids).await?;
+                let Some(_guard) = keeper.guard(generation).await else {
+                    return Ok(Outcome::Superseded);
+                };
+                delete_samples(db, axes_key, &ids).await?;
                 rows.retain(|row| !ids.contains(&row.event_id));
                 return Ok(Outcome::Wait(REJECTED_PAUSE_SECS));
             }
@@ -536,18 +560,22 @@ async fn recompute(
     if finish == Finish::Return {
         return Ok(Outcome::Embedded(samples));
     }
-    match compute_axes(model, &samples, budget.min_per_class) {
+    let axes = compute_axes(axes_key, &samples, budget.min_per_class);
+    let Some(_guard) = keeper.guard(generation).await else {
+        return Ok(Outcome::Superseded);
+    };
+    match axes {
         Ok(set) => {
             let counts = ClassCounts::of(samples.iter().map(|s| (&s.position, s.in_distribution)));
             store_axes(db, &set, &counts).await?;
             Ok(Outcome::Stored(set))
         }
         Err(AxesError::TooFew { counts, .. }) => {
-            clear_samples(db, model).await?;
+            clear_samples(db, axes_key).await?;
             Ok(Outcome::NotEnough(counts))
         }
         Err(AxesError::MixedWidths) => {
-            clear_samples(db, model).await?;
+            clear_samples(db, axes_key).await?;
             Ok(Outcome::Superseded)
         }
     }
@@ -954,7 +982,10 @@ pub async fn load_stored_axes(db: &LocalDb) -> DbResult<Vec<AxisSet>> {
     Ok(rows
         .into_iter()
         .filter_map(|(model, dims, axes)| match serde_json::from_str::<AxisSet>(&axes) {
-            Ok(set) => Some(set),
+            Ok(mut set) => {
+                set.model = model;
+                Some(set)
+            },
             Err(error) => {
                 log::warn!(target: VIBES_TARGET, "vibe axes: the stored set for {model} at {dims} does not parse: {error}");
                 None
@@ -1233,5 +1264,24 @@ mod tests {
         let keys: Vec<(&str, u32)> = loaded.iter().map(|s| (s.model.as_str(), s.dims)).collect();
         assert_eq!(keys, [("m", 4), ("m", 8), ("n", 4)]);
         assert_eq!(loaded[0], set("m", 4, 2.0), "the same space is replaced");
+
+        let stub = Arc::new(StubEmbed::new("m", 4));
+        stub.set_space("local", "m", 4);
+        let (first, _worker) = keeper(db.clone(), stub.clone());
+        first.reconcile(Trigger::Startup).await.unwrap();
+        drop(first);
+
+        let (reopened, _worker) = keeper(db.clone(), stub);
+        reopened.reconcile(Trigger::Startup).await.unwrap();
+        let vibes = VibeState::empty();
+        for axes in load_stored_axes(&db).await.unwrap() {
+            vibes.insert(axes);
+        }
+        step(&reopened, &vibes, true, BUDGET, &mut rng()).await;
+        assert_eq!(reopened.vibe_progress(), Some(VibeAxesProgress::Ready));
+        assert!(!vibes.covers(
+            &super::super::vibes::axis_key("other", "m", Some(4)),
+            Some(4)
+        ));
     }
 }

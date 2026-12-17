@@ -31,11 +31,12 @@ fn model_defaults(settings: &cairn_core::models::Settings) -> String {
         ),
         line(
             "embeddingModel",
-            settings.embedding_model.as_deref(),
-            format!(
-                "`{}`",
-                cairn_core::internal::orchestrator::embed::default_embedding_selection()
-            ),
+            settings
+                .embedding_model
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty()),
+            "workspace embeddings are paused".into(),
         ),
         line(
             "defaultRecipe",

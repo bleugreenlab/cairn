@@ -38,9 +38,12 @@ fn with_retry<T>(
     cancel: Option<&AtomicBool>,
     attempts: u32,
     mut attempt: impl FnMut() -> Result<T, CompletionError>,
-) -> Result<T, CompletionError> {
+) -> Result<T, EmbedError> {
     let mut tried = 1;
     loop {
+        if cancelled(cancel) {
+            return Err(EmbedError::Cancelled);
+        }
         let error = match attempt() {
             Ok(value) => return Ok(value),
             Err(error) => error,
@@ -52,7 +55,7 @@ fn with_retry<T>(
             || asked > MAX_IN_CALL_WAIT
             || cancelled(cancel)
         {
-            return Err(error);
+            return Err(error.into());
         }
         sleep((FIRST_RETRY_DELAY * 2u32.pow(tried - 1)).max(asked));
         tried += 1;

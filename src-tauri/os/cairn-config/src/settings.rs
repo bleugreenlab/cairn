@@ -323,6 +323,8 @@ pub struct SettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     embedding_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    embedding_intent_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     default_recipe: Option<String>,
 
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -883,6 +885,7 @@ impl SettingsFile {
             image_model: settings.image_model.clone(),
             speech_model: settings.speech_model.clone(),
             embedding_model: settings.embedding_model.clone(),
+            embedding_intent_revision: None,
             default_recipe: settings.default_recipe.clone(),
             mcp_servers: None,
             default_model: None,
@@ -1512,6 +1515,45 @@ pub fn save_settings(config_dir: &std::path::Path, settings: &Settings) -> Resul
     })
 }
 
+pub fn embedding_intent_revision(config_dir: &std::path::Path) -> Result<u64, String> {
+    Ok(load_settings_file(config_dir)?
+        .embedding_intent_revision
+        .unwrap_or_default())
+}
+
+const EMBEDDING_INTENT_REVISION_KEY: &str = "embeddingIntentRevision";
+
+pub fn commit_managed_embedding(
+    config_dir: &std::path::Path,
+    selection: &str,
+    expected_revision: u64,
+    complete_operation: impl FnOnce(&mut serde_yaml::Mapping) -> Result<bool, String>,
+) -> Result<bool, String> {
+    mutate_workspace_settings(config_dir, "cairn: activate managed embeddings", |root| {
+        let file: SettingsFile =
+            serde_yaml::from_value(serde_yaml::Value::Mapping(root.clone()))
+                .map_err(|error| format!("Failed to parse settings file: {error}"))?;
+        if file.embedding_intent_revision.unwrap_or_default() != expected_revision
+            || file
+                .embedding_model
+                .is_some_and(|model| !model.trim().is_empty())
+        {
+            return Ok(false);
+        }
+        let mut candidate = root.clone();
+        if !complete_operation(&mut candidate)? {
+            return Ok(false);
+        }
+        let revision = expected_revision
+            .checked_add(1)
+            .ok_or("embedding intent revision exhausted")?;
+        candidate.insert("embeddingModel".into(), selection.into());
+        candidate.insert(EMBEDDING_INTENT_REVISION_KEY.into(), revision.into());
+        *root = candidate;
+        Ok(true)
+    })
+}
+
 pub fn update_settings(
     config_dir: &std::path::Path,
     input: UpdateSettings,
@@ -1523,6 +1565,7 @@ pub fn update_settings(
             serde_yaml::from_value(serde_yaml::Value::Mapping(root.clone()))
                 .map_err(|error| format!("Failed to parse settings file: {error}"))?;
         let mut current = file.to_settings();
+        let embedding_edit = input.embedding_model.is_some();
         let enablement_changed = input.enabled_providers.is_some();
         let models_changed = input.models.is_some();
         let default_recipe_changed = input.default_recipe.is_some();
@@ -1548,6 +1591,14 @@ pub fn update_settings(
             models.validate()?;
         }
         merge_settings_keys(config_dir, root, &current)?;
+        if embedding_edit {
+            let revision = file
+                .embedding_intent_revision
+                .unwrap_or_default()
+                .checked_add(1)
+                .ok_or("embedding intent revision exhausted")?;
+            root.insert(EMBEDDING_INTENT_REVISION_KEY.into(), revision.into());
+        }
         current.revision = settings_revision(root)?;
         Ok(current)
     })
@@ -2144,6 +2195,28 @@ mod tests {
     }
 
     #[test]
+    fn clearing_an_unset_embedding_model_advances_durable_intent() {
+        let temp = TempDir::new().unwrap();
+        let dir = temp.path();
+        assert_eq!(embedding_intent_revision(dir).unwrap(), 0);
+        for expected in 1..=2 {
+            update_settings(
+                dir,
+                UpdateSettings {
+                    embedding_model: Some(None),
+                    ..Default::default()
+                },
+                &ProviderNames::default(),
+            )
+            .unwrap();
+            assert_eq!(embedding_intent_revision(dir).unwrap(), expected);
+            assert_eq!(load_settings(dir).embedding_model, None);
+        }
+        update_settings(dir, UpdateSettings::default(), &ProviderNames::default()).unwrap();
+        assert_eq!(embedding_intent_revision(dir).unwrap(), 2);
+    }
+
+    #[test]
     fn seed_policy_defaults_and_clamps_on_read() {
         let file: SettingsFile =
             serde_yaml::from_str("seedBudgetTokens: 0\nseedEras: -2\n").unwrap();
@@ -2461,6 +2534,7 @@ mod tests {
 
     const OWNED_ELSEWHERE: &[(&str, &str)] = &[
         ("voice", "set_voice_preferences"),
+        (EMBEDDING_INTENT_REVISION_KEY, "embedding intent edits"),
         ("tierDefaults", "retire_grid_in (TIER_GRID_KEYS)"),
         ("tiers", "retire_grid_in (TIER_GRID_KEYS)"),
         ("backends", "retire_grid_in (TIER_GRID_KEYS)"),

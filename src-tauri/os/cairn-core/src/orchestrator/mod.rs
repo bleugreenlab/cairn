@@ -3196,18 +3196,12 @@ impl Orchestrator {
             *guard = Some(tx);
         }
 
-        // The sweeps start only once the stores are in the selected model's
-        // space: their first pass runs as soon as they are spawned, and would
-        // otherwise read another model's vectors as settled. Live turns embed
-        // regardless of consent; walking back through pre-existing history is
-        // what `history_consented` gates.
+        // Validate a saved choice before publishing the committed vector space.
         let orch = self.clone();
         cairn_common::task::spawn(async move {
             let keeper = orch.space_keeper();
-            if let Err(error) = keeper.reconcile(Trigger::Startup).await {
-                log::warn!(
-                    "embeddings: reconciling the embedding space at startup failed: {error}"
-                );
+            if let Err(error) = orch.activate_requested_embedding(Trigger::Startup).await {
+                log::warn!("embedding setup at startup: {error}");
             }
             let consented: Arc<dyn Fn() -> bool + Send + Sync> = {
                 let orch = orch.clone();
@@ -3224,15 +3218,9 @@ impl Orchestrator {
             // Colours need axes in the selected model's space: the bundled
             // Cohere set, those learned before, or a set learned now.
             if let Some(vibes) = orch.vibe_state.clone() {
-                use crate::embeddings::vibe_recompute;
-                match vibe_recompute::load_stored_axes(&orch.db.local).await {
-                    Ok(sets) => sets.into_iter().for_each(|set| vibes.insert(set)),
-                    Err(error) => log::warn!(
-                        target: vibe_recompute::VIBES_TARGET,
-                        "vibe axes: loading stored axes failed: {error}"
-                    ),
-                }
-                vibe_recompute::spawn_vibe_axes_recompute(keeper, vibes, consented);
+                crate::embeddings::vibe_recompute::spawn_vibe_axes_recompute(
+                    keeper, vibes, consented,
+                );
             }
         });
     }
@@ -3538,10 +3526,24 @@ impl Orchestrator {
     /// warm means embedding keeps working immediately on logout. The anon token
     /// is `type: "device_anon"` and is only ever accepted by `/embed`.
     pub fn start_anon_device(&self) {
+        let orch = self.clone();
         let anon = self.anon_device_manager.clone();
         cairn_common::task::spawn(async move {
             loop {
+                let gateway = cairn_models::types::embedding::CAIRN_GATEWAY_KEY;
+                let gateway_requested = orch.embedding_selection().is_some_and(|selection| {
+                    selection
+                        .split_once('/')
+                        .is_some_and(|(provider, _)| provider == gateway)
+                });
+                let needs_activation =
+                    gateway_requested && anon.get_anon_jwt().ok().flatten().is_none();
                 anon.ensure_registered().await;
+                if needs_activation && anon.get_anon_jwt().ok().flatten().is_some() {
+                    orch.retry_workspace_embedding_for(
+                        cairn_models::types::embedding::CAIRN_GATEWAY_KEY,
+                    );
+                }
                 tokio::time::sleep(tokio::time::Duration::from_secs(12 * 3600)).await;
             }
         });
@@ -5166,6 +5168,7 @@ impl Orchestrator {
             if name == crate::backends::inference::INFERENCE_BACKEND_KEY {
                 crate::backends::inference::live_catalog(&orch, &mut catalog);
             }
+            orch.retry_workspace_embedding_for(&name);
             catalog
         })
         .await
@@ -5196,6 +5199,7 @@ impl Orchestrator {
         std::thread::spawn(move || {
             for backend in &backends {
                 orch.refresh_provider_model_catalog_blocking(backend);
+                orch.retry_workspace_embedding_for(backend);
             }
             let _ = orch.services.emitter.emit(
                 "config-changed",
@@ -6607,6 +6611,19 @@ mod tests {
             resolve_embed_token(&account, &anon),
             Some("account-jwt".to_string())
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn signed_in_device_does_not_select_a_workspace_embedding_offer() {
+        let orch = crate::orchestrator::models::testing::bare_orchestrator().await;
+        insert_account_jwt(&orch.db, "account-jwt").await;
+        assert_eq!(
+            resolve_embed_token(&orch.account_manager, &orch.anon_device_manager).as_deref(),
+            Some("account-jwt")
+        );
+        assert_eq!(orch.embedding_selection(), None);
+        assert!(!orch.history_consented());
+        assert!(!orch.embedder().ready());
     }
 
     #[tokio::test]

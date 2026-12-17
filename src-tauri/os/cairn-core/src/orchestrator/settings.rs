@@ -279,6 +279,42 @@ impl Orchestrator {
 
     /// Update settings with partial input.
     pub fn update_settings(&self, input: UpdateSettings) -> Result<Settings, String> {
+        self.with_embedding_settings_fence_sync(input, |input| {
+            self.update_settings_under_fence(input)
+        })
+    }
+
+    fn with_embedding_settings_fence_sync(
+        &self,
+        input: UpdateSettings,
+        apply: impl FnOnce(UpdateSettings) -> Result<Settings, String>,
+    ) -> Result<Settings, String> {
+        let _transition = if input.embedding_model.is_some() {
+            Some(self.embed_space.lock.try_lock().map_err(|_| {
+                "An embedding model transition is committing. Try again.".to_string()
+            })?)
+        } else {
+            None
+        };
+        apply(input)
+    }
+
+    /// Acquire the embedding transition fence before the workspace settings lock.
+    pub async fn with_embedding_settings_fence<T>(
+        &self,
+        embedding_edit: bool,
+        apply: impl FnOnce() -> T,
+    ) -> T {
+        let _transition = if embedding_edit {
+            Some(self.embed_space.lock.lock().await)
+        } else {
+            None
+        };
+        apply()
+    }
+
+    /// Apply preferences after entering the embedding fence if the patch edits the model.
+    pub fn update_settings_under_fence(&self, input: UpdateSettings) -> Result<Settings, String> {
         validate_telegram_channel_update(input.channels.as_ref(), || {
             crate::security::broker::web_provider_key(
                 "channel/telegram",
@@ -288,8 +324,11 @@ impl Orchestrator {
         })?;
         let before = self.get_settings();
         self.refuse_unserved_model_settings(&input, &before)?;
-        let embedding_before = before.embedding_model;
+        let embedding_edit = input.embedding_model.is_some();
         let current = settings::update_settings(&self.config_dir, input, &self.provider_names())?;
+        if embedding_edit {
+            self.pause_workspace_embeddings();
+        }
         if current.private_dedicated_process_capacity != before.private_dedicated_process_capacity {
             self.db.local.provider_admission_changed();
         }
@@ -306,24 +345,16 @@ impl Orchestrator {
             self.spawn_provider_model_catalog_refresh(added);
         }
 
-        // A new embedding model is a new vector space: bring the stores into
-        // it now rather than at the sweep's next loop, so search stops
-        // answering from the old model at once. Every settings write funnels
-        // through here, whichever surface made it.
-        if current.embedding_model != embedding_before {
-            let keeper = self.space_keeper();
-            super::spawn_onto(
-                self.runtime.as_ref(),
-                async move {
-                    if let Err(error) = keeper
-                        .reconcile(crate::embeddings::Trigger::SettingsChange)
-                        .await
-                    {
-                        log::warn!("embeddings: reconciling after a model change failed: {error}");
-                    }
-                },
-                || log::warn!("embeddings: could not schedule the reconcile after a model change"),
-            );
+        if embedding_edit && current.embedding_model.is_some() {
+            let orch = self.clone();
+            self.spawn_detached(async move {
+                if let Err(error) = orch
+                    .activate_requested_embedding(crate::embeddings::Trigger::SettingsChange)
+                    .await
+                {
+                    log::warn!("embedding setup: {error}");
+                }
+            });
         }
 
         // A changed cap seats held queue entries or unseats the lowest ones.

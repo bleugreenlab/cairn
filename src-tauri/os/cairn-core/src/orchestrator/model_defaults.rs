@@ -267,6 +267,11 @@ impl Orchestrator {
     ) -> Result<(), String> {
         let mut problems = Vec::new();
         for setting in ModelSetting::ALL {
+            // Workspace embedding records intent first; only verified offers
+            // become active, and an unavailable request remains visible.
+            if matches!(setting, ModelSetting::Embedding) {
+                continue;
+            }
             let Some(value) = setting.written(input) else {
                 continue;
             };
@@ -512,29 +517,30 @@ mod tests {
         );
     }
     #[tokio::test(flavor = "multi_thread")]
-    async fn an_embedding_model_nothing_serves_is_refused_and_a_stored_one_survives_its_provider() {
+    async fn an_unavailable_embedding_choice_is_saved_without_becoming_active() {
         let (orch, _, key) =
             crate::orchestrator::embed::testing::workspace_with_hub(Vec::new()).await;
-        let refused = orch
-            .update_settings(UpdateSettings {
+        orch.with_embedding_settings_fence(true, || {
+            orch.update_settings_under_fence(UpdateSettings {
                 embedding_model: Some(Some("no-such-embedder".into())),
                 ..Default::default()
             })
-            .unwrap_err();
-        assert!(refused.contains("`embeddingModel`"), "{refused}");
-        assert!(refused.contains("no-such-embedder"), "{refused}");
-        assert!(
-            refused.contains(&format!(
-                "Offers that serve embed now: {key}/qwen/qwen3-embedding-4b"
-            )),
-            "{refused}"
-        );
-        assert_eq!(orch.get_settings().embedding_model, None);
-
-        orch.update_settings(UpdateSettings {
-            embedding_model: Some(Some("qwen/qwen3-embedding-4b".into())),
-            ..Default::default()
         })
+        .await
+        .unwrap();
+        assert_eq!(
+            orch.get_settings().embedding_model.as_deref(),
+            Some("no-such-embedder")
+        );
+        assert!(orch.embedder().space().is_none());
+
+        orch.with_embedding_settings_fence(true, || {
+            orch.update_settings_under_fence(UpdateSettings {
+                embedding_model: Some(Some("qwen/qwen3-embedding-4b".into())),
+                ..Default::default()
+            })
+        })
+        .await
         .unwrap();
         uninstall(&orch, &key);
         assert_eq!(

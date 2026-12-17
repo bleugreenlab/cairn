@@ -157,8 +157,39 @@ impl Purged {
     }
 }
 
+async fn qualify_legacy_axes(db: &LocalDb, space: &EmbedSpace) -> DbResult<()> {
+    let Some(width) = space.resource_dims else {
+        return Ok(());
+    };
+    let model = space.model.clone();
+    let key = super::vibes::axis_key(&space.provider, &model, Some(width));
+    let width = i64::from(width);
+    db.write(move |conn| {
+        let (model, key) = (model.clone(), key.clone());
+        Box::pin(async move {
+            conn.execute(
+                "UPDATE OR IGNORE vibe_axes SET model = ?1 WHERE model = ?2 AND dims = ?3",
+                params![key.as_str(), model.as_str(), width],
+            )
+            .await?;
+            conn.execute(
+                "UPDATE OR IGNORE vibe_axis_samples SET model = ?1
+                 WHERE model = ?2 AND (dims IS NULL OR dims = ?3)",
+                params![key.as_str(), model.as_str(), width],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// Delete every vector outside `space` and record it, in one transaction.
-async fn purge_and_record(db: &LocalDb, space: &EmbedSpace) -> DbResult<Purged> {
+async fn purge_and_record(
+    db: &LocalDb,
+    space: &EmbedSpace,
+    provider_changed: bool,
+) -> DbResult<Purged> {
     let model = space.model.clone();
     let provider = space.provider.clone();
     let turn_dims = space.turn_dims.map(i64::from);
@@ -169,30 +200,25 @@ async fn purge_and_record(db: &LocalDb, space: &EmbedSpace) -> DbResult<Purged> 
             let turns = conn
                 .execute(
                     "DELETE FROM turn_embeddings
-                      WHERE dims > 0 AND (model != ?1 OR (?2 IS NOT NULL AND dims != ?2))",
-                    params![model.as_str(), turn_dims],
+                      WHERE dims > 0 AND (?3 OR model != ?1 OR (?2 IS NOT NULL AND dims != ?2))",
+                    params![model.as_str(), turn_dims, provider_changed],
                 )
                 .await?;
             let resources = conn
                 .execute(
                     "DELETE FROM resource_embeddings
-                      WHERE dims > 0 AND (model != ?1 OR (?2 IS NOT NULL AND dims != ?2))",
-                    params![model.as_str(), resource_dims],
+                      WHERE dims > 0 AND (?3 OR model != ?1 OR (?2 IS NOT NULL AND dims != ?2))",
+                    params![model.as_str(), resource_dims, provider_changed],
                 )
                 .await?;
             // Positions are folded from resource-corpus event vectors.
             let positions = conn
                 .execute(
                     "DELETE FROM session_positions
-                      WHERE model != ?1 OR (?2 IS NOT NULL AND dims != ?2)",
-                    params![model.as_str(), resource_dims],
+                      WHERE ?3 OR model != ?1 OR (?2 IS NOT NULL AND dims != ?2)",
+                    params![model.as_str(), resource_dims, provider_changed],
                 )
                 .await?;
-            conn.execute(
-                "DELETE FROM vibe_axis_samples WHERE model != ?1",
-                params![model.as_str()],
-            )
-            .await?;
             // The turn walks start over in the new space. Clearing them here,
             // with the purge, means no pass can see the new space with the old
             // space's cursors; the epoch discards a pass already in flight.
@@ -221,7 +247,7 @@ async fn purge_and_record(db: &LocalDb, space: &EmbedSpace) -> DbResult<Purged> 
 #[derive(Debug, Default)]
 pub struct SpaceState {
     /// One reconcile at a time, so two triggers cannot both purge.
-    lock: tokio::sync::Mutex<()>,
+    pub(crate) lock: Arc<tokio::sync::Mutex<()>>,
     /// Bumped by every switch. A sweep holding an older one is walking a
     /// space that no longer exists and starts over.
     generation: AtomicU64,
@@ -238,6 +264,21 @@ pub struct SpaceState {
     /// Woken when the backfill is resumed, so a sweep resting on its idle
     /// cadence starts at once rather than a minute later.
     resumed: tokio::sync::Notify,
+}
+
+impl SpaceState {
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn retire(&self) {
+        self.generation.fetch_add(1, Ordering::SeqCst);
+    }
+
+    pub(crate) async fn guard(&self, generation: u64) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        let guard = self.lock.clone().lock_owned().await;
+        (self.generation() == generation).then_some(guard)
+    }
 }
 
 /// How long a turn count is reused.
@@ -296,7 +337,11 @@ impl SpaceKeeper {
 
     /// Which space the stores are in, as a counter: it moves on every switch.
     pub fn generation(&self) -> u64 {
-        self.state.generation.load(Ordering::SeqCst)
+        self.state.generation()
+    }
+
+    pub(crate) async fn guard(&self, generation: u64) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        self.state.guard(generation).await
     }
 
     /// Bring the stores into the selected offer's space. See the module docs.
@@ -305,8 +350,19 @@ impl SpaceKeeper {
         let Some(active) = self.embedder.space() else {
             return Ok(Reconciled::Unresolved);
         };
+        self.reconcile_locked(active, trigger).await
+    }
+
+    pub(crate) async fn reconcile_locked(
+        &self,
+        active: EmbedSpace,
+        trigger: Trigger,
+    ) -> DbResult<Reconciled> {
         let recorded = recorded_space(&self.db).await?;
         if let Some(recorded) = &recorded {
+            if trigger != Trigger::Sweep {
+                qualify_legacy_axes(&self.db, recorded).await?;
+            }
             if same_space(recorded, &active) {
                 // A width learned since it was recorded is filled in; that
                 // is not a change of space.
@@ -330,8 +386,12 @@ impl SpaceKeeper {
             }
         }
 
-        let purged = purge_and_record(&self.db, &active).await?;
-        self.state.generation.fetch_add(1, Ordering::SeqCst);
+        // WHY: Stored vectors omit the provider, so a provider switch must also purge matching rows.
+        let provider_changed = recorded
+            .as_ref()
+            .is_some_and(|old| old.provider != active.provider);
+        let purged = purge_and_record(&self.db, &active, provider_changed).await?;
+        self.state.retire();
         *self
             .state
             .resources
@@ -371,6 +431,10 @@ impl SpaceKeeper {
                 Ok(Reconciled::Recorded)
             }
         }
+    }
+
+    pub(crate) fn wake_sweeps(&self) {
+        self.state.resumed.notify_waiters();
     }
 
     /// The turn corpus's progress through `key`'s space since `since`,
@@ -418,12 +482,13 @@ impl SpaceKeeper {
 
     /// Record a finished walk's count, unless the space changed under it.
     pub(crate) fn set_resource_progress(&self, generation: u64, progress: ResourceProgress) {
+        let mut current = self
+            .state
+            .resources
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if self.generation() == generation {
-            *self
-                .state
-                .resources
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = Some(progress);
+            *current = Some(progress);
         }
     }
 
@@ -438,8 +503,9 @@ impl SpaceKeeper {
 
     /// Record the recompute's progress, unless the space changed under it.
     pub(crate) fn set_vibe_progress(&self, generation: u64, progress: VibeAxesProgress) {
+        let mut current = self.state.vibes.lock().unwrap_or_else(|e| e.into_inner());
         if self.generation() == generation {
-            *self.state.vibes.lock().unwrap_or_else(|e| e.into_inner()) = Some(progress);
+            *current = Some(progress);
         }
     }
 
@@ -612,7 +678,7 @@ pub(crate) mod tests {
     }
 
     #[tokio::test(flavor = "current_thread")]
-    async fn a_switch_at_the_same_width_purges_the_old_model_and_keeps_markers() {
+    async fn a_provider_switch_at_the_same_model_and_width_purges_vectors_and_keeps_markers() {
         capture_log(SPACE_TARGET);
         let db = Arc::new(cairn_core_base::storage::migrated_test_db("space-switch.db").await);
         let stub = Arc::new(StubEmbed::new("m1", 1536));
@@ -632,7 +698,7 @@ pub(crate) mod tests {
         let generation = keeper.generation();
         keeper.set_vibe_progress(generation, VibeAxesProgress::Ready);
 
-        stub.set_space("b", "m2", 1536);
+        stub.set_space("b", "m1", 1536);
         assert_eq!(
             keeper.reconcile(Trigger::SettingsChange).await.unwrap(),
             Reconciled::Switched
@@ -658,17 +724,21 @@ pub(crate) mod tests {
         );
         assert_eq!(
             count(&db, "SELECT COUNT(*) FROM vibe_axis_samples").await,
-            0,
-            "the old model's vibe sample goes with its vectors"
+            1,
+            "the attributable sample remains available if the offer is selected again"
         );
         assert_eq!(
-            count(&db, "SELECT COUNT(*) FROM vibe_axes WHERE model = 'm1'").await,
+            count(
+                &db,
+                "SELECT COUNT(*) FROM vibe_axes WHERE model = 'axis:v1:1:a:m1:1536'"
+            )
+            .await,
             1,
             "learned axes stay, keyed by their space"
         );
         assert_eq!(
-            recorded_space(&db).await.unwrap().unwrap().model,
-            "m2".to_string()
+            recorded_space(&db).await.unwrap().unwrap().provider,
+            "b".to_string()
         );
         assert!(stub.health().retry_at.is_none(), "the gate is reset");
         assert_eq!(worker.try_recv(), Ok(EmbedJob::ResetSpace));
@@ -682,7 +752,7 @@ pub(crate) mod tests {
 
         let logged: Vec<String> = captured_log(SPACE_TARGET)
             .into_iter()
-            .filter(|line| line.contains("b/m2"))
+            .filter(|line| line.contains("b/m1"))
             .collect();
         assert_eq!(logged.len(), 1, "{logged:?}");
 

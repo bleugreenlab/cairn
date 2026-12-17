@@ -1876,12 +1876,14 @@ pub(crate) fn render_embeddings(
         return Err(error);
     }
     let mut out = String::from("# Embeddings\n\n");
-    let chosen = if status.explicit {
-        "set in `embeddingModel`"
-    } else {
-        "the default; `embeddingModel` is unset"
-    };
-    let _ = writeln!(out, "- Model: `{}` ({chosen})", status.selection);
+    match &status.selection {
+        Some(selection) => {
+            let _ = writeln!(out, "- Model: `{selection}`");
+        }
+        None => {
+            let _ = writeln!(out, "- Model: not set");
+        }
+    }
     if let Some(space) = &status.space {
         let width = |dims: Option<u32>| dims.map_or("native".to_string(), |dims| dims.to_string());
         let _ = writeln!(
@@ -1892,6 +1894,8 @@ pub(crate) fn render_embeddings(
         );
     }
     let state = match &status.state {
+        EmbeddingState::Verifying => "verifying the selected model".to_string(),
+        EmbeddingState::NotSet => "paused until a model is selected".to_string(),
         EmbeddingState::Running => "running".to_string(),
         EmbeddingState::Complete => "complete".to_string(),
         EmbeddingState::Paused {
@@ -1957,11 +1961,11 @@ pub(crate) fn render_embeddings(
     let history = if status.consented {
         "all of it"
     } else {
-        "since this install (choosing a model or connecting an account includes earlier history)"
+        "paused until a model is selected"
     };
     let _ = writeln!(out, "- History: {history}");
     out.push_str(
-        "\nChange the model with write cairn://settings {embeddingModel: \"provider/model\"}; null returns to the Cairn gateway. A change deletes the old model's vectors and re-embeds history. Pause or resume the history backfill with write cairn://models/embeddings {action: \"pause\" | \"resume\"}; search queries, new turns and filings always go ahead of it.\n",
+        "\nChange the model with write cairn://settings {embeddingModel: \"provider/model\"}; null pauses all workspace embeddings without deleting the index. A verified switch discards incompatible vectors and re-embeds history. Pause or resume the history backfill with write cairn://models/embeddings {action: \"pause\" | \"resume\"}; with an active model, search queries, new turns and filings continue.\n",
     );
     Ok(out)
 }

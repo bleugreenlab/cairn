@@ -71,6 +71,25 @@ pub trait EvidenceDeps: Send + Sync {
     async fn dbs(&self) -> Vec<Arc<LocalDb>>;
     /// Embed `texts` into the resource corpus through the shared embedder.
     async fn embed(&self, purpose: Purpose, texts: Vec<String>) -> Result<Embedded, EmbedFailure>;
+    async fn embed_at(
+        &self,
+        generation: u64,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> Result<Embedded, EmbedFailure> {
+        let _ = generation;
+        self.embed(purpose, texts).await
+    }
+    fn embedding_generation(&self) -> u64 {
+        0
+    }
+    async fn guard_embeddings(
+        &self,
+        generation: u64,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, EmbedFailure> {
+        let _ = generation;
+        Ok(None)
+    }
     /// The space resource vectors are stored in now; `None` when no
     /// embedding offer is selected.
     fn vector_key(&self) -> Option<VectorKey>;
@@ -125,6 +144,34 @@ impl EvidenceDeps for OrchestratorDeps {
         self.embedder
             .embed(Lane::Background, Corpus::Resources, purpose, texts)
             .await
+    }
+
+    async fn embed_at(
+        &self,
+        generation: u64,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> Result<Embedded, EmbedFailure> {
+        self.embedder
+            .embed_at(
+                generation,
+                Lane::Background,
+                Corpus::Resources,
+                purpose,
+                texts,
+            )
+            .await
+    }
+
+    fn embedding_generation(&self) -> u64 {
+        self.embedder.generation()
+    }
+
+    async fn guard_embeddings(
+        &self,
+        generation: u64,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, EmbedFailure> {
+        self.embedder.guard_generation(generation).await
     }
 
     fn vector_key(&self) -> Option<VectorKey> {
@@ -751,6 +798,11 @@ pub(super) async fn similarity(
     event: &PendingEvent,
     store: Store,
 ) -> Result<HashMap<String, f32>, Failure> {
+    let generation = deps.embedding_generation();
+    let guard = deps
+        .guard_embeddings(generation)
+        .await
+        .map_err(Failure::Embedding)?;
     let key = deps
         .vector_key()
         .ok_or(Failure::Embedding(EmbedFailure::Unconfigured))?;
@@ -758,6 +810,7 @@ pub(super) async fn similarity(
     let mut vectors = tenet_vectors_for(vectors_db, project_key, &key, approved)
         .await
         .map_err(|error| format!("could not load tenet vectors: {error}"))?;
+    drop(guard);
     let missing: Vec<&TenetView> = approved
         .iter()
         .filter(|view| !vectors.contains_key(&view.uri))
@@ -765,7 +818,11 @@ pub(super) async fn similarity(
     for chunk in missing.chunks(EMBED_CHUNK) {
         let texts = chunk.iter().map(|view| tenet_embed_text(view)).collect();
         let embedded = deps
-            .embed(Purpose::Document, texts)
+            .embed_at(generation, Purpose::Document, texts)
+            .await
+            .map_err(Failure::Embedding)?;
+        let _guard = deps
+            .guard_embeddings(generation)
             .await
             .map_err(Failure::Embedding)?;
         for (view, vector) in chunk.iter().zip(embedded.vectors) {
@@ -786,12 +843,16 @@ pub(super) async fn similarity(
     }
 
     let query = deps
-        .embed(Purpose::Query, vec![event.text.clone()])
+        .embed_at(generation, Purpose::Query, vec![event.text.clone()])
         .await
         .map_err(Failure::Embedding)?
         .vectors
         .pop()
         .unwrap_or_default();
+    let _guard = deps
+        .guard_embeddings(generation)
+        .await
+        .map_err(Failure::Embedding)?;
     let similarity: HashMap<String, f32> = approved
         .iter()
         .filter_map(|view| {

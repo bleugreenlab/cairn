@@ -58,6 +58,7 @@
 //! ran out says the provider failed, so neither touches the gate.
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime};
 
@@ -157,7 +158,9 @@ pub struct Embedded {
 #[derive(Debug, Clone, PartialEq)]
 pub enum EmbedFailure {
     /// The gate is closed after a failure; nothing was sent.
-    Paused { retry_at: SystemTime },
+    Paused {
+        retry_at: SystemTime,
+    },
     /// The provider or the offer failed. The gate is now closed, and has
     /// logged the outage once.
     Failed(String),
@@ -167,6 +170,7 @@ pub enum EmbedFailure {
     /// The selected offer has no credential on this device. Nothing was sent
     /// and nothing is logged.
     Unconfigured,
+    Superseded,
     /// A query found the selected model's deployment not ready to serve.
     /// Nothing was sent; the gate is untouched.
     NotReady(String),
@@ -195,6 +199,7 @@ impl fmt::Display for EmbedFailure {
             Self::Failed(error) => f.write_str(error),
             Self::Rejected(error) => write!(f, "the embedding request was refused: {error}"),
             Self::Unconfigured => f.write_str("no embedding provider is configured on this device"),
+            Self::Superseded => f.write_str("the active embedding space changed"),
             Self::NotReady(why) => write!(f, "the embedding model is not ready: {why}"),
             Self::TimedOut(within) => {
                 write!(
@@ -232,6 +237,20 @@ pub trait Embed: Send + Sync {
         purpose: Purpose,
         texts: Vec<String>,
     ) -> Result<Embedded, EmbedFailure>;
+    async fn embed_at(
+        &self,
+        generation: u64,
+        lane: Lane,
+        corpus: Corpus,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> Result<Embedded, EmbedFailure> {
+        if self.space_state().is_some() && self.generation() != generation {
+            return Err(EmbedFailure::Superseded);
+        }
+        self.embed(lane, corpus, purpose, texts).await
+    }
+
     /// Embed one search query into `corpus` within `within`: interactive,
     /// one attempt, no wait for a model to load. Past `within` it answers
     /// [`EmbedFailure::TimedOut`].
@@ -248,11 +267,47 @@ pub trait Embed: Send + Sync {
         .await
         .unwrap_or(Err(EmbedFailure::TimedOut(within)))
     }
+    async fn embed_query_at(
+        &self,
+        generation: u64,
+        corpus: Corpus,
+        text: String,
+        within: Duration,
+    ) -> Result<Embedded, EmbedFailure> {
+        if self.generation() != generation {
+            return Err(EmbedFailure::Superseded);
+        }
+        self.embed_query(corpus, text, within).await
+    }
     /// What `corpus` is stored as now; `None` when no offer is selected.
     fn active(&self, corpus: Corpus) -> Option<VectorKey>;
     /// The space the selected offer embeds into; `None` when the selection
     /// does not resolve to an offer (provider absent, no credential).
     fn space(&self) -> Option<EmbedSpace>;
+    fn space_state(&self) -> Option<&super::space::SpaceState> {
+        None
+    }
+
+    fn generation(&self) -> u64 {
+        self.space_state()
+            .map_or(0, super::space::SpaceState::generation)
+    }
+
+    // WHY: Holding the fence across provider I/O would block selection changes.
+    async fn guard_generation(
+        &self,
+        generation: u64,
+    ) -> Result<Option<tokio::sync::OwnedMutexGuard<()>>, EmbedFailure> {
+        match self.space_state() {
+            Some(state) => state
+                .guard(generation)
+                .await
+                .map(Some)
+                .ok_or(EmbedFailure::Superseded),
+            None => Ok(None),
+        }
+    }
+
     /// Whether a request would be sent now: configured, and not paused.
     fn ready(&self) -> bool;
     /// Whether a background request is in flight now. Search records it
@@ -279,19 +334,42 @@ pub struct SelectedEmbedOffer {
 
 /// Where the gate's requests go: the one selected embedding offer.
 pub trait EmbedSource: Send + Sync {
+    fn space_state(&self) -> Option<&super::space::SpaceState> {
+        None
+    }
+
     /// The selection as an operator would name it (`cairn/cohere-embed-v4`).
-    fn selection(&self) -> String;
+    fn selection(&self) -> Option<String>;
     /// Whether this device holds what the selected offer needs to be called.
     fn configured(&self) -> bool;
     /// The selected offer, when the selection resolves to one.
     fn offer(&self) -> Option<SelectedEmbedOffer>;
+    fn space(&self) -> Option<EmbedSpace> {
+        self.offer().map(|offer| EmbedSpace {
+            turn_dims: Corpus::Turns.width().on(&offer.capabilities),
+            resource_dims: Corpus::Resources.width().on(&offer.capabilities),
+            provider: offer.provider,
+            model: offer.model,
+        })
+    }
     /// Embed `request` on the selected offer. Blocking: it posts.
-    fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError>;
+    fn embed(
+        &self,
+        selection: &str,
+        request: &EmbedRequest,
+        cancel: &AtomicBool,
+    ) -> Result<Embeddings, EmbedError>;
     /// Embed `request` once, within `within`, without waiting for the
     /// offer's deployment to become ready. Blocking.
-    fn embed_once(&self, request: &EmbedRequest, within: Duration) -> Result<Embeddings, Once> {
+    fn embed_once(
+        &self,
+        selection: &str,
+        request: &EmbedRequest,
+        within: Duration,
+        cancel: &AtomicBool,
+    ) -> Result<Embeddings, Once> {
         let _ = within;
-        self.embed(request).map_err(Once::Failed)
+        self.embed(selection, request, cancel).map_err(Once::Failed)
     }
 }
 
@@ -364,6 +442,7 @@ impl Drop for LaneSlot {
 #[derive(Debug)]
 pub struct EmbedGate {
     state: Mutex<HealthState>,
+    current: Mutex<Arc<AtomicBool>>,
     lanes: tokio::sync::watch::Sender<Lanes>,
 }
 
@@ -371,6 +450,7 @@ impl Default for EmbedGate {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
+            current: Mutex::default(),
             lanes: tokio::sync::watch::channel(Lanes::default()).0,
         }
     }
@@ -476,7 +556,30 @@ impl EmbedGate {
     /// Clear the gate in place, open and with no outage on record. Silent:
     /// the outage belonged to a selection that is no longer in use.
     pub fn reset(&self) {
+        let mut current = self
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        current.store(true, Ordering::Release);
+        *current = Arc::default();
         *self.state() = HealthState::default();
+    }
+}
+
+#[derive(Clone)]
+struct RoutedSelection {
+    name: String,
+    retired: Arc<AtomicBool>,
+    expected: Option<VectorKey>,
+}
+
+impl RoutedSelection {
+    fn check(&self) -> Result<(), EmbedFailure> {
+        if self.retired.load(Ordering::Acquire) {
+            Err(EmbedFailure::Superseded)
+        } else {
+            Ok(())
+        }
     }
 }
 
@@ -498,15 +601,31 @@ impl FacetEmbedder {
 /// task, so a caller that stops waiting (search's deadline) still leaves the
 /// gate knowing.
 fn settle(
-    source: &dyn EmbedSource,
+    selected: &RoutedSelection,
     gate: &EmbedGate,
     result: Result<Embeddings, EmbedError>,
 ) -> Result<Embedded, EmbedFailure> {
+    let _current = gate
+        .current
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    selected.check()?;
     let now = SystemTime::now();
+    let result = result.and_then(|reply| {
+        if let Some(key) = &selected.expected {
+            if reply.model != key.model || key.dims.is_some_and(|width| reply.dims != width) {
+                return Err(EmbedError::Unsupported(format!(
+                    "embedding offer no longer returns the committed space ({} at {})",
+                    reply.model, reply.dims,
+                )));
+            }
+        }
+        Ok(reply)
+    });
     match result {
         Ok(embeddings) => {
             if let Some(transition) = gate.succeed(now) {
-                report(&source.selection(), transition);
+                report(&selected.name, transition);
             }
             Ok(Embedded {
                 vectors: embeddings.vectors,
@@ -519,11 +638,11 @@ fn settle(
             let text = error.to_string();
             let (retry_at, transition) = gate.fail(now, &text, error.retry_after());
             match transition {
-                Some(transition) => report(&source.selection(), transition),
+                Some(transition) => report(&selected.name, transition),
                 None => log::debug!(
                     target: HEALTH_TARGET,
                     "embeddings: {} still unavailable: {text}; next attempt {}",
-                    source.selection(),
+                    selected.name,
                     rfc3339(retry_at)
                 ),
             }
@@ -606,16 +725,43 @@ fn capped(texts: Vec<String>, budget: usize) -> Result<Vec<String>, EmbedFailure
 }
 
 impl FacetEmbedder {
+    fn routed_selection(
+        &self,
+        generation: u64,
+        corpus: Corpus,
+    ) -> Result<RoutedSelection, EmbedFailure> {
+        let retired = self
+            .gate
+            .current
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        let name = self.source.selection().ok_or(EmbedFailure::Unconfigured)?;
+        let expected = self.space_state().and_then(|_| self.active(corpus));
+        let selected = RoutedSelection {
+            name,
+            retired,
+            expected,
+        };
+        if self.generation() != generation {
+            return Err(EmbedFailure::Superseded);
+        }
+        selected.check()?;
+        Ok(selected)
+    }
+
     /// Send `texts` as one call in `lane`: admitted to the lane first, then
     /// sent unless the gate closed while it waited.
     async fn send(
         &self,
+        selected: &RoutedSelection,
         lane: Lane,
         corpus: Corpus,
         purpose: Purpose,
         texts: Vec<String>,
     ) -> Result<Embedded, EmbedFailure> {
         let slot = self.gate.admit(lane).await;
+        selected.check()?;
         if let Some(retry_at) = self.gate.closed_until(SystemTime::now()) {
             return Err(EmbedFailure::Paused { retry_at });
         }
@@ -625,17 +771,19 @@ impl FacetEmbedder {
             width: corpus.width(),
         };
         let (source, gate) = (self.source.clone(), self.gate.clone());
+        let call = selected.clone();
         match tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let result = source.embed(&request);
-            settle(source.as_ref(), &gate, result)
+            call.check()?;
+            let result = source.embed(&call.name, &request, &call.retired);
+            settle(&call, &gate, result)
         })
         .await
         {
             Ok(settled) => settled,
             // The request panicked before it could settle; record it here.
             Err(error) => settle(
-                self.source.as_ref(),
+                selected,
                 &self.gate,
                 Err(EmbedError::Completion(CompletionError::Upstream(format!(
                     "the embedding task failed: {error}"
@@ -649,18 +797,19 @@ impl FacetEmbedder {
 /// deployment not ready leaves it alone, and everything else settles as any
 /// request does.
 fn settle_once(
-    source: &dyn EmbedSource,
+    selected: &RoutedSelection,
     gate: &EmbedGate,
     result: Result<Embeddings, Once>,
     within: Duration,
 ) -> Result<Embedded, EmbedFailure> {
+    selected.check()?;
     match result {
-        Ok(embeddings) => settle(source, gate, Ok(embeddings)),
+        Ok(embeddings) => settle(selected, gate, Ok(embeddings)),
         Err(Once::NotReady(why)) => Err(EmbedFailure::NotReady(why)),
         Err(Once::Failed(EmbedError::Completion(CompletionError::Timeout))) => {
             Err(EmbedFailure::TimedOut(within))
         }
-        Err(Once::Failed(error)) => settle(source, gate, Err(error)),
+        Err(Once::Failed(error)) => settle(selected, gate, Err(error)),
     }
 }
 
@@ -672,6 +821,18 @@ impl Embed for FacetEmbedder {
         text: String,
         within: Duration,
     ) -> Result<Embedded, EmbedFailure> {
+        self.embed_query_at(self.generation(), corpus, text, within)
+            .await
+    }
+
+    async fn embed_query_at(
+        &self,
+        generation: u64,
+        corpus: Corpus,
+        text: String,
+        within: Duration,
+    ) -> Result<Embedded, EmbedFailure> {
+        let selected = self.routed_selection(generation, corpus)?;
         let offer = self.source.offer();
         let texts = capped(
             vec![text],
@@ -684,6 +845,7 @@ impl Embed for FacetEmbedder {
             return Err(EmbedFailure::Unconfigured);
         }
         let slot = self.gate.admit(Lane::Interactive).await;
+        selected.check()?;
         if let Some(retry_at) = self.gate.closed_until(SystemTime::now()) {
             return Err(EmbedFailure::Paused { retry_at });
         }
@@ -695,8 +857,9 @@ impl Embed for FacetEmbedder {
         let (source, gate) = (self.source.clone(), self.gate.clone());
         let attempt = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            let result = source.embed_once(&request, within);
-            settle_once(source.as_ref(), &gate, result, within)
+            selected.check()?;
+            let result = source.embed_once(&selected.name, &request, within, &selected.retired);
+            settle_once(&selected, &gate, result, within)
         });
         // Resolving the route is bounded by nothing below this, so the
         // caller's deadline is held here too; the attempt still settles the
@@ -717,6 +880,19 @@ impl Embed for FacetEmbedder {
         purpose: Purpose,
         texts: Vec<String>,
     ) -> Result<Embedded, EmbedFailure> {
+        self.embed_at(self.generation(), lane, corpus, purpose, texts)
+            .await
+    }
+
+    async fn embed_at(
+        &self,
+        generation: u64,
+        lane: Lane,
+        corpus: Corpus,
+        purpose: Purpose,
+        texts: Vec<String>,
+    ) -> Result<Embedded, EmbedFailure> {
+        let selected = self.routed_selection(generation, corpus)?;
         let offer = self.source.offer();
         let texts = capped(
             texts,
@@ -736,12 +912,12 @@ impl Embed for FacetEmbedder {
             _ => whole(),
         };
         if ranges.len() <= 1 {
-            return self.send(lane, corpus, purpose, texts).await;
+            return self.send(&selected, lane, corpus, purpose, texts).await;
         }
         let mut joined: Option<Embedded> = None;
         for range in ranges {
             let part = self
-                .send(lane, corpus, purpose, texts[range].to_vec())
+                .send(&selected, lane, corpus, purpose, texts[range].to_vec())
                 .await?;
             match joined.as_mut() {
                 None => joined = Some(part),
@@ -760,19 +936,15 @@ impl Embed for FacetEmbedder {
     }
 
     fn active(&self, corpus: Corpus) -> Option<VectorKey> {
-        self.source.offer().map(|offer| VectorKey {
-            dims: corpus.width().on(&offer.capabilities),
-            model: offer.model,
-        })
+        self.space().map(|space| space.key(corpus))
     }
 
     fn space(&self) -> Option<EmbedSpace> {
-        self.source.offer().map(|offer| EmbedSpace {
-            turn_dims: Corpus::Turns.width().on(&offer.capabilities),
-            resource_dims: Corpus::Resources.width().on(&offer.capabilities),
-            provider: offer.provider,
-            model: offer.model,
-        })
+        self.source.space()
+    }
+
+    fn space_state(&self) -> Option<&super::space::SpaceState> {
+        self.source.space_state()
     }
 
     fn ready(&self) -> bool {
@@ -813,9 +985,9 @@ struct DeviceTokenGateway {
 
 #[cfg(feature = "internal-api")]
 impl EmbedSource for DeviceTokenGateway {
-    fn selection(&self) -> String {
+    fn selection(&self) -> Option<String> {
         use cairn_models::types::embedding::{CAIRN_GATEWAY_EMBED_MODEL, CAIRN_GATEWAY_KEY};
-        format!("{CAIRN_GATEWAY_KEY}/{CAIRN_GATEWAY_EMBED_MODEL}")
+        Some(format!("{CAIRN_GATEWAY_KEY}/{CAIRN_GATEWAY_EMBED_MODEL}"))
     }
 
     fn configured(&self) -> bool {
@@ -830,7 +1002,12 @@ impl EmbedSource for DeviceTokenGateway {
         })
     }
 
-    fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError> {
+    fn embed(
+        &self,
+        _selection: &str,
+        request: &EmbedRequest,
+        _cancel: &AtomicBool,
+    ) -> Result<Embeddings, EmbedError> {
         let capabilities = EmbeddingCapabilities::cairn_gateway();
         cairn_models::embed::embed(
             &cairn_models::complete::HttpComplete,
@@ -923,8 +1100,8 @@ pub(crate) mod stub {
     }
 
     impl EmbedSource for ScriptedSource {
-        fn selection(&self) -> String {
-            self.selection.clone()
+        fn selection(&self) -> Option<String> {
+            Some(self.selection.clone())
         }
         fn configured(&self) -> bool {
             self.configured.load(Ordering::SeqCst)
@@ -936,7 +1113,12 @@ pub(crate) mod stub {
                 capabilities: self.capabilities.lock().unwrap().clone(),
             })
         }
-        fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError> {
+        fn embed(
+            &self,
+            _selection: &str,
+            request: &EmbedRequest,
+            _cancel: &AtomicBool,
+        ) -> Result<Embeddings, EmbedError> {
             self.sent.lock().unwrap().push(request.clone());
             let held = self.held.lock().unwrap().take();
             if let Some(held) = held {
@@ -1445,8 +1627,8 @@ mod tests {
     }
 
     impl EmbedSource for OneServer {
-        fn selection(&self) -> String {
-            "one-server".into()
+        fn selection(&self) -> Option<String> {
+            Some("one-server".into())
         }
         fn configured(&self) -> bool {
             true
@@ -1465,7 +1647,12 @@ mod tests {
                 },
             })
         }
-        fn embed(&self, request: &EmbedRequest) -> Result<Embeddings, EmbedError> {
+        fn embed(
+            &self,
+            _selection: &str,
+            request: &EmbedRequest,
+            _cancel: &AtomicBool,
+        ) -> Result<Embeddings, EmbedError> {
             let background = !request.texts[0].starts_with('q');
             if background {
                 let mut count = self.background.lock().unwrap();
@@ -1548,6 +1735,41 @@ mod tests {
         walk.await.unwrap().unwrap();
         until(|| *gate.lanes.borrow() == Lanes::default()).await;
         assert_eq!(gate.closed_until(SystemTime::now()), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn retiring_a_selection_discards_its_reply_and_remaining_chunks() {
+        let (release, held) = std::sync::mpsc::channel();
+        let server = Arc::new(OneServer {
+            serving: Default::default(),
+            served: Default::default(),
+            background: Default::default(),
+            first: std::sync::Mutex::new(Some(held)),
+        });
+        let gate = Arc::new(EmbedGate::default());
+        let embedder = Arc::new(FacetEmbedder::new(server.clone(), gate.clone()));
+        let running = {
+            let embedder = embedder.clone();
+            cairn_common::task::spawn(async move {
+                embedder
+                    .embed(
+                        Lane::Background,
+                        Corpus::Turns,
+                        Purpose::Document,
+                        vec!["old first".into(), "old second".into()],
+                    )
+                    .await
+            })
+        };
+        until(|| server.served.lock().unwrap().len() == 1).await;
+
+        gate.reset();
+        gate.reset();
+        gate.fail(SystemTime::now(), "new outage", None);
+        release.send(()).unwrap();
+        assert_eq!(running.await.unwrap(), Err(EmbedFailure::Superseded));
+        assert_eq!(*server.served.lock().unwrap(), ["old first"]);
+        assert_eq!(embedder.health().last_error.as_deref(), Some("new outage"));
     }
 
     async fn until(condition: impl Fn() -> bool) {
