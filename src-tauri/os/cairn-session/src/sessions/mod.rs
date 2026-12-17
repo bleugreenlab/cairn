@@ -1,4 +1,3 @@
-//! Durable backend conversation identity and account binding.
 use cairn_db::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_domain::Session;
@@ -51,9 +50,6 @@ pub async fn create_with_id_and_lineage(
     .map_err(|e| format!("Failed to create session: {e}"))
 }
 
-/// Load one session. A missing row and a failed lookup are told apart: a lock
-/// or transaction error is not evidence the session is gone, and reporting it
-/// as "not found" sends whoever reads it after the wrong cause.
 pub async fn get(db: &LocalDb, session_id: &str) -> Result<Session, String> {
     let session_id = session_id.to_string();
     db.query_opt(
@@ -149,7 +145,6 @@ fn session_from_row(row: &cairn_db::turso::Row) -> DbResult<Session> {
     })
 }
 
-/// Persist the provider account selected for this backend conversation.
 pub async fn set_account_id(
     db: &LocalDb,
     session_id: &str,
@@ -168,9 +163,6 @@ pub async fn set_account_id(
     Ok(())
 }
 
-/// Move an existing pin only if it still has the value the resolver observed.
-/// A false result means another cold launch won and its durable choice must be
-/// re-read and used for authentication.
 pub async fn compare_and_set_account_id(
     db: &LocalDb,
     session_id: &str,
@@ -191,7 +183,6 @@ pub async fn compare_and_set_account_id(
     .map_err(|e| format!("Failed to atomically repin session account: {e}"))
 }
 
-/// Claim an unpinned session account without overwriting a concurrent winner.
 pub async fn set_account_id_if_unset(
     db: &LocalDb,
     session_id: &str,
@@ -206,16 +197,9 @@ pub async fn set_account_id_if_unset(
     .map_err(|e| format!("Failed to atomically pin session account: {e}"))
 }
 
-/// Where a conversation kept in one machine's local state lives, and the
-/// provider's cumulative usage as of its last settled turn. Read across every
-/// session row that carries the conversation's backend id, so a rotated or
-/// replacement session finds what its predecessor recorded.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConversationResidence {
-    /// The device id of the machine holding the conversation; `None` until a
-    /// launch claims it.
     pub host_id: Option<String>,
-    /// The provider's counters, as the JSON its session driver wrote.
     pub usage_baseline: Option<String>,
 }
 
@@ -250,7 +234,6 @@ pub async fn conversation_residence(
     Ok(residence)
 }
 
-/// Record `host_id` as the session's host unless one is already recorded.
 pub async fn claim_host_if_unset(
     db: &LocalDb,
     session_id: &str,
@@ -265,7 +248,6 @@ pub async fn claim_host_if_unset(
     .map_err(|e| format!("Failed to record the session's host: {e}"))
 }
 
-/// Replace the session's usage baseline; `None` records that it is unknown.
 pub async fn set_usage_baseline(
     db: &LocalDb,
     session_id: &str,
@@ -292,8 +274,6 @@ pub async fn set_usage_baseline(
     .map_err(|e| format!("Failed to record the session's usage baseline: {e}"))
 }
 
-/// Count sessions assigned to each account after its latest health snapshot.
-/// The per-account cutoff is applied by the caller because snapshots differ.
 pub async fn account_assignments(db: &LocalDb) -> Result<Vec<(String, i64)>, String> {
     db.query_all(
         "SELECT account_id, created_at FROM sessions WHERE account_id IS NOT NULL",
@@ -362,8 +342,6 @@ mod tests {
         assert!(load_session_conn(&conn, "absent").await.unwrap().is_none());
     }
 
-    /// A replacement session carrying the same conversation finds the host
-    /// and baseline its predecessor recorded; a claimed host is never moved.
     #[tokio::test]
     async fn residence_follows_the_conversation_and_a_host_is_claimed_once() {
         let dir = tempfile::tempdir().unwrap();
@@ -408,7 +386,6 @@ mod tests {
             residence.usage_baseline.as_deref(),
             Some(r#"{"input_tokens":5}"#)
         );
-        // Another conversation sees none of it.
         assert_eq!(
             conversation_residence(&db, "other", None).await.unwrap(),
             ConversationResidence::default()

@@ -1,4 +1,3 @@
-//! Agent session runtime, provider protocols, and process ownership.
 pub mod agent_process;
 pub mod backends;
 pub mod config;

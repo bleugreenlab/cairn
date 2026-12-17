@@ -1,24 +1,3 @@
-//! What the sync-to-async database bridge costs a session's stdout reader.
-//!
-//! Each subcommand prints one JSON document on stdout. `scoped` runs with no
-//! bridge runtime installed, which is the per-call thread and runtime path;
-//! `handle` installs the runtime as a runner does.
-//!
-//!   cost <scoped|handle> <calls>
-//!       `run_db_blocking` on a future that is ready at once, from one plain
-//!       thread: the bridge's own cost per call, with no database in it
-//!   sessions <db> <scoped|handle> <sessions> <seconds> <lines_per_second>
-//!       one plain thread per session, as the Claude backend has, each writing
-//!       transcript lines through `stream_store::insert_event` against one of
-//!       the database's most recent runs; reports call latency and the process's
-//!       thread count. A rate of 0 writes as fast as the database takes them
-//!
-//! `sessions` writes rows, so point it at a copy of a database, never the live
-//! file. `cairn-db`'s `retention_clone` example documents how to take one.
-//!
-//! Usage:
-//!   cargo run --release -p cairn-session --example bridge_load -- cost handle 100000
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -30,7 +9,6 @@ use cairn_session::agent_process::stream::{TranscriptEvent, TranscriptJson};
 use cairn_session::transcripts::stream_store::{insert_event, EventInsert};
 use serde_json::{json, Value};
 
-/// Data directories a live Cairn keeps its database in, relative to `$HOME`.
 const LIVE_DIRS: &[&str] = &[".cairn", "Library/Application Support/com.cairn.desktop"];
 const THREAD_SAMPLE_INTERVAL: Duration = Duration::from_millis(20);
 
@@ -173,7 +151,6 @@ fn streaming_sessions(
     }))
 }
 
-/// One session's reader thread: a transcript line, a database write, repeat.
 fn read_session_output(
     db: &Arc<LocalDb>,
     run_id: &str,

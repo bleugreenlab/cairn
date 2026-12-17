@@ -44,23 +44,10 @@ pub async fn list_runs_for_job_async(db: &LocalDb, job_id: &str) -> Result<Vec<R
     .await
 }
 
-/// Page size for [`TranscriptWindow::Tail`] and [`TranscriptWindow::Before`]
-/// when the caller does not name one.
 pub const TRANSCRIPT_PAGE_LIMIT: usize = 500;
 
-/// The largest page a caller may ask for. A page is one reconstruct-and-project
-/// pass over its events, so the bound keeps a single request from becoming the
-/// whole-lineage load windowing exists to avoid.
 const TRANSCRIPT_PAGE_LIMIT_MAX: usize = 2_000;
 
-/// Where an event sits in its job's transcript.
-///
-/// `run_seq` is the 1-based position of the event's run among the job's runs,
-/// ordered by creation: the same numbering a `chat/{runSeq}/{eventSeq}` URI
-/// resolves, so a row's address and its position never disagree. `sequence` is
-/// the per-run ordinal, unique within a run (`idx_events_run_sequence`) and
-/// reserved when a message starts streaming, so a streamed message keeps its
-/// place even though its row is inserted at finalize.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptPosition {
@@ -68,72 +55,37 @@ pub struct TranscriptPosition {
     pub sequence: i64,
 }
 
-/// Which slice of a job's transcript a read asks for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum TranscriptWindow {
-    /// The newest `limit` events, plus the forward cursor and a backward one.
-    Tail { limit: usize },
-    /// The `limit` events immediately older than `position`.
+    Tail {
+        limit: usize,
+    },
     Before {
         position: TranscriptPosition,
         limit: usize,
     },
-    /// Every event inserted after the forward cursor `rowid`, in insertion order.
-    After { rowid: i64 },
+    After {
+        rowid: i64,
+    },
 }
 
-/// One window of a job's transcript.
-///
-/// `Tail` and `Before` pages are contiguous runs of the transcript in position
-/// order, oldest first; stitched newest-to-oldest they reproduce
-/// [`list_events_for_session`]'s order exactly. `After` returns what was
-/// inserted since the cursor in insertion order, which can differ from position
-/// order (a streamed message is inserted at finalize but positioned at its
-/// start), so the caller places each delta event by its position.
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct JobTranscriptWindow {
-    /// Bodies the transcript list never renders are withheld; see
-    /// [`withhold_unrendered_body`].
     pub events: Vec<Event>,
-    /// The run ordinal of every run present in `events` or `streaming`.
     pub run_ordinals: std::collections::HashMap<String, i64>,
-    /// Forward cursor: the newest event rowid across the lineage, read before
-    /// the page so anything inserted after it arrives through `After`. Echoes
-    /// the cursor on an empty `After`; `None` on a `Before` page, which does not
-    /// move the forward cursor.
     pub last_rowid: Option<i64>,
-    /// Backward cursor: the position of the oldest event returned, to pass to
-    /// the next `Before`. `None` once the head of the transcript is reached, and
-    /// always `None` on `After`.
     pub older: Option<TranscriptPosition>,
-    /// The active-stream placeholder, kept out of `events`. Only `Tail` and
-    /// `After` read it; an older page leaves the caller's placeholder alone.
     pub streaming: Option<Event>,
-    /// The job's active-history revision this window was projected at. A
-    /// replaced message rewrites history rather than appending to it, so events
-    /// and cursors from different revisions never compose: the caller re-tails.
     pub history_revision: i64,
-    /// Where a row sits when that differs from its physical address: a
-    /// corrected message (stored in its replacement run) and the retained items
-    /// of a split carrier are shown at the original message's slot. Every other
-    /// row's position is `(runOrdinals[runId], sequence, item 0)`.
     pub logical_positions: std::collections::HashMap<String, LogicalPosition>,
-    /// Set when the job's replacement journal cannot be applied to its rows.
-    /// The window then shows physical history, every message as originally
-    /// sent, and this line tells the reader so. Context assembly still refuses
-    /// such a journal; only display degrades.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub history_notice: Option<String>,
 }
 
-/// What the transcript says when it shows physical history in place of a
-/// journal it could not apply.
 pub const HISTORY_FALLBACK_NOTICE: &str = "An edit to a message in this thread could not be applied, so this view shows every message as it was originally sent.";
 
-/// A row's place in the active transcript: a physical slot, then `item` among
-/// the rows that slot hosts. Pages never split a slot's rows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LogicalPosition {
@@ -142,28 +94,6 @@ pub struct LogicalPosition {
     pub item: i64,
 }
 
-/// Windowed transcript loader for application views, keyed by the NODE.
-///
-/// A displayed transcript's identity is the job, never the session instance
-/// under it. Sessions are mortal: a cold-resume reseed, a prompt edit, or a
-/// cross-provider model change rotates the job onto a fresh successor session
-/// (`sessions::queries::rotate_session`). A caller that named a session id
-/// would be holding a dead key from that moment on, and — because the delta is
-/// a cursor walk that simply returns nothing for a session no longer being
-/// written to — would go silently blind rather than fail (CAIRN-3262). So the
-/// session is resolved here, per read, from the job itself.
-///
-/// Resolving from the job also makes cross-job leakage structural instead of
-/// validated: the session comes from the requested job's own row, so no client
-/// pointer can address another job's transcript at all.
-///
-/// Every window is ACTIVE history: the replacement journal is resolved first
-/// and applied to whatever the page reads, since a cut or a correction is
-/// usually outside the page it shapes. A read an installation raced is retried
-/// rather than returned with a revision its events do not match.
-///
-/// Every step is one pooled statement on the caller's runtime, so the read
-/// bound can cut any one of them and a stall names the statement it stalled on.
 pub async fn list_job_transcript_window(
     db: &LocalDb,
     job_id: &str,
@@ -206,8 +136,6 @@ async fn read_job_transcript_window(
             ),
         };
     let Some(session_id) = resolve_job_transcript_session(db, job_id.to_string()).await? else {
-        // A node that has never opened a session has an empty transcript, not an
-        // error; echo the cursor so the caller holds position.
         return Ok(JobTranscriptWindow {
             events: Vec::new(),
             run_ordinals: std::collections::HashMap::new(),
@@ -289,9 +217,6 @@ async fn read_job_transcript_window(
     })
 }
 
-/// Physical history at the job's installed revision, for a display reader whose
-/// journal was refused. The revision is the installed one, so the read-retry
-/// check and the caller's revision comparisons agree with every other read.
 async fn physical_history(
     db: &LocalDb,
     job_id: &str,
@@ -306,12 +231,6 @@ async fn physical_history(
     Ok(ActiveWindowHistory::physical(revision))
 }
 
-/// Where `event_id` sits in this job's active transcript, in the coordinates a
-/// [`TranscriptWindow::Before`] takes: `None` when the job's active transcript
-/// does not hold it (another job's event, or one a replacement abandoned), so
-/// no amount of paging can reach it. A corrected message or a retained carrier
-/// item answers with the slot it is shown at. For a caller holding an event id
-/// with no event, such as a link to one.
 pub async fn locate_job_event(
     db: &LocalDb,
     job_id: &str,
@@ -345,14 +264,6 @@ pub async fn locate_job_event(
     }))
 }
 
-/// The replacement journal resolved against the job's physical rows, for a
-/// windowed reader. Applying it to any page yields that page of
-/// `message_replacements::project_events` over the whole history: the same
-/// hidden suffix (including late rows of an abandoned run), and each corrected
-/// message at its original slot. It never hides anything silently: a journal
-/// naming a correction, cut or abandoned row the job does not hold, or a suffix
-/// that does not follow its cut, is refused, and the window reader then shows
-/// [`ActiveWindowHistory::physical`] history with a notice instead.
 #[derive(Default)]
 struct ActiveWindowHistory {
     revision: i64,
@@ -362,17 +273,12 @@ struct ActiveWindowHistory {
     slots: Vec<PlacedSlot>,
 }
 
-/// A [`LogicalSlot`] at its physical position.
 struct PlacedSlot {
     position: TranscriptPosition,
     slot_run_id: String,
     slot_event_id: String,
     retained_items: i64,
-    /// Effects notices of every edit installed into this slot, in order, each
-    /// with the `(event id, run id)` of that edit's own correction, which
-    /// `effects_notice_event` takes its address and provenance from.
     notices: Vec<PlacedNotice>,
-    /// `(event id, run id)` of the correction shown here.
     corrected: Option<(String, String)>,
 }
 
@@ -383,7 +289,6 @@ struct PlacedNotice {
 }
 
 impl ActiveWindowHistory {
-    /// Every physical row as stored: nothing hidden and no slot relocated.
     fn physical(revision: i64) -> Self {
         Self {
             revision,
@@ -411,8 +316,6 @@ impl ActiveWindowHistory {
         })
     }
 
-    /// The slot showing `event_id`, as its correction, a retained item, or an
-    /// effects notice.
     fn slot_showing(&self, event_id: &str) -> Option<&PlacedSlot> {
         self.correction_slot(event_id).or_else(|| {
             self.slots.iter().find(|slot| {
@@ -426,8 +329,6 @@ impl ActiveWindowHistory {
         })
     }
 
-    /// A forward delta in active terms: abandoned rows dropped, and a
-    /// correction placed at its slot rather than at the tail it was stored in.
     fn project_delta(&self, events: Vec<Event>) -> Vec<(Option<LogicalPosition>, Event)> {
         events
             .into_iter()
@@ -451,13 +352,12 @@ impl PlacedSlot {
         }
     }
 
-    /// Items `0..retained_items` are kept carrier items, then one per effects
-    /// notice, then the correction: the order `project_events` emits.
+    // WHY: Item numbers are addresses, so this order must match the order
+    // message_replacements::project_events emits: carrier items, notices, then the correction.
     fn correction_item(&self) -> i64 {
         self.retained_items + self.notices.len() as i64
     }
 
-    /// The rows this slot shows, in item order.
     async fn rows(
         &self,
         reader: &mut HistoryReader<'_>,
@@ -510,9 +410,6 @@ async fn fetch_event(
         })
 }
 
-/// The job's journal resolved for a windowed reader. A journal the job's rows
-/// refute is `Ok(Err(_))`, for the caller to fall back on; a failed read stays
-/// an error, so a transient fault never silently shows unedited history.
 async fn resolve_active_history(
     db: &LocalDb,
     reader: &mut HistoryReader<'_>,
@@ -543,7 +440,6 @@ async fn resolve_active_history(
     Ok(place_journal(&replacements, &located, job_runs))
 }
 
-/// Resolve the shared journal layout to indexed transcript slots.
 fn place_journal(
     replacements: &[HistoryReplacement],
     located: &std::collections::HashMap<String, (String, i64)>,
@@ -633,9 +529,6 @@ fn place_journal(
     })
 }
 
-/// `(run id, sequence)` of each event in `wanted` that one of the job's runs
-/// holds. Hot rows answer in bulk by primary key; an id that is not hot is
-/// looked for in the job's archived runs.
 async fn locate_job_events(
     db: &LocalDb,
     reader: &mut HistoryReader<'_>,
@@ -681,7 +574,6 @@ fn history_error(error: HistoryError) -> CairnError {
     CairnError::from(DbError::from(error))
 }
 
-/// The session's in-flight message as a transcript placeholder event.
 pub async fn active_stream_event_for_session(
     db: &LocalDb,
     session_id: &str,
@@ -692,16 +584,14 @@ pub async fn active_stream_event_for_session(
         .map(active_stream_to_event))
 }
 
-/// One of a job's runs, with the ordinal its chat addresses carry.
 struct JobRun {
     id: String,
     session_id: Option<String>,
     ordinal: i64,
 }
 
-/// Every run of the job by its stored `run_seq`, the key
-/// `address_lookup::RUN_BY_SEQ` resolves `chat/{runSeq}/...` URIs through, so
-/// an emitted coordinate and its resolution read one number.
+// WHY: This query and address_lookup::RUN_BY_SEQ must read the same run_seq column,
+// or a chat/{runSeq} URI and the position it reports could disagree.
 const JOB_RUN_ORDINALS_SQL: &str = "SELECT id, session_id, run_seq
      FROM runs
      WHERE job_id = ?1 AND run_seq IS NOT NULL
@@ -719,10 +609,6 @@ async fn load_job_run_ordinals(db: &LocalDb, job_id: &str) -> Result<Vec<JobRun>
     .map_err(CairnError::from)
 }
 
-/// The job's runs that belong to the transcript's rotation lineage, oldest
-/// first, as `(run_id, ordinal)`. A run of a session outside the lineage (a
-/// session the job started fresh rather than rotated into) keeps its ordinal —
-/// URIs count it — but contributes no events.
 fn lineage_runs<'a>(job_runs: &'a [JobRun], lineage: &[String]) -> Vec<(&'a str, i64)> {
     let lineage: HashSet<&str> = lineage.iter().map(String::as_str).collect();
     job_runs
@@ -748,21 +634,6 @@ async fn prime_transcript_sources(
         .map_err(history_error)
 }
 
-/// One backward page of the active transcript, oldest first, each row with its
-/// logical position when that differs from its physical one, and the backward
-/// cursor for the page after it.
-///
-/// Walks the lineage's runs newest to oldest and pages each one on
-/// `idx_events_run_sequence` (`run_id = ? AND sequence < ? ORDER BY sequence
-/// DESC LIMIT ?`), so a page costs what it returns rather than what precedes
-/// it. Runs are long (hundreds of events), so a page usually cuts inside one.
-/// Rows the active history hides do not count toward `limit`; the walk reads on
-/// past them.
-///
-/// The page then snaps back to the start of the turn its oldest event belongs
-/// to, up to twice `limit`, so a page boundary does not split a tool call from
-/// its result or break up a lifecycle group. Last, every slot the page's span
-/// covers receives the rows shown there, whatever page they are stored on.
 async fn load_transcript_page(
     reader: &mut HistoryReader<'_>,
     runs: &[(&str, i64)],
@@ -824,8 +695,6 @@ async fn load_transcript_page(
             (logical, false, event)
         })
         .collect();
-    // The page spans `[older, before)`: a slot at `older` belongs to this page,
-    // because the next one reads strictly below it.
     let lineage: HashSet<i64> = runs.iter().map(|(_, ordinal)| *ordinal).collect();
     for slot in &history.slots {
         let covered = lineage.contains(&slot.position.run_seq)
@@ -846,9 +715,6 @@ async fn load_transcript_page(
     ))
 }
 
-/// The oldest row a backward walk read, shown or hidden: the cursor and the
-/// turn snap both continue from where reading stopped, not from the oldest
-/// visible row.
 struct WalkedRow {
     position: TranscriptPosition,
     run_id: String,
@@ -856,7 +722,6 @@ struct WalkedRow {
 }
 
 struct PageWalk {
-    /// Newest first.
     visible: Vec<(TranscriptPosition, Event)>,
     oldest: Option<WalkedRow>,
     reached_head: bool,
@@ -889,8 +754,6 @@ impl PageWalk {
     }
 }
 
-/// A run's events with `floor <= sequence < below`, newest first, reconstructed
-/// with their unrendered bodies withheld.
 async fn load_run_events_before(
     reader: &mut HistoryReader<'_>,
     run_id: &str,
@@ -911,8 +774,6 @@ async fn load_run_events_before(
     Ok(page.into_events())
 }
 
-/// Extend a walk back to the first event of the turn its oldest row belongs
-/// to, without growing the visible page past `cap` events.
 async fn snap_page_to_turn_start(
     reader: &mut HistoryReader<'_>,
     walk: &mut PageWalk,
@@ -947,12 +808,6 @@ async fn snap_page_to_turn_start(
     Ok(())
 }
 
-/// The session whose rotation lineage is this job's transcript.
-///
-/// `jobs.current_session_id` is the live head. Before a job's first turn stamps
-/// it, the newest run already carries the session its events are written under,
-/// so that is the same transcript by another name — one resolution covers both
-/// windows and there is no second client-side fallback path to keep in step.
 async fn resolve_job_transcript_session(
     db: &LocalDb,
     job_id: String,
@@ -1048,62 +903,33 @@ fn insert_active_stream_by_created_at(events: &mut Vec<Event>, active: ActiveMes
     events.insert(insert_at, active_event);
 }
 
-/// Canonical column projection for the `runs` table, in the exact order
-/// [`run_from_row`] reads them. This is the single source of truth for the runs
-/// projection: every `SELECT ... FROM runs` that maps to a [`Run`] builds its
-/// column list from here, so a `runs`-column change (such as migration 0081
-/// dropping `backend`) cannot silently drift across duplicate copies.
 pub const RUN_COLUMNS: &str = "id, issue_id, project_id, job_id, status, session_id, error_message,
     started_at, exited_at, created_at, updated_at, chat_id, exit_reason, start_mode";
 
-// The event-column contract lives in `storage` so the read path (the storage
-// search index) can reach it without an upward edge. Re-exported here so this
-// module's own SQL and every existing `crate::runs::queries::EVENT_COLUMNS` /
-// `event_from_row` consumer (analytics, archival, transcript) keeps compiling
-// unchanged.
 pub use cairn_db::storage::events::columns::{event_from_row, EVENT_COLUMNS, EVENT_COLUMN_COUNT};
 
 const PROMPT_COLUMNS: &str = "id, run_id, questions, response, created_at, answered_at, turn_id, resolution_id, resolution_surface, resolution_provider, resolution_conversation, resolution_actor, tool_use_id";
 
-/// Exit reason for a stale run whose surviving process this sweep stopped. Kept
-/// distinct from the blanket `crash` so a row says whether the death was caused
-/// or assumed.
 pub const ORPHAN_REAPED_EXIT_REASON: &str = "orphan_reaped";
 
-/// Which question [`settle_stale_run`] is answering, which decides what it
-/// writes on the turns the run stranded.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StaleRunSettlement {
-    /// The startup sweep: the run belonged to a host that is gone. Its turns
-    /// are marked `host_restart` so the job is resumed once after boot.
     HostRestart,
-    /// The in-session reaper: a run with no process behind it that no launch
-    /// claimed. Its turns keep the ordinary crash settlement.
     Reaped,
 }
 
-/// What a stale-run settlement or the boot sweep did to one turn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SettledTurnOutcome {
-    /// A running turn, `interrupted`. `host_restart` when the boot sweep did it.
     Interrupted,
-    /// A pending turn of a stale run the boot sweep settled, `cancelled`
-    /// `host_restart`.
     Cancelled,
-    /// A pending turn of a stale run the in-session reaper settled, `failed`.
     Failed,
-    /// A running turn that held a `run` call open, `yielded` for that call's
-    /// wait, which resumes it.
     YieldedForHeldCall,
-    /// A pending turn no run ever claimed, `cancelled` `orphaned_pending`.
     OrphanedPending,
 }
 
-/// One turn a settlement ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SettledTurn {
     pub job_id: Option<String>,
-    /// `None` for a turn no run ever claimed.
     pub run_id: Option<String>,
     pub turn_id: String,
     pub outcome: SettledTurnOutcome,
@@ -1114,24 +940,10 @@ pub struct ReconcileResult {
     stale_run_count: usize,
     turn_count: usize,
     orphaned_pending_count: usize,
-    /// Jobs whose cached status may no longer match their facts, to re-derive
-    /// once the sweep's writes have landed. Re-derivation is idempotent, so a
-    /// job that is genuinely live is simply written Running again.
     pub reproject_job_ids: Vec<String>,
-    /// Thread tasks a release that projected every thread-owned job by liveness
-    /// alone left cached `idle` after their work ended. The caller settles them
-    /// rather than re-deriving them; see the query that selects them.
     pub stranded_thread_task_ids: Vec<String>,
-    /// Node jobs a predecessor host claimed and never launched: claimed, but
-    /// with no turn and no run. The caller re-derives them, which writes them
-    /// back to Pending, and advances their executions so the DAG claims them
-    /// again; see the query that selects them.
     pub never_launched_job_ids: Vec<String>,
-    /// Every turn this sweep ended, for the work owed per turn once its writes
-    /// have landed.
     pub settled_turns: Vec<SettledTurn>,
-    /// Stale runs whose surviving process this sweep actually stopped, as
-    /// opposed to ones merely assumed dead.
     reaped_count: usize,
 }
 
@@ -1147,9 +959,6 @@ pub fn list_runs(db: Arc<LocalDb>, issue_id: &str) -> Result<Vec<Run>, CairnErro
     })
 }
 
-/// The job's runs, newest first. `created_at` has one-second resolution, so
-/// `rowid` breaks its ties — the same rule `list_job_transcript_window` and
-/// `chat/{runSeq}/...` URIs number runs by, reversed.
 pub fn list_runs_for_job(db: Arc<LocalDb>, job_id: &str) -> Result<Vec<Run>, CairnError> {
     let job_id = job_id.to_string();
     run_query_db(async move {
@@ -1216,12 +1025,6 @@ pub fn list_events_for_session(
     Ok(events)
 }
 
-/// Load full-body durable session events after the caller's cached event count.
-///
-/// Session events append monotonically in rowid order while a session is active,
-/// which is the same invariant the transcript window's `After` delta relies on.
-/// Unlike that transcript-facing read, this keeps read result bodies intact so skyline
-/// bar widths can be computed without re-reading and re-parsing the whole session.
 pub fn list_events_for_session_after_count(
     db: Arc<LocalDb>,
     session_id: &str,
@@ -1232,11 +1035,6 @@ pub fn list_events_for_session_after_count(
     run_query_db(async move { load_events_for_session_after_count(&db, session_id, offset).await })
 }
 
-/// Where a skyline's processed prefix ends: the last event's run, named by the
-/// creation time and rowid that order a lineage's runs, and its sequence, which
-/// is unique within the run. The events after it are the rest of that run past
-/// `sequence` followed by every later run, so they can be read by seeking
-/// rather than by counting past everything before them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkylineEdge {
@@ -1245,18 +1043,12 @@ pub struct SkylineEdge {
     pub sequence: i64,
 }
 
-/// Skyline events read past a position, and the edge after the last of them.
-///
-/// `edge` is `None` when no event was read, or when the last one belongs to a
-/// run outside the lineage: such events sort after every lineage run, by keys
-/// no index orders, so no seek can start from them.
 #[derive(Debug, Clone)]
 pub struct SkylineEvents {
     pub events: Vec<Event>,
     pub edge: Option<SkylineEdge>,
 }
 
-/// [`list_events_for_session_after_count`], with the edge after its last event.
 pub fn list_skyline_events_after_count(
     db: Arc<LocalDb>,
     session_id: &str,
@@ -1275,15 +1067,6 @@ pub fn list_skyline_events_after_count(
     })
 }
 
-/// The session lineage's events ordered after `edge`, in the order
-/// [`list_events_for_session_after_count`] returns them.
-///
-/// It reads the lineage runs from the edge's run on, then each run's events
-/// past the edge's sequence, so its cost is the events after the edge and never
-/// the history before it. Events of runs outside the lineage are not read; the
-/// caller holds the count of events that arrived and treats a shortfall, which
-/// is also what any insert ordered before the edge produces, as a prefix that
-/// moved.
 pub fn list_skyline_events_after_edge(
     db: Arc<LocalDb>,
     session_id: &str,
@@ -1329,8 +1112,6 @@ pub fn get_pending_prompt_for_job(
     run_query_db(async move { load_pending_prompt_for_job(&db, job_id).await })
 }
 
-/// Reconcile against an injected process table, so a test can
-/// assert which pids were signalled without spawning anything.
 pub fn reconcile_stale_runs_with(
     db: Arc<LocalDb>,
     emitter: &dyn cairn_platform::services::emitter::EventEmitter,
@@ -1347,8 +1128,6 @@ pub fn reconcile_stale_runs_with(
     );
 }
 
-/// Testable startup reconcile with an explicit snapshot of in-flight job launch
-/// claims. Production obtains the same snapshot from the orchestrator.
 pub fn reconcile_stale_runs_with_claims(
     db: Arc<LocalDb>,
     emitter: &dyn cairn_platform::services::emitter::EventEmitter,
@@ -1366,10 +1145,6 @@ pub fn reconcile_stale_runs_with_claims(
     );
 }
 
-/// `admitted_run_ids` are runs whose launch is durably queued, leased or
-/// starting in ordinary admission. They predate boot but are not stale: startup
-/// recovery requeues and relaunches them, so settling them here would crash
-/// exactly the launches recovery exists to revive.
 pub fn reconcile_stale_runs_inner(
     db: Arc<LocalDb>,
     emitter: &dyn cairn_platform::services::emitter::EventEmitter,
@@ -1398,9 +1173,8 @@ pub fn reconcile_stale_runs_inner(
                 result.orphaned_pending_count,
                 result.reaped_count
             );
-            // Intentionally bare: this startup sweep reconciles many stale runs
-            // at once and carries no ids, so the frontend broad-invalidates
-            // ["runs"]. (See `crate::notify::run_db_change_ids`.)
+            // WHY: Bare on purpose: this sweep carries no run ids, so the frontend broad-invalidates
+            // the runs family. See notify::run_db_change_ids.
             let _ = emitter.emit(
                 "db-change",
                 serde_json::json!({"table": "runs", "action": "update"}),
@@ -1419,9 +1193,6 @@ pub fn reconcile_stale_runs_inner(
     outcome
 }
 
-/// Drive a run query from synchronous code through the one sync-to-async
-/// bridge. The query's own `CairnError` rides through the bridge untouched;
-/// only the bridge's failures (no runtime, a panic) become `Internal`.
 pub fn run_query_db<T, Fut>(future: Fut) -> Result<T, CairnError>
 where
     T: Send + 'static,
@@ -1430,8 +1201,6 @@ where
     run_query_db_scoped(move || future)
 }
 
-/// [`run_query_db`] for work that borrows from its caller: the bridge's scoped
-/// thread joins before the borrow can end.
 fn run_query_db_scoped<T, F, Fut>(build: F) -> Result<T, CairnError>
 where
     T: Send,
@@ -1442,9 +1211,6 @@ where
         .map_err(CairnError::Internal)?
 }
 
-/// `sql` is built from [`RUN_COLUMNS`] by every caller — it is a `String`, not a
-/// `&'static str`, precisely so it can be, which is what keeps the projection
-/// single-sourced instead of hand-copied at each list site.
 async fn load_runs_by_sql(
     db: &LocalDb,
     sql: String,
@@ -1465,8 +1231,6 @@ async fn load_run(db: &LocalDb, id: String) -> Result<Option<Run>, CairnError> {
     .map_err(CairnError::from)
 }
 
-/// A run's events in sequence order, as a transcript list reads them: every
-/// body the list never renders withheld, the rest reconstructed.
 async fn load_events_for_run_with_reader(
     reader: &mut HistoryReader<'_>,
     run_id: &str,
@@ -1480,7 +1244,6 @@ async fn load_events_for_run_with_reader(
     Ok(rows.into_iter().map(|row| row.event).collect())
 }
 
-/// A slice of a run's events in sequence order, full bodies reconstructed.
 async fn load_events_limited(
     db: &LocalDb,
     run_id: String,
@@ -1577,20 +1340,6 @@ fn truncate_digest(text: impl AsRef<str>, len: usize) -> String {
     text.chars().take(len).collect::<String>() + "…"
 }
 
-/// Resolve the in-place rotation lineage of a session: the session ids from the
-/// lineage root to `session_id` (oldest → newest), inclusive.
-///
-/// A session continues its `parent_session_id` *in place* only when that parent
-/// was rotated into it — `parent.replaced_by_id == child` and the same `job_id`.
-/// That is the exact predicate the resume path uses (see
-/// `resolve_prepare_session_start_conn`) to tell a cold-resume reseed / backend /
-/// prompt rotation apart from a cross-job fork: a delegated child job also stamps
-/// `parent_session_id`, but the parent keeps serving its own job and is never
-/// marked `replaced_by` that child. Following only genuine rotation predecessors
-/// keeps a child task's transcript from absorbing its parent agent's history,
-/// while letting a rotated session's transcript span every predecessor session
-/// (CAIRN-2630: a cold-resume reseed must preserve the prior events, not wipe
-/// them, since the fresh session it rotates to carries none of the old runs).
 async fn load_session_lineage_ids(
     db: &LocalDb,
     session_id: &str,
@@ -1613,7 +1362,6 @@ async fn load_session_lineage_ids(
             .map_err(CairnError::from)?
             .flatten();
         match parent {
-            // Cycle guard: a corrupt parent/replaced_by loop must not spin forever.
             Some(parent_id) if !chain.contains(&parent_id) => {
                 current = parent_id.clone();
                 chain.push(parent_id);
@@ -1633,18 +1381,6 @@ async fn load_events_for_session(
     load_events_for_lineage(db, &lineage).await
 }
 
-/// The newest event rowid anywhere in a rotation lineage.
-///
-/// The forward cursor must span the whole lineage, not just the session named
-/// in the request. A session that was just rotated to has no events of its own
-/// yet while its lineage carries the entire prior transcript, so a
-/// session-scoped `MAX(rowid)` would hand back a null cursor after returning
-/// that history.
-///
-/// Sessions in a lineage are written strictly one after another, so the newest
-/// rowid belongs to the newest session that has any events: the walk runs from
-/// the current session backwards and stops at the first one that answers,
-/// usually after one seek rather than one per session.
 async fn max_event_rowid_for_lineage(
     reader: &mut HistoryReader<'_>,
     lineage: &[String],
@@ -1661,7 +1397,6 @@ async fn max_event_rowid_for_lineage(
     Ok(None)
 }
 
-/// `?, ?, ...` and the matching text parameters, for a bound `IN` list.
 fn text_in_list(values: &[String]) -> (String, Vec<Value>) {
     let placeholders = vec!["?"; values.len()].join(", ");
     let params = values
@@ -1715,10 +1450,6 @@ async fn load_events_for_lineage(
     }
     let mut indexed: Vec<(usize, Event)> = db_events.into_iter().enumerate().collect();
 
-    // Within a run, `sequence` is the order: it is unique per run and reserved
-    // when a message starts streaming, whereas the row (and its rowid) lands at
-    // finalize. `created_at` has one-second resolution, so it cannot break the
-    // ties that interleave makes.
     indexed.sort_by(|(idx_a, a), (idx_b, b)| {
         let pos_a = run_position.get(&a.run_id).copied().unwrap_or(usize::MAX);
         let pos_b = run_position.get(&b.run_id).copied().unwrap_or(usize::MAX);
@@ -1734,10 +1465,6 @@ async fn load_events_for_lineage(
     ))
 }
 
-/// The session ids in a session's rotation lineage (root → current). Exposed for
-/// callers outside the run-db context (e.g. the skyline watermark) that scope
-/// their own session-keyed reads and must cover the same continuous transcript
-/// the event loaders return.
 pub fn session_lineage_ids(db: Arc<LocalDb>, session_id: &str) -> Result<Vec<String>, CairnError> {
     let session_id = session_id.to_string();
     run_query_db(async move { load_session_lineage_ids(&db, &session_id).await })
@@ -1757,11 +1484,6 @@ async fn load_lineage_events_after_count(
     lineage: &[String],
     offset: i64,
 ) -> Result<Vec<Event>, CairnError> {
-    // Reuse the lineage-ordered stream the transcript renders so skyline bars stay
-    // 1:1 with transcript rows across a cold-resume reseed rotation; `offset` skips
-    // the prefix the skyline cache has already processed. New events only ever
-    // append to the current (last) session in the lineage, so this prefix is
-    // stable and the incremental append stays sound.
     let skip = usize::try_from(offset.max(0)).unwrap_or(usize::MAX);
     let lineage = lineage.to_vec();
     let mut reader = HistoryReader::new(db);
@@ -1815,7 +1537,6 @@ async fn load_lineage_events_after_count(
     Ok(rows.into_iter().map(|row| row.event).collect())
 }
 
-/// The edge after `last`, or `None` when its run is not one of the lineage's.
 async fn edge_after(
     db: &LocalDb,
     lineage: &[String],
@@ -1838,9 +1559,6 @@ async fn edge_after(
     }))
 }
 
-/// The lineage runs ordered at or after the edge's run, as `(id, created_at,
-/// rowid)` in lineage order. `created_at >= ?` is the range the session/created
-/// index seeks; the rest only drops the edge's earlier same-second siblings.
 fn lineage_runs_from_edge_sql(placeholders: &str) -> String {
     format!(
         "SELECT id, created_at, rowid FROM runs
@@ -1917,9 +1635,6 @@ async fn load_events_for_turn(db: &LocalDb, turn_id: String) -> Result<Vec<Event
     Ok(rows.into_iter().map(|row| row.event).collect())
 }
 
-/// Fetch a single event with its full, unstripped `data` for on-demand detail /
-/// raw rendering (CAIRN-1593). Reconstructs archival storage like the list
-/// loaders, but never applies the lean read projection.
 pub fn load_event_by_id(
     db: Arc<LocalDb>,
     run_id: &str,
@@ -1936,15 +1651,6 @@ pub fn load_event_by_id(
     })
 }
 
-/// Whether the transcript list renders nothing from an event type's body.
-///
-/// Kept in step with `RENDERED_SYSTEM_EVENTS` and `isMainAgentTranscriptEvent`
-/// in `src/components/chat/flattenTranscript.tsx`: `result:*`, `system:init`
-/// and `system:status` are dropped there outright, and a `user:seed` renders as
-/// a body-less divider. These are also the heaviest rows a transcript carries —
-/// a seed holds a whole prior-context digest — so withholding them is most of
-/// what keeps a page small. The flatten parity test in `flattenTranscript.test`
-/// fails if a renderer starts reading one of these bodies.
 fn body_is_unrendered(event_type: &str) -> bool {
     UNRENDERED_EVENT_TYPES.contains(&event_type)
         || UNRENDERED_EVENT_TYPE_PREFIXES
@@ -1955,8 +1661,6 @@ fn body_is_unrendered(event_type: &str) -> bool {
 const UNRENDERED_EVENT_TYPES: &[&str] = &["user:seed", "system:init", "system:status"];
 const UNRENDERED_EVENT_TYPE_PREFIXES: &[&str] = &["result:"];
 
-/// [`body_is_unrendered`] as a SQL predicate over `event_type`, built from the
-/// same lists so the two cannot drift.
 fn unrendered_sql_predicate() -> String {
     UNRENDERED_EVENT_TYPES
         .iter()
@@ -1970,12 +1674,6 @@ fn unrendered_sql_predicate() -> String {
         .join(" OR ")
 }
 
-/// What a transcript list leaves unread: an unrendered event's `data` and
-/// `data_blob` are projected as empty, so the engine never reads their pages.
-/// Those bodies are the heaviest rows a transcript holds (a single seed digest
-/// runs to megabytes), and a page that read them only to drop them would pay
-/// for the whole payload the list withholds. The row parses as an ordinary
-/// event; [`withhold_unrendered_body`] then writes its envelope.
 fn list_bodies() -> &'static BodyProjection {
     static BODIES: std::sync::OnceLock<BodyProjection> = std::sync::OnceLock::new();
     BODIES.get_or_init(|| {
@@ -1987,11 +1685,6 @@ fn list_bodies() -> &'static BodyProjection {
     })
 }
 
-/// Replace an unrendered body with an envelope of what the list does read (type,
-/// session, parent tool use) and `bodyWithheld: true`. Decided from the
-/// `event_type` column, so a withheld body is never parsed, and an archived one
-/// never decompressed or fetched: the row is handed to reconstruction as a
-/// plain stored row.
 fn withhold_unrendered_body(event: &mut Event) {
     event.data = serde_json::json!({
         "eventType": event.event_type,
@@ -2008,19 +1701,6 @@ fn withhold_unrendered_body(event: &mut Event) {
     event.codec = None;
 }
 
-/// Strip cached read tool-result bodies from `events` and attach per-segment
-/// token counts (CAIRN-1593). A row in `event_read_tokens` both carries the
-/// counts and signals "this event is a read result", so any event with a cache
-/// row gets its `tool_result` blanked and `read_segments` set.
-///
-/// When the originating read tool call is present in this same batch (full
-/// session and per-run loads carry the assistant event), missing cache rows are
-/// backfilled first so historical reads gain counts uniformly. Deltas that do
-/// not include the assistant event rely on the ingest-time cache populated when
-/// the result was recorded.
-///
-/// Kept strictly out of the skyline event-load path, which needs real bodies to
-/// compute bar line counts.
 async fn apply_lean_read_projection(
     db: &LocalDb,
     reader: &mut HistoryReader<'_>,
@@ -2030,7 +1710,6 @@ async fn apply_lean_read_projection(
         return Ok(());
     }
 
-    // Correlate tool_use_id -> input paths for read tool calls visible here.
     let mut read_tool_paths: std::collections::HashMap<String, Vec<String>> =
         std::collections::HashMap::new();
     for event in events.iter() {
@@ -2052,8 +1731,6 @@ async fn apply_lean_read_projection(
         }
     }
 
-    // Candidate tool_result events: every one is checked against the cache;
-    // read-correlated ones can be backfilled on a miss.
     #[derive(Clone)]
     struct Candidate {
         event_id: String,
@@ -2089,8 +1766,6 @@ async fn apply_lean_read_projection(
         return Ok(());
     }
 
-    // Phase 1 (hot path): read existing cache rows. The common live case — a
-    // freshly-streamed read whose row ingest already wrote — stays read-only.
     let candidate_ids: Vec<(String, String)> = candidates
         .iter()
         .map(|c| (c.run_id.clone(), c.event_id.clone()))
@@ -2108,11 +1783,8 @@ async fn apply_lean_read_projection(
         })
         .collect();
 
-    // Phase 2 (backfill): only when a correlated read result has no cache row
-    // (historical events from before ingest, or a delta missing its assistant).
-    // This is the one path that takes a write lock. A row read from a pack has
-    // no hot event for a cache row to hang from, and its cache rows were frozen
-    // into the pack, so a miss there stays a miss.
+    // WHY: Only this phase writes. A pack row's cache rows are frozen into its verified pack,
+    // so a miss on one stays a miss rather than being backfilled.
     let backfill: Vec<Candidate> = candidates
         .into_iter()
         .filter(|c| {
@@ -2171,12 +1843,6 @@ async fn apply_lean_read_projection(
     Ok(())
 }
 
-/// Blank the `tool_result` body of a serialized tool-result event, leaving every
-/// other field (including `isError`) intact. On a read result the body is the
-/// only large payload — `raw` already had its content stripped at ingest — so
-/// nulling it removes the read text from the list payload while keeping the
-/// event renderable (the detail/raw surfaces re-fetch the full body on demand).
-/// Marked `bodyWithheld`, the one marker every list-stripped body carries.
 fn strip_read_body(data: &str) -> String {
     match serde_json::from_str::<serde_json::Value>(data) {
         Ok(mut value) => {
@@ -2190,13 +1856,6 @@ fn strip_read_body(data: &str) -> String {
     }
 }
 
-/// Every event of the session inserted after `cursor`, in insertion (rowid)
-/// order, and the cursor past them. Only the current session is read: a
-/// lineage is written strictly one session after another, so nothing lands in
-/// a predecessor once it has been rotated away from. Insertion order is not
-/// transcript order (a streamed message is inserted at finalize but sits at the
-/// sequence it reserved when it opened), so the caller places each event by
-/// its position. Uses idx_events_session_id.
 async fn load_session_events_after(
     reader: &mut HistoryReader<'_>,
     session_id: &str,
@@ -2211,7 +1870,6 @@ async fn load_session_events_after(
         )
         .await
         .map_err(history_error)?;
-    // Echo the cursor when the delta is empty so the caller holds position.
     let last_rowid = page.last_rowid.or(Some(cursor));
     Ok((page.into_events(), last_rowid))
 }
@@ -2303,12 +1961,6 @@ async fn load_pending_prompt_for_job(
     .map_err(CairnError::from)
 }
 
-/// Settle every shared Codex app-server an earlier boot recorded: stop the ones
-/// still provably running ([`crate::agent_process::orphan::reap_pool_servers`]),
-/// then forget every one whose end is settled, so nothing a predecessor started
-/// stays charged once it is gone. One that could not be confirmed stopped
-/// keeps its open row and its charge. A server this boot started (its id names
-/// `boot_at`) is never touched.
 pub(crate) async fn reconcile_pool_servers(
     db: &LocalDb,
     processes: &dyn crate::agent_process::orphan::ProcessTable,
@@ -2341,8 +1993,6 @@ pub(crate) async fn reconcile_pool_servers(
         sweep.signalled.len(),
         sweep.unconfirmed.len()
     );
-    // A server not confirmed stopped may still be running: its row stays open,
-    // charged, and the next boot tries again with the identity it records.
     let ids: Vec<String> = earlier
         .into_iter()
         .map(|server| server.server_id)
@@ -2353,26 +2003,6 @@ pub(crate) async fn reconcile_pool_servers(
         .map_err(CairnError::from)
 }
 
-/// Mark every run left non-terminal by a PREDECESSOR host as crashed, and stop any
-/// of their processes that outlived it.
-///
-/// The sweep used to be blind twice over. It recorded `exit_reason = 'crash'` for a
-/// death it had neither caused nor confirmed, while whatever was still running kept
-/// running; and it selected every non-terminal row regardless of who spawned it.
-/// The second part became dangerous the moment the sweep started sending signals:
-/// the transport is already serving when startup recovery runs, so a run created in
-/// that window would have appeared in this candidate set, been matched in `ps` by
-/// its own session id, and had the current host SIGTERM an agent it had just
-/// spawned.
-///
-/// So ownership is now enforced rather than assumed, through the same
-/// [`crate::runs::ownership::predates_host_boot`] boundary the tool-serving fence
-/// uses: only runs that positively predate this host are candidates. A run this
-/// host spawned is neither signalled nor rewritten, however non-terminal it looks.
-///
-/// The row then distinguishes a run whose process this sweep actually stopped
-/// ([`ORPHAN_REAPED_EXIT_REASON`]) from one merely presumed dead (`crash`), so the
-/// forensics for the next incident say which happened.
 async fn reconcile_stale_runs_db(
     db: Arc<LocalDb>,
     processes: &dyn crate::agent_process::orphan::ProcessTable,
@@ -2380,9 +2010,6 @@ async fn reconcile_stale_runs_db(
     claimed_job_ids: std::collections::HashSet<String>,
     admitted_run_ids: std::collections::HashSet<String>,
 ) -> Result<ReconcileResult, CairnError> {
-    // Filtered in Rust rather than SQL so the boundary has exactly one definition
-    // and cannot drift from the fence's. The candidate set is only non-terminal
-    // runs, so the rows read are few.
     let stale: Vec<(String, Option<String>, Option<String>)> = db
         .read(|conn| {
             Box::pin(async move {
@@ -2413,8 +2040,6 @@ async fn reconcile_stale_runs_db(
         .await
         .map_err(CairnError::from)?;
     reconcile_pool_servers(&db, processes, boot_at).await?;
-    // Signalling happens BEFORE the rows are written, so each row records the
-    // outcome it actually had rather than being corrected afterwards.
     let session_ids: Vec<String> = stale.iter().filter_map(|(_, s, _)| s.clone()).collect();
     let reaped = crate::agent_process::orphan::reap_sessions(processes, &session_ids);
 
@@ -2456,10 +2081,6 @@ async fn reconcile_stale_runs_db(
                 }
                 turn_count += settled_turns.len();
                 swept_turns.extend(settled_turns);
-                // Every job whose run this sweep settled is re-derived, whether
-                // or not a turn was stranded on the run: its cached `running`
-                // was written for a run that no longer exists, and nothing else
-                // re-derives a job no process will ever finalize.
                 if let Some(job_id) = job_id {
                     if !claimed_job_ids.contains(job_id) {
                         reproject_job_ids.insert(job_id.clone());
@@ -2467,13 +2088,6 @@ async fn reconcile_stale_runs_db(
                 }
             }
 
-            // Upgrade repair: a release whose delegated-wait park pointed the
-            // job's head back at the turn that spawned the wait, after a later
-            // turn had already begun, left the job headed by a turn with a
-            // successor. Every continuation builds on the head and refuses a
-            // turn that has one, so the job could never resume, not even when
-            // messaged. Re-point each such head at the tail of its turn chain.
-            // A sound database selects nothing. Single-table shape, as below.
             let mut rows = conn
                 .query(
                     "SELECT j.id, j.current_turn_id
@@ -2529,9 +2143,8 @@ async fn reconcile_stale_runs_db(
                 reproject_job_ids.insert(job_id.clone());
             }
 
-            // Select only after stale runs have settled. A predecessor's resume
-            // run can be the sole active run hiding a runless pending head; once
-            // that run is crashed, the same boot must see and cancel the turn.
+            // WHY: Select only after the stale-run settlement: a predecessor's resume run can be the
+            // only active run hiding a runless pending head, which shows only once that run is crashed.
             let mut rows = conn
                 .query(
                     concat!("SELECT t.id, t.job_id
@@ -2614,22 +2227,8 @@ async fn reconcile_stale_runs_db(
                 }
             }
 
-            // Upgrade repair: a previous release may already have terminalized
-            // the orphaned turn while the unbounded sweep guard left its job
-            // cached as Running. Reconsider those same orphan facts on every boot
-            // until the projection has been repaired. This remains part of the
-            // existing stale-run reconciliation; it creates no second sweep.
-            //
-            // Both repair selections below keep `jobs` as the only table in FROM
-            // and reach the job's latest turn through a correlated subquery in
-            // WHERE. Written as `jobs JOIN turns ON turns.id = (subquery)`, the
-            // planner is free to drive the join from `turns`, and on a real
-            // database it does: every turn row then re-runs the sorted subquery
-            // against every running job (~84k × ~1.2k evaluations), which held
-            // startup recovery — and every mutation invoke behind it — for tens
-            // of minutes (CAIRN-4742 follow-up). A single-table select has no
-            // join order to get wrong: one indexed `idx_turns_job_id` probe per
-            // running job.
+            // WHY: Keep `jobs` the only table in FROM. A JOIN on turns lets the planner drive from
+            // turns and re-run the sorted subquery per turn row, holding startup for tens of minutes.
             let mut rows = conn
                 .query(
                     "SELECT j.id
@@ -2661,14 +2260,6 @@ async fn reconcile_stale_runs_db(
                 }
             }
 
-            // Upgrade repair: a release in which a warm provider run counted as
-            // work liveness left artifact producers cached `running` after their
-            // turn had already settled, so the DAG never advanced past a
-            // confirmed Plan or create-PR. Those jobs receive no further turn-end
-            // recompute once their session goes quiet, so reconsider the same
-            // facts at boot. Like the orphan repair above, this is a
-            // re-derivation and not an assertion: a job whose facts still say
-            // Running is written Running.
             let mut rows = conn
                 .query(
                     "SELECT j.id
@@ -2690,14 +2281,6 @@ async fn reconcile_stale_runs_db(
                 }
             }
 
-            // Upgrade repair: before resolution settled each job's projection,
-            // a merged or closed issue could keep jobs cached running, pending,
-            // idle, or blocked indefinitely — cancelled by nothing, because
-            // they were not live when it resolved, or relaunched afterwards by
-            // a late push. Re-deriving them on a resolved issue settles each to
-            // its recorded outcome or Cancelled, quietly. Same single-table
-            // shape as above: `issues` is reached by primary key inside EXISTS,
-            // once per candidate job.
             let mut rows = conn
                 .query(
                     concat!("SELECT j.id
@@ -2724,47 +2307,6 @@ async fn reconcile_stale_runs_db(
                 }
             }
 
-            // Upgrade repair: a release that projected every job carrying a
-            // `thread_id` by liveness alone — the session's rule — left the
-            // tasks a thread spawned cached `idle` once their work ended, never
-            // Complete, so no parent was ever told. The forward fix limits that
-            // rule to the session job; these are the residue.
-            //
-            // Only `idle` is selected, so the selection empties once repaired.
-            // Under the fixed projection a delegated task cannot derive Idle: its
-            // packet always carries an output contract, so it requires output and
-            // is not long-running. A task cached `running` by a host crash is
-            // deliberately not selected: the stale-run settlement above marks its
-            // turn `host_restart` and re-derives it to Pending, and the boot
-            // resume relaunches it once after the callback gateway is ready.
-            //
-            // `idle` alone does not mean finished, though. Under the defect a task
-            // legitimately parked mid-work also read `idle`: one waiting on its
-            // own question, permission, durable wait, or sub-task. The caller
-            // SETTLES these (anything without a recorded outcome becomes
-            // Cancelled, which is sticky), so settling a parked task would cancel
-            // live work and tell its parent it was over. A candidate must
-            // therefore have stopped, and own nothing still waiting:
-            //
-            // - its latest turn is terminal —
-            //   complete, failed, interrupted or cancelled, never yielded,
-            //   pending or running. A yielded turn is a wait in progress,
-            //   including a wait on the task's own sub-tasks;
-            // - no prompt it raised is unanswered and not withdrawn;
-            // - no permission it requested is pending;
-            // - no `agent_waits` row of its own is pending or resolving.
-            //
-            // The one exception to the turn rule is a node-less task with no
-            // turn and no run at all (a Thread-agent task created and never
-            // launched). A node-less job has no DAG node to claim it, and every
-            // node-less launch path starts a run as it creates the job, so one
-            // that has neither can never start: settling it Cancelled records
-            // what already happened. A node-backed task without a turn is NOT
-            // excepted, since its next sweep derives Pending and the DAG may still
-            // launch it.
-            //
-            // Single-table shape, as above: every other table is reached from
-            // `j` inside a correlated EXISTS or scalar subquery.
             let mut rows = conn
                 .query(
                     &format!(
@@ -2820,26 +2362,6 @@ async fn reconcile_stale_runs_db(
             }
             drop(rows);
 
-            // A node job's launch is two steps the host cannot make atomic: DAG
-            // advancement claims it (`pending -> running`, stamping
-            // `started_at`) and commits, and only then does the host prepare its
-            // branch and insert its first run. A host that stops between the two
-            // leaves a claim with no turn and no run. The stale-run settlement
-            // above never sees it, because it starts from runs, and no later
-            // advancement claims it, because advancement claims only Pending
-            // jobs. Left alone it reads Running forever and holds a cap slot.
-            //
-            // `started_at` before this boot makes the claim a predecessor's: a
-            // claim stamped during this boot is a launch this host may still be
-            // preparing, and the in-memory launch claims cover the rest. A
-            // Pending job that was claimed once and never launched is the same
-            // fault one step later (a repair re-derived it and the advance it
-            // owed was lost), so it is selected too. A job parked on an active
-            // launch hold is not stranded: the hold owns its relaunch.
-            //
-            // Node jobs only. A node-less job has no DAG node to claim it, and
-            // every node-less launch path inserts its run as it creates the job.
-            // Single-table shape, as above.
             let mut rows = conn
                 .query(
                     &format!(
@@ -2892,8 +2414,6 @@ async fn reconcile_stale_runs_db(
     .map_err(CairnError::from)
 }
 
-/// The turn a chain of successors ends on, with the columns its job's stored
-/// head is derived from.
 struct TurnChainTail {
     id: String,
     state: String,
@@ -2902,13 +2422,8 @@ struct TurnChainTail {
     end_reason: Option<String>,
 }
 
-/// More successors than any real turn chain past a misplaced head holds.
 const TURN_CHAIN_WALK_LIMIT: usize = 4096;
 
-/// The tail of `job_id`'s turn chain from `turn_id`: each turn's latest
-/// successor in the job, followed until one has none. `None` when the walk
-/// does not end within [`TURN_CHAIN_WALK_LIMIT`], so a cycle cannot hold
-/// startup.
 async fn turn_chain_tail(
     conn: &TrackedConnection,
     job_id: &str,
@@ -2952,36 +2467,6 @@ async fn turn_chain_tail(
     Ok(None)
 }
 
-/// Settle one stale run: mark it `crashed` with `exit_reason`, terminalize the
-/// turns it stranded, and
-/// withdraw its still-queued admission request (ordinary or call) in the same
-/// write, so the queue never carries a launch whose run is already over. A
-/// call row past `queued` may have a process behind it, so it is not touched
-/// here: the caller hands the settled run to the call-release path, which
-/// stops that process as it releases the row. Returns the turns settled, or
-/// `None` when the run was no longer non-terminal and nothing was written.
-///
-/// The status is re-checked inside the UPDATE rather than trusted from the
-/// caller's read. Every caller decides staleness outside this write — the
-/// startup sweep spends up to a second signalling processes first, the
-/// in-session reaper reads its candidates before taking the write — and a run
-/// can legitimately finalize in that window. Without the guard, a real outcome
-/// would be overwritten with an invented crash.
-///
-/// Shared so "what settling a stale run means" has exactly one definition:
-/// [`reconcile_stale_runs`] owns the question at startup, and
-/// [`crate::runs::reap`] owns it inside a live session.
-///
-/// The stranded turns settle by `settlement`:
-///
-/// - [`StaleRunSettlement::HostRestart`]: `running -> interrupted` and
-///   `pending -> cancelled`, both with end reason `host_restart`. A pending turn
-///   never reached its provider, so it is cancelled (resumable) rather than
-///   failed. An attention delivery stamped into it returns to the pending
-///   queue when its run never started, which is the only case the sweep can
-///   prove the prompt never reached a process.
-/// - [`StaleRunSettlement::Reaped`]: `running -> interrupted` and
-///   `pending -> failed`, with no end reason.
 pub async fn settle_stale_run(
     conn: &TrackedConnection,
     run_id: &str,
@@ -3048,9 +2533,6 @@ async fn codex_retry_terminal_for_run(
         .and_then(CodexRetryTerminal::from_exit_reason))
 }
 
-/// Settle work cut off by a host loss, before signalling a provider on orderly
-/// shutdown or while reconciling its stale run on boot. Held calls retain their
-/// wait owner; terminal turns, including an operator Stop, are never rewritten.
 pub async fn settle_stranded_turns(
     conn: &TrackedConnection,
     run_id: &str,
@@ -3087,11 +2569,6 @@ pub async fn settle_stranded_turns(
             turn_id,
             outcome,
         };
-        // On a host restart, a running turn whose `run` call was held open on
-        // its socket owns an active durable row, and that row's reconciler
-        // resumes it exactly as it resumes a park. Settle it as the park it
-        // becomes (yielded for the wait), never as interrupted, or the boot
-        // resume would select it too and the turn would resume twice.
         if !retry_terminal
             && settlement == StaleRunSettlement::HostRestart
             && turn_state == "running"
@@ -3119,9 +2596,6 @@ pub async fn settle_stranded_turns(
             continue;
         }
         if (retry_terminal || settlement == StaleRunSettlement::Reaped) && turn_state == "running" {
-            // Reaping and terminal retry settlement do not resume held calls.
-            // Cancel inline rows here: their former socket cannot answer and
-            // a later boot must not use the row to continue this turn.
             let mut cancelled = conn
                 .query(
                     "UPDATE agent_waits
@@ -3194,7 +2668,6 @@ pub async fn settle_stranded_turns(
             let _ =
                 stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator).await?;
         }
-        // Every target state is terminal: the head, if this turn, is idle.
         let _ = cairn_db::stored_status::jobs::set_head_turn_at(
             conn,
             &turn_id,
@@ -3203,10 +2676,6 @@ pub async fn settle_stranded_turns(
         )
         .await?;
         conn.on_commit(cairn_db::admission_hint::evidence_changed);
-        // The sweep never saw the handoff, so it reverts only what it can prove
-        // was undelivered: a run that never started cannot have carried the
-        // prompt, while a started one may have, and a native resume of its
-        // session must not receive the same wake twice.
         if settlement == StaleRunSettlement::HostRestart && turn_state == "pending" {
             match cairn_attention::push::revert_turn_deliveries_conn(
                 conn,
@@ -3219,8 +2688,8 @@ pub async fn settle_stranded_turns(
                 Ok(restored) => log::info!(
                     "stale run {run_id}: returned {restored} push(es) from never-started turn {turn_id} to the pending queue"
                 ),
-                // Losing the revert costs one wake; failing the write would
-                // leave the run unsettled.
+                // WHY: A failed revert must not fail the write: the run would stay unsettled, and a lost
+                // revert costs only one wake.
                 Err(error) => log::warn!(
                     "stale run {run_id}: could not return turn {turn_id}'s attention delivery ({error}); that wake will not be redelivered"
                 ),
@@ -3231,8 +2700,6 @@ pub async fn settle_stranded_turns(
     Ok(settled)
 }
 
-/// Whether `turn_id` owns an active durable row for a `run` call held open on
-/// its socket (`agent_waits.hold = 'inline'`).
 async fn owns_held_call(conn: &TrackedConnection, turn_id: &str) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -3247,9 +2714,6 @@ async fn owns_held_call(conn: &TrackedConnection, turn_id: &str) -> DbResult<boo
     Ok(rows.next().await?.is_some())
 }
 
-/// Map a `runs` row projected by [`RUN_COLUMNS`] into a [`Run`]. Canonical
-/// mapper shared by every runs read path; these ordinals are the only place the
-/// `runs` projection's column order is interpreted.
 pub fn run_from_row(row: &Row) -> DbResult<Run> {
     Ok(Run {
         id: row.text(0)?,
@@ -3300,9 +2764,6 @@ fn prompt_from_row(row: &Row) -> DbResult<Prompt> {
 
 #[cfg(test)]
 mod tests {
-    /// A predecessor's server that could not be confirmed stopped keeps its
-    /// open row, so its lane stays charged; one that was stopped, and one this
-    /// boot started, are handled apart.
     #[tokio::test]
     async fn a_predecessor_server_not_confirmed_stopped_stays_charged() {
         let db = cairn_db::storage::migrated_test_db("pool-server-reconcile.db").await;
@@ -3319,7 +2780,6 @@ mod tests {
             .await
             .unwrap();
         }
-        // pid 100 is still its process and will not stop; pid 200 is gone.
         let table = crate::agent_process::orphan::RecordingProcessTable::unable_to_stop(Vec::new())
             .with_start_tokens(vec![(100, "t-100".to_string())]);
         super::reconcile_pool_servers(&db, &table, 9).await.unwrap();
@@ -3387,8 +2847,6 @@ mod tests {
         .unwrap();
     }
 
-    /// `seed_run`, with the run, its session and the job that owns them wired
-    /// together, the shape the job-keyed transcript window resolves.
     async fn seed_job_run(db: &LocalDb, session_id: &str) {
         seed_run(db, session_id).await;
         db.write(|conn| {
@@ -3503,9 +2961,6 @@ mod tests {
 
     #[tokio::test]
     async fn event_read_surfaces_cost_usd() {
-        // Metered backends (OpenRouter) write `cost_usd` on the result event;
-        // subscription backends leave it NULL. The transcript read path must
-        // surface the value where present and `None` where absent.
         let db = cairn_db::storage::migrated_test_db("event-cost-usd.db").await;
         seed_run(&db, "sess-1").await;
         db.write(|conn| {
@@ -3541,7 +2996,6 @@ mod tests {
         assert_eq!(free.cost_usd, None);
     }
 
-    /// The last-event digest of a session whose only event is one pending call.
     async fn pending_tool_digest(
         db_name: &str,
         name: &str,
@@ -3693,8 +3147,6 @@ mod tests {
         assert_eq!(digest.content, "child task work");
     }
 
-    /// Rewrite an event to the zstd archival shape the teardown writer produces:
-    /// a valid-but-empty stub in `data`, the compressed original in `data_blob`.
     async fn archive_event_zstd(db: &LocalDb, id: &str, original: &str) {
         let blob = cairn_db::storage::compress(original.as_bytes()).unwrap();
         let id = id.to_string();
@@ -3717,11 +3169,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A tail page: archived assistant events must come back with their
-    /// original `data` reconstructed, not the empty zstd stub. The stub parses
-    /// as valid JSON, so the chat UI silently renders it as an empty (invisible)
-    /// assistant turn — exactly the "assistant events vanished" symptom — when
-    /// reconstruction is skipped.
     #[tokio::test]
     async fn transcript_tail_reconstructs_archived_events() {
         let db = cairn_db::storage::migrated_test_db("session-delta-archived.db").await;
@@ -3757,11 +3204,6 @@ mod tests {
         assert!(events[0].data.contains("hello world"));
     }
 
-    /// Follow-up delta (cursor set): the loader appends `rowid` to EVENT_COLUMNS
-    /// and must read it at the correct trailing index. The archival columns
-    /// pushed the real index out, so a stale index read a TEXT column as i64 and
-    /// failed the whole delta query — freezing the transcript at its last
-    /// successful load.
     #[tokio::test]
     async fn session_delta_followup_succeeds_with_archival_columns() {
         let db = cairn_db::storage::migrated_test_db("session-delta-followup.db").await;
@@ -3864,7 +3306,6 @@ mod tests {
             result_with_body("t1", "=== file:a.rs ===\nfn main() { println!(\"hi\"); }"),
         )
         .await;
-        // A non-read result must be left untouched.
         insert_event(
             &db,
             "a2",
@@ -3961,9 +3402,6 @@ mod tests {
             .unwrap()
     }
 
-    /// A page boundary snaps back to the start of the turn it would split, but
-    /// never past twice the requested size, and the backward cursor walks on
-    /// from wherever the page actually ended.
     #[tokio::test]
     async fn transcript_page_snaps_to_turn_start_within_twice_the_limit() {
         let db = cairn_db::storage::migrated_test_db("transcript-turn-snap.db").await;
@@ -3977,8 +3415,6 @@ mod tests {
             insert_turn_event(&db, &format!("e{sequence}"), sequence, "turn-b").await;
         }
 
-        // The newest two split turn-b (3..=8); the snap reaches back for its
-        // start but stops at 2 x 2 events.
         let tail = page(&db, TranscriptWindow::Tail { limit: 2 }).await;
         assert_eq!(window_ids(&tail), vec!["e5", "e6", "e7", "e8"]);
         assert_eq!(
@@ -3990,8 +3426,6 @@ mod tests {
         );
         assert_eq!(tail.run_ordinals.get("run-1"), Some(&1));
 
-        // The next page lands exactly on turn-b's start, so there is nothing
-        // to snap.
         let older = page(
             &db,
             TranscriptWindow::Before {
@@ -4016,7 +3450,6 @@ mod tests {
         .await;
         assert_eq!(window_ids(&oldest), vec!["e1", "e2"]);
 
-        // A full page cannot know it was the last; the one after it says so.
         let past_head = page(
             &db,
             TranscriptWindow::Before {
@@ -4028,7 +3461,6 @@ mod tests {
         assert!(past_head.events.is_empty());
         assert_eq!(past_head.older, None);
 
-        // A page whose turn starts within reach takes the whole turn.
         let whole = page(&db, TranscriptWindow::Tail { limit: 5 }).await;
         assert_eq!(window_ids(&whole), vec!["e3", "e4", "e5", "e6", "e7", "e8"]);
     }
@@ -4059,9 +3491,6 @@ mod tests {
         json!({"eventType": event_type, "content": content}).to_string()
     }
 
-    /// sess-1/run-1: A, its answer, a bundled carrier B whose second item is the
-    /// edited message, and B's answer. The replacement session sess-2 (a
-    /// rotation of sess-1) holds the correction C and its answer in run-2.
     async fn seed_replacement_lineage(db: &LocalDb) {
         seed_job_run(db, "sess-1").await;
         db.execute_script(
@@ -4241,11 +3670,6 @@ mod tests {
         TranscriptPosition { run_seq, sequence }
     }
 
-    /// An installed replacement rewrites every window, not only the page that
-    /// holds the cut: the correction stored in the newest run is shown at the
-    /// original slot after the carrier items it kept, the abandoned suffix and a
-    /// late completion of its run are gone, the revision moves, and a walk of
-    /// one-row pages stitches to exactly the canonical full-history projection.
     #[tokio::test]
     async fn a_replacement_rewrites_every_window_at_its_revision() {
         let db = cairn_db::storage::migrated_test_db("transcript-active-history.db").await;
@@ -4265,8 +3689,6 @@ mod tests {
             &message("tool_result", "late"),
         )
         .await;
-        // A-ans may hold text from both sides of the edited delivery, so the
-        // context boundary abandons it whole; the effects notice precedes C.
         let active = vec!["A", "B:item:0", "op-1:effects", "C", "C-ans"];
 
         let tail = page(&db, TranscriptWindow::Tail { limit: 500 }).await;
@@ -4348,11 +3770,6 @@ mod tests {
         assert_eq!(delta.logical_positions["C"], slot(2));
     }
 
-    /// A journal the job's rows refute never hides anything silently and never
-    /// makes the transcript unreadable: every window shows physical history at
-    /// the installed revision, and says so. One case names a correction that
-    /// was never stored; the other abandons a row before its context boundary,
-    /// as an edit after an opening session boundary stamped late once did.
     #[tokio::test]
     async fn a_refuted_journal_shows_physical_history_with_a_notice() {
         for (case, corrected, suffix) in [
@@ -4414,8 +3831,6 @@ mod tests {
         }
     }
 
-    /// A journal that cannot be read is a failed read, not a refuted journal:
-    /// the transcript errors rather than silently showing unedited history.
     #[tokio::test]
     async fn an_unreadable_journal_still_fails_the_read() {
         let db = cairn_db::storage::migrated_test_db("transcript-unreadable-journal.db").await;
@@ -4429,9 +3844,6 @@ mod tests {
         assert!(locate_job_event(&db, "job-1", "A").await.is_err());
     }
 
-    /// The bodies the transcript list never renders are withheld from every
-    /// list page — archived or not — and come back whole through the
-    /// single-event fetch.
     #[tokio::test]
     async fn transcript_window_withholds_unrendered_bodies() {
         let db = Arc::new(cairn_db::storage::migrated_test_db("transcript-withhold.db").await);
@@ -4517,10 +3929,6 @@ mod tests {
         assert!(result.data.contains("final"));
     }
 
-    /// Every app read of the fixture execution, rendered with all its fields: the
-    /// full window walk (tail, then older pages to the head, then a delta), the
-    /// lineage, run and turn lists, the digest, the detail fetch, and a position
-    /// lookup.
     async fn every_app_read(db: &Arc<LocalDb>) -> Vec<String> {
         let mut reads = Vec::new();
         let tail = page(db, TranscriptWindow::Tail { limit: 2 }).await;
@@ -4581,8 +3989,6 @@ mod tests {
                     '{\"eventType\":\"system:prompt\",\"archived\":\"system_prompt\",\"segments\":[{\"hash\":\"0000000000000000000000000000000000000000000000000000000000000000\",\"kind\":\"base\"}]}',
                     14, 'gitcoord' FROM seq"
         ).await.unwrap();
-        // Reopen the migrated file without the test helper's store, then wrap
-        // that same store to observe actual reconstruction fetches.
         let path = db.path().to_path_buf();
         let store = db.content_store().unwrap().clone();
         drop(db);
@@ -4650,7 +4056,6 @@ mod tests {
             assert_eq!(store.reads(), 0, "cached prefix is never reconstructed");
         }
 
-        // This fixture really would fetch an archived segment if reconstructed.
         let _ = load_events_limited(&db, "run-1".to_string(), -1, 0)
             .await
             .unwrap();
@@ -4725,8 +4130,6 @@ mod tests {
     async fn skyline_tail_after_an_edge_reads_only_what_follows_it() {
         use cairn_db::storage::events::history::statements;
         let db = cairn_db::storage::migrated_test_db("skyline-edge").await;
-        // A rotation lineage of six runs, three per session, 500 events each.
-        // Runs 5 and 6 start in the same second, so their rowid orders them.
         db.execute_script(
             "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
               VALUES ('sky-1', 'sky-chat', 'claude', 'closed', 1, 1, 1);
@@ -4785,8 +4188,6 @@ mod tests {
                 },
                 "cut {cut}"
             );
-            // One statement names the runs from the edge's on and one reads
-            // each of them past the edge. Nothing before the edge is named.
             let runs_from_edge = 6 - (cut - 1) / 500;
             assert_eq!(statements_read, 1 + runs_from_edge, "cut {cut}");
         }
@@ -4877,7 +4278,6 @@ mod tests {
         );
         assert_eq!(hot_detail.2, None);
 
-        // With the hot rows gone, only the pack can answer.
         evict_all(&db).await;
         assert_eq!(hot, every_app_read(&db).await);
         assert!(load_event_by_id(db.clone(), "run-1", &events.read_result)
@@ -4891,8 +4291,6 @@ mod tests {
         );
     }
 
-    /// The list's lean projection backfills a missing cache row for a hot event.
-    /// A pack's rows are frozen: the same miss stays a miss and writes nothing.
     #[tokio::test]
     async fn the_read_token_backfill_writes_nothing_for_a_pack_row() {
         use cairn_db::storage::events::history::HistorySource;
@@ -4954,9 +4352,6 @@ mod tests {
         .unwrap()
     }
 
-    /// Each step of a transcript page is an index seek, so a page costs what it
-    /// returns rather than what precedes it. Turso keeps no statistics, so the
-    /// plan is the only evidence an index is load-bearing.
     #[tokio::test]
     async fn transcript_window_statements_stay_on_their_indexes() {
         use cairn_db::storage::events::history::statements;
@@ -4999,8 +4394,6 @@ mod tests {
                     && !lineage_plan.iter().any(|step| step.contains("SCAN runs")),
                 "lineage must seek session membership at {count} binds: {lineage_plan:?}"
             );
-            // Multiple sessions require a global creation-order sort. This
-            // statement predates the reader seam; it is not a page keyset.
         }
         let locate_plan = explain(&db, statements::LOCATE_EVENT, vec![text("event-1")]).await;
         assert!(
@@ -5034,9 +4427,6 @@ mod tests {
             "the run list must seek idx_runs_job_id, got {runs_plan:?}"
         );
 
-        // Turso may intersect the turn index with the run index
-        // (`MULTI-INDEX AND events (idx_events_turn_id, ...)`); either way the
-        // turn index drives it and nothing is scanned.
         let turn_plan = explain(
             &db,
             statements::TURN_START,
@@ -5052,8 +4442,6 @@ mod tests {
         );
     }
 
-    /// A chat coordinate a run list emits resolves to the same run after a run
-    /// that sorts earlier is inserted and an earlier run is deleted.
     #[tokio::test]
     async fn emitted_run_ordinals_round_trip_across_an_early_insert_and_a_gap() {
         let db = cairn_db::storage::migrated_test_db("run-seq-round-trip").await;

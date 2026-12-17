@@ -1,8 +1,3 @@
-//! Durable ownership and lifecycle evidence for one Codex provider turn.
-//!
-//! The current lease is the coordination primitive. Lifecycle rows are evidence:
-//! callers must never derive ownership from the append-only history.
-
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::{params, Row};
 use serde::{Deserialize, Serialize};
@@ -17,7 +12,6 @@ pub enum WatchdogPhase {
     PostToolContinuation,
 }
 
-/// Attach a durably queued successor without completing the recovery claim.
 pub async fn record_pending_recovery_successor(
     db: &LocalDb,
     identity: &WatchdogIdentity,
@@ -46,11 +40,6 @@ pub async fn record_pending_recovery_successor(
     .map(|changed| changed == 1)
 }
 
-/// Load every lease that may still require an owner decision.
-///
-/// Unlike [`list_reconcilable_watchdog_leases`], this intentionally applies no
-/// wall-clock predicate. The reconciler uses it to recognize a backward clock
-/// jump instead of treating the absence of deadline matches as healthy silence.
 pub async fn list_open_watchdog_leases(db: &LocalDb) -> DbResult<Vec<WatchdogLease>> {
     db.query_all(
         format!(
@@ -64,11 +53,8 @@ pub async fn list_open_watchdog_leases(db: &LocalDb) -> DbResult<Vec<WatchdogLea
     .await
 }
 
-/// Verify that one exact recovery claim still owns the lease.
-///
-/// Recovery callers must perform this durable check immediately before each
-/// external side effect. Identity alone is insufficient because a timed-out
-/// claimant can resume after a reconciler has reclaimed the same generation.
+// WHY: a timed-out claimant can resume after a reconciler reclaims its generation,
+// so each external side effect needs this exact-claim check, not the lease identity.
 pub async fn owns_watchdog_recovery_claim(
     db: &LocalDb,
     identity: &WatchdogIdentity,
@@ -596,42 +582,15 @@ async fn write_watchdog_progress(
     .map(|changed| changed == 1)
 }
 
-/// A floor under every phase deadline a lease writer stores; each writer
-/// asserts its own timeouts are at least this. It sits below the shortest
-/// real phase (Codex's post-tool silence window), so that window can move
-/// without changing the progress write cadence derived from this floor.
 pub const WATCHDOG_SHORTEST_PHASE_SECS: i64 = 45;
 
-/// The least lead a progressing lease's durable deadline keeps over now.
-///
-/// One periodic reconciler sweep (cairn-core asserts its sweep interval is no
-/// longer): a refresh that falls due when the lead reaches this margin can be
-/// held up by a stalled pooled write for a whole sweep period and still land
-/// before any sweep could see the deadline pass.
 pub const WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS: i64 = 30;
 
-/// The longest a progressing lease goes between durable progress writes.
-///
-/// Derived so that interval writes alone keep the margin in the shortest
-/// phase: a deadline written `INTERVAL` ago still leads now by
-/// `SHORTEST - INTERVAL - 2` (one second for the worker's poll, one for
-/// whole-second wall-clock rounding), which is exactly the margin.
 pub const WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS: i64 =
     WATCHDOG_SHORTEST_PHASE_SECS - WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS - 2;
 
 const _: () = assert!(WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS > 0);
 
-/// Coalesces one writer's progress refreshes of its lease.
-///
-/// The owning worker knows the true phase and deadline in memory; the row only
-/// has to stay safe for the reconciler. So a refresh is written when the phase
-/// changes, when the deadline moves earlier (the owner's own expiry CAS needs
-/// the stored deadline not to be later than the true one), when the stored
-/// deadline's lead over now falls under
-/// [`WATCHDOG_PROGRESS_DEADLINE_MARGIN_SECS`], or when
-/// [`WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS`] has passed since the last write;
-/// and never when phase and deadline equal what was last written. Writing per
-/// provider event instead made one Claude lease row take 41 commits a second.
 #[derive(Debug, Default)]
 pub struct WatchdogProgressWriter {
     stored: Option<StoredProgress>,
@@ -670,9 +629,6 @@ impl WatchdogProgressWriter {
             || now - stored.written_at >= WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS
     }
 
-    /// Run `write` (a [`refresh_watchdog_progress`] call) when the refresh is
-    /// due, and remember what it stored. `None` means the refresh was
-    /// coalesced. A failed write is not remembered, so the next call retries.
     pub fn refresh<E>(
         &mut self,
         identity: &WatchdogIdentity,
@@ -817,8 +773,6 @@ pub async fn finish_watchdog_recovery(
     .await
 }
 
-/// [`finish_watchdog_recovery`] inside the caller's transaction, so whatever
-/// else the outcome owes is written with it or not at all.
 pub async fn finish_watchdog_recovery_conn(
     conn: &TrackedConnection,
     identity: &WatchdogIdentity,
@@ -857,21 +811,6 @@ pub async fn finish_watchdog_recovery_conn(
     Ok(changed == 1)
 }
 
-/// Hand a recovery claim whose claimant died with an earlier runner to the
-/// restart resume: terminalize the lease with
-/// [`cairn_db::watchdog_handover::RECOVERY_CLAIMANT_RESTARTED`] and no
-/// successor.
-///
-/// `runner_boot_id` cannot say who holds a claim, because claiming never
-/// writes it. The claim's own time can: on a `recovery_claimed` row
-/// `updated_at` is when it was taken, and one taken before `boot_at` (this
-/// runner's boot) was taken by a process that no longer exists.
-///
-/// This compare-and-set is the handover's exactly-once boundary. It writes
-/// only while the lease is still the claim taken at `claimed_at`, that claim
-/// predates `boot_at`, and no successor is recorded. A reconciler that claims
-/// the lease again moves `updated_at` to at least `boot_at`, and a queued
-/// successor sets `successor_run_id`, so either leaves this writing nothing.
 pub async fn hand_over_dead_recovery_claim(
     db: &LocalDb,
     identity: &WatchdogIdentity,
@@ -901,19 +840,6 @@ pub async fn hand_over_dead_recovery_claim(
     .map(|changed| changed == 1)
 }
 
-/// Attach the successor a settled reconciliation launched to its already
-/// terminalized lease.
-///
-/// The settled path terminalizes its lease inside the same transaction that
-/// proves the watched turn was already over, which happens before any successor
-/// process exists — so [`finish_watchdog_recovery`], which writes the successor
-/// ids under a `recovery_claimed` lease, cannot be the one to record them.
-/// Writing them here makes "this reconciliation has already been continued" a
-/// durable fact on the ledger instead of something each caller has to remember,
-/// and it is what [`sweep_stranded_watchdog_jobs`] reads to keep from resuming
-/// the same reconciliation twice.
-///
-/// The host lifecycle sweeper consumes these durable successor references.
 pub async fn record_recovery_successor(
     db: &LocalDb,
     identity: &WatchdogIdentity,
@@ -990,9 +916,6 @@ pub async fn reserve_watchdog_successor(
     let identity = identity.clone();
     let job_id = job_id.to_string();
     db.write(move |conn| {
-        // Cloned per invocation because `write` may retry: the closure is
-        // `FnMut`, so an `async move` body that consumed the captures directly
-        // could only ever run once.
         let identity = identity.clone();
         let job_id = job_id.clone();
         Box::pin(async move {
@@ -1127,7 +1050,6 @@ mod tests {
     }
 
     async fn seed_identity(db: &LocalDb) -> WatchdogIdentity {
-        // A chat session and its run: the ledger's parents, with no job tree.
         db.execute_batch(
             "INSERT INTO sessions (id, chat_id, backend, status, sequence, created_at, updated_at)
                VALUES ('session', 'chat', 'codex', 'open', 1, 1, 1);
@@ -1161,7 +1083,6 @@ mod tests {
         ))
         .await
         .unwrap();
-        // The last lease is a Codex one: its provider turn matches no Cairn turn.
         for turn in [
             "turn-complete",
             "turn-claimed",
@@ -1256,8 +1177,6 @@ mod tests {
         ))
         .await
         .unwrap();
-        // Codex leases name provider turns no `turns` row carries; the one
-        // named for `turn-done` is a Cairn-turn lease and 0655's to judge.
         for (run, turn) in [
             ("run", "p-active"),
             ("run", "p-expired"),
@@ -1741,9 +1660,6 @@ mod tests {
         assert_eq!(lease.last_provider_progress_at, 160);
     }
 
-    /// A thousand provider events inside one second, against the shortest
-    /// phase, write the lease a handful of times and never let the stored
-    /// deadline's lead fall under the margin.
     #[tokio::test]
     async fn a_second_of_provider_events_writes_the_lease_a_handful_of_times() {
         let db = migrated_db().await;
@@ -1766,7 +1682,6 @@ mod tests {
         let mut writer = WatchdogProgressWriter::default();
         let mut writes = 0;
         for event in 0..1_000 {
-            // Whole-second wall clock: the second ticks over mid-burst.
             let now = 1_000 + i64::from(event >= 500);
             let deadline = now + WATCHDOG_SHORTEST_PHASE_SECS;
             if let Some(outcome) = writer.refresh(&identity, phase, deadline, now, || {
@@ -1793,8 +1708,6 @@ mod tests {
         assert!(writes <= 2, "{writes} durable writes for 1,000 events");
     }
 
-    /// The before/after count for one synthetic stream: a lease receiving 41
-    /// progress events a second for ten minutes, the measured worst row.
     #[test]
     fn ten_minutes_of_streaming_coalesce_to_one_write_per_interval() {
         let identity = WatchdogIdentity {
@@ -1822,7 +1735,6 @@ mod tests {
             }
         }
         assert_eq!(events, 24_600);
-        // One first write, then one every interval: 0, 13, ..., 598.
         assert_eq!(writes, 1 + 599 / WATCHDOG_PROGRESS_WRITE_INTERVAL_SECS);
     }
 
@@ -1839,19 +1751,13 @@ mod tests {
         assert!(writer
             .refresh(&identity, WatchdogPhase::ProviderProgress, 400, 100, ok)
             .is_some());
-        // Unchanged, however long after.
         assert!(!writer.is_due(&identity, WatchdogPhase::ProviderProgress, 400, 300));
-        // A phase change, a second later.
         assert!(writer.is_due(&identity, WatchdogPhase::PostToolContinuation, 146, 101));
-        // An earlier deadline in the same phase.
         assert!(writer.is_due(&identity, WatchdogPhase::ProviderProgress, 399, 101));
-        // A later deadline inside the interval is coalesced.
         assert!(!writer.is_due(&identity, WatchdogPhase::ProviderProgress, 401, 101));
-        // A new generation is always written.
         let mut successor = identity.clone();
         successor.generation = "generation-b".into();
         assert!(writer.is_due(&successor, WatchdogPhase::ProviderProgress, 400, 100));
-        // A failed write is retried on the next call.
         writer.refresh(
             &successor,
             WatchdogPhase::ProviderProgress,

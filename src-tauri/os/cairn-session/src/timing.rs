@@ -1,4 +1,3 @@
-//! Content-safe, correlated timing events for the agent resume path.
 use serde::Serialize;
 use std::collections::{HashSet, VecDeque};
 use std::sync::{Mutex, OnceLock};
@@ -62,7 +61,6 @@ pub struct ResumeTimingEvent<'a> {
     pub stream_id: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub mode: Option<&'a str>,
-    /// Why a decision went the way it did, when `mode` alone does not say.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
