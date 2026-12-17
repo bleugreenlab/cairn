@@ -1,13 +1,3 @@
-//! The ids of System One state segments already built, and building the
-//! ones a call needs that are not.
-//!
-//! A segment id is the server's name for content it tokenized and cached,
-//! so a long context reused across decisions is read once. The server may
-//! evict one at any time; a decision naming an evicted id is answered 409
-//! ([`CompletionError::SegmentsMissing`]), and the facet, which holds the
-//! content, forgets those ids, builds them again, and resends
-//! ([`super::decide`]).
-
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::Duration;
@@ -20,16 +10,10 @@ use crate::interface::decide::DecideError;
 use crate::wire::decisions::http::DecisionsEndpoint;
 use crate::wire::systemone::segments::SegmentRequest;
 
-/// How many ids are kept before the whole map is let go. Forgetting an id
-/// costs one rebuild that the server may answer from its own cache, so a
-/// bound with no eviction order is enough.
 const MAX_ENTRIES: usize = 4096;
 
-/// A segment as the server knows it: where it was built, for which model,
-/// under which path, and its content's digest.
 type Key = (String, String, String, [u8; 32]);
 
-/// The segment ids built so far, shared by every decision a host makes.
 #[derive(Debug, Default)]
 pub struct SegmentIds {
     ids: Mutex<HashMap<Key, String>>,
@@ -61,7 +45,6 @@ impl SegmentIds {
         ids.insert(key, id);
     }
 
-    /// How many ids are held.
     pub fn len(&self) -> usize {
         self.ids
             .lock()
@@ -73,8 +56,6 @@ impl SegmentIds {
         self.len() == 0
     }
 
-    /// Forget the ids of `sources` the server said it no longer holds, or
-    /// every one of theirs when it named none.
     pub fn invalidate(
         &self,
         endpoint: &DecisionsEndpoint,
@@ -92,10 +73,6 @@ impl SegmentIds {
     }
 }
 
-/// The id of each of `sources`, in order: the ones already built from
-/// `ids`, the rest built now, one POST each, and remembered. `timeout` is
-/// asked before each POST, so a deadline that passes mid-way stops the
-/// uploads still to come.
 pub fn ensure_segments(
     complete: &dyn Complete,
     endpoint: &DecisionsEndpoint,

@@ -1,7 +1,3 @@
-//! The native route over OpenAI's Decisions wire: Cairn's questions onto it,
-//! and its answers back onto Cairn's answer type. The question mapping is
-//! shared with the System One route, which takes the same wire questions.
-
 use cairn_domain::decision::{
     choice_confidence, most_probable, score_confidence, DecisionAnswer, DecisionQuestion,
     MeasuredBy, OptionProbability, QuestionKind,
@@ -52,16 +48,6 @@ fn invalid(text: String) -> DecideError {
     DecideError::Completion(CompletionError::InvalidResponse(text))
 }
 
-/// Pair each wire answer with the question in its position.
-///
-/// The answer takes the question's name, because the wire may return
-/// `name: null`. A refusal stays a refusal. An answer of the wrong kind, or a
-/// pick that is not one of the question's options, is an invalid reply rather
-/// than something to coerce.
-///
-/// A provider's `confidence` is kept as reported, since the Decisions APIs
-/// compute the same statistic Cairn does; it is computed from the
-/// probabilities only when the provider omits it.
 pub(super) fn answers(
     questions: &[DecisionQuestion],
     reply: DecisionsResponse,
@@ -78,6 +64,7 @@ pub(super) fn answers(
         .iter()
         .zip(reply.answers)
         .map(|(question, answer)| {
+            // WHY: the Decisions wire may answer with name: null, so the answer takes the question's name.
             let name = question.name.clone();
             match (&question.kind, answer) {
                 (_, WireAnswer::Refusal { .. }) => Ok(DecisionAnswer::Refusal {
@@ -143,8 +130,6 @@ pub(super) fn answers(
                             .and_then(|index| levels.get(index))
                             .map(|level| level.label.clone())
                     };
-                    // Each declared level's probability by its index, whatever
-                    // order the wire listed them in; a level it left out is 0.
                     let mut by_level = vec![0.0_f64; levels.len()];
                     let mut placed = false;
                     for entry in &probabilities {

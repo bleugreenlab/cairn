@@ -1,48 +1,26 @@
-//! The provider-neutral record of a conversation that continuation renders.
-//!
-//! A host builds a [`Transcript`] however it stores history: Cairn maps its
-//! persisted event rows onto one, and a host that keeps the raw
-//! [`SessionEvent`] stream folds it through [`TranscriptBuilder`]. Both
-//! projections, [`super::render_digest`] and [`super::render_verbatim`], read
-//! only this shape.
-
 use serde_json::Value;
 
 use crate::session::events::SessionEvent;
 
-/// A conversation, as an ordered list of turns.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Transcript {
     pub turns: Vec<Turn>,
 }
 
-/// One turn: what an operator (or the host) said, and everything the model did
-/// in answer.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Turn {
-    /// The turn's addressable label. `None` renders the turn's position, or,
-    /// when other turns of the transcript are numbered, `Outside a turn`.
     pub number: Option<i64>,
-    /// Where the turn can be read in full. Truncation trailers cite it as
-    /// `[+N lines → {link}]`; without one they read `[+N lines]`.
     pub link: Option<String>,
-    /// Unix seconds. `None` renders the heading without a time.
     pub started_at: Option<i64>,
     pub entries: Vec<Entry>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Entry {
-    /// The first user entry in a turn is its message; a later one, or any that
-    /// carries a `<system-reminder>`, is an injection and renders as a `⚠` line.
     User(String),
     Assistant(String),
-    /// Carried for completeness, rendered by neither projection: reasoning does
-    /// not survive into a seed, and providers do not re-send prior turns'
-    /// thinking as prefix.
     Thinking(String),
     Tool(ToolCall),
-    /// A provider error that ended the turn.
     Error(String),
     Marker(Marker),
 }
@@ -52,7 +30,6 @@ pub struct ToolCall {
     pub id: String,
     pub name: String,
     pub input: Value,
-    /// `None` while the call is unpaired — in flight or interrupted.
     pub outcome: Option<ToolOutcome>,
 }
 
@@ -62,49 +39,16 @@ pub struct ToolOutcome {
     pub is_error: bool,
 }
 
-/// A line the adapter has already worded, for events only it can name (a
-/// launch prompt, a resume nudge, a session boundary). Each projection reads
-/// its own field, and `None` renders nothing there.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Marker {
-    /// The lean digest's line.
     pub skim: Option<String>,
-    /// The unabridged digest's line; falls back to `skim`.
     pub full: Option<String>,
-    /// What [`super::render_verbatim`] counts for it.
     pub verbatim: Option<String>,
 }
 
-/// Folds a [`SessionEvent`] stream, plus the owner's own messages, into a
-/// [`Transcript`].
-///
-/// The rules, in the order an event meets them:
-///
-/// - Events carrying a `parent_tool_use_id` belong to a sub-agent and are
-///   skipped entirely; the parent's own tool row stands for the sub-agent.
-/// - Consecutive `ThinkingDelta`s become one [`Entry::Thinking`], flushed by
-///   the next event of any other kind.
-/// - `TextDelta`s accumulate. A `Text` replaces them, because they were its
-///   streaming form. Deltas still pending when the turn ends — at
-///   `TurnComplete`, a non-retrying `Error`, the next owner message, or
-///   [`TranscriptBuilder::finish`] — are the interrupted case and become an
-///   [`Entry::Assistant`] of their own.
-/// - `ToolCall` pushes an unpaired [`Entry::Tool`]. `ToolResult` pairs with the
-///   call of the same id anywhere earlier in the transcript; a result whose id
-///   matches no call is dropped.
-/// - `Error { will_retry: false }` and `TurnComplete { error: Some(..) }` become
-///   an [`Entry::Error`]; the second is dropped when it repeats the first.
-///   `will_retry: true` is ignored, and `TurnComplete.text` is never read,
-///   because it repeats the last `Text`.
-/// - `Started`, `ServerRequest` and `RateLimit` carry nothing to render.
-///
-/// Turns: [`TranscriptBuilder::user`] opens a turn unless the current one has
-/// no entries yet. `TurnComplete` closes the turn, and the next entry opens a
-/// new one. A turn's `started_at` is the `at` of its first entry.
 #[derive(Debug, Default)]
 pub struct TranscriptBuilder {
     turns: Vec<Turn>,
-    /// The last turn ended; the next entry opens another.
     closed: bool,
     pending_text: Option<(String, Option<i64>)>,
     pending_thinking: Option<(String, Option<i64>)>,
@@ -115,7 +59,6 @@ impl TranscriptBuilder {
         Self::default()
     }
 
-    /// An owner message (a triome `owner` frame, a typed reply). Opens a turn.
     pub fn user(&mut self, text: &str, at: Option<i64>) {
         self.flush_thinking();
         self.flush_text();
@@ -215,7 +158,6 @@ impl TranscriptBuilder {
         }
     }
 
-    /// Close the tool call `tool_use_id` with its outcome.
     fn record_outcome(&mut self, tool_use_id: &str, content: String, is_error: bool) {
         let call = self
             .turns
@@ -251,8 +193,6 @@ impl TranscriptBuilder {
         }
     }
 
-    /// A failed turn often reports its error twice — as the provider's `Error`
-    /// and again on `TurnComplete` — and one line says it.
     fn push_error(&mut self, message: &str, at: Option<i64>) {
         let repeats = !self.closed
             && self
@@ -485,10 +425,8 @@ mod tests {
     #[test]
     fn turns_open_on_owner_messages_and_close_on_turn_complete() {
         let mut builder = TranscriptBuilder::new();
-        // Model output before any owner message still lands in a turn.
         builder.event(&text("unprompted"), Some(5));
         builder.event(&complete(None), Some(6));
-        // After TurnComplete, the next entry opens a turn even without a user.
         builder.event(&text("woke up"), Some(7));
         builder.user("reply", Some(8));
         let transcript = builder.finish();

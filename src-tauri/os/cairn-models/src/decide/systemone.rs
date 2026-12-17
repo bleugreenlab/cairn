@@ -1,22 +1,3 @@
-//! The System One route: its named answers back onto Cairn's answer type.
-//!
-//! The answers are a map keyed by question name, so each question is matched
-//! by name, not position. A question the gateway refused (the wire's
-//! `Refused`, carrying the gateway's sentence), one with no answer under its
-//! name, or one answered in a shape the wire does not recognise, is a refusal
-//! with the reason stated: never a pick. An answer of
-//! the wrong kind, a pick or probability outside the question's options, or
-//! an answer to a question that was not asked is an invalid reply rather than
-//! something to coerce.
-//!
-//! A provider's `confidence` is kept as reported, since TypeSafe computes the
-//! statistic Cairn does; it is computed from the probabilities only when the
-//! provider omits it.
-//!
-//! Every answer, a refusal included, states the measurement the route
-//! declares: the wire is the same whether a decision model answers or a
-//! server reads a chat model's logprobs out over it.
-
 use std::collections::BTreeMap;
 
 use cairn_domain::decision::{
@@ -32,7 +13,6 @@ fn invalid(text: String) -> DecideError {
     DecideError::Completion(CompletionError::InvalidResponse(text))
 }
 
-/// Each question's answer, in question order, each stating `measured_by`.
 pub(super) fn answers(
     questions: &[DecisionQuestion],
     reply: SystemOneResponse,
@@ -140,7 +120,6 @@ fn choice_answer(
             "'{name}' gave a probability for '{stray}', which is not one of its options"
         )));
     }
-    // The reply's map has no order; the answer lists them in option order.
     let probabilities: Vec<OptionProbability> = options
         .iter()
         .filter_map(|option| {
@@ -175,7 +154,6 @@ fn score_answer(
     probabilities: BTreeMap<String, f64>,
     measured_by: MeasuredBy,
 ) -> Result<DecisionAnswer, DecideError> {
-    // Each level's probability by its index, which the reply keys as a string.
     let mut by_level: Vec<Option<f64>> = vec![None; levels.len()];
     for (key, probability) in probabilities {
         let slot = key

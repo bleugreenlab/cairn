@@ -19,12 +19,10 @@ use crate::wire::openai_compat::wire::ChatResponse;
 use crate::wire::systemone::wire::{SystemOneAnswer, SystemOneResponse};
 use cairn_models_types::catalog::Wire;
 
-/// A `Complete` that answers from a script and records every request.
 #[derive(Default)]
 struct Scripted {
     replies: Mutex<VecDeque<Result<CompletionReply, CompletionError>>>,
     requests: Mutex<Vec<(&'static str, Value)>>,
-    /// How long each request takes before it answers.
     delay: Option<Duration>,
 }
 
@@ -199,7 +197,6 @@ fn native_answers_keep_their_probabilities_and_say_how_they_were_measured() {
         .all(|answer| answer.measured_by() == MeasuredBy::Native));
     assert_eq!(decision.answers[0].pick(), Some("yes"));
     assert_eq!(decision.answers[1].pick(), Some("shipping"));
-    // A reported confidence is the provider's, kept as sent.
     assert_eq!(decision.answers[1].confidence(), Some(0.62));
     let DecisionAnswer::Score { score, pick, .. } = &decision.answers[2] else {
         panic!("expected a score");
@@ -217,11 +214,9 @@ fn native_answers_keep_their_probabilities_and_say_how_they_were_measured() {
     assert_eq!(requests[0].1["questions"][2]["levels"][2]["label"], "high");
 }
 
-/// OpenRouter's documented reply, verbatim, to the questions it answers:
-/// each answer found by name, in question order, its probabilities in option
-/// and level order, its confidence as reported, and the call's cost kept.
 #[test]
 fn systemone_answers_are_matched_by_name_and_keep_confidence_and_cost() {
+    // WHY: OpenRouter's documented reply, verbatim; change it only to follow their docs.
     let complete = Scripted::answering(vec![systemone_reply(json!({
       "answers": {
         "is_bug": { "noul": 0.96, "type": "noul" },
@@ -249,7 +244,6 @@ fn systemone_answers_are_matched_by_name_and_keep_confidence_and_cost() {
       "usage": { "cost": 0.000019992, "input_tokens": 476, "output_tokens": 70 }
     }))]);
     let route = systemone_route();
-    // Asked in an order the reply's map does not keep.
     let questions = [
         score("urgency", &["later", "this week", "now"]),
         choice("team", &["payments", "frontend", "account"]),
@@ -324,9 +318,6 @@ fn systemone_answers_are_matched_by_name_and_keep_confidence_and_cost() {
     );
 }
 
-/// TypeSafe's own endpoint reports no cost and no confidence on a choice
-/// that leaves it out: neither is invented, though confidence is computed
-/// from the probabilities when they are there.
 #[test]
 fn systemone_without_cost_or_confidence_reports_none_and_computes_confidence() {
     let complete = Scripted::answering(vec![systemone_reply(json!({
@@ -347,15 +338,13 @@ fn systemone_without_cost_or_confidence_reports_none_and_computes_confidence() {
     let decision = decide(&complete, call(&route, &questions)).unwrap();
     assert_eq!(decision.cost_usd(), None);
     assert_eq!(decision.input_tokens(), Some(589));
-    // TypeSafe's documented confidence for this distribution is 0.76.
+    // WHY: TypeSafe documents 0.76 as this distribution's confidence.
     let confidence = decision.answers[0].confidence().unwrap();
     assert!((confidence - 0.76).abs() < 1e-9, "{confidence}");
     assert_eq!(decision.answers[1].pick(), Some("workaround"));
     assert!(decision.answers[1].confidence().is_some());
 }
 
-/// oMLX reports the part of the prompt its cache served; the decision keeps
-/// it inside the whole prompt rather than beside it.
 #[test]
 fn systemone_reports_the_cached_part_of_its_prompt() {
     let cached_of = |usage: Value| {
@@ -389,9 +378,6 @@ fn systemone_reports_the_cached_part_of_its_prompt() {
     );
 }
 
-/// System One shows no refusal. A question left unanswered, or answered in a
-/// shape the wire does not recognise, is a refusal with its reason: never a
-/// pick, never a probability of 0. Its siblings answer normally.
 #[test]
 fn a_systemone_answer_missing_or_unrecognised_is_a_refusal_with_its_reason() {
     let complete = Scripted::answering(vec![systemone_reply(json!({
@@ -425,8 +411,6 @@ fn a_systemone_answer_missing_or_unrecognised_is_a_refusal_with_its_reason() {
     assert_eq!(decision.answers[3].pick(), Some("no"));
 }
 
-/// A question the gateway refused out of band is a refusal whose reason is
-/// the gateway's own sentence.
 #[test]
 fn a_systemone_question_the_gateway_refused_is_a_refusal_with_its_sentence() {
     let complete = Scripted::answering(vec![CompletionReply::SystemOne(SystemOneResponse {
@@ -460,10 +444,6 @@ fn a_systemone_question_the_gateway_refused_is_a_refusal_with_its_sentence() {
     assert_eq!(decision.answers[1].pick(), Some("yes"));
 }
 
-/// System One carries a decision model's own probabilities and a chat
-/// model's logprobs read out by its server alike, so every answer states
-/// what the route declares, a refusal included: the same reply is `native`
-/// on one route and `logprobs` on the other.
 #[test]
 fn systemone_answers_state_the_measurement_their_route_declares() {
     let reply = || {
@@ -495,9 +475,6 @@ fn systemone_answers_state_the_measurement_their_route_declares() {
     }
 }
 
-/// The label-count limit is the chat wire's: over System One the server
-/// reads its own logprobs, so a choice wider than a chat server returns
-/// alternatives for is still asked.
 #[test]
 fn the_logprobs_label_limit_binds_the_chat_wire_not_a_systemone_route() {
     let values: Vec<String> = (0..21).map(|index| format!("o{index}")).collect();
@@ -517,9 +494,6 @@ fn the_logprobs_label_limit_binds_the_chat_wire_not_a_systemone_route() {
     assert_eq!(decision.answers[0].measured_by(), MeasuredBy::Logprobs);
 }
 
-/// The capability probe asks only a chat endpoint, where Cairn reads the
-/// logprobs itself; a System One route is taken at its word whatever it
-/// declares.
 #[test]
 fn only_a_chat_route_is_probed() {
     let complete = Scripted::default();
@@ -564,8 +538,6 @@ fn a_systemone_reply_that_does_not_fit_its_questions_is_an_invalid_reply() {
     assert!(error.to_string().contains("level '2'"), "{error}");
 }
 
-/// The decoder pin: a refused question is a refusal in its position, never a
-/// pick and never a probability of 0, while its siblings answer normally.
 #[test]
 fn a_native_refusal_stays_a_refusal_beside_normal_answers() {
     let complete = Scripted::answering(vec![decisions_reply(json!({
@@ -592,7 +564,6 @@ fn a_native_refusal_stays_a_refusal_beside_normal_answers() {
     );
     assert_eq!(decision.answers[0].pick(), None);
     assert_eq!(decision.answers[0].confidence(), None);
-    // Confidence is optional on the wire and stays absent when not reported.
     assert_eq!(decision.answers[1].pick(), Some("billing"));
     assert_eq!(decision.answers[1].confidence(), None);
 }
@@ -644,13 +615,10 @@ fn logprobs_answers_renormalize_the_label_mass_of_a_vllm_reply() {
     };
     assert_eq!(*measured_by, MeasuredBy::Logprobs);
     assert_eq!(pick, "shipping");
-    // `B` and ` B` both spell the second label; `a` spells the first. The
-    // non-label tokens (`**`, `The`) carry no mass.
     let b = (-0.06122_f64).exp() + (-7.1083_f64).exp();
     let a = (-2.8541_f64).exp() + (-10.002_f64).exp();
     let shipping = b / (a + b);
     assert!((probabilities[1].probability - shipping).abs() < 1e-12);
-    // Two options: confidence is |2p - 1|, not the pick's probability.
     assert!((confidence.unwrap() - (2.0 * shipping - 1.0)).abs() < 1e-12);
     assert!((probabilities[0].probability + probabilities[1].probability - 1.0).abs() < 1e-12);
     assert_eq!(probabilities[0].value, "billing");
@@ -689,9 +657,6 @@ fn vllm_reply_with_usage(tokens: &[(&str, f64)], usage: Value) -> CompletionRepl
     )
 }
 
-/// OpenRouter reports a prompt's cache reads inside it; over a call of one
-/// request per question they add up as the prompts do. A request that does
-/// not report them leaves them unreported, and a reported zero stays zero.
 #[test]
 fn logprobs_report_the_cached_part_of_every_prompt() {
     let yes = [("Yes", -0.2), ("No", -2.0)];
@@ -723,9 +688,6 @@ fn logprobs_report_the_cached_part_of_every_prompt() {
     assert_eq!(cached_of([usage(Some(0)), usage(Some(0))]), Some(0));
 }
 
-/// Requests that report unevenly are each priced on what they measured: a
-/// cache read one request reported stays a cache read, the totals sum what
-/// was reported, and the decision reads back from its record unchanged.
 #[test]
 fn logprobs_requests_reporting_unevenly_keep_their_own_split() {
     let yes = [("Yes", -0.2), ("No", -2.0)];
@@ -764,9 +726,6 @@ fn logprobs_requests_reporting_unevenly_keep_their_own_split() {
     assert_eq!(input(&mixed_cache), Some(160));
 }
 
-/// A chat reply's cache writes stay on the input meter, as every decision's
-/// are, so the decision reads back from its record with the meters it was
-/// priced on.
 #[test]
 fn logprobs_cache_writes_are_priced_as_input_and_survive_the_record() {
     let complete = Scripted::answering(vec![vllm_reply_with_usage(
@@ -829,10 +788,6 @@ fn logprobs_measure_predicates_and_scores_one_request_per_question() {
     assert!((score - (b + 2.0 * c) / (b + c)).abs() < 1e-12);
 }
 
-/// The confidence each route reports for `probabilities` over `question`: the
-/// native route with the provider's `confidence` omitted, and the logprobs
-/// route with one label per nonzero probability. An option with probability 0
-/// is left out of both replies, as a provider or a server may do.
 fn confidence_by_route(question: &DecisionQuestion, probabilities: &[f64]) -> (f64, f64) {
     let values = question.answer_values();
     let native_answer = match &question.kind {
@@ -863,7 +818,6 @@ fn confidence_by_route(question: &DecisionQuestion, probabilities: &[f64]) -> (f
     let route = native_route();
     let native = decide(&complete, call(&route, std::slice::from_ref(question))).unwrap();
 
-    // The generated token must be the top label, so it leads the list.
     let mut labelled: Vec<(String, f64)> = probabilities
         .iter()
         .enumerate()
@@ -882,9 +836,6 @@ fn confidence_by_route(question: &DecisionQuestion, probabilities: &[f64]) -> (f
     )
 }
 
-/// Both routes compute confidence by the one shared formula, over the
-/// question's declared options and levels, and land on the providers' own
-/// published values (OpenAI's Decisions guide: 0.93 and 0.55).
 #[test]
 fn both_routes_compute_the_providers_confidence_from_identical_probabilities() {
     let department = choice("department", &["billing", "technical", "shipping", "other"]);
@@ -892,13 +843,8 @@ fn both_routes_compute_the_providers_confidence_from_identical_probabilities() {
     for (question, probabilities, published) in [
         (&department, vec![0.95, 0.02, 0.01, 0.02], Some(0.93)),
         (&severity, vec![0.1, 0.7, 0.2], Some(0.55)),
-        // Two of four options returned: the even split is still a quarter,
-        // so confidence is (0.6 - 0.25) / 0.75, not the two-option 0.2.
         (&department, vec![0.6, 0.4, 0.0, 0.0], None),
-        // A level the reply leaves out is 0, still a level away.
         (&severity, vec![0.5, 0.0, 0.5], None),
-        // A tied peak: both routes pick the first, so both report 0, where
-        // picking the second would report 0.1.
         (&severity, vec![0.4, 0.4, 0.2], None),
     ] {
         let (native, logprobs) = confidence_by_route(question, &probabilities);
@@ -922,8 +868,6 @@ fn both_routes_compute_the_providers_confidence_from_identical_probabilities() {
     assert!(native.abs() < 1e-9, "{native}");
 }
 
-/// A native reply may list levels in any order; the pick and its confidence
-/// come from the declared order, so a tie still breaks to the first level.
 #[test]
 fn a_native_score_breaks_a_tie_by_declared_level_whatever_the_wire_order() {
     let complete = Scripted::answering(vec![decisions_reply(json!({"answers": [
@@ -939,12 +883,10 @@ fn a_native_score_breaks_a_tie_by_declared_level_whatever_the_wire_order() {
     assert!(decision.answers[0].confidence().unwrap().abs() < 1e-9);
 }
 
-/// Never fabricate: a reply without logprobs means the offer cannot decide.
 #[test]
 fn a_reply_without_logprobs_refuses_instead_of_answering() {
     for reply in [
         json!({"model": "m", "choices": [{"message": {"role": "assistant", "content": "A"}}]}),
-        // The chosen token alone is not a distribution.
         json!({"model": "m", "choices": [{"message": {"role": "assistant", "content": "A"},
                "logprobs": {"content": [{"token": "A", "logprob": -0.1, "top_logprobs": []}]}}]}),
     ] {
@@ -962,10 +904,6 @@ fn a_reply_without_logprobs_refuses_instead_of_answering() {
     }
 }
 
-/// A thinking model on Ollama generates the start of its reasoning, and label
-/// `A` sits far down its alternatives (logprob -16) with `B` absent.
-/// Renormalizing that tail once reported `yes` at confidence 1.0 for an issue
-/// whose answer is plainly `no`; the reply is refused instead.
 const OLLAMA_REASONING_FIRST: &str = include_str!("testdata/ollama_reasoning_first.json");
 
 #[test]
@@ -989,7 +927,6 @@ fn a_reasoning_token_is_not_an_answer_even_with_a_label_in_its_tail() {
 
 #[test]
 fn a_generated_token_that_is_no_label_is_not_an_answer() {
-    // gpt-oss on Ollama always opens a harmony channel first.
     let complete = Scripted::answering(vec![vllm_reply_with_top(&[
         ("<|channel|>", -0.0001),
         ("B", -9.0),
@@ -1052,7 +989,6 @@ fn the_routes_name_their_method_and_family() {
     );
 }
 
-/// A local System One server (oMLX) that declares every optional input.
 fn omlx_route() -> DecisionRoute {
     DecisionRoute::SystemOne {
         endpoint: DecisionsEndpoint {
@@ -1112,9 +1048,6 @@ fn families(complete: &Scripted) -> Vec<&'static str> {
         .collect()
 }
 
-/// Segments are built once and named by id; a second call with the same
-/// content reuses the ids without building anything. Images and adapters
-/// ride in the decision body.
 #[test]
 fn segments_are_built_once_and_reused_by_id() {
     let route = omlx_route();
@@ -1168,8 +1101,6 @@ fn segments_are_built_once_and_reused_by_id() {
     assert_eq!(ids.len(), 2);
 }
 
-/// An eviction rebuilds only the segment the server named, and the resent
-/// decision answers with its own usage.
 #[test]
 fn an_evicted_segment_is_rebuilt_alone_and_the_decision_resent() {
     let route = omlx_route();
@@ -1210,8 +1141,6 @@ fn an_evicted_segment_is_rebuilt_alone_and_the_decision_resent() {
     assert_eq!(decision.answers[0].pick(), Some("yes"));
 }
 
-/// A server that keeps evicting fails the call after two rebuilds; one that
-/// names no ids has every segment rebuilt.
 #[test]
 fn repeated_evictions_fail_after_two_rebuilds() {
     let route = omlx_route();
@@ -1242,8 +1171,6 @@ fn repeated_evictions_fail_after_two_rebuilds() {
     );
 }
 
-/// An input the route does not declare is refused by name before anything
-/// is sent, and a route other than System One takes none.
 #[test]
 fn inputs_a_route_does_not_declare_are_refused_before_sending() {
     let questions = [predicate("damaged")];
@@ -1299,8 +1226,6 @@ fn inputs_a_route_does_not_declare_are_refused_before_sending() {
     ));
 }
 
-/// What the requests before an eviction reported is metered with the
-/// answer's, so a refusal followed by an eviction is not lost.
 #[test]
 fn usage_reported_before_an_eviction_is_metered_with_the_answer() {
     let route = omlx_route();
@@ -1330,8 +1255,6 @@ fn usage_reported_before_an_eviction_is_metered_with_the_answer() {
     assert_eq!(decision.cached_input_tokens(), Some(320));
 }
 
-/// A caller's deadline that passes during an upload stops the uploads still
-/// to come and the decision itself.
 #[test]
 fn a_deadline_passing_mid_upload_sends_nothing_more() {
     let route = omlx_route();

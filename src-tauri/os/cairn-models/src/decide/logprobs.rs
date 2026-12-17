@@ -1,23 +1,3 @@
-//! The logprobs route: a decision measured from a chat model's next-token
-//! distribution over a closed set of answer labels.
-//!
-//! Each question becomes one request for a single token, with every option
-//! given a short label (`A`, `B`, ... or `Yes`/`No`). The model's top
-//! alternatives for that token are read, the probability mass on each label is
-//! summed across the spellings a tokenizer produces (`A`, ` A`, `a`, `A.`),
-//! and the result is renormalized over the labels. That is a measurement of
-//! the model's own distribution; it is not calibrated, which is why answers
-//! say [`MeasuredBy::Logprobs`].
-//!
-//! What it never does is invent a distribution. A reply without logprobs, or
-//! with the chosen token but no alternatives, is reported as missing. And the
-//! label mass is only a measurement at a position where the model is
-//! answering: when the token it generated there is not a label (a reasoning
-//! model's "The", a channel-opening control token), the labels among its
-//! alternatives are a far tail, and renormalizing them would report a
-//! confident pick the model never made. That reply is refused as not
-//! answering.
-
 use cairn_domain::decision::{
     choice_confidence, most_probable, score_confidence, DecisionAnswer, DecisionQuestion,
     MeasuredBy, OptionProbability, QuestionKind,
@@ -28,29 +8,21 @@ use serde_json::{json, Value};
 use crate::interface::decide::DecideError;
 use crate::wire::openai_compat::wire::ChatResponse;
 
-/// The most alternatives OpenAI-compatible servers return per token. It bounds
-/// how many options can be measured at all.
 pub(super) const TOP_LOGPROBS: usize = 20;
 
 const SYSTEM: &str = "You answer one question about the input. Reply with exactly one of the \
 offered labels and nothing else.";
 
-/// One question prepared for the logprobs route.
 pub(super) struct Ask<'a> {
     model: &'a str,
     question: &'a DecisionQuestion,
-    /// The label each answer value is offered under, in answer order.
     labels: Vec<String>,
     prompt: String,
 }
 
-/// Why a reply measured nothing.
 #[derive(Debug, PartialEq)]
 pub(super) enum Unmeasured {
-    /// The reply carried no usable logprobs.
     MissingLogprobs,
-    /// The model generated something other than an answer label at the
-    /// measured position, beginning with `began`.
     NotAnswering { began: String },
 }
 
@@ -108,14 +80,6 @@ impl<'a> Ask<'a> {
         })
     }
 
-    /// A one-token, deterministic chat request asking for the top
-    /// alternatives, with reasoning switched off so the first token is the
-    /// answer rather than a reasoning opener. Two spellings, because servers
-    /// honour different ones: `reasoning_effort: "none"` is what Ollama obeys
-    /// and what vLLM (from v0.21) maps onto the chat template, and
-    /// `enable_thinking: false` reaches older vLLM templates directly. A
-    /// server too old to accept `"none"` rejects the request with its own
-    /// error rather than answering from its reasoning.
     pub(super) fn body(&self) -> Value {
         json!({
             "model": self.model,
@@ -133,7 +97,6 @@ impl<'a> Ask<'a> {
         })
     }
 
-    /// Read the label distribution off the first generated token.
     pub(super) fn answer(&self, reply: &ChatResponse) -> Result<DecisionAnswer, Unmeasured> {
         let choice = reply.choices.first().ok_or(Unmeasured::MissingLogprobs)?;
         let first = choice
@@ -148,8 +111,6 @@ impl<'a> Ask<'a> {
         let not_answering = || Unmeasured::NotAnswering {
             began: first.token.trim().to_string(),
         };
-        // A token the server filed as reasoning is not the answer, whatever
-        // it spells.
         let reasoned = choice
             .message
             .reasoning
@@ -168,11 +129,8 @@ impl<'a> Ask<'a> {
         let measured_by = MeasuredBy::Logprobs;
         let total: f64 = mass.iter().sum();
         if total <= 0.0 {
-            // The generated label was missing from its own alternatives.
             return Err(not_answering());
         }
-        // Every declared answer has a slot, so a label absent from the
-        // alternatives is probability 0 and the formulas see the full count.
         let normalized: Vec<f64> = mass.iter().map(|mass| mass / total).collect();
         let values = self.question.answer_values();
         let probabilities: Vec<OptionProbability> = values
@@ -213,8 +171,6 @@ impl<'a> Ask<'a> {
         })
     }
 
-    /// Which label a token spells, ignoring surrounding whitespace, list
-    /// punctuation, and case.
     fn label_index(&self, token: &str) -> Option<usize> {
         let spelled = token
             .trim()

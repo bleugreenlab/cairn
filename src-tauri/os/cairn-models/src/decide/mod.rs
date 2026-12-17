@@ -1,7 +1,3 @@
-//! The facet's decision implementation: one [`decide`] over either route,
-//! composed from [`Complete`] so the POST passes the same seam every
-//! completion does.
-
 mod logprobs;
 mod native;
 pub mod segments;
@@ -26,15 +22,8 @@ use crate::wire::systemone::http::{build_body as systemone_body, segment_state, 
 use crate::wire::systemone::wire::SystemOneUsage;
 use segments::{ensure_segments, SegmentIds};
 
-/// How many times one decision builds evicted segments again before it
-/// fails: a server evicting what it was just given is not settling.
 const MAX_SEGMENT_REBUILDS: usize = 2;
 
-/// Every question a decision over `wire` cannot ask, as a sentence naming
-/// it. Empty means it can ask them all. The limit is the chat wire's, where
-/// Cairn reads the logprobs itself ([`read_from_chat`]); a decision wire's
-/// server reads its own, so a logprobs answer over System One is not held to
-/// it. Checked before a recipe is admitted, and again by the route itself.
 pub fn unmeasurable(questions: &[DecisionQuestion], wire: Wire) -> Vec<String> {
     if !read_from_chat(wire) {
         return Vec::new();
@@ -53,15 +42,9 @@ pub fn unmeasurable(questions: &[DecisionQuestion], wire: Wire) -> Vec<String> {
         .collect()
 }
 
-/// What decision requests consumed, as their replies report it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ReplyUsage {
-    /// The whole prompt exactly as reported, cached or not. Kept apart from
-    /// `metered`, whose meters split it for pricing and cannot give back a
-    /// total the provider did not send, or one smaller than its cache reads.
     pub prompt_tokens: Option<i64>,
-    /// The prompt less its cache reads on the input meter, the cache reads on
-    /// their own, and the provider's stated cost.
     pub metered: MeteredUsage,
 }
 
@@ -73,10 +56,6 @@ impl ReplyUsage {
         }
     }
 
-    /// The usage of two requests that together answered one decision: the
-    /// reported totals summed (a total neither reported stays unreported), and
-    /// each request's own split kept, so a cache read one request measured is
-    /// priced as a cache read whatever the other reported.
     pub fn combine(self, other: Self) -> Self {
         Self {
             prompt_tokens: match (self.prompt_tokens, other.prompt_tokens) {
@@ -88,10 +67,6 @@ impl ReplyUsage {
     }
 }
 
-/// What one decision request consumed, as its reply reports it. Decisions are
-/// billed on their input, so a chat reply's single answer token is not
-/// metered, and its cache writes stay on the input meter as they are priced
-/// for every decision. A native Decisions reply states no cost.
 pub fn reply_usage(reply: &CompletionReply) -> ReplyUsage {
     match reply {
         CompletionReply::Chat(reply) => reply
@@ -118,16 +93,10 @@ pub fn reply_usage(reply: &CompletionReply) -> ReplyUsage {
     }
 }
 
-/// What a System One request reported, wherever it rode: a reply, or an
-/// eviction that carried the usage of the requests before it.
 pub fn systemone_usage(usage: &SystemOneUsage) -> ReplyUsage {
     ReplyUsage::reported(usage.input_tokens, usage.cached_tokens, usage.cost)
 }
 
-/// Ask `model` one fixed yes-or-no question to learn whether it can answer
-/// decisions on `route`. A decision wire is taken at its word, whatever it
-/// declares it measures; a chat endpoint must show it returns logprobs and
-/// answers at once.
 pub fn probe(
     complete: &dyn Complete,
     route: &DecisionRoute,
@@ -156,8 +125,6 @@ pub fn probe(
     .map(|_| ())
 }
 
-/// The adapters the deployment behind `route` holds. Only a System One
-/// route that declares `supportsPostContextAdapters` has any.
 pub fn list_adapters(
     route: &DecisionRoute,
     timeout: Duration,
@@ -165,8 +132,6 @@ pub fn list_adapters(
     Ok(adapters::list_adapters(adapter_endpoint(route)?, timeout)?)
 }
 
-/// Discover the adapters of the deployment behind `route` again, every one
-/// or only `name`.
 pub fn reload_adapters(
     route: &DecisionRoute,
     name: Option<&str>,
@@ -192,8 +157,6 @@ fn adapter_endpoint(route: &DecisionRoute) -> Result<&DecisionsEndpoint, DecideE
     }
 }
 
-/// Answer `call.questions` about `call.input`, one answer per question in
-/// order, each stating how it was measured.
 pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decision, DecideError> {
     let problems = question_problems(call.questions);
     if !problems.is_empty() {
@@ -247,7 +210,6 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
             let this_call = SegmentIds::default();
             let ids = call.segment_ids.unwrap_or(&this_call);
             let mut rebuilds = 0;
-            // What evicted requests reported, metered with the answer's.
             let mut carried: Option<ReplyUsage> = None;
             let timeout = || call.request_timeout();
             let reply = loop {
@@ -319,8 +281,6 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
             })
         }
         DecisionRoute::Logprobs(endpoint) => {
-            // One closed-vocabulary question per request: a single next token
-            // can only measure one question.
             let mut answers = Vec::with_capacity(call.questions.len());
             let mut usage = ReplyUsage::default();
             let mut model = None;
@@ -355,17 +315,12 @@ pub fn decide(complete: &dyn Complete, call: DecisionCall<'_>) -> Result<Decisio
                 model: model.unwrap_or_else(|| call.model.to_string()),
                 answers,
                 prompt_tokens: usage.prompt_tokens,
-                // The door prices a logprobs decision from the catalog, so
-                // the provider's stated cost is not carried.
                 usage: usage.metered.with_cost(None),
             })
         }
     }
 }
 
-/// The refusal of a call carrying inputs its route does not take, before
-/// anything is sent: a route other than System One takes none, and a System
-/// One route only those its offer declares.
 fn unsupported_inputs(call: &DecisionCall<'_>) -> Option<DecideError> {
     let needs = call.needs();
     if !needs.any() {
