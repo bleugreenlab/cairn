@@ -1,9 +1,3 @@
-//! Complete reconstructed job history, selected before any context projection.
-//!
-//! The one full-source reader of a job's transcript. Active mode applies the
-//! replacement journal (`message_replacements::project_events`); Audit returns
-//! every physical row. Windowed UI reads apply the same projection page by page
-//! through `message_replacements::positioned_layout`.
 use std::collections::HashMap;
 
 use crate::models::Event;
@@ -17,19 +11,12 @@ pub use crate::storage::message_replacements::HistoryMode;
 pub struct LoadedJobHistory {
     pub replacements: Vec<HistoryReplacement>,
     pub events: Vec<Event>,
-    /// Stored job-run ordinals, independent of the history's display order.
     pub run_sequences: HashMap<String, i64>,
     pub reconstruction: HashMap<String, Reconstruction>,
-    /// Original physical insertion coordinates, preserved by history packs.
-    /// Derived carrier items inherit their carrier's coordinate.
     pub source_rowids: HashMap<String, i64>,
 }
 
 impl LoadedJobHistory {
-    /// Exclude an assistant aggregate that reserved its source slot before a
-    /// delivery but was inserted afterward. Such an aggregate can contain text
-    /// from both sides of the delivery, so none of it is safe to retain.
-    /// This is a context boundary, not the identity of the edited delivery.
     pub fn conservative_context_boundary(
         &self,
         event_id: &str,
@@ -71,8 +58,8 @@ impl LoadedJobHistory {
     }
 }
 
-/// Display readers can show reconstruction notices. Context builders must use
-/// the reporting variant to prove that their selected prefix is complete.
+// WHY: this variant drops reconstruction notices; context builders call load_job_history_reporting
+// to prove their selected prefix is complete.
 pub async fn load_job_history(
     db: &LocalDb,
     job_id: &str,
@@ -81,11 +68,6 @@ pub async fn load_job_history(
     Ok(load_job_history_reporting(db, job_id, mode).await?.events)
 }
 
-/// Runs are ordered by their durable insertion coordinate, then each run's
-/// events by chat order. Per-session turn sequences are never a job clock.
-/// Pooled reads are short and no connection is held between pages; an
-/// unreadable page, history pack, or source row fails the entire request rather
-/// than returning the prefix read before it as the whole history.
 pub async fn load_job_history_reporting(
     db: &LocalDb,
     job_id: &str,
@@ -127,9 +109,8 @@ async fn load_job_history_paged(
             let page = reader
                 .run_events_page(&run_id, after, page_rows, EventFilter::default())
                 .await?;
-            // An unfiltered page skips only a row it could not decode into an
-            // event. That row has no identity a replacement could name or
-            // abandon, so the history around it is ambiguous, not degraded.
+            // WHY: the replacement journal names rows by id, so a row with no decodable identity
+            // cannot be named or abandoned, and the load fails rather than skipping it.
             if page.fetched != page.rows.len() {
                 return Err(DbError::Row(
                     "job history holds a source row that could not be identified".into(),
@@ -157,7 +138,6 @@ async fn load_job_history_paged(
         ));
     }
     let events = project_events(ordered, &changes, mode, &run_sequences)?;
-    // Item rows are derived views of one immutable carrier and inherit its proof.
     for event in &events {
         if reconstruction.contains_key(&event.id) {
             continue;
@@ -201,7 +181,6 @@ mod tests {
     use crate::storage::events::reconstruct_fixture::{migrated_db, seed_chain};
     use crate::turso::params;
 
-    /// One seeded event: (id, run, created_at, data, storage_mode, data_blob).
     type FixtureEvent = (
         String,
         &'static str,
@@ -211,9 +190,6 @@ mod tests {
         Option<Vec<u8>>,
     );
 
-    /// Three runs whose stored numbers disagree with creation order, one run
-    /// several pages long with `created_at` running against insertion order and
-    /// with ties, a zstd row, and a quarantined row.
     async fn paged_history_fixture() -> LocalDb {
         let db = migrated_db().await;
         seed_chain(&db, "/nonexistent/job-history", None).await;
@@ -346,9 +322,6 @@ mod tests {
             .iter()
             .all(|event| paged.source_rowids.contains_key(&event.id)));
         let ids: Vec<&str> = paged.events.iter().map(|event| event.id.as_str()).collect();
-        // Runs in creation order, not id order; within a run (created_at, rowid):
-        // the plain row was inserted second but created first, and run-c's ties
-        // keep insertion order.
         assert_eq!(
             ids,
             [
@@ -368,8 +341,6 @@ mod tests {
         );
     }
 
-    /// A read that fails partway fails the load: no caller is handed the pages
-    /// before the failure as if they were the whole history.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_read_that_fails_partway_fails_the_load_instead_of_truncating_it() {
         let db = paged_history_fixture().await;
@@ -380,8 +351,6 @@ mod tests {
             load_job_history_paged(db, "job", HistoryMode::Audit, 3, &mut || {
                 *pages += 1;
                 if *pages == 2 {
-                    // No connection is held between pages, so the schema change
-                    // lands at once and breaks every later page read.
                     cairn_platform::runtime_regions::hand_off_and_block(|| {
                         tokio::runtime::Handle::current().block_on(async {
                             db.exclusive(|conn| {
@@ -406,8 +375,6 @@ mod tests {
         );
     }
 
-    /// A source row that cannot be decoded into an event has no identity a
-    /// replacement could name, so the load fails rather than skipping it.
     #[tokio::test]
     async fn an_unidentifiable_source_row_fails_the_load() {
         let db = paged_history_fixture().await;

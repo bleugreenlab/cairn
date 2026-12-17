@@ -1,11 +1,3 @@
-//! Shared DB/git-fixture scaffolding for the archival-reconstruction tests.
-//!
-//! Promoted out of `reconstruct`'s private `#[cfg(test)] mod tests` so both the
-//! renderer-agnostic tests that stay there and the byte-exact archived-read tests
-//! relocated to the mcp read layer (`mcp::handlers::read::archived_reconstruct_tests`)
-//! seed the same runs -> jobs -> projects chain, build the same range-pack git
-//! fixture, and make the same events — from one copy that cannot drift.
-
 use std::path::PathBuf;
 
 use turso::params;
@@ -22,9 +14,6 @@ pub async fn migrated_db() -> LocalDb {
     db
 }
 
-/// Seed the runs -> jobs -> projects chain plus an `execution_history` row so
-/// `reconstruct_events` can resolve coordinates for run `run` / execution
-/// `exec`. `pack` is the range pack bytes, or `None` for an empty range.
 pub async fn seed_chain(db: &LocalDb, repo_path: &str, pack: Option<(Vec<u8>, Vec<u8>)>) {
     let repo_path = repo_path.to_string();
     db.write(move |conn| {
@@ -185,10 +174,8 @@ pub struct Fixture {
     pub idx: Vec<u8>,
 }
 
-/// origin holds `main` at the anchor; a clone makes a branch commit (tip)
-/// whose new objects live only in the range pack — so a tip read mixes
-/// pack-layer (commit/tree/modified blob) and repo-layer (unchanged blob)
-/// resolution.
+// WHY: the tip's new objects live only in the range pack, so a tip read mixes pack-layer objects
+// (commit, tree, modified blob) with repo-layer ones (unchanged blob).
 pub fn build_fixture() -> Fixture {
     let origin_dir = tempfile::tempdir().unwrap();
     let origin = origin_dir.path().to_path_buf();

@@ -20,7 +20,6 @@ async fn bare_db() -> (TempDir, LocalDb) {
     (temp, db)
 }
 
-/// `count` rows of `width`-byte text, ids `start, start + step, ...`.
 async fn fill(db: &LocalDb, table: &str, start: i64, step: i64, count: i64, width: usize) {
     let value = "x".repeat(width);
     let mut id = start;
@@ -41,7 +40,6 @@ async fn fill(db: &LocalDb, table: &str, start: i64, step: i64, count: i64, widt
     }
 }
 
-/// Exact rows and payload, by the same definition the census estimates.
 async fn exact_of(db: &LocalDb, table: &str) -> (i64, i64) {
     let payload = payload_expr(&columns(db, table).await.unwrap());
     db.query_opt(
@@ -66,8 +64,6 @@ fn strata_scale_each_window_by_its_density_and_width() {
         rows: (0..rows).map(|i| (start + i, bytes)).collect(),
         density,
     };
-    // Dense, half-full, empty, and one whose window could not measure a
-    // density, which takes the mean of the others (0.5).
     let (rows, bytes, newest) = estimate(&[
         stratum(0, Some(1.0), 10, 10),
         stratum(100, Some(0.5), 10, 30),
@@ -82,17 +78,14 @@ fn strata_scale_each_window_by_its_density_and_width() {
 #[test]
 fn an_interval_read_whole_counts_its_rows_and_a_cut_one_ends_on_its_last() {
     let rows = |ids: &[i64]| ids.iter().map(|id| (*id, 1)).collect::<Vec<_>>();
-    // Three rows in [100, 400), under the limit: the interval was read whole.
     assert_eq!(
         interval_density(100, 400, 8, &rows(&[150, 250, 350])),
         3.0 / 300.0
     );
-    // The limit cut the read at rowid 103: four rows over [100, 103].
     assert_eq!(
         interval_density(100, 400, 4, &rows(&[100, 101, 102, 103])),
         1.0
     );
-    // From a starting row, density is gaps: 3 gaps over 30 rowids.
     assert_eq!(gap_density(&rows(&[10, 20, 30, 40])), Some(0.1));
     assert_eq!(gap_density(&rows(&[10])), None);
 }
@@ -132,10 +125,7 @@ async fn a_large_table_is_estimated_from_windows_without_reading_it() {
         .await
         .unwrap();
     fill(&db, "sparse", 1, 7, 6_000, 200).await;
-    // An upserted table: a fresh rowid per update leaves a few rows spread
-    // over a huge rowid range.
     fill(&db, "scattered", 1, 25_000, 3_000, 200).await;
-    // A journal whose oldest two thirds an evictor deleted.
     fill(&db, "evicted", 1, 1, 6_000, 200).await;
     db.execute("DELETE FROM evicted WHERE id <= 4000", ())
         .await
@@ -157,7 +147,6 @@ async fn a_large_table_is_estimated_from_windows_without_reading_it() {
             measured.bytes
         );
         assert!(
-            // The survey's window, the newest row, one window per stratum.
             measured.sampled_rows as usize <= (STRATA as usize + 1) * MAX_WINDOW_ROWS + 1,
             "{table}: the sample is bounded whatever the table's size, sampled {}",
             measured.sampled_rows
@@ -180,9 +169,6 @@ async fn wide_rows_get_short_windows() {
     let mut clock = Clock::new();
     let measured = measure_table(&db, "wide", 3, &mut clock).await.unwrap();
     assert!(!measured.exact);
-    // A row wider than a window is read alone, and the table's byte budget
-    // buys the minimum strata: one row to learn the width, the newest row,
-    // and a one-row window per stratum.
     assert_eq!(
         (measured.sampled_rows, measured.strata),
         (2 + MIN_STRATA as u32, MIN_STRATA as u32)
@@ -192,10 +178,6 @@ async fn wide_rows_get_short_windows() {
     assert!(within(measured.bytes, bytes, 0.02));
 }
 
-/// The oldest rows of a table can be far narrower than its newest. Windows
-/// are sized by the mean width of every row read so far, so the first window
-/// to meet the wide rows can read a run of them, and every window after it is
-/// shorter.
 #[tokio::test]
 async fn windows_after_a_run_of_wide_rows_are_shorter() {
     let (_temp, db) = bare_db().await;
@@ -207,8 +189,6 @@ async fn windows_after_a_run_of_wide_rows_are_shorter() {
     let mut clock = Clock::new();
     let measured = measure_table(&db, "widening", 9, &mut clock).await.unwrap();
     assert!(!measured.exact);
-    // 64 narrow rows from the start and the newest row, then windows that
-    // would each read 64 rows had none of them shrunk.
     let full = 64 + 1 + 64 * measured.strata;
     assert!(
         measured.sampled_rows < full,
@@ -223,9 +203,6 @@ async fn windows_after_a_run_of_wide_rows_are_shorter() {
     );
 }
 
-/// One huge newest row among narrow ones is one row of the sample, not its
-/// width: on 11-13 a 780 KB newest row cut `execution_queue`'s sample to the
-/// minimum strata of one row each.
 #[tokio::test]
 async fn one_huge_newest_row_does_not_cut_the_sample_to_a_row_per_stratum() {
     let (_temp, db) = bare_db().await;
@@ -260,9 +237,6 @@ fn sampled(rows: i64, bytes: i64, low: i64, high: i64, sampled: u32) -> TableCen
     }
 }
 
-/// A sampled table's density and row width are each the median of the last
-/// days' samples, applied to today's span. One stray day does not move the
-/// figure; it is marked shifting instead. An exact table carries nothing.
 #[test]
 fn sampled_estimates_settle_on_the_median_of_the_last_days() {
     let mut first = sampled(500, 50_000, 1, 1_000, 40);
@@ -274,16 +248,12 @@ fn sampled_estimates_settle_on_the_median_of_the_last_days() {
         (Confidence::Provisional, 1)
     );
 
-    // The next day the span moved up by 1,000 rowids (an eviction) and the
-    // windows read denser, wider rows: the median of two days is their mean.
     let mut second = sampled(1_000, 300_000, 1_001, 2_000, 40);
     settle(&mut second, &[&first]);
     assert_eq!(second.rows, 750);
     assert_eq!(second.bytes, 750 * 200);
     assert_eq!(second.day_rows, Some(1_000));
 
-    // Five ordinary days, then one whose windows read rows ten times wider:
-    // the median holds, and the figure says it may be shifting.
     let ordinary: Vec<TableCensus> = (0..5)
         .map(|_| {
             let mut day = sampled(500, 50_000, 1_001, 2_000, 40);
@@ -312,9 +282,6 @@ fn sampled_estimates_settle_on_the_median_of_the_last_days() {
     );
 }
 
-/// Two consecutive censuses of the same data, each landing its windows
-/// elsewhere, agree on the payload total within 15%: the second settles on
-/// the median of both days rather than restarting from its own windows.
 #[tokio::test]
 async fn two_consecutive_censuses_of_the_same_data_agree_within_15_percent() {
     let (temp, db) = bare_db().await;
@@ -325,8 +292,6 @@ async fn two_consecutive_censuses_of_the_same_data_agree_within_15_percent() {
     )
     .await
     .unwrap();
-    // Runs of narrow rows broken by runs of wide ones, the shape that made a
-    // day's windows land high or low.
     let mut id = 1;
     for run in 0..24 {
         let width = if run % 4 == 3 { 6_000 } else { 300 };
@@ -398,7 +363,6 @@ async fn a_declared_rowid_column_leaves_the_table_unsized() {
     assert!(measured.rowid_hidden);
 }
 
-/// `(addr, opcode, p2)` of each instruction in `sql`'s compiled program.
 async fn program(db: &LocalDb, sql: &str) -> Vec<(i64, String, i64)> {
     db.query_all(format!("EXPLAIN {sql}"), (), |row| {
         Ok((row.i64(0)?, row.text(1)?, row.i64(3)?))
@@ -407,8 +371,6 @@ async fn program(db: &LocalDb, sql: &str) -> Vec<(i64, String, i64)> {
     .unwrap()
 }
 
-/// Whether a program loops over rows with no early exit: a `Next`/`Prev`
-/// back-edge whose body has no `Goto` past it.
 fn iterates_rows(program: &[(i64, String, i64)]) -> bool {
     program.iter().any(|(edge, op, start)| {
         (op == "Next" || op == "Prev")
@@ -425,8 +387,6 @@ async fn query_plan(db: &LocalDb, sql: &str) -> String {
         .join("\n")
 }
 
-/// The bounds are seeks to either end of the table, and a window is a seek to
-/// its first rowid: no census statement walks a table.
 #[tokio::test]
 async fn bounds_and_windows_seek_rather_than_scan() {
     let (_temp, db) = bare_db().await;
@@ -449,9 +409,6 @@ async fn bounds_and_windows_seek_rather_than_scan() {
     );
 }
 
-/// The calibration pages a run's events through the unique `(run_id,
-/// sequence)` index: a two-column seek, so a page never walks the run's
-/// earlier rows.
 #[tokio::test]
 async fn history_event_pages_seek_the_run_sequence_index() {
     let (_temp, db) = private_db().await;
@@ -471,9 +428,6 @@ async fn seed_project(db: &LocalDb) {
     .unwrap();
 }
 
-/// An issue created at `created`, resolved at `completed`, with one job, one
-/// run, one session and `events` events of `event_bytes` text each, plus one
-/// tool invocation.
 async fn seed_issue(
     db: &LocalDb,
     n: i64,
@@ -493,7 +447,8 @@ async fn seed_issue(
     ))
     .await
     .unwrap();
-    // Valid JSON: the home-prose index evaluates `json_type(data)` on insert.
+    // WHY: the home-prose index evaluates json_type(data) on insert, so fixture rows must be valid
+    // JSON.
     let data = format!(r#"{{"content":"{}"}}"#, "d".repeat(event_bytes));
     for sequence in 0..events {
         db.execute(
@@ -511,8 +466,6 @@ async fn seed_issue(
     }
 }
 
-/// Deleted issues leave rowid gaps; the search for the lookback's first issue
-/// must still end, on the first issue created at or after the cutoff.
 #[tokio::test]
 async fn the_lookback_search_ends_across_rowid_gaps() {
     let (_temp, db) = private_db().await;
@@ -577,23 +530,18 @@ fn census_at(taken_at: i64, tables: Vec<TableCensus>) -> CensusReport {
     }
 }
 
-/// A growing table projects forward at its row trend times its row size; an
-/// evicted journal inserts as fast but keeps a flat trend, so it projects
-/// flat.
 #[test]
 fn the_projection_follows_kept_rows_not_inserted_ones() {
     let census = |day: i64| {
         census_at(
             NOW + day * DAY_S,
             vec![
-                // 1,000 rows a day kept, 100 B each.
                 table(
                     "events",
                     10_000 + day * 1_000,
                     (10_000 + day * 1_000) * 100,
                     10_000 + day * 1_000,
                 ),
-                // 50,000 rows a day inserted and evicted.
                 table("effect_outbox", 50_000, 5_000_000, 50_000 + day * 50_000),
             ],
         )
@@ -623,14 +571,11 @@ fn the_projection_follows_kept_rows_not_inserted_ones() {
         .unwrap();
     assert_eq!(outbox.bytes_per_day, 0.0);
     assert_eq!(outbox.projected_bytes, 5_000_000);
-    // Packed history is archived by the evictor, so `events` grows under
-    // `evict` beside the static outbox.
     assert_eq!(
         projection.by_rule["evict"].bytes_per_day,
         events.bytes_per_day
     );
     assert!(!projection.by_rule.contains_key("tiered"));
-    // 100 KB a day against two billion tokens a day.
     assert!((projection.mb_per_billion_tokens.unwrap() - 0.05).abs() < 1e-9);
 }
 
@@ -651,8 +596,6 @@ async fn a_census_that_runs_out_of_time_names_what_it_did_not_reach() {
     assert_eq!(report.payload_bytes, 0);
 }
 
-/// The rules that delete rows group their tables' backlog over budget and the
-/// rowids they vacated; a kept table's rule is not among them.
 #[test]
 fn deleting_rules_report_their_backlog_and_their_deletions() {
     let mut chunks = table(
@@ -674,8 +617,6 @@ fn deleting_rules_report_their_backlog_and_their_deletions() {
     assert_eq!(rule.vacated_per_day, Some(10.0));
 }
 
-/// The census records the file's exact used and free bytes, and the budget
-/// the runner holds them to.
 #[tokio::test]
 async fn the_census_measures_used_pages_exactly() {
     let (temp, db) = bare_db().await;
@@ -736,7 +677,6 @@ fn a_clone_tool_refuses_a_live_directory_and_its_archive() {
     assert!(!refused(cairn.join("scratch/node/cairn.db")), "scratch");
     assert!(!refused(elsewhere.join("cairn.db")), "another volume");
 
-    // A sealed process's HOME has moved; its ceilings still name the live home.
     let ceilings = std::env::join_paths([&cairn]).unwrap();
     let sealed = live_directories(Some(moved), None, Some(ceilings)).unwrap();
     assert!(live_directory_refusal(&cairn.join("cairn.db"), &sealed).is_err());
@@ -750,13 +690,6 @@ fn a_clone_tool_refuses_a_live_directory_and_its_archive() {
     );
 }
 
-/// The table that went unmeasured for a week (cairn/7252): small rows for two
-/// thirds of its rowids, then rows thirty times wider with a few of 700 KB,
-/// the newest among them, after days of censuses that saw only the small
-/// rows. One huge newest row used to cut the sample to a row per stratum.
-/// The day the rows grow, today's own sample sees it and the settled figure
-/// is marked shifting; once the grown days are the median's majority, the
-/// settled figure follows.
 #[tokio::test]
 async fn a_table_whose_rows_grew_is_flagged_the_day_they_grow_and_settles_on_them() {
     let (temp, db) = bare_db().await;
@@ -834,9 +767,6 @@ async fn fold(db: &LocalDb) {
     assert!(report.succeeded(), "{report}");
 }
 
-/// The alarm that does not depend on the sampler: a file whose pages are
-/// mostly payload no table accounts for. A declared `rowid` column leaves a
-/// table unsized, so its overflow pages are exactly such payload.
 #[tokio::test]
 async fn a_file_mostly_of_unmeasured_payload_is_flagged() {
     let (temp, db) = bare_db().await;

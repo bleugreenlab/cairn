@@ -1,11 +1,6 @@
-//! The receipt owns the binding; an assistant event projects it onto the exact
-//! provider invocation. Either the receipt or the event can arrive first.
-
 use crate::storage::{DbResult, RowExt, TrackedConnection};
 use serde_json::Value;
 
-/// Return a replacement event body only if a run tool in this assistant event
-/// has a corresponding durable binding in the same run and turn.
 pub async fn project(
     conn: &TrackedConnection,
     run_id: &str,

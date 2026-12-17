@@ -49,7 +49,6 @@ async fn count(db: &LocalDb, table: &str) -> i64 {
     .unwrap()
 }
 
-/// Every edge names a payload that exists, and every pin its payload.
 async fn assert_no_dangling(db: &LocalDb) {
     let dangling = db
         .query_one(
@@ -150,12 +149,6 @@ async fn a_payload_whose_bytes_changed_is_refused() {
     ));
 }
 
-/// An attachment to a payload that already exists, racing the release that
-/// collects that payload, never leaves an edge naming a deleted payload.
-///
-/// Without the pin each transaction writes a different row (the attachment
-/// its new edge, the release the old edge and the payload), so under
-/// `BEGIN CONCURRENT` both commit; the pin is the row they share.
 #[test]
 fn an_attachment_racing_a_collection_never_dangles() {
     let runtime = race_runtime();
@@ -222,7 +215,6 @@ async fn the_sweeps_reclaim_only_what_no_live_owner_holds() {
     ] {
         attach_in(&db, kind, owner, 0, &dead).await;
     }
-    // A payload whose only owner was released while another release kept it.
     attach_in(&db, OwnerKind::Request, "gone", 0, &orphan).await;
     db.execute(
         "DELETE FROM check_transport_owners WHERE owner_id = 'gone'",
@@ -287,9 +279,6 @@ async fn a_payload_larger_than_a_sweep_page_still_goes() {
     assert_eq!(count(&db, "check_transport_payloads").await, 0);
 }
 
-/// Releasing stale edges frees their payloads in the same write, so that
-/// walk is bounded by payload bytes too: distinct oversized payloads go one a
-/// page, and the cursor carries the walk to the end.
 #[tokio::test]
 async fn the_stale_edge_sweep_frees_at_most_a_page_of_payload_bytes() {
     let db = migrated_test_db("transport-stale-bytes.db").await;
@@ -316,8 +305,6 @@ async fn the_stale_edge_sweep_frees_at_most_a_page_of_payload_bytes() {
     assert!(pages.iter().all(|rows| *rows <= 1), "{pages:?}");
     assert_eq!(count(&db, "check_transport_payloads").await, 0);
 }
-
-// --- plan pins: every statement here seeks, and none sorts. ---
 
 async fn query_plan(db: &LocalDb, sql: &str, binds: usize) -> Vec<String> {
     let sql = format!("EXPLAIN QUERY PLAN {sql}");

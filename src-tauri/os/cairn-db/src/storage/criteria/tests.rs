@@ -93,7 +93,6 @@ async fn a_window_counts_evidence_failures_and_generations_and_skips_running() {
     let db = seeded("criteria-window.db").await;
     reading(&db, "ok", NOW, Some(4.0), None, 1, None).await;
     reading(&db, "ok", NOW + 1, Some(2.0), Some(3), 1, None).await;
-    // n = 0 is measured and empty: never evidence.
     reading(&db, "ok", NOW + 2, Some(100.0), Some(0), 1, None).await;
     reading(&db, "failed", NOW + 3, None, None, 2, None).await;
     db.execute(
@@ -103,7 +102,6 @@ async fn a_window_counts_evidence_failures_and_generations_and_skips_running() {
     )
     .await
     .unwrap();
-    // Outside the window on either side.
     reading(&db, "ok", NOW - 1, Some(50.0), None, 1, None).await;
     reading(&db, "ok", NOW + 10, Some(50.0), None, 1, None).await;
 
@@ -119,7 +117,6 @@ async fn a_window_counts_evidence_failures_and_generations_and_skips_running() {
         (Some(1), Some(2))
     );
 
-    // min_n raises the floor: the n = 3 reading no longer counts.
     let floored = write(&db, |conn| {
         Box::pin(window_conn(conn, 7, NOW, NOW + 10, Some(5)))
     })
@@ -188,7 +185,6 @@ async fn a_criterion_moves_once_and_keeps_what_was_first_filed() {
     );
     assert!(after.moved_since_filing());
 
-    // Only one live criterion per metric on an issue.
     let duplicate = db
         .write(|conn| Box::pin(async move { insert_conn(conn, &new_criterion(), NOW).await }))
         .await;
@@ -227,7 +223,6 @@ async fn a_criterion_moves_once_and_keeps_what_was_first_filed() {
         .await,
         "a criterion froze twice"
     );
-    // Frozen, it is no longer editable or withdrawable.
     assert!(
         !write(&db, move |conn| Box::pin(async move {
             withdraw_conn(conn, id, "late", NOW + 6).await
@@ -384,8 +379,8 @@ fn select(filter: &str) -> String {
     format!("SELECT {CRITERION_COLUMNS} FROM issue_criteria {filter}")
 }
 
-/// The criteria table is narrow, so the wide-row audit cannot see a scan of
-/// it: each statement pins its index here.
+// WHY: the criteria table is narrow, so the wide-row audit cannot see a scan of it; each statement
+// pins its index here.
 #[tokio::test]
 async fn every_criterion_statement_seeks_its_index() {
     let db = seeded("criteria-plans.db").await;
@@ -418,9 +413,6 @@ async fn every_criterion_statement_seeks_its_index() {
     .await;
 }
 
-/// Witnesses that the assertions above can fail: without its index each of
-/// the scheduler's due selection and a reading's capture lookup scans the
-/// table, and the issue read loses its order.
 #[tokio::test]
 async fn the_criterion_statements_scan_without_their_indexes() {
     let db = seeded("criteria-plans-dropped.db").await;
