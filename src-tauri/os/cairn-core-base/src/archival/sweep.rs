@@ -1,48 +1,3 @@
-//! The recurring archival sweep: catch-up for executions teardown did not fully
-//! archive.
-//!
-//! Teardown archives an issue's executions when it resolves. The sweep covers
-//! everything else that is already immutable and still `full`: events recorded
-//! after teardown ran, executions whose teardown archival failed, and history
-//! from before the writer was restored. A candidate is an execution whose issue
-//! is resolved (`merged` or `closed`) and was resolved more than
-//! [`RESOLUTION_GRACE_SECS`] ago, so a sweep never races teardown or a late
-//! event. Each one is archived with [`archive_execution`] and no range: the
-//! branch is usually gone, so only the zstd and blobbed paths apply, and no
-//! `execution_history` is written.
-//!
-//! ## Finding candidates
-//!
-//! `events` has no index on `storage_mode`, and most of its bytes belong to
-//! terminal issues. Candidates are therefore found through `issues`, `jobs`,
-//! `runs`, and `idx_events_run_id`, never by scanning `events`, and a pass only
-//! considers issues resolved since the last fully successful pass (the
-//! watermark, persisted in `archival_progress` so a restart does not rescan).
-//! The first pass on a database scans every resolved issue once; later passes,
-//! in this process or the next, see only new resolutions. A reopened issue
-//! clears `completed_at` and stamps a new one when it resolves again, so it
-//! re-enters the window. A pass with any failure leaves the watermark in place
-//! so the next pass retries. Within a pass, candidates are paged by
-//! `(completed_at, execution_id)` so no page rescans an earlier one.
-//!
-//! The sweep only visits the private database. Team replicas are archived by
-//! teardown alone.
-//!
-//! ## File-size reclamation is offline
-//!
-//! Compressing events only moves pages onto the freelist; the database file does
-//! not shrink until it is rewritten. In-place reclamation is not available in
-//! this embedded Turso build: in-place `VACUUM` is not safe under MVCC, and
-//! `auto_vacuum=INCREMENTAL` is unreachable through the SDK builder.
-//!
-//! Because freed pages are reused, the file plateaus at its high-water mark
-//! rather than growing unbounded, so reclamation is an occasional offline swap
-//! rather than in-app machinery: a compacted copy written table by table in
-//! bounded memory (`cairn-db` `storage::reclaim`), verified against the
-//! original, then swapped in for the whole three-file set behind a retained
-//! backup. See docs/database.md. The `archival_backfill_state` table (migration
-//! 0055) is no longer read: the sweep needs no completion marker.
-
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
 
@@ -51,17 +6,12 @@ use super::rewrite::{archive_execution, ArchiveSummary, ArchiveTarget};
 use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// How long after an issue resolves before the sweep may archive it.
 pub const RESOLUTION_GRACE_SECS: i64 = 60 * 60;
 
-/// How often the orchestrator runs a sweep pass.
 pub const SWEEP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(6 * 60 * 60);
 
-/// Candidate executions fetched per page.
 const PAGE_SIZE: i64 = 50;
 
-/// One lock per database (keyed by [`LocalDb::instance`]) serializing its
-/// passes, so two never read and advance the same persisted watermark at once.
 static PASS_LOCKS: LazyLock<std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
@@ -74,23 +24,17 @@ fn pass_lock(db: &LocalDb) -> Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Aggregate outcome of one sweep pass.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct SweepSummary {
-    /// Executions archived (including ones that turned out to have nothing
-    /// left to rewrite).
     pub executions: usize,
-    /// Executions whose archival failed; their rows stay `full` for a retry.
     pub failed: usize,
     pub archive: ArchiveSummary,
 }
 
-/// Run one sweep pass over `db` at the current time.
 pub async fn run_archival_sweep(db: &LocalDb) -> Result<SweepSummary, String> {
     run_archival_sweep_at(db, chrono::Utc::now().timestamp(), RESOLUTION_GRACE_SECS).await
 }
 
-/// One sweep pass at an explicit clock and grace period.
 pub(crate) async fn run_archival_sweep_at(
     db: &LocalDb,
     now: i64,
@@ -119,7 +63,6 @@ pub(crate) async fn run_archival_sweep_at(
     Ok(summary)
 }
 
-/// Archive every candidate resolved in `[since, cutoff)`.
 async fn sweep(db: &LocalDb, since: i64, cutoff: i64) -> Result<SweepSummary, String> {
     let mut summary = SweepSummary::default();
     let mut after: Option<(i64, String)> = None;
@@ -152,7 +95,8 @@ async fn sweep(db: &LocalDb, since: i64, cutoff: i64) -> Result<SweepSummary, St
     Ok(summary)
 }
 
-/// The next page of `(completed_at, execution_id)` candidates after `after`.
+// WHY: `events` has no index on `storage_mode`, so candidates are found
+// through issues, jobs, runs and `idx_events_run_id`, never by scanning `events`.
 async fn load_candidates(
     db: &LocalDb,
     since: i64,
@@ -208,7 +152,6 @@ mod tests {
         .unwrap();
     }
 
-    /// One issue with one execution, job, run, and two full events.
     async fn seed_issue(db: &LocalDb, n: i64, status: &str, completed_at: Option<i64>) {
         let script = format!(
             "INSERT INTO issues(id, project_id, number, title, status, completed_at, created_at, updated_at)
@@ -270,8 +213,8 @@ mod tests {
         seed_project(&db).await;
         seed_issue(&db, 1, "merged", Some(1_000)).await;
         seed_issue(&db, 2, "closed", Some(2_000)).await;
-        seed_issue(&db, 3, "merged", Some(NOW - 60)).await; // inside the grace period
-        seed_issue(&db, 4, "active", None).await; // open, or reopened (completed_at cleared)
+        seed_issue(&db, 3, "merged", Some(NOW - 60)).await;
+        seed_issue(&db, 4, "active", None).await;
 
         let summary = run_archival_sweep_at(&db, NOW, GRACE).await.unwrap();
         assert_eq!(summary.executions, 2);
@@ -312,8 +255,6 @@ mod tests {
         let again = run_archival_sweep_at(&db, NOW, GRACE).await.unwrap();
         assert_eq!(again, SweepSummary::default(), "a second pass is a no-op");
 
-        // An issue resolved after the last cutoff is picked up once it ages past
-        // the grace period.
         seed_issue(&db, 2, "closed", Some(NOW - 60)).await;
         let later = run_archival_sweep_at(&db, NOW + GRACE, GRACE)
             .await
@@ -326,8 +267,6 @@ mod tests {
         progress::load(db, progress::SWEEP).await.unwrap().watermark
     }
 
-    /// The watermark is persisted: a fresh handle on the same file (a
-    /// restart) does not rescan what the last process already swept.
     #[tokio::test]
     async fn the_watermark_survives_reopening_the_database() {
         let dir = tempfile::tempdir().unwrap();
@@ -339,7 +278,6 @@ mod tests {
             let first = run_archival_sweep_at(&db, NOW, GRACE).await.unwrap();
             assert_eq!(first.executions, 1);
             assert_eq!(saved_watermark(&db).await, Some(NOW - GRACE));
-            // Put a full row back on the swept execution: a rescan would find it.
             insert_event(&db, "late1", "r1", 3, &user_text("late")).await;
         }
         let db = LocalDb::open_migrated_for_test(&path).await.unwrap();
@@ -354,7 +292,6 @@ mod tests {
         seed_project(&db).await;
         let total = PAGE_SIZE + 5;
         for n in 1..=total {
-            // Shared resolution instants exercise the execution-id tie-break.
             seed_issue(&db, n, "merged", Some(1_000 + n % 3)).await;
         }
         let summary = run_archival_sweep_at(&db, NOW, GRACE).await.unwrap();
@@ -362,8 +299,6 @@ mod tests {
         assert_eq!(summary.archive.zstd as i64, total * 2);
     }
 
-    /// A teardown and a sweep racing on one execution archive each row exactly
-    /// once, and every row still round-trips.
     #[tokio::test]
     async fn concurrent_passes_never_double_archive() {
         let db = migrated_test_db("archival-sweep-race.db").await;

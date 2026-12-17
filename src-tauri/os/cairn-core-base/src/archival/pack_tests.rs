@@ -12,7 +12,6 @@ use crate::storage::{migrated_test_db, query_plan, MigrationRunner, TURSO_MIGRAT
 
 const DAY: i64 = 86_400;
 const NOW: i64 = 1_000 * DAY;
-/// Resolved well past the 30-day window.
 const OLD: i64 = NOW - 40 * DAY;
 
 fn policy() -> PackPolicy {
@@ -22,8 +21,6 @@ fn policy() -> PackPolicy {
     }
 }
 
-/// Production's budget without the free-space floor, which a test host's
-/// volume may or may not clear.
 fn budget() -> PackBudget {
     PackBudget {
         floor_free_bytes: 0,
@@ -42,8 +39,6 @@ async fn seed_project(db: &LocalDb) {
     .unwrap();
 }
 
-/// Issue `i{n}` with execution `x{n}`: one job, one run, two events, one tool
-/// invocation.
 async fn seed_execution(
     db: &LocalDb,
     n: i64,
@@ -121,8 +116,6 @@ fn skipped(report: &PackReport) -> Vec<(&str, &str)> {
         .collect()
 }
 
-/// A migrated database with `store` as its archive, for stores a test file
-/// archive cannot stand in for.
 async fn db_with_store(name: &str, store: Arc<dyn ContentStore>) -> LocalDb {
     let path = tempfile::tempdir().unwrap().keep().join(name);
     let db = LocalDb::open_unsynced_for_test(&path).await.unwrap();
@@ -161,7 +154,6 @@ async fn a_pass_packs_every_execution_past_the_window_and_deletes_nothing() {
     assert_eq!(report.remaining, Some(0));
     assert_eq!(catalogued(&db).await, ["x1", "x2", "x3"]);
 
-    // Nothing is deleted and nothing is evicted, so every reader stays hot.
     assert_eq!(count(&db, "SELECT COUNT(*) FROM events").await, events);
     assert_eq!(
         count(&db, "SELECT COUNT(*) FROM tool_invocations").await,
@@ -193,10 +185,8 @@ async fn a_pass_packs_every_execution_past_the_window_and_deletes_nothing() {
         assert_eq!(pack.run_events(&format!("r{n}")).unwrap().len(), 2);
     }
 
-    // The walk finished, so the cursor is cleared for the next one.
     let saved = progress::load(&db, progress::PACK).await.unwrap();
     assert_eq!(saved, Progress::default());
-    // And a second pass has nothing left to do.
     let again = run_pack_pass_at(&db, NOW, policy(), budget()).await;
     assert_eq!((again.packed, again.pages), (0, 0), "{again}");
 }
@@ -240,9 +230,6 @@ async fn an_issue_resolved_again_is_packed_again() {
     assert_eq!(entry.resolved_at, OLD + DAY);
 }
 
-/// A pack written before reconstruction outcomes were recorded is re-packed by
-/// the next pass, once: the re-pack records them, and the pass after it has
-/// nothing to do.
 #[tokio::test]
 async fn a_pack_from_before_disclosure_is_packed_again_once() {
     let db = migrated_test_db("pack-pass-undisclosed.db").await;
@@ -283,13 +270,11 @@ async fn a_pack_from_before_disclosure_is_packed_again_once() {
     assert_eq!(report.packed, 0, "{report}");
 }
 
-/// A degraded event is counted where the pass reports, and in the catalog.
 #[tokio::test]
 async fn a_pass_counts_what_reconstruction_could_not_resolve() {
     let db = migrated_test_db("pack-pass-degraded.db").await;
     seed_project(&db).await;
     seed_execution(&db, 1, "merged", Some(OLD), "exited").await;
-    // A system prompt whose content-addressed segment no store holds.
     db.execute(
         "INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at,
                             storage_mode)
@@ -318,8 +303,6 @@ async fn a_pass_interrupted_after_its_put_converges() {
     let db = migrated_test_db("pack-pass-resume.db").await;
     seed_project(&db).await;
     seed_execution(&db, 1, "merged", Some(OLD), "exited").await;
-    // A crash between the put and the catalog commit: the object is stored and
-    // nothing names it.
     let built = pack_execution(&db, "x1").await.unwrap();
     let store = db.content_store().unwrap().clone();
     store.put(&built.content_hash, &built.bytes).await.unwrap();
@@ -334,7 +317,6 @@ async fn a_pass_interrupted_after_its_put_converges() {
     );
 }
 
-/// Hands back every object with its last byte flipped.
 struct CorruptingStore(InMemoryContentStore);
 
 #[async_trait]
@@ -432,8 +414,6 @@ async fn an_unmounted_archive_is_offline_not_under_its_floor() {
         .local_root()
         .unwrap()
         .to_path_buf();
-    // The volume goes away: the root no longer exists, but its parent does,
-    // and the parent's volume is the one the ancestor rule would measure.
     std::fs::rename(&root, root.with_extension("unmounted")).unwrap();
     let floor = PackBudget {
         floor_free_bytes: u64::MAX,
@@ -449,10 +429,8 @@ async fn an_unmounted_archive_is_offline_not_under_its_floor() {
 fn the_floor_is_the_larger_of_its_share_and_its_minimum() {
     let budget = PackBudget::PRODUCTION;
     let gib = 1024 * 1024 * 1024;
-    // Four packs' worth on a small volume; 1% once that is larger.
     assert_eq!(budget.floor_for(100 * gib), 4 * PACK_MAX_BYTES);
     assert_eq!(budget.floor_for(2048 * gib), 2048 * gib / 100);
-    // The production host's 1.86 TB disk keeps about 18.6 GiB.
     let host = 1_995_000_000_000u64;
     assert_eq!(budget.floor_for(host), host / 100);
     assert!(budget.floor_for(host) < 20 * gib);
@@ -495,8 +473,6 @@ async fn an_oversized_execution_is_skipped_by_name_and_not_reread() {
     assert_eq!(report.skipped[0].scope_id, "x1");
     assert!(catalogued(&db).await.is_empty());
 
-    // The skip stands for this resolution: the next pass names it again
-    // without reading a page of it.
     let again = run_pack_pass_at(&db, NOW, policy(), tiny).await;
     assert_eq!(again.skipped, report.skipped);
     assert_eq!(again.pages, 0, "{again}");
@@ -544,8 +520,6 @@ async fn the_cursor_resumes_mid_walk() {
     for n in 1..=3 {
         seed_execution(&db, n, "merged", Some(OLD + n), "exited").await;
     }
-    // As if a previous pass stopped after x2: x1 was skipped then, so it waits
-    // for the walk to come round again.
     save_cursor(
         &db,
         Some(&Candidate {
@@ -566,7 +540,6 @@ async fn the_cursor_resumes_mid_walk() {
 
 #[test]
 fn no_statement_of_the_pass_deletes() {
-    // The pass writes catalog rows and its cursor and nothing else.
     let source = concat!(include_str!("pack.rs"), include_str!("pack_threads.rs"));
     for forbidden in ["DELETE", "evicted_at =", "UPDATE events"] {
         assert!(

@@ -1,14 +1,5 @@
 use super::*;
 
-// ---------------------------------------------------------------------------
-// Event-shape helpers. The stored `data` is a serialized `TranscriptEvent`
-// (camelCase): tool calls carry `toolUses: [{id, name, input}]` on the assistant
-// event; the paired `tool_result` carries `toolUseId` + `toolResult` but no
-// `toolInput`, so reads are paired back to their call to recover `paths`.
-// ---------------------------------------------------------------------------
-
-/// Map every tool-call id to its `(name, input)` from the assistant events, so a
-/// `tool_result` can recover the tool name and (for reads) the requested paths.
 pub(super) fn build_tool_map(events: &[Event]) -> HashMap<String, (String, Value)> {
     let mut map = HashMap::new();
     for event in events {
@@ -33,22 +24,10 @@ pub(super) fn build_tool_map(events: &[Event]) -> HashMap<String, (String, Value
     map
 }
 
-/// Normalize a recorded tool name to the bare MCP tool name the classifier
-/// dispatches on (`read`, `write`, `run`). Both backends record MCP calls
-/// server-prefixed and identically shaped: the Claude CLI emits `mcp__cairn__read`
-/// and Codex builds `format!("mcp__{server}__{tool}")` over `[mcp_servers.cairn]`
-/// (backends/codex/runtime.rs), so a real session's `toolUses[].name` is
-/// `mcp__cairn__write`, never the bare `write`.
-/// Strip the `mcp__<server>` prefix and return the trailing tool segment,
-/// tolerating either a `__` or `.` delimiter before the tool name; a non-MCP
-/// name passes through unchanged.
 pub(super) fn normalize_tool_name(name: &str) -> &str {
     let Some(rest) = name.strip_prefix("mcp__") else {
         return name;
     };
-    // `rest` is `<server>__<tool>`; the tool is the final `__`-delimited segment.
-    // Peel a trailing `.`-delimited tail too, so a dot-joined server/tool pairing
-    // still resolves to the bare tool name.
     let after_underscores = rest.rsplit("__").next().unwrap_or(rest);
     after_underscores
         .rsplit('.')
@@ -73,8 +52,6 @@ pub(super) fn tool_result_text(data: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Read targets from a read tool call's input (`{ "paths": [...] }`). `None` if
-/// any element is not a string — such a read cannot be git-addressed.
 pub(super) fn read_paths(input: &Value) -> Option<Vec<String>> {
     input
         .get("paths")?
@@ -84,19 +61,13 @@ pub(super) fn read_paths(input: &Value) -> Option<Vec<String>> {
         .collect()
 }
 
-/// What a committed write's change report says: the commit, and the indices of
-/// the batch's changes that applied (a non-atomic batch can commit some and
-/// fail others).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ChangeReport {
     pub(super) sha: String,
     pub(super) applied: HashSet<usize>,
 }
 
-/// Parse a write's change report. `None` when nothing committed.
 pub(super) fn parse_change_report(tool_result: &str) -> Option<ChangeReport> {
-    // The report is the result's leading JSON value; project-check verdicts are
-    // appended after it as plain text, so the whole result is not JSON.
     let value: Value = serde_json::Deserializer::from_str(tool_result)
         .into_iter::<Value>()
         .next()?
@@ -118,9 +89,6 @@ pub(super) fn parse_change_report(tool_result: &str) -> Option<ChangeReport> {
 
 pub(super) use crate::git::commit_report::run_commit_sha;
 
-/// The gitcoord-read stub: drop the heavy rendered `toolResult`, pin
-/// `toolInput.paths` (the contract reconstruction dispatches on). Other fields
-/// (eventType, toolUseId) are preserved for a list-row label.
 pub(super) fn read_stub(data: &str, paths: &[String]) -> String {
     let mut map = serde_json::from_str::<Value>(data)
         .ok()
@@ -128,23 +96,14 @@ pub(super) fn read_stub(data: &str, paths: &[String]) -> String {
         .unwrap_or_default();
     map.insert("toolInput".to_string(), json!({ "paths": paths }));
     map.insert("toolResult".to_string(), Value::Null);
-    // Claude records the rendered read a SECOND time under `raw.tool_use_result`
-    // (content blocks whose `text` duplicates `toolResult` byte for byte). Nulling
-    // `toolResult` alone would leave the whole read in the stub, so drop the
-    // duplicate too. Nothing reads `tool_use_result`, so reconstruction does not
-    // re-inject it. Codex never duplicates here: its reader keeps `raw` only for
-    // non-text MCP content, which a read never produces.
+    // WHY: Claude also records the rendered read under `raw.tool_use_result`;
+    // drop it with `toolResult` or the read survives in the stub.
     if let Some(Value::Object(raw)) = map.get_mut("raw") {
         raw.remove("tool_use_result");
     }
     Value::Object(map).to_string()
 }
 
-/// The hybrid-read stub: like [`read_stub`] plus the `hybrid_read` marker and
-/// the indices of the git-addressed file sections.
-/// [`crate::storage::events::encoding::decode`] discriminates on columns
-/// (`content_render_sha` presence), not this marker; the marker is for list-row
-/// labels and debugging.
 pub(super) fn hybrid_stub(data: &str, paths: &[String], indices: &[usize]) -> String {
     let mut map = serde_json::from_str::<Value>(data)
         .ok()
@@ -152,6 +111,8 @@ pub(super) fn hybrid_stub(data: &str, paths: &[String], indices: &[usize]) -> St
         .unwrap_or_default();
     map.insert("toolInput".to_string(), json!({ "paths": paths }));
     map.insert("toolResult".to_string(), Value::Null);
+    // WHY: Decode keys on `content_render_sha`, not this marker, which only
+    // labels rows.
     map.insert("archived".to_string(), json!("hybrid_read"));
     map.insert("sections".to_string(), json!(indices));
     if let Some(Value::Object(raw)) = map.get_mut("raw") {
@@ -160,8 +121,6 @@ pub(super) fn hybrid_stub(data: &str, paths: &[String], indices: &[usize]) -> St
     Value::Object(map).to_string()
 }
 
-/// The zstd stub: just enough to render a list-row label. The full original
-/// `data` lives compressed in `data_blob` and is restored on read.
 pub(super) fn zstd_stub(event: &Event, tool_name: Option<&str>) -> String {
     let mut map = serde_json::Map::new();
     map.insert("eventType".to_string(), json!(event.event_type));

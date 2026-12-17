@@ -1,8 +1,5 @@
 use super::*;
 
-/// Resolves recorded (possibly short) commit ids to full commit ids in the
-/// project repository, caching each answer: an execution reports the same
-/// commit many times.
 pub(super) struct CommitResolver<'a> {
     git_dir: &'a Path,
     full: HashMap<String, Option<String>>,
@@ -16,8 +13,6 @@ impl<'a> CommitResolver<'a> {
         }
     }
 
-    /// Expand a recorded sha to its full commit id, peeling tags. `None` when
-    /// the repository does not know it.
     pub(super) fn resolve_full(&mut self, sha: &str) -> Option<String> {
         if let Some(full) = self.full.get(sha) {
             return full.clone();

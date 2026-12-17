@@ -1,4 +1,3 @@
-//! The thread source of the shared pack walk, not a second maintenance loop.
 use super::*;
 
 pub(super) async fn walk(
@@ -10,8 +9,6 @@ pub(super) async fn walk(
     started: Instant,
     report: &mut PackReport,
 ) -> Result<bool, Stop> {
-    // Reopened tasks must release their unevicted mapping before eligibility
-    // is built. Each probe is one gate unit; eviction is never undone.
     if !probe_staleness(db, budget, started, report).await? {
         return Ok(false);
     }
@@ -52,8 +49,6 @@ pub(super) async fn walk(
             }
             for candidate in built.candidates {
                 if started.elapsed() >= budget.pass_time {
-                    // Do not advance past this owner. Published ranges will be
-                    // excluded when the next pass builds the remainder.
                     return Ok(false);
                 }
                 check_archive(store, budget).await?;
@@ -167,8 +162,6 @@ async fn probe_staleness(
     }
 }
 
-/// Bounded diagnostics: unknown is preferable to extending the maintenance
-/// budget by walking every thread's history merely to count what remains.
 pub(super) async fn probe_remaining(
     db: &LocalDb,
     cutoff: i64,

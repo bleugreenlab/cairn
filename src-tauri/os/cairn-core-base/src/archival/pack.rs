@@ -1,46 +1,3 @@
-//! The history pack pass: resolved executions and whole closed thread-session
-//! ranges before their applied compaction boundary, while the app runs.
-//!
-//! It deletes nothing. Hot rows stay authoritative and `history_tier.evicted_at`
-//! stays null, so every reader keeps reading hot (see `HistoryReader`); the
-//! catalog rows it writes are what eviction (C2) will act on.
-//!
-//! ## Shape
-//!
-//! Candidates are executions whose issue is `merged` or `closed` and resolved
-//! more than the window ago, with no catalog row from this resolution, walked
-//! in `(completed_at, execution_id)` order a page at a time. The position is
-//! saved in `archival_progress` after each one and cleared when the walk ends,
-//! so the next pass resumes mid-walk, and a finished walk starts over and
-//! retries what it skipped. An issue reopened and resolved again has a later
-//! `completed_at` than its catalog row's `resolved_at`, so it is packed again.
-//!
-//! For each execution, the pass:
-//!
-//! 1. Checks the store answers, then checks the archive volume against the
-//!    free-space floor (at least [`PackBudget::floor_free_pct`] of the volume
-//!    and [`PackBudget::floor_free_bytes`]) and stops the pass below it.
-//!    Reconstruction degrades to a stub when the store fails, so packing
-//!    against an offline archive would preserve stubs; and an archive whose
-//!    volume is not mounted has no free space of its own to measure.
-//! 2. Takes the archival permit and holds it for this execution only, so a
-//!    teardown waits behind at most one execution.
-//! 3. Skips the execution if any of its runs is still live.
-//! 4. Reads it a keyset page at a time, each page its own short read
-//!    (`HistoryPacker::read_next`), and does the CPU work of each page
-//!    (reconstruction, the quarantine gate, encoding, compression) on the
-//!    blocking pool inside an `archival/pack` runtime region. An execution
-//!    whose pack grows past [`PackBudget::max_pack_bytes`], or with one row
-//!    too large for a frame, is skipped by name, never truncated.
-//! 5. Checks the store again, assembles the object on the blocking pool, and
-//!    publishes it: put, read back, verify, then commit the catalog rows.
-//!
-//! Between executions it yields and folds the logical log by the shared rule:
-//! past [`crate::storage::FOLD_AT_LOG_BYTES`] and no checkpoint in the engine.
-//! The pass stops once it has run for [`PackBudget::pass_time`].
-//!
-//! Each packed execution logs one line; each pass logs a [`PackReport`].
-
 use std::collections::HashMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -61,58 +18,31 @@ use crate::storage::history_pack::write::{BuiltPack, HistoryPacker, PackBuildErr
 use crate::storage::history_pack::{PackError, ReconstructionTally, FRAME_RAW_BYTES};
 use crate::storage::{DbResult, LocalDb, RowExt, FOLD_AT_LOG_BYTES};
 
-/// How long after boot the first pass waits: clear of the boot convoy and of
-/// the offload's first pass. The two serialize on the archival permit anyway.
 pub const PACK_FIRST_PASS_DELAY: Duration = Duration::from_secs(30 * 60);
 
-/// The environment variable an operator sets to stop the pass without a
-/// rebuild. Read once, when the archival maintenance loop is spawned; see
-/// [`super::switch_enabled`] for the values that turn it off.
 pub const PACK_ENV: &str = "CAIRN_HISTORY_PACK";
 
-/// The largest pack the pass writes. A pack is assembled whole in memory
-/// before it is stored, so this bounds the pass's footprint.
 pub const PACK_MAX_BYTES: u64 = 1024 * 1024 * 1024;
 
-/// The estimate of one `events` row's hot cost when neither the settings nor a
-/// census give one: the 2026-10-30 census calibration.
 pub const FALLBACK_BYTES_PER_EVENT_ROW: u64 = 2_323;
 
-/// Candidate executions read per page.
 const CANDIDATE_PAGE: i64 = 50;
 
-/// The most candidates the remaining-work probe counts.
 const REMAINING_PROBE: usize = 1_000;
 
-/// The most skipped or failed executions a summary names.
 const NAMES_REPORTED: usize = 20;
 
-/// How long one pass may run, how large a pack may be, and when it stops for
-/// space.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackBudget {
     pub pass_time: Duration,
     pub max_pack_bytes: u64,
     pub fold_at_log_bytes: u64,
-    /// The archive volume must keep at least this many bytes free...
     pub floor_free_bytes: u64,
-    /// ...and at least this percentage of its capacity.
     pub floor_free_pct: u64,
-    /// The most scopes (execution or thread range) one pass packs. Unbounded in production; a
-    /// rehearsal sets it to measure a fixed sample.
     pub max_executions: usize,
 }
 
 impl PackBudget {
-    /// The floor follows from the pass's own bounds. Between two floor checks
-    /// the pass writes at most one pack (at most [`PACK_MAX_BYTES`], staged
-    /// under the store's `tmp/` and renamed into place) and folds a log of
-    /// [`FOLD_AT_LOG_BYTES`], on a volume the database may share. Four packs'
-    /// worth covers that with room to spare for whatever else writes to the
-    /// volume between checks; 1% keeps the pass proportionally clear of a
-    /// large volume's last few percent, where filesystems slow down. On a
-    /// 1.86 TB disk that is 18.6 GiB, the scale of the executor's own critical
-    /// line (16 GiB), not a share sized to exceed what a busy host has free.
     pub const PRODUCTION: Self = Self {
         pass_time: Duration::from_secs(30 * 60),
         max_pack_bytes: PACK_MAX_BYTES,
@@ -122,33 +52,24 @@ impl PackBudget {
         max_executions: usize::MAX,
     };
 
-    /// The free bytes a volume of `total_bytes` must keep.
     pub fn floor_for(&self, total_bytes: u64) -> u64 {
         self.floor_free_bytes
             .max(total_bytes / 100 * self.floor_free_pct)
     }
 }
 
-/// Which executions are old enough to pack, and how their hot cost is
-/// estimated. Built from the `archive` settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PackPolicy {
-    /// How long after resolution an execution stays out of the pass.
     pub window_secs: i64,
-    /// An explicit per-row estimate; otherwise the latest census, otherwise
-    /// [`FALLBACK_BYTES_PER_EVENT_ROW`].
     pub bytes_per_row: Option<u64>,
 }
 
-/// One scope passed over, and why.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Passed {
-    /// The catalog scope: an execution's id is its scope id.
     pub scope_id: String,
     pub reason: String,
 }
 
-/// Work and elapsed budget charged to one candidate source.
 #[derive(Debug, Default, Clone)]
 pub struct SourceReport {
     pub packed: usize,
@@ -158,48 +79,31 @@ pub struct SourceReport {
     pub duration: Duration,
 }
 
-/// What one pass did.
 #[derive(Debug, Default, Clone)]
 pub struct PackReport {
     pub executions: SourceReport,
     pub threads: SourceReport,
-    /// Unevicted ranges examined for newly arrived or reopened work.
     pub staleness_probes: usize,
     pub stale_ranges: usize,
     pub packed: usize,
     pub pack_bytes: u64,
-    /// The stored size of the packed executions' events, as read.
     pub hot_bytes: u64,
-    /// Their estimated hot cost: event rows times the per-row estimate.
     pub hot_estimate_bytes: u64,
     pub event_rows: u64,
     pub bytes_per_row: u64,
-    /// Passed over this pass and retried by a later one: a live run, a pack
-    /// over the size bound, a row too large for a frame.
     pub skipped: Vec<Passed>,
-    /// Could not be packed for a reason a later pass may not share: a build
-    /// or verification failure. Nothing was catalogued for them.
     pub failed: Vec<Passed>,
     pub pages: u64,
-    /// What reconstruction made of the packed scopes' events, summed: the
-    /// packs were written, but these rows are not, or not provably, the
-    /// content an agent saw.
     pub reconstruction: ReconstructionTally,
-    /// Each catalog statement's duration, in milliseconds.
     pub write_ms: Vec<u64>,
     pub gate_wait: Duration,
     pub gate_wait_max: Duration,
-    /// The longest the pass held the archival permit, and for which scope.
     pub hold_max: Duration,
     pub hold_max_scope: Option<String>,
-    /// The largest pack written, and for which scope.
     pub largest: Option<(String, u64)>,
     pub fold: FoldTally,
     pub remaining: Option<usize>,
-    /// Why the pass ended before its walk did.
     pub stopped: Option<String>,
-    /// Whether that was a failure (the store, the database) rather than the
-    /// pass's own budget or floor.
     pub halted: bool,
     pub duration: Duration,
 }
@@ -222,9 +126,6 @@ fn names(passed: &[Passed]) -> String {
 }
 
 impl PackReport {
-    /// Whether any packed read matched its recorded sha under no known
-    /// composition: a pass that packed bytes no sha vouches for is a warning,
-    /// however cleanly it otherwise ran.
     pub fn has_sha_mismatches(&self) -> bool {
         self.reconstruction.unverified > 0
     }
@@ -325,15 +226,9 @@ impl fmt::Display for PackReport {
     }
 }
 
-/// One lock per database (keyed by [`LocalDb::instance`]) serializing its
-/// passes, so two never walk and advance the same cursor at once.
 static PASS_LOCKS: LazyLock<std::sync::Mutex<HashMap<u64, Arc<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(Default::default);
 
-/// Scopes whose skip will recur until they change: a pack over the size bound,
-/// a row too large for a frame. Keyed by database and scope id, with the
-/// resolution the skip was for, so a later resolution is tried again. Kept for
-/// the life of the process: a restart tries each once more.
 type StandingSkips = HashMap<(u64, String), (i64, String)>;
 static STANDING_SKIPS: LazyLock<std::sync::Mutex<StandingSkips>> = LazyLock::new(Default::default);
 
@@ -365,30 +260,22 @@ fn remember_skip(db: &LocalDb, scope_id: &str, resolved_at: i64, reason: &str) {
         );
 }
 
-/// An execution old enough to pack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Candidate {
     completed_at: i64,
     execution_id: String,
 }
 
-/// Why one execution was not packed.
 enum ExecutionError {
-    /// Passed over; a later pass retries it. `standing` skips recur until the
-    /// execution changes, so this process does not read it again.
     Skip { reason: String, standing: bool },
-    /// Its pack could not be built or verified. Nothing was catalogued.
     Fail(String),
-    /// The store or the database failed: end the pass.
     Halt(String),
 }
 
-/// Run one pack pass now.
 pub async fn run_pack_pass(db: &LocalDb, policy: PackPolicy, budget: PackBudget) -> PackReport {
     run_pack_pass_at(db, chrono::Utc::now().timestamp(), policy, budget).await
 }
 
-/// One pack pass at an explicit clock.
 pub async fn run_pack_pass_at(
     db: &LocalDb,
     now: i64,
@@ -463,8 +350,6 @@ impl Stop {
     }
 }
 
-/// The per-row hot estimate: the setting, else the latest census, else the
-/// fallback.
 async fn bytes_per_row(db: &LocalDb, policy: PackPolicy) -> u64 {
     if let Some(explicit) = policy.bytes_per_row {
         return explicit;
@@ -475,8 +360,6 @@ async fn bytes_per_row(db: &LocalDb, policy: PackPolicy) -> u64 {
     }
 }
 
-/// Executions lead, but may use only two thirds before threads get a turn.
-/// Once threads finish their walk, executions may spend the unused reservation.
 async fn walk(
     db: &LocalDb,
     store: &dyn ContentStore,
@@ -557,7 +440,6 @@ async fn walk_executions(
             .await
             .map_err(|error| Stop::halt(format!("loading pack candidates: {error}")))?;
         if page.is_empty() {
-            // The end: start over next pass, so a skipped execution is retried.
             save_cursor(db, None).await?;
             return Ok(true);
         }
@@ -591,7 +473,6 @@ async fn walk_executions(
     }
 }
 
-/// Pack one candidate and account for it. Only a halt ends the walk.
 async fn pack_candidate(
     db: &LocalDb,
     store: &dyn ContentStore,
@@ -623,7 +504,6 @@ struct WorkUnit {
     label: String,
 }
 
-/// Both sources use the same gate, builder, publication and accounting.
 async fn pack_unit_candidate(
     db: &LocalDb,
     store: &dyn ContentStore,
@@ -717,7 +597,6 @@ async fn pack_unit_candidate(
     }
 }
 
-/// What packing one execution produced.
 struct Packed {
     runs: usize,
     event_rows: u64,
@@ -729,8 +608,6 @@ struct Packed {
     reconstruction: ReconstructionTally,
 }
 
-/// Build, verify and catalog one execution's pack. Called holding the
-/// archival permit.
 async fn pack_unit(
     db: &LocalDb,
     store: &dyn ContentStore,
@@ -794,8 +671,8 @@ async fn pack_unit(
         tokio::task::yield_now().await;
     }
     report.pages += pages;
-    // Reconstruction stubs a body it cannot fetch, so an archive that went
-    // offline during the reads leaves stubs that must not be packed.
+    // WHY: Reconstruction stubs a body whose store read fails, so the archive
+    // is re-checked after the reads as well as before.
     ensure_online(store).await?;
     let runs = packer.run_count();
     let built: BuiltPack = tokio::task::spawn_blocking(move || {
@@ -872,8 +749,6 @@ fn oversize(budget: PackBudget, bytes: u64, pages: u64) -> ExecutionError {
     }
 }
 
-/// A row too large for any frame is a standing skip; any other pack error is
-/// a failure of this attempt; an offline archive ends the pass.
 fn pack_error(error: PackError) -> ExecutionError {
     match error {
         PackError::Offline { .. } => ExecutionError::Halt(error.to_string()),
@@ -905,8 +780,6 @@ fn publish_error(error: PublishError) -> ExecutionError {
     }
 }
 
-/// A key no object has. A file store answers `Offline` for it when its root has
-/// lost its marker, and `None` otherwise.
 const PROBE_KEY: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
 async fn ensure_online(store: &dyn ContentStore) -> Result<(), ExecutionError> {
@@ -917,10 +790,8 @@ async fn ensure_online(store: &dyn ContentStore) -> Result<(), ExecutionError> {
         .map_err(|error| ExecutionError::Halt(error.to_string()))
 }
 
-/// Halt the pass if the archive is offline, and stop it if the archive's
-/// volume is under the floor. Liveness comes first: `volume::space` answers
-/// for the nearest existing ancestor, so a root on an unmounted volume would
-/// otherwise be measured against whichever disk holds its mount point.
+// WHY: `volume::space` measures the nearest existing ancestor, so liveness
+// is checked first or an unmounted root reads as under its floor.
 async fn check_archive(store: &dyn ContentStore, budget: PackBudget) -> Result<(), Stop> {
     store
         .get(PROBE_KEY)
@@ -931,26 +802,25 @@ async fn check_archive(store: &dyn ContentStore, budget: PackBudget) -> Result<(
     };
     let root: PathBuf = root.to_path_buf();
     let probed = root.clone();
-    let space = tokio::task::spawn_blocking(move || {
-        // The store answered, but the root can still go between the probe
-        // and here; never let the ancestor rule measure another disk.
-        if !probed.is_dir() {
-            return Ok(None);
-        }
-        cairn_common::volume::space(&probed).map(Some)
-    })
-    .await
-    .map_err(|error| Stop::halt(format!("the free-space probe failed: {error}")))?
-    .map_err(|error| Stop::halt(format!("reading free space at {}: {error}", root.display())))?;
+    let space = tokio::task::spawn_blocking(move || present_root_space(&probed))
+        .await
+        .map_err(|error| Stop::halt(format!("the free-space probe failed: {error}")))?
+        .map_err(|error| {
+            Stop::halt(format!("reading free space at {}: {error}", root.display()))
+        })?;
     match space {
         Some(space) => floor_verdict(&root, space, budget),
         None => Err(Stop::halt(format!("archive offline: {}", root.display()))),
     }
 }
 
-/// Stop the pass if `space` is under the floor. Never writes toward a full
-/// disk: on a volume this full the pass stops at once, and the reason says
-/// where the archive is so an operator can move it.
+fn present_root_space(root: &Path) -> std::io::Result<Option<cairn_common::volume::VolumeSpace>> {
+    if !root.is_dir() {
+        return Ok(None);
+    }
+    cairn_common::volume::space(root).map(Some)
+}
+
 fn floor_verdict(
     root: &Path,
     space: cairn_common::volume::VolumeSpace,
@@ -989,16 +859,6 @@ async fn save_cursor(db: &LocalDb, at: Option<&Candidate>) -> Result<(), Stop> {
     .map_err(|error| Stop::halt(format!("saving the pack cursor: {error}")))
 }
 
-/// Executions resolved before `cutoff` with no catalog row from this
-/// resolution. `issues` is scanned and sorted (it is small, and this is the
-/// archival sweep's shape), then each issue's jobs are found through
-/// `idx_jobs_issue_id` and the catalog is probed by primary key: an execution
-/// scope's id is the execution's, and a thread range's (`<job>/<n>-<m>`) can
-/// never equal one.
-///
-/// An unevicted row packed before its reconstruction outcomes were recorded
-/// does not count: the walk re-packs it once, recording them, and a pack that
-/// recorded unverified reads is not re-selected by later passes.
 pub(crate) const CANDIDATES_SQL: &str = concat!(
     "SELECT DISTINCT i.completed_at, j.execution_id
      FROM issues i JOIN jobs j ON j.issue_id = i.id
@@ -1040,8 +900,6 @@ async fn load_candidates(
     .await
 }
 
-/// Candidates left, counted to one past [`REMAINING_PROBE`] rather than by
-/// `COUNT(*)`. Counts what this pass skipped too: they are still unpacked.
 async fn probe_remaining(db: &LocalDb, cutoff: i64) -> Option<usize> {
     db.query_all(
         CANDIDATES_SQL,
@@ -1053,8 +911,6 @@ async fn probe_remaining(db: &LocalDb, cutoff: i64) -> Option<usize> {
     .map(|rows| rows.len())
 }
 
-/// Driven from `jobs` by execution, each job's runs probed through
-/// `idx_runs_job_id`. As a join the planner scans `runs` instead.
 pub(crate) const LIVE_RUN_SQL: &str = "SELECT 1 FROM jobs j
      WHERE j.execution_id = ?1
        AND EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id AND r.status IN ('starting', 'live'))

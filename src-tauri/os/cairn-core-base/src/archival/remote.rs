@@ -1,25 +1,3 @@
-//! The private database's content store when `storage.backend` is S3: the
-//! remote tiered store, with the file archive the database used before read
-//! through until [`super::remote_migration`] has drained it.
-//!
-//! # Read order: the file archive first, then the remote
-//!
-//! A read asks the file archive first and the remote only on a miss. The other
-//! order races the migrator: a reader that misses on the remote just before an
-//! object is uploaded, and then misses on the file archive just after the
-//! migrator unlinks it, would report a present object as absent. The migrator
-//! unlinks a file only once the remote provably holds it, so a miss in the
-//! file archive implies the remote already has the object. Reading the local
-//! file first is also the cheaper read while most of the history is still
-//! local, and it keeps that history readable with the remote offline. A file
-//! archive hit is not admitted to the blob cache: it is already local.
-//!
-//! Writes go only to the remote. Nothing grows the file archive once S3 is
-//! configured, and with the remote unreachable every put fails, which archival
-//! already treats as "leave the bytes inline and try next pass".
-//!
-//! The bucket should carry a lifecycle rule that aborts incomplete multipart
-//! uploads, since a process killed mid-upload cannot abort its own.
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,22 +8,15 @@ use cairn_storage::tiered::TieredContentStore;
 use crate::storage::content_store::{ContentStore, ContentStoreError};
 use crate::storage::FileContentStore;
 
-/// The remote archive with its legacy file archive read through.
-///
-/// The tiered store's backend holds the broker signer, which holds the
-/// database, which holds this store: an `Arc` cycle. The private database
-/// lives for the whole process, so it is never collected either way.
+// WHY: backend -> broker signer -> database -> this store is an `Arc` cycle,
+// and the private database lives for the process, so it is never freed.
 pub struct RemoteArchive {
     tiered: TieredContentStore,
-    /// The file archive this database used before S3, opened without ever
-    /// creating it. `None` on an install that never had one.
     legacy: Option<FileContentStore>,
-    /// Where the remote is, for logs and status: no key, header or secret.
     description: String,
     authority: Option<Arc<dyn ArchiveAuthority>>,
 }
 
-/// Archive authentication and use journaling supplied by the engine.
 #[async_trait]
 pub trait ArchiveAuthority: Send + Sync {
     fn drain_backend(&self) -> DrainBackend;
@@ -72,8 +43,6 @@ impl RemoteArchive {
         }
     }
 
-    /// A drain uses one journaled backend for the whole pass when the
-    /// configured archive has an authority. Unsigned backends use their own.
     pub fn drain_backend(&self) -> DrainBackend {
         match &self.authority {
             Some(authority) => authority.drain_backend(),
@@ -84,15 +53,12 @@ impl RemoteArchive {
         }
     }
 
-    /// Append the archive sessions' last windows at shutdown.
     pub async fn finish_journal(&self) {
         if let Some(authority) = &self.authority {
             authority.finish_journal().await;
         }
     }
 
-    /// The remote key the object `hash` lives under; the same key the tiered
-    /// store writes and reads.
     pub fn object_key(&self, hash: &str) -> Result<String, String> {
         self.tiered
             .object_key(hash)
@@ -114,8 +80,6 @@ impl RemoteArchive {
 
 #[async_trait]
 impl ContentStore for RemoteArchive {
-    /// None: writes never land on a local volume, so a free-space floor has
-    /// nothing to measure, and the blob cache is held to its own budget.
     fn local_root(&self) -> Option<&Path> {
         None
     }
@@ -129,16 +93,12 @@ impl ContentStore for RemoteArchive {
             return self.tiered.get(hash).await;
         };
         let local = match legacy.get(hash).await {
-            // Hash-verified by the file store.
             Ok(Some(bytes)) => return Ok(Some(bytes)),
-            // Absent, or corrupt (already warned): the remote may hold it.
             Ok(None) => return self.tiered.get(hash).await,
             Err(error) => error,
         };
         match (self.tiered.get(hash).await, local) {
             (Ok(Some(bytes)), _) => Ok(Some(bytes)),
-            // The object may be on the unmounted volume: say so, rather than
-            // calling it missing.
             (Ok(None), local) => Err(local),
             (Err(remote), ContentStoreError::Offline { .. }) => Err(remote),
             (Err(_), local) => Err(local),
@@ -166,7 +126,6 @@ mod tests {
         let base = dir.path().canonicalize().unwrap();
         let legacy_root = base.join("archive");
         let cache_root = base.join("blob-cache");
-        // `open` creates the legacy root here only to set the fixture up.
         drop(FileContentStore::open(&legacy_root));
         let remote = MemoryBackend::new();
         let tiered = TieredContentStore::open_with_prefix(
@@ -326,8 +285,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"rot");
     }
 
-    /// The migrator unlinking the file while a read is between its two tiers
-    /// cannot make a present object read as absent.
     #[tokio::test]
     async fn an_unlink_racing_a_read_never_reads_as_absent() {
         let f = fixture("").await;
@@ -339,7 +296,6 @@ mod tests {
             let _ = std::fs::remove_file(&path);
         });
         assert_eq!(f.archive.get(&hash).await.unwrap().unwrap(), b"racing");
-        // Once unlinked, the remote answers.
         assert_eq!(f.archive.get(&hash).await.unwrap().unwrap(), b"racing");
     }
 

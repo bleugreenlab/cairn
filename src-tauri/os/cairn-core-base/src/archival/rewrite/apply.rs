@@ -1,25 +1,11 @@
 use super::*;
 
-/// Event UPDATEs per transaction. Bounds a single transaction's size no matter
-/// how long the transcript is, and how long one chunk holds the write lock and
-/// the runtime worker stepping it: the embedded engine rarely suspends inside a
-/// statement, so a chunk runs as one long poll.
+// WHY: Turso rarely suspends inside a statement, so one chunk holds the
+// write lock and its runtime worker for its full length.
 const UPDATE_CHUNK: usize = 100;
 
-/// Apply an archival: put the heavy bytes to the database's content store by
-/// hash, then write only pointers into the database.
-///
-/// Put-before-commit is the load-bearing ordering: every blob and the framed
-/// pack are `put` to the store BEFORE any database write, so the database never
-/// records a pointer whose object is absent. A put failure aborts here and the
-/// rows stay `full`; a put that succeeds before a failed commit leaves a
-/// harmless content-addressed orphan in the store.
-///
-/// No `archival_blobs` rows are written, and `execution_history` keeps
-/// `pack`/`pack_idx` NULL with `pack_hash` pointing at the framed pack, whose
-/// catalog entry and owner reference publish through the pack catalog. The
-/// `execution_history` row commits before the event rewrites, so a gitcoord row
-/// can never reference an absent pack.
+// WHY: Order is load-bearing: content puts, then the `execution_history`
+// row, then event rows. Reordering lets a gitcoord row reference an absent pack.
 pub(super) async fn apply(
     db: &LocalDb,
     store: &dyn ContentStore,
@@ -27,9 +13,8 @@ pub(super) async fn apply(
     history: Option<ExecHistory>,
     blobs: Vec<SegmentBlob>,
 ) -> Result<(), String> {
-    // A blob's content hash is the sha256 of its UNCOMPRESSED bytes. The store
-    // is fetched over an untrusted network, so its object must hash to its key
-    // for a get to verify integrity: store the uncompressed bytes.
+    // WHY: Store the uncompressed bytes: a get verifies the object by
+    // hashing it against its key.
     for (hash, content) in &blobs {
         let original = decompress(CODEC_ZSTD_V1, content)
             .map_err(|e| format!("decompressing archival blob {hash} for offload: {e}"))?;
@@ -85,12 +70,6 @@ pub(super) async fn apply(
     write_event_updates(db, updates).await
 }
 
-/// Rewrite events through their [`ArchivedShape`] encoding, [`UPDATE_CHUNK`]
-/// rows per transaction. The single writer of the six-column storage contract.
-///
-/// The `full` guard makes every UPDATE a no-op on a row another pass already
-/// archived, so concurrent teardown and sweep passes cannot double-archive.
-/// `content_change_id` is cleared: no jj change id is recorded.
 async fn write_event_updates(db: &LocalDb, updates: Vec<EventUpdate>) -> Result<(), String> {
     for chunk in updates.chunks(UPDATE_CHUNK) {
         let chunk = chunk.to_vec();
@@ -120,10 +99,8 @@ async fn write_event_updates(db: &LocalDb, updates: Vec<EventUpdate>) -> Result<
                             ),
                         )
                         .await?;
-                    // The decoded content is meant to be unchanged, but skyline
-                    // bars read `data`, so an actual rewrite conservatively resets
-                    // the session's cached skyline. Session and ordering are
-                    // untouched, so the count and ordering edge stay as they are.
+                    // WHY: Skyline bars read `data`, so a rewrite resets the session's
+                    // cached skyline.
                     if rewritten > 0 {
                         let mut rows = conn
                             .query(
@@ -149,8 +126,6 @@ async fn write_event_updates(db: &LocalDb, updates: Vec<EventUpdate>) -> Result<
         })
         .await
         .map_err(|e| format!("archival event transaction failed: {e}"))?;
-        // Let the writers and readers queued behind this chunk run before the
-        // next one takes the lock again.
         tokio::task::yield_now().await;
     }
     Ok(())

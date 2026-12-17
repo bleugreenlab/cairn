@@ -1,45 +1,3 @@
-//! The archive offload: moves the archival bytes a private database still holds
-//! inline out of `cairn.db` and into its file archive.
-//!
-//! It runs on the archival sweep's interval, its first pass
-//! [`FIRST_PASS_DELAY`] after boot.
-//!
-//! Archival writes heavy bytes to the content store and keeps only pointers in
-//! the database (see [`super::rewrite`]). Executions archived before the private
-//! database had a store still carry them inline: a git range pack in
-//! `execution_history.pack`/`pack_idx`, and zstd segment blobs in
-//! `archival_blobs`. This pass moves both, in two phases, each keyset-paged and
-//! resumable from its `archival_progress` cursor:
-//!
-//! 1. **Inline packs**, one execution per page: validate the pack and frame it,
-//!    put the framed object, read it back and compare, publish its pack-catalog
-//!    entry, then one short write points the row at the object and clears the
-//!    inline columns. A crash anywhere before that write leaves a duplicate
-//!    object and an inline row that is still authoritative, so the row is simply
-//!    redone on resume. Reconstruction prefers the inline columns while both
-//!    exist, so a row reads the same in every state.
-//! 2. **`archival_blobs`**, at most [`OffloadBudget::blob_page_rows`] rows or
-//!    [`OffloadBudget::blob_page_bytes`] stored bytes per page: decompress each
-//!    segment, check it hashes to its key, put the uncompressed bytes, read them
-//!    back, then delete exactly those hashes in one short write. A crash before
-//!    the delete leaves the row and the object both; reconstruction reads the
-//!    object first and the row second.
-//!
-//! Each page takes and releases the process-wide archival permit, so a
-//! teardown's archival never waits behind more than one page. Decompression
-//! and pack validation run on the blocking pool. Deletes are by key, never
-//! `IN (SELECT ...)` (cairn/5332). Between pages the pass folds the logical log
-//! only when it is due (past [`OffloadBudget::fold_at_log_bytes`]) and no
-//! earlier checkpoint attempt is still in the engine; while one is, the pass
-//! keeps moving pages and skips the fold rather than waiting on it. Small pages
-//! make small folds.
-//!
-//! A row whose bytes cannot be moved (a pack that fails validation, a blob that
-//! does not hash to its key) is logged, left where it is, and passed over; the
-//! cursor resets once a phase reaches its end, so the next pass retries it. A
-//! store failure (an offline archive) ends the pass with its cursor where it
-//! was.
-
 use std::fmt;
 use std::time::{Duration, Instant};
 
@@ -51,20 +9,13 @@ use crate::storage::{
 };
 use cairn_codec::transfer::{validate_pack_bytes, ValidatedObjectPack};
 
-/// How long after boot the first pass waits, so a backlog's first pass never
-/// lands in the boot convoy.
 pub const FIRST_PASS_DELAY: Duration = Duration::from_secs(15 * 60);
 
-/// The environment variable an operator sets to stop the offload without a
-/// rebuild. Read once, when the archival maintenance loop is spawned; see
-/// [`super::switch_enabled`] for the values that turn it off.
 pub const OFFLOAD_ENV: &str = "CAIRN_ARCHIVE_OFFLOAD";
 
-/// How large one page may grow, and when the log is folded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct OffloadBudget {
     pub blob_page_rows: usize,
-    /// Stored (compressed) bytes; a page always takes at least one row.
     pub blob_page_bytes: usize,
     pub fold_at_log_bytes: u64,
 }
@@ -77,11 +28,8 @@ impl OffloadBudget {
     };
 }
 
-/// The most rows the remaining-work probe counts; past it the summary says
-/// "more than".
 const REMAINING_PROBE: usize = 1_000;
 
-/// What one pass did.
 #[derive(Debug, Default, Clone)]
 pub struct OffloadReport {
     pub packs_moved: usize,
@@ -91,15 +39,12 @@ pub struct OffloadReport {
     pub blob_bytes: u64,
     pub blobs_skipped: usize,
     pub pages: usize,
-    /// The most rows any one page carried.
     pub page_rows_max: usize,
-    /// Each data write's duration (repoint or delete), in milliseconds.
     pub write_ms: Vec<u64>,
     pub gate_wait: Duration,
     pub fold: FoldTally,
     pub remaining_packs: Option<usize>,
     pub remaining_blobs: Option<usize>,
-    /// Why the pass stopped early, if it did.
     pub error: Option<String>,
     pub duration: Duration,
 }
@@ -114,7 +59,6 @@ impl OffloadReport {
         sorted[(sorted.len() - 1) * pct / 100]
     }
 
-    /// Whether there was nothing left to move when the pass ended.
     pub fn drained(&self) -> bool {
         self.remaining_packs == Some(0) && self.remaining_blobs == Some(0)
     }
@@ -166,16 +110,11 @@ impl fmt::Display for OffloadReport {
     }
 }
 
-/// Why one row did not move.
 enum RowError {
-    /// The row's own bytes are unusable: skip it and carry on.
     Data(String),
-    /// The store or the database failed: end the pass.
     Halt(String),
 }
 
-/// Run one offload pass over the private database to completion, or until the
-/// store or database fails.
 pub async fn run_offload_pass(db: &LocalDb, budget: OffloadBudget) -> OffloadReport {
     let started = Instant::now();
     let mut report = OffloadReport::default();
@@ -202,7 +141,6 @@ pub async fn run_offload_pass(db: &LocalDb, budget: OffloadBudget) -> OffloadRep
     report
 }
 
-/// Rows left, counted to one past [`REMAINING_PROBE`] rather than by `COUNT(*)`.
 async fn probe(db: &LocalDb, sql: &str) -> Option<usize> {
     db.query_all(sql, ((REMAINING_PROBE + 1) as i64,), |row| row.text(0))
         .await
@@ -231,7 +169,6 @@ async fn load_cursor(db: &LocalDb, pass: &str) -> Result<String, String> {
         .unwrap_or_default())
 }
 
-/// One `execution_history` row still carrying its pack inline.
 struct InlinePack {
     execution_id: String,
     pack: Vec<u8>,
@@ -268,7 +205,6 @@ async fn offload_packs(
         let permit = acquire_gate(&mut report.gate_wait).await?;
         let Some(row) = next_inline_pack(db, &cursor).await? else {
             drop(permit);
-            // The end: start over next pass, so a skipped row is retried.
             return save_cursor(db, progress::OFFLOAD_HISTORY, None).await;
         };
         let execution_id = row.execution_id.clone();

@@ -1,11 +1,6 @@
 use super::event_shape::sha256_hex;
 use super::*;
 
-/// Build the segmented shape and its segment blobs from an event's recorded
-/// boundary map (`raw.segments`, an ordered list of `{kind, byteOffset,
-/// byteLen}`). Returns `None` when the content or map is absent, a span is out of
-/// range, or the reconstructed concatenation does not byte-match the full prompt
-/// — every such case keeps the event whole (the caller falls to zstd).
 pub(crate) fn build_system_prompt_shape(event: &Event) -> Result<Option<BlobbedShape>, String> {
     let Ok(value) = serde_json::from_str::<Value>(&event.data) else {
         return Ok(None);
@@ -49,8 +44,6 @@ pub(crate) fn build_system_prompt_shape(event: &Event) -> Result<Option<BlobbedS
         }
     }
 
-    // Verify-then-discard: the recorded spans must tile the full prompt exactly,
-    // or the boundary metadata is untrustworthy and the event stays whole.
     if rebuilt != content {
         return Ok(None);
     }
@@ -58,10 +51,6 @@ pub(crate) fn build_system_prompt_shape(event: &Event) -> Result<Option<BlobbedS
     let render_sha = sha256_hex(content.as_bytes());
     let mut map = value.as_object().cloned().unwrap_or_default();
     map.remove("content");
-    // `raw.segments` (the {kind, byteOffset, byteLen} boundary map) and `raw.hash`
-    // are consumed at archival time and redundant with the archived `segments`
-    // list below; the byte offsets are meaningless once `content` is dropped, so
-    // strip both from the stub.
     if let Some(Value::Object(raw)) = map.get_mut("raw") {
         raw.remove("segments");
         raw.remove("hash");
@@ -73,12 +62,6 @@ pub(crate) fn build_system_prompt_shape(event: &Event) -> Result<Option<BlobbedS
     Ok(Some((ArchivedShape::Blobbed { render_sha, data }, blobs)))
 }
 
-/// Locate the byte span of `value`'s serialized form in `data`, anchored at
-/// `key_token` (e.g. `"\"sessionId\":"`). The bytes after the key are exactly
-/// what serde wrote, so matching against [`serde_json::to_string`] of the parsed
-/// value is escape-correct. Returns `Ok(None)` when the key is absent or the
-/// following bytes do not match — an untrustworthy anchor the caller declines to
-/// rewrite (keeping the event whole).
 fn locate_value_span(
     data: &str,
     key_token: &str,
@@ -95,13 +78,6 @@ fn locate_value_span(
     Ok(Some((start, start + serialized.len())))
 }
 
-/// Build the skeleton + blobs for a `system:init` event, or `None` to keep it
-/// whole. Substitutes the varying spans (`sessionId`, `raw.session_id`,
-/// `raw.uuid`, `raw.cwd`, `raw.tools`) with placeholders into a constant
-/// skeleton, dedupes the sorted tool set into a shared blob, and verifies the
-/// reconstruction is byte-exact before returning. Never re-serializes the event,
-/// so it is agnostic to the recording app's struct version: a row whose field set
-/// differs simply fails the verify and falls to zstd.
 pub(crate) fn build_system_init_shape(event: &Event) -> Result<Option<BlobbedShape>, String> {
     let data = event.data.as_str();
     let Ok(value) = serde_json::from_str::<Value>(data) else {
@@ -111,16 +87,11 @@ pub(crate) fn build_system_init_shape(event: &Event) -> Result<Option<BlobbedSha
         return Ok(None);
     };
 
-    // (start, end, placeholder) spans to splice out of `data`, plus the `vars`
-    // map (tag -> raw value) the stub inlines for the scalar fields.
     let mut spans: Vec<(usize, usize, String)> = Vec::new();
     let mut vars = serde_json::Map::new();
     let mut blobs: Vec<SegmentBlob> = Vec::new();
 
     let raw = obj.get("raw");
-    // Each scalar varying field: (vars tag, key anchor, value). The tag doubles as
-    // the placeholder body and the `vars` key. Absent or non-string fields are
-    // skipped — a Codex init carries only `sessionId`.
     let scalars: [(&str, &str, Option<&Value>); 4] = [
         ("sessionId", "\"sessionId\":", obj.get("sessionId")),
         (
@@ -143,8 +114,8 @@ pub(crate) fn build_system_init_shape(event: &Event) -> Result<Option<BlobbedSha
         vars.insert(tag.to_string(), val.clone());
     }
 
-    // Tool set: dedupe the sorted unique names into a shared blob and keep only
-    // the order permutation that restores this run's shuffled order.
+    // WHY: Claude CLI shuffles tool order per run; keep the permutation
+    // that restores this run's order.
     let mut toolset: Option<(String, Vec<usize>)> = None;
     let mut toolset_json: Option<String> = None;
     if let Some(tools_val) = raw.and_then(|r| r.get("tools")) {
@@ -177,13 +148,12 @@ pub(crate) fn build_system_init_shape(event: &Event) -> Result<Option<BlobbedSha
         }
     }
 
-    // Splice placeholders over the located spans to form the constant skeleton.
     spans.sort_by_key(|(start, _, _)| *start);
     let mut skeleton = String::with_capacity(data.len());
     let mut cursor = 0usize;
     for (start, end, placeholder) in &spans {
         if *start < cursor {
-            return Ok(None); // overlapping spans: untrustworthy, keep whole
+            return Ok(None);
         }
         skeleton.push_str(&data[cursor..*start]);
         skeleton.push_str(placeholder);
@@ -206,9 +176,6 @@ pub(crate) fn build_system_init_shape(event: &Event) -> Result<Option<BlobbedSha
     let stub_data = Value::Object(stub).to_string();
     let render_sha = sha256_hex(data.as_bytes());
 
-    // Verify-then-discard: reconstruct byte-exactly from the stub and the exact
-    // blob texts the reader will load, and bail to zstd on any mismatch. Sharing
-    // the reader's reassembly guarantees the verify exercises the real path.
     let mut verify_blobs: HashMap<String, String> = HashMap::new();
     verify_blobs.insert(skeleton_hash.clone(), skeleton.clone());
     if let (Some((hash, _)), Some(json)) = (&toolset, toolset_json) {

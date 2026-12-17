@@ -161,7 +161,6 @@ async fn a_halted_pass_resumes_after_its_cursor() {
     assert!(report.halted.as_deref().unwrap().contains(&hashes[2]));
     assert_eq!(cursor(&f.db).await.as_deref(), Some(hashes[1].as_str()));
     assert!(object_path(&f.root, &hashes[2]).is_file());
-    // Half moved, half local: every object still reads.
     reads_back(&f, &hashes, &all).await;
     let stored = status(&f.db).await.unwrap().unwrap();
     assert!(stored.last_halt.is_some());
@@ -208,8 +207,6 @@ async fn a_remote_copy_of_the_right_length_is_not_uploaded_again() {
     );
 }
 
-/// A key holding other bytes of the same length is not proof: the file is
-/// unlinked only after its own bytes replace them.
 #[tokio::test]
 async fn a_same_length_remote_object_with_other_bytes_is_overwritten_first() {
     let (f, hashes) = fixture(&[b"present"]).await;
@@ -225,9 +222,6 @@ async fn a_same_length_remote_object_with_other_bytes_is_overwritten_first() {
     );
 }
 
-/// An early object's fault stops the batch there: the healthy objects
-/// after it, some of them prepared concurrently, are neither unlinked nor
-/// counted, and the next pass moves everything.
 #[tokio::test]
 async fn an_early_halt_unlinks_nothing_after_it() {
     let all = objects(6);
@@ -259,8 +253,6 @@ async fn an_early_halt_unlinks_nothing_after_it() {
     reads_back(&f, &hashes, &all).await;
 }
 
-/// A transfer that outlasts the batch's bound is cancelled, so the permit is
-/// released on time, and nothing of it is unlinked.
 #[tokio::test]
 async fn a_batch_past_its_time_bound_stops_and_keeps_the_file() {
     let (f, hashes) = fixture(&[b"slow"]).await;
@@ -281,9 +273,6 @@ async fn a_batch_past_its_time_bound_stops_and_keeps_the_file() {
     assert_eq!(cursor(&f.db).await, None);
 }
 
-/// A batch started just before the pass deadline stops at that deadline,
-/// not at its own longer bound, as a pause rather than a fault, and unlinks
-/// nothing it had not committed.
 #[tokio::test]
 async fn the_pass_deadline_caps_a_batch_and_pauses() {
     let (f, hashes) = fixture(&[b"late"]).await;
@@ -364,7 +353,6 @@ async fn an_upload_the_remote_does_not_confirm_keeps_the_file() {
     assert!(report.failed[0].1.contains("reports 1 bytes"), "{report}");
     assert!(object_path(&f.root, &hashes[0]).is_file());
 
-    // That upload did land; the next walk confirms it and only then unlinks.
     *f.remote.head_length_override.lock().unwrap() = None;
     let report = run_migration_pass(&f.db, &f.archive, TEST).await;
     assert_eq!(report.already_remote, 1, "{report}");
@@ -431,8 +419,6 @@ async fn the_drain_is_spawned_only_over_a_file_archive_and_switched_on() {
     assert!(should_spawn(Some(&with_legacy), None));
 }
 
-/// The real transport end to end: a multipart and a single upload through
-/// `S3Backend`, confirmed by HEAD, unlinked, and read back.
 #[tokio::test]
 async fn objects_drain_through_s3_including_multipart() {
     let large: Vec<u8> = (0..6 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();

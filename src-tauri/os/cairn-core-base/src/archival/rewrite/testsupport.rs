@@ -49,9 +49,6 @@ pub async fn insert_event(
     .unwrap();
 }
 
-/// Seed the workspace → project → execution `exec` → job `job` → run `run`
-/// chain over `repo_path`. With `with_task`, a child task job and run share the
-/// execution.
 pub async fn seed_chain(db: &LocalDb, repo_path: &str, with_task: bool) {
     let repo_path = repo_path.to_string();
     db.write(move |conn| {
@@ -129,12 +126,10 @@ pub fn tool_result_of(event: &Event) -> String {
     value["toolResult"].as_str().unwrap().to_string()
 }
 
-/// Archive execution `exec`, with or without a range.
 pub async fn archive(db: &LocalDb, range: Option<ArchiveRange>) -> Result<ArchiveSummary, String> {
     archive_ranges(db, range.into_iter().collect()).await
 }
 
-/// Archive execution `exec` across several branch ranges.
 pub async fn archive_ranges(
     db: &LocalDb,
     ranges: Vec<ArchiveRange>,
@@ -149,8 +144,8 @@ pub async fn archive_ranges(
     .await
 }
 
-/// The range a branch occupies against `main`, resolved with plain git exactly
-/// as `live_branch_range` resolves it from the jj store.
+// WHY: Mirrors `crate::diff::live_branch_range` over plain git; keep the two
+// in step.
 pub fn branch_range(repo: &Path, branch: &str) -> ArchiveRange {
     let tip = git(repo, &["rev-parse", branch]).trim().to_string();
     let target_head = git(repo, &["rev-parse", "main"]).trim().to_string();
@@ -171,11 +166,8 @@ pub fn branch_range(repo: &Path, branch: &str) -> ArchiveRange {
 pub struct Fixture {
     _dir: tempfile::TempDir,
     pub repo: PathBuf,
-    /// `main`, and the fork point of `work`.
     pub anchor: String,
-    /// The work commit a write reports.
     pub w1: String,
-    /// An out-of-band commit on `work` after W1, reported by no event.
     pub drift: String,
 }
 
@@ -185,8 +177,6 @@ impl Fixture {
     }
 }
 
-/// One repository: `main` holds the anchor; `work` forks from it with the work
-/// commit W1 and then an out-of-band drift commit.
 pub fn build_fixture() -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().to_path_buf();
@@ -213,8 +203,6 @@ pub fn short(repo: &Path, sha: &str) -> String {
     git(repo, &["rev-parse", "--short", sha]).trim().to_string()
 }
 
-/// The file store a migrated test database carries (see
-/// `LocalDb::open_migrated_for_test`).
 pub fn archive_root(db: &LocalDb) -> PathBuf {
     db.path().with_extension("archive")
 }
@@ -230,28 +218,21 @@ fn archive_objects(db: &LocalDb) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Objects in this database's file store: segment blobs, plus a range pack for
-/// an archival that wrote one.
 pub async fn blob_count(db: &LocalDb) -> i64 {
     archive_objects(db).len() as i64
 }
 
-/// Rows left in the private `archival_blobs` table, which archival no longer
-/// writes.
 pub async fn blob_row_count(db: &LocalDb) -> i64 {
     db.query_one("SELECT COUNT(*) FROM archival_blobs", (), |row| row.i64(0))
         .await
         .unwrap()
 }
 
-/// Remove one object from this database's file store, as a lost or collected
-/// object would be.
 pub fn drop_store_object(db: &LocalDb, hash: &str) {
     let path = archive_root(db).join("objects").join(&hash[..2]).join(hash);
     std::fs::remove_file(&path).unwrap_or_else(|e| panic!("removing {}: {e}", path.display()));
 }
 
-/// Remove every object from this database's file store.
 pub fn drop_store_objects(db: &LocalDb) {
     for object in archive_objects(db) {
         std::fs::remove_file(object).unwrap();

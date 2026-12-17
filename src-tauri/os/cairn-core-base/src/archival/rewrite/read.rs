@@ -3,22 +3,6 @@ use super::*;
 use crate::storage::events::reconstruct::{StubReport, StubTally};
 use crate::storage::render::ArchivedFileRenderer;
 
-/// Verify a read against the stored agent-seen bytes and rewrite it.
-///
-/// Each durable candidate commit is rendered with exactly the code
-/// reconstruction will use ([`reconstruct::reconstruct_read`]), so a byte match
-/// guarantees a faithful round-trip; the first match wins. When none matches and
-/// the first candidate's render carries a stub (a resource, glob, or
-/// out-of-repo target in the batch), the read is archived per-section as a
-/// hybrid. A fully resolved render that differs at every candidate (replay
-/// drift, an uncommitted edit, a composition divergence) falls to zstd and
-/// counts as a mismatch.
-///
-/// A read is classified before it is verified: one with no target a coordinate
-/// could ever reproduce ([`reconstruct::read_target_is_coordinate_eligible`]) goes
-/// straight to zstd, with no coordinate resolved and no render attempted, and
-/// counts as `ineligible_read`. Every miss verification does meet is tallied
-/// into the summary rather than logged.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn try_read(
     renderer: Option<&dyn ArchivedFileRenderer>,
@@ -60,7 +44,6 @@ pub(super) fn try_read(
     outcome
 }
 
-/// Render-and-compare an eligible read at each candidate, then rewrite it.
 #[allow(clippy::too_many_arguments)]
 fn verify_read(
     renderer: Option<&dyn ArchivedFileRenderer>,
@@ -77,8 +60,6 @@ fn verify_read(
     for commit in candidates {
         let rendered = reconstruct::reconstruct_read(renderer, commit, paths, Some(store), report);
         if rendered == stored {
-            // Pure-file fast path: every target resolved and the batch
-            // reproduced byte-for-byte at this commit.
             let render_sha = sha256_hex(stored.as_bytes());
             let data = read_stub(&event.data, paths);
             summary.gitcoord_read += 1;
@@ -111,17 +92,6 @@ fn verify_read(
     }
 }
 
-/// Per-section hybrid archival for a mixed read batch whose pure-file fast path
-/// failed because some target could not resolve from git. Coordinatize each
-/// reproducible `file:` section and store the remaining sections (and the
-/// separators, footers, and affordances) verbatim in a NUL-placeholder skeleton.
-///
-/// A file section that does not appear verbatim in the stored result — budget-
-/// truncated in the mixed batch, a glob/directory the file producer rejects, or an
-/// unresolvable blob — is left in the skeleton: per-section degradation, never a
-/// batch-wide fallback. With no coordinatizable section the whole event falls to
-/// plain zstd. Otherwise the shape is verified by splicing the skeleton back and
-/// comparing to the stored bytes before they are discarded.
 #[allow(clippy::too_many_arguments)]
 fn try_hybrid_read(
     renderer: Option<&dyn ArchivedFileRenderer>,
@@ -139,7 +109,7 @@ fn try_hybrid_read(
     let mut indices: Vec<usize> = Vec::new();
     for (index, target) in paths.iter().enumerate() {
         if !reconstruct::read_target_is_coordinate_eligible(renderer, target) {
-            continue; // resource, ?branch, or multi-file target: stays verbatim.
+            continue;
         }
         let section = reconstruct::render_archived_file_section(
             renderer,
@@ -149,10 +119,8 @@ fn try_hybrid_read(
             report,
         );
         if section.contains(reconstruct::STUB_PREFIX) {
-            continue; // glob/directory/unresolvable: stays verbatim.
+            continue;
         }
-        // Ordered cursor scan in path order: a verbatim match both proves the
-        // section reproduces byte-exactly and locates its span to excise.
         if let Some(relative) = stored[cursor..].find(&section) {
             let start = cursor + relative;
             let end = start + section.len();
@@ -168,8 +136,6 @@ fn try_hybrid_read(
         return push_zstd(event, Some("read"), updates, summary);
     }
 
-    // Verify-then-discard: splice the skeleton back with the same renderer that
-    // built it and bail to zstd on any mismatch.
     let rebuilt = reconstruct::splice_hybrid_skeleton(
         renderer,
         &skeleton,

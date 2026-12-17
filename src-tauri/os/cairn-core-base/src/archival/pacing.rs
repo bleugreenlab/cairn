@@ -1,13 +1,7 @@
-//! What every archival maintenance pass shares: the operator's off switch and
-//! the archival permit. Folding the logical log by the shared rule is
-//! `crate::storage::fold_if_due`.
-
 use std::time::{Duration, Instant};
 
 use super::rewrite::ARCHIVAL_GATE;
 
-/// Whether a pass with an environment switch runs, given the switch's value:
-/// unless explicitly turned off (`off`, `0`, `false` or `no`, any case).
 pub fn switch_enabled(setting: Option<&str>) -> bool {
     !matches!(
         setting
@@ -17,7 +11,6 @@ pub fn switch_enabled(setting: Option<&str>) -> bool {
     )
 }
 
-/// Take the process-wide archival permit, adding the wait to `waited`.
 pub(crate) async fn acquire_gate(
     waited: &mut Duration,
 ) -> Result<tokio::sync::SemaphorePermit<'static>, String> {

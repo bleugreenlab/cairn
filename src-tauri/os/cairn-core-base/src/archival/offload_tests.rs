@@ -19,8 +19,6 @@ async fn seed_blob_rows(db: &LocalDb, count: usize) -> Vec<String> {
     hashes
 }
 
-/// A row whose bytes do not hash to its key is left in place, and the pass
-/// carries on past it.
 #[tokio::test]
 async fn a_corrupt_blob_row_is_left_and_passed_over() {
     let db = migrated_test_db("offload-corrupt.db").await;
@@ -57,7 +55,6 @@ async fn a_corrupt_blob_row_is_left_and_passed_over() {
             .unwrap()
             .is_some());
     }
-    // The phase reached its end, so the next pass starts over and retries it.
     let saved = progress::load(&db, progress::OFFLOAD_BLOBS).await.unwrap();
     assert_eq!(saved.cursor, None);
 }

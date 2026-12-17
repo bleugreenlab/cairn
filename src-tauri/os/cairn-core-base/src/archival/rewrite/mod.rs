@@ -1,98 +1,3 @@
-//! Verify-then-rewrite of one execution's events into their durable archived
-//! form — the writer counterpart to [`crate::storage::events::reconstruct`].
-//!
-//! [`archive_execution`] is the single writer. Issue teardown calls it with the
-//! execution's live branch range before the branch is deleted; the recurring
-//! sweep ([`super::sweep`]) calls it with no range for leftovers. Every event
-//! still recorded `full` becomes one of these forms:
-//!
-//! - **gitcoord** (range present only): content addressed by a git coordinate
-//!   (`content_commit`) instead of stored verbatim, in two shapes distinguished
-//!   by `data_blob`:
-//!   - **read** (`data_blob` NULL) — a read whose every target is a single
-//!     in-repo tracked file. The heavy rendered `toolResult` is dropped — along
-//!     with Claude's verbatim `raw.tool_use_result` duplicate of it — and `data`
-//!     keeps a stub pinning `tool_input.paths` (the reconstruction contract).
-//!     Rewritten only after a **render-and-compare** against the stored
-//!     agent-seen bytes succeeds, so a coordinate read can never silently diverge
-//!     from what the agent actually saw, and `content_render_sha` records that
-//!     agreement. A mixed batch archives as a **hybrid read**: its reproducible
-//!     `file:` sections are git-addressed and the rest stays verbatim in a
-//!     placeholder skeleton.
-//!   - **write** (`data_blob` present) — the *assistant* event of a write batch
-//!     that committed. The heavy `toolUses[].input.changes[*].payload` bytes
-//!     are stripped; the remainder (model text, plus the change skeletons keyed
-//!     by target/mode) is zstd-compressed into `data_blob` while
-//!     `content_commit` pins the batch commit and `data` holds a label stub.
-//!     Reconstruction regenerates the per-change payload *view* from the commit,
-//!     so presentation-equivalence (not byte identity) is the contract and
-//!     `content_render_sha` does not apply. The paired short write `tool_result`
-//!     IS the change summary, so it is a plain zstd row that round-trips
-//!     byte-for-byte.
-//! - **blobbed**: assembled `system:prompt` and near-constant `system:init`
-//!   events, independent of git. Their constant parts are content-hashed into
-//!   the content store once and shared across executions; the per-run
-//!   remainder is inlined; a byte-exact verify gates each one. Store objects
-//!   are deliberately not owned by executions, so deleting one execution never
-//!   removes a blob another still references; collecting unreferenced objects
-//!   is not implemented.
-//! - **zstd**: everything else (run output, directory/glob reads, web/PDF/cairn
-//!   resource reads, out-of-repo paths, model text, thinking, artifacts), any
-//!   read that fails the compare, and every git-shaped row when no range is
-//!   given. The original `data` is compressed verbatim.
-//!
-//! # Store-native coordinates
-//!
-//! No checkout is consulted. Objects resolve from the project repository's git
-//! object database — the same `.git` that backs the project's jj store, so every
-//! sealed commit is already there — and coordinates are proven, not mapped:
-//!
-//! - A **range** (`base`, `tip`, `target_head`) is one branch's live fork
-//!   point, head, and integration-target head, resolved by the caller through
-//!   [`crate::diff::live_branch_range`]. An execution spans one branch per node
-//!   (a planner's and a builder's, say), so it is archived with the range of
-//!   every branch that still resolves. A proved landing can supply its own
-//!   range even after the source bookmark is gone.
-//! - The **pack** holds every object reachable from the branch tips and proved
-//!   landing endpoints but not
-//!   from the project default branch's head (`durable_head`), so every branch's
-//!   history survives branch deletion and `git gc`. Only the default branch is
-//!   excluded: a child issue's integration target is its parent's agent branch,
-//!   which is rebased and deleted in turn, so the child's pack runs down through
-//!   the parent's commits to the default branch. Empty ranges (true merges,
-//!   commit-less branches) store a NULL pack if all objects are durable.
-//!   `execution_history` keeps one display pair: the latest proved landing and
-//!   its job, or, without a landing, the latest branch with commits of its own.
-//! - **Recorded commits are packed too.** A branch is rebased whenever its base
-//!   advances, so by teardown most commits a transcript recorded are no longer
-//!   on it: still in the store, but unreachable once the branch is deleted and
-//!   collected. Every commit a write or run reported that still resolves is
-//!   therefore an extra pack tip. A write's coordinate stays the exact commit it
-//!   landed (reconstruction diffs it against its own parent), and a read's
-//!   replayed state stays the exact tree the agent read. A write whose commit
-//!   the store no longer knows stays zstd. Every coordinate is thus a branch
-//!   tip, a recorded commit, a fork point, or an ancestor of one, and all of
-//!   those outlive the branch: in the pack, or on the integration branch.
-//! - **Reads** stamp no commit, so each read tries its own job's branch first —
-//!   the replayed tracker commit (advanced by each committed write or run on
-//!   that branch), then `base`, then `tip` — and then the other branches the
-//!   same way. The first byte-exact match wins: any surviving commit that
-//!   reproduces the agent-seen bytes is a valid coordinate.
-//!
-//! An execution that already has an `execution_history` row (archived at an
-//! earlier teardown, then reopened) is archived without a range: replacing its
-//! pack could orphan the coordinates the first archival wrote.
-//!
-//! # Applying
-//!
-//! The pack and blobs are put to the database's content store first (the team
-//! store on a replica, the file store beside the private database), then the
-//! `execution_history` pointer row commits, then the event UPDATEs in bounded
-//! chunks, so a gitcoord row can never reference an absent pack and no single
-//! transaction grows with the transcript. Every UPDATE only touches a row still
-//! `full`, so a teardown and a sweep racing on one execution can never archive
-//! a row twice. A database with no content store archives nothing.
-
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -135,44 +40,25 @@ mod tests_system_blob;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testsupport;
 
-/// One content-addressed segment blob: the sha256 of its uncompressed bytes,
-/// and the zstd-compressed bytes (decompressed before they are put).
 pub(crate) type SegmentBlob = (String, Vec<u8>);
 
-/// A hash-addressed [`ArchivedShape::Blobbed`] plus the blobs it references
-/// (a system prompt's static segments, or a system init's skeleton + tool set).
 pub(crate) type BlobbedShape = (ArchivedShape, Vec<SegmentBlob>);
 
-/// Which hash-addressed system-event consumer a blobbed rewrite serves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SystemBlobKind {
     Prompt,
     Init,
 }
 
-/// A builder for one of the two hash-addressed system-event shapes.
 type SystemBlobBuilder = fn(&Event) -> Result<Option<BlobbedShape>, String>;
 
-/// One job's replay range and optional proved landing, in the repository
-/// that holds its objects.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveRange {
-    /// The branch, matched against `jobs.branch` to find which range an event's
-    /// run worked on.
     pub branch: String,
-    /// The project repository. It is the git backend of the project's jj store,
-    /// so every sealed commit is in its object database, and reconstruction
-    /// later builds its [`ObjectStore`] over the same path.
     pub repo_path: PathBuf,
-    /// The branch's fork point from its integration target.
     pub base: String,
-    /// The branch head.
     pub tip: String,
-    /// The integration target's head the fork point was taken against.
     pub target_head: String,
-    /// The project default branch's head: the one ref guaranteed to outlive
-    /// the branch, and so the only one the pack excludes. It equals
-    /// `target_head` unless the integration target is another agent branch.
     pub durable_head: String,
     pub landing: Option<(String, crate::landing::NodeLandingRange)>,
 }
@@ -196,57 +82,30 @@ impl ArchiveRange {
     }
 }
 
-/// One execution to archive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArchiveTarget {
     pub execution_id: String,
-    /// Job ranges, oldest first, all in one repository. With no range the
-    /// writer uses only zstd and blobbed shapes and writes no history pair.
     pub ranges: Vec<ArchiveRange>,
 }
 
-/// Per-execution archival outcome. `mismatch_fallback` counts reads that
-/// resolved bytes at a durable commit but failed the render-and-compare at every
-/// candidate: the signature of replay drift, an uncommitted edit, or a
-/// divergence between the live and archived read composition.
-///
-/// The summary is the per-execution record of verification, so the misses it
-/// counts (`unresolvable_coordinate`, `render_failed`) are logged only at debug
-/// while the writer runs.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ArchiveSummary {
     pub gitcoord_read: usize,
     pub gitcoord_write: usize,
-    /// Mixed-target reads archived per-section: the reproducible `file:` sections
-    /// git-addressed, the rest stored verbatim in a placeholder skeleton.
     pub hybrid_read: usize,
     pub zstd: usize,
-    /// Assembled `system:prompt` events rewritten to content-addressed segments.
     pub system_prompt: usize,
-    /// Near-constant `system:init` events rewritten to a content-addressed
-    /// skeleton plus a deduped tool-set and the inlined varying fields.
     pub system_init: usize,
     pub mismatch_fallback: usize,
-    /// Reads with no target a git coordinate could reproduce (every target a
-    /// `?branch` read, a glob or multi-file search, an out-of-repo path, or a
-    /// resource or web read), sent straight to zstd with no coordinate resolved
-    /// and no render attempted. Counted within `zstd`, like `mismatch_fallback`.
     pub ineligible_read: usize,
-    /// Committed writes whose recorded commit the repository no longer knows
-    /// (collected before archival, or sealed somewhere never exported), and so
-    /// fell to zstd.
     pub unresolved_write: usize,
-    /// Candidate `(commit, path)` coordinates verification could not resolve: a
-    /// file absent at a fork point, an out-of-repo path. Expected in quantity.
     pub unresolvable_coordinate: usize,
-    /// Resolved blobs the renderer failed to render during verification.
     pub render_failed: usize,
     pub bytes_before: usize,
     pub bytes_after: usize,
 }
 
 impl ArchiveSummary {
-    /// Rows this pass rewrote.
     pub fn rows(&self) -> usize {
         self.gitcoord_read
             + self.gitcoord_write
@@ -256,7 +115,6 @@ impl ArchiveSummary {
             + self.system_init
     }
 
-    /// Fold another execution's outcome into a running total.
     pub fn absorb(&mut self, other: &ArchiveSummary) {
         self.gitcoord_read += other.gitcoord_read;
         self.gitcoord_write += other.gitcoord_write;
@@ -273,9 +131,6 @@ impl ArchiveSummary {
         self.bytes_after += other.bytes_after;
     }
 
-    /// Reads resolved bytes but none reproduced at any durable commit. The
-    /// expected signature of a live/archived read-composition divergence, which
-    /// must never hide behind a green run.
     pub fn all_reads_mismatched(&self) -> bool {
         self.mismatch_fallback > 0 && self.gitcoord_read == 0 && self.hybrid_read == 0
     }
@@ -306,36 +161,12 @@ impl fmt::Display for ArchiveSummary {
     }
 }
 
-/// One execution archives at a time, process-wide, across teardown and the
-/// sweep alike.
-///
-/// Archival is maintenance over transcripts nobody appends to any more: only
-/// the teardown that queued it waits for it, and those run detached. Closing a
-/// coordinator issue resolves its whole subtree within seconds, each resolution
-/// spawning its own teardown, so an uncapped writer classified a dozen large
-/// transcripts on a dozen cores at once and interleaved their UPDATE chunks on
-/// the runtime. Serialized, a storm of closes costs one blocking core and one
-/// stream of writes, for longer.
-///
-/// The archive offload ([`super::offload`]) takes it per page, so a teardown
-/// waits behind at most one page of it.
 pub(crate) static ARCHIVAL_GATE: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
 
-/// Archive one execution's still-`full` events.
-///
-/// With a range, the writer packs the branch's objects, writes
-/// `execution_history`, and attempts git coordinates; without one it writes only
-/// zstd and blobbed shapes. On error nothing past the last committed chunk is
-/// written and the remaining rows stay `full` for a later pass to retry. Waits
-/// for [`ARCHIVAL_GATE`] first.
 pub async fn archive_execution(
     db: &LocalDb,
     target: ArchiveTarget,
 ) -> Result<ArchiveSummary, String> {
-    // The heavy bytes go to the content store, and the database keeps only
-    // pointers. Every production database has one (the team store on a replica,
-    // the file store on the private database), so a handle without one archives
-    // nothing rather than writing the bytes back inline.
     let Some(store) = db.content_store().cloned() else {
         return Err(format!(
             "archival: execution {} not archived: this database has no content store",
@@ -378,10 +209,6 @@ pub async fn archive_execution(
         }
     }
 
-    // Classification shells out to git, builds the execution pack, walks git
-    // objects, and compresses fallback payloads. Keep that synchronous unit off
-    // the async runtime; the non-Send `ObjectStore` is created and dropped
-    // entirely inside the blocking worker before the apply await.
     let renderer = db.archived_file_renderer();
     let Classified {
         updates,
@@ -403,10 +230,6 @@ fn is_full(event: &Event) -> bool {
     event.storage_mode.as_deref().unwrap_or("full") == "full"
 }
 
-// ---------------------------------------------------------------------------
-// Phase A: gather everything via async DB reads (no ObjectStore alive here).
-// ---------------------------------------------------------------------------
-
 struct RunJob {
     id: String,
     branch: Option<String>,
@@ -415,31 +238,15 @@ struct RunJob {
 struct Loaded {
     execution_id: String,
     repository_id: String,
-    /// An earlier archival already wrote this execution's pack.
     has_history: bool,
-    /// Each run's job identity and optional branch, the replay matching key.
     run_jobs: HashMap<String, RunJob>,
-    /// Every event across all the execution's runs (including sub-agent task
-    /// runs) in global chronological order, so interleaved task commits replay
-    /// in the order they actually landed on the shared branch.
+    // WHY: Replay order is chronological: task-run commits share the
+    // branch, and reordering changes which tracker commit a read sees.
     events: Vec<Event>,
 }
 
-/// Read one execution's metadata and every event it recorded.
-///
-/// The metadata is one short read. The events are read run by run, in pages of
-/// at most [`reconstruct::RECONSTRUCT_BATCH_ROWS`] rows or
-/// [`reconstruct::RECONSTRUCT_BATCH_BYTES`] stored bytes, each page its own
-/// short read keyed on `(sequence, rowid)` along `idx_events_run_sequence`,
-/// with a yield between pages. A coordinator's transcript runs to tens of
-/// thousands of rows, and one read over all of them held a transaction open
-/// long enough to stop the logical-log checkpoint (tenet 1260); paging bounds
-/// the transaction, not the memory. The rows still accumulate here, because
-/// classification needs the whole set at once (the tool map, the commit
-/// pre-pass, and the pack tips).
-///
-/// The result is sorted by `(created_at, sequence, rowid)`: the chronological
-/// order the classifier replays, with `rowid` making ties deterministic.
+// WHY: One long read transaction over a coordinator's transcript stalled
+// the logical-log checkpoint, so each page is its own short read.
 async fn load(db: &LocalDb, execution_id: &str) -> DbResult<Option<Loaded>> {
     let Some((mut loaded, run_ids)) = load_metadata(db, execution_id).await? else {
         return Ok(None);
@@ -465,8 +272,6 @@ async fn load(db: &LocalDb, execution_id: &str) -> DbResult<Option<Loaded>> {
     Ok(Some(loaded))
 }
 
-/// The next page of `run_id`'s events after `(sequence, rowid)`, each with its
-/// rowid.
 async fn load_event_page(
     db: &LocalDb,
     run_id: &str,
@@ -510,8 +315,6 @@ async fn load_event_page(
     .await
 }
 
-/// The execution's metadata and its run ids, in one short read. `None` when no
-/// job names the execution.
 async fn load_metadata(
     db: &LocalDb,
     execution_id: &str,
@@ -575,13 +378,6 @@ async fn load_metadata(
     .await
 }
 
-// ---------------------------------------------------------------------------
-// Phase B: synchronous classification (builds + drops the ObjectStore here).
-// ---------------------------------------------------------------------------
-
-/// One event's rewrite: the row `id` and the [`ArchivedShape`] it becomes. The
-/// shape's [`ArchivedShape::encode`] yields the column values `apply` binds, so
-/// the writer can never set a combination the reader's `decode` would reject.
 #[derive(Clone)]
 struct EventUpdate {
     id: String,
@@ -604,25 +400,17 @@ struct Classified {
     updates: Vec<EventUpdate>,
     summary: ArchiveSummary,
     history: Option<ExecHistory>,
-    /// Content-addressed segment blobs to put (hash, zstd bytes). Shared across
-    /// executions; a re-put of an existing hash is a no-op.
     blobs: Vec<SegmentBlob>,
 }
 
-/// The git half of classification, present only when ranges were given.
 struct GitContext<'a> {
     store: ObjectStore,
     ranges: &'a [ArchiveRange],
     run_jobs: &'a HashMap<String, RunJob>,
-    /// Per range, the replay tracker: the commit that branch most plausibly sat
-    /// at when a read ran. It starts at the fork point and advances on each
-    /// committed write or run on the branch.
     current: Vec<String>,
 }
 
 impl GitContext<'_> {
-    /// The range a run worked on: its job's branch, or the only range when the
-    /// job's branch is unknown.
     fn range_of(&self, run_id: &str) -> Option<usize> {
         let job = self.run_jobs.get(run_id);
         let own = job.and_then(|job| {
@@ -638,18 +426,12 @@ impl GitContext<'_> {
         own.or_else(|| (self.ranges.len() == 1).then_some(0))
     }
 
-    /// Advance the replay tracker of the branch `run_id` worked on.
     fn advance(&mut self, run_id: &str, commit: String) {
         if let Some(index) = self.range_of(run_id) {
             self.current[index] = commit;
         }
     }
 
-    /// The commits a read is tried at, in order: on the run's own branch the
-    /// replayed tracker, the fork point, and the head, then the same for every
-    /// other branch — de-duplicated. Every candidate outlives the branch by
-    /// construction (a recorded commit is packed). Extra candidates cost only a
-    /// render: the byte compare decides.
     fn read_candidates(&self, run_id: &str) -> Vec<String> {
         let own = self.range_of(run_id);
         let order = own
@@ -668,10 +450,6 @@ impl GitContext<'_> {
     }
 }
 
-/// The range `execution_history` records for the node-diff fallback, which
-/// keeps one base/tip pair per execution. The last proved landing owns that
-/// pair, even if a later job had live changes. Without a landing use the last
-/// branch with commits, or the last branch if none have commits.
 fn primary_range(ranges: &[ArchiveRange]) -> &ArchiveRange {
     ranges
         .iter()
@@ -691,10 +469,8 @@ fn classify(
     let mut git: Option<GitContext<'_>> = None;
     let mut summary = ArchiveSummary::default();
 
-    // Pre-pass: resolve every commit a write or run recorded. A write's commit
-    // sha lives on the *later* `tool_result`, but the heavy payload it
-    // coordinates lives on the *earlier* assistant event, so the strip decision
-    // needs the pairing up front; and the pack must hold every recorded commit.
+    // WHY: A write's payload sits on an earlier assistant event than the
+    // tool_result carrying its commit, so pair them before deciding what to strip.
     let (write_commits, run_commits) = match ranges.first() {
         Some(first) => {
             let mut commits = CommitResolver::new(&first.repo_path);
@@ -761,20 +537,14 @@ fn classify(
 
     let mut updates: Vec<EventUpdate> = Vec::new();
     let mut blobs: Vec<SegmentBlob> = Vec::new();
-    // Per write commit, the repo paths its diff touches (`None`: unresolvable).
     let mut diff_paths: HashMap<String, Option<HashSet<String>>> = HashMap::new();
 
     for event in &loaded.events {
-        // Idempotency: never re-archive an already-rewritten row (a stub would be
-        // re-read as if it were original content).
         if !is_full(event) {
             continue;
         }
         summary.bytes_before += event.data.len();
 
-        // Assembled system prompts and near-constant system inits archive to
-        // content-addressed blobs independent of git, so handle them before any
-        // tool classification and regardless of the range.
         let system_blob: Option<(SystemBlobKind, SystemBlobBuilder)> =
             match event.event_type.as_str() {
                 "system:prompt" => Some((SystemBlobKind::Prompt, build_system_prompt_shape)),
@@ -807,10 +577,6 @@ fn classify(
         let is_result = matches!(event.event_type.as_str(), "tool_result" | "result");
 
         if !is_result {
-            // An assistant event whose write batch committed to a commit the
-            // store still knows is gitcoord-stripped; everything else (model
-            // text, user, thinking, an uncommitted write's assistant event) is
-            // plain zstd.
             try_assistant_write(
                 event,
                 tool_name,
@@ -837,9 +603,6 @@ fn classify(
                 )?;
             }
             (Some("write"), git) => {
-                // The short write result IS the change summary: nothing heavy to
-                // strip, and reconstruction returns it verbatim. A committed batch
-                // advances its branch's replay tracker.
                 if let (Some(commit), Some(git)) = (
                     event_tool_use_id(&event.data).and_then(|id| write_commits.get(&id)),
                     git,
@@ -849,8 +612,6 @@ fn classify(
                 push_zstd(event, tool_name, &mut updates, &mut summary)?;
             }
             (Some("run"), Some(git)) => {
-                // Run output is never reconstructable, but a run that committed
-                // (commit-barrier outcome) advances the tracker.
                 if let Some(full) = run_commits.get(&event.id) {
                     git.advance(&event.run_id, full.clone());
                 }
@@ -860,7 +621,6 @@ fn classify(
         }
     }
 
-    // Drop the non-Send store before returning to the async caller.
     drop(git);
     Ok(Classified {
         updates,

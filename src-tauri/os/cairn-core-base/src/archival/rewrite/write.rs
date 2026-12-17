@@ -1,27 +1,13 @@
 use super::*;
 
-/// A write batch that committed, resolved against the repository.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct CommittedWrite {
-    /// The full commit id the batch landed.
     pub(super) commit: String,
-    /// Indices of the batch's changes the report lists as applied.
     pub(super) applied: HashSet<usize>,
 }
 
-/// The modes whose committed effect is exactly the target file's diff, which
-/// reconstruction re-injects in place of the payload. Every other mode's
-/// payload (a rename's names, a `unified_patch` envelope) carries something the
-/// diff does not, so it stays.
 const FILE_CONTENT_MODES: [&str; 4] = ["create", "replace", "append", "patch"];
 
-/// Pair every committed write to its assistant event. A write's commit sha is
-/// reported on its `tool_result`, but the heavy payload it coordinates lives on
-/// the assistant event that issued the call; this maps the shared `tool_use_id`
-/// to the resolved commit so the assistant pass can find it. A batch that did
-/// not commit (preview, resource-only, failure) or whose commit the repository
-/// no longer knows is absent from the map; the latter are counted in the second
-/// return value.
 pub(super) fn build_write_commits(
     commits: &mut CommitResolver<'_>,
     events: &[Event],
@@ -63,8 +49,6 @@ pub(super) fn build_write_commits(
     (resolved, unresolved)
 }
 
-/// Map every run `tool_result` whose commit barrier landed a commit the
-/// repository still knows to that full commit id, keyed by event id.
 pub(super) fn build_run_commits(
     commits: &mut CommitResolver<'_>,
     events: &[Event],
@@ -91,23 +75,6 @@ pub(super) fn build_run_commits(
     resolved
 }
 
-/// Gitcoord-strip the assistant event of a write batch whose commit the
-/// execution pack keeps: drop the payload of every change reconstruction will
-/// re-inject from the commit's diff, keep the rest of the event (model text,
-/// change skeletons, and every other payload) zstd-compressed in `data_blob`,
-/// and pin the batch commit in `content_commit`.
-///
-/// A payload is dropped only when its change applied, its mode is a
-/// file-content mode, and its `file:` path has a section in the commit's diff:
-/// exactly the changes [`reconstruct`] fills back in. Resource targets in a
-/// combo write, `unified_patch` envelopes, renames, and failed items keep their
-/// payloads, so nothing the agent wrote is lost.
-///
-/// Every other non-result event falls to plain zstd, which preserves it
-/// verbatim: one with no committed write, one bundling writes to several
-/// distinct commits (a single coordinate cannot address them), one whose commit
-/// the repository no longer knows or whose diff cannot be rendered, and one
-/// with no payload to drop.
 pub(super) fn try_assistant_write(
     event: &Event,
     tool_name: Option<&str>,
@@ -153,8 +120,6 @@ pub(super) fn try_assistant_write(
     Ok(())
 }
 
-/// Whether reconstruction regenerates this change's payload from the commit's
-/// diff: a file-content mode on a non-empty `file:` path the diff touches.
 fn reinjected_from_diff(change: &serde_json::Map<String, Value>, paths: &HashSet<String>) -> bool {
     let file_content = change
         .get("mode")
@@ -167,8 +132,6 @@ fn reinjected_from_diff(change: &serde_json::Map<String, Value>, paths: &HashSet
     file_content && path.is_some_and(|path| !path.is_empty() && paths.contains(&path))
 }
 
-/// The single commit an assistant event's write batch landed, or `None` when no
-/// tool use committed or several did to distinct commits.
 fn committed_write_for_event<'a>(
     data: &str,
     write_commits: &'a HashMap<String, CommittedWrite>,
@@ -194,16 +157,8 @@ fn committed_write_for_event<'a>(
     found
 }
 
-/// Drop the `changes[*].payload` of every change `strippable(tool_id, index,
-/// change)` selects, keeping target/mode and the rest of the call shell, and
-/// return the remainder with the number of payloads dropped.
-///
-/// Strips both copies the backends record: the authoritative
-/// `toolUses[].input.changes[*].payload`, and the single-tool-use duplicate
-/// `toolInput.changes[*].payload` (`agent_process::stream` mirrors a lone tool
-/// call's input into a top-level `toolInput`). The renderer and reconstruction
-/// key off `toolUses`, so the `toolInput` copy is vestigial — but it is just as
-/// heavy, so a payload dropped from one is dropped from both.
+// WHY: `agent_process::stream` mirrors a lone tool call's input into a
+// top-level `toolInput` as heavy as `toolUses`, so payloads are stripped from both.
 pub(super) fn strip_change_payloads(
     data: &str,
     mut strippable: impl FnMut(&str, usize, &serde_json::Map<String, Value>) -> bool,
@@ -230,8 +185,6 @@ pub(super) fn strip_change_payloads(
     (value.to_string(), stripped)
 }
 
-/// Remove `payload` from each selected element of an input value's `changes`
-/// array, returning how many were removed.
 fn strip_changes_payloads<F>(input: Option<&mut Value>, tool_id: &str, strippable: &mut F) -> usize
 where
     F: FnMut(&str, usize, &serde_json::Map<String, Value>) -> bool,
@@ -255,8 +208,6 @@ where
     stripped
 }
 
-/// The gitcoord-write stub kept in `data`: just enough for a list-row label
-/// before reconstruction restores the remainder from `data_blob`.
 fn gitcoord_write_stub(event: &Event) -> String {
     json!({ "eventType": event.event_type, "archived": "gitcoord_write" }).to_string()
 }
