@@ -1,5 +1,3 @@
-//! The OpenAI Images API's reply JSON.
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -8,7 +6,6 @@ pub struct ImagesResponse {
     pub created: Option<i64>,
     #[serde(default)]
     pub data: Vec<ImageData>,
-    /// The size every image was served at, when the server says.
     #[serde(default)]
     pub size: Option<String>,
     #[serde(default)]
@@ -21,11 +18,8 @@ pub struct ImagesResponse {
 pub struct ImageData {
     #[serde(default)]
     pub b64_json: Option<String>,
-    /// Returned instead of `b64_json` by models and servers that default to
-    /// URLs.
     #[serde(default)]
     pub url: Option<String>,
-    /// The prompt the model actually drew, for models that rewrite it.
     #[serde(default)]
     pub revised_prompt: Option<String>,
 }

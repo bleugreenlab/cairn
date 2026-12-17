@@ -1,6 +1,3 @@
-//! The OpenAI Images request and replies, pinned against the API reference
-//! (developers.openai.com, Images › Create image and Create image edit).
-
 use std::time::Duration;
 
 use serde_json::{json, Map};
@@ -56,7 +53,6 @@ fn the_generations_body_is_the_documented_request() {
     assert!(generations_body(&generation, colliding.as_object().unwrap()).is_err());
 }
 
-/// The OpenAI reference's generation reply for a GPT Image model.
 fn documented_reply() -> String {
     format!(
         r#"{{
@@ -111,7 +107,6 @@ fn a_dall_e_style_reply_carries_its_revised_prompt_and_may_be_url_only() {
         reply.data[0].revised_prompt.as_deref(),
         Some("A tall white lighthouse at dusk")
     );
-    // Token usage without its breakdown, as compatible servers send it.
     let usage = read(r#"{"data":[],"usage":{"input_tokens":12,"output_tokens":4160}}"#)
         .unwrap()
         .usage
@@ -138,7 +133,6 @@ fn the_generation_post_goes_to_its_path_as_json() {
     assert_eq!(request.json(), body);
 }
 
-/// The multipart parts of `body` under `boundary`: (headers, content).
 fn parts(body: &[u8], boundary: &str) -> Vec<(String, Vec<u8>)> {
     let delimiter = format!("--{boundary}").into_bytes();
     let mut out = Vec::new();
@@ -268,7 +262,6 @@ fn an_edit_sends_its_fields_images_in_order_and_mask_as_multipart() {
         files[2].0
     );
     assert_eq!(files[2].1, mask.bytes);
-    // The endpoint's JSON content type never reaches a multipart body.
     assert!(!request.head.to_lowercase().contains("application/json"));
 }
 

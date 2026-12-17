@@ -1,18 +1,3 @@
-//! Project upstream ctok's v4.7 vocabulary into the reduced form this crate
-//! embeds, and check that the embedded copy is still exactly that projection.
-//!
-//! ```text
-//! cargo run --example vocab -- /path/to/ctok            # check
-//! cargo run --example vocab -- /path/to/ctok --write    # repin
-//! ```
-//!
-//! The reduction keeps the v4.7 piece strings, the byte-prefix keys and the
-//! contraction suffixes, and drops the witness metadata that pins each piece to
-//! the probe it was measured with. The check compares the three sets
-//! independently, so a difference in one of them cannot hide inside a matching
-//! total, and it compares the upstream commit the data claims with the commit
-//! the given checkout is on.
-
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeSet,
@@ -20,8 +5,6 @@ use std::{
     process::Command,
 };
 
-/// Upstream's own grouping is provenance, not meaning: every group but the byte
-/// fallback is a cost-1 piece.
 const BYTE_GROUP: &str = "bytes_fallback";
 const CONTRACTION_GROUP: &str = "contractions";
 
@@ -72,8 +55,6 @@ fn main() {
         }
     }
     for piece in set(&embedded, "pieces") {
-        // `parse` decodes the named marker atoms only. A byte-escaped bracket
-        // would silently tile as its literal characters.
         if piece.contains("\u{27e8}0x") || piece.contains("\u{27e8}caps\u{27e9}") {
             println!("  unparseable piece: {piece:?}");
             failed = true;
@@ -151,7 +132,6 @@ fn set(doc: &Value, field: &str) -> BTreeSet<String> {
         .collect()
 }
 
-/// One entry per line, so a repin's diff is the set difference.
 fn render(doc: &Value) -> String {
     let mut out = serde_json::to_string_pretty(doc).expect("reduced vocabulary serializes");
     out.push('\n');
