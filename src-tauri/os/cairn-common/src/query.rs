@@ -117,6 +117,7 @@ const STATIC_QUERY_KEYS: &[&str] = &[
     "head_offset",
     "multiline",
     "only_matching",
+    "exclude",
     // Shared read-view continuation for a single line larger than the batch
     // budget, consumed together with `offset` to resume within a line.
     "char_offset",
@@ -184,10 +185,27 @@ pub fn encode_query_params(params: &[QueryParam]) -> String {
     cairn_uri::query::encode_query_params(params)
 }
 
+pub const GREP_MODIFIER_KEYS: &[&str] = &[
+    "grep",
+    "-i",
+    "-n",
+    "-A",
+    "-B",
+    "-C",
+    "context",
+    "head_limit",
+    "head_offset",
+    "multiline",
+    "only_matching",
+    "output_mode",
+    "exclude",
+];
+
 /// Read modifiers shared by normalization and the affordance renderer.
 /// The value grammar is deliberately narrow: an invalid suffix remains text.
 pub const READ_MODIFIERS: &[(&str, &str, bool)] = &[
     ("grep", "text", false),
+    ("exclude", "text", false),
     ("-i", "bool", false),
     ("-n", "bool", false),
     ("multiline", "bool", false),
@@ -344,6 +362,7 @@ const WINDOWED_GREP: &str = "the window chooses the lines, and grep searches wit
 const SINGLE_BODY_COUNT: &str =
     "a single body is one file's worth of text, so its count answers whether it matches";
 const UNKNOWN_OUTPUT_MODE: &str = "a single body's grep renders content";
+const EXCLUDE_WITHOUT_GREP: &str = "exclude= removes lines from a grep's matches; add grep= (grep=^ matches every line, so grep=^&exclude=B reads everything except B)";
 
 /// `lines 11–50`, `lines 11 onward` or `the last 5 lines`: the window an
 /// `offset`/`limit` pair names.
@@ -408,23 +427,6 @@ fn escape_malformed_percents(text: &str) -> String {
     fixed
 }
 
-/// Bring a read target to the form its reader accepts wherever the request
-/// can mean exactly one thing, and return what was changed. A read mutates
-/// nothing and shows what it returned, so a definite rewrite is carried out
-/// and named rather than refused (tenet 1463). The target is returned
-/// unchanged, byte for byte, when nothing applies.
-///
-/// - A `%` not followed by two hex digits is a literal `%`, repaired in its own
-///   parameter; a `sql=`/`q=` value is taken verbatim and never rewritten.
-/// - Empty segments (`//`, a trailing `/`) in a `cairn://` address are dropped.
-/// - `cairn://p/P/N/E` reads that execution at `cairn://p/P/N/executions/E`;
-///   an unknown family close to exactly one known one reads that one.
-/// - `pattern` is `grep`; `lines=A-B` is `offset=A-1&limit=B-A+1`.
-/// - A non-integer window or context value is dropped, so its default applies.
-/// - On a `cairn://` body, grep's `files_with_matches` is `count`, and any other
-///   unknown output mode is dropped.
-/// - grep beside `offset` is left to the reader, which alone knows whether
-///   `offset` is a line window ([`windowed_grep_adjustment`]).
 pub fn normalize_read_target(
     target: &str,
 ) -> Result<(String, Vec<crate::adjustment::Adjustment>), String> {
@@ -556,6 +558,19 @@ pub fn normalize_read_target(
             param.key = "grep".to_string();
             adjustments.push(Adjustment::new("?pattern", "`pattern`", "`grep`", ALIAS));
             changed = true;
+        }
+    }
+    if !identity.starts_with("http://") && !identity.starts_with("https://") {
+        if let Some(exclude) = params.iter().find(|p| p.key == "exclude") {
+            if !has(&params, "grep") {
+                return Err(EXCLUDE_WITHOUT_GREP.to_string());
+            }
+            if exclude.value.is_empty() {
+                return Err(
+                    "Empty 'exclude' pattern; omit 'exclude' or give the lines to drop from grep's matches"
+                        .to_string(),
+                );
+            }
         }
     }
     if let Some(at) = params
@@ -808,6 +823,38 @@ mod normalize_read_target_tests {
             said.iter().any(|line| line.contains("literal `%`")),
             "{said:?}"
         );
+    }
+
+    #[test]
+    fn exclude_needs_grep_and_a_pattern() {
+        for target in ["cairn://logs?exclude=x", "file:src?exclude=x"] {
+            let refused = normalize_read_target(target).unwrap_err();
+            assert!(refused.contains("grep=^"), "{refused}");
+        }
+        let empty = normalize_read_target("file:src?grep=a&exclude=").unwrap_err();
+        assert!(empty.contains("'exclude'"), "{empty}");
+        let kept = "file:src?grep=a&exclude=b";
+        assert_eq!(normalized(kept), (kept.to_string(), Vec::new()));
+        let web = "https://example.com/search?exclude=x";
+        assert_eq!(normalized(web).0, web);
+        let (mapped, _) = normalized("file:src?grep=foo exclude=bar");
+        assert_eq!(
+            split_target_query(&mapped).unwrap().params,
+            parse_query_params("grep=foo&exclude=bar").unwrap()
+        );
+    }
+
+    #[test]
+    fn every_grep_modifier_is_a_split_key_and_a_read_modifier() {
+        for key in GREP_MODIFIER_KEYS {
+            assert!(is_query_key(key), "{key} must split");
+            assert!(
+                READ_MODIFIERS
+                    .iter()
+                    .any(|(modifier, _, _)| modifier == key),
+                "{key} must be a read modifier"
+            );
+        }
     }
 
     #[test]

@@ -1299,26 +1299,13 @@ fn render_sql_json_lines(
     lines.join("\n")
 }
 
-/// Grep-family params consumed by the universal grep stage before the body is
-/// rendered. `glob` is deliberately excluded: it is `/changed`'s own pushdown
-/// filter, applied by the renderer before grep, and is rejected on every other
-/// materialized body by `body_grep_payload`.
-const GREP_FAMILY_KEYS: &[&str] = &[
-    "grep",
-    "-i",
-    "-n",
-    "-A",
-    "-B",
-    "-C",
-    "context",
-    "head_limit",
-    "head_offset",
-    "limit",
-    "offset",
-    "multiline",
-    "only_matching",
-    "output_mode",
-];
+fn grep_family_keys() -> Vec<&'static str> {
+    cairn_common::query::GREP_MODIFIER_KEYS
+        .iter()
+        .copied()
+        .chain(["offset", "limit"])
+        .collect()
+}
 
 /// A render limit large enough to materialize the entire filtered set of a
 /// record collection (`/issues`, `/messages`) under grep, replacing the default
@@ -1651,9 +1638,8 @@ pub async fn produce_cairn_resource(
         | CairnResource::ProjectSearch { .. }
         | CairnResource::WorkspaceSearch
         | CairnResource::JobSearch { .. } => {
-            let mut view_keys: Vec<&str> = GREP_FAMILY_KEYS
-                .iter()
-                .copied()
+            let mut view_keys: Vec<&str> = grep_family_keys()
+                .into_iter()
                 .filter(|key| !matches!(*key, "offset" | "limit"))
                 .collect();
             view_keys.push("char_offset");
@@ -1676,9 +1662,8 @@ pub async fn produce_cairn_resource(
         CairnResource::StoredSearch { .. }
         | CairnResource::Searches
         | CairnResource::NodeSearches { .. } => {
-            let mut view_keys: Vec<&str> = GREP_FAMILY_KEYS
-                .iter()
-                .copied()
+            let mut view_keys: Vec<&str> = grep_family_keys()
+                .into_iter()
                 .filter(|key| !matches!(*key, "offset" | "limit"))
                 .collect();
             view_keys.push("char_offset");
@@ -1693,7 +1678,7 @@ pub async fn produce_cairn_resource(
             }
         }
         CairnResource::NodePermission { .. } | CairnResource::TaskPermission { .. } => {
-            let mut params = strip_params(&split.params, GREP_FAMILY_KEYS);
+            let mut params = strip_params(&split.params, &grep_family_keys());
             params.retain(|param| param.key != "char_offset");
             let card = off_frame(|| read_permission_card(orch, &resource, &params)).await;
             Some(card.map(|card| {
@@ -1800,7 +1785,7 @@ pub async fn produce_cairn_resource(
     // universal window and grep project captured text alone while state rides
     // above it as notes, and `format=json` is one unwindowed object.
     if let CairnResource::ExecutionOutput { owner } = &resource {
-        let mut view_keys = GREP_FAMILY_KEYS.to_vec();
+        let mut view_keys = grep_family_keys();
         view_keys.push("char_offset");
         let params = &split.params;
         return off_frame(|| {
@@ -1861,9 +1846,8 @@ pub async fn produce_cairn_resource(
             let caller_pages = renderer_pages
                 && (find_query_value(&split.params, "offset").is_some()
                     || find_query_value(&split.params, "limit").is_some());
-            let grep_keys: Vec<&str> = GREP_FAMILY_KEYS
-                .iter()
-                .copied()
+            let grep_keys: Vec<&str> = grep_family_keys()
+                .into_iter()
                 .filter(|key| !renderer_pages || !matches!(*key, "offset" | "limit"))
                 .collect();
             let mut body_params = strip_params(&split.params, &grep_keys);
@@ -2296,7 +2280,7 @@ async fn resolve_record_tail(
         _ => {}
     }
 
-    let mut probe = strip_params(params, GREP_FAMILY_KEYS);
+    let mut probe = strip_params(params, &grep_family_keys());
     probe.retain(|param| param.key != "char_offset");
     for (key, value) in [("offset", "0"), ("limit", "1")] {
         probe.push(QueryParam {

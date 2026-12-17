@@ -1109,6 +1109,7 @@ pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'stat
             "limit",
             "multiline",
             "only_matching",
+            "exclude",
             "branch",
         ]
     } else if find_query_value(params, "ast").is_some() {
@@ -2589,6 +2590,7 @@ mod tests {
             multiline: None,
             line_window: None,
             only_matching: None,
+            exclude: None,
             lines_unaddressable: false,
             whole_lines: false,
         };
@@ -3085,6 +3087,21 @@ mod tests {
                 &payload
             ),
             (false, "files_with_matches".to_string())
+        );
+    }
+
+    #[test]
+    fn a_file_grep_accepts_every_grep_modifier() {
+        let accepted = file_read_accepted_keys(&[QueryParam {
+            key: "grep".into(),
+            value: "x".into(),
+        }]);
+        for key in cairn_common::query::GREP_MODIFIER_KEYS {
+            assert!(accepted.contains(key), "file grep must accept `{key}`");
+        }
+        assert_eq!(
+            grep_projection("grep=x&exclude=y").exclude.as_deref(),
+            Some("y")
         );
     }
 

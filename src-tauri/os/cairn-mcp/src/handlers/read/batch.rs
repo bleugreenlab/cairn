@@ -928,20 +928,7 @@ fn classify_resource(target: &str) -> Option<(CairnResource, Vec<QueryParam>)> {
 /// before the body is fetched/forwarded — the grep runs client-side over the
 /// rendered text. `offset`/`limit` are stripped by `split_line_scope`; the rest
 /// are stripped here.
-const GREP_STRIP_KEYS: &[&str] = &[
-    "grep",
-    "-i",
-    "-n",
-    "-A",
-    "-B",
-    "-C",
-    "context",
-    "head_limit",
-    "head_offset",
-    "multiline",
-    "only_matching",
-    "output_mode",
-];
+const GREP_STRIP_KEYS: &[&str] = cairn_common::query::GREP_MODIFIER_KEYS;
 
 /// Drop `keys` from a target's query, rebuilding the URL without them. Left
 /// byte-for-byte when there is nothing to strip, so plain URLs are untouched.

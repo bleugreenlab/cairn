@@ -60,9 +60,7 @@ pub(crate) fn render_tree_grep_loading<T>(
     render_selected_tree_grep(&load(&entries)?, payload, &matcher, files_selected)
 }
 
-fn prepare_tree_grep(
-    payload: &GrepPayload,
-) -> Result<(grep_regex::RegexMatcher, TreeGrepSelection), String> {
+fn prepare_tree_grep(payload: &GrepPayload) -> Result<(GrepMatcher, TreeGrepSelection), String> {
     let output_mode = payload
         .output_mode
         .as_deref()
@@ -126,7 +124,7 @@ impl TreeGrepSelection {
 fn render_selected_tree_grep<'a>(
     files: impl IntoIterator<Item = &'a (String, Vec<u8>)>,
     payload: &GrepPayload,
-    matcher: &grep_regex::RegexMatcher,
+    matcher: &GrepMatcher,
     files_selected: usize,
 ) -> Result<GrepWindow, String> {
     let output_mode = payload
@@ -176,7 +174,7 @@ fn finish_tree_grep(
 ) -> GrepWindow {
     let mut window = window_grep_lines(
         tree.lines,
-        &payload.pattern,
+        payload.no_matches_body(),
         output_mode,
         payload.line_numbers.unwrap_or(true),
         payload.offset.unwrap_or(0) as usize,
@@ -282,9 +280,15 @@ pub struct GrepPayload {
     /// as it is. Set from the read's audience; never part of the tool payload.
     #[serde(skip)]
     pub whole_lines: bool,
+    #[serde(default)]
+    pub exclude: Option<String>,
 }
 
 impl GrepPayload {
+    pub fn no_matches_body(&self) -> String {
+        grep_no_matches_body(&self.pattern, self.exclude.as_deref())
+    }
+
     /// This grep shaped for the audience `request` reads for: whole lines for
     /// code, windowed long lines for a model's context.
     pub fn for_reader(mut self, request: &McpCallbackRequest) -> Self {
@@ -571,7 +575,7 @@ enum GrepSource<'a> {
 /// that is already inside one large file instead of detaching hidden work.
 fn run_search<S: grep_searcher::Sink>(
     searcher: &mut grep_searcher::Searcher,
-    matcher: &grep_regex::RegexMatcher,
+    matcher: &GrepMatcher,
     source: GrepSource<'_>,
     sink: S,
 ) -> Result<(), S::Error> {
@@ -585,9 +589,7 @@ fn run_search<S: grep_searcher::Sink>(
     }
 }
 
-/// Build the regex matcher for a grep, honoring case-insensitivity and
-/// multiline. Shared by the directory walker and the single-file bytes renderer.
-fn build_grep_matcher(payload: &GrepPayload) -> Result<grep_regex::RegexMatcher, String> {
+fn build_pattern_matcher(payload: &GrepPayload) -> Result<grep_regex::RegexMatcher, String> {
     let mut builder = grep_regex::RegexMatcherBuilder::new();
     if payload.case_insensitive.unwrap_or(false) {
         builder.case_insensitive(true);
@@ -599,6 +601,126 @@ fn build_grep_matcher(payload: &GrepPayload) -> Result<grep_regex::RegexMatcher,
     builder
         .build(&payload.pattern)
         .map_err(|e| format!("Invalid regex pattern '{}': {}", payload.pattern, e))
+}
+
+fn build_grep_matcher(payload: &GrepPayload) -> Result<GrepMatcher, String> {
+    let matcher = build_pattern_matcher(payload)?;
+    let exclude = match payload.exclude.as_deref() {
+        None => None,
+        Some("") => return Err(
+            "Empty 'exclude' pattern; omit 'exclude' or give the lines to drop from grep's matches"
+                .to_string(),
+        ),
+        Some(exclude) => {
+            let mut builder = grep_regex::RegexMatcherBuilder::new();
+            builder.case_insensitive(payload.case_insensitive.unwrap_or(false));
+            Some(
+                builder
+                    .build(exclude)
+                    .map_err(|e| format!("Invalid exclude pattern '{exclude}': {e}"))?,
+            )
+        }
+    };
+    Ok(GrepMatcher { matcher, exclude })
+}
+
+// WHY: grep-searcher's default `find_candidate_line` reports a candidate, not a
+// confirmed line, so the searcher re-checks it through `find_at`, which excludes.
+#[derive(Clone, Debug)]
+pub(crate) struct GrepMatcher {
+    matcher: grep_regex::RegexMatcher,
+    exclude: Option<grep_regex::RegexMatcher>,
+}
+
+impl grep_matcher::Matcher for GrepMatcher {
+    type Captures = grep_regex::RegexCaptures;
+    type Error = grep_matcher::NoError;
+
+    fn find_at(
+        &self,
+        haystack: &[u8],
+        at: usize,
+    ) -> Result<Option<grep_matcher::Match>, Self::Error> {
+        let Some(exclude) = &self.exclude else {
+            return self.matcher.find_at(haystack, at);
+        };
+        let mut cursor = at;
+        while cursor <= haystack.len() {
+            let Some(found) = self.matcher.find_at(haystack, cursor)? else {
+                return Ok(None);
+            };
+            let start = haystack[..found.start()]
+                .iter()
+                .rposition(|byte| *byte == b'\n')
+                .map_or(0, |at| at + 1);
+            let tail = if found.end() > found.start() && haystack[found.end() - 1] == b'\n' {
+                found.end() - 1
+            } else {
+                found.end()
+            };
+            let end = haystack[tail..]
+                .iter()
+                .position(|byte| *byte == b'\n')
+                .map_or(haystack.len(), |at| tail + at);
+            let mut excluded = false;
+            for line in haystack[start..end].split(|byte| *byte == b'\n') {
+                if exclude.is_match(line)? {
+                    excluded = true;
+                    break;
+                }
+            }
+            if !excluded {
+                return Ok(Some(found));
+            }
+            cursor = if haystack[start..end].contains(&b'\n') {
+                found.start() + 1
+            } else {
+                end + 1
+            };
+        }
+        Ok(None)
+    }
+
+    fn find_candidate_line(
+        &self,
+        haystack: &[u8],
+    ) -> Result<Option<grep_matcher::LineMatchKind>, Self::Error> {
+        match self.exclude {
+            None => self.matcher.find_candidate_line(haystack),
+            Some(_) => Ok(self
+                .find(haystack)?
+                .map(|found| grep_matcher::LineMatchKind::Candidate(found.start()))),
+        }
+    }
+
+    fn new_captures(&self) -> Result<Self::Captures, Self::Error> {
+        self.matcher.new_captures()
+    }
+
+    fn capture_count(&self) -> usize {
+        self.matcher.capture_count()
+    }
+
+    fn capture_index(&self, name: &str) -> Option<usize> {
+        self.matcher.capture_index(name)
+    }
+
+    fn captures_at(
+        &self,
+        haystack: &[u8],
+        at: usize,
+        caps: &mut Self::Captures,
+    ) -> Result<bool, Self::Error> {
+        self.matcher.captures_at(haystack, at, caps)
+    }
+
+    fn line_terminator(&self) -> Option<grep_matcher::LineTerminator> {
+        self.matcher.line_terminator()
+    }
+
+    fn non_matching_bytes(&self) -> Option<&grep_matcher::ByteSet> {
+        self.matcher.non_matching_bytes()
+    }
 }
 
 /// ripgrep's `-m N` for one file. The cap is not "stop at the Nth match":
@@ -664,7 +786,7 @@ fn build_grep_searcher(
 /// carry no text; the renderer projects them to paths and per-path counts.
 fn grep_collect_into(
     searcher: &mut grep_searcher::Searcher,
-    matcher: &grep_regex::RegexMatcher,
+    matcher: &GrepMatcher,
     relative: &str,
     source: GrepSource<'_>,
     output_mode: &str,
@@ -804,8 +926,13 @@ fn grep_collect_into(
 /// Exported so the header-count projection can recognize an empty result in any
 /// output mode: a `files_with_matches` body is otherwise one line per matched
 /// file, and this message would count as a file.
-pub fn grep_no_matches_body(pattern: &str) -> String {
-    format!("No matches found for pattern '{}'", pattern)
+pub fn grep_no_matches_body(pattern: &str, exclude: Option<&str>) -> String {
+    match exclude {
+        Some(exclude) => {
+            format!("No matches found for pattern '{pattern}' (excluding '{exclude}')")
+        }
+        None => format!("No matches found for pattern '{pattern}'"),
+    }
 }
 
 /// The unit a `head_limit` window counts in each output mode: a `content` body
@@ -843,7 +970,7 @@ fn grep_window_unit(output_mode: &str) -> &'static str {
 #[allow(clippy::too_many_arguments)]
 fn window_grep_lines(
     mut lines: Vec<GrepLine>,
-    pattern: &str,
+    no_matches: String,
     output_mode: &str,
     show_line_numbers: bool,
     offset: usize,
@@ -902,7 +1029,7 @@ fn window_grep_lines(
         before > 0 || after > 0,
     );
     let body = if body.is_empty() {
-        grep_no_matches_body(pattern)
+        no_matches
     } else if windowed > 0 {
         format!(
             "{body}\n{}",
@@ -954,7 +1081,7 @@ pub(crate) struct LineShape {
 impl LineShape {
     fn for_payload(payload: &GrepPayload) -> Result<Self, String> {
         Ok(Self {
-            matcher: build_grep_matcher(payload)?,
+            matcher: build_pattern_matcher(payload)?,
             only_matching: payload.only_matching.unwrap_or(false),
             lines_addressable: !payload.lines_unaddressable,
             whole_lines: payload.whole_lines,
@@ -1272,7 +1399,7 @@ fn window_single_file_grep(
 
     Ok(window_grep_lines(
         collected,
-        &payload.pattern,
+        payload.no_matches_body(),
         output_mode,
         show_line_numbers,
         offset,
@@ -1419,6 +1546,15 @@ pub(crate) fn build_grep_payload(
         only_matching: grep_opt_bool(grep_query_value(params, "only_matching"), "only_matching")?,
         lines_unaddressable: false,
         whole_lines: false,
+        exclude: match grep_query_value(params, "exclude") {
+            Some("") => {
+                return Err(
+                    "Empty 'exclude' pattern; omit 'exclude' or give the lines to drop from grep's matches"
+                        .to_string(),
+                )
+            }
+            exclude => exclude.map(str::to_string),
+        },
     })
 }
 
@@ -1787,6 +1923,7 @@ mod tests {
             multiline: Some(false),
             line_window: None,
             only_matching: None,
+            exclude: None,
             lines_unaddressable: false,
             whole_lines: false,
         };
@@ -1859,6 +1996,7 @@ mod tests {
                 multiline: Some(false),
                 line_window: None,
                 only_matching: None,
+                exclude: None,
                 lines_unaddressable: false,
                 whole_lines: false,
             };
@@ -2169,6 +2307,7 @@ mod tests {
             multiline: None,
             line_window: None,
             only_matching: None,
+            exclude: None,
             lines_unaddressable: false,
             whole_lines: false,
         };
@@ -2195,9 +2334,150 @@ mod tests {
             multiline: None,
             line_window: None,
             only_matching: None,
+            exclude: None,
             lines_unaddressable: false,
             whole_lines: false,
         }
+    }
+
+    fn excluding(pattern: &str, exclude: &str) -> GrepPayload {
+        let mut payload = grep_payload(pattern);
+        payload.output_mode = Some("content".to_string());
+        payload.exclude = Some(exclude.to_string());
+        payload
+    }
+
+    const EXCLUDE_BODY: &str =
+        "keep one\nkeep noise two\nkeep three\nKEEP NOISE four\nkeep five\ndrop\nkeep six\n";
+
+    #[test]
+    fn exclude_removes_lines_before_counts_and_the_window() {
+        let payload = excluding("keep", "noise");
+        let window = grep_materialized_body(EXCLUDE_BODY, &payload).unwrap();
+        assert_eq!(
+            window.body,
+            "1:keep one\n3:keep three\n5:keep five\n7:keep six"
+        );
+        assert_eq!(window.match_count, Some(4));
+
+        let mut paged = payload.clone();
+        paged.head_limit = Some(2);
+        paged.offset = Some(2);
+        let window = grep_materialized_body(EXCLUDE_BODY, &paged).unwrap();
+        assert_eq!(window.body, "5:keep five\n7:keep six");
+        assert_eq!((window.total_units, window.shown), (4, Some(2)));
+        paged.offset = Some(0);
+        let first = grep_materialized_body(EXCLUDE_BODY, &paged).unwrap();
+        assert_eq!(first.body, "1:keep one\n3:keep three");
+
+        let mut counted = payload.clone();
+        counted.output_mode = Some("count".to_string());
+        assert_eq!(
+            grep_materialized_body(EXCLUDE_BODY, &counted).unwrap().body,
+            "4"
+        );
+
+        let mut folded = excluding("keep", "NOISE");
+        folded.case_insensitive = Some(true);
+        let window = grep_materialized_body(EXCLUDE_BODY, &folded).unwrap();
+        assert_eq!(window.match_count, Some(4), "{}", window.body);
+        assert!(
+            !window.body.to_lowercase().contains("noise"),
+            "{}",
+            window.body
+        );
+
+        for payload in [&payload, &paged, &counted, &folded] {
+            assert_eq!(
+                grep_reader(EXCLUDE_BODY.as_bytes(), payload).unwrap(),
+                grep_materialized_body(EXCLUDE_BODY, payload).unwrap()
+            );
+        }
+
+        let none = grep_materialized_body("keep noise\n", &payload).unwrap();
+        assert_eq!(
+            none.body,
+            "No matches found for pattern 'keep' (excluding 'noise')"
+        );
+    }
+
+    #[test]
+    fn an_excluded_line_can_show_as_context_never_as_a_match() {
+        let mut payload = excluding("keep", "noise");
+        payload.context_alias = Some(1);
+        payload.head_limit = Some(1);
+        payload.offset = Some(1);
+        let window = grep_materialized_body(EXCLUDE_BODY, &payload).unwrap();
+        assert_eq!(
+            window.body,
+            "2-keep noise two\n3:keep three\n4-KEEP NOISE four"
+        );
+    }
+
+    #[test]
+    fn a_multiline_match_touching_an_excluded_line_is_dropped() {
+        let body = "start\nnoise\nend\nstart\nclean\nend\n";
+        let mut payload = excluding("start\\n\\w+\\nend", "noise");
+        payload.multiline = Some(true);
+        let window = grep_materialized_body(body, &payload).unwrap();
+        assert!(window.body.contains("clean"), "{}", window.body);
+        assert!(!window.body.contains("noise"), "{}", window.body);
+
+        let mut anchored = excluding("A\\nB", "^B");
+        anchored.multiline = Some(true);
+        let window = grep_materialized_body("A\nB\n", &anchored).unwrap();
+        assert_eq!(window.match_count, Some(0), "{}", window.body);
+
+        let mut overlapping = excluding("A\\nB|B\\nC", "^A");
+        overlapping.multiline = Some(true);
+        let window = grep_materialized_body("A\nB\nC\n", &overlapping).unwrap();
+        assert!(window.match_count.unwrap_or(0) > 0, "{}", window.body);
+        assert!(
+            window.body.contains("C") && !window.body.contains(":A"),
+            "{}",
+            window.body
+        );
+    }
+
+    #[test]
+    fn a_bad_or_empty_exclude_is_refused_by_name() {
+        let bad = grep_materialized_body("x\n", &excluding("x", "(")).unwrap_err();
+        assert!(bad.contains("Invalid exclude pattern '('"), "{bad}");
+        let empty = body_grep_payload(&[qp("grep", "x"), qp("exclude", "")], false).unwrap_err();
+        assert!(empty.contains("'exclude'"), "{empty}");
+        let parsed = body_grep_payload(&[qp("grep", "x"), qp("exclude", "y")], false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.exclude.as_deref(), Some("y"));
+    }
+
+    #[test]
+    fn a_tree_grep_drops_files_whose_matches_are_all_excluded() {
+        let files = vec![
+            ("a.rs".to_string(), b"hit noise\n".to_vec()),
+            ("b.rs".to_string(), b"hit noise\nhit\n".to_vec()),
+            ("c.rs".to_string(), b"hit\n".to_vec()),
+        ];
+        let mut payload = grep_payload("hit");
+        payload.exclude = Some("noise".to_string());
+        assert_eq!(
+            render_tree_grep(&files, &payload).unwrap().body,
+            "b.rs\nc.rs"
+        );
+        payload.output_mode = Some("count".to_string());
+        assert_eq!(
+            render_tree_grep(&files, &payload).unwrap().body,
+            "b.rs:1\nc.rs:1"
+        );
+
+        payload.output_mode = Some("content".to_string());
+        let dir = tempfile::tempdir().unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(dir.path().join(name), bytes).unwrap();
+        }
+        let walked = grep_search(payload.clone(), dir.path(), "content", true, Vec::new()).unwrap();
+        assert_eq!(walked, render_tree_grep(&files, &payload).unwrap().body);
+        assert!(!walked.contains("noise"), "{walked}");
     }
 
     /// Reference single-file grep through the filesystem walker — the behavior
@@ -2229,7 +2509,7 @@ mod tests {
         let collected = grep_collect_tree(payload.clone(), &file, &mode, Vec::new(), limits)?.lines;
         Ok(window_grep_lines(
             collected,
-            &payload.pattern,
+            payload.no_matches_body(),
             &mode,
             show,
             offset,
@@ -2448,7 +2728,7 @@ mod tests {
                 "{}",
                 window.body
             );
-            assert!(!window.body.contains(&grep_no_matches_body("alpha")));
+            assert!(!window.body.contains(&grep_no_matches_body("alpha", None)));
             assert_eq!((window.file_count, window.total_units), (0, 0));
         }
 
@@ -2470,7 +2750,7 @@ mod tests {
         let mut payload = grep_payload("absent");
         payload.glob = Some("*.rs".to_string());
         for window in both(&payload) {
-            assert_eq!(window.body, grep_no_matches_body("absent"));
+            assert_eq!(window.body, grep_no_matches_body("absent", None));
         }
     }
 }

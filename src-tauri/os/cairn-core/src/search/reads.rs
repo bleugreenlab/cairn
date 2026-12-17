@@ -217,26 +217,7 @@ pub(crate) fn query_key(query: &str) -> String {
         .join(" ")
 }
 
-/// The keys a read's address carries to choose a page or a view of its
-/// target, never which target it is.
-const VIEW_KEYS: &[&str] = &[
-    "offset",
-    "limit",
-    "grep",
-    "-i",
-    "-n",
-    "-A",
-    "-B",
-    "-C",
-    "context",
-    "head_limit",
-    "head_offset",
-    "multiline",
-    "only_matching",
-    "output_mode",
-    "format",
-    "char_offset",
-];
+const VIEW_KEYS: &[&str] = &["offset", "limit", "format", "char_offset"];
 
 /// An address as a stored result and a later read of it are compared: its
 /// project segment canonical, its view keys (paging, grep, format) dropped,
@@ -253,7 +234,9 @@ pub(crate) fn normalise_for_match(uri: &str) -> String {
         .flat_map(|query| query.split('&'))
         .filter(|pair| {
             let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
-            !pair.is_empty() && !VIEW_KEYS.contains(&key)
+            !pair.is_empty()
+                && !VIEW_KEYS.contains(&key)
+                && !cairn_common::query::GREP_MODIFIER_KEYS.contains(&key)
         })
         .collect();
     if kept.is_empty() {

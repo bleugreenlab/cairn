@@ -619,26 +619,7 @@ struct ParsedTerminalUri {
     anchor_uri: String,
 }
 
-/// Query keys owned by the batch view layer (line windowing + universal grep).
-/// They legitimately ride on a terminal target, so the terminal parser ignores
-/// them instead of rejecting them; the batch layer strips and applies them.
-const VIEW_GRAMMAR_KEYS: &[&str] = &[
-    "offset",
-    "limit",
-    "char_offset",
-    "grep",
-    "-i",
-    "-n",
-    "-A",
-    "-B",
-    "-C",
-    "context",
-    "head_limit",
-    "head_offset",
-    "multiline",
-    "only_matching",
-    "output_mode",
-];
+const VIEW_GRAMMAR_KEYS: &[&str] = &["offset", "limit", "char_offset"];
 
 /// Detect malformed task terminal-like shapes and return a targeted hint.
 pub(crate) fn task_terminal_hint(uri: &str) -> Option<String> {
@@ -709,7 +690,8 @@ fn parse_terminal_uri(uri: &str) -> Result<ParsedTerminalUri, String> {
                     ))
                 }
             },
-            key if VIEW_GRAMMAR_KEYS.contains(&key) => {}
+            key if VIEW_GRAMMAR_KEYS.contains(&key)
+                || cairn_common::query::GREP_MODIFIER_KEYS.contains(&key) => {}
             key => {
                 return Err(format!(
                     "Unsupported query parameter `{key}` for terminal reads. Supported: `new`, \

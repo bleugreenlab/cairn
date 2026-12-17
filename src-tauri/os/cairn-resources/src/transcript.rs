@@ -1545,7 +1545,7 @@ pub(super) fn grep_transcript_content(
     raw_uri: &str,
 ) -> Result<cairn_core::internal::resource_support::values::GrepWindow, String> {
     use cairn_core::internal::resource_support::values::GrepWindow;
-    use cairn_mcp::handlers::search::{grep_materialized_body, grep_no_matches_body};
+    use cairn_mcp::handlers::search::grep_materialized_body;
 
     // An unusable pattern is a failed search even when no field reaches the
     // matcher; it must not come back as a zero-match.
@@ -1590,7 +1590,7 @@ pub(super) fn grep_transcript_content(
             "{} in message text, tool inputs, tool results, or errors.\n\
              Not searched: other system events (status, prompts, notices) and the bodies \
              of prior-context seeds; {raw_uri}?format=json carries every event.",
-            grep_no_matches_body(&payload.pattern)
+            payload.no_matches_body()
         )
     } else {
         found.body.trim_start_matches('\n').to_string()

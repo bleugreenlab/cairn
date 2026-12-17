@@ -36,6 +36,7 @@
   "direction",
   "engaged",
   "environment",
+  "exclude",
   "explain",
   "file",
   "format",
