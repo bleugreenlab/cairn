@@ -1,18 +1,3 @@
-//! Core process management for Claude CLI
-//!
-//! This module handles the low-level process lifecycle management,
-//! including process state tracking, warm process retention, and graceful shutdown.
-//!
-//! ## Model
-//!
-//! `RunHandle` represents a live process attachment. It tracks two orthogonal axes:
-//! - **Lifecycle** (`RunLifecycle`): Starting → Live. Exited/Crashed are not in-memory
-//!   states — once the process dies the handle is removed and DB is updated.
-//! - **Occupancy** (`RunOccupancy`): Idle, ServingTurn, or AwaitingHost. Only Idle
-//!   processes are GC-safe.
-//!
-//! `RunRegistry` replaces the raw HashMap, adding a session_id index for O(1) lookups.
-
 use cairn_common::process_identity::ProcessAnchor;
 use cairn_platform::services::process::ChildProcess;
 #[cfg(unix)]
@@ -27,89 +12,37 @@ use std::time::Instant;
 use cairn_models::claude::feeds::FeedRegistration;
 pub use cairn_models::interface::session::{SessionControl, SessionFacts, NO_SESSION_CONTROL};
 
-/// A live session's one writer, shared by everything that talks to it. Empty
-/// once the session can no longer be written to.
 pub type ControlHandle = cairn_models::interface::session::SharedControl;
 
-// ============================================================================
-// Two-axis state model
-// ============================================================================
-
-/// Process lifecycle: is the OS process alive?
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RunLifecycle {
-    /// Spawned, not yet producing events.
     Starting,
-    /// Connected and responsive.
     Live,
-    // Exited/Crashed are NOT in-memory states.
-    // Once the process dies, the RunHandle is removed from the registry
-    // and the DB record is updated.
 }
 
-/// Process occupancy: what is the process doing right now?
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunOccupancy {
-    /// No turn in progress — warm, GC-safe.
     Idle,
-    /// Actively working without a tracked turn ID (e.g. chat/direct-message resume).
     Busy,
-    /// Actively executing a turn.
     ServingTurn(String),
-    /// Turn yielded (ask_user/permission), process holds continuation. NOT GC-safe.
     AwaitingHost { turn_id: String },
 }
 
-// ============================================================================
-// Backwards-compat aliases
-// ============================================================================
-
-/// Backwards-compatible alias. Use `RunLifecycle` for new code.
 pub type ProcessState = RunLifecycle;
 
-// ============================================================================
-// Turn-scoped polling counts
-// ============================================================================
-
-/// Per-run polling counts, reset when the live turn changes.
 #[derive(Default)]
 struct TurnPollCounts {
     turn_id: Option<String>,
     calls: HashMap<String, u32>,
 }
 
-// ============================================================================
-// RunHandle (replaces ActiveProcess)
-// ============================================================================
-
-/// Why an owned-loop backend's turn was suspended at a tool boundary.
-///
-/// OpenRouter owns its turn/tool loop in-process and has no warm process, so a
-/// foreground question or inline delegated-task append suspends the turn
-/// immediately rather than inline-waiting. The handler records the reason in the
-/// run's [`RunHandle::pending_suspend`] slot; the owned loop reads it back right
-/// after the tool dispatch returns and finalizes the run into a resumable
-/// waiting state. This is a structured side-channel keyed by `run_id`, the same
-/// per-run loop-control shape as the cancellation flag.
 use cairn_models::turn::SuspendKind;
 
-/// A process-scoped claim on a native goal's paused state.
-///
-/// The claim records why the provider goal is paused *right now*. Whether it may
-/// continue once that cause clears is a separate, durable decision: the job's
-/// operator goal intent, which every release path consults.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GoalPause {
-    /// A Stop ended the live turn. It supersedes every other cause, because a
-    /// Stop also cancels whatever the turn was waiting on, and it lifts when the
-    /// job is next admitted to run.
     Interrupted,
-    /// The operator is tearing this process down to compact its session. No
-    /// release path lifts it: the claim dies with the process, and the
-    /// successor session starts on a fresh provider thread.
     OperatorCompact,
     Owned(GoalPauseOwner),
-    /// The authoritative jobs row says this job is not runnable right now.
     JobState(JobPauseState),
 }
 
@@ -132,15 +65,12 @@ impl GoalPause {
     pub fn may_supersede(&self, current: Option<&GoalPause>) -> bool {
         match self {
             Self::Interrupted | Self::OperatorCompact => true,
-            // A newly established wait supersedes an older wait so stale results
-            // cannot release the goal while the new condition remains pending.
             Self::Owned(_) => matches!(current, None | Some(Self::JobState(_) | Self::Owned(_))),
             Self::JobState(_) => matches!(current, None | Some(Self::JobState(_))),
         }
     }
 }
 
-/// Durable, never-reused identity of the condition that owns a pause.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum GoalPauseOwner {
     DurableWait { wait_id: String },
@@ -166,14 +96,12 @@ impl GoalPauseOwner {
     }
 }
 
-/// Every pause either names its owner or preserves the existing claim.
 #[derive(Clone, Debug)]
 pub enum PauseIntent {
     Stake(GoalPause),
     Reassert,
 }
 
-/// Ownership operations are available only inside the run's serialized goal control.
 #[derive(Default)]
 pub struct GoalPauseClaim {
     cause: Option<GoalPause>,
@@ -189,15 +117,11 @@ impl GoalPauseClaim {
             PauseIntent::Stake(cause) if cause.may_supersede(self.cause.as_ref()) => {
                 self.cause = Some(cause);
             }
-            // A weaker classification never erases a stickier one.
             PauseIntent::Stake(_) => {}
-            // Reassertion preserves; an unknown pause is not an operator's hold.
             PauseIntent::Reassert => {}
         }
     }
 
-    /// Admission clears unattributed, job-state, and interrupt pauses, never
-    /// compaction or an owned wait.
     pub fn release_unowned(
         &mut self,
         activate: impl FnOnce() -> Result<(), String>,
@@ -213,7 +137,6 @@ impl GoalPauseClaim {
         Ok(true)
     }
 
-    /// Consume only this durable condition's claim, after the provider acknowledges activation.
     pub fn release(
         &mut self,
         owner: &GoalPauseOwner,
@@ -227,10 +150,6 @@ impl GoalPauseClaim {
         Ok(true)
     }
 
-    /// Drop this durable condition's claim without activating the goal: the
-    /// condition resolved, but the operator has the goal turned off. Leaving the
-    /// claim would keep the goal waiting on a condition that can never resolve
-    /// again once the operator turns it back on.
     pub fn consume(&mut self, owner: &GoalPauseOwner) -> bool {
         if !matches!(&self.cause, Some(GoalPause::Owned(current)) if current == owner) {
             return false;
@@ -239,7 +158,6 @@ impl GoalPauseClaim {
         true
     }
 
-    /// Restore a failed park's snapshot only if no later stake has superseded it.
     pub fn rollback(&mut self, expected: &Option<GoalPause>, previous: Option<GoalPause>) {
         if &self.cause == expected {
             self.cause = previous;
@@ -247,15 +165,14 @@ impl GoalPauseClaim {
     }
 }
 
-/// A process attachment's writer and ownership state, captured together under the process map.
 pub struct GoalControl {
     control: ControlHandle,
     claim: Arc<Mutex<GoalPauseClaim>>,
 }
 
 impl GoalControl {
-    /// Lock the session's control before ownership, keeping both held across
-    /// provider I/O and claim mutation.
+    // WHY: lock order is control, then claim, and both stay held across provider
+    // I/O and claim mutation.
     pub fn with_control<T>(
         &self,
         f: impl FnOnce(&mut dyn SessionControl, &mut GoalPauseClaim) -> Result<T, String>,
@@ -269,7 +186,6 @@ impl GoalControl {
     }
 }
 
-/// Whether the runner observed the callback for a streamed tool use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallbackArrival {
     Received(i64),
@@ -279,103 +195,42 @@ pub enum CallbackArrival {
 
 const MAX_TRACKED_CALLBACKS_PER_TURN: usize = 4096;
 
-/// A live process attachment with the control that writes to its session.
 pub struct RunHandle {
-    /// The child process handle
     pub child: Arc<Mutex<Option<Box<dyn ChildProcess>>>>,
-    /// The session's one writer: messages, interrupts, model and permission changes.
     control: ControlHandle,
-    /// What the launch knew about the session: provider, backend session id,
-    /// account, host. `None` for a handle no launch registered.
     pub facts: Option<SessionFacts>,
-    /// Process lifecycle state
     lifecycle: RunLifecycle,
-    /// Occupancy state (what the process is doing)
     occupancy: RunOccupancy,
-    /// Last activity timestamp (for GC relevance scoring)
     pub last_activity: Instant,
-    /// The backend session ID for this process
     session_id: Option<String>,
-    /// The job ID associated with this process (if any)
     pub job_id: Option<String>,
-    /// Cursor for channel message polling
     pub message_cursor: Arc<Mutex<i64>>,
-    /// Backend name ("codex", etc.). None = Claude (default).
     pub backend: Option<String>,
-    /// Serialized with the control (control first); dies with this process attachment.
+    // WHY: lock only after the session control; see `GoalControl::with_control`.
     goal_pause: Arc<Mutex<GoalPauseClaim>>,
-    /// The effective model this process was started with. Used by warm reuse to
-    /// detect when the job's requested model has diverged from the live process.
     pub model: Option<String>,
-    /// The model the provider reported running this session on (Claude's
-    /// `system:init`), whatever was or was not selected.
     reported_model: Option<String>,
-    /// The context window the provider reported this session runs with
-    /// (Claude's `result.modelUsage`), once a turn has ended.
     reported_context_window: Option<i64>,
-    /// Concrete provider account whose credentials were frozen into this child
-    /// at launch. Warm reuse compares this with the durable session pin.
     pub account_id: Option<String>,
-    /// Set for a process that runs on a rotating subscription credential and
-    /// can take a renewed one live; `None` for everything else. Its place in
-    /// the credential coordinator, held for as long as this handle is in the
-    /// registry: dropping the handle deregisters the process.
     pub credential_feed: Option<FeedRegistration>,
-    /// Set when a turn-ending artifact/tool should trigger a boundary interrupt.
     pub terminal_tool_called: Arc<AtomicBool>,
-    /// Shared only with snapshots of the current turn. Retired snapshots keep
-    /// their disposition after a successor installs its own cell.
     turn_accounting_only: Arc<AtomicBool>,
     turn_forward: Arc<Mutex<ProviderOwnerLink>>,
-    /// The session position vector used at the last recommendation. The
-    /// reserved for semantic surfacing; only changes when the live position moves;
-    /// a run of reads with an unchanged position recommends only on the first.
     pub last_recommend_pos: Arc<Mutex<Option<Vec<u8>>>>,
-    /// Turn-scoped polling counts for waiting nudges. Self-resets on turn change.
     turn_poll_counts: Arc<Mutex<TurnPollCounts>>,
-    /// None means observation was incomplete: absence cannot prove nondelivery.
     callback_arrivals: Option<HashMap<(String, String), i64>>,
     callback_turn_id: Option<String>,
     callback_bound_at: Option<i64>,
     correlates_mcp_callbacks: bool,
-    /// Whether the backend driving this run owns its turn/tool loop in-process
-    /// (OpenRouter). Owned-loop runs suspend on a foreground question or inline
-    /// task instead of inline-waiting; warm-process backends (Claude/Codex)
-    /// leave this false and keep their existing blocking behavior.
     pub owns_turn_loop: bool,
-    /// Structured suspend request for an owned-loop run, set by a blocking
-    /// handler and consumed by the owned loop after the tool dispatch returns.
     pending_suspend: Arc<Mutex<Option<SuspendKind>>>,
-    /// Content hashes of affordance blocks already shown in full this session
-    /// (CAIRN-2592 session-scoped affordance dedup). The full block for a
-    /// resource kind renders once per run; a later read whose affordance block
-    /// hashes to an entry here collapses to a one-line `cairn://help?kind=<slug>`
-    /// pointer instead of re-paying the whole block.
-    ///
-    /// Keyed by block-content hash, not `ResourceKind`, so schema-distinct
-    /// artifact blocks (which derive from the artifact's schema, not the static
-    /// contract) never collapse into one another.
-    ///
-    /// Deliberately NOT event-seeded: an empty set after a cold host restart correctly re-shows blocks into the freshly
-    /// re-dispatched context. Compaction keeps the live process (and this set)
-    /// up, which is exactly why the pointer must stay reachable one read away.
     seen_affordances: Arc<Mutex<HashSet<u64>>>,
     read_sections: Arc<Mutex<HashMap<String, Vec<cairn_common::read::ReadSectionFormat>>>>,
-    /// Generation-fenced capacity claim held for this physical process. It is
-    /// retained while the process is starting, active, awaiting its host, and
-    /// warm; terminal lifecycle paths consume it exactly once.
     admission_claim: Option<ProcessAdmissionClaim>,
-    /// The attached child's pid and kernel start time, read at registration.
-    /// A tree reading starts here and confers nothing on a recycled pid.
     leader: Option<ProcessAnchor>,
-    /// Set for a thread on a shared Codex app-server, whose `child` is None:
-    /// tearing this run down releases the thread there instead of signalling
-    /// a process. Every teardown branches on this, never on how the run was
-    /// selected for the pool.
     pub pooled_thread: Option<Arc<crate::backends::codex::pool::PooledAttachment>>,
 }
 
-/// Durable admission identity carried by a dedicated ordinary process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProcessAdmissionClaim {
     pub request_id: String,
@@ -385,11 +240,9 @@ pub struct ProcessAdmissionClaim {
     pub generation: i64,
 }
 
-/// Backwards-compatible alias.
 pub type ActiveProcess = RunHandle;
 
 impl RunHandle {
-    /// Capture the lock-safe stake, release, and inspect API with its matching writer.
     pub fn goal_control(&self) -> GoalControl {
         GoalControl {
             control: self.control.clone(),
@@ -397,7 +250,6 @@ impl RunHandle {
         }
     }
 
-    /// Create a new run handle in Starting/Idle state.
     pub fn new(
         child: Arc<Mutex<Option<Box<dyn ChildProcess>>>>,
         control: ControlHandle,
@@ -449,15 +301,12 @@ impl RunHandle {
         }
     }
 
-    /// A handle whose leader identity is already known, as registration would
-    /// read it from an attached child.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn with_leader(mut self, leader: ProcessAnchor) -> Self {
         self.leader = Some(leader);
         self
     }
 
-    /// The attached child's identity, read from the kernel now.
     fn read_leader(&self) -> Option<ProcessAnchor> {
         let pid = self.child.lock().ok()?.as_ref()?.id();
         let start_token = cairn_common::process_identity::process_start_token(pid)?;
@@ -476,30 +325,25 @@ impl RunHandle {
         )
     }
 
-    /// Whether the process is warm (live + idle, GC candidate).
     pub fn is_warm(&self) -> bool {
         self.lifecycle == RunLifecycle::Live && self.occupancy == RunOccupancy::Idle
     }
 
-    /// Whether the process can safely be evicted by GC.
-    /// Only truly warm processes can be evicted.
     pub fn is_gc_safe(&self) -> bool {
         self.is_warm()
     }
 
-    /// Whether the process is actively working (serving a turn or awaiting host).
     fn is_active(&self) -> bool {
         !matches!(self.occupancy, RunOccupancy::Idle)
     }
 
-    /// Begin a new turn.
     pub fn begin_turn(&mut self, turn_id: &str) {
         if self.current_turn_id() != Some(turn_id) {
             self.turn_accounting_only = Arc::new(AtomicBool::new(false));
             self.turn_forward = Arc::new(Mutex::new(ProviderOwnerLink::default()));
         }
-        // The first callback can beat the first turn binding. Do not erase its
-        // receipt; only a distinct successor retires the previous turn's data.
+        // WHY: the first callback can beat the first turn binding; only a distinct
+        // successor turn retires the previous turn's receipts.
         if self.callback_turn_id.as_deref() != Some(turn_id) {
             if self.callback_turn_id.is_some() {
                 self.callback_arrivals = Some(HashMap::new());
@@ -512,7 +356,6 @@ impl RunHandle {
         self.terminal_tool_called.store(false, Ordering::Release);
     }
 
-    /// Yield the current turn for host interaction (ask_user, permission).
     fn yield_for_host(&mut self, turn_id: &str) {
         self.occupancy = RunOccupancy::AwaitingHost {
             turn_id: turn_id.to_string(),
@@ -520,13 +363,11 @@ impl RunHandle {
         self.last_activity = Instant::now();
     }
 
-    /// End the current turn, transition to idle.
     fn end_turn(&mut self) {
         self.occupancy = RunOccupancy::Idle;
         self.last_activity = Instant::now();
-        // The terminal-tool boundary interrupt is armed by an output-artifact
-        // write to end *this* turn. Clear it when the turn ends so it cannot
-        // bleed into the next turn on the same warm process.
+        // WHY: the terminal-tool arm ends only this turn; left set, it re-fires the
+        // interrupt on the next turn this warm process serves.
         self.terminal_tool_called.store(false, Ordering::Release);
     }
 
@@ -534,7 +375,6 @@ impl RunHandle {
         self.session_id.as_deref()
     }
 
-    /// Get the current turn ID (if serving or awaiting).
     fn current_turn_id(&self) -> Option<&str> {
         match &self.occupancy {
             RunOccupancy::Busy => None,
@@ -544,26 +384,15 @@ impl RunHandle {
         }
     }
 
-    // === Backwards-compatible transition methods ===
-
-    /// Transition process to warm state (after completing a turn).
-    /// Equivalent to `end_turn()` + setting lifecycle to Live.
     pub fn transition_to_warm(&mut self) {
         self.lifecycle = RunLifecycle::Live;
         self.occupancy = RunOccupancy::Idle;
         self.last_activity = Instant::now();
-        // Clear the terminal-tool arm when the turn warms. The arm is scoped to
-        // the turn that wrote the terminal artifact; carrying it through the
-        // warm idle period would re-fire the interrupt (and suppress events) on
-        // the next turn the warm process serves, whose resume prompt can be
-        // delivered before the next-turn reset would run.
-        // Safe for EOF classification: a run that reached warm reads `was_warm`
-        // at EOF, which dominates the terminal-tool flag in `classify_eof`.
+        // WHY: a resume prompt can arrive before the next turn's reset, so a stale arm
+        // would interrupt it; `was_warm` dominates this flag in `classify_eof`.
         self.terminal_tool_called.store(false, Ordering::Release);
     }
 
-    /// Transition process to active state (when starting a new turn).
-    /// For backwards compat — prefer `begin_turn(turn_id)` when a real turn exists.
     fn transition_to_active(&mut self) {
         self.lifecycle = RunLifecycle::Live;
         if matches!(self.occupancy, RunOccupancy::Idle) {
@@ -573,33 +402,22 @@ impl RunHandle {
         self.terminal_tool_called.store(false, Ordering::Release);
     }
 
-    /// Update last activity timestamp
     #[allow(dead_code)]
     pub fn touch(&mut self) {
         self.last_activity = Instant::now();
     }
 
-    /// Get seconds since last activity
     fn seconds_since_activity(&self) -> u64 {
         self.last_activity.elapsed().as_secs()
     }
 }
 
-// ============================================================================
-// RunRegistry (replaces raw HashMap)
-// ============================================================================
-
-/// Registry for active run handles, with session_id index.
 #[derive(Default)]
 pub struct RunRegistry {
     by_id: HashMap<String, RunHandle>,
     generations: HashMap<String, u64>,
     next_generation: u64,
-    session_index: HashMap<String, String>, // session_id → run_id
-    /// Advanced by every change to which runs are registered, under which
-    /// generation, with which leader: the only facts memory watches follow.
-    /// A handle's leader is fixed before it is registered, so registering and
-    /// removing are the only writers.
+    session_index: HashMap<String, String>,
     structure: u64,
 }
 
@@ -616,17 +434,8 @@ impl RunRegistry {
         self.session_index.get(session_id).map(|s| s.as_str())
     }
 
-    /// Register a run handle, returning any *other* live handle it displaces
-    /// from the session index.
-    ///
-    /// A session has at most one live process. This insert used to overwrite the
-    /// session index unconditionally while `by_id` kept both handles, so two
-    /// processes spawned against one session were silently accepted and the
-    /// first was orphaned from session lookup while still running (CAIRN-3283).
-    /// Per-job launch serialization is what prevents that; this is the backstop
-    /// at the one moment both processes provably exist. The displaced handle is
-    /// returned rather than stopped here because stopping waits on the child —
-    /// [`AgentProcessState::register_process`] does it outside the registry lock.
+    // WHY: the displaced handle is returned, not stopped, because stopping waits on
+    // the child; `AgentProcessState::register_process` stops it outside this lock.
     pub fn register(&mut self, run_id: String, handle: RunHandle) -> Option<RunHandle> {
         self.next_generation = self
             .next_generation
@@ -692,15 +501,8 @@ impl RunRegistry {
     }
 }
 
-/// Type alias for backwards compatibility with code that uses `ProcessMap`.
 pub type ProcessMap = RunRegistry;
 
-// ============================================================================
-// AgentProcessState
-// ============================================================================
-
-/// Identity of one registration, independent of which turn it currently serves.
-/// Capture before asynchronous work; a run id or session id alone can be reused.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProcessIdentity {
     run_id: String,
@@ -713,8 +515,6 @@ impl ProcessIdentity {
     }
 }
 
-/// A registration's exact tracked turn, whether serving or awaiting the host.
-/// Fields are private so only a registry snapshot can establish ownership.
 #[derive(Clone, Debug)]
 pub struct ProcessTurnOwner {
     process: ProcessIdentity,
@@ -738,8 +538,6 @@ impl PartialEq for ProcessTurnOwner {
 impl Eq for ProcessTurnOwner {}
 
 impl ProcessTurnOwner {
-    /// Follow only explicit in-provider rotations, never the registry's current
-    /// turn. Exact ownership checks on this token remain unchanged.
     pub fn resolve_provider_owner(&self) -> Self {
         let mut owner = self.clone();
         loop {
@@ -751,9 +549,8 @@ impl ProcessTurnOwner {
         }
     }
 
-    /// Consume provider terminal ownership at the end of its authorized chain.
-    /// Sealing and rotation use the same mutex: whichever wins defines whether
-    /// the terminal belongs to the old turn or its authorized successor.
+    // WHY: sealing and rotation share one mutex; whichever wins decides whether the
+    // terminal belongs to the old turn or its authorized successor.
     pub fn accept_provider_owner(&self) -> Self {
         let mut owner = self.clone();
         loop {
@@ -777,13 +574,10 @@ impl ProcessTurnOwner {
         }
     }
 
-    /// A producer has durably retired this turn before its provider terminal.
-    /// This disposition grants accounting, never ownership of newer occupancy.
     pub fn accounting_only(&self) -> bool {
         self.accounting_only.load(Ordering::Acquire)
     }
 
-    /// The reader's process identity remains checkable after this turn ends.
     pub fn process_identity(&self) -> &ProcessIdentity {
         &self.process
     }
@@ -797,10 +591,6 @@ impl ProcessTurnOwner {
     }
 }
 
-/// A warm (live + idle) process surfaced for garbage collection: its run id,
-/// OS pid (present while the child handle is still attached), idle duration, and
-/// owning job. The pid lets the memory-aware GC size the warm pool against real
-/// RSS instead of an arbitrary count (CAIRN-2543).
 #[derive(Debug, Clone)]
 pub struct WarmProcess {
     pub run_id: String,
@@ -809,35 +599,23 @@ pub struct WarmProcess {
     pub job_id: Option<String>,
 }
 
-/// One registered agent process as a descriptor census sees it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RegisteredProcess {
     pub run_id: String,
     pub job_id: Option<String>,
-    /// Backend name; `None` is Claude.
     pub backend: Option<String>,
-    /// Live and idle: a warm process.
     pub warm: bool,
     pub leader: Option<ProcessAnchor>,
-    /// A thread on a shared Codex app-server: no process of its own.
     pub pooled: bool,
 }
 
-/// A live agent process tree to measure: its run and its leader's identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LiveTree {
     pub run_id: String,
     pub leader: ProcessAnchor,
 }
 
-/// Registry lock whose mutable guards reconcile memory watches after unlocking.
-/// Generation invalidation happens under the registry lock; retirement never does.
-///
-/// A guard reconciles only when the registry's structure moved while it was
-/// held (a run registered or removed), when asked to, or when a previous
-/// registration attempt failed and is owed a retry. Turn bookkeeping and
-/// activity stamps take the guard mutably many times a second per agent and
-/// change nothing a watch follows.
+// WHY: invalidate generations under the registry lock; never retire watches under it.
 #[derive(Default)]
 pub struct ProcessRegistry {
     inner: Mutex<RunRegistry>,
@@ -852,8 +630,6 @@ pub struct ProcessRegistryGuard<'a> {
     reconcile_requested: bool,
 }
 impl ProcessRegistryGuard<'_> {
-    /// Reconcile memory watches when this guard is released even if no run
-    /// was registered or removed under it.
     pub fn reconcile_memory_on_release(&mut self) {
         self.reconcile_requested = true;
     }
@@ -939,8 +715,8 @@ impl ProcessRegistry {
     }
 }
 pub trait RunnerMemoryObserver: cairn_procmem::BatchObserver {
-    /// Empty reconciliation before a worker exists; no registry/index lock is held.
-    /// Like sampler callbacks, this must not mutate watch lifetimes.
+    // WHY: called with no registry or index lock held, and like sampler callbacks
+    // it must not mutate watch lifetimes.
     fn initially_empty(&self) {}
     fn registration_failed(&self);
 }
@@ -958,8 +734,6 @@ struct RunnerMemoryBindings {
     evidence: Mutex<
         HashMap<cairn_procmem::WatchId, cairn_common::executor_protocol::MemoryDiagnosticReading>,
     >,
-    /// The last reconciliation could not start a watch it wanted. The next
-    /// mutable registry guard retries, as every mutable guard once did.
     retry_owed: std::sync::atomic::AtomicBool,
 }
 #[derive(Default)]
@@ -977,8 +751,8 @@ impl RunnerMemoryBindings {
         let Some(sampler) = self.sampler.get() else {
             return;
         };
-        // Observers never acquire lifecycle. Drop only queues retirement, so
-        // reconciliation cannot wait for an in-flight census or publication.
+        // WHY: observers never take the lifecycle lock and Drop only queues retirement,
+        // so reconciliation cannot wait on an in-flight census or publication.
         let mut lifecycle = self.lifecycle.lock().unwrap();
         if revision < lifecycle.revision {
             return;
@@ -1008,8 +782,8 @@ impl RunnerMemoryBindings {
             if index.desired.get(&tree.run_id) != Some(&(tree.leader.clone(), tree.generation)) {
                 continue;
             }
-            // Register does not wait for a callback. Holding index through insert
-            // prevents the first worker tick from preceding its run binding.
+            // WHY: register does not wait for a callback; holding the index through
+            // insert keeps the first worker tick from preceding its run binding.
             match sampler.watch(
                 cairn_procmem::ProcessIdentity {
                     pid: tree.leader.pid,
@@ -1050,38 +824,17 @@ impl RunnerMemoryBindings {
     }
 }
 
-/// State for tracking active agent processes
 pub struct AgentProcessState {
-    /// Active processes keyed by run_id
     pub processes: ProcessRegistry,
-    /// Run ids of workflow processes the user deliberately stopped (CAIRN-2516).
-    /// A workflow process has no stdin, so a Stop hard-kills it; without this
-    /// marker the supervisor would read the signal-killed exit as a crash and
-    /// finalize the run `crashed` — which startup re-dispatch then resurrects.
-    /// The stop path sets the marker before killing; the supervisor reads it on
-    /// finalize to map the outcome to a terminal, non-crashed (cancelled) state
-    /// that is not auto-re-dispatched. It lives on the state (not the per-run
-    /// handle) so it survives the handle's removal during the kill. In-memory is
-    /// sufficient: a host restart before the process dies is itself a crash,
-    /// which is correctly re-dispatched.
     workflow_stop_requested: Mutex<std::collections::HashSet<String>>,
-    /// Live workflow executor bindings keyed by run id. Workflow rows are durable,
-    /// but the incarnation/epoch fence is intentionally process-local authority.
     workflow_leases:
         Mutex<std::collections::HashMap<String, cairn_common::executor_protocol::ResidencyFence>>,
-    /// Claim handoff spanning promotion through backend registration. The entry
-    /// moves into RunHandle at registration, so warm reuse cannot acquire or
-    /// attach a second claim.
     pending_admission_claims: Mutex<HashMap<String, ProcessAdmissionClaim>>,
-    /// Who to tell, per run, that the gateway is serving one of its tool calls.
     pub host_calls: super::host_calls::HostCallWitnesses,
-    /// Who to tell, per run, that Cairn settled one of its turns.
     pub turn_settles: super::host_calls::TurnSettleWitnesses,
 }
 
 impl AgentProcessState {
-    /// Install the one runner sampler and reconcile pre-existing registrations.
-    /// Subsequent mutable registry guards keep its bindings current.
     pub fn start_memory_sampling(
         &self,
         sampler: Arc<cairn_procmem::ProcessTreeSampler>,
@@ -1097,8 +850,8 @@ impl AgentProcessState {
         }
     }
 
-    /// Record coherent cached evidence from one batch, never an on-demand walk.
-    /// This lock is independent of the watch lifecycle/retirement lock.
+    // WHY: this lock is independent of the watch lifecycle lock, which observers
+    // must never take.
     pub fn cache_memory_tick(&self, batch: &cairn_procmem::TickBatch<'_>) {
         let mut evidence = self.processes.memory.evidence.lock().unwrap();
         let live: HashSet<cairn_procmem::WatchId> = batch.watches.iter().map(|w| w.id).collect();
@@ -1129,7 +882,6 @@ impl AgentProcessState {
         }
     }
 
-    /// Observer-readable bindings. No lifecycle lock or census is involved.
     pub fn memory_bindings(&self) -> Vec<(String, ProcessAnchor, cairn_procmem::WatchId)> {
         self.processes
             .memory
@@ -1146,7 +898,6 @@ impl AgentProcessState {
         self.processes.memory.evidence.lock().unwrap().remove(&id);
     }
 
-    /// Resolve only a registered captured anchor, with cached batch evidence.
     pub fn memory_diagnostic(
         &self,
         run_id: &str,
@@ -1219,10 +970,6 @@ impl AgentProcessState {
         self.pending_admission_claims.lock().ok()?.remove(run_id)
     }
 
-    /// Drop `run_id`'s pre-registration claim if it is still the one for
-    /// `request_id` at `generation`: the authority no longer grants that
-    /// lease, so the launch holding it must not reach its provider. A newer
-    /// claim, or one already handed to a registered process, is untouched.
     pub fn revoke_pending_admission_claim(
         &self,
         run_id: &str,
@@ -1241,9 +988,6 @@ impl AgentProcessState {
         current
     }
 
-    /// Consume the claim from either its pre-registration handoff or live handle.
-    /// Taking is the local exactly-once guard; durable owner+generation fencing is
-    /// the authority against callbacks from an older process incarnation.
     pub fn take_admission_claim(&self, run_id: &str) -> Option<ProcessAdmissionClaim> {
         if let Some(claim) = self.cancel_pending_admission_claim(run_id) {
             return Some(claim);
@@ -1277,17 +1021,11 @@ impl AgentProcessState {
             leases.remove(run_id);
         }
     }
-    /// Get the occupancy of a process by run_id.
     pub fn get_occupancy(&self, run_id: &str) -> Option<RunOccupancy> {
         let processes = self.processes.lock().ok()?;
         processes.get(run_id).map(|p| p.occupancy.clone())
     }
 
-    /// Whether the host has parked `run_id`'s process warm between turns.
-    ///
-    /// Not the same as `Idle` occupancy: a freshly registered process is `Idle`
-    /// too until its first turn begins, but still `Starting`, and it has not
-    /// been warmed by anything.
     pub fn is_warm(&self, run_id: &str) -> bool {
         self.processes
             .lock()
@@ -1296,33 +1034,8 @@ impl AgentProcessState {
             .unwrap_or(false)
     }
 
-    /// Whether this host holds a process for `run_id` at all, or `None` when the
-    /// registry could not be inspected at all.
-    ///
-    /// A run's process is either an agent handle (serving, awaiting the host, or
-    /// parked warm) or a bound workflow runtime, the Bun script a workflow run
-    /// is. Both register before their run can produce anything: an agent backend
-    /// registers its handle, and a workflow binds its residency lease before the
-    /// run goes live. Presence in either registry is therefore the authoritative
-    /// answer to "is there still a process behind this run row?"
-    /// (`crate::runs::reap`). A workflow runtime gets no `RunHandle`, because a
-    /// handle carries agent-loop state (turn, provider, occupancy) that a script
-    /// does not own.
-    ///
-    /// The run-level sibling of [`Self::is_active`], which asks the narrower
-    /// question of whether an agent handle is currently mid-turn. The two
-    /// answers diverge for every warm process and every workflow runtime, so a
-    /// caller reasoning about whether a run is *alive* (rather than *busy*) must
-    /// ask this one.
-    ///
-    /// The three-valued answer is the load-bearing difference from `is_active`,
-    /// which collapses a poisoned lock into `false`. That collapse is survivable
-    /// there — the answer only steers a scheduling decision, and a durable
-    /// second opinion sits beside it. Here the answer authorizes permanently
-    /// rewriting a run and its turns, and "the registry panicked mid-operation"
-    /// is not evidence that a process is absent; read as one it would invent a
-    /// crash for every live and warm process on this host at once. So a caller
-    /// on a destructive path must act only on `Some(false)`.
+    // WHY: a poisoned lock is not evidence of absence, and the answer authorizes
+    // rewriting a run, so destructive callers act only on `Some(false)`.
     pub fn has_process(&self, run_id: &str) -> Option<bool> {
         if self.processes.lock().ok()?.contains_key(run_id) {
             return Some(true);
@@ -1330,7 +1043,6 @@ impl AgentProcessState {
         Some(self.workflow_leases.lock().ok()?.contains_key(run_id))
     }
 
-    /// Snapshot a registration without holding the registry across external work.
     pub fn capture_process_identity(&self, run_id: &str) -> Option<ProcessIdentity> {
         let processes = self.processes.lock().ok()?;
         processes.get(run_id)?;
@@ -1340,7 +1052,6 @@ impl AgentProcessState {
         })
     }
 
-    /// Capture only the registration that consumed this launch's admission claim.
     pub fn capture_admitted_process_identity(
         &self,
         run_id: &str,
@@ -1356,7 +1067,6 @@ impl AgentProcessState {
         })
     }
 
-    /// Whether this exact registration is still present, regardless of occupancy.
     pub fn is_process_identity_current(&self, identity: &ProcessIdentity) -> bool {
         let Ok(processes) = self.processes.lock() else {
             return false;
@@ -1365,7 +1075,6 @@ impl AgentProcessState {
             && processes.contains_key(&identity.run_id)
     }
 
-    /// Whether this reader's registration is serving an untracked turn.
     pub fn is_untracked_busy_for_identity(&self, identity: &ProcessIdentity) -> bool {
         let Ok(processes) = self.processes.lock() else {
             return false;
@@ -1376,8 +1085,6 @@ impl AgentProcessState {
                 .is_some_and(|process| matches!(process.occupancy, RunOccupancy::Busy))
     }
 
-    /// Release an untracked turn, never a tracked turn or already-warm process.
-    /// Starting + Idle is not evidence of an admitted turn and cannot be released.
     pub fn transition_to_warm_if_untracked(&self, identity: &ProcessIdentity) -> bool {
         let Ok(mut processes) = self.processes.lock() else {
             return false;
@@ -1396,8 +1103,6 @@ impl AgentProcessState {
         true
     }
 
-    /// Capture only if this registration still serves the expected tracked turn.
-    /// Busy and Idle never establish turn ownership.
     pub fn capture_turn_owner(&self, run_id: &str, turn_id: &str) -> Option<ProcessTurnOwner> {
         let processes = self.processes.lock().ok()?;
         if processes.get(run_id)?.current_turn_id() != Some(turn_id) {
@@ -1414,8 +1119,6 @@ impl AgentProcessState {
         })
     }
 
-    /// Capture the current tracked turn only from the reader's original process.
-    /// An old reader cannot acquire ownership of a replacement registration.
     pub fn capture_turn_owner_for_identity(
         &self,
         identity: &ProcessIdentity,
@@ -1438,8 +1141,6 @@ impl AgentProcessState {
         })
     }
 
-    /// Whether both the registration and its exact tracked turn remain current.
-    /// This is a snapshot, not a lease across subsequent external work.
     pub fn is_turn_owner_current(&self, owner: &ProcessTurnOwner) -> bool {
         let Ok(processes) = self.processes.lock() else {
             return false;
@@ -1450,9 +1151,8 @@ impl AgentProcessState {
                 .is_some_and(|process| process.current_turn_id() == Some(owner.turn_id.as_str()))
     }
 
-    /// Retire accounting after the host establishes this exact turn's durable
-    /// yield, Stop, or direct durable-wait park, before interrupt delivery can
-    /// race its terminal report. Retirement does not terminalize logical work.
+    // WHY: retire before interrupt delivery can race this turn's terminal report;
+    // retirement does not terminalize the logical work.
     pub fn retire_turn_accounting_if_owned(&self, owner: &ProcessTurnOwner) -> bool {
         let Ok(processes) = self.processes.lock() else {
             return false;
@@ -1468,8 +1168,6 @@ impl AgentProcessState {
         true
     }
 
-    /// Compare and release under one registry lock. A stale or duplicate completion
-    /// changes nothing, including activity timestamps and terminal-tool flags.
     pub fn transition_to_warm_if_owned(&self, owner: &ProcessTurnOwner) -> bool {
         let Ok(mut processes) = self.processes.lock() else {
             return false;
@@ -1488,7 +1186,6 @@ impl AgentProcessState {
         true
     }
 
-    /// Transition a process to warm state.
     pub fn transition_to_warm(&self, run_id: &str) -> bool {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -1500,7 +1197,6 @@ impl AgentProcessState {
         false
     }
 
-    /// Transition a process to active state (begin serving).
     pub fn transition_to_active(&self, run_id: &str) -> bool {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -1512,9 +1208,8 @@ impl AgentProcessState {
         false
     }
 
-    /// Activate and attach a turn only to the expected registration, returning
-    /// its rollback owner in the same critical section. Launch serialization
-    /// decides admission; this check fences process replacement.
+    // WHY: launch serialization decides admission; this generation check fences
+    // process replacement.
     pub fn begin_turn_if_identity(
         &self,
         identity: &ProcessIdentity,
@@ -1535,9 +1230,7 @@ impl AgentProcessState {
         })
     }
 
-    /// Rotate one live provider's logical owner after an inline host response.
-    /// Launch authority must serialize durable admission with this transition.
-    /// Independent captures share the link; ordinary attachment never links.
+    // WHY: launch authority must serialize durable admission with this rotation.
     pub fn rotate_turn_if_owned(
         &self,
         owner: &ProcessTurnOwner,
@@ -1571,7 +1264,6 @@ impl AgentProcessState {
         Some(next)
     }
 
-    /// Park only the exact turn that established this host wait.
     pub fn yield_for_host_if_owned(&self, owner: &ProcessTurnOwner) -> bool {
         let Ok(mut processes) = self.processes.lock() else {
             return false;
@@ -1600,7 +1292,7 @@ impl AgentProcessState {
         })
     }
 
-    /// Whole-second transcript timestamps cannot prove ordering within a second.
+    // WHY: transcript timestamps are whole seconds, so only a strict `<` proves order.
     pub fn callback_tracking_precedes(&self, run_id: &str, turn_id: &str, at: i64) -> bool {
         self.processes.lock().ok().is_some_and(|processes| {
             processes.get(run_id).is_some_and(|process| {
@@ -1612,7 +1304,7 @@ impl AgentProcessState {
         })
     }
 
-    /// Observe receipt before dispatch can queue, block, or reject the request.
+    // WHY: observe receipt before dispatch, which can queue, block, or reject it.
     pub fn record_callback_arrival(&self, run_id: &str, tool: &str, tool_use_id: Option<&str>) {
         let Ok(mut processes) = self.processes.lock() else {
             return;
@@ -1661,7 +1353,6 @@ impl AgentProcessState {
             .map_or(CallbackArrival::NotObserved, CallbackArrival::Received)
     }
 
-    /// Begin a turn on a process.
     pub fn begin_turn(&self, run_id: &str, turn_id: &str) -> bool {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -1672,7 +1363,6 @@ impl AgentProcessState {
         false
     }
 
-    /// Yield a turn for host interaction.
     pub fn yield_for_host(&self, run_id: &str, turn_id: &str) -> bool {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -1683,7 +1373,6 @@ impl AgentProcessState {
         false
     }
 
-    /// Arm the boundary-interrupt flag for a run-ending artifact/tool.
     pub fn arm_terminal_tool(&self, run_id: &str) -> bool {
         if let Ok(processes) = self.processes.lock() {
             if let Some(process) = processes.get(run_id) {
@@ -1698,10 +1387,6 @@ impl AgentProcessState {
         false
     }
 
-    /// Whether the terminal-tool boundary flag is armed for a run. Owned-loop
-    /// backends (OpenRouter) read this after a tool boundary to end the turn once
-    /// the agent has written its output artifact, mirroring the boundary
-    /// interrupt the warm-process backends send at the same point.
     pub fn terminal_tool_armed(&self, run_id: &str) -> bool {
         self.processes
             .lock()
@@ -1714,18 +1399,14 @@ impl AgentProcessState {
             .unwrap_or(false)
     }
 
-    /// Record that a workflow run was deliberately stopped by the user, so the
-    /// supervisor's finalize maps its killed process to a terminal, non-crashed
-    /// outcome instead of a crash. Set BEFORE killing the process (CAIRN-2516).
+    // WHY: set before the kill: a workflow has no stdin, so Stop hard-kills it, and
+    // the signal exit would otherwise finalize as a re-dispatchable crash.
     pub fn mark_workflow_stop_requested(&self, run_id: &str) {
         if let Ok(mut set) = self.workflow_stop_requested.lock() {
             set.insert(run_id.to_string());
         }
     }
 
-    /// Check-and-clear the deliberate-stop marker for a run. One-shot: the
-    /// supervisor calls this exactly once on finalize, so a later crash-driven
-    /// finalize of a re-dispatched run never sees a stale marker.
     pub fn take_workflow_stop_requested(&self, run_id: &str) -> bool {
         self.workflow_stop_requested
             .lock()
@@ -1733,7 +1414,6 @@ impl AgentProcessState {
             .unwrap_or(false)
     }
 
-    /// Whether the run currently has a live process attachment waiting on the host.
     pub fn is_awaiting_host(&self, run_id: &str, turn_id: Option<&str>) -> bool {
         let Ok(processes) = self.processes.lock() else {
             return false;
@@ -1751,7 +1431,6 @@ impl AgentProcessState {
         }
     }
 
-    /// End the current turn on a process.
     pub fn end_turn(&self, run_id: &str) -> bool {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -1762,12 +1441,6 @@ impl AgentProcessState {
         false
     }
 
-    /// Get list of GC-safe (idle) processes, sorted by last activity (oldest first).
-    ///
-    /// The pid is read from the still-attached child handle so the memory-aware
-    /// GC can measure each warm process's RSS; a process whose child handle was
-    /// already taken (e.g. mid-teardown) reports `None` and the GC imputes its
-    /// size from measured siblings.
     pub fn warm_processes(&self) -> Vec<WarmProcess> {
         let processes = match self.processes.lock() {
             Ok(p) => p,
@@ -1789,14 +1462,11 @@ impl AgentProcessState {
             })
             .collect();
 
-        // Sort by seconds since activity (oldest first)
         warm.sort_by_key(|w| w.seconds_since_activity);
 
         warm
     }
 
-    /// Every registered process, warm or working, with what a descriptor
-    /// census attributes to it. Reads no process.
     pub fn registered_processes(&self) -> Vec<RegisteredProcess> {
         let Ok(processes) = self.processes.lock() else {
             return Vec::new();
@@ -1814,9 +1484,6 @@ impl AgentProcessState {
             .collect()
     }
 
-    /// Every registered process with an attached child, warm or working, by
-    /// run id and leader identity. Reads no process: the identity was taken
-    /// at registration.
     pub fn live_trees(&self) -> Vec<LiveTree> {
         let Ok(processes) = self.processes.lock() else {
             return Vec::new();
@@ -1832,7 +1499,6 @@ impl AgentProcessState {
             .collect()
     }
 
-    /// Count GC-safe (idle) processes.
     pub fn warm_process_count(&self) -> usize {
         self.processes
             .lock()
@@ -1840,7 +1506,6 @@ impl AgentProcessState {
             .unwrap_or(0)
     }
 
-    /// Count active processes (serving turn or awaiting host).
     pub fn active_process_count(&self) -> usize {
         self.processes
             .lock()
@@ -1848,17 +1513,6 @@ impl AgentProcessState {
             .unwrap_or(0)
     }
 
-    /// Job ids that have a live in-memory process attachment right now,
-    /// regardless of lifecycle or occupancy.
-    ///
-    /// EVERY registry entry counts — serving a turn, awaiting host, warm and
-    /// idle, or still starting — because each holds backend session / job / run
-    /// handles keyed to the job's *current* ids. That makes this the
-    /// authoritative "which jobs are actually live" set for the move-to-team
-    /// quiesce gate: a durable `job.status = 'running'` row can be a parked,
-    /// resumable host wait with no live process (see
-    /// `docs/turn-process-recovery.md`), so job rows cannot answer this — only
-    /// the process registry can.
     pub fn live_job_ids(&self) -> HashSet<String> {
         self.processes
             .lock()
@@ -1871,16 +1525,6 @@ impl AgentProcessState {
             .unwrap_or_default()
     }
 
-    /// Every run this host currently holds a process handle for.
-    ///
-    /// The registry is in-memory and starts empty at boot, so this is the
-    /// authoritative answer to "which runs did THIS host process spawn" — the
-    /// sibling question to [`Self::live_job_ids`], one rung down from jobs to runs.
-    ///
-    /// A snapshot rather than a live view: the caller releases the registry lock
-    /// before acting on the ids, so a concurrent lifecycle transition can retire
-    /// one out from under it. Callers must treat an id that no longer resolves as
-    /// already stopped, which is what the stop paths do anyway.
     pub fn run_ids(&self) -> Vec<String> {
         self.processes
             .lock()
@@ -1888,7 +1532,6 @@ impl AgentProcessState {
             .unwrap_or_default()
     }
 
-    /// Find a warm process by session_id (for reuse on follow-up).
     #[allow(dead_code)]
     pub fn find_warm_by_session(&self, session_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
@@ -1901,8 +1544,6 @@ impl AgentProcessState {
         result
     }
 
-    /// Join a model-facing read callback with the provider's tool-result event.
-    /// Pending metadata lives with the process attachment, not in model content.
     pub fn remember_read_sections(
         &self,
         run_id: &str,
@@ -1935,15 +1576,6 @@ impl AgentProcessState {
         sections
     }
 
-    /// Record which affordance-block content hashes have already been shown this
-    /// session and return the subset of `hashes` that were *already* present
-    /// (those collapse to a pointer). Newly-seen hashes are inserted, so a later
-    /// batch finds them already-present. Doing both in one locked pass gives the
-    /// read batch its keep-vs-collapse decision atomically.
-    ///
-    /// Session-scoped, not turn-scoped: a block shown in an earlier turn stays
-    /// collapsed for the rest of the run. Returns an empty set when the run is
-    /// unknown (external/untracked runs keep full blocks every time).
     pub fn mark_affordances_seen(&self, run_id: &str, hashes: &[u64]) -> HashSet<u64> {
         let Ok(processes) = self.processes.lock() else {
             return HashSet::new();
@@ -1956,7 +1588,6 @@ impl AgentProcessState {
         };
         let mut already = HashSet::new();
         for &hash in hashes {
-            // `insert` returns false when the value was already present.
             if !seen.insert(hash) {
                 already.insert(hash);
             }
@@ -1964,9 +1595,6 @@ impl AgentProcessState {
         already
     }
 
-    /// Take `hashes` back out of a run's seen-set: a read that marked them went
-    /// out with their pointer in place of the full block, so the next read
-    /// with room shows them whole.
     pub fn forget_affordances_seen(&self, run_id: &str, hashes: &[u64]) {
         let Ok(processes) = self.processes.lock() else {
             return;
@@ -1982,10 +1610,6 @@ impl AgentProcessState {
         }
     }
 
-    /// Whether the live position has moved since the last recommendation. On a
-    /// change (or first call), records `pos` as the new baseline and returns
-    /// `true`; on an unchanged position returns `false` so a run of reads at the
-    /// same position recommends only once. Returns `false` if the run is unknown.
     pub fn recommend_pos_changed(&self, run_id: &str, pos: &[u8]) -> bool {
         let Ok(processes) = self.processes.lock() else {
             return false;
@@ -2003,8 +1627,6 @@ impl AgentProcessState {
         true
     }
 
-    /// Increment this target's per-turn polling count for waiting nudges.
-    /// Returns 0 when there is no tracked process or active turn.
     pub fn record_repeat(&self, run_id: &str, fingerprint: &str) -> u32 {
         let Ok(processes) = self.processes.lock() else {
             return 0;
@@ -2013,7 +1635,7 @@ impl AgentProcessState {
             return 0;
         };
         let Some(turn) = process.current_turn_id().map(str::to_string) else {
-            return 0; // Idle/Busy -> no turn, no count
+            return 0;
         };
         let Ok(mut seen) = process.turn_poll_counts.lock() else {
             return 0;
@@ -2027,13 +1649,11 @@ impl AgentProcessState {
         *record
     }
 
-    /// Get the current turn ID for a process by run_id.
     pub fn get_current_turn_id(&self, run_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
         processes.get(run_id)?.current_turn_id().map(String::from)
     }
 
-    /// Set the current turn ID by beginning a turn (or clearing with end_turn).
     pub fn set_current_turn_id(&self, run_id: &str, turn_id: Option<&str>) {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -2046,8 +1666,6 @@ impl AgentProcessState {
         }
     }
 
-    /// Whether the backend driving `run_id` owns its turn/tool loop in-process
-    /// (OpenRouter). Returns false for warm-process backends and unknown runs.
     pub fn run_owns_turn_loop(&self, run_id: &str) -> bool {
         self.processes
             .lock()
@@ -2056,9 +1674,6 @@ impl AgentProcessState {
             .unwrap_or(false)
     }
 
-    /// Record a structured suspend request for an owned-loop run. Runs
-    /// synchronously on the owned loop's tool-dispatch thread, so the loop reads
-    /// it back immediately via [`take_suspend`](Self::take_suspend) with no race.
     pub fn request_suspend(&self, run_id: &str, kind: SuspendKind) {
         if let Ok(processes) = self.processes.lock() {
             if let Some(process) = processes.get(run_id) {
@@ -2069,7 +1684,6 @@ impl AgentProcessState {
         }
     }
 
-    /// Consume any pending suspend request for an owned-loop run.
     pub fn take_suspend(&self, run_id: &str) -> Option<SuspendKind> {
         let processes = self.processes.lock().ok()?;
         let process = processes.get(run_id)?;
@@ -2077,17 +1691,14 @@ impl AgentProcessState {
         slot.take()
     }
 
-    /// Find any process (active or warm) by session_id.
     pub fn find_process_by_session(&self, session_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
-        // Use session index for O(1) lookup
         if let Some(run_id) = processes.get_by_session(session_id) {
             return Some(run_id.to_string());
         }
         None
     }
 
-    /// Find a warm process by job_id.
     #[allow(dead_code)]
     pub fn find_warm_by_job(&self, job_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
@@ -2098,19 +1709,16 @@ impl AgentProcessState {
         result
     }
 
-    /// Get the effective model recorded for a process by run_id.
     pub fn get_model(&self, run_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
         processes.get(run_id).and_then(|p| p.model.clone())
     }
 
-    /// The provider account a live process was launched with.
     pub fn get_account_id(&self, run_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
         processes.get(run_id).and_then(|p| p.account_id.clone())
     }
 
-    /// Record the provider's session id once the provider confirms it.
     pub fn set_backend_session_id(&self, run_id: &str, backend_session_id: &str) {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(facts) = processes
@@ -2122,7 +1730,6 @@ impl AgentProcessState {
         }
     }
 
-    /// Record the effective model for a process. Returns true if the run exists.
     pub fn set_model(&self, run_id: &str, model: &str) -> bool {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -2133,8 +1740,6 @@ impl AgentProcessState {
         false
     }
 
-    /// Record the model the provider reported for a process. Returns true if
-    /// the run exists.
     pub fn set_reported_model(&self, run_id: &str, model: &str) -> bool {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -2145,8 +1750,6 @@ impl AgentProcessState {
         false
     }
 
-    /// Record the context window the provider reported for a process. Returns
-    /// true if the run exists.
     pub fn set_reported_context_window(&self, run_id: &str, window: i64) -> bool {
         if let Ok(mut processes) = self.processes.lock() {
             if let Some(process) = processes.get_mut(run_id) {
@@ -2157,8 +1760,6 @@ impl AgentProcessState {
         false
     }
 
-    /// What the provider itself reported for a process: the model it named and
-    /// the context window it runs with, each `None` until reported.
     pub fn reported_model_and_window(&self, run_id: &str) -> (Option<String>, Option<i64>) {
         let Ok(processes) = self.processes.lock() else {
             return (None, None);
@@ -2171,9 +1772,6 @@ impl AgentProcessState {
         })
     }
 
-    /// The model a live session runs on: the selected model when one was set,
-    /// otherwise the model the provider reported. The persisted context-token
-    /// read applies the same rule from the events table.
     pub fn effective_model(&self, run_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
         let process = processes.get(run_id)?;
@@ -2183,24 +1781,17 @@ impl AgentProcessState {
             .or_else(|| process.reported_model.clone())
     }
 
-    /// Get the backend name for a process by run_id (None for Claude/default or
-    /// when the run is unknown).
     pub fn get_backend(&self, run_id: &str) -> Option<String> {
         let processes = self.processes.lock().ok()?;
         processes.get(run_id).and_then(|p| p.backend.clone())
     }
 
-    /// Register a run handle for `run_id`, then gracefully stop whatever process
-    /// it displaced from the session index. A displacement is an invariant
-    /// violation (two live processes on one session) that
-    /// [`RunRegistry::register`] logs; stopping happens here, outside the
-    /// registry lock, because it waits on the child.
     pub fn register_process(&self, run_id: String, mut handle: RunHandle) -> Result<(), String> {
         if let Ok(mut claims) = self.pending_admission_claims.lock() {
             handle.admission_claim = claims.remove(&run_id);
         }
-        // Read before the registry lock. The child is attached and not yet
-        // waited on, so its pid cannot have been handed to another process.
+        // WHY: read the pid before the registry lock; the child is not yet waited
+        // on, so its pid cannot have been reused.
         if handle.leader.is_none() {
             handle.leader = handle.read_leader();
         }
@@ -2218,9 +1809,6 @@ impl AgentProcessState {
         Ok(())
     }
 
-    /// Remove a process from the registry (clearing the session index) and then
-    /// gracefully stop its child process outside the registry lock. Returns true
-    /// if a process was found and removed.
     pub fn stop_and_remove(&self, run_id: &str) -> bool {
         let handle = match self.processes.lock() {
             Ok(mut processes) => processes.remove(run_id),
@@ -2229,8 +1817,7 @@ impl AgentProcessState {
         handle.is_some_and(Self::stop_removed_handle)
     }
 
-    /// Roll back a failed launch without stopping a replacement or a newer turn.
-    /// Its captured admission obligation must be durable before calling this.
+    // WHY: the captured admission obligation must be durable before this rollback.
     pub fn stop_failed_launch(&self, identity: &ProcessIdentity, turn_id: &str) -> bool {
         let handle = {
             let Ok(mut processes) = self.processes.lock() else {
@@ -2250,8 +1837,6 @@ impl AgentProcessState {
         handle.is_some_and(Self::stop_removed_handle)
     }
 
-    /// Give `run_id`'s registered handle `attachment` as its pooled thread,
-    /// as a pooled launch registers one.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn set_pooled_attachment_for_test(
         &self,
@@ -2263,7 +1848,6 @@ impl AgentProcessState {
         }
     }
 
-    /// The pooled thread `run_id`'s handle holds now, if any.
     pub fn pooled_attachment(
         &self,
         run_id: &str,
@@ -2276,11 +1860,6 @@ impl AgentProcessState {
             .clone()
     }
 
-    /// Retire `run_id`'s current registration if it still holds the pooled
-    /// attachment `lost`: a new generation is issued for the same handle, so
-    /// everything the lost server's reader captured (its registration, turn
-    /// owners, a buffered goal turn start) stops being current and can admit
-    /// nothing. Answers whether the run held `lost`.
     pub fn fence_pooled_registration(
         &self,
         run_id: &str,
@@ -2306,13 +1885,6 @@ impl AgentProcessState {
         true
     }
 
-    /// Move `run_id` onto `attachment`, a successor server's hold on its
-    /// thread, with `control` speaking to that server, but only while the run
-    /// still holds the attachment named `lost`. A run torn down, relaunched or
-    /// already moved meanwhile is left alone, and the caller lets the
-    /// successor attachment go. The loss already fenced the registration
-    /// ([`Self::fence_pooled_registration`]); the successor's reader captures
-    /// the current one.
     pub fn replace_pooled_attachment(
         &self,
         run_id: &str,
@@ -2341,8 +1913,8 @@ impl AgentProcessState {
     }
 
     fn stop_removed_handle(handle: RunHandle) -> bool {
-        // A pooled thread's reader holds the thread too, so dropping the
-        // handle alone would not let it go: release it explicitly.
+        // WHY: a pooled thread's reader also holds the thread, so dropping the
+        // handle alone would not release it.
         if let Some(thread) = handle.pooled_thread.as_ref() {
             thread.release();
         }
@@ -2368,21 +1940,16 @@ impl Default for AgentProcessState {
     }
 }
 
-/// How long [`graceful_stop`] waits for the kernel to reap a child after its
-/// SIGKILL. SIGKILL cannot be caught, so this is only the reap's latency.
+// WHY: SIGKILL cannot be caught, so this bounds only the kernel's reap latency.
 #[cfg(unix)]
 const KILL_REAP_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// Gracefully stop Claude process (SIGTERM, wait, fallback to SIGKILL on Unix; direct kill on Windows)
-///
-/// The SIGKILL fallback waits for the reap, so a caller that confirms the
-/// exit (a resolution's teardown) sees a child that ignored SIGTERM as gone,
-/// not as an exit still pending.
+// WHY: the SIGKILL fallback waits for the reap, so a caller confirming the exit
+// sees a child that ignored SIGTERM as gone, not pending.
 #[cfg(unix)]
 pub fn graceful_stop(child: &mut dyn ChildProcess) {
     let pid = Pid::from_raw(child.id() as i32);
 
-    // Try SIGTERM first
     if kill(pid, Signal::SIGTERM).is_ok() {
         for _ in 0..30 {
             if let Ok(Some(_)) = child.try_wait() {
@@ -2395,7 +1962,7 @@ pub fn graceful_stop(child: &mut dyn ChildProcess) {
     cairn_platform::services::process::kill_and_reap(child, KILL_REAP_BOUND);
 }
 
-/// Gracefully stop Claude process (Windows version)
+// WHY: Windows has no SIGTERM to deliver, so a graceful stop is a direct kill.
 #[cfg(windows)]
 pub fn graceful_stop(child: &mut dyn ChildProcess) {
     let _ = child.kill();
@@ -2416,9 +1983,6 @@ mod tests {
         }
     }
 
-    /// Turn bookkeeping and activity stamps take the registry mutably far more
-    /// often than runs come and go; only the latter moves what memory watches
-    /// follow, so only the latter reconciles them.
     #[test]
     fn only_registration_and_removal_reconcile_memory_watches() {
         let state = AgentProcessState::default();
@@ -2454,8 +2018,6 @@ mod tests {
         assert_eq!(revision(), registered + 2);
     }
 
-    /// A workflow runtime holds no agent handle; its bound lease is what
-    /// answers for its run, until the supervisor clears it on exit.
     #[test]
     fn a_bound_workflow_runtime_is_its_runs_process() {
         let state = AgentProcessState::default();
@@ -2554,10 +2116,7 @@ mod tests {
                 RunHandle::test_handle(Some("s"), Some("j")),
             );
         }
-        // Nothing requested yet.
         assert_eq!(state.take_suspend("run-1"), None);
-        // request_suspend then take_suspend round-trips the kind, and take is
-        // one-shot: a second take sees nothing.
         state.request_suspend("run-1", SuspendKind::Prompt);
         assert_eq!(state.take_suspend("run-1"), Some(SuspendKind::Prompt));
         assert_eq!(state.take_suspend("run-1"), None);
@@ -2565,32 +2124,23 @@ mod tests {
 
     #[test]
     fn live_job_ids_includes_warm_active_and_starting_handles() {
-        // The move-to-team quiesce gate treats EVERY registry entry as live: a
-        // warm (live + idle) process still holds a session handle keyed to the
-        // job's pre-move ids, so it blocks the move exactly as an active one
-        // does. Handles without a job id (external/untracked runs) contribute
-        // nothing.
         let state = AgentProcessState::default();
         {
             let mut processes = state.processes.lock().unwrap();
 
-            // Warm: live + idle.
             let mut warm = RunHandle::test_handle(Some("s-warm"), Some("job-warm"));
             warm.transition_to_warm();
             processes.register("run-warm".to_string(), warm);
 
-            // Active: serving a turn.
             let mut active = RunHandle::test_handle(Some("s-active"), Some("job-active"));
             active.begin_turn("turn-1");
             processes.register("run-active".to_string(), active);
 
-            // Still starting (default lifecycle) but already keyed to a job.
             processes.register(
                 "run-starting".to_string(),
                 RunHandle::test_handle(Some("s-start"), Some("job-starting")),
             );
 
-            // No job id: contributes nothing.
             processes.register(
                 "run-jobless".to_string(),
                 RunHandle::test_handle(Some("s-jobless"), None),
@@ -2616,22 +2166,17 @@ mod tests {
         }
         let fp = "terminal_poll\u{1}cairn:~/terminal/dev";
 
-        // No active turn yet -> no count basis; unknown run -> 0.
         assert_eq!(state.record_repeat("run-1", fp), 0);
         assert_eq!(state.record_repeat("ghost", fp), 0);
 
-        // Within one turn the same fingerprint counts 1, 2, 3 regardless of any
-        // content (there is none to compare).
         state.set_current_turn_id("run-1", Some("turn-1"));
         assert_eq!(state.record_repeat("run-1", fp), 1);
         assert_eq!(state.record_repeat("run-1", fp), 2);
-        // A distinct fingerprint counts independently in the same turn.
         assert_eq!(
             state.record_repeat("run-1", "terminal_poll\u{1}cairn:~/terminal/other"),
             1
         );
 
-        // A new turn resets the per-turn seen-set.
         state.set_current_turn_id("run-1", Some("turn-2"));
         assert_eq!(state.record_repeat("run-1", fp), 1);
     }
@@ -2640,25 +2185,21 @@ mod tests {
     fn test_run_handle_lifecycle() {
         let mut handle = RunHandle::test_handle(Some("session-1"), None);
 
-        // Starts in Starting/Idle
         assert!(!handle.is_gc_safe());
         assert!(!handle.is_warm());
         assert!(!handle.is_active());
 
-        // Begin a turn
         handle.lifecycle = RunLifecycle::Live;
         handle.begin_turn("turn-1");
         assert!(handle.is_active());
         assert!(!handle.is_gc_safe());
         assert_eq!(handle.current_turn_id(), Some("turn-1"));
 
-        // Yield for host
         handle.yield_for_host("turn-1");
         assert!(handle.is_active());
-        assert!(!handle.is_gc_safe()); // NOT GC-safe while awaiting
+        assert!(!handle.is_gc_safe());
         assert_eq!(handle.current_turn_id(), Some("turn-1"));
 
-        // End turn
         handle.end_turn();
         assert!(!handle.is_active());
         assert!(handle.is_gc_safe());
@@ -2883,7 +2424,6 @@ mod tests {
             };
             if matches!(replacement, "same-run" | "same-session") {
                 let mut processes = state.processes.lock().unwrap();
-                // Reuse even the turn ID: generation must still fence the old reader.
                 let mut handle = RunHandle::test_handle(Some("sess"), None);
                 handle.begin_turn("turn-1");
                 processes.register(run_id.into(), handle);
@@ -3013,7 +2553,6 @@ mod tests {
     #[test]
     fn test_mark_affordances_seen_collapses_repeats_per_run() {
         let state = state_with_run("run-1");
-        // Register a second run in the same state to prove per-run isolation.
         {
             let mut processes = state.processes.lock().unwrap();
             processes.register(
@@ -3022,21 +2561,15 @@ mod tests {
             );
         }
 
-        // First occurrence of each hash: nothing already seen; all recorded.
         assert_eq!(
             state.mark_affordances_seen("run-1", &[10, 20]),
             HashSet::new()
         );
-        // Repeat pass: the previously-recorded hashes collapse; a never-seen hash
-        // stays new. Distinct hashes are tracked independently, which guards the
-        // artifact case (schema-distinct blocks hash differently, never collapse).
         assert_eq!(
             state.mark_affordances_seen("run-1", &[10, 20, 30]),
             HashSet::from([10, 20])
         );
-        // Per-run isolation: run-2 starts with an empty seen-set.
         assert_eq!(state.mark_affordances_seen("run-2", &[10]), HashSet::new());
-        // Unknown run: nothing seen, nothing recorded.
         assert_eq!(state.mark_affordances_seen("ghost", &[10]), HashSet::new());
     }
 
@@ -3045,11 +2578,8 @@ mod tests {
         let state = state_with_run("run-1");
         let a = vec![1u8, 2, 3];
         let b = vec![4u8, 5, 6];
-        // First call: no baseline → changed.
         assert!(state.recommend_pos_changed("run-1", &a));
-        // Same position → not changed.
         assert!(!state.recommend_pos_changed("run-1", &a));
-        // New position → changed, becomes the new baseline.
         assert!(state.recommend_pos_changed("run-1", &b));
         assert!(!state.recommend_pos_changed("ghost", &a));
     }
@@ -3066,22 +2596,16 @@ mod tests {
             state.effective_model("run-1").as_deref(),
             Some("claude-opus-5-5")
         );
-        // The reported model never stands in for the selected one.
         assert_eq!(state.get_model("run-1"), None);
 
         assert!(state.set_model("run-1", "sonnet"));
         assert_eq!(state.effective_model("run-1").as_deref(), Some("sonnet"));
-        // The selection does not hide what the provider resolved it to.
         assert_eq!(
             state.reported_model_and_window("run-1"),
             (Some("claude-opus-5-5".to_string()), None)
         );
     }
 
-    /// CAIRN-3283: two live processes on one session is an invariant violation,
-    /// not a state the registry may silently hold. The overwrite it used to do
-    /// left the first process running while removing it from session lookup, so
-    /// nothing could ever find it again to stop it.
     #[test]
     fn a_second_process_on_one_session_displaces_the_first() {
         let mut registry = RunRegistry::default();
@@ -3106,8 +2630,6 @@ mod tests {
         );
     }
 
-    /// Re-registering the same run for its own session (a handle rebuilt in
-    /// place) is not a displacement and must not evict anything.
     #[test]
     fn re_registering_the_same_run_displaces_nothing() {
         let mut registry = RunRegistry::default();
@@ -3126,8 +2648,6 @@ mod tests {
         assert_eq!(registry.get_by_session("sess-1"), Some("run-1"));
     }
 
-    /// The state-level wrapper every spawn path goes through: the displaced
-    /// handle leaves the registry rather than lingering in `by_id`.
     #[test]
     fn register_process_evicts_the_displaced_handle() {
         let state = AgentProcessState::default();
@@ -3166,13 +2686,11 @@ mod tests {
             processes.register("run-1".to_string(), handle);
         }
 
-        // Process and session index are present.
         assert_eq!(
             state.find_process_by_session("sess-1"),
             Some("run-1".to_string())
         );
 
-        // Stop and remove: child is killed, registry + session index cleaned.
         assert!(state.stop_and_remove("run-1"));
         assert_eq!(state.find_process_by_session("sess-1"), None);
         {
@@ -3181,7 +2699,6 @@ mod tests {
             assert!(processes.is_empty());
         }
 
-        // Removing again is a no-op.
         assert!(!state.stop_and_remove("run-1"));
     }
 }

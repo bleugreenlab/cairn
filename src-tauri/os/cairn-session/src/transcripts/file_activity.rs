@@ -1,39 +1,7 @@
-//! Which files a tool call named, extracted from its own structured input.
-//!
-//! File paths touched by an agent live nowhere structured today: they are buried
-//! inside a tool call's `input` JSON, reachable only by re-parsing a transcript.
-//! This module lifts them out once, at the moment the assistant event carrying
-//! the call lands, into the `job_file_activity` stream a live workspace map
-//! renders.
-//!
-//! ## What a row means
-//!
-//! A row says **this tool call named this path with this intent**. It is read
-//! off the caller's declared target, so it does not assert the write landed —
-//! the same best-effort standing the `tool_invocations` rollup beside it has.
-//! Extraction is pure, total, and allocation-light: an input shape it does not
-//! recognize yields no rows rather than a guess, because a wrong path on a map
-//! is worse than a quiet one.
-//!
-//! ## What it deliberately does not cover
-//!
-//! A `run` batch that commits changes tracked files this module cannot name: the
-//! commands are opaque shell, and the resulting file list exists only in the
-//! batch's result, not its input. Those files are already durably attributed
-//! per job by `file_changes` (the OUTCOME view, recomputed from the branch
-//! diff); this stream is the TIMELINE view, and inventing entries for a commit
-//! it cannot see would make the two disagree.
-
 use cairn_db::storage::{DbResult, TrackedConnection};
 use cairn_db::turso::params;
 use serde_json::Value;
 
-/// What a tool call declared it was doing to a path.
-///
-/// `Read` is kept rather than dropped because attention is most of what a live
-/// map shows — a job that read twenty files and edited one was working, and a
-/// stream that recorded only the edit would render it as idle. The label is what
-/// keeps the two legible apart.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FileAction {
     Read,
@@ -53,32 +21,22 @@ impl FileAction {
     }
 }
 
-/// One file a tool call named.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FileTouch {
-    /// Provider tool-use id, so a row traces back to the invocation that made it.
     pub tool_use_id: String,
     pub path: String,
     pub action: FileAction,
 }
 
-/// One assistant event's recognized tool calls, projected as a batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EventBatch {
     pub verb: &'static str,
     pub paths: Vec<String>,
 }
 
-/// Longest stored path. Matches `tool_extract`'s target bound: a path longer
-/// than this is a pathological input, not a file anyone is watching.
+// WHY: mirrors `cairn_analytics` `tool_extract::MAX_TARGET_LEN`, which is private there.
 const MAX_PATH_LEN: usize = 300;
 
-/// Every file the tool calls in ONE assistant event's `data` JSON named.
-///
-/// The single extraction entry point: the durable write and the live broadcast
-/// both call it on the same event data, so the row that lands and the frame that
-/// goes out cannot describe different files. Total by construction — malformed
-/// or unrecognized data yields an empty vec.
 fn tool_uses_from_event_data(data: &str) -> Option<Value> {
     let parsed = serde_json::from_str::<Value>(data).ok()?;
     parsed.get("toolUses")?.as_array()?;
@@ -110,8 +68,6 @@ pub fn touches_from_event_data(data: &str) -> Vec<FileTouch> {
                 path,
                 action,
             };
-            // One touch per (path, action) per call: a batch that reads the same
-            // file twice paid attention to it once.
             if !out.contains(&touch) {
                 out.push(touch);
             }
@@ -120,7 +76,6 @@ pub fn touches_from_event_data(data: &str) -> Vec<FileTouch> {
     out
 }
 
-/// Extract the ordered path union and last recognized verb from one event.
 pub fn batch_from_event_data(data: &str) -> Option<EventBatch> {
     let parsed = tool_uses_from_event_data(data)?;
     let uses = parsed
@@ -152,8 +107,8 @@ pub fn batch_from_event_data(data: &str) -> Option<EventBatch> {
     verb.map(|verb| EventBatch { verb, paths })
 }
 
-/// Strip an MCP prefix (`mcp__cairn__write` -> `write`) and lowercase, matching
-/// `cairn_analytics::tool_extract`'s normalization so both read the same names.
+// WHY: mirrors `cairn_analytics::tool_extract`'s normalization so both read the
+// same names.
 fn normalize_base(name: &str) -> String {
     name.rsplit("__")
         .next()
@@ -161,13 +116,9 @@ fn normalize_base(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
-/// The (path, action) pairs one tool call's input declares.
 fn touches_from_tool_input(base: &str, input: &Value) -> Vec<(String, FileAction)> {
     let mut out = Vec::new();
     match base {
-        // Cairn's `write`: every `file:` target in `changes[]`, with the mode
-        // naming the intent. A `unified_patch` carries a bare `file:` target and
-        // names its files inside the envelope instead.
         "write" => {
             let Some(changes) = input.get("changes").and_then(Value::as_array) else {
                 return out;
@@ -192,7 +143,6 @@ fn touches_from_tool_input(base: &str, input: &Value) -> Vec<(String, FileAction
                 out.push((path, write_mode_action(&mode)));
             }
         }
-        // Cairn's `read`: every `file:` entry in `paths[]`.
         "read" => {
             if let Some(paths) = input.get("paths").and_then(Value::as_array) {
                 for entry in paths {
@@ -203,9 +153,8 @@ fn touches_from_tool_input(base: &str, input: &Value) -> Vec<(String, FileAction
                 }
             }
         }
-        // Native file tools carry a bare filesystem path. `Write` overwrites as
-        // readily as it creates, so only an explicit `create` mode above is
-        // allowed to claim creation.
+        // WHY: `Write` overwrites as readily as it creates, so only an explicit
+        // `create` mode above may claim creation.
         "edit" | "multiedit" | "notebookedit" => {
             out.extend(native_path(input).map(|path| (path, FileAction::Edit)));
         }
@@ -220,11 +169,6 @@ fn touches_from_tool_input(base: &str, input: &Value) -> Vec<(String, FileAction
         .collect()
 }
 
-/// The intent a `write` change's mode declares.
-///
-/// Everything that is neither creation nor removal is an edit: `patch`,
-/// `replace`, `append`, `rename`, `apply`, and `revert` all leave a file that
-/// existed before and exists after.
 fn write_mode_action(mode: &str) -> FileAction {
     match mode {
         "create" => FileAction::Create,
@@ -233,11 +177,6 @@ fn write_mode_action(mode: &str) -> FileAction {
     }
 }
 
-/// The files a native `*** Begin Patch` envelope adds, updates, or deletes.
-///
-/// Worth parsing rather than skipping because `unified_patch` is the multi-file
-/// write mode: its target is the bare worktree root, so without this a
-/// four-file patch would register as no file activity at all.
 fn patch_envelope_touches(patch: &str) -> Vec<(String, FileAction)> {
     let mut out = Vec::new();
     for line in patch.lines() {
@@ -265,18 +204,12 @@ fn patch_envelope_touches(patch: &str) -> Vec<(String, FileAction)> {
     out
 }
 
-/// The worktree-relative path a `file:` URI names, or `None` for any other
-/// scheme. Query scoping (`?grep=`, `?offset=`) is not part of the path.
-///
-/// A bare `file:` is the worktree root, not a file, and yields `None`: a map
-/// pin on "the repository" is noise.
 fn file_target_path(target: &str) -> Option<String> {
     let rest = target.trim().strip_prefix("file:")?;
     let path = rest.split('?').next().unwrap_or(rest).trim();
     (!path.is_empty()).then(|| path.to_string())
 }
 
-/// The bare filesystem path a native tool carries, under whichever key it uses.
 fn native_path(input: &Value) -> Option<String> {
     ["file_path", "notebook_path", "path"]
         .into_iter()
@@ -302,18 +235,6 @@ fn truncate(s: &str) -> String {
     s[..end].to_string()
 }
 
-/// Record one assistant event's file touches, inside that event's own insert
-/// transaction.
-///
-/// Rides the event write for the same reason the analytics rollups do: it is the
-/// one seam every durable-event insert funnels through (live, finalize, and
-/// resume alike), so no backend can land a tool call the stream misses. The
-/// owning job is resolved through `runs` in the same statement rather than by a
-/// separate read, so a row can never be attributed to a job the run did not have
-/// at insert time. A run with no job yet writes nothing.
-///
-/// `INSERT OR REPLACE` keyed on `{event_id}:{tool_use_id}:{ordinal}` makes a
-/// re-insert of the same event idempotent.
 pub async fn record_presence_conn(
     conn: &TrackedConnection,
     run_id: &str,
@@ -456,8 +377,6 @@ mod tests {
 
     #[test]
     fn write_ignores_resource_targets_and_the_bare_worktree_root() {
-        // A cairn:// mutation is not file activity, and `file:` alone is the
-        // repository rather than a file anyone is watching.
         let data = assistant_data(
             "write",
             json!({
@@ -474,8 +393,6 @@ mod tests {
 
     #[test]
     fn unified_patch_names_every_file_inside_its_envelope() {
-        // The whole reason to parse the envelope: the change's own target is the
-        // bare worktree root, so a multi-file patch would otherwise vanish.
         let patch = "*** Begin Patch\n\
             *** Update File: src/lib.rs\n\
             @@ -1,1 +1,1 @@\n\
@@ -582,8 +499,6 @@ mod tests {
     fn malformed_and_toolless_events_yield_nothing() {
         assert!(touches_from_event_data("not json").is_empty());
         assert!(touches_from_event_data("{}").is_empty());
-        // A recognized tool with an input shape it never carries is a shape this
-        // module does not know, not a path to guess at.
         assert!(
             touches_from_event_data(&assistant_data("write", json!({ "changes": "oops" })))
                 .is_empty()

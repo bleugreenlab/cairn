@@ -58,7 +58,6 @@ impl TokenCounts {
 }
 
 impl From<&MeteredUsage> for TokenCounts {
-    /// A transcript event's token columns: one per token meter.
     fn from(usage: &MeteredUsage) -> Self {
         let tokens = |charge| {
             usage
@@ -77,49 +76,32 @@ impl From<&MeteredUsage> for TokenCounts {
 
 pub use cairn_models::wire::ToolUseInfo;
 
-/// Simplified event for frontend consumption
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TranscriptEvent {
     pub event_type: String,
     pub session_id: Option<String>,
-    pub parent_tool_use_id: Option<String>, // Non-null for subagent events
+    pub parent_tool_use_id: Option<String>,
     pub content: Option<String>,
-    pub thinking: Option<String>, // Thinking block content (extended thinking)
+    pub thinking: Option<String>,
     pub tool_name: Option<String>,
     pub tool_input: Option<Value>,
-    pub tool_uses: Option<Vec<ToolUseInfo>>, // All tool uses in assistant message
-    pub tool_use_id: Option<String>,         // For tool_result: which tool this is for
+    pub tool_uses: Option<Vec<ToolUseInfo>>,
+    pub tool_use_id: Option<String>,
     pub tool_result: Option<String>,
     pub is_error: bool,
-    /// Wall-clock duration from stream open to the finalized thinking-token
-    /// count, in milliseconds. Set only on finalized assistant events that
-    /// carried reasoning; `None` (and omitted from JSON) otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking_ms: Option<i64>,
-    /// Durable identity of the queued user message promoted into this event.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub queued_message_id: Option<String>,
-    /// Remainder of raw JSON after stripping extracted fields.
-    /// None if only boilerplate fields remain.
     pub raw: Option<Value>,
 }
 
-/// Serialization is available only after the transcript has crossed sanitization.
 pub trait TranscriptJson {
     fn to_event_json(&self) -> String;
 }
 
 impl TranscriptJson for cairn_common::security::ObservedSafe<TranscriptEvent> {
-    /// Serialize a sanitized transcript event for persistence and emission.
-    ///
-    /// This is the single point at which a transcript event becomes bytes, and
-    /// it exists only on the sanitized wrapper, so the durable row and the value
-    /// the frontend renders cannot fork into a raw and a scrubbed version.
-    ///
-    /// Fails closed. A serialization error yields a marker event rather than a
-    /// partial or fallback rendering, either of which could carry the very bytes
-    /// the crossing exists to remove.
     fn to_event_json(&self) -> String {
         match serde_json::to_string(&**self) {
             Ok(json) => json,
@@ -147,41 +129,30 @@ impl TranscriptJson for cairn_common::security::ObservedSafe<TranscriptEvent> {
     }
 }
 
-/// Strip fields we've already extracted from raw JSON to reduce storage.
-/// Returns None if only minimal boilerplate remains.
 fn strip_extracted_fields(raw: Value, event_type: &str) -> Option<Value> {
     strip_extracted_fields_keeping(raw, event_type, false)
 }
 
-/// [`strip_extracted_fields`], keeping the event's own `uuid` when
-/// `keep_uuid`: the one top-level assistant uuid a native rewind can resume
-/// at ([`TranscriptEvent::claude_assistant_anchor`]).
 fn strip_extracted_fields_keeping(
     mut raw: Value,
     event_type: &str,
     keep_uuid: bool,
 ) -> Option<Value> {
     if let Value::Object(ref mut map) = raw {
-        // Remove common fields that are either extracted or not useful
         if !keep_uuid {
             map.remove("uuid");
         }
 
-        // For user/assistant events, strip the message content we've extracted
         if event_type == "user" || event_type == "assistant" || event_type == "tool_result" {
             if let Some(Value::Object(ref mut msg)) = map.get_mut("message") {
                 msg.remove("content");
             }
         }
 
-        // Check what remains after stripping
-        // Typical remaining: { "type": "...", "session_id": "...", "message": { "role": "..." } }
         let remaining_useful = map.iter().any(|(k, v)| {
-            // Skip known boilerplate fields
             if matches!(k.as_str(), "type" | "session_id" | "parent_tool_use_id") {
                 return false;
             }
-            // For "message", check if it has anything useful beyond "role"
             if k == "message" {
                 if let Value::Object(msg_map) = v {
                     return msg_map.iter().any(|(mk, _)| mk != "role");
@@ -198,13 +169,6 @@ fn strip_extracted_fields_keeping(
 }
 
 impl cairn_common::security::Sanitize for TranscriptEvent {
-    /// Sanitize every field that can carry backend-produced text.
-    ///
-    /// Identity fields (`event_type`, `session_id`, tool-use ids) are excluded:
-    /// they are Cairn-minted or protocol-fixed and cannot carry a credential,
-    /// and redacting one would corrupt transcript reconstruction. `raw` is
-    /// included because it is the residue of the backend's own JSON, which is
-    /// exactly where an un-extracted echo would hide.
     fn sanitize_observed(&mut self, sanitizer: &mut cairn_common::security::Sanitizer<'_>) {
         sanitizer.opt_text_in_place(&mut self.content);
         sanitizer.opt_text_in_place(&mut self.thinking);
@@ -235,8 +199,8 @@ impl cairn_common::security::Sanitize for TranscriptEvent {
                 before.zip(raw.get_mut("delivery_items").and_then(Value::as_array_mut))
             {
                 for (original, item) in before.iter().zip(items) {
-                    // Even a rewrite before the operator text can invalidate its
-                    // byte offsets. Keep the sanitized item, not stale evidence.
+                    // WHY: even a rewrite before the operator text invalidates its
+                    // byte offsets.
                     if original != item {
                         if let Some(item) = item.as_object_mut() {
                             item.remove("operator_content_range");
@@ -250,11 +214,6 @@ impl cairn_common::security::Sanitize for TranscriptEvent {
 }
 
 impl TranscriptEvent {
-    /// Carry this event across the transcript crossing (CAIRN-3822).
-    ///
-    /// The only way to obtain an [`ObservedSafe<TranscriptEvent>`], and therefore
-    /// the only way to reach [`ObservedSafe::to_event_json`] — which is in turn
-    /// the only way a transcript event becomes bytes.
     pub fn observed(self) -> cairn_common::security::ObservedSafe<Self> {
         cairn_common::security::ObservedSafe::observe(
             self,
@@ -262,7 +221,6 @@ impl TranscriptEvent {
         )
     }
 
-    /// Convert a backend event, sanitizing it at the transcript crossing.
     pub fn from_claude_event(
         event: &ClaudeEvent,
         raw: Value,
@@ -301,7 +259,6 @@ impl TranscriptEvent {
                 parent_tool_use_id,
                 ..
             } => {
-                // Check if this is a tool result (user events can contain tool results)
                 let user = extract_user_content(&message.content);
                 let event_type = user.kind.as_str();
                 TranscriptEvent {
@@ -328,13 +285,9 @@ impl TranscriptEvent {
                 is_api_error_message,
                 ..
             } => {
-                // Only the conversation's own replies are points it can be
-                // resumed at: a subagent's lie inside a tool call, and an
-                // API-error message is the CLI's, not the model's.
                 let anchor = parent_tool_use_id.is_none() && !is_api_error_message;
                 let assistant = extract_assistant_content(&message.content);
                 let tool_uses = assistant.tool_uses;
-                // For backwards compat, also set tool_name/tool_input if single tool
                 let (tool_name, tool_input) = if let Some(ref uses) = tool_uses {
                     if uses.len() == 1 {
                         (Some(uses[0].name.clone()), Some(uses[0].input.clone()))
@@ -386,7 +339,6 @@ impl TranscriptEvent {
                     raw: strip_extracted_fields(raw, &event_type),
                 }
             }
-            // StreamEvent is handled specially in session.rs - this should not be called
             ClaudeEvent::StreamEvent {
                 session_id,
                 parent_tool_use_id,
@@ -407,7 +359,6 @@ impl TranscriptEvent {
                 queued_message_id: None,
                 raw: strip_extracted_fields(raw, "stream_event"),
             },
-            // ControlResponse is handled specially in session.rs - this should not be called
             ClaudeEvent::ControlResponse { request_id, .. } => {
                 let event_type = format!("control_response:{}", request_id);
                 TranscriptEvent {
@@ -427,9 +378,6 @@ impl TranscriptEvent {
                     raw: strip_extracted_fields(raw, &event_type),
                 }
             }
-            // RateLimitEvent and Unknown are intercepted in the backend reader
-            // loop (logged / converted to a usage snapshot / ignored) and never
-            // reach this conversion. These arms exist only for exhaustiveness.
             ClaudeEvent::RateLimitEvent { .. } | ClaudeEvent::Unknown => {
                 let event_type = match event {
                     ClaudeEvent::RateLimitEvent { .. } => "rate_limit_event",
@@ -457,15 +405,6 @@ impl TranscriptEvent {
 }
 
 impl TranscriptEvent {
-    /// The Claude CLI's own `uuid` for this top-level assistant event: the
-    /// point a native rewind resumes the session at, inclusive
-    /// (`cairn_models::interface::rewind`). It is the stream event's uuid,
-    /// neither the Messages API's message id nor a Cairn event id.
-    ///
-    /// Only meaningful on a Claude session's events. `None` for every other
-    /// event, for a subagent's or API-error assistant event, and for one
-    /// recorded before the uuid was kept, which leaves its delivery without a
-    /// checkpoint and so replaced cold.
     pub fn claude_assistant_anchor(&self) -> Option<&str> {
         if self.event_type != "assistant" || self.parent_tool_use_id.is_some() {
             return None;
@@ -497,9 +436,6 @@ mod tests {
 
     #[test]
     fn a_rejected_call_reaches_the_transcript_carrying_its_marker() {
-        // The runtime still emits the assistant message; only the input is
-        // replaced. The block has to survive parsing with the marker intact,
-        // because that is the whole record of a call that never ran.
         let line = r#"{"type":"assistant","uuid":"u1","session_id":"s1","message":{"role":"assistant","content":[{"type":"tool_use","id":"toolu_01","name":"mcp__cairn__read","input":{"__unparsedToolInput":{"len":87,"raw":"{}"}}}]}}"#;
         let (event, raw) = parse_event(line).expect("assistant event parses");
         let transcript = TranscriptEvent::from_claude_event(&event, raw);
@@ -508,13 +444,9 @@ mod tests {
         assert_eq!(uses[0].name, "mcp__cairn__read");
         let rejected = RejectedToolInput::detect(&uses[0].input).expect("marker survives parsing");
         assert_eq!(rejected.len, 87);
-        // Only two bytes were retained of eighty-seven, so no verdict is
-        // available from the prefix alone.
         assert_eq!(rejected.defect, InputDefect::BeyondCapture);
     }
 
-    /// The uuid survives the transcript crossing on exactly the events a
-    /// rewind may resume at, and is stripped from every other.
     #[test]
     fn only_top_level_assistant_events_keep_their_rewind_anchor() {
         let convert = |line: &str| {
@@ -600,7 +532,6 @@ mod tests {
 
         let tool_uses = transcript.tool_uses.clone().unwrap();
         assert_eq!(tool_uses.len(), 2);
-        // Multiple tools means legacy single-tool fields are None
         assert!(transcript.tool_name.is_none());
     }
 
