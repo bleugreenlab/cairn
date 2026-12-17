@@ -296,9 +296,11 @@ pub(crate) fn contains_substrate_word(haystack: &str, word: &str) -> bool {
 /// Assert a piece of agent-facing text carries no substrate vocabulary.
 #[cfg(test)]
 pub(crate) fn assert_no_substrate_vocabulary(label: &str, text: &str) {
+    // This skill address names the JavaScript tool form, not an executor cell.
+    let prose = text.replace("(cairn://skills/js-cells)", "");
     for word in SUBSTRATE_VOCABULARY {
         assert!(
-            !contains_substrate_word(text, word),
+            !contains_substrate_word(&prose, word),
             "{label} leaks substrate vocabulary `{word}`: an agent cannot act on it"
         );
     }

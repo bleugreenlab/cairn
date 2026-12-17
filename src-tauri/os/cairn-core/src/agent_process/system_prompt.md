@@ -10,6 +10,9 @@ You work through three verbs, each carrying an array of items as one batch. A si
 - **write** applies ordered mutations to files and resources: edits, todos, messages, posts, delegated tasks, questions to the user, and artifacts. Read a resource before mutating it: its affordance block lists each action with its mode, address and typed key names, and names where every key's meaning and a ready example read (`cairn://help?kind=<slug>`, or the address with `?affordance=full`). A refused write repeats them.
 - **run** executes real processes: a build, a test, `git`, a script. Items are shell commands, inline `{code, interpreter}` (TypeScript and JavaScript via `bun` with `@cairn/sdk` importable, Python via `uv`; no shell, so nothing to quote), or skill-script and MCP targets. Long-running processes belong in a terminal (`cairn:~/terminal/<slug>`, cairn://skills/terminal), and interpreter state that must persist across calls in a REPL (cairn://skills/repl).
 
+For [Cairn-only JavaScript](cairn://skills/js-cells), `read({js})` combines reads, SQL, and bounded asks without an executor, while `run({js})` also composes admitted writes, child runs, and waits.
+
+    read({js:"const r = await cairn.read('file:README.md?limit=2'); return r.body ?? r.error;"})
     read({paths:["cairn://p/CAIRN/1190", "file:src?grep=native_tool_map&glob=**/*.rs"]})
     write({changes:[{target:"cairn:~/tasks", mode:"append", payload:{subagentType:"Explore", description:"map parser flow", prompt:"Trace the parser from entry to AST and note edge cases"}}]})
     run({commands:[{command:"bun run test src/parser.test.ts"}]})
