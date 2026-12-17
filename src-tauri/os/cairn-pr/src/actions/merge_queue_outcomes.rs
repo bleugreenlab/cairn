@@ -1,19 +1,3 @@
-//! The harness's receiver of merge-queue outcomes (docs/checks.md, "Harness:
-//! check-in, freeze and outcomes"), installed with
-//! `Orchestrator::set_merge_queue_outcome_sink`. The queue's outbox delivers
-//! each outcome at least once; every handler is idempotent per
-//! `(entry_id, outcome.key())`.
-//!
-//! - A landing receipt resolves the issue merged through the same PR
-//!   resolution an ordinary merge uses, attributed to the queue's batch, and
-//!   settles any repair `landed`. A PR already merged (the operator's direct
-//!   merge won the race) is left as it is.
-//! - A confirmed ejection opens the repair, silently.
-//! - An escalation ends any repair of the issue and tells the filer once.
-//!
-//! Installing the sink alone enables nothing: the queue's capabilities still
-//! require every other port.
-
 use futures_util::future::BoxFuture;
 
 use cairn_core::internal::orchestrator::merge_queue::ports::{MergeQueueOutcomeSink, QueueOutcome};
@@ -24,7 +8,6 @@ use cairn_db::storage::{LocalDb, RowExt};
 
 use super::{PrNodeResolution, PrResolutionAttribution};
 
-/// The surface a queue landing's resolution is journaled under.
 pub const MERGE_QUEUE_SURFACE: &str = "merge-queue";
 
 pub struct HarnessQueueOutcomeSink;
@@ -82,8 +65,6 @@ impl MergeQueueOutcomeSink for HarnessQueueOutcomeSink {
     }
 }
 
-/// The PR an entry checked in from: its branch's newest merge request, with
-/// its owning job and status.
 async fn merge_request_of(
     db: &LocalDb,
     project_id: &str,
@@ -116,10 +97,8 @@ async fn landed(
         ));
     };
     if status == "merged" {
-        // Already merged: the operator's direct merge won the race, or this is
-        // a replay. The PR's row is claimed before its issue cascade runs, so
-        // a cascade a crash cut off is finished here, through the same retry
-        // a read of a terminal PR takes; one that owes nothing is left alone.
+        // WHY: the PR row is claimed merged before its issue cascade runs, so this finishes a
+        // cascade a crash interrupted.
         if super::resolution::recorded_resolution_owed(orch, &owner_job).await? {
             super::resolution::resolve_recorded_pr_node(
                 orch,
@@ -238,9 +217,6 @@ mod tests {
         );
     }
 
-    /// The PR's row is claimed merged before its issue cascade runs. A crash
-    /// between the two, then the queue's replayed receipt, still resolves the
-    /// issue.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_receipt_replayed_after_an_interrupted_settlement_resolves_the_issue() {
         let orch = fixture().await;
@@ -294,9 +270,6 @@ mod tests {
         }
     }
 
-    /// A harness escalation that settled its fix and then crashed before the
-    /// filer was told is told by the next sweep, and neither a second sweep
-    /// nor the queue's replayed escalation of the same entry tells them again.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_escalation_is_told_once_across_a_crash_a_retry_and_a_replay() {
         let orch = fixture().await;
@@ -304,7 +277,6 @@ mod tests {
         fixes::open(&orch.db.local, &new_fix(&entry, "exec-fix"))
             .await
             .unwrap();
-        // The transition committed; the notice did not go out.
         fixes::settle(
             &orch.db.local,
             &entry,
@@ -339,11 +311,8 @@ mod tests {
         assert_eq!(fix.state, fixes::FixState::Escalated);
     }
 
-    /// A crash between the fix row's commit and its launch: the next sweep
-    /// launches the minted execution once, on the checked-in branch, and a
-    /// second sweep launches nothing more.
-    /// The test orchestrator syncs no packs: put the recipe and the agents it
-    /// names in its workspace library, where the core pack's copies would be.
+    // WHY: the test orchestrator syncs no packs, so the recipe and the agents it names go in
+    // its workspace library.
     fn install_queue_fix(orch: &Orchestrator) {
         for (dir, file, text) in [
             (

@@ -1,45 +1,3 @@
-//! Cairn's landing record as the authority for a pull request's merge state.
-//!
-//! A change Cairn publishes by fast-forwarding the target to a validated
-//! squash commit never passes through GitHub's merge API. GitHub's `merged`
-//! flag is therefore not evidence either way: GitHub sets it only for merges it
-//! performs (or, sometimes, when it notices the head became reachable from the
-//! target). The record is Cairn's own:
-//!
-//! - the `merge_requests` row moved to `merged`, with its `merged_commit`, by
-//!   the one resolution claim in `resolution::resolve_pr_node`. Every merge-state
-//!   consumer (the `pr_state` gate, issue resolution, the thread census, the PR
-//!   artifact) reads this row; GitHub's `github_state` is a cache for display;
-//! - the immutable `merge_attempt_events` journal of the attempt that
-//!   published it, whose `executing` event names what was published before the
-//!   ref moved.
-//!
-//! # Protocol
-//!
-//! 1. [`journal_publication_intent`] writes the attempt's `executing` event
-//!    (the expected old target, the landing commit and its tree) BEFORE the ref
-//!    update. Without it nothing is pushed.
-//! 2. The transport updates the target, fast-forward only, expecting the old
-//!    target.
-//! 3. A refusal journals `failed`, an unknowable result `indeterminate`
-//!    ([`journal_publication_outcome`]).
-//! 4. An accepted publication is recorded by the merge path's ordinary tail
-//!    (`merge.rs`): `resolve_pr_node_landed` moves the row first, then the
-//!    journal's `succeeded` is written. A failure to record leaves the outcome
-//!    unjournaled, so the `executing` intent stays the recovery handle.
-//! 5. [`settle_github_after_landing`] comments on the pull request naming the
-//!    landing commit (once: the comment carries a marker) and closes it if
-//!    GitHub still shows it open. A pull request GitHub shows closed while Cairn
-//!    shows merged is the expected rendering; the comment explains it.
-//!
-//! A failure or crash between 2 and 4 leaves the intent unsettled, and
-//! [`reconcile_pending_landings`] (startup and a slow timer) or the next PR
-//! refresh settles it from the target's history: the landing happened exactly
-//! when the target's first-parent history passes through a commit whose only
-//! parent is the expected old target and whose tree is the validated tree
-//! (`human_approval::history_step`). Until then a refresh never reads a closed
-//! pull request as "closed without merging".
-
 use super::human_approval::{
     history_step, history_too_long, unmoved_target, HistoryStep, InFlight, LandedShape,
     LandingEvidence,
@@ -73,13 +31,9 @@ pub(crate) use cairn_core_base::landing::{Publication, PublicationShape};
 use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-/// How far below origin's tip the proof looks for the landing. A landing is
-/// normally the tip or a few commits under it; further than this is
-/// undetermined rather than an unbounded walk of remote history.
 const MAX_REMOTE_HISTORY_STEPS: usize = 64;
 const MAX_COMMENT_PAGES: u32 = 10;
 const RECOVERY_SURFACE: &str = "landing-recovery";
-/// The approval route of a ceremony that published by fast-forward.
 const ORIGIN_ROUTE: &str = "origin";
 
 #[cfg(test)]
@@ -94,9 +48,8 @@ fn intent_detail(publication: &Publication) -> Result<String, String> {
     .map_err(|error| format!("the publication intent is unserializable: {error}"))
 }
 
-/// The merge attempt an ordinary publication belongs to: the landing loop
-/// journals each publication as `{attempt}-publication-{n}`. Any other attempt
-/// (an approval ceremony's) publishes under its own id.
+// WHY: cairn-core's landing transaction and `child_landing` journal each publication as
+// `{attempt}-publication-{n}`; an approval ceremony publishes under its own id.
 fn base_attempt_id(attempt_id: &str) -> &str {
     attempt_id
         .rsplit_once("-publication-")
@@ -104,10 +57,6 @@ fn base_attempt_id(attempt_id: &str) -> &str {
         .map_or(attempt_id, |(base, _)| base)
 }
 
-/// Who a recovered landing is attributed to: the principal that started the
-/// merge, as the merge command journaled it at sequence 0 of the base attempt,
-/// under the recovery surface. Only when that is unreadable does the attempt
-/// itself stand in.
 async fn recovery_attribution(db: &LocalDb, attempt_id: &str) -> PrResolutionAttribution {
     let decision = db
         .query_opt(
@@ -126,7 +75,6 @@ async fn recovery_attribution(db: &LocalDb, attempt_id: &str) -> PrResolutionAtt
         .unwrap_or_else(|| PrResolutionAttribution::internal(RECOVERY_SURFACE, attempt_id))
 }
 
-/// The initiating actor of a sequence-0 `authority_decision_json`.
 fn initiating_attribution(decision: &str) -> Option<PrResolutionAttribution> {
     let decision: serde_json::Value = serde_json::from_str(decision).ok()?;
     let actor_kind = match decision.get("legacyActorKind")?.as_str()? {
@@ -146,20 +94,12 @@ fn initiating_attribution(decision: &str) -> Option<PrResolutionAttribution> {
     })
 }
 
-/// What settling GitHub after a landing did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GitHubSettlement {
-    /// The row records no landing, so there is nothing to tell GitHub.
     NotRecorded,
-    /// The change has no pull request.
     NoPullRequest,
-    /// GitHub itself marks the pull request merged; it needs no explanation.
     MergedOnGitHub,
-    Settled {
-        commented: bool,
-        closed: bool,
-    },
-    /// Another call in this process is settling the same pull request.
+    Settled { commented: bool, closed: bool },
     Busy,
 }
 
@@ -185,12 +125,6 @@ fn landing_comment(landing: &RecordedLanding) -> String {
     )
 }
 
-/// Tell GitHub about a landing the row records: comment naming the landing
-/// commit, then close the pull request if it is still open.
-///
-/// Idempotent, so any reader may retry it. The comment is found by its marker
-/// before one is posted, and a closed pull request is not closed again. A
-/// pull request GitHub itself marks merged is left alone.
 pub async fn settle_github_after_landing(
     orch: &Orchestrator,
     owner_id: &str,
@@ -205,8 +139,6 @@ pub async fn settle_github_after_landing(
     let Some(number) = context.github_pr_number else {
         return Ok(GitHubSettlement::NoPullRequest);
     };
-    // Readers of one snapshot settle concurrently; the guard is what keeps two
-    // of them from both finding no comment and both posting one.
     let Some(_settling) = InFlight::try_enter(&format!("github-settle:{}", context.mr_id)) else {
         return Ok(GitHubSettlement::Busy);
     };
@@ -247,9 +179,6 @@ pub async fn settle_github_after_landing(
     Ok(GitHubSettlement::Settled { commented, closed })
 }
 
-/// Settle GitHub, logging rather than failing: the landing is already
-/// recorded, and the next refresh of a merged row GitHub still shows open
-/// retries.
 pub(super) async fn settle_github_best_effort(orch: &Orchestrator, owner_id: &str) {
     match settle_github_after_landing(orch, owner_id).await {
         Ok(GitHubSettlement::Settled { commented, closed }) if commented || closed => log::info!(
@@ -263,9 +192,6 @@ pub(super) async fn settle_github_best_effort(orch: &Orchestrator, owner_id: &st
     }
 }
 
-/// The landing evidence origin's `target_branch` holds: whether its
-/// first-parent history passes through exactly the squash a landing built on
-/// `expected_old` with `tree`.
 pub(super) async fn remote_target_evidence(
     orch: &Orchestrator,
     repo_path: &str,
@@ -283,7 +209,6 @@ pub(super) async fn remote_target_evidence(
     .await
 }
 
-/// The landing evidence origin holds for `publication`, by its shape.
 async fn remote_publication_evidence(
     orch: &Orchestrator,
     repo_path: &str,
@@ -313,9 +238,6 @@ async fn remote_publication_evidence(
     }
 }
 
-/// One first-parent step of the walk that proves `publication` from the
-/// target's history, by its shape. The store's own walk judges a squash the
-/// way a fast-forward is judged: it knows the exact landing commit.
 fn publication_step(commit: String, shape: LandedShape, publication: &Publication) -> HistoryStep {
     match publication.shape {
         PublicationShape::Merge => merge_step(commit, shape, publication),
@@ -325,13 +247,6 @@ fn publication_step(commit: String, shape: LandedShape, publication: &Publicatio
     }
 }
 
-/// One first-parent step down the target's history for a merge publication.
-/// The first commit whose first parent is the expected old target decides:
-/// it is the landing exactly when its parents are the expected old target and
-/// upstream's commit, in that order, and its tree is the validated one.
-/// Anything else there landed instead, and the atomic publication did not. A
-/// two-parent commit is never proven as a squash (`history_step`), and a
-/// one-parent commit is never proven as this merge.
 fn merge_step(commit: String, shape: LandedShape, publication: &Publication) -> HistoryStep {
     let Some(first) = shape.parents.first().cloned() else {
         return HistoryStep::Done(LandingEvidence::DefinitelyNotLanded(
@@ -361,8 +276,6 @@ fn merge_step(commit: String, shape: LandedShape, publication: &Publication) -> 
     })
 }
 
-/// Store-only installations have the same immutable intent as origin pushes.
-/// Judge the exact target history under its store lock, never an executor cell.
 async fn local_publication_evidence(
     orch: &Orchestrator,
     repo_path: &str,
@@ -413,13 +326,6 @@ async fn local_publication_evidence(
     history_too_long()
 }
 
-/// One first-parent step down origin's history for a fast-forward
-/// publication, whose landing commit is the prepared head itself (a stack of
-/// the owner's commits above the expected old target), so the first commit
-/// above that target is not the landing. The landing happened exactly when the
-/// walk meets the landing commit with the validated tree. Reaching the
-/// expected old target without meeting it means origin never took it: the
-/// publication was atomic, so a target that moved elsewhere did not.
 fn fast_forward_step(commit: String, shape: LandedShape, publication: &Publication) -> HistoryStep {
     if commit == publication.landing_commit {
         return HistoryStep::Done(if shape.tree == publication.landing_tree {
@@ -446,8 +352,6 @@ fn fast_forward_step(commit: String, shape: LandedShape, publication: &Publicati
     }
 }
 
-/// Walk origin's `target_branch` down its first parents from the tip, judging
-/// each commit with `step`, within [`MAX_REMOTE_HISTORY_STEPS`].
 async fn remote_history_evidence(
     orch: &Orchestrator,
     repo_path: &str,
@@ -543,7 +447,6 @@ async fn settle_publication(
             "publication's merge request is no longer the owner's current request".to_string(),
         ));
     }
-    // The row was recorded and only the journal's outcome was lost.
     if let Some(landing) = recorded_landing(db, merge_request_id).await? {
         if landing.commit == publication.landing_commit {
             recover_recorded_bookmarks(orch, db, pending, &current).await?;
@@ -575,8 +478,6 @@ async fn settle_publication(
         .await
         .map_err(|error| error.to_string())?;
     if generation.is_some_and(|generation| generation != pending.generation.unwrap_or(0)) {
-        // Reopening ends the old issue lifetime. Do not claim a fresh terminal
-        // edge for it, even when immutable evidence proves its old landing.
         return Ok(LandingRecovery::Undetermined(
             "landing belongs to a superseded issue resolution generation".to_string(),
         ));
@@ -588,10 +489,8 @@ async fn settle_publication(
     };
     match evidence {
         LandingEvidence::Landed { commit, .. } => {
-            // The source stays reserved, and the store's objects leased, from
-            // before the first metadata read until the pin is released: in
-            // that order, then the store lock for the re-point. A bookmark
-            // that cannot be read defers the whole recovery with nothing moved.
+            // WHY: lock order is source reservation, object lease, then the store lock at the
+            // re-point; a bookmark read failure returns before anything moves.
             let (_reservation, context, store) =
                 reserve_landed_source(orch, db, &pending.job_id).await?;
             let _lease = if cairn_core_base::jj::is_jj_dir(&store) {
@@ -660,13 +559,6 @@ async fn settle_publication(
     }
 }
 
-/// Settle an operator request's publication from the publication evidence
-/// alone: the store's history for a local landing, origin's for a remote one.
-/// Landed journals `succeeded`, definitely not landed journals `failed`, and
-/// each releases the landing pin; an unknown outcome stays pending. No job,
-/// merge request or GitHub record is read or resolved: the request's own
-/// attempt report is its record, and its consumer's recovery reads this
-/// outcome.
 async fn settle_request_publication(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -679,10 +571,6 @@ async fn settle_request_publication(
     settle_ownerless_publication(orch, db, pending, request).await
 }
 
-/// Settle an upstream sync's publication as an operator request's is settled
-/// ([`settle_request_publication`]), then end what the sync left: a landed
-/// sync's branch is retired and its blocked episode closed; one that did not
-/// land has its branch discarded.
 async fn settle_sync_publication(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -735,11 +623,6 @@ async fn settle_sync_publication(
     Ok(outcome)
 }
 
-/// Settle a merge-queue batch's publication as an operator request's is
-/// settled ([`settle_request_publication`]), judged by exact identity
-/// ([`PublicationShape::Chain`]). Only the outcome is journaled: the queue's
-/// driver reads it on its next tick and carries out the batch's landing, the
-/// same way for a recovered landing as for a live one.
 async fn settle_batch_publication(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -757,16 +640,12 @@ async fn settle_batch_publication(
     settle_ownerless_publication(orch, db, pending, batch).await
 }
 
-/// What the evidence for an ownerless publication comes to.
 enum OwnerlessEvidence {
     Landed(String),
     NotLanded(String),
     Unknown(String),
 }
 
-/// The evidence for an ownerless publication, by its shape: a merge-queue
-/// batch's chain by exact identity on origin's target, every other by the
-/// store's history for a local landing or origin's for a remote one.
 async fn ownerless_evidence(
     orch: &Orchestrator,
     pending: &PendingPublication,
@@ -802,8 +681,6 @@ async fn ownerless_evidence(
     }
 }
 
-/// The settlement shared by every publication no merge request owns, from
-/// the publication evidence alone. The caller drives the attempt.
 async fn settle_ownerless_publication(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -871,9 +748,6 @@ async fn settle_ownerless_publication(
     }
 }
 
-/// Finish an accepted origin landing whose MR was recorded before its local
-/// bookmarks. Only unchanged prepared coordinates move; newer source work and
-/// target descendants keep their own heads. Explicit reopen owns its coordinates.
 async fn recover_recorded_bookmarks(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -929,9 +803,8 @@ async fn recover_recorded_bookmarks(
             "store busy while recording accepted landing".to_string()
         })?;
     super::default_landing::admit_landing_writers(orch, &guard, &reservation, &subject).await?;
-    // Every head left under this guard is projected, moved or not, so a pass
-    // after a failed projection (here or in the landing) repairs it. Only open
-    // requests move: the recorded landing's own stays resolved.
+    // WHY: every head under this guard is projected, moved or not, so a projection that failed
+    // in an earlier pass is repaired here.
     let heads = guard.blocking_phase("recover accepted landing bookmarks", || {
         let mut moves = Vec::new();
         let mut heads: Vec<(&str, String)> = Vec::new();
@@ -956,9 +829,6 @@ async fn recover_recorded_bookmarks(
             } else {
                 current.as_deref()
             };
-            // The source's pull request consumed `source_before`, whichever of
-            // it and the landing the source bookmark holds; newer work names
-            // itself.
             let named = match installed {
                 Some(head) if branch == publication.source_branch && head == after => Some(before),
                 head => head,
@@ -991,14 +861,9 @@ async fn recover_recorded_bookmarks(
     Ok(())
 }
 
-/// Point the work cut from a recovered landing's source (child jobs' declared
-/// base, their open pull requests' target) at the branch it landed on, before
-/// the landing is recorded, under the source's reservation and the store lock:
-/// the same operation, under the same exclusion, as the in-band landing. Until
-/// it succeeds the landing is not recorded and its attempt stays unsettled, so
-/// a failure is retried by the next pass rather than forgotten. Meanwhile the
-/// children still name the landed branch, and the landing's final check
-/// refuses to land them onto it.
+// WHY: the landing is recorded only after its children re-point, so a failed re-point leaves
+// the attempt unsettled for the next pass; meanwhile cairn-core's final landing check refuses
+// children that still name the landed branch.
 async fn repoint_landed_children(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1008,8 +873,6 @@ async fn repoint_landed_children(
     repoint_reserved_children(orch, db, &context, &store).await
 }
 
-/// Reserve the landed source of `owner_id`'s merge request, returning the
-/// reservation, the request's context and its store.
 async fn reserve_landed_source(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1039,7 +902,6 @@ async fn reserve_landed_source(
     Ok((reservation, context, store))
 }
 
-/// Re-point the reserved landed source's children under the store lock.
 async fn repoint_reserved_children(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1074,10 +936,6 @@ async fn repoint_reserved_children(
     })
 }
 
-/// Release the ref that kept an unsettled publication's landing commit alive
-/// (`landing::transaction::landing_pin_ref`), once its outcome is journaled as
-/// terminal. A failure only leaves an unreferenced pin behind, so it is logged;
-/// the journal, not the pin, is what says the attempt is settled.
 fn release_landing_pin(orch: &Orchestrator, repo_path: &str, attempt_id: &str) {
     let pin = cairn_core::internal::orchestrator::landing::transaction::landing_pin_ref(attempt_id);
     let released = orch.services.git.run(
@@ -1094,17 +952,6 @@ fn release_landing_pin(orch: &Orchestrator, repo_path: &str, attempt_id: &str) {
     }
 }
 
-/// The source commit a recovered landing records. The in-band path moves the
-/// source bookmark from `source_before` to `source_after` only once origin's
-/// acceptance is confirmed, so a landing recovered after a failure may find the
-/// bookmark still on the validated head. That head is exactly what the landing
-/// published, so it is recorded. Anything else (the moved bookmark, or a
-/// project without a store) records `source_after`, and a bookmark the owner
-/// has since moved further matches neither and is kept by branch cleanup.
-///
-/// The read holds the store's object lease, so maintenance cannot reclaim jj
-/// metadata under it; a store whose maintenance holds the lease, or whose
-/// bookmark cannot be read, is an error the caller defers on, never a guess.
 fn recovered_source<'a>(
     store: &std::path::Path,
     publication: &'a Publication,
@@ -1123,9 +970,6 @@ fn recovered_source<'a>(
     )
 }
 
-/// Approval-gated landings published to origin whose ceremony proved them but
-/// whose row was never moved: the ceremony settles with the approvals service,
-/// and only the in-band merge path records the row.
 async fn proven_unrecorded_landings(
     db: &LocalDb,
     mr_id: Option<&str>,
@@ -1166,15 +1010,8 @@ async fn proven_unrecorded_landings(
         .collect())
 }
 
-/// Merged requests whose source still has work cut from it: a live job whose
-/// declared base is the source, or an open pull request targeting it. Every
-/// landing re-points those before it is recorded, but a re-point that failed
-/// after the landing was recorded leaves them behind with nothing else to
-/// retry it, so the children themselves are the outstanding fact. A source
-/// that is live again (an open pull request from it, or a live job owning it)
-/// is a reused name, not a landed branch, and is left alone. Selection is
-/// deliberately broad; the re-point applies the canonical live-work predicate
-/// and is a no-op where it finds nothing.
+// WHY: a re-point that failed after the landing was recorded has no retry queue; the children
+// it left behind are its only record.
 async fn landed_sources_with_children(
     db: &LocalDb,
     mr_id: Option<&str>,
@@ -1194,11 +1031,6 @@ async fn landed_sources_with_children(
     .map_err(|error| format!("landed sources are unreadable: {error}"))
 }
 
-/// A merged request `m` is its source's latest landing, and the source is not
-/// live again under the same name. "Latest" is `merged_at` equal to the
-/// branch's newest merge, spelled as "no merge of the branch is newer" so the
-/// open-request and newer-merge tests share one seek of the branch's few
-/// requests instead of probing the project's open requests by status.
 macro_rules! landed_and_unclaimed_sql {
     () => {
         "m.status = 'merged'
@@ -1215,11 +1047,8 @@ macro_rules! landed_and_unclaimed_sql {
     };
 }
 
-/// The sweep drives from the branches live work references (a live job's base,
-/// an open request's target), a few dozen against thousands of merged
-/// requests, and seeks each branch's requests. Both halves read partial
-/// indexes holding only live rows; their predicates are spelled exactly as the
-/// indexes' so Turso can substitute them.
+// WHY: Turso uses a partial index only when the query's terms imply its predicate, so these
+// predicates match migration 0566's indexes verbatim.
 const LANDED_SOURCES_SQL: &str = concat!(
     "SELECT m.job_id
        FROM (SELECT c.project_id, c.base_branch AS branch
@@ -1236,7 +1065,6 @@ const LANDED_SOURCES_SQL: &str = concat!(
     landed_and_unclaimed_sql!()
 );
 
-/// One request's refresh: the row by primary key, then its source's children.
 const LANDED_SOURCE_OF_SQL: &str = concat!(
     "SELECT m.job_id FROM merge_requests m
       WHERE m.id = ?1
@@ -1261,8 +1089,6 @@ async fn reconcile(
 ) -> Result<Vec<LandingRecovery>, String> {
     let mut outcomes = Vec::new();
     for pending in pending_publications(db, mr_id).await? {
-        // Which arm settles a publication is what its intent says it is, never
-        // what a job or merge-request lookup fails to find.
         let outcome = match (&pending.request, &pending.sync, &pending.batch) {
             (Some(request), ..) => settle_request_publication(orch, db, &pending, request).await,
             (None, Some(sync), _) => settle_sync_publication(orch, db, &pending, sync).await,
@@ -1284,9 +1110,8 @@ async fn reconcile(
             outcomes.push(outcome);
         }
     }
-    // After settlement, so an attempt settled not landed above releases its
-    // batch in the same pass, and an admission a crash left without an intent
-    // is released too.
+    // WHY: after settlement, so a publication settled as not landed releases its batch in this
+    // same pass.
     if mr_id.is_none() {
         match super::default_landing::reconcile_publishing_batches(db).await {
             Ok(reconciled) => {
@@ -1323,8 +1148,8 @@ async fn reconcile(
             Err(error) => log::warn!("landing recovery: proven landing of {job_id}: {error}"),
         }
     }
-    // After the attempts above, so a landing recovered in this pass has
-    // already re-pointed its children and is not selected again.
+    // WHY: after the attempts above, so a landing recovered in this pass has already re-pointed
+    // its children and is not selected again.
     for owner_id in landed_sources_with_children(db, mr_id).await? {
         match repoint_landed_children(orch, db, &owner_id).await {
             Ok(()) => log::info!(
@@ -1339,9 +1164,6 @@ async fn reconcile(
     Ok(outcomes)
 }
 
-/// Settle every publication whose outcome Cairn does not know, and record
-/// every proven landing whose row was never moved. Runs at startup and on a
-/// slow timer; an attempt still being driven in this process is left alone.
 pub async fn reconcile_pending_landings(orch: &Orchestrator) -> Vec<LandingRecovery> {
     let mut outcomes = Vec::new();
     for db in orch.db.all_dbs().await {
@@ -1353,7 +1175,6 @@ pub async fn reconcile_pending_landings(orch: &Orchestrator) -> Vec<LandingRecov
     outcomes
 }
 
-/// [`reconcile_pending_landings`] for one merge request, as its refresh runs it.
 pub(super) async fn reconcile_landing_for(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1385,8 +1206,6 @@ mod tests {
     fn sha(c: char) -> String {
         c.to_string().repeat(40)
     }
-
-    // ── A GitHub the test can still read after handing it over ──
 
     type Fut<'a> = Pin<
         Box<
@@ -1454,15 +1273,11 @@ mod tests {
         HttpResponse::new(status, serde_json::to_vec(&value).unwrap())
     }
 
-    /// What the mocked GitHub reports. Patterns resolve first-match, so the
-    /// specific ones come before `/pulls/43`, which every PR URL contains.
     struct World {
         pr_state: &'static str,
         pr_merged: bool,
         comments: Vec<String>,
-        /// origin's `main`; `None` makes the ref unreadable.
         origin_main: Option<String>,
-        /// `(commit, parents, tree)` for every commit the proof may read.
         commits: Vec<(String, Vec<String>, String)>,
     }
 
@@ -1519,13 +1334,10 @@ mod tests {
         }
     }
 
-    // ── One remote pull request on issue gh/1 ──
-
     struct Fixture {
         db: Arc<LocalDb>,
         _repo: tempfile::TempDir,
         cfg: tempfile::TempDir,
-        /// Every `git` invocation the orchestrators made, by argument list.
         git_runs: Arc<std::sync::Mutex<Vec<Vec<String>>>>,
         job: &'static str,
         action_run: &'static str,
@@ -1592,8 +1404,6 @@ mod tests {
     }
 
     impl Fixture {
-        /// A fresh orchestrator (and so a fresh PR snapshot cache) over the
-        /// same database, talking to `github`.
         fn orch(&self, github: &Shared) -> Orchestrator {
             let mut git = MockGitClient::new();
             git.expect_status()
@@ -1630,7 +1440,6 @@ mod tests {
             self.db.query_opt_text(sql, ()).await.unwrap()
         }
 
-        /// How many times the landing pin of `attempt-1` was released.
         fn pin_releases(&self) -> usize {
             let pin = super::super::default_landing::landing_pin_ref("attempt-1");
             self.git_runs
@@ -1687,8 +1496,8 @@ mod tests {
             self.journal_intent_as("attempt-1", publication).await;
         }
 
-        /// The in-flight set is process-wide, so a test that holds an attempt
-        /// in flight journals it under an id no other test uses.
+        // WHY: the in-flight set is process-wide, so a test holding an attempt in flight uses an
+        // id no other test uses.
         async fn journal_intent_as(&self, attempt_id: &str, publication: &Publication) {
             let attempt = MergeAttemptJournal {
                 attempt_id,
@@ -1705,10 +1514,6 @@ mod tests {
         }
     }
 
-    /// A credential failure the push settled as not landed travels the
-    /// landing's own classification and settlement: it unpins, journals a
-    /// terminal `failed`, leaves no unsettled landing, and tells the user
-    /// nothing was published. An unknown outcome, by contrast, keeps the hold.
     #[tokio::test]
     async fn a_definitive_publication_refusal_is_terminal_not_indeterminate() {
         use super::super::default_landing::Publish;
@@ -1764,9 +1569,6 @@ mod tests {
             .collect()
     }
 
-    /// Merge state as everything downstream of the record decides on it: the
-    /// two gate facts (through issue-URI resolution), the issue row the census
-    /// and sidebar read, the rendered PR artifact, and the cached PR read.
     async fn assert_merged_everywhere(fx: &Fixture, orch: &Orchestrator, landing: &str) {
         let ctx = GateContext::new(orch, 0);
         assert_eq!(
@@ -1804,9 +1606,6 @@ mod tests {
         assert_eq!(fx.close_attributions().await, "0", "no close was journaled");
     }
 
-    /// The accepted landing records the row (and through it the issue and the
-    /// gates), then tells GitHub once. A later refresh that sees GitHub's
-    /// "closed, not merged" changes nothing: the record outranks the cache.
     #[tokio::test]
     async fn a_recorded_landing_stays_merged_when_github_shows_the_pr_closed() {
         let fx = fixture("landing-record-closed.db").await;
@@ -1825,8 +1624,6 @@ mod tests {
         }
         .github();
         let orch = fx.orch(&open);
-        // The merge path's tail for an accepted publication: record, then
-        // settle GitHub.
         resolve_pr_node_landed(
             &orch,
             fx.job,
@@ -1884,8 +1681,6 @@ mod tests {
         assert_eq!(closed.count(HttpMethod::Patch, "/pulls/43"), 0);
     }
 
-    /// A retry of the GitHub settlement finds its own comment and posts none;
-    /// a merged row GitHub still shows open is closed by the next refresh.
     #[tokio::test]
     async fn github_settlement_is_idempotent_and_retried_by_refresh() {
         let fx = fixture("landing-record-settle.db").await;
@@ -1941,8 +1736,6 @@ mod tests {
         assert!(merged_on_github.posted_comments().is_empty());
     }
 
-    /// A pull request closed on GitHub with no landing behind it is closed,
-    /// never promoted to merged.
     #[tokio::test]
     async fn an_unrecorded_closed_pr_is_closed_not_merged() {
         let fx = fixture("landing-record-unmerged.db").await;
@@ -1972,9 +1765,6 @@ mod tests {
         assert!(github.posted_comments().is_empty());
     }
 
-    /// The push was accepted and recording it failed. Someone then closes the
-    /// PR on GitHub. The refresh must not resolve it as a close: it recovers
-    /// the landing from origin's history and records it as merged, once.
     #[tokio::test]
     async fn a_published_landing_whose_record_failed_is_recovered_not_closed() {
         let fx = fixture("landing-record-recover.db").await;
@@ -1987,7 +1777,6 @@ mod tests {
             ..publication()
         };
         fx.journal_intent(&publication).await;
-        // Live work cut from the landing's source, on another issue.
         fx.db
             .execute_script(
                 "INSERT INTO issues (id, project_id, number, title, status, progress, attention, created_at, updated_at)
@@ -1997,7 +1786,6 @@ mod tests {
             )
             .await
             .unwrap();
-        // origin moved on past the landing by one more commit.
         let later = sha('n');
         let github = World {
             pr_state: "closed",
@@ -2056,10 +1844,6 @@ mod tests {
         );
     }
 
-    /// The target accepted the immutable publication, but the MR claim itself
-    /// fails (not merely its issue cascade). The durable intent must survive
-    /// both the merge tail and a failed recovery pass, fencing admitted writers
-    /// until lifecycle maintenance can record it on a writable database.
     #[tokio::test]
     async fn an_accepted_landing_with_a_failed_mr_claim_fences_publication_until_recovery() {
         use cairn_core::runs::branch::{publication_authority_in, PublicationAuthority};
@@ -2086,8 +1870,6 @@ mod tests {
             "CREATE TRIGGER fail_landing_record BEFORE UPDATE OF status ON merge_requests
                WHEN NEW.status = 'merged' BEGIN SELECT RAISE(FAIL, 'injected MR write failure'); END;".to_string(),
         ).await.unwrap();
-        // Same post-publication resolver as the production merge tail: it
-        // honestly returns a pending report instead of refusing an actual merge.
         let report = resolve_pr_node_landed(
             &orch,
             fx.job,
@@ -2175,13 +1957,6 @@ mod tests {
         assert_eq!(fx.journal_states().await, ["executing"]);
     }
 
-    /// A workspace pull request's landing keeps its own commits F and L above
-    /// the old target T. Its record failed after origin accepted it, and the
-    /// PR is closed on GitHub. Journaled as the fast-forward it was, the proof
-    /// walks origin's history to L with its tree and records the merge. The
-    /// same history journaled as a squash is judged at F, the first commit on
-    /// T, whose tree is not the landing's: "not landed", settled failed, which
-    /// would let the next refresh close a merged PR.
     #[tokio::test]
     async fn a_preserved_history_landing_is_recovered_by_its_fast_forward_shape() {
         let (old, first, landing, tree) = (sha('t'), sha('c'), sha('l'), sha('e'));
@@ -2312,7 +2087,6 @@ mod tests {
 
         let publication = Publication {
             target_branch: "integration".into(),
-            // The expected remote old value is not the pre-publication store base.
             expected_old: main,
             target_before: base.clone(),
             landing_commit: landed.clone(),
@@ -2359,8 +2133,6 @@ mod tests {
         .await
         .unwrap();
 
-        // No full events remain. Teardown still writes the proved history and
-        // does not give the later live job or the earlier empty merge ownership.
         db.write(|conn| {
             Box::pin(async move {
                 cairn_core::execution::resolution_cleanups::record_issue(
@@ -2437,10 +2209,6 @@ mod tests {
         );
     }
 
-    /// A landing recorded while its in-band re-point of children failed leaves
-    /// nothing unsettled in the journal. The children themselves are the
-    /// outstanding fact: the next pass re-points them; a branch name reused by
-    /// live work again is left alone.
     #[tokio::test]
     async fn children_left_on_a_landed_source_are_re_pointed_by_the_next_pass() {
         let fx = fixture("landing-record-orphaned-children.db").await;
@@ -2466,7 +2234,6 @@ mod tests {
         let orch = fx.orch(&github);
         let child_base = "SELECT base_branch FROM jobs WHERE id = 'job-child'";
 
-        // The branch name is live again: an open request from `feature`.
         fx.db
             .execute_script(
                 "INSERT INTO merge_requests (id, job_id, project_id, issue_id, title, source_branch, target_branch,
@@ -2495,8 +2262,6 @@ mod tests {
         );
     }
 
-    /// While origin cannot be read the publication stays unsettled, and a
-    /// closed PR is still not taken as "closed without merging".
     #[tokio::test]
     async fn an_unreadable_origin_leaves_the_landing_unsettled_and_the_row_open() {
         let fx = fixture("landing-record-unknown.db").await;
@@ -2520,8 +2285,6 @@ mod tests {
         assert_eq!(fx.pin_releases(), 0, "an unsettled landing keeps its pin");
     }
 
-    /// A publication origin never took is settled `failed`, after which the
-    /// closed PR resolves as an ordinary close.
     #[tokio::test]
     async fn a_publication_origin_never_took_settles_failed_then_closes() {
         let fx = fixture("landing-record-not-landed.db").await;
@@ -2559,10 +2322,6 @@ mod tests {
         assert!(github.posted_comments().is_empty());
     }
 
-    /// A landing still driven by its merge command (intent journaled, outcome
-    /// not yet) is left to that command: recovery reports it `Busy` and writes
-    /// nothing, even with the PR closed on GitHub. Once the mark is released,
-    /// recovery takes the attempt up again.
     #[tokio::test]
     async fn a_publication_its_landing_still_drives_is_left_alone_by_recovery() {
         let fx = fixture("landing-record-in-flight.db").await;
@@ -2601,9 +2360,6 @@ mod tests {
         );
     }
 
-    /// Recovery records a landing as merged by whoever started the merge (the
-    /// principal journaled at sequence 0 of the base attempt), through the
-    /// recovery surface, not by the publication's attempt id.
     #[tokio::test]
     async fn a_recovered_landing_is_attributed_to_the_principal_that_started_the_merge() {
         let fx = fixture("landing-record-attribution.db").await;
@@ -2668,11 +2424,6 @@ mod tests {
         );
     }
 
-    // ── Landed sources that still have work cut from them ──
-
-    /// The selection as it stood before it was driven from referenced
-    /// branches: every merged request, checked whole. The rewrite must agree
-    /// with it row for row.
     const LANDED_SOURCES_REFERENCE_SQL: &str = "SELECT m.job_id FROM merge_requests m
           WHERE m.status = 'merged'
             AND (?1 IS NULL OR m.id = ?1)
@@ -2697,14 +2448,12 @@ mod tests {
                                AND c.target_branch = m.source_branch
                                AND c.status = 'open'))";
 
-    /// `(id, status, branch, base_branch)`.
     type JobRow = (
         &'static str,
         &'static str,
         &'static str,
         Option<&'static str>,
     );
-    /// `(id, job_id, source_branch, target_branch, status, merged_at)`.
     type MrRow = (
         &'static str,
         &'static str,
@@ -2714,27 +2463,20 @@ mod tests {
         Option<i64>,
     );
 
-    /// One merged source per case, each with its children.
     const LANDED_SOURCE_JOBS: &[JobRow] = &[
-        // A live child job on the landed source.
         ("j-landed", "complete", "landed", Some("main")),
         ("j-landed-kid", "running", "landed-kid", Some("landed")),
-        // An open child request into the landed source.
         ("j-pr-src", "complete", "pr-src", Some("main")),
         ("j-pr-kid", "complete", "pr-kid", None),
-        // A name reused by an open request.
         ("j-reused", "complete", "reused", Some("main")),
         ("j-reused-again", "complete", "reused", Some("main")),
         ("j-reused-kid", "running", "reused-kid", Some("reused")),
-        // A name a live job owns again.
         ("j-owned", "complete", "owned", Some("main")),
         ("j-owner", "running", "owned", Some("main")),
         ("j-owned-kid", "running", "owned-kid", Some("owned")),
-        // Landed twice: only the latest landing is selected.
         ("j-twice-old", "complete", "twice", Some("main")),
         ("j-twice-new", "complete", "twice", Some("main")),
         ("j-twice-kid", "waiting", "twice-kid", Some("twice")),
-        // Children all settled: nothing left to re-point.
         ("j-quiet", "complete", "quiet", Some("main")),
         ("j-quiet-kid", "cancelled", "quiet-kid", Some("quiet")),
         ("j-quiet-pr", "complete", "quiet-pr", None),
@@ -2786,11 +2528,6 @@ mod tests {
         ids
     }
 
-    /// Children of either kind select a landed source; a name live again (an
-    /// open request from it, a live job on it) does not; only a branch's
-    /// latest landing is selected; settled children select nothing. The sweep
-    /// and every single-request refresh agree with the whole-table statement
-    /// they replace.
     #[tokio::test]
     async fn landed_sources_with_children_select_what_the_whole_table_scan_did() {
         let fx = fixture("landing-record-landed-sources.db").await;
@@ -2861,10 +2598,6 @@ mod tests {
         );
     }
 
-    /// Neither statement walks `merge_requests` or `jobs`: the sweep reads only
-    /// the live partial indexes and seeks each referenced branch, and a single
-    /// request is read by primary key. `INDEXED BY` makes a lost substitution
-    /// an error; this pins the rest of the plan.
     #[tokio::test]
     async fn landed_source_statements_seek_their_indexes() {
         let db = cairn_core_base::storage::migrated_test_db("landing-record-landed-plan.db").await;
@@ -2961,7 +2694,6 @@ mod tests {
         }
     }
 
-    /// An intent journaled before `shape` existed reads as a squash.
     #[test]
     fn an_intent_without_a_shape_is_a_squash() {
         let mut value = serde_json::to_value(PublicationDetail {
@@ -2983,9 +2715,6 @@ mod tests {
         );
     }
 
-    /// The preview adoption query `docs/previews.md` gives devops, verbatim.
-    /// `opened_at` and `merged_at` are unix seconds, `preview_events.at` unix
-    /// milliseconds.
     const PREVIEW_ADOPTION_SQL: &str = r#"
 SELECT
   SUM(CASE WHEN r.preview_relevant = 1 THEN 1 ELSE 0 END) AS relevant,
@@ -3010,12 +2739,6 @@ FROM (
    GROUP BY m.id
 ) r;"#;
 
-    /// The denominator is the journaled relevance of the landed diff: a
-    /// previewable merge counts whether or not a preview ever started, one
-    /// that was not is excluded, and a landing journaled before the judgement
-    /// existed (or with no intent at all) stays unknown. Intents written
-    /// under the earlier `previewRequired` spelling count the same. Only an
-    /// operator's card open during the pull request's own life is adoption.
     #[tokio::test]
     async fn preview_adoption_counts_journaled_relevance_not_preview_existence() {
         let fx = fixture("landing-preview-adoption.db").await;
@@ -3067,8 +2790,6 @@ FROM (
                         .unwrap();
                     None
                 }
-                // Appended as text: a `serde_json::Value` round trip sorts keys,
-                // and the intent must keep `publication` first, as written.
                 ("held-era", None) => {
                     let detail = intent_detail(&publication).unwrap();
                     let body = detail.strip_suffix('}').expect("an intent is an object");
@@ -3093,10 +2814,6 @@ FROM (
                 .unwrap();
             }
         }
-        // `rel`, `no` and `held-era` were opened by the operator from the card
-        // during their pull requests; `stale` only by the operator before its
-        // pull request existed (a reused branch name) and by an agent during
-        // it; `unopened` never had a preview.
         for (id, branch, actor, at) in [
             ("o-rel", "f-rel", "operator", during),
             ("o-no", "f-no", "operator", during),
@@ -3135,8 +2852,6 @@ FROM (
         );
     }
 
-    /// The store's target and origin's are recorded separately, and both
-    /// survive the journal.
     #[test]
     fn store_and_origin_targets_round_trip_separately() {
         let publication = Publication {
@@ -3148,10 +2863,6 @@ FROM (
         assert_eq!(parsed.expected_old, "t".repeat(40));
     }
 
-    /// A fast-forward's landing is the prepared head, several commits above the
-    /// expected old target: recovery finds that commit itself, rather than
-    /// judging the first commit above the target as a squash would (and
-    /// wrongly finding "something else landed").
     #[test]
     fn a_fast_forward_is_recognised_by_its_landing_commit_not_the_first_commit_above_the_base() {
         let ff = Publication {
@@ -3165,13 +2876,10 @@ FROM (
             parents: parents.to_vec(),
             tree: tree.to_string(),
         };
-        // Above the landing, keep walking.
         assert!(matches!(
             fast_forward_step(sha('n'), shape(&[sha('l')], &sha('f')), &ff),
             HistoryStep::Next(next) if next == sha('l')
         ));
-        // C1, the stack's first commit above the base, is not the landing and
-        // not evidence against it when reached from above...
         assert!(
             matches!(
                 fast_forward_step(sha('c'), shape(&[sha('t')], &sha('g')), &ff),
@@ -3179,16 +2887,12 @@ FROM (
             ),
             "reached without passing L, it is someone else's commit on T"
         );
-        // The landing commit with a different tree is not this landing.
         assert!(matches!(
             fast_forward_step(sha('l'), shape(&[sha('c')], &sha('x')), &ff),
             HistoryStep::Done(LandingEvidence::DefinitelyNotLanded(_))
         ));
     }
 
-    /// A merge publication is recognised by its exact parents and tree on the
-    /// expected base: a one-parent commit with the same tree is a squash, not
-    /// this merge, and a merge of some other upstream commit is not it either.
     #[test]
     fn a_merge_is_recognised_by_both_parents_and_its_tree() {
         let merge = Publication {
@@ -3223,7 +2927,6 @@ FROM (
                 "{parents:?} {tree}"
             );
         }
-        // A two-parent commit is never proven as a squash.
         assert!(matches!(
             history_step(
                 sha('m'),
@@ -3233,7 +2936,6 @@ FROM (
             ),
             HistoryStep::Done(LandingEvidence::DefinitelyNotLanded(_))
         ));
-        // A merge intent that lost its second parent is never proven landed.
         let unreadable = Publication {
             merge_parent: None,
             ..merge.clone()
@@ -3246,7 +2948,6 @@ FROM (
             ),
             HistoryStep::Done(LandingEvidence::Unknown(_))
         ));
-        // The second parent survives the journal; an old intent has none.
         let parsed = parse_intent(&intent_detail(&merge).unwrap()).unwrap();
         assert_eq!(parsed.shape, PublicationShape::Merge);
         assert_eq!(parsed.merge_parent, Some(sha('u')));

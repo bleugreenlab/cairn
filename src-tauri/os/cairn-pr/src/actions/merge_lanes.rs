@@ -1,28 +1,13 @@
-//! The paragraph an agent's merge reply ends with: which branch lanes that
-//! applied to the change had no verdict on the head the merge landed. It reads
-//! the lane snapshot the resolution recorded before its cascade cancelled the
-//! review wave, so it says what the merge outran, not what is left after it.
-//!
-//! Agent-facing only. The operator's merge never renders it and it is never
-//! told to the operator (tenets 1359 and 1500).
-
 use super::resolution::short_head;
 use cairn_core::merge_requests::lane_snapshot::{
     CarryCredit, LaneAtResolution, LaneObservation, LaneSnapshot, MainOwn, NoVerdict,
 };
 
-/// What the paragraph says beside the lanes themselves.
 pub(super) struct MergeLaneContext<'a> {
-    /// The merged node's `/checks`, which holds each lane's full detail.
     pub checks: Option<&'a str>,
-    /// The merged issue repairs an open main incident, the one merge tenet
-    /// 1529 lets land on named targeted evidence instead of every lane's
-    /// verdict. Whether the merge note names that evidence is not known here.
     pub repairs_main: bool,
 }
 
-/// The paragraph for `lanes`: the snapshot the merge's resolution recorded,
-/// or why it recorded none.
 pub(super) fn merge_lanes_paragraph(
     lanes: Result<&LaneSnapshot, &str>,
     context: &MergeLaneContext<'_>,
@@ -40,7 +25,6 @@ pub(super) fn merge_lanes_paragraph(
         .as_deref()
         .map(|head| format!("the merged head `{}`", short_head(head)))
         .unwrap_or_else(|| "the merged head".to_string());
-    // The landing's carry is Cairn's act, not a verdict the merger missed.
     if let Some(landed) = snapshot.landed_head.as_deref() {
         head.push_str(&format!(
             " (landed as `{}`, carried onto its target by the landing)",
@@ -73,7 +57,6 @@ pub(super) fn merge_lanes_paragraph(
     }
     groups.sort_by_key(|(credit, _)| credit.carries);
     let credited = groups.iter().map(|(_, names)| names.len()).sum::<usize>();
-    // A red main does not account for is the branch's own.
     let red = applicable
         .iter()
         .copied()
@@ -87,9 +70,6 @@ pub(super) fn merge_lanes_paragraph(
                 .map(|own| main_own_clause(&lane.name, own))
         })
         .collect::<Vec<_>>();
-    // Code no branch lane compiles, which no main lane had answered on the
-    // head: said right after the summary, whatever the lanes read. The record
-    // keeps answered gaps too; only the unanswered files are named.
     let gap_lines = snapshot.platform_gap_merge_lines();
     if applicable.is_empty() {
         return format!("Branch lanes: none applies to this change on {head}.{gap_lines}");
@@ -196,8 +176,6 @@ Judged on `{}` (the patch stayed unchanged across {} recorded {carry} {base}):",
     out
 }
 
-/// The line naming what the merge did against tenet 1529, or `None` when it
-/// left nothing of the branch's own unanswered or red.
 fn tenet_line(
     unverified: &[&LaneAtResolution],
     red: &[&LaneAtResolution],
@@ -255,7 +233,6 @@ fn no_verdict_reason(lane: &LaneAtResolution) -> String {
             short_head(&earlier.head),
         );
     }
-    // An older wave's reading is shown for provenance; it is not this head's.
     match (&lane.verified_on, lane.state.as_str()) {
         (Some(earlier), state) if !matches!(state, "pending" | "running") => format!(
             "{reason} (an earlier wave read {state} on `{}`)",
@@ -267,8 +244,6 @@ fn no_verdict_reason(lane: &LaneAtResolution) -> String {
 
 fn no_verdict_on_head(lane: &LaneAtResolution, in_wave: impl Fn(&str) -> String) -> String {
     match &lane.no_verdict {
-        // A row the run itself disowned: the lane's words, with the
-        // observation that holds them.
         Some(NoVerdict::Ended {
             detail: Some(detail),
         }) if lane.state == "unverified" => {
@@ -342,8 +317,6 @@ fn main_own_clause(name: &str, own: &MainOwn) -> String {
 mod tests {
     use super::*;
 
-    /// A lane whose row its run disowned names the run's reason in the words
-    /// every surface uses, and the observation that holds them.
     #[test]
     fn an_unverified_lane_names_its_reason_and_observation() {
         const REASON: &str = "no baseline for main tree e67e1b2a197b (no recorded result carries a finding set for its inputs)";
@@ -565,8 +538,6 @@ mod tests {
         );
     }
 
-    /// A red main does not account for is the branch's own and is named; a
-    /// merge that repairs main says it took the tenet's exemption instead.
     #[test]
     fn a_red_of_the_branchs_own_is_named_and_a_main_repair_is_exempt() {
         let mut red = lane("rust-tests", "review", "failed", None);
@@ -641,8 +612,6 @@ mod tests {
         }
     }
 
-    /// An unanswered gap is said right after the summary; a snapshot with no
-    /// gaps, or only answered ones (stored for the measure), reads as before.
     #[test]
     fn an_unanswered_platform_gap_follows_the_summary() {
         let mut lanes = snapshot(vec![

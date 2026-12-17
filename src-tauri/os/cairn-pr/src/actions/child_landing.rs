@@ -1,45 +1,3 @@
-//! Landing a child pull request on the integration branch it targets.
-//!
-//! The loop is the default landing's (`default_landing`), and the shape is the
-//! one a child has always landed in: every commit preserved. The canonical
-//! preparer carries the source onto exactly the integration branch's tip T, so
-//! the prepared head H descends from T and the landing is a fast-forward of the
-//! integration branch to H. The landing commit is H itself: nothing is folded,
-//! bound, replayed or healed here, and nothing has to be set aside.
-//!
-//! 1. **Prepare**: for a project with a remote, origin's copy O of the
-//!    integration branch is read off the lock and judged against the store's
-//!    copy ([`origin_integration`]); then `store_merge::prepare_landing_source`
-//!    carries the source onto the store's copy T. T may hold more than O (the
-//!    integration branch's own commits reach origin only when a landing
-//!    publishes them), so a child lands on T and the push fast-forwards origin
-//!    from O over both. Or T may be the store's own rewrite of O (preparation
-//!    carried the integration branch onto an advanced base without pushing
-//!    it): then the push rewrites origin's copy, but only when the transport's
-//!    supersession proof establishes, from the integration branch's accepted
-//!    installs, that every commit origin would lose is one this store replaced
-//!    or dropped. Anything else, such as a commit pushed there outside Cairn,
-//!    refuses with nothing pushed.
-//! 2. **Validate**, off the lock: every file the landing changes parses at H
-//!    (the parse gate every fold applies), then the combined-tree checks judge
-//!    H's tree against T.
-//! 3. **Land if unchanged**, under the lock: the coordinate, the relationship,
-//!    the pull request's target and that target's own landing state are
-//!    revalidated (`store_merge::prepared_landing_holds`). Any movement
-//!    prepares and validates again. A local project then moves the integration
-//!    bookmark from exactly T to H. A project with a remote pins H, journals the
-//!    publication's intent, and publishes source and target to H in one atomic
-//!    push with the store lock released, each ref leased on its exact expected
-//!    old value (`default_landing::publish_pinned`): the target on O, the source
-//!    on the store's recorded copy of origin's source, so a push made to the
-//!    pull request head outside Cairn refuses the landing rather than being
-//!    overwritten. Only an accepted push moves the store, and its target only
-//!    from exactly T.
-//!
-//! The source and target stay reserved from before preparation until the
-//! caller has recorded the merge: the reservation travels in the returned
-//! [`DefaultLanding`].
-
 use std::path::Path;
 use std::sync::Arc;
 
@@ -62,9 +20,6 @@ use cairn_core::internal::orchestrator::landing::store_merge::{
 };
 use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext};
 
-/// Land `merge_context`'s branch on the integration branch its pull request
-/// targets. `journal` is the merge call's attempt; each publication try to
-/// origin journals under its own attempt id derived from it.
 pub(super) async fn land_on_integration(
     orch: &Orchestrator,
     job_id: &str,
@@ -78,11 +33,6 @@ pub(super) async fn land_on_integration(
     let source = merge_context.source_branch.as_str();
     let target = merge_context.target_branch.as_str();
     let store = store_of(orch, merge_context);
-    // Held from preparation until the merge is recorded: neither branch moves
-    // while the store lock is free for the network push, and a landing of the
-    // integration branch itself cannot be publishing from it meanwhile.
-    // Preparation inherits it, so it installs the source's advance under this
-    // reservation rather than reserving the source again from this task.
     let reservation = Arc::new(
         orch.reserve_branches(
             &store.path,
@@ -110,9 +60,6 @@ pub(super) async fn land_on_integration(
             &prepared.head_before,
             submitted_head,
         )?;
-        // Maintenance reclaims nothing this attempt reads, validates or
-        // publishes until it settles. It does not outlive the process: the
-        // landing pin is what recovery keeps after an unknown outcome.
         let _objects =
             cairn_core_base::jj::StoreObjectLease::for_store(&store.path).map_err(|error| {
                 format!(
@@ -204,23 +151,8 @@ pub(super) async fn land_on_integration(
     ))
 }
 
-/// Origin's copy O of the integration branch: the target ref's lease. The
-/// store's copy T may be exactly O, or descend from it (the store holds the
-/// integration branch's own commits origin has not been sent; a landing lands
-/// on T and its push fast-forwards origin from O over both), or have been
-/// behind it (origin took a merge made outside Cairn, which the store now
-/// holds too). Any other shape is refused before anything moves. That covers
-/// a copy that diverged, and a copy origin holds that the store has since
-/// rewritten, or one that holds commits the store lacks: the hidden-commit
-/// test that tells those apart is not the authority here, since a dormant
-/// child legitimately keeps an old version visible. Both are left to the
-/// transport's supersession proof, which rewrites origin's copy only when
-/// every commit it would lose is proven the store's own replacement or drop,
-/// and otherwise refuses before anything is sent.
-///
-/// With [`OriginRead::Recorded`], a store copy that is exactly its tracked
-/// record of origin's is O, read without a fetch: the target's lease asks
-/// origin anyway. Every other shape is judged against a fetched O.
+// WHY: origin's copy is judged by the transport's supersession proof, not by store visibility,
+// because a dormant child keeps an old version visible on purpose.
 async fn origin_integration(
     orch: &Orchestrator,
     store: &Store,
@@ -261,16 +193,11 @@ async fn origin_integration(
     }
 }
 
-/// Origin's copy of the integration branch, and whether publishing the
-/// landing would rewrite it rather than fast-forward it.
 struct OriginIntegration {
     origin: String,
     rewrites: bool,
 }
 
-/// The evidence that lets a landing rewrite origin's copy of its managed
-/// integration branch: the branch's accepted installs' drop claims. A project
-/// default, or a branch with no live owner, is never rewritten.
 async fn rewrite_evidence(
     orch: &Orchestrator,
     store: &Store,
@@ -322,10 +249,6 @@ async fn rewrite_evidence(
         .collect())
 }
 
-/// The landing a fast-forward of the integration branch to the prepared head
-/// would be: the head itself, judged against the prepared target. Read-only;
-/// the caller holds the store lock and has checked both bookmarks still name
-/// the prepared coordinate.
 fn fast_forward_prospect(
     store: &Store,
     merge_context: &LandingSubject,
@@ -366,9 +289,6 @@ fn fast_forward_prospect(
     })
 }
 
-/// Judge the landing off the store lock: every changed file parses at the
-/// head, and the combined-tree checks pass on its tree. `Ok` carries whether
-/// the landed diff is previewable, for the publication intent to record.
 async fn validate(
     orch: &Orchestrator,
     db: &Arc<LocalDb>,
@@ -379,8 +299,8 @@ async fn validate(
 ) -> Result<Option<bool>, String> {
     let _validate = super::merge_metrics::time(super::merge_metrics::Phase::Validate);
     let (head, tip) = (prospect.commit_id.clone(), prospect.target_tip.clone());
-    // Off the store lock, so every read is pinned: an unpinned jj read would
-    // merge a split operation log behind the writer.
+    // WHY: reads off the store lock are pinned to one operation, because an unpinned jj read
+    // could merge a split operation log behind the writer.
     let jj = store
         .jj
         .pin_immutable_read(&store.path, &[head.as_str(), tip.as_str()])?;
@@ -440,13 +360,6 @@ async fn validate(
     }
 }
 
-/// Land the validated head if its prepared coordinate still holds: what
-/// landed, [`Attempt::StoreMoved`] when the source, the target or the
-/// relationship moved, or [`Attempt::OriginMoved`] when origin's target was no
-/// longer `origin_target`; both restart preparation. `origin_target` is origin's copy O for a project with a remote
-/// (`None` without one). `guard` is the store lock for the final check; for a
-/// publication it is released for the network push and re-taken to record it,
-/// while `reservation` keeps the source and target still.
 #[allow(clippy::too_many_arguments)]
 async fn land_if_unchanged(
     orch: &Orchestrator,
@@ -472,8 +385,6 @@ async fn land_if_unchanged(
     if !prepared_landing_holds(orch, merge_context, prepared, &guard).await? {
         return Ok(Attempt::StoreMoved);
     }
-    // Both writers are admitted under this guard before either bookmark moves
-    // or anything is pinned and published.
     admit_landing_writers(orch, &guard, reservation, merge_context)
         .await
         .map_err(|refusal| {
@@ -482,8 +393,6 @@ async fn land_if_unchanged(
     let (head, base) = (prepared.head_after.as_str(), prepared.base_commit.as_str());
 
     let Some(origin_target) = origin_target else {
-        // The store is the only copy: the integration branch moves to the
-        // prepared head, and only from the prepared target.
         let db =
             cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
                 .await
@@ -525,9 +434,6 @@ async fn land_if_unchanged(
         })));
     };
 
-    // What the store last recorded of origin's source is the source ref's
-    // lease: the landing replaces exactly that, and refuses if anyone pushed
-    // to the pull request head since.
     let source_origin = guard.blocking_phase("read the recorded source on origin", || {
         cairn_core_base::jj::revset_commit_checked(
             &store.jj,
@@ -540,8 +446,6 @@ async fn land_if_unchanged(
     } else {
         None
     };
-    // The head is referenced by the source bookmark, but only the pin keeps it
-    // alive for recovery if the outcome is unknown and the branch moves on.
     pin_landing(&merge_context.repo_path, journal.attempt_id, head)?;
     let publication = Publication {
         target_branch: target.to_string(),

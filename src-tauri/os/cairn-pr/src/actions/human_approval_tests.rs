@@ -7,8 +7,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 const FIXTURE: &str = include_str!("../../../../../fixtures/approvals/runner-routes-v1.json");
 const SEED: &str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
-/// The enrollment the fixture's assertion was approved on, and the one the
-/// attempt's policy selects.
 static ENROLLMENT: LazyLock<String> = LazyLock::new(|| {
     fixture()["assertion"]["expected"]["enrollmentId"]
         .as_str()
@@ -24,8 +22,6 @@ const CHALLENGE: &str = "apr_1";
 fn fixture() -> serde_json::Value {
     serde_json::from_str(FIXTURE).unwrap()
 }
-
-// ─── A transport that records the order of service calls among world steps ───
 
 type Log = Arc<Mutex<Vec<String>>>;
 
@@ -82,8 +78,6 @@ impl HttpClient for Recorder {
     }
 }
 
-// ─── A scripted landing ───
-
 struct FakeWorld {
     observations: VecDeque<Result<Observation, String>>,
     execution: Option<Execution<()>>,
@@ -128,8 +122,6 @@ impl Clock for FakeClock {
         Box::pin(async {})
     }
 }
-
-// ─── Inputs ───
 
 fn observation() -> Observation {
     Observation {
@@ -196,12 +188,10 @@ fn fixture_claims() -> serde_json::Value {
     .unwrap()
 }
 
-/// The fixture's Human assertion, minted again for this challenge and intent.
 fn assertion_for(digest: &[u8; 32]) -> String {
     assertion_with(digest, |_| {})
 }
 
-/// [`assertion_for`], with `edit` applied to the claims before signing.
 fn assertion_with(digest: &[u8; 32], edit: impl FnOnce(&mut serde_json::Value)) -> String {
     let mut claims = fixture_claims();
     claims["challenge_id"] = CHALLENGE.into();
@@ -233,7 +223,6 @@ fn status_body(state: &str, assertion: Option<String>) -> serde_json::Value {
     body
 }
 
-/// The service, answering the way a phone that approves would make it.
 struct Service {
     enrollment_state: &'static str,
     statuses: Vec<HttpResponse>,
@@ -454,8 +443,6 @@ async fn twice(
     .await
 }
 
-// ─── The accepted merge ───
-
 #[tokio::test]
 async fn an_approved_merge_is_proven_before_it_is_reported_and_journals_the_human() {
     let run = twice(Service::default(), landed(), Ok(squash_shape())).await;
@@ -471,7 +458,6 @@ async fn an_approved_merge_is_proven_before_it_is_reported_and_journals_the_huma
         ]
     );
 
-    // Verify before the claim; prove before reporting.
     let position = |entry: &str| {
         run.log
             .iter()
@@ -487,12 +473,10 @@ async fn an_approved_merge_is_proven_before_it_is_reported_and_journals_the_huma
     assert_eq!(completions.len(), 1);
     assert_eq!(completions[0]["outcome"], "succeeded");
     assert_eq!(completions[0]["evidence"]["landedCommit"], "77".repeat(20));
-    // The claim and its report reuse the ids journaled before the claim.
     let ids: ExecutionIds = serde_json::from_str(run.rows[1].2.as_deref().unwrap()).unwrap();
     assert_eq!(run.posted("/claims")[0]["claimId"], ids.claim_id.as_str());
     assert_eq!(completions[0]["reportId"], ids.report_id.as_str());
 
-    // The Human principal is exactly the assertion's.
     let principal: serde_json::Value =
         serde_json::from_str(run.rows[3].1.as_deref().unwrap()).unwrap();
     assert_eq!(principal, fixture_claims()["principal"]);
@@ -526,9 +510,6 @@ async fn the_advisory_has_exactly_three_keys_and_unsafe_text_is_null() {
     );
 }
 
-// ─── Stale before the claim ───
-
-/// A named change to one bound field of the observed merge.
 type ObservationEdit = (&'static str, fn(&mut Observation));
 
 #[tokio::test]
@@ -574,7 +555,6 @@ async fn every_bound_field_that_changes_after_approval_is_stale_and_unclaimed() 
 #[test]
 fn the_subject_is_derived_from_the_message_read_now() {
     let mut moved = observation();
-    // Same first line, different body: the same subject.
     moved.source_message = "Fix parser crash on empty input\r\nother body".into();
     assert_eq!(
         build_intent(&moved, &context())
@@ -602,8 +582,6 @@ async fn an_unobservable_revalidation_is_stale_not_a_guess() {
     assert!(run.posted("/claims").is_empty());
     assert!(!run.executed());
 }
-
-// ─── Checks ───
 
 #[tokio::test]
 async fn failing_checks_mean_the_phone_is_never_asked() {
@@ -652,7 +630,6 @@ fn lane(
     lane
 }
 
-/// A test runner's lane with its parsed result's facts.
 fn runner_lane(
     state: NodeCheckState,
     selection: &str,
@@ -733,9 +710,6 @@ fn gate_checks_require_every_gate_lane_passed_on_the_tip() {
     );
 }
 
-/// A script check records no structured result: its exit code is its verdict,
-/// as every other checks surface and merge gate reads it, so its green on the
-/// tip satisfies `require_checks`.
 #[test]
 fn a_script_gate_check_green_on_the_tip_satisfies_the_gate() {
     let tip = "22".repeat(20);
@@ -762,8 +736,6 @@ fn a_script_gate_check_green_on_the_tip_satisfies_the_gate() {
         .unwrap();
 }
 
-/// A lane that ended without a verdict blocks the gate and says why, and is
-/// counted as neither passing nor failing on the phone.
 #[test]
 fn a_gate_lane_without_a_verdict_blocks_and_names_its_state() {
     let tip = "22".repeat(20);
@@ -773,8 +745,6 @@ fn a_gate_lane_without_a_verdict_blocks_and_names_its_state() {
     assert_eq!(gate.counts, ApprovalCheckCounts::default());
     gate.blocking.unwrap();
 }
-
-// ─── Refusals before execution ───
 
 #[tokio::test]
 async fn a_retired_phone_is_never_asked() {
@@ -834,7 +804,6 @@ async fn denied_superseded_revoked_and_stale_answers_refuse_without_a_claim() {
 
 #[tokio::test]
 async fn an_approval_given_hours_later_is_still_claimed_once() {
-    // Three hours of polling at the fake clock's pace, then the phone approves.
     let polls = (3 * 60 * 60 / POLL_INTERVAL.as_secs()) as usize;
     let mut statuses: Vec<HttpResponse> = (0..polls)
         .map(|_| respond(200, status_body("pending", None)))
@@ -891,8 +860,6 @@ async fn a_status_read_the_service_refuses_ends_the_wait_unclaimed() {
 
 #[tokio::test]
 async fn a_newer_request_superseding_an_approval_before_the_claim_mutates_nothing() {
-    // The phone approved, the runner verified and revalidated, and a newer
-    // request for the same merge superseded this one before the claim landed.
     let run = twice(
         Service {
             statuses: vec![
@@ -984,8 +951,6 @@ async fn a_claim_the_service_refuses_mutates_nothing() {
     assert!(run.posted("/completions").is_empty());
 }
 
-// ─── After the claim ───
-
 #[tokio::test]
 async fn a_ref_that_moves_after_the_claim_is_failed_with_no_mutation() {
     let run = twice(
@@ -1032,7 +997,6 @@ async fn a_provider_refusal_is_failed_and_an_unknown_outcome_is_never_succeeded(
         "indeterminate"
     );
     assert_eq!(states(&unknown.rows).last(), Some(&"indeterminate"));
-    // The bound head is journaled so reconciliation can prove the merge later.
     let detail: serde_json::Value =
         serde_json::from_str(unknown.rows.last().unwrap().2.as_deref().unwrap()).unwrap();
     assert_eq!(detail["approvedHead"], "22".repeat(20));
@@ -1074,8 +1038,6 @@ async fn a_landing_that_is_not_the_approved_shape_is_a_violation() {
     assert_eq!(outcomes, ["indeterminate", "violation"]);
     assert_eq!(states(&run.rows)[3..], ["indeterminate", "violation"]);
 }
-
-// ─── Proof ───
 
 fn intent_with(strategy: ApprovalMergeStrategy) -> BaseMergeIntentV2 {
     let mut intent = build_intent(&observation(), &context()).unwrap();
@@ -1141,8 +1103,6 @@ fn the_store_merge_method_is_named_a_rebase_and_refused() {
     assert!(build_intent(&observed, &context()).is_err());
 }
 
-// ─── Reconciliation ───
-
 #[test]
 fn reconciliation_never_reads_absence_of_evidence_as_failure() {
     let intent = intent_with(ApprovalMergeStrategy::Squash);
@@ -1159,8 +1119,6 @@ fn reconciliation_never_reads_absence_of_evidence_as_failure() {
     use CompletionOutcome::*;
     let executing = ApprovalOutcome::Executing;
     let indeterminate = ApprovalOutcome::Indeterminate;
-    // A bound merge whose head was never recorded cannot be proven: it stays
-    // unsettled rather than reading as a violation.
     let merge = intent_with(ApprovalMergeStrategy::Merge);
     let merged = LandingEvidence::Landed {
         commit: "77".repeat(20),
@@ -1212,7 +1170,6 @@ fn reconciliation_never_reads_absence_of_evidence_as_failure() {
     }
 }
 
-/// A store history as a map from commit to shape.
 fn history(commits: &[(&str, &[&str], &str)]) -> impl Fn(&str) -> Result<LandedShape, String> {
     let map: std::collections::HashMap<String, LandedShape> = commits
         .iter()
@@ -1228,7 +1185,6 @@ fn history(commits: &[(&str, &[&str], &str)]) -> impl Fn(&str) -> Result<LandedS
 #[test]
 fn store_evidence_credits_only_this_attempts_fold() {
     let intent = intent_with(ApprovalMergeStrategy::Squash);
-    // The attempt's own fold, with a later change on top.
     let ours = history(&[("a1", &["77"], "a2"), ("77", &["11"], "66")]);
     assert_eq!(
         store_evidence(&"a1".repeat(20), &intent, &ours),
@@ -1237,13 +1193,10 @@ fn store_evidence_credits_only_this_attempts_fold() {
             shape: shape(&["11"], "66")
         }
     );
-    // Untouched: definitively not landed.
     assert!(matches!(
         store_evidence(&"11".repeat(20), &intent, &ours),
         LandingEvidence::DefinitelyNotLanded(_)
     ));
-    // Another landing on the approved base (another tree) is not credited:
-    // this attempt's fold can no longer happen.
     let theirs = history(&[("b1", &["11"], "bb")]);
     let evidence = store_evidence(&"b1".repeat(20), &intent, &theirs);
     assert!(
@@ -1255,13 +1208,11 @@ fn store_evidence_credits_only_this_attempts_fold() {
         Reconciliation::Report(vec![CompletionOutcome::Failed]),
         "a later landing is never this attempt's violation"
     );
-    // A history that no longer passes through the approved base.
     let elsewhere = history(&[("c1", &["c0"], "cc"), ("c0", &[], "c0")]);
     assert!(matches!(
         store_evidence(&"c1".repeat(20), &intent, &elsewhere),
         LandingEvidence::DefinitelyNotLanded(_)
     ));
-    // A gap in what can be read is not evidence.
     let gap = history(&[("d1", &["d0"], "dd")]);
     assert!(matches!(
         store_evidence(&"d1".repeat(20), &intent, &gap),
@@ -1282,12 +1233,10 @@ fn github_attribution_credits_only_the_head_this_attempt_bound() {
         github_attribution(&merged("22"), Some(&approved)),
         Ok("77".repeat(20))
     );
-    // A merge of another head, made after this attempt, is someone else's.
     assert!(matches!(
         github_attribution(&merged("bb"), Some(&approved)),
         Err(LandingEvidence::DefinitelyNotLanded(_))
     ));
-    // With no recorded head nothing is attributed.
     assert!(matches!(
         github_attribution(&merged("22"), None),
         Err(LandingEvidence::Unknown(_))

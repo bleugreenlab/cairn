@@ -1,14 +1,3 @@
-//! Where a merge request becomes a merge-queue check-in (docs/checks.md,
-//! "Harness: check-in, freeze and outcomes").
-//!
-//! An agent's, coordinator's or recipe's merge of a PR targeting the project's
-//! default branch checks the head in instead of landing it, once the queue is
-//! open to the project ([`ingress::queue_open`]). The operator's merge stays
-//! direct, ungated and textless, and withdraws any active entry first. Children
-//! landing on integration branches never enter the queue. A reviewer's
-//! `approved` verdict is code-review approval; only an explicit merge request
-//! checks a head in.
-
 use cairn_core::internal::orchestrator::merge_queue::ingress;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::context::MergeMrContext;
@@ -17,14 +6,10 @@ use cairn_db::storage::LocalDb;
 
 use super::PrResolutionAttribution;
 
-/// Who is asking for the merge, as the queue sees it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Requester {
-    /// An agent's or a recipe's merge: it checks in where the queue is open.
     Queued,
-    /// The operator's direct merge: it lands, after withdrawing any entry.
     Operator,
-    /// Anything else lands as it always has.
     Direct,
 }
 
@@ -39,7 +24,6 @@ pub(super) fn requester(attribution: Option<&PrResolutionAttribution>) -> Reques
     }
 }
 
-/// The text the authorization names its requester by.
 fn requester_ref(attribution: &PrResolutionAttribution) -> String {
     attribution
         .actor_identity
@@ -47,17 +31,11 @@ fn requester_ref(attribution: &PrResolutionAttribution) -> String {
         .unwrap_or_else(|| attribution.surface.to_string())
 }
 
-/// What a merge request comes to before anything lands.
 pub(super) enum Route {
-    /// Land as before.
     Land,
-    /// Answered by the queue: checked in, or refused with nothing written.
     Answered(Result<String, String>),
 }
 
-/// Decide whether `merge_context`'s merge lands or checks in, and check it in
-/// when it does. The operator's merge withdraws any active entry here and
-/// lands; that lookup is never a gate, and its failure is only logged.
 pub(super) async fn route(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -71,10 +49,6 @@ pub(super) async fn route(
     match requester(attribution) {
         Requester::Direct => Route::Land,
         Requester::Operator => {
-            // A batch already admitted to publication answers `Publishing`
-            // and stays: whichever push wins, the loser goes stale through
-            // the landing leases, and the queue's receipt for an already
-            // merged PR changes nothing.
             ingress::withdraw_issue_logged(
                 orch,
                 &merge_context.project_id,
@@ -113,9 +87,6 @@ pub(super) async fn route(
     }
 }
 
-/// The gates, in order: the head the issue's current submission names is
-/// approved there, and every gate lane the queue does not run itself passed
-/// there. Then the one check-in transaction.
 async fn check_in(
     orch: &Orchestrator,
     db: &LocalDb,
