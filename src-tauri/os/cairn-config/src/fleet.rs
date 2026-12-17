@@ -1,4 +1,3 @@
-//! Persisted fleet policy and executor declarations; no running fleet.
 pub use crate::drain::*;
 pub use cairn_common::executor_protocol::{MachineRole, PlacementWorkClass, PublicationKind};
 use cairn_common::executor_protocol::{EXECUTOR_NAME_RULE, LOCAL_EXECUTOR_NAME};
@@ -11,14 +10,10 @@ pub const INTERACTIVE_PLACEMENT_PROFILE: &str = "interactive";
 pub const LOW_POWER_PLACEMENT_PROFILE: &str = "low-power";
 pub const MAX_PREFERENCE_DELAY_SECONDS: u64 = 60 * 60;
 
-/// The refusal for any role change to or from `publishOnly` after enrolment.
 pub const PUBLISH_ONLY_IS_FIXED: &str = "publishOnly is fixed at enrolment: remove the machine and enrol its publisher account with --role publishOnly";
 
-/// The refusal for any change to a publisher's publication kinds after
-/// enrolment.
 pub const PUBLISH_KINDS_ARE_FIXED: &str = "a publisher's publication kinds are fixed at enrolment: remove the machine and enrol its publisher account again with --role publishOnly --publish-kinds <kinds>";
 
-/// The refusal for publication kinds named on a machine that is no publisher.
 pub const PUBLISH_KINDS_NEED_PUBLISH_ONLY: &str =
     "publication kinds are only for a publisher: enrol it with --role publishOnly";
 
@@ -129,9 +124,8 @@ fn placement_work_classes() -> [PlacementWorkClass; 6] {
     PlacementWorkClass::ALL
 }
 
-/// A profile saved before merge-queue lanes existed names no route for them;
-/// they take the stance its author chose for review checks, the class they
-/// were placed as before. Every other class must still be named.
+// WHY: a profile saved before merge-queue lanes existed names no MergeQueue
+// route, so it inherits the ReviewChecks stance those lanes were placed as.
 fn deserialize_routes<'de, D>(
     deserializer: D,
 ) -> Result<BTreeMap<PlacementWorkClass, PlacementStance>, D::Error>
@@ -146,6 +140,9 @@ where
     }
     Ok(routes)
 }
+
+const DEFAULT_PREFERENCE_WINDOW_SECONDS: u64 = 30;
+const LOW_POWER_PREFERENCE_WINDOW_SECONDS: u64 = 120;
 
 pub fn profile_with_routes(
     max_preference_delay_seconds: u64,
@@ -164,13 +161,9 @@ pub fn profile_with_routes(
 
 pub fn built_in_placement_profiles() -> BTreeMap<String, PlacementProfile> {
     [
-        // Services stay home unless a services-only machine is up or home is
-        // clearly slower, in every built-in. The window is what "clearly" means;
-        // with every other route `Any` and no machine priority it changes nothing
-        // for any other class here.
         (
             DEFAULT_PLACEMENT_PROFILE.to_string(),
-            profile_with_routes(30, |class| match class {
+            profile_with_routes(DEFAULT_PREFERENCE_WINDOW_SECONDS, |class| match class {
                 PlacementWorkClass::Services => PlacementStance::LocalFirst,
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
@@ -204,7 +197,7 @@ pub fn built_in_placement_profiles() -> BTreeMap<String, PlacementProfile> {
         }),
         (
             LOW_POWER_PLACEMENT_PROFILE.to_string(),
-            profile_with_routes(120, |class| match class {
+            profile_with_routes(LOW_POWER_PREFERENCE_WINDOW_SECONDS, |class| match class {
                 PlacementWorkClass::Services => PlacementStance::LocalFirst,
                 PlacementWorkClass::ReviewChecks
                 | PlacementWorkClass::WriteChecks
@@ -218,13 +211,10 @@ pub fn built_in_placement_profiles() -> BTreeMap<String, PlacementProfile> {
     .collect()
 }
 
-/// Operator-confirmed shared memory domain, referencing enrolled stable IDs.
-/// Telemetry must corroborate this declaration before accounting grants relief.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct HostMemoryGroup {
     pub member_executor_ids: Vec<String>,
-    /// Explicit acknowledgement that no other runner admits work to this group.
     pub this_runner_is_admission_authority: bool,
 }
 
@@ -247,125 +237,46 @@ impl Default for ObjectMirrorSettings {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct FleetConfig {
-    /// Enrolled executors opted in to serve repository objects.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub object_mirrors: BTreeMap<String, ObjectMirrorSettings>,
-    /// Explicit shared-host membership; disconnects never shrink this set.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub host_memory_groups: BTreeMap<String, HostMemoryGroup>,
     #[serde(default = "default_active_placement_profile")]
     pub active_placement_profile: String,
-    /// Operator-authored profiles only. Code-owned built-ins are merged through
-    /// [`FleetConfig::resolved_placement_profiles`] and never persisted here.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub placement_profiles: BTreeMap<String, PlacementProfile>,
-    /// How long a caller with no tighter answer of its own is willing to wait
-    /// for a machine that is merely busy.
-    ///
-    /// This is a wait horizon, not a queue budget. It is not a bound on one
-    /// attempt — there are no attempts — and nothing about it is refreshed while
-    /// a request waits: it is the requester's answer to "when does this result
-    /// stop being wanted", carried onto the queue entry and honoured there.
-    ///
-    /// Read it through [`FleetConfig::capacity_wait_horizon_ms`], never
-    /// directly: a value below [`MIN_CAPACITY_WAIT_HORIZON_SECONDS`] is not a
-    /// policy anyone chose, and that accessor is where it is refused.
-    ///
-    /// The retired spelling `acquisitionDeadlineSeconds` is deliberately NOT
-    /// aliased. It named a different quantity — twenty seconds of per-attempt
-    /// queue budget that a ten-minute executor-side pause then quietly
-    /// compensated for — and CAIRN-3268 changed the meaning by a factor of
-    /// thirty. An alias migrates a spelling; it cannot migrate a semantics. So
-    /// the retired key is ignored and the default applies, because inheriting
-    /// the old number under the new name is how a fleet came to abandon every
-    /// check after twenty seconds while its settings file looked deliberate
-    /// (CAIRN-3429).
     #[serde(default = "default_capacity_wait_horizon_seconds")]
     pub capacity_wait_horizon_seconds: u64,
     #[serde(default = "default_timeout_seconds")]
     pub default_timeout_seconds: u64,
-    /// Workspace fallback used when a machine has no complete runtime-policy
-    /// override. Profile and machine-specific resolution can layer above this
-    /// single baseline without putting policy into executor inventory.
     #[serde(default = "cairn_common::executor_protocol::default_cpu_admission")]
     pub cpu_admission: cairn_common::executor_protocol::StallInstrumentPolicy,
-    /// The memory-stall instrument's workspace fallback, beside the CPU one.
     #[serde(default = "cairn_common::executor_protocol::default_memory_admission")]
     pub memory_admission: cairn_common::executor_protocol::StallInstrumentPolicy,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub executor_policies: HashMap<String, cairn_common::executor_protocol::ExecutorRuntimePolicy>,
-    /// Runner-owned SSH executor declarations, keyed by stable executor ID.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remote_executors: BTreeMap<String, RemoteExecutorConfig>,
-    /// Stable operating-system identities learned during SSH enrollment, keyed
-    /// by executor ID. Kept outside the public declaration because callers name
-    /// a host; only the host itself can authoritatively identify it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub remote_host_identities: BTreeMap<String, String>,
-    /// Which pack-declared machine services run on which machines: one resident
-    /// per selected machine. Presence of a machine under a service is the whole
-    /// selection; runtime state is derived live and never stored here.
     #[serde(default, skip_serializing_if = "MachineServicesConfig::is_empty")]
     pub machine_services: MachineServicesConfig,
-    /// The retired per-machine desktop toggles, read only as input to their
-    /// conversion into `machineServices.axon/axon`
-    /// ([`FleetConfig::adopt_legacy_desktop_automation`]). Every typed read
-    /// converts it through [`FleetConfig::healed`]. Whole-fleet writes preserve
-    /// the converted selections from disk, not the caller's snapshot, and
-    /// `skip_serializing` removes the key at the first write.
     #[serde(default, rename = "desktopAutomation", skip_serializing)]
     pub legacy_desktop_automation: Option<LegacyDesktopAutomation>,
-    /// Where this runner listens for executors that dial in. Absent on a runner
-    /// with no remote fleet, which binds nothing beyond loopback. A runner with
-    /// enrolled machines writes it itself when it first brings the listener up,
-    /// because every machine bootstrapped against it pins that port. Reading
-    /// this never synthesizes one: a listener claimed here may not have bound.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor_listener: Option<ExecutorListenerSettings>,
-    /// Runner-owned holds, retained revision counters and application receipts.
-    /// Whole-fleet writes preserve this authority from the current document.
     #[serde(default)]
     pub drains: DrainState,
-    /// What each machine is for, by the key [`FleetConfig::drain_key`] gives
-    /// it. Only roles other than general are stored, so an absent entry IS
-    /// general and a fleet that never set one serializes nothing here.
-    ///
-    /// Like a drain, a role is a fact the RUNNER holds and enforces in its own
-    /// placement; the machine is never told. Unlike a drain it is not a
-    /// refusal of everything: it says which classes of work this runner will
-    /// offer the machine at all, derived from the role in
-    /// [`MachineRole::accepts`]. This map is the one authority; the fleet's
-    /// in-memory copy is rebuilt from it whenever it is written or loaded.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub machine_roles: BTreeMap<String, MachineRole>,
-    /// Which publication kinds each `publishOnly` machine publishes, by the
-    /// key [`FleetConfig::drain_key`] gives it. Only a set other than
-    /// [`PublicationKind::PUBLISHER_DEFAULT`] is stored, so an absent entry IS
-    /// the default. Like the role it is held by the runner, never told to the
-    /// machine, and fixed at enrolment: the account holding the desktop
-    /// release keys is never offered an executor publication's legs.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub publish_kinds: BTreeMap<String, Vec<PublicationKind>>,
-    /// Each machine's extra read-only weight roots, by the key
-    /// [`FleetConfig::drain_key`] gives it: absolute directories on that
-    /// machine, such as another account's Hugging Face cache, where its
-    /// inference starts look for pinned model files to reuse before any
-    /// download (cairn/8494). The runner tells each attached machine its own;
-    /// set only through `weightRoots` on `cairn://executors/<name>`.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub weight_roots: BTreeMap<String, Vec<String>>,
-    /// Where the runner's own executor keeps its cells, managed objects,
-    /// dependency catalog and external caches, when that is a volume apart
-    /// from the home: an external drive the machine may be undocked from.
-    /// Absent keeps them under the home. Set only through the build-root
-    /// command, which validates the path and writes the marker, never through
-    /// a whole-block settings write; read at runner start, so a change takes
-    /// effect when the runner next starts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colocated_build_root: Option<cairn_common::executor_paths::BuildRootDeclaration>,
 }
 
-/// The one segment rule both halves of a machine-service key follow.
 fn is_machine_service_segment(segment: &str) -> bool {
     let mut characters = segment.chars();
     segment.len() <= 63
@@ -380,7 +291,6 @@ fn is_machine_service_segment(segment: &str) -> bool {
 pub const MACHINE_SERVICE_KEY_RULE: &str =
     "a machine-service key is <pack>/<service>, each half matching ^[a-z][a-z0-9-]{0,62}$";
 
-/// A pack-declared service, addressed as `<pack>/<service>`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct MachineServiceKey {
@@ -432,12 +342,10 @@ impl std::fmt::Display for MachineServiceKey {
     }
 }
 
-/// Every machine service this runner places, and on which machines.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct MachineServicesConfig(pub BTreeMap<MachineServiceKey, MachineServiceSelection>);
 
-/// The machines one service is selected on, by public executor name.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MachineServiceSelection {
@@ -445,19 +353,10 @@ pub struct MachineServiceSelection {
     pub machines: BTreeMap<String, MachineSelection>,
 }
 
-/// One machine's selection of a service. An empty selection runs the pack's
-/// own artifact; an override runs a binary of the operator's choosing instead
-/// and is shown as such. There is deliberately no `enabled` flag: presence is
-/// the selection, and a second way to say "off" is a second way to be wrong.
-///
-/// `set_by` is written by the runner when the selection is made, never taken
-/// from a caller: the one writer refuses a change that carries it. A row
-/// written before attribution existed has none, and reads as unattributed
-/// rather than as the operator's. An older runner refuses a row carrying it
-/// (`deny_unknown_fields`), so downgrading past this field needs the row
-/// rewritten.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+// WHY: older runners refuse a row carrying `set_by` under deny_unknown_fields,
+// so a downgrade past it needs the row rewritten.
 pub struct MachineSelection {
     #[serde(default, rename = "override", skip_serializing_if = "Option::is_none")]
     pub override_: Option<CommandOverride>,
@@ -466,8 +365,6 @@ pub struct MachineSelection {
 }
 
 impl MachineSelection {
-    /// A selection running `command` instead of the pack's artifact, with no
-    /// setter recorded yet.
     pub fn overriding(command: impl Into<String>) -> Self {
         Self {
             override_: Some(CommandOverride {
@@ -481,24 +378,18 @@ impl MachineSelection {
         self.override_.as_ref().map(|value| value.command.as_str())
     }
 
-    /// Whether `other` runs the same thing, whoever chose either.
     pub fn same_choice(&self, other: &MachineSelection) -> bool {
         self.override_ == other.override_
     }
 }
 
-/// Who made a selection, as the runner authenticated them when it was made.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SetBy {
     pub kind: SetByKind,
-    /// The principal as its appearance named it: the signed-in person or the
-    /// desktop operator, or the agent's node.
     pub principal: String,
-    /// The asking agent's node, for an agent's selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub node_uri: Option<String>,
-    /// The authorization decision that admitted an agent's selection.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<String>,
     pub at_unix_ms: u64,
@@ -509,9 +400,6 @@ pub struct SetBy {
 pub enum SetByKind {
     Operator,
     Agent,
-    /// A caller that proved no operator credential and is no run: on a
-    /// no-JWT install, the runner's ordinary session token. It can only ever
-    /// have reduced what runs.
     Unproven,
 }
 
@@ -521,11 +409,8 @@ pub struct CommandOverride {
     pub command: String,
 }
 
-/// Whether `path` is absolute on some platform a machine could run: POSIX
-/// `/...`, a Windows drive path `C:\...`, or a UNC path. The runner cannot know
-/// which platform a machine that has never attached runs, so it accepts the
-/// absolute forms of each; a bare name is refused because it would be a PATH
-/// lookup, which is the managed artifact's job.
+// WHY: the runner cannot know the platform of a machine that never attached,
+// so it accepts the absolute forms of each.
 pub fn is_absolute_command_path(path: &str) -> bool {
     let bytes = path.as_bytes();
     path.starts_with('/')
@@ -541,13 +426,11 @@ impl MachineServicesConfig {
         self.0.is_empty()
     }
 
-    /// One machine's selection of one service, if it is selected there.
     pub fn selection(&self, key: &MachineServiceKey, machine: &str) -> Option<&MachineSelection> {
         let machine = normalize_executor_name(machine)?;
         self.0.get(key)?.machines.get(&machine)
     }
 
-    /// Every service selected on `machine`, in key order.
     pub fn selected_on(&self, machine: &str) -> Vec<(&MachineServiceKey, &MachineSelection)> {
         let Some(machine) = normalize_executor_name(machine) else {
             return Vec::new();
@@ -560,7 +443,6 @@ impl MachineServicesConfig {
             .collect()
     }
 
-    /// Every machine `key` is selected on, in name order.
     pub fn machines_for(&self, key: &MachineServiceKey) -> Vec<(&str, &MachineSelection)> {
         self.0
             .get(key)
@@ -574,8 +456,6 @@ impl MachineServicesConfig {
             .unwrap_or_default()
     }
 
-    /// Select `key` on `machine`, replacing any previous selection there.
-    /// Returns whether the stored row changed.
     pub fn select(
         &mut self,
         key: MachineServiceKey,
@@ -590,15 +470,12 @@ impl MachineServicesConfig {
             .get(&machine)
             .is_some_and(|held| held.same_choice(&selection))
         {
-            // Re-selecting what runs keeps who chose it.
             return Ok(false);
         }
         machines.insert(machine, selection);
         Ok(true)
     }
 
-    /// Remove `key` from `machine`. A service selected nowhere leaves the row
-    /// entirely. Returns whether the stored row changed.
     pub fn unselect(&mut self, key: &MachineServiceKey, machine: &str) -> bool {
         let Some(machine) = normalize_executor_name(machine) else {
             return false;
@@ -613,12 +490,8 @@ impl MachineServicesConfig {
         removed
     }
 
-    /// Carry every selection a machine holds with it when it is renamed.
-    ///
-    /// The row is keyed by public name rather than by executor identity,
-    /// because the colocated machine has no remote declaration to hang it off.
-    /// That makes a rename a move: leaving the entry under the old name would
-    /// silently unselect every service on the machine.
+    // WHY: selections are keyed by public name, so a rename must move them or
+    // every service on the machine is silently unselected.
     pub fn rename_machine(&mut self, from: &str, to: &str) {
         let (Some(from), Some(to)) = (normalize_executor_name(from), normalize_executor_name(to))
         else {
@@ -634,8 +507,6 @@ impl MachineServicesConfig {
         }
     }
 
-    /// Drop a removed machine's selections along with it, so removal leaves no
-    /// entry addressing a machine that no longer exists.
     pub fn forget_machine(&mut self, name: &str) {
         let Some(name) = normalize_executor_name(name) else {
             return;
@@ -673,8 +544,8 @@ fn validate_machine_selection(
                 "{field} must be an absolute path, not {command:?}: a bare name would be a PATH lookup, and the pack's managed artifact is what runs without an override"
             ));
         }
-        // Refused rather than normalized: the path approved is the path
-        // checked and the path run, character for character.
+        // WHY: refused rather than normalized, so the path approved is the path
+        // checked and run, character for character.
         if command.contains('\0') {
             return Err(format!("{field} must not contain a NUL byte"));
         }
@@ -695,14 +566,12 @@ fn validate_machine_selection(
     Ok(())
 }
 
-/// The service the retired `desktopAutomation` toggles selected.
 pub const AXON_MACHINE_SERVICE: &str = "axon/axon";
 
-/// `buildSlots.desktopAutomation` as it was last written. Deliberately not
-/// `deny_unknown_fields`: it is conversion input, and refusing an odd key in it
-/// would refuse the whole fleet block it sits in.
 #[derive(Debug, Clone, Default, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
+// WHY: no deny_unknown_fields: one odd key in this conversion input would
+// refuse the whole fleet block.
 pub struct LegacyDesktopAutomation {
     #[serde(default)]
     pub enabled: Option<bool>,
@@ -721,14 +590,6 @@ pub struct LegacyMachineDesktopAutomation {
 
 pub use cairn_common::executor_protocol::RemotePlatform;
 
-/// The runner's executor-facing listener, as an operator configures it.
-///
-/// `bind` is a local socket address; `advertised_endpoints` is what a remote
-/// machine should dial, which is deliberately a separate answer: a wildcard bind
-/// says nothing about the names it is reachable at. Empty means the runner
-/// advertises what it discovers on its own host; non-empty is an operator
-/// override that replaces discovery. Either way each bootstrap verifies the
-/// list from the machine being enrolled.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ExecutorListenerSettings {
@@ -748,19 +609,12 @@ pub struct RemoteExecutorDeclaration {
     pub device_id: String,
     pub display_name: String,
     pub project_ids: Vec<String>,
-    /// Accepted and dropped. See [`RemoteExecutorConfig::legacy_tunnel_port`].
     #[serde(default, rename = "tunnelPort", skip_serializing)]
     pub legacy_tunnel_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub extra_ssh_args: Vec<String>,
-    /// What the machine is for. Carried by the ceremony and persisted to
-    /// [`FleetConfig::machine_roles`] in the same write as the machine's
-    /// configuration, never to the machine itself.
     #[serde(default)]
     pub role: MachineRole,
-    /// What a `publishOnly` machine publishes. Empty means
-    /// [`PublicationKind::PUBLISHER_DEFAULT`]; persisted to
-    /// [`FleetConfig::publish_kinds`] in the same write as the role.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub publish_kinds: Vec<PublicationKind>,
 }
@@ -821,35 +675,14 @@ pub struct RemoteExecutorConfig {
     pub device_id: String,
     pub display_name: String,
     pub project_ids: Vec<String>,
-    /// When this machine's bootstrap ceremony last completed, and therefore the
-    /// durable claim that it runs a resident executor as its own OS service.
-    ///
-    /// An enrollment without it was written before the transport inversion: it
-    /// has no resident service or listener-compatible credential. This durable
-    /// record, unlike link state, is what lets startup identify that cutover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bootstrapped_at_unix_ms: Option<u64>,
-    /// When this runner last confirmed that the machine runs no pre-inversion
-    /// executor installation: no pre-rename runner service left, and every
-    /// legacy home's executor generation proven released. Machines bootstrapped
-    /// before cairn/5002 lack it, which is how the runner's start pass knows to
-    /// retire what their cutover left running; a ceremony stamps it too.
+    // WHY: absent on machines bootstrapped before the executor inversion, which
+    // is how startup knows to retire what their cutover left running.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub legacy_retired_at_unix_ms: Option<u64>,
-    /// The reverse-tunnel port a runner used to open back to itself, before the
-    /// executor became the side that dials.
-    ///
-    /// Accepted and dropped rather than deleted. Both of these structs carry
-    /// `deny_unknown_fields`, and `load_fleet` turns a parse error into
-    /// `unwrap_or_default()` — so removing the key outright would give an
-    /// operator whose settings file still names it a runner with no enrolled
-    /// machines, no placement profiles and no drained set, silently. Keeping the
-    /// field lets the document parse; `skip_serializing` means the next
-    /// `set_fleet` write removes it for good.
-    ///
-    /// Deletable once load_fleet stops swallowing a parse failure into an empty
-    /// fleet (cairn://posts/209) — until then this sink is what stands between a
-    /// stale key and a runner that silently has no machines.
+    // WHY: still parsed because load_fleet turns a parse error into an empty
+    // fleet under deny_unknown_fields; skip_serializing drops it on next save.
     #[serde(default, rename = "tunnelPort", skip_serializing)]
     pub legacy_tunnel_port: Option<u16>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -910,12 +743,6 @@ fn validate_extra_ssh_args(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-/// Whether an operator-supplied label can serve as this machine's public
-/// address.
-///
-/// A remote executor may not claim the reserved local name: agents read that
-/// name as "the machine the runner is on", and a remote answering to it would
-/// send work that must be local somewhere else entirely.
 fn validate_public_executor_name(display_name: &str) -> Result<(), String> {
     let Some(name) = normalize_executor_name(display_name) else {
         return Err(format!(
@@ -1007,14 +834,8 @@ impl FleetConfig {
             .collect()
     }
 
-    /// How a machine is named in durable fleet state.
-    ///
-    /// The colocated executor has no enrollment to hang a key off, so it is
-    /// keyed by the name that addresses it; every other machine is keyed by its
-    /// stable identity, which a rename does not move. This is the same key
-    /// convention `executor_policies` uses, and drain must not invent a second
-    /// one: two spellings of "this machine" is how a drain comes to be held for
-    /// a machine nobody can clear it from.
+    // WHY: the one key convention executor_policies also uses; a second spelling
+    // of a machine strands a drain nobody can clear.
     pub fn drain_key(executor_id: &str) -> &str {
         if executor_id == COLOCATED_EXECUTOR_ID {
             LOCAL_EXECUTOR_NAME
@@ -1023,13 +844,10 @@ impl FleetConfig {
         }
     }
 
-    /// Whether this runner is holding a machine drained.
     pub fn is_machine_drained(&self, executor_id: &str) -> bool {
         !self.drains.records(executor_id).is_empty()
     }
 
-    /// Freeze the eligible owned records and the immutable enrollment identity
-    /// before remote teardown. Authentication is supplied by the caller.
     pub fn prepare_removal(
         &self,
         executor_id: &str,
@@ -1047,9 +865,6 @@ impl FleetConfig {
             .prepare_removal_records(executor_id, principal, &enrollment.device_id)
     }
 
-    /// The only own-operator removal exception also revokes enrollment. A
-    /// duplicate returns its immutable receipt before looking at or modifying a
-    /// possibly new enrollment that now occupies the same stable key.
     pub fn apply_removal(
         &mut self,
         application: RemovalApplication,
@@ -1091,8 +906,6 @@ impl FleetConfig {
         Ok(receipt)
     }
 
-    /// Remove non-drain facts only after exact drain cleanup has committed in
-    /// the same serialized mutation. Retained counters and receipts survive.
     pub fn forget_machine(&mut self, executor_id: &str) -> Result<(), String> {
         self.refuse_grouped_member_removal(executor_id)?;
         if self.is_machine_drained(executor_id) {
@@ -1105,9 +918,6 @@ impl FleetConfig {
         Ok(())
     }
 
-    /// Record a machine's extra weight roots, replacing its earlier ones; an
-    /// empty list removes them. Each must be an absolute path on one line.
-    /// Returns whether the stored state changed.
     pub fn set_weight_roots(
         &mut self,
         executor_id: &str,
@@ -1133,7 +943,6 @@ impl FleetConfig {
         })
     }
 
-    /// What extra weight roots this runner gives a machine.
     pub fn weight_roots_of(&self, executor_id: &str) -> Vec<String> {
         self.weight_roots
             .get(Self::drain_key(executor_id))
@@ -1141,7 +950,6 @@ impl FleetConfig {
             .unwrap_or_default()
     }
 
-    /// Every machine with extra weight roots, by executor identity.
     pub fn weight_root_executor_ids(&self) -> Vec<(String, Vec<String>)> {
         self.weight_roots
             .iter()
@@ -1149,7 +957,6 @@ impl FleetConfig {
             .collect()
     }
 
-    /// What this runner holds a machine to be for. Absent means general.
     pub fn machine_role(&self, executor_id: &str) -> MachineRole {
         self.machine_roles
             .get(Self::drain_key(executor_id))
@@ -1157,8 +964,6 @@ impl FleetConfig {
             .unwrap_or_default()
     }
 
-    /// Record a machine's role. General removes the entry, since absence is
-    /// general. Returns whether the stored state changed.
     pub fn set_machine_role(&mut self, executor_id: &str, role: MachineRole) -> bool {
         let key = Self::drain_key(executor_id).to_string();
         if role == MachineRole::General {
@@ -1168,13 +973,8 @@ impl FleetConfig {
         }
     }
 
-    /// Change a machine's role after enrolment: an operator's patch, the
-    /// Settings page, or a re-enrolment naming a role. Refuses a change to or
-    /// from `publishOnly`, which is fixed at enrolment: a publisher's account
-    /// holds the release secret, so making it `general` would run agent
-    /// batches where the secret can be read, and making an ordinary account a
-    /// publisher would offer it a secret it was never set up to hold. Returns
-    /// whether the stored state changed.
+    // WHY: publishOnly is fixed at enrolment because a publisher's account holds
+    // the release secret, which agent batches must never reach.
     pub fn change_machine_role(
         &mut self,
         executor_id: &str,
@@ -1189,8 +989,6 @@ impl FleetConfig {
         Ok(self.set_machine_role(executor_id, role))
     }
 
-    /// Take `roles` as this config's roles, keeping only those for machines it
-    /// declares, so a write that removes a machine also drops its role.
     pub fn carry_machine_roles(&mut self, roles: BTreeMap<String, MachineRole>) {
         let known = self.known_profile_executor_ids();
         let kept: BTreeMap<String, MachineRole> = roles
@@ -1200,7 +998,6 @@ impl FleetConfig {
         self.machine_roles = kept;
     }
 
-    /// Every machine with a role other than general, by executor identity.
     pub fn role_executor_ids(&self) -> Vec<(String, MachineRole)> {
         self.machine_roles
             .iter()
@@ -1208,7 +1005,6 @@ impl FleetConfig {
             .collect()
     }
 
-    /// What a publisher publishes. Absent means the default set.
     pub fn publish_kinds_of(&self, executor_id: &str) -> Vec<PublicationKind> {
         self.publish_kinds
             .get(Self::drain_key(executor_id))
@@ -1216,9 +1012,6 @@ impl FleetConfig {
             .unwrap_or_else(|| PublicationKind::PUBLISHER_DEFAULT.to_vec())
     }
 
-    /// Record a publisher's kinds, sorted and without repeats. Empty or the
-    /// default set removes the entry, since absence is the default. Returns
-    /// whether the stored state changed.
     pub fn set_publish_kinds(&mut self, executor_id: &str, kinds: &[PublicationKind]) -> bool {
         let key = Self::drain_key(executor_id).to_string();
         let kinds = normalized_publish_kinds(kinds);
@@ -1229,9 +1022,6 @@ impl FleetConfig {
         }
     }
 
-    /// Name a machine's kinds again after enrolment, as a re-enrolment does.
-    /// The kinds are fixed at enrolment like `publishOnly` itself, so naming
-    /// any set but the one held is refused; empty names the default set.
     pub fn change_publish_kinds(
         &mut self,
         executor_id: &str,
@@ -1247,9 +1037,6 @@ impl FleetConfig {
         Ok(false)
     }
 
-    /// Take `kinds` as this config's publication kinds, keeping only those of
-    /// machines this config holds `publishOnly`, so a write that removes a
-    /// publisher also drops its kinds.
     pub fn carry_publish_kinds(&mut self, kinds: BTreeMap<String, Vec<PublicationKind>>) {
         self.publish_kinds = kinds
             .into_iter()
@@ -1257,7 +1044,6 @@ impl FleetConfig {
             .collect();
     }
 
-    /// Every publisher with a set other than the default, by executor identity.
     pub fn publish_kind_executor_ids(&self) -> Vec<(String, Vec<PublicationKind>)> {
         self.publish_kinds
             .iter()
@@ -1265,13 +1051,6 @@ impl FleetConfig {
             .collect()
     }
 
-    /// Each publisher that shares its machine with another enrolment, as
-    /// `(publisher executor ID, host executor ID)`: the enrolment whose row
-    /// carries it, read from the recorded host identities. That is the
-    /// machine's ordinary enrolment, or, on a machine whose only enrolments
-    /// are publishers (enrolled before the ordinary one, or left after it was
-    /// removed), the publisher with the lowest executor ID, which keeps its
-    /// own row and has no entry. A publisher alone on its machine has none.
     pub fn publisher_hosts(&self) -> Vec<(String, String)> {
         let identities = &self.remote_host_identities;
         let is_publisher = |id: &str| self.machine_role(id) == MachineRole::PublishOnly;
@@ -1299,8 +1078,6 @@ impl FleetConfig {
             .collect()
     }
 
-    /// The executor identity a durable key names: the inverse of
-    /// [`Self::drain_key`].
     fn executor_id_for_key(key: &str) -> String {
         if key == LOCAL_EXECUTOR_NAME {
             COLOCATED_EXECUTOR_ID.to_string()
@@ -1309,7 +1086,6 @@ impl FleetConfig {
         }
     }
 
-    /// Every machine this runner is holding drained, by executor identity.
     pub fn drained_executor_ids(&self) -> Vec<String> {
         self.drains
             .records_by_key()
@@ -1340,21 +1116,6 @@ impl FleetConfig {
             })
     }
 
-    /// Replace a wait horizon that is a leftover rather than a policy, at the
-    /// one moment the config is read from disk.
-    ///
-    /// Healing on load rather than at each use, so that every consumer — the
-    /// scheduler, the settings API, the Fleet editor the operator is looking at
-    /// — sees one effective number. A value corrected only where it is spent
-    /// would leave the operator reading 20 in a form whose save button then
-    /// refuses it.
-    ///
-    /// Raising rather than refusing, because this is state that already exists
-    /// on disk: refusing would take the fleet down over a number nobody chose,
-    /// and honouring it would keep the fleet abandoning work in twenty seconds.
-    /// The log line is how the operator learns their file says something they
-    /// did not mean; [`Self::validate`] is what keeps a new one from being
-    /// written, and the file itself heals on the next fleet-settings save.
     pub fn healed(mut self) -> Self {
         self.adopt_legacy_desktop_automation();
         if self.capacity_wait_horizon_seconds < MIN_CAPACITY_WAIT_HORIZON_SECONDS {
@@ -1383,18 +1144,6 @@ impl FleetConfig {
         self
     }
 
-    /// Convert the retired `desktopAutomation` toggles into selections of
-    /// [`AXON_MACHINE_SERVICE`], returning one note per thing that did not carry
-    /// over exactly, or `None` when there was nothing to convert.
-    ///
-    /// A machine listed under `machines` whose effective `enabled` is true (its
-    /// own value, else the global one) is selected; an explicit `false` is not.
-    /// The global default never selects a machine that is not listed: it used to
-    /// mean "every machine that has the binary", and read literally it would put
-    /// a resident on every server in the fleet. An absolute `binary` becomes the
-    /// machine's override; a bare name was a PATH lookup and is dropped, so the
-    /// pack's managed artifact runs there instead. A selection the row already
-    /// holds is kept, which makes the conversion idempotent.
     pub fn adopt_legacy_desktop_automation(&mut self) -> Option<Vec<String>> {
         let legacy = self.legacy_desktop_automation.take()?;
         let key: MachineServiceKey = AXON_MACHINE_SERVICE
@@ -1447,12 +1196,10 @@ impl FleetConfig {
         Some(notes)
     }
 
-    /// The horizon a caller with no tighter answer of its own waits on.
     pub fn capacity_wait_horizon_ms(&self) -> u64 {
         self.capacity_wait_horizon_seconds.saturating_mul(1_000)
     }
 
-    /// Validate explicit membership without inferring identity from host names.
     pub fn validate_host_memory_groups(&self) -> Result<(), String> {
         let mut members = HashSet::new();
         for (key, group) in &self.host_memory_groups {
@@ -1487,7 +1234,6 @@ impl FleetConfig {
         Ok(())
     }
 
-    /// Membership must change explicitly before enrollment teardown.
     fn refuse_grouped_member_removal(&self, executor_id: &str) -> Result<(), String> {
         if let Some((key, _)) = self
             .host_memory_groups
@@ -1635,25 +1381,9 @@ fn default_capacity_wait_horizon_seconds() -> u64 {
     10 * 60
 }
 
-/// The shortest wait horizon that can be a policy rather than a leftover.
-///
-/// Below this the number stops describing patience and starts guaranteeing
-/// refusal: the fleet's own placement, provisioning, and admission round trip
-/// takes seconds on an idle machine, so a horizon under a minute cannot outlast
-/// even one ordinary unit of work finishing. Every caller that reaches this
-/// default is one with no tighter answer of its own — a terminal, a REPL, a dev
-/// instance — and none of them means "give up before anything could plausibly
-/// free".
-///
-/// It exists because a persisted twenty, carried across CAIRN-3268's rename
-/// from a field that meant something else, is indistinguishable afterwards from
-/// a number an operator typed. This floor is what tells them apart, and
-/// [`FleetConfig::validate`] is what stops a new one being written.
 pub const MIN_CAPACITY_WAIT_HORIZON_SECONDS: u64 = 60;
+// WHY: measured: cold Rust builds in managed cells routinely exceed ten minutes.
 fn default_timeout_seconds() -> u64 {
-    // Cold Rust builds in managed cells routinely cross ten minutes. Thirty
-    // minutes clears that ordinary floor while keeping setup, residency, and
-    // check infrastructure failures bounded and operator-configurable.
     30 * 60
 }
 
@@ -1980,9 +1710,6 @@ machineServices:
         assert_eq!(reparsed.machine_services, config.machine_services);
     }
 
-    /// A selection is keyed by the name a machine answers to, so the two
-    /// operations that change which names exist have to move it, for every
-    /// service at once.
     #[test]
     fn selections_follow_a_machine_through_rename_and_removal() {
         let other: MachineServiceKey = "imsg/watch".parse().unwrap();
@@ -2088,7 +1815,6 @@ machineServices:
         assert!(MachineServiceKey::new(&"a".repeat(64), "b").is_err());
     }
 
-    /// The operator's settings, byte for byte as they stood before the row.
     const OPERATOR_DESKTOP_AUTOMATION: &str = r#"
 desktopAutomation:
   enabled: true
@@ -2211,9 +1937,6 @@ desktopAutomation:
         config.validate().unwrap_err();
     }
 
-    /// Publishers fold into their machine's ordinary enrolment, and on a
-    /// machine with none into its first publisher, so one machine stays one
-    /// row however its enrolments arrived or left.
     #[test]
     fn publishers_fold_into_the_ordinary_enrolment_or_else_the_first_publisher() {
         let enrol = |config: &mut FleetConfig, id: &str, role: MachineRole| {

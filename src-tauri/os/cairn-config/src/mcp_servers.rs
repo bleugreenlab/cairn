@@ -1,12 +1,7 @@
-//! Editing authored MCP server settings without publishing or resolving credentials.
-
 use std::path::Path;
 
 use cairn_packs::server_config::McpServerConfig;
 
-/// Insert or replace one MCP server in the `mcpServers` mapping of a YAML
-/// settings file, leaving every other key untouched. Shared by the workspace
-/// and project writers; `header` is the file's leading comment line.
 pub fn upsert_mcp_server_in_file(
     path: &Path,
     header: &str,
@@ -37,8 +32,6 @@ pub fn upsert_mcp_server(
     Ok(())
 }
 
-/// Remove one MCP server from the `mcpServers` mapping of a YAML settings file.
-/// Drops the now-empty `mcpServers` block so the file stays clean.
 pub fn delete_mcp_server_from_file(path: &Path, header: &str, name: &str) -> Result<(), String> {
     if !path.exists() {
         return Ok(());
@@ -58,8 +51,6 @@ pub fn delete_mcp_server(root: &mut serde_yaml::Mapping, name: &str) {
     }
 }
 
-/// Parse a settings file into a YAML mapping, or an empty mapping if the file
-/// is absent or holds only `null`.
 fn load_settings_mapping(path: &Path) -> Result<serde_yaml::Mapping, String> {
     if !path.exists() {
         return Ok(serde_yaml::Mapping::new());
@@ -75,9 +66,7 @@ fn load_settings_mapping(path: &Path) -> Result<serde_yaml::Mapping, String> {
     }
 }
 
-/// Serialize a YAML mapping back to a settings file, re-adding the leading
-/// `header` comment (serde_yaml does not preserve comments, matching
-/// `save_settings` / `save_project_settings`).
+// WHY: serde_yaml drops comments, so the header is written back by hand.
 fn write_settings_mapping(
     path: &Path,
     header: &str,

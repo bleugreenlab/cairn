@@ -1,37 +1,25 @@
-//! Non-secret storage intent; no backend activation or credential resolution.
 use serde::{Deserialize, Deserializer, Serialize};
 use std::path::Path;
 use url::{Host, Url};
 pub const DEFAULT_LOCAL_CACHE_MAX_BYTES: u64 = 1 << 30;
 pub const MAX_LOCAL_CACHE_BYTES: u64 = 1 << 40;
 
-// Length bounds on a proposed backend's text fields ([`backend_from_json`]).
-// Far above any real S3 value, they keep a proposed backend's descriptor within
-// [`MAX_DESCRIPTOR_BYTES`]. Saved settings are not held to them, so a file that
-// loaded before still loads; an over-long in-force descriptor is approved in
-// its digest form instead.
 const MAX_ENDPOINT_BYTES: usize = 255;
 const MAX_REGION_BYTES: usize = 64;
 const MAX_BUCKET_BYTES: usize = 255;
 const MAX_PREFIX_BYTES: usize = 256;
 const MAX_PROJECT_BYTES: usize = 64;
 
-/// The longest a valid section's descriptor can be. Two of them and a
-/// sentence fit an operator act's 4096-byte summary.
 pub const MAX_DESCRIPTOR_BYTES: usize = 1800;
 const _: () = assert!(2 * MAX_DESCRIPTOR_BYTES + 200 < 4096);
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 pub struct StorageSettings {
     pub backend: StorageBackendSettings,
-    /// Continuous backup. Takes effect only with an S3 backend; absent means
-    /// [`BackupSettings::default`].
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup: Option<BackupSettings>,
 }
 
-/// `storage.backup`: what is backed up to the S3 backend, how often, and how
-/// many snapshots are kept.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupSettings {
@@ -39,15 +27,12 @@ pub struct BackupSettings {
     pub db: DbBackupSettings,
     pub jj: JjBackupSettings,
     pub retention: BackupRetention,
-    /// Free space the volume must keep beyond the compacted copy's estimate.
     pub min_free_bytes: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DbBackupSettings {
     pub interval: BackupInterval,
-    /// Always true: an uncompacted upload is not offered. The key stays so the
-    /// choice is explicit in the file.
     pub compact: bool,
 }
 
@@ -64,7 +49,6 @@ pub struct BackupRetention {
     pub minimum: u32,
 }
 
-/// A whole number of seconds, written as `<n><s|m|h|d>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub struct BackupInterval(pub u64);
 
@@ -137,7 +121,6 @@ impl Serialize for BackupInterval {
     }
 }
 
-/// A byte count written as an integer or `<n><B|KiB|MiB|GiB|TiB>`.
 fn parse_bytes(value: &serde_yaml::Value) -> Result<u64, String> {
     let invalid = || "invalid storage.backup.minFreeBytes".to_string();
     if let Some(bytes) = value.as_u64() {
@@ -298,8 +281,8 @@ fn cache_default() -> u64 {
     DEFAULT_LOCAL_CACHE_MAX_BYTES
 }
 
-// Suppress serde's unexpected-value and unknown-field diagnostics: these inputs
-// can contain mistakenly pasted secrets, including in mapping keys.
+// WHY: serde's diagnostics can echo mistakenly pasted secrets, even in mapping
+// keys, so errors name fixed fields only.
 fn safe_raw<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(
     d: D,
     field: &'static str,
@@ -437,11 +420,9 @@ impl StorageSettings {
         }
         self.backend.clone().normalize()
     }
-    /// The backup settings in force: the configured ones, or the defaults.
     pub fn backup(&self) -> BackupSettings {
         self.backup.clone().unwrap_or_default()
     }
-    /// Whether backups run: an S3 backend and `storage.backup.enabled`.
     pub fn backup_active(&self) -> bool {
         matches!(self.backend, StorageBackendSettings::S3 { .. }) && self.backup().enabled
     }
@@ -478,7 +459,8 @@ impl StorageBackendSettings {
             return Ok(());
         };
         let url = Url::parse(endpoint).map_err(|_| "invalid storage.backend.endpoint")?;
-        // Reject authored paths before URL dot-segment normalization hides them.
+        // WHY: Url::parse resolves dot-segments, so the authored path is checked
+        // in the raw text.
         let authority = endpoint
             .split_once("://")
             .map(|(_, rest)| rest)
@@ -498,8 +480,7 @@ impl StorageBackendSettings {
         {
             return Err("invalid storage.backend.endpoint".into());
         }
-        // Region and bucket grammars match what the SigV4 signer and S3Backend
-        // accept, so validated settings are always constructible.
+        // WHY: these grammars match what the SigV4 signer and S3Backend accept.
         if region.is_empty()
             || !region
                 .bytes()
@@ -541,7 +522,6 @@ impl StorageBackendSettings {
         Ok(())
     }
 }
-/// Missing storage is local; malformed storage is always an error.
 pub fn load_storage_settings(config_dir: &Path) -> Result<StorageSettings, String> {
     load_saved_storage(config_dir).settings
 }
@@ -560,14 +540,10 @@ fn sha256_hex(text: &[u8]) -> String {
     hex::encode(sha2::Sha256::digest(text))
 }
 
-/// The saved `storage:` as the floor and the write both see it: the parsed
-/// settings, and a digest of its exact value that tells two unreadable files
-/// (or two spellings of one setting) apart.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SavedStorage {
     pub settings: Result<StorageSettings, String>,
     digest: String,
-    /// The `storage` value, when the file itself parsed.
     raw: Option<Option<serde_yaml::Value>>,
 }
 
@@ -591,7 +567,6 @@ impl SavedStorage {
         }
     }
 
-    /// How the operator act names this state when it does not parse.
     fn unreadable(&self) -> String {
         format!("unreadable sha256={}", self.digest)
     }
@@ -605,7 +580,6 @@ fn storage_digest(raw: Option<&serde_yaml::Value>) -> String {
     sha256_hex(text.as_bytes())
 }
 
-/// [`load_storage_settings`] with the digest a compare-and-set checks.
 pub fn load_saved_storage(config_dir: &Path) -> SavedStorage {
     let content = match std::fs::read(crate::settings::get_settings_path(config_dir)) {
         Ok(content) => content,
@@ -624,9 +598,6 @@ pub fn load_saved_storage(config_dir: &Path) -> SavedStorage {
     }
 }
 
-/// A client's `storage.backend`, validated and normalized, with an error that
-/// names the field and never repeats the input. Its text fields are held to
-/// the proposal length bounds.
 pub fn backend_from_json(value: serde_json::Value) -> Result<StorageBackendSettings, String> {
     let backend: StorageBackendSettings = serde_json::from_value(value).map_err(|error| {
         safe_error_field(&error.to_string(), "invalid storage.backend schema").to_string()
@@ -661,17 +632,12 @@ pub fn backend_from_json(value: serde_json::Value) -> Result<StorageBackendSetti
     Ok(backend)
 }
 
-/// A client's `storage.backup`, validated, with an error that names the field
-/// and never repeats the input.
 pub fn backup_from_json(value: serde_json::Value) -> Result<BackupSettings, String> {
     serde_json::from_value(value).map_err(|error| {
         safe_error_field(&error.to_string(), "invalid storage.backup schema").to_string()
     })
 }
 
-/// One proposed edit of a `storage:` section as the operator floor sees it:
-/// whether it needs local user verification, and the descriptors of the
-/// in-force and proposed section the operator approves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageEdit {
     pub raises: bool,
@@ -679,8 +645,6 @@ pub struct StorageEdit {
     pub to: String,
 }
 
-/// `value` with every byte outside RFC 3986 unreserved written as `%XX`, so
-/// no value can contain a separator, an `=`, a `%` of its own, `;` or `->`.
 fn descriptor_value(value: &str) -> String {
     let mut encoded = String::with_capacity(value.len());
     for byte in value.bytes() {
@@ -693,18 +657,12 @@ fn descriptor_value(value: &str) -> String {
     encoded
 }
 
-/// `%00` stands for an absent optional value; an encoded real value never
-/// contains it, because a literal `%` is written `%25`.
+const ABSENT_DESCRIPTOR_VALUE: &str = "%00";
+
 fn descriptor_optional(value: Option<&str>) -> String {
-    value.map_or_else(|| "%00".to_string(), descriptor_value)
+    value.map_or_else(|| ABSENT_DESCRIPTOR_VALUE.to_string(), descriptor_value)
 }
 
-/// An in-force descriptor as the act carries it: itself when it fits
-/// [`MAX_DESCRIPTOR_BYTES`], otherwise its SHA-256 and length, which still
-/// binds it. Only `from` takes this form: the state already in force. `to`
-/// names what comes into force and is always verbatim; one too long for the
-/// act's summary is refused at encoding, and saving the over-long half first
-/// replaces it.
 fn bounded(descriptor: String) -> String {
     if descriptor.len() <= MAX_DESCRIPTOR_BYTES {
         descriptor
@@ -717,9 +675,6 @@ fn bounded(descriptor: String) -> String {
     }
 }
 
-/// The canonical text of a backend for the operator to approve: every field
-/// a backend edit is compared on, at the precision it is compared at, in a
-/// fixed order. `localCacheMaxBytes` is absent because it never raises.
 pub fn backend_descriptor(backend: &StorageBackendSettings) -> String {
     match backend {
         StorageBackendSettings::Local => "local".into(),
@@ -743,8 +698,6 @@ pub fn backend_descriptor(backend: &StorageBackendSettings) -> String {
     }
 }
 
-/// The canonical text of a backup section: exact seconds and bytes, never
-/// the `1d` or `20GiB` display forms.
 pub fn backup_descriptor(backup: &BackupSettings) -> String {
     let BackupRetention {
         hourly,
@@ -761,10 +714,6 @@ pub fn backup_descriptor(backup: &BackupSettings) -> String {
     )
 }
 
-/// The descriptor a save from an unreadable file approves: the section it
-/// writes, and what comes into force with it. When the write would make the
-/// file parse, the other half becomes live too, so it is named; otherwise the
-/// file stays unreadable.
 fn from_unreadable(current: &SavedStorage, section: &StorageSection, to: String) -> String {
     let result = current.raw.as_ref().and_then(|raw| {
         let mut root = serde_yaml::Mapping::new();
@@ -785,9 +734,6 @@ fn from_unreadable(current: &SavedStorage, section: &StorageSection, to: String)
     }
 }
 
-/// A backend edit raises on any change to where data is stored or which slot
-/// signs for it, and on an unreadable current file; a change to the local
-/// cache budget alone, or no change, does not.
 pub fn backend_edit(current: &SavedStorage, next: &StorageBackendSettings) -> StorageEdit {
     let to = backend_descriptor(next);
     match &current.settings {
@@ -807,10 +753,6 @@ pub fn backend_edit(current: &SavedStorage, next: &StorageBackendSettings) -> St
     }
 }
 
-/// A backup edit raises when it reduces recovery depth: turning backups off,
-/// lowering any retention count, lengthening an interval, raising the free
-/// space floor, or replacing an unreadable file. Every comparison is against
-/// the effective section, so an absent `backup:` compares as the defaults.
 pub fn backup_edit(current: &SavedStorage, next: &BackupSettings) -> StorageEdit {
     let to = backup_descriptor(next);
     let Ok(settings) = &current.settings else {
@@ -837,19 +779,14 @@ pub fn backup_edit(current: &SavedStorage, next: &BackupSettings) -> StorageEdit
     }
 }
 
-/// One section of `storage:` to write.
 #[derive(Debug, Clone)]
 pub enum StorageSection {
     Backend(StorageBackendSettings),
     Backup(BackupSettings),
 }
 
-/// The refusal when `storage:` changed after the edit was classified.
 pub const STORAGE_CHANGED: &str = "Storage settings changed; review and save again";
 
-/// Replace `section`'s key in `root`'s `storage`, leaving everything else as
-/// it is. A backup written where no backend is configured also writes the
-/// effective `backend: local`.
 fn apply_section(root: &mut serde_yaml::Mapping, section: &StorageSection) -> Result<(), String> {
     let (key, value) = match section.clone() {
         StorageSection::Backend(mut backend) => {
@@ -880,17 +817,11 @@ fn apply_section(root: &mut serde_yaml::Mapping, section: &StorageSection) -> Re
     Ok(())
 }
 
-/// Write one section of `storage:` only if the saved `storage` value is still
-/// exactly `expected`'s (by digest, so one unreadable file never stands for
-/// another), so the floor decision and the write see the same state. Only
-/// that section's key is replaced: the other half of `storage:` and every
-/// other key keep their text, even when they do not parse.
 pub fn update_storage_settings(
     config_dir: &Path,
     expected: &SavedStorage,
     section: StorageSection,
 ) -> Result<(), String> {
-    // Validate before touching the file, so invalid input leaves it as it is.
     apply_section(&mut serde_yaml::Mapping::new(), &section)?;
     let mut refused = None;
     let written = crate::settings::mutate_workspace_settings(
@@ -904,15 +835,14 @@ pub fn update_storage_settings(
             apply_section(root, &section)
         },
     );
-    // The settings writer's own errors can quote the file; storage refusals
-    // never repeat what the file holds.
+    // WHY: the settings writer's errors can quote the file; storage refusals
+    // never repeat what it holds.
     written.map_err(|error| match refused {
         Some(refusal) => refusal.to_string(),
         None if error == "failed to serialize storage settings" => error,
         None => "the settings file could not be read or written".to_string(),
     })
 }
-/// Persist only root storage; None restores omission and the effective local default.
 pub fn set_storage_settings(
     config_dir: &Path,
     settings: Option<&StorageSettings>,
@@ -1130,7 +1060,6 @@ mod tests {
         parse(value).unwrap().backend
     }
 
-    /// The saved state of a file whose `storage` is `value` (absent for `None`).
     fn saved(value: Option<Value>) -> SavedStorage {
         let mut root = serde_yaml::Mapping::new();
         if let Some(value) = value {
@@ -1277,13 +1206,10 @@ mod tests {
         ] {
             assert_eq!(backup_edit(&defaults, &next).raises, raises, "{label}");
         }
-        // The minimum is already at its floor of 2 in the defaults; lower it
-        // from a configured 3.
         let three = with_backup(json!({"retention": {"minimum": 3}}));
         assert!(backup_edit(&three, &base).raises, "minimum lowered from 3");
         let off = with_backup(json!({"enabled": false}));
         assert!(!backup_edit(&off, &base).raises, "enabling never raises");
-        // An absent `backup:` and the explicit defaults are the same state.
         let explicit = with_backup(serde_json::to_value(&base).unwrap());
         assert_eq!(backup_edit(&explicit, &base), backup_edit(&defaults, &base));
         assert!(backup_edit(&saved(Some(json!({"backend": {}}))), &base).raises);
@@ -1293,8 +1219,6 @@ mod tests {
         );
     }
 
-    /// The test grammar: `local`, or `s3` and seven `key=value` pairs in fixed
-    /// order, each value percent-decoded, `%00` for absent.
     fn parse_backend_descriptor(text: &str) -> Option<Vec<Option<String>>> {
         if text == "local" {
             return Some(Vec::new());
@@ -1314,7 +1238,7 @@ mod tests {
         for key in keys {
             let (name, value) = words.next()?.split_once('=')?;
             (name == key).then_some(())?;
-            if value == "%00" {
+            if value == ABSENT_DESCRIPTOR_VALUE {
                 values.push(None);
                 continue;
             }
@@ -1369,8 +1293,6 @@ mod tests {
                 }
             }
         }
-        // An empty prefix never validates, but its descriptor still differs
-        // from an absent one.
         let mut empty = configs[1].clone();
         if let StorageBackendSettings::S3 { prefix, .. } = &mut empty {
             *prefix = Some(String::new());
@@ -1416,7 +1338,6 @@ mod tests {
             ..BackupSettings::default()
         };
         assert!(backup_descriptor(&backup).len() <= MAX_DESCRIPTOR_BYTES);
-        // A proposal one byte past each bound is refused.
         for (field, bad) in [
             ("region", json!("r".repeat(MAX_REGION_BYTES + 1))),
             ("bucket", json!("b".repeat(MAX_BUCKET_BYTES + 1))),
@@ -1438,9 +1359,6 @@ mod tests {
         assert!(backend_from_json(value).is_err());
     }
 
-    /// Saved settings are not held to the proposal bounds: an installation
-    /// whose prefix was valid before still loads, and a change away from it
-    /// is approved against its digest form, which fits the act.
     #[test]
     fn an_existing_long_prefix_still_loads_and_its_change_is_approvable() {
         let mut long = s3();
@@ -1455,8 +1373,6 @@ mod tests {
         assert_eq!(edit.to, "local");
     }
 
-    /// `to` names what comes into force, so it is never a digest, even when
-    /// the other half a save brings into force is an over-long saved backend.
     #[test]
     fn the_proposed_side_is_always_verbatim() {
         let mut long = s3();
@@ -1474,8 +1390,6 @@ mod tests {
         assert!(!edit.to.starts_with("digest "));
     }
 
-    /// Two unreadable files are two states: each is named by its digest, and
-    /// a write expecting one refuses the other.
     #[test]
     fn unreadable_states_are_told_apart() {
         let temp = tempfile::tempdir().unwrap();
@@ -1502,9 +1416,6 @@ mod tests {
         assert!(load_storage_settings(dir).is_ok());
     }
 
-    /// A one-section save from an unreadable file names what comes into force
-    /// with it: the other half when the result parses, otherwise that the file
-    /// stays unreadable.
     #[test]
     fn a_save_from_an_unreadable_file_names_the_other_half_it_brings_into_force() {
         let mut broken_backup = s3();
@@ -1560,7 +1471,6 @@ mod tests {
         assert_eq!(saved.backend, backend);
         assert_eq!(saved.backup().min_free_bytes, 20 << 30);
 
-        // The file moved on since `current` was read.
         let before = std::fs::read(&path).unwrap();
         assert_eq!(
             update_storage_settings(
@@ -1573,7 +1483,6 @@ mod tests {
         );
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
-        // Invalid input leaves the file byte-identical and is never echoed.
         let mut invalid = backend.clone();
         if let StorageBackendSettings::S3 { credentials, .. } = &mut invalid {
             credentials.slot = "DO_NOT_ECHO".into();
@@ -1587,7 +1496,6 @@ mod tests {
         assert!(!error.contains("DO_NOT_ECHO"));
         assert_eq!(std::fs::read(&path).unwrap(), before);
 
-        // A backup save with no storage key writes the effective local backend.
         std::fs::write(&path, "foreign: keep\n").unwrap();
         let off = BackupSettings {
             enabled: false,
@@ -1599,7 +1507,6 @@ mod tests {
         assert_eq!(saved.backend, StorageBackendSettings::Local);
         assert!(!saved.backup().enabled);
 
-        // The unreadable other half is kept as written.
         std::fs::write(
             &path,
             "storage:\n  backend: {kind: unknown, DO_NOT_ECHO: 1}\n  backup: {enabled: true}\n",

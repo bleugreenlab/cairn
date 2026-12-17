@@ -1,39 +1,23 @@
-//! `servedApi:` in `settings.yaml`: Cairn's OpenAI-compatible API for outside
-//! clients on the local network. Clients name models by their real names
-//! (tenet 1336); there is no alias table here.
-//!
-//! The listener is off unless `bind` is set (or the orch's
-//! `--served-api-listen` flag names an address). Nothing here is tied to the
-//! desktop shell: a headless orch reads the same section.
-
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-/// How long a non-streamed request may wait for a local model to load before
-/// it is answered 503, when the section does not say.
 pub const DEFAULT_LOAD_WAIT_SECS: u64 = 1200;
 
-/// The port Settings → Grants → API clients offers for local-network access.
 pub const DEFAULT_LAN_PORT: u16 = 8090;
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServedApiSettings {
-    /// The socket address the listener binds, e.g. `0.0.0.0:80`. Absent means
-    /// the served API is off.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind: Option<String>,
-    /// Terminate TLS in process with this certificate. Absent serves plain HTTP.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tls: Option<ServedApiTls>,
-    /// The longest a request waits for a local model to load.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub load_wait_secs: Option<u64>,
 }
 
-/// A PEM certificate chain and its private key, as files on the orch's host.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServedApiTls {
@@ -62,8 +46,6 @@ impl ServedApiSettings {
     }
 }
 
-/// A bind address must be a literal socket address, so the operator sees
-/// exactly which interface faces the network.
 pub fn validate_bind(bind: &str) -> Result<SocketAddr, String> {
     bind.trim()
         .parse::<SocketAddr>()

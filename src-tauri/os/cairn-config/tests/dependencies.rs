@@ -1,4 +1,4 @@
-//! Configuration and its tests must build without storage or the application runtime.
+// WHY: shares cairn-models' cargo-metadata helper without depending on that crate.
 #[path = "../../cairn-models/tests/support/workspace_metadata.rs"]
 mod workspace_metadata;
 
@@ -54,8 +54,6 @@ fn configuration_and_test_graph_do_not_depend_on_storage_or_runtime() {
                 "{root} must not reach storage or runtime dependency {name}"
             );
             for dependency in nodes[id]["deps"].as_array().unwrap() {
-                // Include normal/build edges everywhere and dev edges at the
-                // root. Dependency crates' tests are not part of this build.
                 if dependency["dep_kinds"]
                     .as_array()
                     .unwrap()

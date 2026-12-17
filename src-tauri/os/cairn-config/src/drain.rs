@@ -1,5 +1,3 @@
-//! Runner-owned admission holds. Authentication belongs to callers; mutations
-//! require already verified principals and run inside settings::mutate_fleet.
 use std::collections::BTreeMap;
 
 use cairn_common::identity::{PrincipalPosition, PrincipalRef};
@@ -12,13 +10,7 @@ pub const LEGACY_DRAIN_REASON: &str = "imposed before ownership was recorded";
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AdmissionEffect {
-    /// Every new admission is refused, residency-pinned batches and terminals
-    /// included. Operator, thread, legacy and removal-fence holds have this effect.
     RefuseAllNewAdmission,
-    /// Only work that would create a new environment on the machine is refused:
-    /// a batch or terminal of a job already resident there is admitted and runs
-    /// on the outgoing build. The self-update drain has this effect, and alone it
-    /// never sets the executor's own `DrainModeRequest` refusal.
     RefuseNewEnvironments,
 }
 
@@ -44,8 +36,6 @@ impl RuntimeDrainContext {
         nonempty(&self.operation_id, "runtime operation")?;
         nonempty(&self.turn_id, "runtime turn")?;
         nonempty(&self.runner_boot_id, "runner boot")?;
-        // The self-update drain has exactly one effect; a record claiming another
-        // would change what resident work may do and fails closed instead.
         if self.kind == RuntimeDrainKind::SelfUpdate
             && self.admission_effect != AdmissionEffect::RefuseNewEnvironments
         {
@@ -69,7 +59,7 @@ impl DrainOwner {
         match self {
             Self::Operator => "operator".into(),
             Self::Thread { thread_id } => format!("thread:{thread_id}"),
-            // A JSON tuple avoids collisions between punctuation in identifiers.
+            // WHY: a JSON tuple keeps punctuation inside identifiers from colliding.
             Self::Runtime { context } => format!(
                 "runtime:{}",
                 serde_json::to_string(context).expect("context serializes")
@@ -97,8 +87,6 @@ pub enum DrainProvenance {
     LegacyUnknown,
 }
 
-// Records decode at the durable boundary; callers cannot construct them through
-// struct literals and insert them through an untyped mutation API.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[non_exhaustive]
@@ -113,8 +101,6 @@ pub struct DrainRecord {
 }
 
 impl DrainRecord {
-    /// What this record refuses. Only a runtime record names its own effect;
-    /// every other owner refuses all new admission.
     pub fn admission_effect(&self) -> AdmissionEffect {
         match &self.owner {
             DrainOwner::Runtime { context } => context.admission_effect.clone(),
@@ -191,7 +177,7 @@ pub struct FrozenRemoval {
 pub struct RemovalApplication {
     pub install_id: String,
     pub operation_id: String,
-    /// Reference to credential verification evidence, never credential material.
+    // WHY: a reference to verification evidence, never credential material.
     pub provenance: String,
     pub frozen: FrozenRemoval,
 }
@@ -211,8 +197,6 @@ pub struct RemovalReceipt {
     pub after_revision: u64,
 }
 
-/// Frozen, checked authorization supplied by the registered request consumer.
-/// Config does not accept or claim requests; this binds their decisive evidence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct LiftApplication {
@@ -245,11 +229,7 @@ pub struct LiftReceipt {
     pub before_revision: u64,
     pub after_revision: u64,
     pub outcome: LiftOutcome,
-    /// Owner keys and generations still standing when this application
-    /// committed (`owner@generation`), frozen so the report never depends on
-    /// later live state.
     pub remaining_owners: Vec<String>,
-    /// Deterministic report evidence, independent of later live state.
     pub report_body: String,
 }
 
@@ -269,8 +249,6 @@ struct DrainStateWire {
     removal_receipts: BTreeMap<String, RemovalReceipt>,
 }
 
-/// Maps and receipts are immutable to callers. Replacements go through exact
-/// typed operations, preserving retained counters even after enrollment removal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "DrainStateWire", into = "DrainStateWire")]
 pub struct DrainState {
@@ -449,7 +427,6 @@ impl DrainState {
         Ok(())
     }
 
-    /// Migration-only, reachable solely from the durable settings decoder.
     pub(crate) fn import_legacy(keys: Vec<String>) -> Result<Self, String> {
         let mut state = Self::default();
         for key in keys {
@@ -541,7 +518,6 @@ impl DrainState {
                         .into(),
                 );
             }
-            // The observation time of a retry is not a semantic replacement.
             if record.reason == reason
                 && record.refs == refs
                 && record.imposed_by() == Some(principal)
@@ -679,10 +655,6 @@ impl DrainState {
         self.clear_keys(executor_id, &[DrainOwner::Legacy.key()])
     }
 
-    /// The operator lifting the record they imposed themselves, at the exact
-    /// generation they were shown. Another principal's operator record still
-    /// needs an accepted `lift_drain`, as `impose` refuses to take it over. The
-    /// revision advance makes any in-flight accepted lift settle stale.
     pub fn clear_own_operator(
         &mut self,
         executor_id: &str,
@@ -1318,7 +1290,6 @@ mod tests {
     }
 }
 
-/// Drain references are durable issue identities, not relative addresses or pages.
 pub fn validate_drain_refs(refs: &[String]) -> Result<(), String> {
     for reference in refs {
         let Some(cairn_uri::CairnResource::Issue { project, number }) =

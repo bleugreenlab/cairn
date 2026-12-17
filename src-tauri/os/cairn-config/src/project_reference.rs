@@ -1,7 +1,5 @@
-//! Project reference declarations; repository resolution belongs to the host.
 use serde::{Deserialize, Serialize};
 
-/// External project reference (git repo or local directory).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectReference {

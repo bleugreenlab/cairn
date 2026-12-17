@@ -1,17 +1,9 @@
-//! The tier x provider grid Cairn shipped before pools and the ladder.
-//!
-//! A workspace that never edited a cell still resolved against these tables,
-//! so the one-time conversion to `models` has to read them to see the grid the
-//! workspace actually had: the effective grid is these defaults with the
-//! user's file laid over them. They are frozen input to that conversion, not
-//! configuration anyone edits, and they stay exactly as shipped so a
-//! conversion run later converts the same grid one run earlier would have.
-
 use std::collections::HashMap;
 
 use crate::models::{Model, Preset, PresetOptionValue};
 
-/// The tiers a workspace had when its file named none.
+// WHY: frozen input to the one-time conversion to `models`; these stay exactly
+// as shipped so a later conversion reads the grid an earlier one would have.
 pub const LEGACY_TIERS: &[&str] = &["sm", "md", "lg"];
 
 fn reasoning_options(effort: Option<&str>) -> HashMap<String, PresetOptionValue> {
@@ -39,11 +31,6 @@ fn tiers(cells: [(&str, Preset); 3]) -> HashMap<String, Preset> {
         .collect()
 }
 
-/// Claude's cells.
-///
-/// `legacy_thinking_enabled` is the deprecated workspace `maxThinkingTokens`:
-/// when it is set (the historical default), Sonnet and Opus default to `high`
-/// effort; otherwise effort is left to the CLI.
 pub fn default_claude_presets(legacy_thinking_enabled: Option<i32>) -> HashMap<String, Preset> {
     let effort = legacy_thinking_enabled.map(|_| "high");
     tiers([
@@ -72,16 +59,8 @@ fn default_openrouter_presets() -> HashMap<String, Preset> {
     ])
 }
 
-/// OpenCode Go's cells.
-///
-/// Go prices models against one shared dollar budget, so the tiers were chosen
-/// by what each costs against it as much as by capability: `sm` the cheap model
-/// with effectively unlimited headroom, `md` the workhorse on the larger monthly
-/// allowance, `lg` the strongest model with the smallest allowance. Efforts are
-/// each model's own vocabulary; Go's models do not share one. The DeepSeek
-/// models are absent because they are served only from China-hosted
-/// infrastructure behind a per-workspace opt-in, so a default pointing at one
-/// fails for anyone who has not opted in.
+// WHY: no DeepSeek cell: those models are China-hosted behind a per-workspace
+// opt-in, so a default naming one fails for everyone else.
 fn default_opencode_presets() -> HashMap<String, Preset> {
     tiers([
         ("sm", cell("mimo-v2.5", None)),
@@ -90,7 +69,6 @@ fn default_opencode_presets() -> HashMap<String, Preset> {
     ])
 }
 
-/// Every shipped provider's cells, keyed by provider then tier.
 pub fn default_grid(max_thinking: Option<i32>) -> HashMap<String, HashMap<String, Preset>> {
     HashMap::from([
         ("claude".to_string(), default_claude_presets(max_thinking)),
@@ -103,8 +81,6 @@ pub fn default_grid(max_thinking: Option<i32>) -> HashMap<String, HashMap<String
     ])
 }
 
-/// One backend as the default of every named tier: what a legacy global
-/// `activeBackend` meant, and so how such a config is read.
 pub fn tier_defaults_from_single_backend(
     backend: &str,
     tiers: &[String],

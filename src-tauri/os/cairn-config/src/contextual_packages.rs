@@ -25,16 +25,10 @@ pub struct ContextualPackagesConfig {
     enabled: Vec<ContextualPackageRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub disabled: Vec<ContextualPackageRef>,
-    /// Which installed pack supplied each item, read from the workspace install
-    /// locks. Never persisted — it is workspace state, not project config — so
-    /// it is excluded from serialization and from equality.
     #[serde(skip)]
     owning_packs: BTreeMap<ContextualPackageRef, String>,
 }
 
-/// Equality is over the PERSISTED project config only. `owning_packs` is
-/// workspace state loaded alongside it, so two configs that say the same thing
-/// about a project are equal regardless of which packs happen to be installed.
 impl PartialEq for ContextualPackagesConfig {
     fn eq(&self, other: &Self) -> bool {
         self.bundles == other.bundles
@@ -45,11 +39,6 @@ impl PartialEq for ContextualPackagesConfig {
 
 impl Eq for ContextualPackagesConfig {}
 
-/// Which installed pack supplied each contextual item, keyed by kind and id.
-///
-/// Built from the install locks rather than from frontmatter, because a pack id
-/// is a fact about where an item came from, not something the item declares
-/// about itself.
 pub fn pack_ownership_index(
     config_dir: &std::path::Path,
 ) -> BTreeMap<ContextualPackageRef, String> {
@@ -60,8 +49,6 @@ pub fn pack_ownership_index(
                 super::pack::PackItemKind::Agent => ContextualPackageKind::Agent,
                 super::pack::PackItemKind::Recipe => ContextualPackageKind::Recipe,
                 super::pack::PackItemKind::Skill => ContextualPackageKind::Skill,
-                // Response templates, workflows, and MCP servers are not part of
-                // the contextual-selection vocabulary.
                 _ => continue,
             };
             index.insert(
@@ -118,13 +105,6 @@ pub fn load_contextual_packages(
         .map(super::project_settings::load_project_settings_read_only)
         .and_then(|settings| settings.contextual_packages)
         .unwrap_or_default();
-    // Scoped to the PERSONAL workspace's install locks. A team workspace twin
-    // (`<config_dir>/teams/<team>/workspace`) syncs its own packs and writes its
-    // own locks, which this does not read — so an item served from a team
-    // workspace is selectable by the bundle tags it declares in frontmatter, but
-    // not by the id of the pack that installed it there. Resolving that properly
-    // means threading the applicable config dir through every selection call
-    // site, which is a wider change than making pack ids resolve at all.
     config.owning_packs = pack_ownership_index(&cairn_common::paths::cairn_home());
     config
 }
@@ -141,14 +121,6 @@ impl ContextualPackagesConfig {
         Ok(())
     }
 
-    /// The bundle names an item can be selected by: what it declares in its own
-    /// frontmatter, plus the id of the pack that installed it.
-    ///
-    /// The pack id is an ADDITIONAL way to reach an already-tagged item, never a
-    /// new gate. An item declaring no bundles is universal — that is its own
-    /// statement that it applies everywhere — and installing it from a pack does
-    /// not change what the item says about itself. Adding the pack id there
-    /// would silently re-gate every untagged item in a workspace.
     fn effective_bundles(
         &self,
         package_ref: &ContextualPackageRef,
@@ -199,10 +171,6 @@ impl ContextualPackagesConfig {
         }
     }
 
-    /// Configured bundle names that match neither an installed pack id nor any
-    /// bundle tag `declared_tags` carries. Surfaced on the catalog resource as a
-    /// warning; a spawn is never failed over one, because a name may legitimately
-    /// be waiting on a pack the user has not installed yet.
     pub fn unresolved_bundles(&self, declared_tags: &BTreeSet<String>) -> Vec<String> {
         let Some(consumed) = &self.bundles else {
             return Vec::new();
@@ -215,8 +183,6 @@ impl ContextualPackagesConfig {
             .collect()
     }
 
-    /// Record which pack installed each item, so pack ids resolve as bundle
-    /// names. Loaded automatically by [`load_contextual_packages`].
     pub fn with_owning_packs(
         mut self,
         owning_packs: BTreeMap<ContextualPackageRef, String>,
@@ -276,21 +242,18 @@ mod tests {
         let owning = BTreeMap::from([(reference(kind, "inspect"), "matlab".to_string())]);
         let mut policy = ContextualPackagesConfig::default().with_owning_packs(owning);
 
-        // The project consumes the PACK, and never heard of the skill's own tag.
         policy.bundles = Some(vec!["matlab".into()]);
         assert_eq!(
             policy.selection(kind, "inspect", &["science".into()]),
             ContextualPackageSelection::SelectedBundle("matlab".into())
         );
 
-        // The item's declared tag still works on its own.
         policy.bundles = Some(vec!["science".into()]);
         assert_eq!(
             policy.selection(kind, "inspect", &["science".into()]),
             ContextualPackageSelection::SelectedBundle("science".into())
         );
 
-        // A pack the project does not consume still excludes the item.
         policy.bundles = Some(vec!["coding".into()]);
         assert_eq!(
             policy.selection(kind, "inspect", &["science".into()]),
@@ -300,8 +263,6 @@ mod tests {
 
     #[test]
     fn an_untagged_item_stays_universal_even_when_a_pack_installed_it() {
-        // Installing an item from a pack must not silently re-gate it: declaring
-        // no bundles is the item's own statement that it applies everywhere.
         let kind = ContextualPackageKind::Agent;
         let owning = BTreeMap::from([(reference(kind, "helper"), "acme".to_string())]);
         let mut policy = ContextualPackagesConfig::default().with_owning_packs(owning);
@@ -329,7 +290,6 @@ mod tests {
             vec!["typo-bundle".to_string()]
         );
 
-        // A project that consumes everything reports nothing.
         assert!(ContextualPackagesConfig::default()
             .unresolved_bundles(&declared)
             .is_empty());

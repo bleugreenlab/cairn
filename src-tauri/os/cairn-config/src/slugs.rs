@@ -1,10 +1,6 @@
 use std::collections::HashSet;
 
-/// ASCII-only slugify for cairn:// URI segments.
-///
-/// Mirrors `slugifyResourceSegment` in `packages/ui/src/uri.ts` exactly so that
-/// URIs emitted by the backend and the browser are byte-identical for any
-/// given input.
+// WHY: mirrors `slugifyResourceSegment` in packages/ui/src/uri.ts byte for byte.
 pub fn slugify_resource_segment(value: &str) -> String {
     value
         .to_lowercase()
@@ -17,24 +13,7 @@ pub fn slugify_resource_segment(value: &str) -> String {
         .join("-")
 }
 
-/// Derive a unique URI-safe slug for a delegated task.
-///
-/// This is the **single source of truth** for delegated task slugs. The
-/// backend computes the slug once at materialization time and stores it in
-/// `jobs.node_name`; the frontend reads that stored value rather than
-/// recomputing.
-///
-/// Algorithm:
-/// 1. Slugify the description (ASCII-only, URI-safe) and split on `-` into words.
-/// 2. Start with the first `min(2, N)` words joined by `-`.
-/// 3. While the candidate collides with the reserved set, append the next
-///    word until either it is unique or words are exhausted.
-/// 4. If still colliding, append `-2`, `-3`, … to the full word join.
-/// 5. Empty / non-alphanumeric descriptions fall back to `task` with the same
-///    numeric suffix disambiguation.
-///
-/// The reserved set must be prepopulated with the already-assigned slugs
-/// (normalized through `slugify_resource_segment`) for sibling task jobs.
+// WHY: `reserved` must already be normalized through slugify_resource_segment.
 pub fn derive_unique_task_slug(description: &str, reserved: &HashSet<String>) -> String {
     let slugged = slugify_resource_segment(description);
     let words: Vec<&str> = slugged.split('-').filter(|s| !s.is_empty()).collect();
@@ -74,9 +53,7 @@ mod tests {
     #[test]
     fn slugify_resource_segment_matches_frontend_rules() {
         assert_eq!(slugify_resource_segment("Survey Search"), "survey-search");
-        // Non-ASCII is stripped, mirroring JS `/[^a-z0-9]+/g`.
         assert_eq!(slugify_resource_segment("Caf\u{00e9}"), "caf");
-        // Collapses runs of non-alphanumerics and trims ends.
         assert_eq!(
             slugify_resource_segment("  Fix bug: off-by-one!  "),
             "fix-bug-off-by-one"

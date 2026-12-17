@@ -1,22 +1,3 @@
-//! Comment-preserving, diff-scoped merge of serialized settings back into an
-//! on-disk YAML document.
-//!
-//! Serializing a settings struct with `serde_yaml::to_string` and overwriting
-//! the file is lossy: it deletes every comment and every top-level key the
-//! schema does not model. [`merge_into_yaml`] instead rewrites only the subtrees
-//! whose *semantic value* changed, leaving untouched bytes — comments,
-//! formatting, and unknown user keys — exactly as they were on disk.
-//!
-//! The engine is the same in-process tree-sitter grammar the `symbols/` modules
-//! use ([`SupportLang::Yaml`]); no new dependency. tree-sitter yields byte spans,
-//! `serde_yaml` yields comparable values, and the merge marries the two: values
-//! are compared with `serde_yaml`, spans are cut with tree-sitter.
-//!
-//! Correctness always wins over comment preservation: anything the merge cannot
-//! reason about safely (parse error, non-mapping root, multiple documents,
-//! anchors/aliases) returns `Err`, and the caller's transactional save fails
-//! closed rather than rewriting the file lossily.
-
 use std::collections::HashSet;
 use std::ops::Range;
 
@@ -25,25 +6,11 @@ use serde_yaml::{Mapping, Value};
 
 use cairn_symbols::symbols::engine::{self, SymbolNode};
 
-/// One byte-range replacement in the original source. An insert has an empty
-/// range (`start == end`); a delete has empty `text`.
 struct Edit {
     range: Range<usize>,
     text: String,
 }
 
-/// Merge `target` (the freshly serialized settings mapping) into `original` (the
-/// on-disk YAML text), rewriting only the subtrees whose semantic value changed.
-///
-/// `managed_top_level_keys` are the keys the schema owns: a top-level key present
-/// on disk but absent from `target` is deleted only when it is managed, so
-/// unknown user keys survive. Below the top level the target mapping is
-/// authoritative (an absent key is deleted).
-///
-/// Returns `Err` when the document is something the merge refuses to reason about
-/// (the caller's save fails closed). Returns the original bytes unchanged when
-/// nothing semantically differs, so a no-op save produces a byte-identical file
-/// and stages no git change.
 pub fn merge_into_yaml(
     original: &str,
     target: &Mapping,
@@ -53,10 +20,7 @@ pub fn merge_into_yaml(
         serde_yaml::from_str(original).map_err(|e| format!("parse original yaml: {e}"))?;
     let orig_map = match &orig_value {
         Value::Mapping(m) => m,
-        // Comment-only or empty document (what `create_default_project_config`
-        // generates) parses as null: there is nothing to diff or delete, so
-        // every target key is appended after the existing bytes, preserving the
-        // comment template verbatim.
+        // WHY: the generated default config is comment-only and parses as null.
         Value::Null => return append_all_pairs(original, target),
         _ => return Err("original yaml root is not a mapping".to_string()),
     };
@@ -64,8 +28,6 @@ pub fn merge_into_yaml(
     let ast = engine::parse(original, SupportLang::Yaml);
     let root = ast.root();
 
-    // Anchors/aliases make span-scoped edits unsafe (a change to one subtree can
-    // affect an aliased one). Bail wholesale — configs never use them.
     if root.dfs().any(|n| {
         let kind = n.kind();
         let kind = kind.as_ref();
@@ -82,7 +44,6 @@ pub fn merge_into_yaml(
         return Err(format!("expected exactly 1 document, found {}", docs.len()));
     }
 
-    // Pre-order search finds the outermost mapping first.
     let mapping_node = docs[0]
         .dfs()
         .find(|n| n.kind().as_ref() == "block_mapping")
@@ -105,9 +66,6 @@ pub fn merge_into_yaml(
     apply_edits(original, edits)
 }
 
-/// Diff one mapping level. `node` is the tree-sitter `block_mapping`; `orig` and
-/// `target` are the corresponding `serde_yaml` mappings (values for comparison).
-/// `is_top` selects the top-level deletion policy (managed-keys-only).
 fn merge_level(
     src: &str,
     node: &SymbolNode,
@@ -122,8 +80,6 @@ fn merge_level(
         return Err("empty block mapping".to_string());
     }
 
-    // The child indent is the column shared by this level's pairs; used when
-    // appending new keys.
     let first_start = pairs[0].2.range().start;
     let child_col = first_start - line_start(src, first_start);
 
@@ -139,8 +95,6 @@ fn merge_level(
 
         match target.get(key.as_str()) {
             None => {
-                // Key on disk, absent from target. Top level: delete only managed
-                // keys (unknown user keys are preserved). Nested: authoritative.
                 let deletable = if is_top {
                     managed.contains(&key.as_str())
                 } else {
@@ -157,12 +111,8 @@ fn merge_level(
             Some(tv) => {
                 let ov = orig.get(key.as_str());
                 if ov == Some(tv) {
-                    // Semantically identical: leave the original bytes untouched.
-                    // This is what preserves comments and formatting.
                     continue;
                 }
-                // Both sides mappings (target non-empty) → recurse so edits stay
-                // scoped to the changed sub-subtree and sibling comments survive.
                 if let (Some(Value::Mapping(om)), Value::Mapping(tm)) = (ov, tv) {
                     if !tm.is_empty() {
                         if let Some(child) = value_node.as_ref().and_then(child_block_mapping) {
@@ -171,7 +121,6 @@ fn merge_level(
                         }
                     }
                 }
-                // Scalar / sequence / type change: replace the whole pair span.
                 let rendered = render_pair(key, tv)?;
                 edits.push(Edit {
                     range: pstart..pend,
@@ -181,8 +130,6 @@ fn merge_level(
         }
     }
 
-    // Keys in target but not on disk: append rendered blocks at the end of this
-    // mapping, on their own lines at the child indent.
     let mut append_text = String::new();
     for (k, v) in target {
         let key = k
@@ -208,8 +155,6 @@ fn merge_level(
     Ok(())
 }
 
-/// Append every target pair at column 0 after a document with no mapping to
-/// merge into. The original bytes (the comment template) survive verbatim.
 fn append_all_pairs(original: &str, target: &Mapping) -> Result<String, String> {
     let mut rendered = String::new();
     for (k, v) in target {
@@ -229,8 +174,6 @@ fn append_all_pairs(original: &str, target: &Mapping) -> Result<String, String> 
     Ok(out)
 }
 
-/// The `block_mapping_pair` children of a mapping node as
-/// `(logical key, value node, pair node)`.
 fn mapping_pairs<'r>(
     mapping: &SymbolNode<'r>,
 ) -> Vec<(String, Option<SymbolNode<'r>>, SymbolNode<'r>)> {
@@ -247,7 +190,6 @@ fn mapping_pairs<'r>(
     out
 }
 
-/// The logical string of a key node, unwrapping quotes via `serde_yaml`.
 fn logical_key(key_node: &SymbolNode) -> String {
     let raw = key_node.text();
     let raw = raw.trim();
@@ -257,9 +199,6 @@ fn logical_key(key_node: &SymbolNode) -> String {
         .unwrap_or_else(|| raw.to_string())
 }
 
-/// The `block_mapping` inside a pair's value node, if the value is a mapping.
-/// Returns `None` for scalars, sequences, and flow mappings (which are replaced
-/// wholesale rather than recursed into).
 fn child_block_mapping<'r>(value_node: &SymbolNode<'r>) -> Option<SymbolNode<'r>> {
     if value_node.kind().as_ref() == "block_mapping" {
         return Some(value_node.clone());
@@ -269,33 +208,25 @@ fn child_block_mapping<'r>(value_node: &SymbolNode<'r>) -> Option<SymbolNode<'r>
         .find(|n| n.kind().as_ref() == "block_mapping")
 }
 
-/// Render a single-entry mapping `{key: value}` to YAML text (with its trailing
-/// newline), the snippet spliced in for a replaced or appended pair.
 fn render_pair(key: &str, value: &Value) -> Result<String, String> {
     let mut m = Mapping::new();
     m.insert(Value::String(key.to_string()), value.clone());
     serde_yaml::to_string(&Value::Mapping(m)).map_err(|e| format!("render {key}: {e}"))
 }
 
-/// The deletion span for a pair: from the start of its first line through the
-/// newline ending its last line, plus contiguous immediately-preceding
-/// same-indent comment lines (nested pairs only — a top-level comment such as the
-/// file header is document structure, not an entry annotation).
 fn deletion_span(src: &str, pstart: usize, pend: usize, col: usize) -> (usize, usize) {
     let mut ds = line_start(src, pstart);
     let mut de = match src[pend..].find('\n') {
         Some(i) => pend + i + 1,
         None => src.len(),
     };
-    // tree-sitter attaches a same-indent comment that follows a pair to that
-    // pair's value node, so `pend` can reach past a comment line that visually
-    // annotates the *next* entry. Trim trailing same-indent comment lines back
-    // out of the deletion so they stay with the entry they describe.
+    // WHY: tree-sitter attaches a trailing same-indent comment to the previous
+    // pair's value; trim it back so it stays with the entry it annotates.
     while de > ds {
-        let content_end = de - 1; // the trailing newline
+        let content_end = de - 1;
         let ls = line_start(src, content_end);
         if ls <= pstart {
-            break; // never trim into the pair's own first line
+            break;
         }
         let line = &src[ls..content_end];
         let indent = line.len() - line.trim_start().len();
@@ -321,9 +252,6 @@ fn deletion_span(src: &str, pstart: usize, pend: usize, col: usize) -> (usize, u
     (ds, de)
 }
 
-/// Re-indent a rendered snippet whose first line replaces a pair in place: the
-/// first line keeps its position (the leading indent already precedes the pair
-/// on disk), continuation lines are shifted to `indent`.
 fn reindent(rendered: &str, indent: usize) -> String {
     let pad = " ".repeat(indent);
     rendered
@@ -341,8 +269,6 @@ fn reindent(rendered: &str, indent: usize) -> String {
         .join("\n")
 }
 
-/// Indent every non-empty line of a rendered snippet by `indent`, for a freshly
-/// appended block that occupies its own lines.
 fn indent_block(rendered: &str, indent: usize) -> String {
     let pad = " ".repeat(indent);
     rendered
@@ -359,12 +285,10 @@ fn indent_block(rendered: &str, indent: usize) -> String {
         .join("\n")
 }
 
-/// The byte offset of the start of the line containing `byte`.
 fn line_start(src: &str, byte: usize) -> usize {
     src[..byte].rfind('\n').map(|i| i + 1).unwrap_or(0)
 }
 
-/// Splice ordered, non-overlapping edits into `src`.
 fn apply_edits(src: &str, mut edits: Vec<Edit>) -> Result<String, String> {
     edits.sort_by_key(|e| e.range.start);
     let mut last_end = 0usize;
@@ -422,7 +346,6 @@ mod tests {
     #[test]
     fn noop_save_is_byte_identical() {
         let original = "# Cairn Project Configuration\nchecks:\n  # frontend check\n  frontend:\n    command: vitest related {changedFiles}\n    when: review\n  typecheck:\n    command: tsc --noEmit\nsetupCommands:\n- npm install\n";
-        // Target equals the on-disk semantics.
         let target = map_of(
             "checks:\n  frontend:\n    command: vitest related {changedFiles}\n    when: review\n  typecheck:\n    command: tsc --noEmit\nsetupCommands:\n- npm install\n",
         );
@@ -440,7 +363,6 @@ mod tests {
         assert!(out.contains("# frontend runs vitest"), "out:\n{out}");
         assert!(out.contains("# typecheck runs tsc"), "out:\n{out}");
         assert!(out.contains("# Cairn Project Configuration"), "out:\n{out}");
-        // Result is still valid and semantically correct.
         let reparsed = map_of(&out);
         assert_eq!(reparsed, target);
     }
@@ -470,7 +392,6 @@ mod tests {
     fn clears_top_level_key_when_absent() {
         let original =
             "# header\nsetupCommands:\n- npm install\nchecks:\n  frontend:\n    command: vitest\n";
-        // Target drops `checks` entirely (empty checks → None → key absent).
         let target = map_of("setupCommands:\n- npm install\n");
         let out = merge_into_yaml(original, &target, managed()).unwrap();
         assert!(out.contains("# header"), "out:\n{out}");

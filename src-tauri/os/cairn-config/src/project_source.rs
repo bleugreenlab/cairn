@@ -1,25 +1,15 @@
-//! The one place a project's `.cairn/` is named and its bytes fetched.
-//!
-//! Other production modules use these helpers rather than naming project paths.
-//! Live reads preserve uncommitted checkout edits; immutable reads use the
-//! caller's object store, which need not be the checkout's Git database.
-
 use std::path::{Path, PathBuf};
 
 use crate::library::{self, ProjectLayer};
 
 pub const PROJECT_DIR: &str = ".cairn";
 pub const CONFIG_REL_PATH: &str = ".cairn/config.yaml";
-/// A project's own list of paths search leaves out, in gitignore syntax. It is
-/// read from the indexed commit, so it is reviewed like any other change.
 pub const SEARCHIGNORE_REL_PATH: &str = ".cairn/searchignore";
 
-/// Reads one repository-relative file at an immutable commit.
 pub trait TreeReader {
     fn file_at(&self, commit: &str, rel_path: &str) -> Result<Option<Vec<u8>>, String>;
 }
 
-/// Immutable access injected by core. It never reads the code checkout.
 pub trait WorkspaceSnapshotAccess: Send + Sync {
     fn project_id(&self) -> &str;
     fn sha(&self) -> &str;
@@ -52,7 +42,6 @@ pub enum ConfigRevision {
 }
 
 impl ConfigRevision {
-    /// Only immutable, project-scoped configuration can govern durable evidence.
     pub fn validate_for_project(&self, project: &str) -> Result<(), String> {
         match self {
             Self::InTreeCommit(sha) if !sha.is_empty() => Ok(()),
@@ -79,7 +68,6 @@ impl ConfigRevision {
         }
     }
 
-    /// Decode explicit storage coordinates. Missing legacy provenance stays unknown.
     pub fn from_storage(
         source: Option<&str>,
         commit: Option<&str>,
@@ -109,7 +97,6 @@ pub struct Resolved {
     pub governing: ConfigRevision,
 }
 
-/// The underlying reader's diagnostic, left unchanged for caller-specific context.
 #[derive(Debug)]
 pub struct ResolveError(String);
 
@@ -167,8 +154,6 @@ pub fn library_kind_dir(checkout: &Path, kind_dir: &str) -> PathBuf {
     library_dir(checkout).join(kind_dir)
 }
 
-/// Select the definitions root separately from the registered checkout identity.
-/// InTree retains the registry's trust; Workspace is committed managed content.
 pub fn library_root(
     source: &ProjectConfigSource<'_>,
     project_key: &str,
@@ -352,12 +337,9 @@ mod tests {
     }
 }
 
-/// The stored value of `projects.config_source`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfigSourceKind {
-    /// The checkout's `.cairn/`, read live or at a code commit.
     InTree,
-    /// The append-only store under `<cairn-home>/project-config/<project-id>/`.
     Workspace,
 }
 

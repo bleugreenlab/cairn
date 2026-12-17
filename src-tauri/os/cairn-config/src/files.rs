@@ -1,4 +1,3 @@
-//! Configuration file paths and versioned writes.
 use std::path::{Path, PathBuf};
 
 fn git_commit_paths_with_identity(
@@ -54,15 +53,10 @@ fn git_commit_paths_with_identity(
         .then(|| String::from_utf8_lossy(&head.stdout).trim().to_string())
 }
 
-/// Direct InTree settings editors have no review branch. After selecting the
-/// project source, pass its checkout here only for an InTree file write; Workspace
-/// store transactions do not advance a code branch and do not use this guard.
-/// Refuse versioned checkout files before persistence rather than creating a
-/// foreign default-branch commit. Unversioned directories have no branch to advance.
 pub fn ensure_project_config_write_allowed(project_path: Option<&Path>) -> Result<(), String> {
     if let Some(path) = project_path {
-        // A missing/broken Git executable must not turn a versioned checkout
-        // into an unversioned write target. Worktrees use a .git file, too.
+        // WHY: a missing git binary must not make a versioned checkout look
+        // unversioned; worktrees carry a .git file.
         let has_git_marker = path.ancestors().any(|parent| parent.join(".git").exists());
         if has_git_marker || git_work_tree_root(path).is_some() {
             return Err(
@@ -74,37 +68,19 @@ pub fn ensure_project_config_write_allowed(project_path: Option<&Path>) -> Resul
     Ok(())
 }
 
-// Git reports a canonical root, while callers may reach the checkout through
-// a symlink (including macOS /tmp). Resolve only the parent: deleted paths have
-// no canonical leaf, and a symlink leaf is the Git entry, not its target. Index
-// capture and commits must use the same spelling to preserve staged user work.
+// WHY: only the parent is canonicalized: a deleted leaf has no canonical form and
+// a symlink leaf is the git entry, so index capture and commit share one spelling.
 pub(crate) fn git_relative_path(path: &Path, root: &Path) -> Option<PathBuf> {
     let parent = path.parent()?.canonicalize().ok()?;
     let resolved = parent.join(path.file_name()?);
     resolved.strip_prefix(root).ok().map(Path::to_path_buf)
 }
 
-/// Commit specific config file/directory paths to whichever git work tree
-/// contains them, staging ONLY those paths so unrelated dirty state in the
-/// repository is left untouched.
-///
-/// Both the shared `ConfigResource` mutation path (the Settings UI) and the MCP
-/// resource mutation handlers funnel their post-write commits through here, for
-/// workspace scope (`~/.cairn`, a repo since CAIRN-1468). Versioned project
-/// callers must use a logical branch transaction rather than this direct Git
-/// writer. Paths are grouped by their containing repository.
-///
-/// Best effort: the file write has already succeeded and is never rolled back,
-/// so a git failure is logged rather than surfaced as a mutation error. A path
-/// not inside any git work tree (an older install where `~/.cairn` is not a
-/// repo) is silently skipped. Returns the (work-tree root, sha) of each commit
-/// actually made, so callers can tell which repository committed.
 pub fn commit_config_paths(paths: &[PathBuf], msg: &str) -> Vec<(PathBuf, String)> {
     use std::collections::BTreeMap;
 
-    // Explicit commit pathspecs keep unrelated pre-staged user work out of the
-    // app-authored commit. New files need intent-to-add so a path-limited commit
-    // accepts them without staging their contents in the caller's index.
+    // WHY: `commit --only` with intent-to-add keeps the user's pre-staged work
+    // out of the app-authored commit.
     let mut repos: BTreeMap<PathBuf, Vec<PathBuf>> = BTreeMap::new();
     for path in paths {
         let Some(parent) = path.parent() else {
@@ -148,21 +124,6 @@ pub fn commit_config_paths(paths: &[PathBuf], msg: &str) -> Vec<(PathBuf, String
     commits
 }
 
-/// Commit `paths` (via [`commit_config_paths`]) and, when `push_root` names the
-/// workspace repo and that repo just received one of those commits, push it to
-/// `origin` in the background.
-///
-/// This is the single funnel every settings/config writer uses, so no write path
-/// can drift back to leaving `settings.yaml` / `config.yaml` dirty. Callers offer
-/// the repo whose commit should be pushed as `push_root`, and the committed-repo
-/// check above decides whether it actually pushes: the fixed-scope `settings.yaml`
-/// writers pass `Some(config_dir)`, the scope-flexible config-resource path passes
-/// the workspace repo unconditionally. Versioned project edits must instead use
-/// a reviewed branch transaction; this helper does not publish project settings.
-/// A caller with nothing to push may pass `None`.
-///
-/// The push is fire-and-forget on a detached thread so a slow network round-trip
-/// never blocks the UI save, and is skipped entirely when nothing committed.
 pub fn commit_and_maybe_push(paths: &[PathBuf], msg: &str, push_root: Option<&Path>) {
     let commits = commit_config_paths(paths, msg);
     if commits.is_empty() {
@@ -171,8 +132,6 @@ pub fn commit_and_maybe_push(paths: &[PathBuf], msg: &str, push_root: Option<&Pa
     let Some(push_root) = push_root else {
         return;
     };
-    // Resolve through git's own toplevel so a symlinked temp dir matches the
-    // canonical roots `commit_config_paths` already returns.
     let Some(canonical) = git_work_tree_root(push_root) else {
         return;
     };
@@ -181,30 +140,12 @@ pub fn commit_and_maybe_push(paths: &[PathBuf], msg: &str, push_root: Option<&Pa
     }
 }
 
-/// Push the current branch of `repo_root` to its `origin` remote, best effort.
-///
-/// Returns silently when `repo_root` has no `origin` (nothing to push), when
-/// HEAD is detached, or when the push fails (offline, auth, non-fast-forward) —
-/// the local commit is authoritative and the remote is a sync convenience, so a
-/// push failure must never surface as an error or roll anything back.
-///
-/// Always a plain `git push`, **never** a force: a non-fast-forward means the
-/// remote advanced elsewhere, and force-pushing would destroy config history.
-/// Such divergence is logged and left for manual reconciliation.
-///
-/// Standalone and synchronous so it is unit-testable directly against a temp
-/// repo with a bare origin; production reaches it through the detached thread
-/// spawned by [`commit_and_maybe_push`].
 pub fn push_workspace_repo_best_effort(repo_root: &Path) {
-    // Back-to-back config writes each spawn a detached push. Run concurrently,
-    // two pushes to one ref collide on the remote's ref lock ("cannot lock ref"),
-    // and the loser is dropped: if the winner resolved an older HEAD, origin stays
-    // behind with nothing left to retry. Serializing makes each push resolve and
-    // send the then-current HEAD, so the last one always carries the latest commit.
+    // WHY: concurrent pushes to one ref collide on the remote's ref lock and
+    // the loser is dropped, which can leave origin behind with nothing to retry.
     static PUSH_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _serial = PUSH_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
-    // No origin configured -> nothing to push.
     match cairn_platform::env::git()
         .args(["remote", "get-url", "origin"])
         .current_dir(repo_root)
@@ -218,7 +159,6 @@ pub fn push_workspace_repo_best_effort(repo_root: &Path) {
         _ => return,
     }
 
-    // Resolve the current branch; bail on detached HEAD.
     let branch = match cairn_platform::env::git()
         .args(["rev-parse", "--abbrev-ref", "HEAD"])
         .current_dir(repo_root)
@@ -231,7 +171,6 @@ pub fn push_workspace_repo_best_effort(repo_root: &Path) {
         return;
     }
 
-    // Plain push, never force.
     match cairn_platform::env::git()
         .args(["push", "origin", &branch])
         .current_dir(repo_root)
@@ -246,8 +185,6 @@ pub fn push_workspace_repo_best_effort(repo_root: &Path) {
     }
 }
 
-/// Resolve the git work-tree root that contains `dir`, or None when it is not
-/// inside one (an older install where `~/.cairn` is not a git repo).
 pub fn git_work_tree_root(dir: &Path) -> Option<PathBuf> {
     let out = cairn_platform::env::git()
         .args(["rev-parse", "--show-toplevel"])
@@ -261,16 +198,12 @@ pub fn git_work_tree_root(dir: &Path) -> Option<PathBuf> {
     (!root.is_empty()).then(|| PathBuf::from(root))
 }
 
-/// Config file loading outcome, including parse errors for presentation.
 #[derive(Debug, Clone)]
 pub enum ConfigResult<T> {
-    /// Successfully parsed config
     Ok(T),
-    /// Failed to parse - shows error in UI
     Err { path: PathBuf, error: String },
 }
 
-/// Extract ID from a file path (filename without extension)
 pub fn id_from_path(path: &std::path::Path) -> Option<String> {
     path.file_stem()
         .and_then(|s| s.to_str())

@@ -1,28 +1,3 @@
-//! Nearest-first resolution of library items (tenet 1434).
-//!
-//! Every library kind with a bare address (`cairn://agents/<name>` and its
-//! siblings) resolves through the one algorithm here, over three layers:
-//!
-//! 1. the selected project definitions root. For InTree, the checkout's
-//!    `.cairn/<kind>/`, only once the operator has trusted the project; from
-//!    then on every definition there is in force as it stands, whatever
-//!    authority it carries, and the same trust puts the commands the project's
-//!    `config.yaml` declares in force ([`trust::is_trusted`]). For Workspace, a
-//!    committed store view's `<kind>/`, trusted by construction. Both retain
-//!    the project's identity;
-//! 2. the workspace's `<config_dir>/<kind>/`;
-//! 3. installed packs, read where they are installed
-//!    (`<config_dir>/packs/<id>/<kind>/`).
-//!
-//! Pack files are never copied out of their pack and never edited; a local
-//! definition is a different file placed in front. Two packs defining the same
-//! name with nothing local in front is refused rather than ordered, and a
-//! pack's own version stays addressable as `cairn://packs/<pack>/<kind>/<name>`.
-//!
-//! Each kind's file layout and parsing stay with its loader, which hands this
-//! module two closures: one that loads a name from a layer directory, and one
-//! that enumerates a layer directory.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -33,17 +8,10 @@ use serde_json::{Map, Value};
 use crate::pack::{self, PackItemKind};
 use crate::ConfigResult;
 
-/// The library kinds that resolve by bare name. The vocabulary is the
-/// cairn:// grammar's, since a kind's plural is the `<kind>` segment of a pack
-/// item address; what a kind means on disk is added here.
 pub use cairn_uri::LibraryKind;
 
-/// What a library kind means to the layers and to packs.
 pub trait LibraryKindLayout {
-    /// The pack manifest's word for this kind.
     fn pack_kind(self) -> PackItemKind;
-    /// Where a definition named `name` lives inside a layer, for messages that
-    /// tell someone which file to write.
     fn item_rel_path(self, name: &str) -> String;
 }
 
@@ -69,17 +37,10 @@ impl LibraryKindLayout for LibraryKind {
     }
 }
 
-/// The library kind a pack manifest kind is, when it is one (an MCP server,
-/// service, provider or credential is not).
 pub fn library_kind_of(kind: PackItemKind) -> Option<LibraryKind> {
     LibraryKind::ALL.into_iter().find(|k| k.pack_kind() == kind)
 }
 
-/// Which layer a definition was read from.
-///
-/// Rendered `@` (the project), `~` (the workspace) or `pack:<id>`, the same
-/// marks listings show. It serializes as that mark, with the project key
-/// appended to `@` so it round-trips.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Origin {
     Project { key: String },
@@ -103,7 +64,6 @@ impl Origin {
         }
     }
 
-    /// The short mark listings show: `@`, `~` or `pack:<id>`.
     pub fn label(&self) -> String {
         match self {
             Origin::Project { .. } => "@".to_string(),
@@ -155,8 +115,6 @@ impl<'de> Deserialize<'de> for Origin {
     }
 }
 
-/// A name as a reference names it: bare (resolved nearest-first) or pinned to
-/// one pack's own version.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LibraryRef {
     Bare(String),
@@ -166,10 +124,6 @@ pub enum LibraryRef {
 const PACK_ADDRESS_PREFIX: &str = "cairn://packs/";
 
 impl LibraryRef {
-    /// Read a reference to a `kind` item: a bare name, or
-    /// `cairn://packs/<pack>/<kind>/<name>`, read by the cairn:// grammar. A
-    /// pack address naming another kind is refused, since it can only be a
-    /// mistake.
     pub fn parse(kind: LibraryKind, value: &str) -> Result<Self, String> {
         if !value.starts_with(PACK_ADDRESS_PREFIX) {
             return Ok(LibraryRef::Bare(value.to_string()));
@@ -204,29 +158,15 @@ impl LibraryRef {
     }
 }
 
-/// `cairn://packs/<pack>/<kind>/<name>`: one pack's own version of an item.
 pub fn pack_item_uri(pack: &str, kind: LibraryKind, name: &str) -> String {
     cairn_uri::build_pack_item_uri(pack, kind, name)
 }
 
-/// What a definition carries that grants authority: tools, permissions,
-/// hooks, executable scripts, model and account selection. Prose (prompts,
-/// descriptions, templates, references) is deliberately excluded. Nothing
-/// gates on it: it is what the operator is shown a project's definitions
-/// grant when deciding whether to trust the project.
 pub trait LibraryItem {
-    /// The item's canonical id (the name a layer stores it under).
     fn library_id(&self) -> &str;
-    /// Each authority-carrying field that is set, by its definition-file key.
-    /// Empty when the definition carries no authority.
     fn authority(&self) -> Map<String, Value>;
 }
 
-/// Whether the operator has trusted a project's in-repo `.cairn/`: its library
-/// definitions and the commands its `config.yaml` and `services/` declare.
-/// Trust is the only gate: a trusted project's definitions and commands are in
-/// force as they stand, including later changes to them, and an untrusted
-/// project's are not (see [`trust::is_trusted`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProjectTrust {
     #[default]
@@ -243,31 +183,19 @@ impl ProjectTrust {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProjectLayer {
     pub key: String,
-    /// The project's checkout identity, independent of where definitions live.
     pub path: PathBuf,
-    /// The selected definitions directory, pinned to a committed view for Workspace.
     pub definitions_root: PathBuf,
     pub trust: ProjectTrust,
-    /// `definitions_root` is a committed view, which always exists (empty
-    /// for a commit that declares nothing). If it is gone, resolution is
-    /// refused rather than read as declaring nothing, which would let a
-    /// same-named workspace or pack definition stand in for the project's.
-    /// A checkout's `.cairn/` is not pinned: its absence does mean nothing.
     pub pinned: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackLayer {
     pub id: String,
-    /// `<config_dir>/packs/<id>`: the pack's items sit beneath it at their
-    /// source-relative paths.
     pub root: PathBuf,
-    /// Items the user removed from this pack (tenet 1121). They stay on disk
-    /// so restoring one is clearing the record, but never resolve.
     pub removed: BTreeSet<(LibraryKind, String)>,
 }
 
-/// The layers one resolution reads, nearest first.
 #[derive(Debug, Clone, PartialEq)]
 pub struct LibraryRoots {
     pub project: Option<ProjectLayer>,
@@ -275,7 +203,6 @@ pub struct LibraryRoots {
     pub packs: Vec<PackLayer>,
 }
 
-/// The definition a name resolved to, where it came from, and what it hides.
 #[derive(Debug, Clone)]
 pub struct Resolved<T> {
     pub item: T,
@@ -283,15 +210,10 @@ pub struct Resolved<T> {
     pub shadows: Vec<Origin>,
 }
 
-/// Why a listed definition is or is not the one its name resolves to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ListedStatus {
-    /// This is what the name resolves to.
     Active,
-    /// A project definition skipped because the project is not trusted.
     Untrusted,
-    /// Defined by several installed packs and nowhere locally. The name
-    /// resolves to nothing.
     Collision { packs: Vec<String> },
 }
 
@@ -300,7 +222,6 @@ impl ListedStatus {
         matches!(self, ListedStatus::Active)
     }
 
-    /// A stable word for the status, for DTOs.
     pub fn as_str(&self) -> &'static str {
         match self {
             ListedStatus::Active => "active",
@@ -319,8 +240,6 @@ pub struct Listed<T> {
     pub status: ListedStatus,
 }
 
-/// The listing mark for one row: the origin, then what it shadows or why it
-/// is not used (`~, shadows pack:core`, `@, untrusted: skipped`).
 pub fn origin_label(origin: &Origin, shadows: &[Origin], status: &ListedStatus) -> String {
     match status {
         ListedStatus::Active if shadows.is_empty() => origin.label(),
@@ -364,8 +283,6 @@ impl<T> Listed<T> {
     }
 }
 
-/// The definitions in force, in the shape loaders returned before resolution
-/// had layers: one entry per name.
 pub fn active<T>(listed: Vec<Listed<T>>) -> Vec<ConfigResult<T>> {
     listed
         .into_iter()
@@ -374,14 +291,12 @@ pub fn active<T>(listed: Vec<Listed<T>>) -> Vec<ConfigResult<T>> {
         .collect()
 }
 
-/// Why a name did not resolve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ResolveError {
     NotFound {
         kind: LibraryKind,
         name: String,
     },
-    /// No pack named by a pack address is installed.
     PackNotInstalled {
         kind: LibraryKind,
         pack: String,
@@ -403,8 +318,6 @@ pub enum ResolveError {
         pack: String,
         name: String,
     },
-    /// The definition in force does not load. `origin` is the layer it was
-    /// read from, when it came from one.
     Invalid {
         path: PathBuf,
         error: String,
@@ -418,7 +331,6 @@ impl ResolveError {
     }
 }
 
-/// "tools", "tools and models", "tools, models and hooks".
 fn and_list(items: &[String]) -> String {
     match items {
         [] => String::new(),
@@ -436,13 +348,8 @@ fn count_word(n: usize) -> String {
     }
 }
 
-/// Where the operator trusts a project's `.cairn/`: the top of that project's
-/// own settings page.
 pub const TRUST_SETTINGS_PLACE: &str = "Settings → Project";
 
-/// Why a command the untrusted project at `path` declares in its `.cairn/`
-/// (`what`, such as "its setup commands") did not run. Every refusal the gate
-/// leaves says this, so the operator learns the one place that changes it.
 pub fn untrusted_config_reason(path: &Path, what: &str) -> String {
     format!(
         "{what} did not run: the project at {} has not been trusted on this install, and trust covers its .cairn/config.yaml and .cairn/services as well as its definitions. The operator trusts it in {TRUST_SETTINGS_PLACE}.",
@@ -497,7 +404,6 @@ impl From<ResolveError> for String {
     }
 }
 
-/// The refusal for a change to a pack's own item beyond its pins.
 pub fn pack_edit_refusal(kind: LibraryKind, name: &str, pack: &str) -> String {
     format!(
         "{kind} `{name}` resolves to pack {pack} ({}), and pack items are never edited; write cairn://{}/{name} with layer:\"workspace\" (or \"project\") to define one in front of it",
@@ -506,14 +412,6 @@ pub fn pack_edit_refusal(kind: LibraryKind, name: &str, pack: &str) -> String {
     )
 }
 
-/// Remove the definition of `name` that resolved from `origin`, whose file or
-/// package directory is `path`.
-///
-/// A workspace or project definition is deleted outright; nothing else is
-/// recorded, so whatever it shadowed resolves in its place. A pack's own item
-/// is recorded as removed from that pack (tenet 1121) and stays on disk, so
-/// restoring it is clearing the record. Returns the path that changed: the
-/// deleted file or directory, or the pack's lock.
 pub fn remove_definition(
     roots: &LibraryRoots,
     kind: LibraryKind,
@@ -547,8 +445,6 @@ pub fn remove_definition(
 }
 
 impl LibraryRoots {
-    /// The workspace at `config_dir` and the packs installed in it, with no
-    /// project.
     pub fn workspace(config_dir: impl AsRef<Path>) -> Self {
         let config_dir = config_dir.as_ref();
         LibraryRoots {
@@ -563,8 +459,6 @@ impl LibraryRoots {
         self
     }
 
-    /// An explicitly InTree fixture. Production callers must resolve the owning
-    /// project's selected source before constructing its library layer.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn at(config_dir: impl AsRef<Path>, project_path: Option<impl AsRef<Path>>) -> Self {
         let roots = Self::workspace(config_dir);
@@ -588,8 +482,6 @@ impl LibraryRoots {
             .map(|p| p.definitions_root.join(kind.dir()))
     }
 
-    /// The directory a writer puts `kind` in for a definite layer. A pack is
-    /// never written to, so it has none; nor does a project the roots lack.
     pub fn layer_dir(&self, kind: LibraryKind, origin: &Origin) -> Option<PathBuf> {
         match origin {
             Origin::Project { .. } => self.project_dir(kind),
@@ -598,7 +490,6 @@ impl LibraryRoots {
         }
     }
 
-    /// The refusal for a pinned project view that is gone.
     fn missing_pinned_view(&self) -> Option<ResolveError> {
         let project = self.project.as_ref().filter(|p| p.pinned)?;
         (!project.definitions_root.is_dir()).then(|| ResolveError::Invalid {
@@ -620,7 +511,6 @@ impl LibraryRoots {
         self.packs.iter().find(|p| p.id == id)
     }
 
-    /// A path inside the project as messages show it (`.cairn/agents/x.md`).
     fn project_relative(&self, path: &Path) -> String {
         self.project
             .as_ref()
@@ -634,8 +524,6 @@ impl LibraryRoots {
             .replace('\\', "/")
     }
 
-    /// The project's trust gate for one of its definitions: refused by name
-    /// while the project is untrusted. `path` is the definition's file.
     fn project_gate(&self, kind: LibraryKind, name: &str, path: &Path) -> Result<(), ResolveError> {
         let Some(project) = &self.project else {
             return Ok(());
@@ -651,10 +539,6 @@ impl LibraryRoots {
         Ok(())
     }
 
-    /// Why `item`, a definition of `kind` in this project's layer, is not in
-    /// force: the refusal a read of it gives. `None` when it is in force, or
-    /// when the roots have no project. For a writer that just put the
-    /// definition there, so the act itself says what the read would.
     pub fn not_in_force<T: LibraryItem>(
         &self,
         kind: LibraryKind,
@@ -666,10 +550,6 @@ impl LibraryRoots {
             .err()
     }
 
-    /// Resolve `name` in one layer only: the project (behind its trust gate,
-    /// so an untrusted project's definition is refused by name), the
-    /// workspace, or one pack. For a caller that asserted where the item
-    /// lives, such as `cairn://p/<key>/agents/<name>`.
     pub fn resolve_in<T: LibraryItem>(
         &self,
         kind: LibraryKind,
@@ -680,10 +560,6 @@ impl LibraryRoots {
         self.in_layer(kind, layer, name, load, true)
     }
 
-    /// The definition of `name` in one layer as it stands on disk, in force
-    /// or not: what a write addressed to that layer edits. Nothing that runs
-    /// a definition reads through this; [`Self::resolve_in`] is the gated
-    /// read.
     pub fn find_in<T: LibraryItem>(
         &self,
         kind: LibraryKind,
@@ -702,8 +578,6 @@ impl LibraryRoots {
         load: impl Fn(&Path, &str, &Origin) -> Option<ConfigResult<T>>,
         gated: bool,
     ) -> Result<Resolved<T>, ResolveError> {
-        // Whatever layer is asked for: these roots no longer hold what the
-        // project's snapshot committed, so nothing is answered from them.
         if let Some(missing) = self.missing_pinned_view() {
             return Err(missing);
         }
@@ -752,9 +626,6 @@ impl LibraryRoots {
         }
     }
 
-    /// Resolve one reference nearest-first. `load(dir, name, origin)` reads
-    /// `name` from one layer's kind directory, returning `None` when that
-    /// layer does not define it.
     pub fn resolve<T: LibraryItem>(
         &self,
         kind: LibraryKind,
@@ -769,8 +640,6 @@ impl LibraryRoots {
                 origin: Some(origin.clone()),
             }),
         };
-        // Pack-qualified references included: these roots no longer hold
-        // what the project's snapshot committed.
         if let Some(missing) = self.missing_pinned_view() {
             return Err(missing);
         }
@@ -815,9 +684,6 @@ impl LibraryRoots {
                 let path = entry_path(&entry, &dir, kind, name);
                 match self.project_gate(kind, name, &path) {
                     Ok(()) => found = Some((origin, entry)),
-                    // An untrusted project is skipped: a nearer-first miss
-                    // falls through to the workspace and packs, and is
-                    // refused by name only when nothing else defines it.
                     Err(ResolveError::Untrusted { path, .. }) => untrusted = Some(path),
                     Err(error) => return Err(error),
                 }
@@ -881,10 +747,6 @@ impl LibraryRoots {
         }
     }
 
-    /// Every definition of `kind` across the layers: one row per name in
-    /// force, plus a row for each project definition that is not and each
-    /// name refused for a collision. `enumerate` lists one layer's kind
-    /// directory as `(name, entry)` pairs.
     pub fn list<T: LibraryItem>(
         &self,
         kind: LibraryKind,
@@ -996,7 +858,6 @@ impl LibraryRoots {
     }
 }
 
-/// The file an entry was loaded from, for messages.
 fn entry_path<T>(entry: &ConfigResult<T>, dir: &Path, kind: LibraryKind, name: &str) -> PathBuf {
     match entry {
         ConfigResult::Err { path, .. } => path.clone(),
@@ -1011,7 +872,6 @@ fn entry_name<T: LibraryItem>(entry: &ConfigResult<T>, requested: &str) -> Strin
     }
 }
 
-/// The pack layers installed in `config_dir`, sorted by id.
 pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
     pack::installed_packs(config_dir)
         .into_iter()
@@ -1028,22 +888,6 @@ pub fn pack_layers(config_dir: &Path) -> Vec<PackLayer> {
         .collect()
 }
 
-/// Every path whose metadata moves when what [`LibraryRoots::list`] would read
-/// for `kind` moves, under the explicitly selected definition roots.
-///
-/// That is each layer's kind directory (project, workspace, and every pack
-/// directory present), its entries, and each entry directory's own entries (a
-/// skill's `SKILL.md`, a workflow's `workflow.yaml`), plus the pack install
-/// records that decide which pack layers exist ([`pack_install_inputs`]). A
-/// directory's own stamp moves when an entry is added, removed or renamed; an
-/// entry's moves when it is rewritten. So a value derived from a listing can be
-/// kept until one of these stamps changes (`crate::file_memo`) rather than
-/// reading and parsing every definition again, and an edit made outside the
-/// process, by hand or by `git`, is seen as surely as one made through it.
-///
-/// Project trust is not a file, so it is not among these: a cache of a listing
-/// keys by it instead. The list is sorted, so two calls over an unchanged tree
-/// return the same paths in the same order.
 pub fn list_inputs(roots: &LibraryRoots, kind: LibraryKind) -> Vec<PathBuf> {
     let (mut inputs, _) = pack_inputs(&roots.workspace);
     let mut layers: Vec<PathBuf> = roots
@@ -1067,9 +911,6 @@ pub fn list_inputs(roots: &LibraryRoots, kind: LibraryKind) -> Vec<PathBuf> {
     inputs
 }
 
-/// The paths that decide which packs are installed in `config_dir` and what
-/// each one removed: the packs directory, and each pack's install lock and
-/// uninstall marker. What [`pack_layers`] and the pack ownership index read.
 pub fn pack_install_inputs(config_dir: &Path) -> Vec<PathBuf> {
     pack_inputs(config_dir).0
 }
@@ -1098,20 +939,6 @@ fn sorted_entries(dir: &Path) -> Vec<PathBuf> {
     paths
 }
 
-/// The operator's trust decisions, keyed by project checkout path.
-///
-/// One fact answers for the whole in-repo `.cairn/`: the project layer of the
-/// library resolver, and every place that runs a command the checkout's
-/// `config.yaml` or `services/` declares (setup commands, checks, terminal
-/// shortcuts, approved commands, MCP servers, regeneration rules, project
-/// services). Each such place asks [`is_trusted`] with the project's primary
-/// checkout, never a worktree, which this registry does not know.
-///
-/// cairn-core is the only writer: it loads every project's record at startup
-/// and rewrites a project's entry in the same call that grants or revokes
-/// trust, or that creates, repoints or deletes the project, so a
-/// revocation is in force at the next resolution. A path with no entry
-/// resolves as untrusted.
 pub mod trust {
     use super::*;
     use std::sync::{OnceLock, RwLock};
@@ -1120,7 +947,6 @@ pub mod trust {
     struct Entry {
         key: String,
         trust: ProjectTrust,
-        /// The store a refresh read this entry from; `None` for [`set`].
         source: Option<String>,
     }
 
@@ -1129,7 +955,6 @@ pub mod trust {
         REGISTRY.get_or_init(|| RwLock::new(BTreeMap::new()))
     }
 
-    /// Record (or replace) the trust for the project checked out at `path`.
     pub fn set(path: &Path, key: &str, trust: ProjectTrust) {
         let mut map = registry().write().unwrap_or_else(|e| e.into_inner());
         map.insert(
@@ -1142,11 +967,6 @@ pub mod trust {
         );
     }
 
-    /// Replace everything a refresh of `source` recorded with `entries`: the
-    /// runner's refresh reads every project and every trust record in its store
-    /// at once, so a project that was removed or moved leaves nothing behind.
-    /// Entries from another source are kept, which lets several stores (tests,
-    /// chiefly) share the process.
     pub fn replace_all(
         source: &str,
         entries: impl IntoIterator<Item = (PathBuf, String, ProjectTrust)>,
@@ -1165,7 +985,6 @@ pub mod trust {
         }
     }
 
-    /// Forget the project checked out at `path`.
     pub fn remove(path: &Path) {
         registry()
             .write()
@@ -1173,14 +992,10 @@ pub mod trust {
             .remove(path);
     }
 
-    /// Whether the project checked out at `path` is trusted, so that what its
-    /// `.cairn/` declares is in force. A path nothing recorded is untrusted.
     pub fn is_trusted(path: &Path) -> bool {
         project_layer(path).trust.is_trusted()
     }
 
-    /// The project layer for `path`: its recorded key and trust, or untrusted
-    /// under the directory's own name when nothing is recorded.
     pub fn project_layer(path: &Path) -> ProjectLayer {
         let map = registry().read().unwrap_or_else(|e| e.into_inner());
         let entry = map.get(path).cloned().or_else(|| {
@@ -1211,26 +1026,18 @@ pub mod trust {
     }
 }
 
-/// Fixtures that place definitions in a layer the way the loaders expect, so
-/// no test hand-joins a layer path.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod test_support {
     use super::*;
 
-    /// The directory holding a project's kind directories (`<project>/.cairn`).
     pub fn project_root(project: &Path) -> PathBuf {
         crate::project_source::library_dir(project)
     }
 
-    /// The directory holding a pack's kind directories
-    /// (`<workspace>/packs/<id>`).
     pub fn pack_root(workspace: &Path, pack_id: &str) -> PathBuf {
         pack::lock::pack_dir(workspace, pack_id)
     }
 
-    /// Write `body` as the definition of `name` in the layer rooted at
-    /// `layer_root` (the workspace, [`project_root`] or [`pack_root`]),
-    /// returning its path.
     pub fn write_item(layer_root: &Path, kind: LibraryKind, name: &str, body: &str) -> PathBuf {
         let path = layer_root.join(kind.item_rel_path(name));
         std::fs::create_dir_all(path.parent().expect("item paths have a parent")).unwrap();
@@ -1238,8 +1045,6 @@ pub mod test_support {
         path
     }
 
-    /// Record a minimal install lock for `pack_id`, so its directory is read
-    /// as a pack layer, with `removed` recorded as the user's removals.
     pub fn install_pack_lock(workspace: &Path, pack_id: &str, removed: &[(LibraryKind, &str)]) {
         let manifest = pack::PackManifest {
             id: pack_id.to_string(),

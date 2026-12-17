@@ -1,8 +1,3 @@
-//! File-based workspace settings.
-//!
-//! Settings are stored in `~/.cairn/settings.yaml` and are the source of truth.
-//! The database is no longer used for workspace settings.
-
 use parking_lot::ReentrantMutex;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::HashMap;
@@ -23,15 +18,11 @@ use crate::models::{
     ThinkingDisplayMode, TranscriptDensity, TranscriptTextSize, UpdateSettings,
 };
 
-/// Where a session rebuilds by default: four fifths of the model's context
-/// window. High enough that an ordinary working session never reaches it, low
-/// enough to leave room for the turn that discovers it — the seed, the reply,
-/// and the tool results it pulls in all land after the reading that triggered.
 pub const DEFAULT_THREAD_COMPACT_THRESHOLD: f64 = 0.8;
 pub const DEFAULT_SEED_BUDGET_TOKENS: i32 = 12_000;
-/// Seats in this runner's ordered queue; only active work holds one.
 pub const DEFAULT_MAX_CONCURRENT_EXECUTIONS: i32 = 6;
 pub const DEFAULT_SEED_ERAS: i32 = 3;
+const DEFAULT_MAX_THINKING_TOKENS: i32 = 31999;
 
 pub fn clamp_seed_budget_tokens(value: i32) -> i32 {
     value.max(1)
@@ -41,12 +32,6 @@ pub fn clamp_seed_eras(value: i32) -> i32 {
     value.max(0)
 }
 
-/// Keep the threshold inside the range where it means something.
-///
-/// At or below zero every warm turn would rebuild, which is the failure this
-/// setting exists to prevent; above one it can never fire and the window fills
-/// until the provider refuses the request. A NaN from hand-edited YAML reads as
-/// "unset" rather than poisoning every comparison it touches.
 pub fn clamp_compact_threshold(value: f64) -> f64 {
     if !value.is_finite() {
         return DEFAULT_THREAD_COMPACT_THRESHOLD;
@@ -55,7 +40,6 @@ pub fn clamp_compact_threshold(value: f64) -> f64 {
     value.clamp(0.1, 1.0)
 }
 
-/// Read the persisted voice opt-in. Missing settings are deliberately disabled.
 pub fn load_voice_preferences(config_dir: &std::path::Path) -> crate::voice::VoicePreferences {
     load_settings_file(config_dir)
         .ok()
@@ -63,7 +47,6 @@ pub fn load_voice_preferences(config_dir: &std::path::Path) -> crate::voice::Voi
         .unwrap_or_default()
 }
 
-/// Surgically persist voice intent without rewriting unrelated settings.
 pub fn set_voice_preferences(
     config_dir: &std::path::Path,
     preferences: &crate::voice::VoicePreferences,
@@ -78,26 +61,16 @@ pub fn set_voice_preferences(
     })
 }
 
-/// Number of days to retain JSONL logs. Invalid zero values heal to one day;
-/// an absent setting uses the shared seven-day default.
 pub use cairn_platform::logging::load_log_retention_days;
 
-/// Custom deserializer for max_thinking_tokens to distinguish between:
-/// - Field missing → None (should default to Some(31999))
-/// - Field set to null → Some(None) (explicitly disabled)
-/// - Field set to number → Some(Some(n))
 fn deserialize_max_thinking_tokens<'de, D>(deserializer: D) -> Result<Option<Option<i32>>, D::Error>
 where
     D: Deserializer<'de>,
 {
-    // This is called only if the field is present
-    // If the field is missing, serde uses the default (None)
     let value: Option<i32> = Option::deserialize(deserializer)?;
     Ok(Some(value))
 }
 
-/// Load the runner-owned fleet capability. An absent block is the disabled
-/// default, including the canonical acquisition and execution timeouts.
 pub fn load_fleet(config_dir: &std::path::Path) -> crate::fleet::FleetConfig {
     load_settings_file(config_dir)
         .ok()
@@ -106,9 +79,6 @@ pub fn load_fleet(config_dir: &std::path::Path) -> crate::fleet::FleetConfig {
         .healed()
 }
 
-/// Read the fleet block as decisive evidence. Unlike [`load_fleet`], an
-/// unreadable or malformed document is an error, never an empty fleet: absent
-/// drains must not be inferred from a failed read.
 pub fn read_fleet_strict(
     config_dir: &std::path::Path,
 ) -> Result<crate::fleet::FleetConfig, String> {
@@ -118,8 +88,6 @@ pub fn read_fleet_strict(
         .healed())
 }
 
-/// Serializes every write of the fleet block, and keeps a role write and the
-/// runner's adoption of it together (see [`mutate_fleet`]).
 static FLEET_MUTATION_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
 fn fleet_mutation_guard() -> std::sync::MutexGuard<'static, ()> {
@@ -148,7 +116,8 @@ fn parse_fleet_block(slots: &serde_yaml::Value) -> Result<crate::fleet::FleetCon
             serde_yaml::to_value(drains).map_err(|error| error.to_string())?,
         );
     }
-    // YAML text preserves legacy scalar-to-string coercions (SSH argument -4).
+    // WHY: legacy values such as the SSH argument `-4` are YAML integers that
+    // only a text round trip coerces into the strings the fleet schema holds.
     let yaml = serde_yaml::to_string(&slots)
         .map_err(|error| format!("Failed to serialize buildSlots: {error}"))?;
     let config: crate::fleet::FleetConfig = serde_yaml::from_str(&yaml)
@@ -158,9 +127,8 @@ fn parse_fleet_block(slots: &serde_yaml::Value) -> Result<crate::fleet::FleetCon
     Ok(config)
 }
 
-/// Keep a present `buildSlots` verbatim, an explicit `null` included: Serde's
-/// `Option` would read `null` as absent, and an absent block is the empty
-/// fleet, which a strict read must never infer from a value it cannot parse.
+// WHY: serde's Option reads an explicit null as absent, and an absent block is
+// the empty fleet, which a strict read must never infer from an undecodable one.
 fn deserialize_raw_build_slots<'de, D>(
     deserializer: D,
 ) -> Result<Option<serde_yaml::Value>, D::Error>
@@ -183,24 +151,6 @@ fn insert_fleet(
     Ok(())
 }
 
-/// Replace the runner-owned fleet capability in `settings.yaml` without
-/// routing it through the general Settings DTO. Only `buildSlots` is touched.
-///
-/// Machine roles already on disk are kept (less any for a machine `config`
-/// no longer declares), whatever `config` carries. Every caller of this
-/// writes back a snapshot it read
-/// earlier, so letting it write roles would let a stale snapshot undo a role an
-/// operator set in between, on disk and, at the next start, in placement. Roles
-/// change only through [`mutate_fleet`], which reads, writes and publishes them
-/// as one step. The colocated build root is held the same way: only the
-/// build-root command, which validates the path and writes its marker, sets it.
-/// Machine-service selections are also held from disk, including converted
-/// legacy desktop toggles. Selection edits and machine renames/removals go
-/// through [`mutate_fleet`]. A whole-config snapshot can neither plant nor
-/// restore one, nor undo a selection made after the snapshot was read.
-/// Host-memory groups retain the current disk authority; use
-/// [`set_host_memory_groups`] for changes with ordered runtime adoption.
-/// A malformed fleet block is refused, not replaced with defaults.
 pub fn set_fleet(
     config_dir: &std::path::Path,
     config: &crate::fleet::FleetConfig,
@@ -232,10 +182,6 @@ pub fn set_fleet(
     })
 }
 
-/// Replace explicit shared-host membership under the fleet mutation lock.
-/// The caller must adopt membership and invalidate changed group history in
-/// `publish`, without I/O, awaits or settings re-entry. Whole-fleet snapshots
-/// cannot change these declarations or silently shrink expected membership.
 pub fn set_host_memory_groups(
     config_dir: &std::path::Path,
     groups: std::collections::BTreeMap<String, crate::fleet::HostMemoryGroup>,
@@ -251,15 +197,6 @@ pub fn set_host_memory_groups(
     )
 }
 
-/// Read the fleet block, change it, write it, and publish the result, as one
-/// step no other fleet write can interleave with.
-///
-/// This is the path for anything that changes a machine's role. The block is
-/// read under the lock rather than taken from the caller, so a write cannot
-/// restore what it read before someone else's change. `publish` runs after the
-/// write succeeds and before the lock is released, so the runner adopts writes
-/// in the order they reached disk. A block that does not parse is refused, not
-/// replaced with defaults.
 pub fn mutate_fleet<T>(
     config_dir: &std::path::Path,
     mutate: impl FnOnce(&mut crate::fleet::FleetConfig) -> Result<T, String>,
@@ -272,9 +209,8 @@ pub fn mutate_fleet<T>(
     Ok(outcome.value)
 }
 
-/// A replacement has committed. A later directory-sync diagnostic must never be
-/// interpreted as permission to reapply a drain clear. Inspect the persisted
-/// receipt and reconcile instead. `Err` always means no replacement occurred.
+// WHY: a durability_warning arrives after the replacement committed, so it is
+// never grounds to reapply a drain clear; reconcile the persisted receipt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitOutcome<T> {
     pub value: T,
@@ -312,8 +248,8 @@ fn mutate_fleet_with_sync<T>(
         sync_directory,
     )?;
     let (result, config) = outcome.value;
-    // No awaits, I/O or settings re-entry are permitted in this callback.
-    // It runs even after a post-replacement directory-sync error.
+    // WHY: publish runs under the fleet lock, so it must not await, do I/O, or
+    // re-enter settings.
     publish(&config);
     Ok(CommitOutcome {
         value: result,
@@ -321,9 +257,6 @@ fn mutate_fleet_with_sync<T>(
     })
 }
 
-/// Authoritative startup/recovery path. Admission stays initialization-fenced
-/// until this returns successfully and the caller has inspected durability.
-/// Legacy imports are durably replaced before synchronous publication.
 pub fn load_fleet_authoritative(
     config_dir: &std::path::Path,
     publish: impl FnOnce(&crate::fleet::FleetConfig),
@@ -331,14 +264,6 @@ pub fn load_fleet_authoritative(
     mutate_fleet_committed(config_dir, |config| Ok(config.clone()), publish)
 }
 
-/// Persist the conversion of the retired `buildSlots.desktopAutomation` toggles
-/// into `buildSlots.machineServices`, once, and return its notes.
-///
-/// Every typed read already converts in memory ([`crate::fleet::FleetConfig::healed`]),
-/// so nothing waits on this; it exists to write the result down under the
-/// fleet lock, remove the retired key, and give the operator the notes on what
-/// did not carry over exactly. `None` when there was nothing to convert, which
-/// is every run after the first.
 pub fn migrate_desktop_automation(
     config_dir: &std::path::Path,
 ) -> Result<Option<Vec<String>>, String> {
@@ -360,7 +285,6 @@ pub fn migrate_desktop_automation(
     )
 }
 
-/// Workspace or project veto of automatic web results.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SearchSettings {
@@ -373,83 +297,49 @@ impl SearchSettings {
     }
 }
 
-/// Settings as stored in YAML file.
-/// All fields are optional - missing fields use defaults.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SettingsFile {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search: Option<SearchSettings>,
-    /// User intent only. Installed voice components are discovered and verified
-    /// from the managed voice manifest rather than trusted from settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub voice: Option<crate::voice::VoicePreferences>,
-    // === The retired tier grid: read only, as input to the one-time
-    // conversion into `models` ([`SettingsFile::legacy_grid`]) ===
     #[serde(default, skip_serializing)]
     tier_defaults: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing)]
     tiers: Option<Vec<String>>,
     #[serde(default, skip_serializing)]
     backends: Option<HashMap<String, HashMap<String, Preset>>>,
-    /// Pools, the capability ladder, and the default allotment. Absent until
-    /// [`migrate_models`] converts the tier grid above into it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     models: Option<ModelsConfig>,
-    /// The providers this workspace has installed.
-    ///
-    /// Absent means the workspace predates installable providers, and is read
-    /// as "everything Cairn ships" — exactly the behavior it had — until
-    /// [`migrate_enabled_providers`] narrows it to what the workspace actually
-    /// depends on and writes the result here. Once written, this is the durable
-    /// answer: enablement is configuration the user owns, not something
-    /// re-derived from whichever credentials happen to exist.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     enabled_providers: Option<Vec<String>>,
-    /// The pool or `provider/model` a decision node that names no `models` is
-    /// answered from. Absent: the catalog's best decision offer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_model: Option<String>,
-    /// The image model a request naming none is drawn by. Absent: refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     image_model: Option<String>,
-    /// The speech model a request naming none is spoken by. Absent: refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     speech_model: Option<String>,
-    /// The model the workspace embeds with, as `provider/model`. Absent: the
-    /// Cairn gateway's Cohere Embed v4.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     embedding_model: Option<String>,
-    /// The recipe an execution naming none starts. Absent: such a start is
-    /// refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     default_recipe: Option<String>,
 
-    /// External MCP servers reachable through the `cairn://mcp/...` gateway.
-    /// Keyed by server name. Project config overlays this set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<HashMap<String, cairn_packs::server_config::McpServerConfig>>,
 
-    /// Legacy global default provider, read only as conversion input: it meant
-    /// "every tier resolves against this one backend".
     #[serde(default, skip_serializing)]
     active_backend: Option<String>,
 
-    // === Legacy model fields (kept for deserialization, skipped on serialize) ===
     #[serde(default, skip_serializing)]
     default_model: Option<Model>,
     #[serde(default, skip_serializing)]
     preferred_models: Option<Vec<Model>>,
 
-    /// Double Option to distinguish:
-    /// - None = field missing → default to Some(31999)
-    /// - Some(None) = field set to null → disabled
-    /// - Some(Some(n)) = field set to number → enabled with n tokens
     #[serde(default, deserialize_with = "deserialize_max_thinking_tokens")]
     max_thinking_tokens: Option<Option<i32>>,
     #[serde(default)]
     merge_type: Option<MergeType>,
-    /// Deprecated — always true. Kept for deserialization compat (silently ignored).
     #[serde(default, skip_serializing)]
     #[allow(dead_code)]
     auto_start_jobs: Option<bool>,
@@ -457,137 +347,70 @@ pub struct SettingsFile {
     orphan_cleanup_days: Option<i32>,
     #[serde(default)]
     repo_target_sweep_days: Option<i32>,
-    /// Whether agent bug reports are enabled (default: true)
     #[serde(default)]
     bug_reports: Option<bool>,
-    /// Thinking block display mode in chat transcripts
     #[serde(default)]
     thinking_display_mode: Option<ThinkingDisplayMode>,
-    /// Base text scale for transcript markdown.
     #[serde(default)]
     transcript_text_size: Option<TranscriptTextSize>,
-    /// Vertical rhythm preset for transcript markdown.
     #[serde(default)]
     transcript_density: Option<TranscriptDensity>,
-    /// File-log verbosity level. Absent = the light `Standard` default; `verbose`
-    /// is the opt-in full-debug + profiler level (today's behavior).
     #[serde(default)]
     log_level: Option<LogLevel>,
-    /// Age-based retention for shared JSONL logs.
     #[serde(default)]
     log_retention_days: Option<u64>,
-    /// The desktop update channel, read by the desktop host at each check
-    /// (`cairn_platform::updates`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     updates: Option<cairn_common::update_channel::UpdatesSettings>,
-    /// Seats in this runner's ordered queue; only active work holds one.
     #[serde(default)]
     max_concurrent_executions: Option<i32>,
-    /// Paced executions above the seats; zero starts none.
     #[serde(default)]
     max_paced_executions: Option<i32>,
-    /// Fraction of the model's context window at which any session, thread or
-    /// node, rebuilds from a seed at its next turn.
     #[serde(default)]
     thread_compact_threshold: Option<f64>,
-    /// Approximate token budget for thread seed context below its intent and
-    /// journal.
     #[serde(default)]
     seed_budget_tokens: Option<i32>,
-    /// Number of recent era summaries rendered into a thread seed.
     #[serde(default)]
     seed_eras: Option<i32>,
-    /// How replies to the special `to: "external"` target are handled.
     #[serde(default)]
     external_replies: Option<ExternalReplyMode>,
-    /// Sensitive paths the OS sandbox hard-denies reads of from executor cells.
-    /// `~` is expanded to the user's home. Absent = the conservative built-in
-    /// default (cloud cred stores, ssh/gpg keys, `~/.cairn[-dev]`). See
-    /// `docs/worktree-fence.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sandbox_deny_read: Option<Vec<String>>,
-    /// Cairn's own MCP endpoint as agents reach it. Config-only (YAML, not in
-    /// the Settings DTO); preserved across saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mcp: Option<McpEndpointSettings>,
-    /// Extra case-insensitive names redacted from browser network headers,
-    /// query parameters, JSON fields, and form fields. The built-in sensitive
-    /// names always apply; this config-only list can only add to them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     browser_network_sensitive_names: Option<Vec<String>>,
-    /// Managed Build Services: optional user-configured shared daemons that run
-    /// under a service sandbox and inject client env into eligible spawns.
-    /// Config-only (YAML, not in the Settings DTO). Absent means no services. See
-    /// `docs/worktree-fence.md` — Managed Build Services.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     build_services: Option<HashMap<String, crate::build_services::BuildServiceConfig>>,
-    /// Runner-owned persistent fleet capability. Project configuration may
-    /// request slot routing, but only this workspace-owned section grants it.
-    /// Held opaque so a block this build cannot decode (a newer drain
-    /// version, an unknown field) fails only the fleet readers that parse it
-    /// through [`SettingsFile::fleet`], never the general settings around it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[serde(
         rename = "buildSlots",
         deserialize_with = "deserialize_raw_build_slots"
     )]
     build_slots: Option<serde_yaml::Value>,
-    /// What each inference profile's model serves and takes, as the operator
-    /// declares it. Config-only (YAML, not in the Settings DTO); written
-    /// through `cairn://settings` and preserved across saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inference: Option<crate::inference::InferenceSettings>,
-    /// Cairn's OpenAI-compatible API for outside clients: its listener and the
-    /// model aliases it accepts. Config-only (YAML, not in the Settings DTO);
-    /// written through `cairn://settings` and preserved across saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub served_api: Option<crate::served_api::ServedApiSettings>,
-    /// Web-fetch provider options, keyed by the provider's pack id, then
-    /// option key. Config-only (YAML, not in the Settings DTO). Validated
-    /// against the options the pack declares. See `docs/settings.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_fetch: Option<HashMap<String, HashMap<String, serde_yaml::Value>>>,
-    /// Which web-fetch provider backs fetch: a pack id. Config-only (YAML, not
-    /// in the Settings DTO). Absent / `regular` = the built-in plain-HTTP fetch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_web_fetch: Option<String>,
-    /// Web-search provider options, keyed by the provider's pack id, then
-    /// option key. Config-only (YAML, not in the Settings DTO). Validated
-    /// against the options the pack declares. See `docs/settings.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_search: Option<HashMap<String, HashMap<String, serde_yaml::Value>>>,
-    /// Which provider pack backs `cairn://search/web`. Config-only
-    /// (YAML, not in the Settings DTO). Absent = web search is unconfigured.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_web_search: Option<String>,
-    /// PDF-extraction provider options, keyed by the provider's pack id, then
-    /// option key. Config-only (YAML, not in the Settings DTO). Validated
-    /// against the options the pack declares. See `docs/settings.md`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pdf: Option<HashMap<String, HashMap<String, serde_yaml::Value>>>,
-    /// Which PDF-extraction provider backs `.pdf` reads. Config-only (YAML, not
-    /// in the Settings DTO). Absent / `local` = the built-in local extractor.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_pdf: Option<String>,
-    /// OpenRouter provider-routing controls (ZDR + sort). Absent = OpenRouter's
-    /// normal routing; omitted from YAML when all-default.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     openrouter_routing: Option<OpenRouterRouting>,
-    /// Provider observation; general settings saves preserve it untouched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agy_subscription_tier: Option<crate::models::AgySubscriptionTier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     agy_plan_choice: Option<String>,
-    /// Provider keys the operator declares zero-data-retention (a
-    /// `custom:<account>` key for an Anthropic or OpenAI API account under a
-    /// ZDR agreement, or for an endpoint on a public host they run). A call that requires zero
-    /// retention is admitted on a declared provider without its own check.
-    /// Config-only (YAML, not in the Settings DTO); preserved across saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub zero_data_retention_providers: Option<Vec<String>>,
-    /// Opt-in: route tier-based ephemeral calls through OpenRouter's in-process
-    /// HTTP loop instead of the native backend. Absent/false = native routing;
-    /// omitted from YAML when unset.
     #[serde(
         default,
         rename = "routeCallsViaOpenRouter",
@@ -596,79 +419,47 @@ pub struct SettingsFile {
     route_calls_via_openrouter: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     private_dedicated_process_capacity: Option<u32>,
-    /// Workspace-owned external delivery policy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     channels: Option<ChannelsConfig>,
-    /// Exact per-project terminal commands the user has accepted to run outside
-    /// the worktree fence (`projectId -> [command, ...]`). Acceptance is
-    /// user-owned, so a cloned repository can declare a shortcut but cannot grant
-    /// it host access. Config-only (YAML, not in the Settings DTO); preserved
-    /// across saves. See core’s `config::dev_commands`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     accepted_fence_commands: Option<HashMap<String, Vec<String>>>,
-    /// Retention and dispatch bounds for the durable fact log behind
-    /// `cairn://p/{project}/events`. Config-only (YAML, not in the Settings
-    /// DTO); preserved across saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     event_log: Option<EventLogSettings>,
-    /// Where the private database's archive (its filesystem content store)
-    /// lives. Config-only (YAML, not in the Settings DTO); preserved across
-    /// saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     archive: Option<ArchiveSettings>,
-    /// Non-secret backend intent, absent means local; not in the runtime DTO.
-    /// Kept opaque so invalid storage cannot default unrelated security settings.
-    /// The dedicated storage loader validates this section.
+    // WHY: kept opaque so an invalid storage block cannot take unrelated
+    // security settings down with it; the storage loader validates it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     storage: Option<serde_yaml::Value>,
-    /// In-place judgment configuration (e.g. shadow Check-In risk scoring).
-    /// Config-only (YAML, not in the Settings DTO); preserved across saves.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     judgment: Option<JudgmentSettings>,
 }
 
-/// `archive` in `settings.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArchiveSettings {
-    /// The archive root. Absent means `archive` beside the database, in the
-    /// Cairn home (so a dev instance's archive stays in its own home). A
-    /// leading `~/` is the user's home directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// How many days after its issue resolves an execution's history stays
-    /// hot-only before the history pack pass packs it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hot_window_days: Option<u32>,
-    /// The main database's total budget, in GB (10^9 bytes) of used pages:
-    /// `(page_count - freelist_count) * page_size`. The hourly storage pulse
-    /// alarms at 80% of it and past it; writes are never refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub db_budget_gb: Option<u64>,
-    /// The estimated hot cost of one `events` row, in bytes. Absent means the
-    /// latest storage census's figure.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub estimate_bytes_per_event_row: Option<u64>,
 }
 
-/// `archive.hotWindowDays` when unset.
 pub const DEFAULT_HOT_WINDOW_DAYS: u32 = 30;
-/// `archive.dbBudgetGb` when unset: the measured steady state of 20 to 23 GB
-/// plus about 30% headroom (cairn/7777).
 pub const DEFAULT_DB_BUDGET_GB: u64 = 30;
 
 impl ArchiveSettings {
-    /// The hot window, in days.
     pub fn hot_window_days(&self) -> u32 {
         self.hot_window_days.unwrap_or(DEFAULT_HOT_WINDOW_DAYS)
     }
 
-    /// The hot window, in seconds.
     pub fn hot_window_secs(&self) -> i64 {
         i64::from(self.hot_window_days()) * 86_400
     }
 
-    /// The database's total budget, in bytes of used pages.
     pub fn db_budget_bytes(&self) -> i64 {
         self.db_budget_gb
             .unwrap_or(DEFAULT_DB_BUDGET_GB)
@@ -676,7 +467,6 @@ impl ArchiveSettings {
             .min(i64::MAX as u64) as i64
     }
 
-    /// The archive root these settings name, for a Cairn home at `home`.
     pub fn root(&self, home: &std::path::Path) -> std::path::PathBuf {
         match self
             .path
@@ -695,7 +485,6 @@ impl ArchiveSettings {
     }
 }
 
-/// The workspace's `archive` section, or the default when unset.
 pub fn load_archive_settings(config_dir: &std::path::Path) -> ArchiveSettings {
     load_settings_file(config_dir)
         .ok()
@@ -703,14 +492,11 @@ pub fn load_archive_settings(config_dir: &std::path::Path) -> ArchiveSettings {
         .unwrap_or_default()
 }
 
-/// Which Rep S units Check-In risk scoring sends to `decide`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum CheckInScoringMode {
-    /// Score only files with >= 1 Arm-0 finding (with optional small-PR fallback).
     #[default]
     FlaggedFilesOnly,
-    /// Score all edited Rust files and all flagged untouched reverse-importer files.
     AllEditedAndFlagged,
 }
 
@@ -723,7 +509,6 @@ impl CheckInScoringMode {
     }
 }
 
-/// File-to-patch score aggregation rule across scored Rep S units.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ScoreAggregation {
@@ -760,10 +545,6 @@ fn default_eval_timeout_ms() -> u64 {
     120_000
 }
 
-/// `judgment.checkInRisk` in `settings.yaml`.
-///
-/// Phase 1 always runs in shadow mode (`shadow_only = true`); these controls
-/// select the answerer model, scoring scope, calibrator, and timeouts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct CheckInRiskSettings {
@@ -806,7 +587,6 @@ impl Default for CheckInRiskSettings {
     }
 }
 
-/// `judgment` in `settings.yaml`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct JudgmentSettings {
@@ -814,7 +594,6 @@ pub struct JudgmentSettings {
     pub check_in_risk: CheckInRiskSettings,
 }
 
-/// The workspace's `judgment` section, or defaults when unset.
 pub fn load_judgment_settings(config_dir: &std::path::Path) -> JudgmentSettings {
     load_settings_file(config_dir)
         .ok()
@@ -822,32 +601,21 @@ pub fn load_judgment_settings(config_dir: &std::path::Path) -> JudgmentSettings 
         .unwrap_or_default()
 }
 
-/// `eventLog` in `settings.yaml`. Every value is a compact duration (`30d`,
-/// `120s`, `15m`); an absent or unparseable value takes the built-in default,
-/// which the fact log worker owns.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventLogSettings {
-    /// Per-source retention, keyed by fact source; `default` covers every
-    /// source not named.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub retention: HashMap<String, String>,
-    /// How long the route lane lets one row's routes run before giving up.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dispatch_timeout: Option<String>,
-    /// A row older than this when its dispatch would begin is never dispatched.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_dispatch_age: Option<String>,
-    /// Per-source quiet time before a coalesced thread wake is delivered,
-    /// keyed like `retention`; `default` covers every source not named.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub wake_settle: HashMap<String, String>,
-    /// The longest a coalesced thread wake waits after its first row.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_max_window: Option<String>,
 }
 
-/// The workspace's `eventLog` section, or an empty one when unset.
 pub fn load_event_log_settings(config_dir: &std::path::Path) -> EventLogSettings {
     load_settings_file(config_dir)
         .ok()
@@ -855,10 +623,6 @@ pub fn load_event_log_settings(config_dir: &std::path::Path) -> EventLogSettings
         .unwrap_or_default()
 }
 
-/// Convert the retired `channels.defaultThread` (a thread or issue URI such as
-/// `cairn://p/CAIRN/3404`) into `defaultProject`, its canonical project key,
-/// unless `defaultProject` is already set. Every writer of `channels` drops the
-/// legacy key, so the conversion holds only until the next channels save.
 fn adopt_legacy_default_thread(mut channels: ChannelsConfig) -> ChannelsConfig {
     if let Some(legacy) = channels.legacy_default_thread.take() {
         if channels.default_project.is_none() {
@@ -877,19 +641,13 @@ fn legacy_default_thread_project(uri: &str) -> Option<String> {
         .map(cairn_uri::canonical_project)
 }
 
-/// Map legacy preferredModels to tier presets.
-///
-/// For each legacy model, find the tier whose default model matches it and
-/// patch that tier. Remaining models are assigned to remaining tiers by position.
-/// This preserves the user's actual model choices across migration.
 fn migrate_legacy_models_to_presets(
     legacy_models: &[Model],
     claude_presets: &mut HashMap<String, Preset>,
     tiers: &[String],
 ) {
-    // Build a map: default_model_str → tier_name for matching
     let default_model_to_tier: HashMap<String, String> = {
-        let defaults = default_claude_presets(Some(31999));
+        let defaults = default_claude_presets(Some(DEFAULT_MAX_THINKING_TOKENS));
         defaults
             .into_iter()
             .map(|(tier, preset)| (preset.model.as_str().to_string(), tier))
@@ -899,7 +657,6 @@ fn migrate_legacy_models_to_presets(
     let mut assigned_tiers: std::collections::HashSet<String> = std::collections::HashSet::new();
     let mut unassigned_models: Vec<Model> = Vec::new();
 
-    // First pass: match legacy models to tiers by their default model
     for legacy_model in legacy_models {
         if let Some(tier) = default_model_to_tier.get(legacy_model.as_str()) {
             if !assigned_tiers.contains(tier) {
@@ -913,7 +670,6 @@ fn migrate_legacy_models_to_presets(
         unassigned_models.push(legacy_model.clone());
     }
 
-    // Second pass: assign remaining models to remaining tiers by position
     let remaining_tiers: Vec<&String> = tiers
         .iter()
         .filter(|t| !assigned_tiers.contains(t.as_str()))
@@ -926,12 +682,6 @@ fn migrate_legacy_models_to_presets(
     }
 }
 
-/// The tier x provider grid a settings file described before `models`,
-/// effective as it last resolved: the shipped cells with the file's laid over
-/// them per backend, and a legacy `activeBackend` expanded into each tier's
-/// default. Read only by the one-time conversion, and kept after the grid is
-/// retired ([`RETIRED_GRID_FILE`]) because a project's tier overrides are
-/// differences from it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LegacyGrid {
@@ -951,13 +701,10 @@ impl LegacyGrid {
 }
 
 impl SettingsFile {
-    /// Decode `buildSlots` with the canonical strict fleet parser: `None` when
-    /// the block is absent, an error when it is present but undecodable.
     pub fn fleet(&self) -> Result<Option<crate::fleet::FleetConfig>, String> {
         self.build_slots.as_ref().map(parse_fleet_block).transpose()
     }
 
-    /// Whether this file still carries any of the retired tier grid keys.
     pub fn has_tier_grid(&self) -> bool {
         self.tier_defaults.is_some()
             || self.tiers.is_some()
@@ -965,15 +712,9 @@ impl SettingsFile {
             || self.active_backend.is_some()
     }
 
-    /// The tier grid this file describes, effective as it last resolved.
-    ///
-    /// The set of known backends is defined in code, not in the file, so every
-    /// shipped provider appears while the user's cells still win; legacy
-    /// `defaultModel` / `preferredModels` patch the Claude cells of a file that
-    /// never had a grid.
     pub fn legacy_grid(&self) -> LegacyGrid {
         let max_thinking_tokens = match self.max_thinking_tokens {
-            None => Some(31999),
+            None => Some(DEFAULT_MAX_THINKING_TOKENS),
             Some(inner) => inner,
         };
         let mut backends = default_grid(max_thinking_tokens);
@@ -1006,12 +747,6 @@ impl SettingsFile {
         }
     }
 
-    /// The per-tier default backends this file describes, narrowed to `tiers`.
-    ///
-    /// Precedence is explicit `tierDefaults`, then the legacy global
-    /// `activeBackend` expanded across every tier (which is what it meant), then
-    /// Claude for every tier. Entries naming a tier that no longer exists are
-    /// dropped rather than persisted, so a deleted tier leaves nothing behind.
     fn resolved_tier_defaults(&self, tiers: &[String]) -> HashMap<String, String> {
         if let Some(configured) = &self.tier_defaults {
             return tiers
@@ -1027,29 +762,12 @@ impl SettingsFile {
         tier_defaults_from_single_backend(legacy, tiers)
     }
 
-    /// The tier list this file describes, defaulted when it names none.
     fn resolved_tiers(&self) -> Vec<String> {
         self.tiers
             .clone()
             .unwrap_or_else(|| LEGACY_TIERS.iter().map(|s| s.to_string()).collect())
     }
 
-    /// The providers a workspace that predates installable providers
-    /// demonstrably depends on, given the backends its stored accounts can
-    /// serve.
-    ///
-    /// Every explicit form of dependence counts, because each one is a place
-    /// the user already told Cairn this provider matters: a tier default or a
-    /// legacy global backend they set, a configured account or host (a
-    /// subscription sign-in among them), call routing pointed through it.
-    /// Credentials are one signal among these rather than the rule — this runs
-    /// exactly once and its answer becomes durable configuration, so a
-    /// credential that later expires or is deleted leaves the provider
-    /// installed and visible.
-    ///
-    /// A tier grid nobody configured defaults every tier to Claude, but that
-    /// default is not the user's choice, so it is not evidence: a fresh
-    /// workspace records no providers and chooses its own (tenet 347).
     fn depended_on_providers(&self, credentialed: &[String]) -> Vec<String> {
         let mut evidence: Vec<String> =
             if self.tier_defaults.is_some() || self.active_backend.is_some() {
@@ -1072,23 +790,17 @@ impl SettingsFile {
         cairn_models_types::catalog::in_catalog_order(evidence)
     }
 
-    /// Convert to Settings DTO with defaults applied.
     pub fn to_settings(&self) -> Settings {
         let max_thinking_tokens = match self.max_thinking_tokens {
-            None => Some(31999),  // Missing field → default enabled
-            Some(inner) => inner, // Explicit value (None or Some(n))
+            None => Some(DEFAULT_MAX_THINKING_TOKENS),
+            Some(inner) => inner,
         };
 
         Settings {
             revision: String::new(),
             models: self.models.clone(),
-            // A built-in provider is never one a workspace installed, even
-            // where an older file still names it.
             enabled_providers: match &self.enabled_providers {
                 Some(enabled) => cairn_models_types::catalog::in_catalog_order(enabled),
-                // Un-migrated: every shipped provider, which is the surface this
-                // workspace already had. `migrate_enabled_providers` narrows it.
-                // An opt-in provider was never part of that surface.
                 None => cairn_models_types::catalog::PROVIDER_CATALOG
                     .iter()
                     .filter(|entry| !entry.opt_in)
@@ -1103,10 +815,10 @@ impl SettingsFile {
             speech_model: non_blank(&self.speech_model),
             embedding_model: non_blank(&self.embedding_model),
             default_recipe: non_blank(&self.default_recipe),
-            system_prompt: String::new(), // Deprecated, always empty
+            system_prompt: String::new(),
             max_thinking_tokens,
             merge_type: self.merge_type.clone().unwrap_or(MergeType::Squash),
-            auto_start_jobs: true, // Always true — setting removed
+            auto_start_jobs: true,
             orphan_cleanup_days: self.orphan_cleanup_days.unwrap_or(3),
             repo_target_sweep_days: self.repo_target_sweep_days.unwrap_or(0).max(0),
             bug_reports: self.bug_reports.unwrap_or(true),
@@ -1147,8 +859,6 @@ impl SettingsFile {
             agy_subscription_tier: self.agy_subscription_tier.clone(),
             agy_plan_choice: self.agy_plan_choice.clone(),
             route_calls_via_openrouter: self.route_calls_via_openrouter.unwrap_or(false),
-            // An explicit operator ceiling only. Absent means the private lane
-            // is bounded by measured host memory alone.
             private_dedicated_process_capacity: self
                 .private_dedicated_process_capacity
                 .filter(|ceiling| *ceiling > 0),
@@ -1160,7 +870,6 @@ impl SettingsFile {
         }
     }
 
-    /// Create from Settings DTO
     pub fn from_settings(settings: &Settings) -> Self {
         Self {
             voice: None,
@@ -1180,7 +889,7 @@ impl SettingsFile {
             preferred_models: None,
             max_thinking_tokens: Some(settings.max_thinking_tokens),
             merge_type: Some(settings.merge_type.clone()),
-            auto_start_jobs: None, // No longer serialized
+            auto_start_jobs: None,
             orphan_cleanup_days: Some(settings.orphan_cleanup_days),
             repo_target_sweep_days: Some(settings.repo_target_sweep_days.max(0)),
             bug_reports: Some(settings.bug_reports),
@@ -1189,7 +898,6 @@ impl SettingsFile {
             transcript_density: Some(settings.transcript_density),
             log_level: Some(settings.log_level),
             log_retention_days: Some(settings.log_retention_days.max(1)),
-            // Omit the default so an all-default settings file stays clean.
             updates: (settings.updates != Default::default()).then_some(settings.updates),
             max_concurrent_executions: Some(settings.max_concurrent_executions.max(1)),
             max_paced_executions: Some(settings.max_paced_executions.max(0)),
@@ -1204,12 +912,10 @@ impl SettingsFile {
             } else {
                 Some(settings.openrouter_routing.clone())
             },
-            // Omit when false so an all-default settings file stays clean.
             route_calls_via_openrouter: settings.route_calls_via_openrouter.then_some(true),
             private_dedicated_process_capacity: settings.private_dedicated_process_capacity,
             channels: (settings.channels != ChannelsConfig::default())
                 .then(|| settings.channels.clone()),
-            // Config-only (YAML, not in the DTO); preserved across saves.
             agy_subscription_tier: None,
             agy_plan_choice: settings.agy_plan_choice.clone(),
             sandbox_deny_read: None,
@@ -1236,19 +942,10 @@ impl SettingsFile {
     }
 }
 
-/// Get the path to the settings file
 pub fn get_settings_path(config_dir: &std::path::Path) -> PathBuf {
     config_dir.join("settings.yaml")
 }
 
-/// Modification stamp of the settings file — `(mtime, len)`, or `None` when it
-/// is absent or unreadable.
-///
-/// Caches that derive a value from settings key on this rather than subscribing
-/// to in-process saves: the config directory is git-backed
-/// (`commit_and_maybe_push`) and is also edited by hand, so a save hook would
-/// miss the changes that arrive from outside this process. One `stat` is cheap
-/// next to reading and YAML-parsing the whole file.
 pub fn settings_file_stamp(config_dir: &std::path::Path) -> Option<crate::file_memo::FileStamp> {
     crate::file_memo::FileStamp::of(&get_settings_path(config_dir))
 }
@@ -1256,12 +953,6 @@ pub fn settings_file_stamp(config_dir: &std::path::Path) -> Option<crate::file_m
 const WORKSPACE_HEADER: &str = "# Cairn Workspace Settings";
 static WORKSPACE_SETTINGS_LOCK: OnceLock<ReentrantMutex<()>> = OnceLock::new();
 
-/// Mutate the workspace settings mapping as one serialized, atomic transaction.
-///
-/// The runner is the sole process owner of the Cairn home, so one process-wide
-/// lock is the canonical concurrency boundary for all `settings.yaml` writers.
-/// The current document is read exactly once while holding that lock. Missing or
-/// YAML-null documents start empty; every other read or parse failure is fatal.
 pub fn mutate_workspace_settings<T>(
     config_dir: &std::path::Path,
     commit_message: &str,
@@ -1274,9 +965,6 @@ pub fn mutate_workspace_settings<T>(
     Ok(outcome.value)
 }
 
-/// The temporary file is synced before atomic replacement. On Unix we also
-/// sync the containing directory. Other platforms provide atomic replacement
-/// and file sync, but no portable directory-sync guarantee through std.
 pub fn mutate_workspace_settings_committed<T>(
     config_dir: &std::path::Path,
     commit_message: &str,
@@ -1314,8 +1002,8 @@ fn mutate_workspace_settings_with_sync<T>(
     let result = mutate(&mut root)?;
 
     if root == original {
-        // A controlled reload must be able to finish directory durability after
-        // an earlier replacement reported a sync error, even without new edits.
+        // WHY: a reload must be able to finish the directory sync an earlier
+        // replacement reported failing, even with no new edits.
         let durability_warning = if content.is_some() {
             sync_directory(config_dir).err()
         } else {
@@ -1339,12 +1027,12 @@ fn mutate_workspace_settings_with_sync<T>(
         .as_file()
         .sync_all()
         .map_err(|error| format!("Failed to sync temporary settings file: {error}"))?;
+    // WHY: persist is the commit point; every later failure carries committed
+    // evidence rather than a pre-commit error.
     temporary
         .persist(&path)
         .map_err(|error| format!("Failed to replace settings file: {}", error.error))?;
 
-    // persist() is the commit point: all subsequent failures carry committed
-    // evidence rather than being returned as pre-commit errors.
     let durability_warning = sync_directory(config_dir).err();
     super::commit_and_maybe_push(
         std::slice::from_ref(&path),
@@ -1366,28 +1054,21 @@ fn sync_settings_directory(config_dir: &std::path::Path) -> Result<(), String> {
         })
 }
 
+// WHY: std has no portable directory fsync, so only Unix syncs the parent.
 #[cfg(not(unix))]
 fn sync_settings_directory(_config_dir: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
-/// The file-log verbosity level (default `Standard`). Read once at process
-/// startup by each binary to seed `LogConfig.level`; logging initializes before
-/// settings load, so changing it takes effect on the next run.
 pub use cairn_platform::logging::load_log_level;
 
-/// `mcp:` in `settings.yaml`: Cairn's own MCP endpoint as agents reach it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct McpEndpointSettings {
-    /// The URL at which an agent on another host reaches this orchestrator's
-    /// `/mcp` endpoint, such as its `tailscale serve` hostname. A durable fact
-    /// about the orch, not a per-session choice. Absent: loopback.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub public_url: Option<String>,
 }
 
-/// The configured `mcp.publicUrl`, if any.
 pub fn load_mcp_public_url(config_dir: &std::path::Path) -> Option<String> {
     load_settings_file(config_dir)
         .ok()
@@ -1397,7 +1078,6 @@ pub fn load_mcp_public_url(config_dir: &std::path::Path) -> Option<String> {
         .filter(|url| !url.is_empty())
 }
 
-/// Load settings from file. Returns defaults if file doesn't exist or is invalid.
 pub fn load_settings(config_dir: &std::path::Path) -> Settings {
     match load_settings_snapshot(config_dir) {
         Ok(settings) => settings,
@@ -1408,8 +1088,6 @@ pub fn load_settings(config_dir: &std::path::Path) -> Settings {
     }
 }
 
-/// Hash the complete document, including keys outside the general settings DTO.
-/// Formatting and comments are not settings changes.
 pub fn settings_revision(root: &serde_yaml::Mapping) -> Result<String, String> {
     use sha2::{Digest, Sha256};
     let yaml = serde_yaml::to_string(root)
@@ -1417,7 +1095,6 @@ pub fn settings_revision(root: &serde_yaml::Mapping) -> Result<String, String> {
     Ok(hex::encode(Sha256::digest(yaml.as_bytes())))
 }
 
-/// Read the values and revision from the same file snapshot.
 pub fn load_settings_snapshot(config_dir: &std::path::Path) -> Result<Settings, String> {
     let content = match std::fs::read_to_string(get_settings_path(config_dir)) {
         Ok(content) => content,
@@ -1431,11 +1108,11 @@ pub fn load_settings_snapshot(config_dir: &std::path::Path) -> Result<Settings, 
         serde_yaml::Value::Null => serde_yaml::Mapping::new(),
         _ => return Err("settings file root is not a mapping".to_string()),
     };
-    // The text deserializer accepts YAML scalar-to-string coercions used by
-    // command arguments; deserializing the parsed Value would reject them.
     let file: SettingsFile = if root.is_empty() {
         SettingsFile::default()
     } else {
+        // WHY: the text deserializer accepts the YAML scalar-to-string coercions
+        // command arguments rely on; the parsed Value would reject them.
         serde_yaml::from_str(&content)
             .map_err(|error| format!("Failed to parse settings file: {error}"))?
     };
@@ -1444,10 +1121,6 @@ pub fn load_settings_snapshot(config_dir: &std::path::Path) -> Result<Settings, 
     Ok(settings)
 }
 
-/// Apply a synchronous multi-store patch only if its settings snapshot is current.
-/// Nested YAML mutations take the same reentrant lock, so no settings writer can
-/// intervene between this comparison and any section replacement. This is not a
-/// rollback transaction for the independent credential and keybind stores.
 pub fn with_settings_revision<T>(
     config_dir: &std::path::Path,
     expected: Option<&str>,
@@ -1466,7 +1139,6 @@ pub fn with_settings_revision<T>(
     apply()
 }
 
-/// Compare only while holding the workspace mutation lock.
 pub fn check_settings_revision(
     root: &serde_yaml::Mapping,
     expected: Option<&str>,
@@ -1482,10 +1154,6 @@ pub fn check_settings_revision(
     Ok(())
 }
 
-/// Resolve the OS-sandbox read denylist for executor cells: the configured
-/// `sandboxDenyRead` paths (with `~` expanded) if present, otherwise the
-/// conservative built-in default. An empty configured list disables the
-/// denylist (writes are still confined).
 pub fn load_browser_network_sensitive_names(config_dir: &std::path::Path) -> Vec<String> {
     load_settings_file(config_dir)
         .ok()
@@ -1503,8 +1171,6 @@ pub fn load_sandbox_deny_read(config_dir: &std::path::Path) -> Vec<PathBuf> {
     }
 }
 
-/// Load user-configured Managed Build Services. Cairn has no built-in service:
-/// dependency reuse for executor cells is owned by the Cargo dependency catalog.
 pub fn load_build_services(
     config_dir: &std::path::Path,
 ) -> HashMap<String, crate::build_services::BuildServiceConfig> {
@@ -1514,12 +1180,6 @@ pub fn load_build_services(
         .unwrap_or_default()
 }
 
-/// Load the per-project map of user-accepted fence-crossing commands from
-/// workspace settings (`projectId -> [command, ...]`). Empty when unset.
-///
-/// Acceptance is the sole unfencing decision for an exact command that is also
-/// declared as a terminal shortcut by that project. A repository can declare the
-/// shortcut but cannot grant itself host access. See `config::dev_commands`.
 pub fn load_accepted_fence_commands(config_dir: &std::path::Path) -> HashMap<String, Vec<String>> {
     load_settings_file(config_dir)
         .ok()
@@ -1527,9 +1187,6 @@ pub fn load_accepted_fence_commands(config_dir: &std::path::Path) -> HashMap<Str
         .unwrap_or_default()
 }
 
-/// Accept or revoke one project command as a fence-crosser, persisting the change
-/// to `acceptedFenceCommands` in `settings.yaml`. Surgical: only that key is
-/// touched. An empty list for a project is dropped from the map.
 pub fn set_accepted_fence_command(
     config_dir: &std::path::Path,
     project_id: &str,
@@ -1561,11 +1218,6 @@ pub fn set_accepted_fence_command(
     })
 }
 
-/// Persist the `enabled` flag for one build service into the `buildServices`
-/// mapping of `settings.yaml`. Every service is user-configured — there are no
-/// built-in entries — so toggling a name this workspace has not configured is an
-/// error rather than a materialized default. Surgical: only the `buildServices`
-/// key is touched, every other setting and the header comment are preserved.
 pub fn set_build_service_enabled(
     config_dir: &std::path::Path,
     name: &str,
@@ -1580,8 +1232,6 @@ pub fn set_build_service_enabled(
     })
 }
 
-/// Insert or replace one build service, preserving the workspace's other
-/// configured services; writing materializes the whole map into the file.
 pub fn upsert_build_service(
     config_dir: &std::path::Path,
     name: &str,
@@ -1593,9 +1243,6 @@ pub fn upsert_build_service(
     })
 }
 
-/// Remove one build service by name. Writes the remaining map verbatim; an
-/// empty result persists as `buildServices: {}`, which reads back the same as
-/// an absent block — no services.
 pub fn delete_build_service(config_dir: &std::path::Path, name: &str) -> Result<(), String> {
     mutate_build_services(config_dir, |map| {
         map.remove(name);
@@ -1628,8 +1275,6 @@ fn mutate_build_services<T>(
 
 const SERVED_API_KEY: &str = "servedApi";
 
-/// The provider keys the operator declared zero-data-retention
-/// (`zeroDataRetentionProviders`), empty when none are.
 pub fn load_zero_data_retention_providers(config_dir: &std::path::Path) -> Vec<String> {
     load_settings_file(config_dir)
         .ok()
@@ -1637,8 +1282,6 @@ pub fn load_zero_data_retention_providers(config_dir: &std::path::Path) -> Vec<S
         .unwrap_or_default()
 }
 
-/// The workspace's `servedApi` section, or an empty one (listener off) when
-/// unset.
 pub fn load_served_api(config_dir: &std::path::Path) -> crate::served_api::ServedApiSettings {
     load_settings_file(config_dir)
         .ok()
@@ -1646,8 +1289,6 @@ pub fn load_served_api(config_dir: &std::path::Path) -> crate::served_api::Serve
         .unwrap_or_default()
 }
 
-/// Replace the `servedApi` section. Surgical: no other key is touched, and an
-/// empty section removes the key.
 pub fn set_served_api(
     config_dir: &std::path::Path,
     served_api: &crate::served_api::ServedApiSettings,
@@ -1670,7 +1311,6 @@ pub fn set_served_api(
 
 const INFERENCE_KEY: &str = "inference";
 
-/// The workspace's `inference` section, or an empty one when unset.
 pub fn load_inference(config_dir: &std::path::Path) -> crate::inference::InferenceSettings {
     load_settings_file(config_dir)
         .ok()
@@ -1678,8 +1318,6 @@ pub fn load_inference(config_dir: &std::path::Path) -> crate::inference::Inferen
         .unwrap_or_default()
 }
 
-/// Replace the `inference` section. Surgical: no other key is touched, and an
-/// empty section removes the key.
 pub fn set_inference(
     config_dir: &std::path::Path,
     inference: &crate::inference::InferenceSettings,
@@ -1700,10 +1338,6 @@ pub fn set_inference(
     })
 }
 
-/// The directory the runner's own executor keeps its cell inventory in: under
-/// the configured build root when there is one, else under the home. Read from
-/// settings, so it is the root the next runner start uses; the build root a
-/// running executor reports is on its executor page.
 pub fn colocated_cell_inventory(config_dir: &std::path::Path) -> PathBuf {
     load_fleet(config_dir)
         .colocated_build_root
@@ -1711,19 +1345,12 @@ pub fn colocated_cell_inventory(config_dir: &std::path::Path) -> PathBuf {
         .join(cairn_common::runtime::BUILD_SLOTS_DIR)
 }
 
-/// Resolve the template variables for build-service config expansion.
-///
-/// `{worktrees}` is always `~/.cairn/worktrees` (the canonical worktree root),
-/// independent of the dev/prod `config_dir`, because worktrees live there in
-/// both modes.
 pub fn build_service_templates(
     config_dir: &std::path::Path,
     worktree: Option<std::path::PathBuf>,
 ) -> crate::build_services::Templates {
     let home = dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let worktrees = home.join(".cairn").join("worktrees");
-    // The build root the runner's executor was started with, which is the one
-    // configured now: a change takes effect for both at the next runner start.
     let build_root = load_fleet(config_dir).colocated_build_root;
     crate::build_services::Templates {
         cache_home: build_root
@@ -1737,7 +1364,6 @@ pub fn build_service_templates(
     }
 }
 
-/// Expand a leading `~` / `~/` to the user's home directory.
 fn expand_home(path: &str) -> PathBuf {
     if let Some(rest) = path.strip_prefix("~/") {
         if let Some(home) = dirs::home_dir() {
@@ -1752,7 +1378,6 @@ fn expand_home(path: &str) -> PathBuf {
     PathBuf::from(path)
 }
 
-/// Load the raw settings file
 pub fn load_settings_file(config_dir: &std::path::Path) -> Result<SettingsFile, String> {
     let path = get_settings_path(config_dir);
 
@@ -1775,7 +1400,6 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "speechModel",
     "embeddingModel",
     "defaultRecipe",
-    // Removed DTO keys remain here so the next save deletes stale YAML.
     "branchPrefix",
     "maxThinkingTokens",
     "mergeType",
@@ -1790,7 +1414,6 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "logRetentionDays",
     "maxConcurrentExecutions",
     "maxPacedExecutions",
-    // Retired: remove the obsolete per-thread bounds from existing YAML on save.
     "maxOpenChildrenPerThread",
     "maxOpenPrsPerThread",
     "threadCompactThreshold",
@@ -1803,9 +1426,7 @@ const SETTINGS_DTO_KEYS: &[&str] = &[
     "channels",
     "privateDedicatedProcessCapacity",
     "updates",
-    // Retired, but must stay listed so an existing YAML key is removed on save.
     "subscriptionFees",
-    // Legacy DTO-owned fields are removed once their values have migrated.
     "defaultModel",
     "preferredModels",
     "autoStartJobs",
@@ -1832,15 +1453,12 @@ fn merge_settings_keys(
             }
         }
     }
-    // The tier grid is no DTO key, but a save retires it like one, and only
-    // once `models` is written: until then the grid is the only record of
-    // the user's model choices, and the one-time conversion still reads it.
+    // WHY: until `models` is written the tier grid is the only record of the
+    // user's model choices, and the one-time conversion still reads it.
     retire_grid_in(config_dir, root)?;
     Ok(())
 }
 
-/// Persist a successful session-open tier observation without touching credentials.
-/// Repeated observations preserve detection time so reconciliation can memoize.
 pub fn observe_agy_subscription_tier(
     config_dir: &std::path::Path,
     tier: Option<(&str, &str)>,
@@ -1888,18 +1506,12 @@ pub fn observe_agy_subscription_tier(
     )
 }
 
-/// Save only the top-level keys owned by the general Settings DTO.
 pub fn save_settings(config_dir: &std::path::Path, settings: &Settings) -> Result<(), String> {
     mutate_workspace_settings(config_dir, "cairn: update settings", |root| {
         merge_settings_keys(config_dir, root, settings)
     })
 }
 
-/// Apply a partial general-settings update to the latest on-disk document.
-///
-/// Loading the effective DTO, applying the patch, and merging its owned keys all
-/// happen under the workspace settings lock. Concurrent partial requests can
-/// therefore update disjoint fields without restoring stale values.
 pub fn update_settings(
     config_dir: &std::path::Path,
     input: UpdateSettings,
@@ -1940,10 +1552,6 @@ pub fn update_settings(
     })
 }
 
-/// Take every provider this update uninstalled off the ladder and out of
-/// every hand-picked pool. A pool or ladder entry naming a provider the
-/// workspace no longer has could never be selected, so it goes with the
-/// provider rather than lingering as a candidate that always refuses.
 fn drop_removed_providers(settings: &mut Settings, enabled_before: &[String]) {
     let Some(models) = settings.models.as_mut() else {
         return;
@@ -1961,10 +1569,6 @@ fn drop_removed_providers(settings: &mut Settings, enabled_before: &[String]) {
     }
 }
 
-/// The tier grid `file` describes, converted into pools and a ladder. The
-/// grid is the effective one ([`SettingsFile::legacy_grid`]), so shipped
-/// cells the user never edited count, and a legacy `activeBackend` has
-/// already become each tier's default.
 pub fn convert_settings_tiers(file: &SettingsFile, enabled: &[String]) -> Conversion {
     let mut conversion = convert_tiers(
         &file.legacy_grid().as_tiers(),
@@ -1972,8 +1576,6 @@ pub fn convert_settings_tiers(file: &SettingsFile, enabled: &[String]) -> Conver
         non_blank(&file.decision_model).as_deref(),
     );
     let skipped = cells_of_disabled_providers(file.backends.as_ref(), enabled);
-    // The Models page notice reads `conversion_notes`, so the skipped cells
-    // go there as well as to the log.
     conversion
         .models
         .conversion_notes
@@ -1982,10 +1584,6 @@ pub fn convert_settings_tiers(file: &SettingsFile, enabled: &[String]) -> Conver
     conversion
 }
 
-/// The cells the user configured for providers that are not enabled. Only
-/// enabled providers reach the ladder and the grid is retired afterwards, so
-/// these are named rather than dropped in silence. Read from the user's own
-/// file, not the effective grid, so shipped cells nobody chose stay unnamed.
 fn cells_of_disabled_providers(
     backends: Option<&HashMap<String, HashMap<String, Preset>>>,
     enabled: &[String],
@@ -2019,19 +1617,8 @@ fn cells_of_disabled_providers(
 
 const MODELS_KEY: &str = "models";
 
-/// The keys of the tier grid that `models` replaces.
 const TIER_GRID_KEYS: &[&str] = &["tierDefaults", "tiers", "backends", "activeBackend"];
 
-/// Convert this workspace's tier grid into pools and a ladder, once.
-///
-/// Writes `models` and returns the conversion notes, or `None` when the file
-/// already has a `models` key, which is the whole guard: running it again
-/// never revisits the user's pools. A workspace with no file, or one that
-/// never touched the grid, converts the shipped cells, which is the seed a
-/// fresh install starts from.
-///
-/// The tier keys stay on disk; [`retire_tier_keys`] removes them once nothing
-/// resolves against them.
 pub fn migrate_models(
     config_dir: &std::path::Path,
     enabled: &[String],
@@ -2055,11 +1642,6 @@ pub fn migrate_models(
     })
 }
 
-/// Remove the tier grid from the file, and restate `decisionModel` in the
-/// pools' vocabulary (`codex/lg` becomes the model that cell held).
-///
-/// Returns whether anything was removed. Refused while `models` is absent:
-/// the grid is then the only record of the user's model choices.
 pub fn retire_tier_keys(config_dir: &std::path::Path) -> Result<bool, String> {
     mutate_workspace_settings(config_dir, "cairn: retire the tier grid", |root| {
         if !TIER_GRID_KEYS.iter().any(|key| root.contains_key(*key)) {
@@ -2074,14 +1656,8 @@ pub fn retire_tier_keys(config_dir: &std::path::Path) -> Result<bool, String> {
     })
 }
 
-/// The ladder-entry keys that once gave a model its own launch effort.
 const RETIRED_RUNG_KEYS: &[&str] = &["effort", "effortLevel"];
 
-/// Remove the per-model efforts earlier versions stored on ladder entries.
-///
-/// Effort is chosen for the work, never for the model, so nothing reads these
-/// keys; but a settings write edits the file in place, so without this they
-/// would stay on disk indefinitely. Returns whether anything was removed.
 pub fn retire_rung_efforts(config_dir: &std::path::Path) -> Result<bool, String> {
     mutate_workspace_settings(
         config_dir,
@@ -2106,18 +1682,8 @@ pub fn retire_rung_efforts(config_dir: &std::path::Path) -> Result<bool, String>
     )
 }
 
-/// The file in the config directory that keeps the workspace's `models` as it
-/// was when its numeric ladder levels were retired: the backup of what the
-/// conversion read. Nothing reads it.
 pub const RETIRED_LEVELS_FILE: &str = "models-levels.retired.yaml";
 
-/// Rewrite `models` without numeric levels: band pools ranked by their old
-/// `band.min`, highest first, become `band: true`, and each ladder entry's
-/// `level` becomes the band it fell in (see the `models` reader in
-/// [`crate::allotment`], which does the conversion; every read already sees
-/// its result). The old block is archived to [`RETIRED_LEVELS_FILE`] first.
-///
-/// Returns whether anything was rewritten; a second run changes nothing.
 pub fn retire_ladder_levels(config_dir: &std::path::Path) -> Result<bool, String> {
     mutate_workspace_settings(
         config_dir,
@@ -2142,11 +1708,6 @@ pub fn retire_ladder_levels(config_dir: &std::path::Path) -> Result<bool, String
     )
 }
 
-/// The workspace's band table from before levels were retired, as (band id,
-/// min): read from [`RETIRED_LEVELS_FILE`], else from a `settings.yaml` not
-/// yet rewritten, else empty. A project overlay's leftover levels were
-/// written against this table, so they resolve against it
-/// ([`crate::allotment::ModelsOverlay::resolve_retired_levels`]).
 pub fn archived_band_mins(config_dir: &std::path::Path) -> Vec<(String, f64)> {
     let mins = |text: &str| -> Vec<(String, f64)> {
         let Ok(root) = serde_yaml::from_str::<serde_yaml::Value>(text) else {
@@ -2175,8 +1736,6 @@ pub fn archived_band_mins(config_dir: &std::path::Path) -> Vec<(String, f64)> {
     .unwrap_or_default()
 }
 
-/// Keep the `models` block that held levels beside `settings.yaml`. The
-/// first archive is kept: a later one can only be levels restored by hand.
 fn archive_retired_levels(
     config_dir: &std::path::Path,
     models: &serde_yaml::Value,
@@ -2200,18 +1759,8 @@ fn archive_retired_levels(
     .map_err(|error| format!("Failed to write {}: {error}", path.display()))
 }
 
-/// The file in the config directory that keeps the workspace's tier grid as
-/// it was when it was retired from `settings.yaml`.
-///
-/// A project's `.cairn/config.yaml` may still carry tier overrides (a project
-/// cloned later, a branch that predates the conversion). Those are
-/// differences from this workspace's grid, so they convert against it, in
-/// memory, whenever they are read. Nothing else reads the file.
 pub const RETIRED_GRID_FILE: &str = "tier-grid.retired.yaml";
 
-/// Keep `grid` beside `settings.yaml` for later overlay conversions. The
-/// first retirement's grid is kept: a later one can only be a grid restored
-/// by hand, which the conversion never read.
 fn archive_retired_grid(config_dir: &std::path::Path, grid: &LegacyGrid) -> Result<(), String> {
     let path = config_dir.join(RETIRED_GRID_FILE);
     if path.exists() {
@@ -2230,9 +1779,6 @@ fn archive_retired_grid(config_dir: &std::path::Path, grid: &LegacyGrid) -> Resu
     .map_err(|error| format!("Failed to write {}: {error}", path.display()))
 }
 
-/// The workspace grid a project's tier overrides are differences from: the
-/// grid still in `settings.yaml`, else the one archived when it was retired,
-/// else the shipped grid (a workspace that never had one of its own).
 pub fn workspace_legacy_grid(config_dir: &std::path::Path) -> Result<LegacyGrid, String> {
     let file = load_settings_file(config_dir)?;
     if file.has_tier_grid() {
@@ -2247,9 +1793,6 @@ pub fn workspace_legacy_grid(config_dir: &std::path::Path) -> Result<LegacyGrid,
     }
 }
 
-/// Restate `decisionModel` against the grid `root` still holds, archive the
-/// grid ([`RETIRED_GRID_FILE`]), then remove it. A no-op returning `false`
-/// while `models` is absent or the grid is already gone.
 fn retire_grid_in(
     config_dir: &std::path::Path,
     root: &mut serde_yaml::Mapping,
@@ -2276,14 +1819,6 @@ fn retire_grid_in(
     Ok(true)
 }
 
-/// Record which providers an existing workspace has installed, once.
-///
-/// `credentialed` is the set of backend keys the workspace's stored accounts
-/// can serve; the caller supplies it because credentials live in the identity
-/// store, not in `settings.yaml`. Returns the set it wrote, or `None` when the
-/// workspace has already answered this question — running it again must never
-/// re-derive enablement from current credentials, which is precisely the
-/// coupling this setting exists to break.
 pub fn migrate_enabled_providers(
     config_dir: &std::path::Path,
     credentialed: &[String],
@@ -2304,9 +1839,6 @@ pub fn migrate_enabled_providers(
     })
 }
 
-/// Take every provider Cairn provides itself out of `enabledProviders` and say
-/// which: a workspace never installs one (Cairn inference lists its models
-/// whenever it has a deployment), so naming it there says something untrue.
 pub fn retire_built_in_providers(config_dir: &std::path::Path) -> Result<Vec<String>, String> {
     mutate_workspace_settings(config_dir, "cairn: retire built-in providers", |root| {
         let key = serde_yaml::Value::String("enabledProviders".to_string());
@@ -2325,22 +1857,6 @@ pub fn retire_built_in_providers(config_dir: &std::path::Path) -> Result<Vec<Str
     })
 }
 
-/// Refuse an enablement change that would leave configuration pointing at a
-/// provider the workspace no longer has.
-///
-/// Removal is prospective configuration, so it may not quietly rewrite the
-/// user's other choices to make itself valid, and it may not leave a tier
-/// resolving to nothing. Each refusal names the exact obstacle and the change
-/// that would clear it, so the caller can offer a replacement in the same
-/// update. Credentials are never consulted here: removing a provider from a
-/// workspace does not touch its stored accounts.
-/// The names this workspace's providers go by, for the messages a settings
-/// refusal produces.
-///
-/// A shipped provider's name is in the catalog, which this module can read. A
-/// custom provider's name is in the identity store, which it cannot — so the
-/// caller that has one supplies the names, and a caller without one (a test, a
-/// path where no custom provider can be involved) supplies none and gets keys.
 #[derive(Debug, Default, Clone)]
 pub struct ProviderNames(std::collections::HashMap<String, String>);
 
@@ -2349,10 +1865,6 @@ impl ProviderNames {
         Self(names.into_iter().collect())
     }
 
-    /// What to call `key` in prose: the operator's name for a custom provider,
-    /// the product name for a shipped one, and the raw key when neither is
-    /// known — which is still better than saying nothing about which provider
-    /// the message is about.
     fn label(&self, key: &str) -> String {
         self.0
             .get(key)
@@ -2371,8 +1883,6 @@ fn validate_enabled_providers(
     provider_names: &ProviderNames,
 ) -> Result<(), String> {
     use cairn_models_types::catalog;
-    // A workspace may start with none (a fresh one chooses its own), but a
-    // change never takes its last provider away.
     if enablement_changed && settings.enabled_providers.is_empty() {
         return Err(
             "A workspace needs at least one provider. Add a provider before removing this one."
@@ -2415,20 +1925,16 @@ fn validate_enabled_providers(
     Ok(())
 }
 
-/// A stored model default, with a blank value read as unset.
 fn non_blank(model: &Option<String>) -> Option<String> {
     model.clone().filter(|model| !model.trim().is_empty())
 }
 
-/// A model default as written: trimmed, and blank means unset.
 fn trimmed_model(value: Option<String>) -> Option<String> {
     value
         .map(|model| model.trim().to_string())
         .filter(|model| !model.is_empty())
 }
 
-/// `defaultRecipe` must be a recipe id. Whether it names a recipe that loads
-/// is asked where it is used: a project's own recipes are invisible here.
 fn validate_default_recipe(settings: &Settings) -> Result<(), String> {
     match settings.default_recipe.as_deref() {
         Some(id) if !cairn_domain::is_recipe_id(id) => Err(format!(
@@ -2522,19 +2028,15 @@ fn apply_settings_update(current: &mut Settings, input: UpdateSettings) {
         current.route_calls_via_openrouter = value;
     }
     if let Some(value) = input.private_dedicated_process_capacity {
-        // Zero clears the ceiling, returning the lane to measured memory alone.
         current.private_dedicated_process_capacity = (value > 0).then_some(value);
     }
     if let Some(mut value) = input.channels {
-        // `purpose` has one writer, the operator's `cairn://channels` patch
-        // (`set_purpose`). A general save carries the settings panel's whole
-        // `channels` snapshot, so without this a purpose set after the panel
-        // loaded would be restored to the stale value by the next toggle.
+        // WHY: purpose and defaultProject have one writer, the cairn://channels
+        // patch; the panel's whole-block snapshot would restore stale values.
         value.app.purpose = current.channels.app.purpose.take();
         value.imessage.purpose = current.channels.imessage.purpose.take();
         value.telegram.purpose = current.channels.telegram.purpose.take();
         value.discord.purpose = current.channels.discord.purpose.take();
-        // `defaultProject` has the same single writer, the same patch.
         value.default_project = current.channels.default_project.take();
         value.legacy_default_thread = None;
         current.channels = value;
@@ -2546,7 +2048,6 @@ mod tests {
     use super::*;
     use tempfile::TempDir;
 
-    /// Build a default Settings for test use (avoids repeating all fields).
     fn test_settings() -> Settings {
         SettingsFile::default().to_settings()
     }
@@ -2708,8 +2209,6 @@ mod tests {
             "settings save left repo dirty"
         );
 
-        // The writer's push is fire-and-forget; drive it synchronously to assert
-        // the workspace remote advanced.
         crate::push_workspace_repo_best_effort(&home);
         let branch = git_branch(&home);
         assert_eq!(
@@ -2761,7 +2260,6 @@ mod tests {
         let serialized = serde_yaml::to_string(&SettingsFile::from_settings(&settings)).unwrap();
         assert!(serialized.contains("maxConcurrentExecutions: 1"));
 
-        // The retired per-thread cap still loads, and the next save drops it.
         let dir = tempfile::tempdir().unwrap();
         let path = get_settings_path(dir.path());
         std::fs::write(
@@ -2843,7 +2341,6 @@ mod tests {
 
     #[test]
     fn private_dedicated_process_capacity_is_an_opt_in_ceiling() {
-        // No default count gates ordinary session admission.
         let absent: SettingsFile = serde_yaml::from_str("{}").unwrap();
         assert_eq!(
             absent.to_settings().private_dedicated_process_capacity,
@@ -2903,7 +2400,7 @@ mod tests {
         assert_eq!(restored.max_thinking_tokens, settings.max_thinking_tokens);
         assert_eq!(restored.merge_type, settings.merge_type);
         assert_eq!(restored.repo_target_sweep_days, 14);
-        assert!(restored.auto_start_jobs); // Always true
+        assert!(restored.auto_start_jobs);
         assert_eq!(
             restored.thinking_display_mode,
             settings.thinking_display_mode
@@ -2946,9 +2443,6 @@ mod tests {
         assert_eq!(loaded.seed_eras, 9);
     }
 
-    /// Every `SettingsFile` key that `save_settings` does not own, with the
-    /// writer that does. A key in neither this table nor `SETTINGS_DTO_KEYS`
-    /// is one a settings-panel save silently drops.
     const OWNED_ELSEWHERE: &[(&str, &str)] = &[
         ("voice", "set_voice_preferences"),
         ("tierDefaults", "retire_grid_in (TIER_GRID_KEYS)"),
@@ -2988,9 +2482,6 @@ mod tests {
         ("judgment", "hand-edited YAML (load_judgment_settings)"),
     ];
 
-    /// The top-level keys `SettingsFile` reads, as serde names them (renames
-    /// applied, read-only legacy fields included), taken from the field list
-    /// its derived `Deserialize` hands to `deserialize_struct`.
     fn settings_file_keys() -> &'static [&'static str] {
         struct FieldNames<'a>(&'a mut &'static [&'static str]);
         impl<'de> serde::Deserializer<'de> for FieldNames<'_> {
@@ -3042,7 +2533,6 @@ mod tests {
              or to OWNED_ELSEWHERE naming the writer that does"
         );
 
-        // Positive control: a field nobody lists is reported.
         let mut with_new_field = keys.to_vec();
         with_new_field.push("brandNewSetting");
         assert_eq!(unowned_settings_keys(&with_new_field), ["brandNewSetting"]);
@@ -3058,7 +2548,6 @@ mod tests {
             );
         }
 
-        // Whatever the DTO serializes, the save must carry.
         let serialized =
             serde_yaml::to_value(SettingsFile::from_settings(&test_settings())).unwrap();
         for key in serialized.as_mapping().unwrap().keys() {
@@ -3162,9 +2651,6 @@ mod tests {
         );
     }
 
-    /// A price used to be typed in per backend; it now comes from each
-    /// account's plan. A file that still carries the old map loads, ignores
-    /// it, and loses it on the next save.
     #[test]
     fn the_retired_fee_map_is_ignored_and_dropped_on_save() {
         let temp = TempDir::new().unwrap();
@@ -3180,9 +2666,6 @@ mod tests {
         assert!(saved.contains("mergeType"), "{saved}");
     }
 
-    /// `agents.mcpTransport` once switched locally spawned agents to the HTTP
-    /// endpoint; every such agent now attaches over stdio. A file that still
-    /// names the key loads as though it did not.
     #[test]
     fn the_retired_agent_mcp_transport_is_ignored() {
         let temp = TempDir::new().unwrap();
@@ -3230,12 +2713,10 @@ mod tests {
             ..test_settings()
         };
 
-        // DTO -> file -> DTO survives.
         let file = SettingsFile::from_settings(&settings);
         let restored = file.to_settings();
         assert_eq!(restored.openrouter_routing, routing);
 
-        // YAML load/save survives, and an all-default routing serializes to absent.
         let yaml = serde_yaml::to_string(&file).unwrap();
         assert!(yaml.contains("openrouterRouting"));
         let parsed: SettingsFile = serde_yaml::from_str(&yaml).unwrap();
@@ -3255,7 +2736,6 @@ mod tests {
             serde_json::from_value(serde_json::json!({ "decisionModel": " qwen36 " })).unwrap(),
         );
         assert_eq!(current.decision_model.as_deref(), Some("qwen36"));
-        // Omitted leaves it alone; null and blank both return it to the catalog.
         apply_settings_update(&mut current, UpdateSettings::default());
         assert_eq!(current.decision_model.as_deref(), Some("qwen36"));
         apply_settings_update(
@@ -3280,7 +2760,6 @@ mod tests {
         );
         assert!(validate_default_recipe(&current).is_ok());
 
-        // A path or file name is refused when written, naming the setting.
         current.default_recipe = Some("recipes/build.yaml".into());
         validate_default_recipe(&current).unwrap_err();
     }
@@ -3313,7 +2792,6 @@ mod tests {
         let dir = temp.path();
         std::fs::write(get_settings_path(dir), "logLevel: standard\n").unwrap();
 
-        // Accept a command for a project.
         set_accepted_fence_command(dir, "proj-1", "bun run dev:instance", true).unwrap();
         assert_eq!(
             load_accepted_fence_commands(dir)
@@ -3322,11 +2800,9 @@ mod tests {
             Some(&["bun run dev:instance".to_string()][..])
         );
 
-        // Accepting again is idempotent (no duplicate).
         set_accepted_fence_command(dir, "proj-1", "bun run dev:instance", true).unwrap();
         assert_eq!(load_accepted_fence_commands(dir)["proj-1"].len(), 1);
 
-        // Revoke drops the now-empty project entry entirely.
         set_accepted_fence_command(dir, "proj-1", "bun run dev:instance", false).unwrap();
         assert!(load_accepted_fence_commands(dir).is_empty());
     }
@@ -3338,9 +2814,6 @@ mod tests {
         let dir = temp.path();
         std::fs::write(get_settings_path(dir), "logLevel: verbose\n").unwrap();
 
-        // Every build service is user-configured: #3493 replaced the managed
-        // sccache default with Cargo dependency catalogs, so there is no
-        // built-in entry for a toggle to find.
         assert!(
             set_build_service_enabled(dir, "nope", true).is_err(),
             "a service this workspace never configured cannot be toggled"
@@ -3361,16 +2834,12 @@ mod tests {
         set_build_service_enabled(dir, "my-daemon", true).unwrap();
         assert!(load_build_services(dir)["my-daemon"].enabled);
 
-        // The surgical write leaves every unrelated setting alone — which the
-        // old comment claimed and nothing checked.
         assert_eq!(
             load_settings_file(dir).unwrap().log_level,
             Some(LogLevel::Verbose)
         );
     }
 
-    /// The retired `defaultThread` names its project once as `defaultProject`;
-    /// an explicit `defaultProject` wins, and no save writes the old key.
     #[test]
     fn a_legacy_default_thread_becomes_the_default_project() {
         let legacy: SettingsFile = serde_yaml::from_str(
@@ -3416,7 +2885,6 @@ mod tests {
         settings.channels.app.purpose = Some("everything else".into());
         save_settings(dir.path(), &settings).unwrap();
 
-        // The panel's snapshot predates every purpose: one stale, the rest absent.
         let mut snapshot = test_settings().channels;
         snapshot.discord.enabled = true;
         snapshot.discord.purpose = Some("stale".into());
@@ -3487,8 +2955,6 @@ mod tests {
         .is_err());
     }
 
-    /// A file that still names the retired bginf link loads every other
-    /// section, and the next write of the inference section drops the link.
     #[test]
     fn a_settings_file_naming_the_retired_bginf_link_still_loads() {
         let dir = tempfile::tempdir().unwrap();
@@ -3694,7 +3160,6 @@ futureUserKey:
 
     #[test]
     fn test_legacy_custom_models_assigned_by_position() {
-        // A user with a custom/unknown model in their preferred list
         let yaml = r#"
 preferredModels:
   - custom-model-v2
@@ -3704,14 +3169,11 @@ preferredModels:
         let grid = file.legacy_grid();
 
         let claude = &grid.backends["claude"];
-        // custom-model-v2 doesn't match any default → assigned to first remaining tier (sm)
         assert_eq!(claude["sm"].model, Model::new("custom-model-v2"));
     }
 
     #[test]
     fn an_explicit_tier_defaults_map_wins_over_a_legacy_active_backend() {
-        // A file carrying both is not ambiguous: the per-tier map is the current
-        // vocabulary and the global key is what it superseded.
         let yaml = r#"
 activeBackend: codex
 tierDefaults:
@@ -3824,22 +3286,6 @@ buildSlots:
         );
     }
 
-    /// The retired `acquisitionDeadlineSeconds` is IGNORED rather than adopted,
-    /// and a value below the floor is read as the leftover it is.
-    ///
-    /// This is the inverse of what this test once asserted, and the reversal is
-    /// the fix. The old assertion was that carrying the number forward avoided
-    /// "silently resetting a machine's tuning" — but the two keys never named
-    /// the same quantity. `acquisitionDeadlineSeconds` was a per-attempt queue
-    /// budget that a ten-minute executor-side pause compensated for; CAIRN-3268
-    /// made the field a TOTAL wait with no such compensation. Carrying 20 across
-    /// that rename did not preserve tuning, it cut the fleet's patience to 3% of
-    /// its intended value — and then `set_fleet` re-serialized it under the new
-    /// name, so nothing downstream could tell it from a number an operator had
-    /// chosen. Every check on that fleet abandoned its machine after twenty
-    /// seconds (CAIRN-3429). An alias migrates a spelling; it cannot migrate a
-    /// semantics, and pretending otherwise is worse than resetting to a default
-    /// the operator can see and change.
     #[test]
     fn the_retired_acquisition_deadline_does_not_become_a_wait_horizon() {
         let file: SettingsFile = serde_yaml::from_str(
@@ -3852,8 +3298,6 @@ buildSlots:
             "the retired key names a quantity this field is not, so it supplies nothing"
         );
 
-        // The already-laundered case: the number reached the new spelling before
-        // the alias was removed, so only the floor can still catch it.
         let laundered: SettingsFile =
             serde_yaml::from_str("buildSlots:\n  capacityWaitHorizonSeconds: 20\n").unwrap();
         let laundered = laundered.fleet().unwrap().unwrap();
@@ -3863,9 +3307,6 @@ buildSlots:
         );
     }
 
-    /// The heal happens on load, so the number the scheduler spends and the
-    /// number the operator sees in the Fleet editor are the same one. Reading a
-    /// 20 in a form whose save button then refuses it is its own small lie.
     #[test]
     fn a_leftover_horizon_is_healed_where_the_config_is_read() {
         use tempfile::TempDir;
@@ -3916,9 +3357,6 @@ buildSlots:
         }
     }
 
-    /// Old settings must retain their enrollment while the next write drops the
-    /// retired key. Removing it outright trips `deny_unknown_fields` and makes
-    /// `load_fleet` silently return an empty fleet.
     #[test]
     fn a_settings_file_naming_the_retired_tunnel_port_still_loads_its_fleet() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -3979,8 +3417,6 @@ buildSlots:
             .is_none());
     }
 
-    /// A whole-fleet write carries a snapshot read earlier, so it must not
-    /// be able to set, clear, or restore a role; only `mutate_fleet` can.
     #[test]
     fn set_fleet_keeps_the_roles_on_disk_and_mutate_fleet_changes_them() {
         use crate::fleet::{FleetConfig, MachineRole, COLOCATED_EXECUTOR_ID};
@@ -4007,7 +3443,6 @@ buildSlots:
             "the written roles are published"
         );
 
-        // A snapshot taken before the role was set, written back.
         super::set_fleet(dir, &stale).unwrap();
         assert_eq!(
             super::load_fleet(dir).machine_role(COLOCATED_EXECUTOR_ID),
@@ -4015,7 +3450,6 @@ buildSlots:
             "a stale whole-fleet write does not undo the role"
         );
 
-        // Nor can a whole-fleet write set one.
         let mut forged = super::load_fleet(dir);
         forged.set_machine_role(COLOCATED_EXECUTOR_ID, MachineRole::General);
         super::set_fleet(dir, &forged).unwrap();
@@ -4024,7 +3458,6 @@ buildSlots:
             MachineRole::InferenceOnly
         );
 
-        // A broken block is refused, not overwritten with defaults.
         std::fs::write(
             super::get_settings_path(dir),
             "buildSlots: [not, a, mapping]\n",
@@ -4238,9 +3671,6 @@ mod enabled_provider_tests {
 
     #[test]
     fn an_unmigrated_workspace_still_sees_every_shipped_provider() {
-        // Absent is not "nothing installed"; it is "never asked". Reading it as
-        // the full catalog is what makes this change invisible until the
-        // migration has actually looked at the workspace's evidence.
         let file: SettingsFile = serde_yaml::from_str("tiers: [sm, md, lg]\n").unwrap();
         let expected: Vec<String> = cairn_models_types::catalog::PROVIDER_CATALOG
             .iter()
@@ -4249,7 +3679,6 @@ mod enabled_provider_tests {
             .collect();
         let enabled = file.to_settings().enabled_providers;
         assert_eq!(enabled, expected);
-        // Antigravity is added by choice, never assumed.
         assert!(!enabled
             .iter()
             .any(|key| key == cairn_models_types::catalog::AGY_BACKEND_KEY));
@@ -4273,7 +3702,6 @@ routeCallsViaOpenRouter: true
 "#,
         );
 
-        // "native" is a credential target, not a shipped provider; it drops out.
         let enabled = migrate_enabled_providers(
             temp.path(),
             &["opencode-go".to_string(), "native".to_string()],
@@ -4300,8 +3728,6 @@ routeCallsViaOpenRouter: true
 
     #[test]
     fn a_fresh_workspace_records_no_providers_and_still_saves_settings() {
-        // The tier grid nobody configured defaults to Claude, which is not a
-        // choice the user made.
         for yaml in ["", "tiers: [sm, md, lg]\n"] {
             let temp = TempDir::new().unwrap();
             write_settings(temp.path(), yaml);
@@ -4311,7 +3737,6 @@ routeCallsViaOpenRouter: true
             assert!(enabled.is_empty(), "{yaml:?}: {enabled:?}");
             assert_eq!(recorded(temp.path()).unwrap(), Vec::<String>::new());
 
-            // Any other change to a workspace with none still saves.
             let settings = update_settings(
                 temp.path(),
                 UpdateSettings {
@@ -4355,8 +3780,6 @@ routeCallsViaOpenRouter: true
             .unwrap();
         assert_eq!(first, vec!["claude"]);
 
-        // A credential added later does not install a provider, and a
-        // credential removed later does not uninstall one.
         let second = migrate_enabled_providers(temp.path(), &["ollama".to_string()]).unwrap();
         assert!(second.is_none(), "the migration must not run twice");
         assert_eq!(recorded(temp.path()).unwrap(), first);
@@ -4416,7 +3839,6 @@ routeCallsViaOpenRouter: true
         )
         .unwrap_err();
 
-        // Turning the routing off in the same change clears the obstacle.
         let settings = update_settings(
             temp.path(),
             UpdateSettings {
@@ -4459,8 +3881,6 @@ routeCallsViaOpenRouter: true
         .unwrap_err();
     }
 
-    // === The one-time conversion from the tier grid to `models` ===
-
     use crate::allotment::{model_ref, AllotmentEntry};
 
     fn enabled(keys: &[&str]) -> Vec<String> {
@@ -4488,9 +3908,6 @@ routeCallsViaOpenRouter: true
             .collect()
     }
 
-    /// MD defaults to OpenCode Go's glm while MD on Claude is still the
-    /// shipped sonnet cell; every cell of an installed provider lands in its
-    /// tier's band, shipped or edited.
     #[test]
     fn the_operators_grid_converts_with_shipped_cells_counted() {
         let temp = TempDir::new().unwrap();
@@ -4513,7 +3930,6 @@ routeCallsViaOpenRouter: true
         );
         assert_eq!(band(&models, "sm"), ["claude/haiku", "codex/gpt-5.6-luna"]);
         assert_eq!(band(&models, "lg"), ["claude/opus", "codex/gpt-5.6-sol"]);
-        // OpenRouter's shipped cells are not carried: it is not installed.
         assert!(models
             .ladder
             .iter()
@@ -4522,8 +3938,6 @@ routeCallsViaOpenRouter: true
         assert_eq!(models.default_models, [AllotmentEntry::Pool("md".into())]);
     }
 
-    /// The conversion writes only `models`; a second run changes nothing; a
-    /// general save then retires the grid, restating `decisionModel` first.
     #[test]
     fn the_conversion_writes_models_beside_the_grid_and_a_second_run_changes_nothing() {
         let temp = TempDir::new().unwrap();
@@ -4545,7 +3959,6 @@ routeCallsViaOpenRouter: true
         let after_second = std::fs::read_to_string(get_settings_path(temp.path())).unwrap();
         assert_eq!(after_first, after_second);
 
-        // A settings save keeps the converted models and retires the grid.
         update_settings(
             temp.path(),
             UpdateSettings {
@@ -4562,8 +3975,6 @@ routeCallsViaOpenRouter: true
         assert!(!retire_tier_keys(temp.path()).unwrap());
     }
 
-    /// A save before the conversion has run leaves the grid in place: it is
-    /// then the only record of the user's model choices.
     #[test]
     fn a_save_before_conversion_keeps_the_grid() {
         let temp = TempDir::new().unwrap();
@@ -4598,9 +4009,6 @@ routeCallsViaOpenRouter: true
         assert!(band(&models, "md").is_empty());
     }
 
-    /// A ladder that still holds the per-model efforts of an earlier version
-    /// loads with them ignored, and the retirement removes them from the file
-    /// and nothing else.
     #[test]
     fn stored_rung_efforts_load_and_are_retired_from_the_file() {
         let temp = TempDir::new().unwrap();
@@ -4624,10 +4032,6 @@ routeCallsViaOpenRouter: true
         );
     }
 
-    /// The operator's file as it stood: four band pools with mins, sixteen
-    /// sourced levels, four `fastMode` options. Every model is kept in the
-    /// band its level fell in, the old block is archived, and a second run
-    /// changes nothing.
     #[test]
     fn stored_ladder_levels_become_bands_with_every_model_kept() {
         let temp = TempDir::new().unwrap();
@@ -4788,7 +4192,6 @@ mod owned_drain_tests {
         let dir = tempfile::tempdir().unwrap();
         let yaml = "buildSlots:\n  drainedMachines: [local, remote]\n";
         std::fs::write(get_settings_path(dir.path()), yaml).unwrap();
-        // Plain fleet DTOs do not import legacy authorization.
         let dto: crate::fleet::FleetConfig =
             serde_yaml::from_str("drainedMachines: [local]").unwrap();
         assert!(!dto.is_machine_drained("colocated"));
@@ -4892,7 +4295,6 @@ mod owned_drain_tests {
     fn settings_saves_and_desktop_conversion_preserve_owned_authority() {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(get_settings_path(dir.path()), "buildSlots:\n  drainedMachines: [local]\n  desktopAutomation:\n    enabled: true\n    machines:\n      local: {enabled: true}\n").unwrap();
-        // Save the unrelated DTO before and after the fleet's durable migration.
         save_settings(dir.path(), &load_settings(dir.path())).unwrap();
         let expected = load_fleet_authoritative(dir.path(), |_| {})
             .unwrap()
@@ -4909,10 +4311,6 @@ mod owned_drain_tests {
         );
     }
 
-    /// A fleet block this build cannot decode (a future drain version, an
-    /// unknown field) is the fleet boundary's refusal to make, not every
-    /// settings reader's. General settings keep their values, and general
-    /// writers carry the block through untouched.
     #[test]
     fn an_undecodable_fleet_block_neither_defaults_nor_erases_general_settings() {
         let dir = tempfile::tempdir().unwrap();
@@ -4924,28 +4322,21 @@ mod owned_drain_tests {
         };
         let original_slots = raw_slots(yaml);
 
-        // Strict fleet boundaries still fail closed, touching nothing.
         assert!(read_fleet_strict(dir.path()).is_err());
         assert!(load_fleet_authoritative(dir.path(), |_| panic!("must not publish")).is_err());
         assert!(mutate_fleet(dir.path(), |_| Ok(()), |_| panic!("must not publish")).is_err());
         assert!(set_fleet(dir.path(), &crate::fleet::FleetConfig::default()).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), yaml);
 
-        // General reads see the operator's preferences, not defaults.
         let mut settings = load_settings(dir.path());
         assert_eq!(settings.max_concurrent_executions, 2);
 
-        // The first general save writes out the DTO's defaulted keys (a
-        // whole-root rewrite), carrying the block through as a value; saving
-        // the same settings again is then a byte-for-byte no-op.
         save_settings(dir.path(), &settings).unwrap();
         let normalized = std::fs::read_to_string(&path).unwrap();
         assert_eq!(raw_slots(&normalized), original_slots);
         save_settings(dir.path(), &load_settings(dir.path())).unwrap();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), normalized);
 
-        // A real general change rewrites the document; the block survives as
-        // a value (the whole-root rewrite does not promise its formatting).
         settings.log_retention_days = 3;
         save_settings(dir.path(), &settings).unwrap();
         update_settings(
@@ -4965,7 +4356,6 @@ mod owned_drain_tests {
         assert!(!reloaded.bug_reports);
         assert!(read_fleet_strict(dir.path()).is_err());
 
-        // An explicit null is a present, undecodable block, not an empty fleet.
         std::fs::write(&path, "buildSlots: null\n").unwrap();
         assert!(read_fleet_strict(dir.path()).is_err());
     }
@@ -5029,10 +4419,9 @@ mod owned_drain_tests {
             dir.path(),
             |fleet| {
                 let receipt = fleet.drains.apply_lift(application.clone())?;
-                // The valid document has already been read under the writer lock.
-                // A directory at its destination makes the real atomic replace fail,
-                // independent of permissions (including when tests run as root).
                 std::fs::rename(&path, &backup).unwrap();
+                // WHY: a directory fails the replace even under root, where a
+                // permission fixture would pass.
                 std::fs::create_dir(&path).unwrap();
                 Ok(receipt)
             },

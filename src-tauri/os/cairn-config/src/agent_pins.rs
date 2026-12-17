@@ -1,15 +1,3 @@
-//! Per-agent pins layered over agent files (`~/.cairn/agent-pins.yaml`).
-//!
-//! A pack owns an agent file only while its bytes are exactly what the pack
-//! last wrote, so any edit -- even a one-line `backend:` choice -- would fork
-//! the whole prompt and freeze it at that vintage. The keys a user sets to make
-//! a shipped agent theirs without changing what it *is* live here instead:
-//! the file stays pack-owned and keeps updating, and the loader applies these
-//! over it. This is a fixed key set layered over the file, not a merge.
-//!
-//! The document is workspace-scoped: only `~/.cairn/agents/` holds pack-owned
-//! agents, so project-scoped agents never read it.
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -17,11 +5,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::allotment::AllotmentEntry;
 
-/// File name of the pin document inside the workspace config home.
 pub const AGENT_PINS_FILE: &str = "agent-pins.yaml";
 
-/// The user's choices for one agent. An absent key is no pin: the agent file's
-/// own value applies.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentPin {
@@ -29,13 +14,10 @@ pub struct AgentPin {
     pub icon: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<AllotmentEntry>>,
-    /// A tier pin written before `models` existed. Read so the document still
-    /// parses (it denies unknown keys) and so the pin carries over as the
-    /// pool of that name; the next save writes it as `models`.
+    // WHY: the retired `tier` and `backend` keys stay so old pin documents
+    // still parse under deny_unknown_fields; the next save drops them.
     #[serde(default, skip_serializing)]
     pub tier: Option<String>,
-    /// A provider pin written before the backend preference retired. Read so
-    /// the document still parses; it pins nothing and the next save drops it.
     #[serde(default, skip_serializing)]
     pub backend: Option<String>,
 }
@@ -45,8 +27,6 @@ impl AgentPin {
         self.icon.is_none() && self.models.is_none()
     }
 
-    /// Fold the legacy keys forward: a tier pin becomes the pool of that
-    /// name, and a backend pin is dropped.
     fn migrated(mut self) -> Self {
         let tier = self.tier.take();
         self.backend = None;
@@ -60,7 +40,6 @@ impl AgentPin {
         self
     }
 
-    /// Overlay these pins on an agent loaded from its file.
     pub fn apply(&self, agent: &mut crate::agents::FileAgent) {
         if let Some(icon) = &self.icon {
             agent.icon = Some(icon.clone());
@@ -71,7 +50,6 @@ impl AgentPin {
     }
 }
 
-/// The whole document.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentPins {
@@ -84,7 +62,6 @@ impl AgentPins {
         self.agents.get(agent_id)
     }
 
-    /// Record `pin` for `agent_id`, dropping the entry when it pins nothing.
     pub fn set(&mut self, agent_id: &str, pin: AgentPin) {
         if pin.is_empty() {
             self.agents.remove(agent_id);
@@ -98,8 +75,6 @@ pub fn pins_path(config_dir: &Path) -> PathBuf {
     config_dir.join(AGENT_PINS_FILE)
 }
 
-/// Read the pin document. An absent file pins nothing; a malformed one is
-/// logged and pins nothing rather than making every agent unloadable.
 pub fn load_pins(config_dir: &Path) -> AgentPins {
     let path = pins_path(config_dir);
     let Ok(text) = std::fs::read_to_string(&path) else {
@@ -122,8 +97,8 @@ pub fn load_pins(config_dir: &Path) -> AgentPins {
     }
 }
 
-/// Write the pin document. An emptied document is written empty rather than
-/// deleted, so the commit that follows always has a path to stage.
+// WHY: an emptied document is written rather than deleted, so the commit that
+// follows always has a path to stage.
 pub fn save_pins(config_dir: &Path, pins: &AgentPins) -> Result<PathBuf, String> {
     let path = pins_path(config_dir);
     let body = serde_yaml::to_string(pins)
@@ -162,11 +137,8 @@ mod tests {
         assert!(read.get("explore").is_none());
     }
 
-    /// A document written while pins named a tier and a backend still parses:
-    /// the icon survives, the tier carries over as its pool, and the backend
-    /// pins nothing.
     #[test]
-    fn a_tier_pin_carries_over_and_a_backend_pin_is_dropped() {
+    fn legacy_tier_and_backend_pins_still_load() {
         let temp = tempfile::tempdir().unwrap();
         std::fs::write(
             pins_path(temp.path()),
