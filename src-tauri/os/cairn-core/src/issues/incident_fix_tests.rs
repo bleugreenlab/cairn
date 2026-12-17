@@ -214,3 +214,85 @@ async fn a_link_needs_an_eligible_open_incident_and_an_open_fix_in_its_project()
         .await
         .starts_with("cairn/9544 has no open main incident"));
 }
+
+#[tokio::test]
+async fn a_recorded_compile_red_on_a_macos_lane_accepts_a_fix() {
+    use crate::execution::placement::head_of_line::{
+        main_break_conn, BreakClass, FixLink, HeadOfLine,
+    };
+
+    let (_temp, orch) = fixture().await;
+    let output = "\
+error[E0308]: mismatched types
+   --> os/cairn-core/src/pages/read.rs:284:83
+    |
+    = note: expected reference
+note: function defined here
+   --> os/cairn-core/src/mcp/api_client.rs:228:8
+    |
+error: could not compile `cairn-core` (lib) due to 1 previous error
+";
+    let evidence = crate::execution::checks::main_compile_evidence(
+        "rust-lint-macos",
+        "CAIRN_CHECK_RAW=1 bun run check:rust",
+        Some(1),
+        None,
+        output,
+    )
+    .expect("a rust-lint-macos compile red records evidence");
+    for (issue, number, evidence) in [("mac", 20, Some(evidence)), ("bare", 21, None)] {
+        let evidence = evidence.map_or_else(
+            || "NULL".to_string(),
+            |json| format!("'{}'", json.replace('\'', "''")),
+        );
+        orch.db.local.execute_script(format!(
+            "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at)
+               VALUES('{issue}','p',{number},'Incident','backlog','t',1,1);
+             INSERT INTO main_incidents(project_id,fingerprint,generation,identity,signature,class,issue_id,created_at)
+               VALUES('p','fp-{issue}',1,'rust-lint-macos','sig','lane-failure','{issue}',1);
+             INSERT INTO check_result_observations(id,project_id,commit_sha,tree_hash,check_name,input_hash,
+                 environment_fingerprint,exit_code,verdict,complete,reusable,parser_version,result_schema_version,
+                 ran_at,duration_ms,cadence,output_tail,compile_diagnostic_json)
+               VALUES('o-{issue}','p','c','t','rust-lint-macos','in-{issue}','env',1,'failed',0,0,1,1,1,1,'main','err',{evidence});
+             INSERT INTO main_incident_evidence(project_id,fingerprint,event_key,draft_json,body,observation_id,
+                 author_principal_json,appearance_snapshot_json,created_at,issue_id,issue_uri,generation,comment_id,filed_at)
+               VALUES('p','fp-{issue}','e','{{}}','body','o-{issue}','{{}}','{{}}',1,'{issue}','cairn://p/cairn/{number}',1,'c-{issue}',1);"
+        ))
+        .await
+        .unwrap();
+    }
+
+    let reply = set(&orch, &operator(), "cairn", 20, &fixes(&["9542"]))
+        .await
+        .unwrap();
+    assert!(
+        reply.starts_with("Linked cairn/9542 as fixing cairn/20"),
+        "{reply}"
+    );
+    assert_eq!(linked(&orch, "mac").await, ["cairn/9542 by the operator"]);
+    let heads = orch
+        .db
+        .local
+        .read(|conn| Box::pin(async move { main_break_conn(conn, &["fix".to_string()]).await }))
+        .await
+        .unwrap();
+    assert_eq!(
+        heads.get("fix").map(Vec::as_slice),
+        Some(
+            &[HeadOfLine::MainBreakFix {
+                incident: "cairn/20".into(),
+                class: BreakClass::CompileBreak,
+                lane: "rust-lint-macos".into(),
+                link: FixLink::Stamped,
+            }][..]
+        )
+    );
+
+    let refused = set(&orch, &operator(), "cairn", 21, &fixes(&["9542"]))
+        .await
+        .unwrap_err();
+    assert!(
+        refused.starts_with("cairn/21 has no open main incident"),
+        "a red stored without evidence is not a compile break: {refused}"
+    );
+}

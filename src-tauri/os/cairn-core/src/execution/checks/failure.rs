@@ -1800,7 +1800,10 @@ pub(crate) struct CompileFailure {
 pub(crate) const MAIN_COMPILE_LANES: &[&str] = &[
     "rust-tests",
     "rust-lint",
+    "rust-lint-macos",
     "macos-compile",
+    "macos-tests",
+    "windows-tests",
     "external-host",
     "executor-windows-check",
     "macos-app-compile",
@@ -1887,7 +1890,7 @@ impl StoredCompileEvidence {
     }
 }
 
-pub(super) fn main_compile_evidence(
+pub(crate) fn main_compile_evidence(
     name: &str,
     command: &str,
     exit: Option<i32>,
@@ -3039,6 +3042,88 @@ note: function defined here
             line: 2,
             label: Some("function defined here".into()),
         }));
+    }
+
+    #[test]
+    fn every_configured_rust_compile_lane_records_main_compile_evidence() {
+        use cairn_common::executor_protocol::CellCommandClass;
+
+        let config = include_str!("../../../../../../.cairn/config.yaml");
+        let (settings, _) = crate::config::project_settings::parse_project_settings(config)
+            .expect("repository project config must parse");
+        let contract = crate::config::project_settings::checks_contract_from(settings)
+            .expect("repository must declare checks");
+        let script_lane = "external-host";
+        assert!(
+            contract.checks.contains_key(script_lane),
+            "{script_lane} is no longer a configured check"
+        );
+        let expected: std::collections::BTreeSet<&str> = contract
+            .checks
+            .iter()
+            .filter(|(_, check)| {
+                std::iter::once(&check.command)
+                    .chain(check.full_command.as_ref())
+                    .any(|command| CellCommandClass::classify(command).compiles_rust())
+            })
+            .map(|(name, _)| name.as_str())
+            .chain([script_lane])
+            .collect();
+        let listed: std::collections::BTreeSet<&str> = MAIN_COMPILE_LANES.iter().copied().collect();
+        if let Some(lane) = expected.difference(&listed).next() {
+            panic!(
+                "{lane} compiles Rust and must be in MAIN_COMPILE_LANES: otherwise its compile reds on main store no evidence and cannot be fixed with fixedBy"
+            );
+        }
+        if let Some(lane) = listed.difference(&expected).next() {
+            panic!(
+                "{lane} is in MAIN_COMPILE_LANES but is not a configured check whose command compiles Rust; {script_lane} is the one listed script lane, because it builds the mirror behind a command the classifier cannot see into"
+            );
+        }
+    }
+
+    #[test]
+    fn the_macos_and_windows_lanes_record_main_compile_evidence() {
+        let lint = "CAIRN_CHECK_RAW=1 bun run check:rust";
+        let failed = stored(
+            &main_compile_evidence(
+                "rust-lint-macos",
+                lint,
+                Some(1),
+                Some(&parsed_with("rust-lint", &cascade_diagnostics())),
+                HUMAN_CASCADE,
+            )
+            .expect("a rust-lint-macos compile red records evidence"),
+        );
+        assert!(matches!(
+            &failed,
+            StoredCompileEvidence::Failed { diagnostics, command, .. }
+                if diagnostics == &cascade_diagnostics() && command == lint
+        ));
+        let passed = stored(
+            &main_compile_evidence("rust-lint-macos", lint, Some(0), None, "")
+                .expect("a rust-lint-macos pass records evidence"),
+        );
+        assert!(matches!(
+            &passed,
+            StoredCompileEvidence::Passed { command, .. } if command == lint
+        ));
+
+        let suite = "bun run test:rust suite -p cairn-procmem -p cairn-common --lib --no-fail-fast";
+        let tests_failed: ParsedCheckResult = serde_json::from_value(serde_json::json!({
+            "parser": "nextest", "passed": 3, "failed": 1, "skipped": 0, "failures": [],
+        }))
+        .unwrap();
+        for lane in ["macos-tests", "windows-tests"] {
+            let failed = main_compile_evidence(lane, suite, Some(101), None, NEXTEST_CASCADE)
+                .unwrap_or_else(|| panic!("a {lane} compile red records evidence"));
+            assert!(stored(&failed).failure().is_some(), "{lane}");
+            assert_eq!(
+                main_compile_evidence(lane, suite, Some(101), Some(&tests_failed), NEXTEST_CASCADE),
+                None,
+                "{lane}: a failing test is not a compile break"
+            );
+        }
     }
 
     #[test]

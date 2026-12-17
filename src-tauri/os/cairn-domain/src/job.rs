@@ -106,18 +106,3 @@ impl Job {
         "chat".to_string()
     }
 }
-
-#[derive(Debug, Clone, Deserialize)]
-#[serde(rename_all = "camelCase")]
-#[allow(
-    dead_code,
-    reason = "unused anywhere in the workspace; kept pending a removal decision"
-)]
-pub struct CreateJob {
-    pub execution_id: Option<String>,
-    pub parent_job_id: Option<String>,
-    pub agent_config_id: Option<String>,
-    pub issue_id: Option<String>,
-    pub project_id: String,
-    pub task_description: Option<String>,
-}

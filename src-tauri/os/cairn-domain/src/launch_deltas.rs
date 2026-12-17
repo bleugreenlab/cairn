@@ -14,8 +14,6 @@ pub enum LaunchCustomization {
     Deltas(LaunchDeltas),
 }
 
-impl LaunchCustomization {}
-
 const DELTA_KEYS: &[&str] = &["without", "nodes", "agents"];
 
 const AGENT_PATCH_KEYS: &[&str] = &[

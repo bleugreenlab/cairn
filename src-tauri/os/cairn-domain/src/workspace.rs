@@ -2,7 +2,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use cairn_common::logging::LogLevel;
 
-use super::common::{MergeType, Model, ThinkingDisplayMode, TranscriptDensity, TranscriptTextSize};
+use super::common::{MergeType, ThinkingDisplayMode, TranscriptDensity, TranscriptTextSize};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -219,21 +219,6 @@ impl Default for MessageClassPolicy {
 
 const fn default_true() -> bool {
     true
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[allow(
-    dead_code,
-    reason = "unused anywhere in the workspace; kept pending a removal decision"
-)]
-pub struct Workspace {
-    pub id: String,
-    pub name: String,
-    pub system_prompt: String,
-    pub branch_prefix: String,
-    pub default_model: Model,
-    pub created_at: i64,
-    pub updated_at: i64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
