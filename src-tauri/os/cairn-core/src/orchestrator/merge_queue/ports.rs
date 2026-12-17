@@ -274,6 +274,14 @@ impl MergeQueuePorts {
             .insert(project_id.to_string())
     }
 
+    /// Whether `project_id`'s one driver is claimed.
+    pub(crate) fn driver_running(&self, project_id: &str) -> bool {
+        self.drivers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .contains(project_id)
+    }
+
     pub(crate) fn end_driver(&self, project_id: &str) {
         self.drivers
             .lock()

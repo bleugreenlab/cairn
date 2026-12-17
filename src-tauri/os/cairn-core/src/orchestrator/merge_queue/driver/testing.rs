@@ -47,6 +47,8 @@ pub struct Script {
     pub promoted: Vec<(String, TargetReceipt)>,
     pub outcomes: Vec<(String, QueueOutcome)>,
     pub risk: Vec<VerifiedOutcome>,
+    /// What `backstop_wired` answers.
+    pub backstop_wired: bool,
 }
 
 impl Default for Script {
@@ -63,6 +65,7 @@ impl Default for Script {
             promoted: Vec::new(),
             outcomes: Vec::new(),
             risk: Vec::new(),
+            backstop_wired: true,
         }
     }
 }
@@ -273,7 +276,7 @@ impl MergeQueuePromotion for Port {
     }
 
     fn backstop_wired(&self, _: &Orchestrator) -> bool {
-        true
+        self.0.with(|script| script.backstop_wired)
     }
 }
 

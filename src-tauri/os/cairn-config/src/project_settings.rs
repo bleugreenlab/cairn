@@ -4602,6 +4602,36 @@ checks:
         }
     }
 
+    /// A misspelt project `mergeQueue` key refuses the file, as an invalid
+    /// value does, rather than loading its default.
+    #[test]
+    fn a_merge_queue_key_this_build_does_not_know_refuses_the_file() {
+        for (to, key) in [
+            (
+                "mergeQueue:\n  coalesceWindw: 2m\n  barriers",
+                "coalesceWindw",
+            ),
+            ("mergeQueue:\n  staleNotfy: 3\n  barriers", "staleNotfy"),
+            (
+                "mergeQueue:\n  sizing: { cieling: 6 }\n  barriers",
+                "cieling",
+            ),
+            (
+                "mergeQueue:\n  breaker: { windw: 30m }\n  barriers",
+                "windw",
+            ),
+            (
+                "mergeQueue:\n  platformWait: { renotfy: 30m }\n  barriers",
+                "renotfy",
+            ),
+        ] {
+            let content = MERGE_QUEUE.replacen("mergeQueue:\n  barriers", to, 1);
+            assert_ne!(content, MERGE_QUEUE);
+            let error = parse_project_settings(&content).unwrap_err();
+            assert!(error.contains(key), "{key}: {error}");
+        }
+    }
+
     #[test]
     fn a_merge_queue_lane_this_build_cannot_read_sets_only_its_check_aside() {
         let content = MERGE_QUEUE.replace("{ lane: fast }", "{ lane: medium }");

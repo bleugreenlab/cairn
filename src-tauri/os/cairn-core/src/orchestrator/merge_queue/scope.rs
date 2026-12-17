@@ -213,6 +213,57 @@ impl ScopeConfig {
 
 // ── Reading a tree through git ────────────────────────────────────────────────
 
+/// The project's `mergeQueue` settings in its config at `rev`, reading that
+/// one file rather than the tree: the default when the file or the block is
+/// absent, `Err` when the file does not load.
+pub(crate) fn queue_settings_at(
+    git_dir: &Path,
+    rev: &str,
+) -> Result<MergeQueueSettings, SettingsReadError> {
+    let path = crate::config::project_source::CONFIG_REL_PATH;
+    let listed = git_output(
+        git(git_dir).args(["ls-tree", "-z", rev, "--", path]),
+        "git ls-tree (merge queue settings)",
+    )
+    .map_err(SettingsReadError::Git)?;
+    let blob = records(&listed).find_map(|record| {
+        let (meta, _) = record.split_once('\t')?;
+        let mut fields = meta.split(' ');
+        let (_mode, kind, oid) = (fields.next()?, fields.next()?, fields.next()?);
+        (kind == "blob").then(|| oid.to_string())
+    });
+    let Some(blob) = blob else {
+        return Ok(MergeQueueSettings::default());
+    };
+    let bytes = git_output(
+        git(git_dir).args(["cat-file", "blob", &blob]),
+        "git cat-file (merge queue settings)",
+    )
+    .map_err(SettingsReadError::Git)?;
+    let text = String::from_utf8(bytes)
+        .map_err(|_| SettingsReadError::Invalid(format!("`{path}` is not UTF-8")))?;
+    let (file, _) = parse_project_settings(&text)
+        .map_err(|error| SettingsReadError::Invalid(format!("`{path}` does not load: {error}")))?;
+    Ok(file.merge_queue.unwrap_or_default())
+}
+
+/// Why [`queue_settings_at`] has no settings.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum SettingsReadError {
+    /// Git could not read the commit or the file; it may on a retry.
+    Git(String),
+    /// The file at that commit does not load, and never will.
+    Invalid(String),
+}
+
+impl SettingsReadError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            Self::Git(message) | Self::Invalid(message) => message,
+        }
+    }
+}
+
 fn git(git_dir: &Path) -> std::process::Command {
     let mut command = cairn_platform::env::git();
     command.arg("--git-dir").arg(git_dir);

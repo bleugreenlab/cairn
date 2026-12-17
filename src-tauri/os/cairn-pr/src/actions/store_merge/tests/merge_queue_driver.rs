@@ -974,3 +974,5 @@ async fn a_base_that_cannot_answer_is_judged_without_it() {
     assert_eq!(entry(&fx, &a).await.state, queue::EntryState::Ejected);
     assert_eq!(origin_main(&fx), tip);
 }
+
+mod supervisor;

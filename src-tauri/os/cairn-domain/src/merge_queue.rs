@@ -67,7 +67,7 @@ pub struct MergeQueuePlatformTrigger {
 
 /// The project's `mergeQueue:` block. Absent, the queue is unavailable.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MergeQueueSettings {
     /// The project's opt-in. The queue also refuses to run until every port
     /// it drives is installed.
@@ -130,7 +130,7 @@ impl Default for MergeQueueSettings {
 /// The incident-wide circuit breaker: after `rounds` fix rounds within
 /// `window`, the queue escalates instead of opening another.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct BreakerPolicy {
     pub rounds: u32,
     pub window: ConfigDuration,
@@ -147,7 +147,7 @@ impl Default for BreakerPolicy {
 
 /// How often a head waiting on a missing platform host is renotified.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct PlatformWaitPolicy {
     pub renotify: ConfigDuration,
 }
@@ -196,7 +196,7 @@ impl ConfigDuration {
 /// clamped into them on every use, so a tightened policy takes effect without
 /// touching stored state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default)]
+#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
 pub struct BatchSizing {
     pub initial: u32,
     pub floor: u32,
@@ -338,5 +338,22 @@ mod tests {
         for bad in ["0m", "30", "m", "1.5h", "-3m", ""] {
             assert!(seconds(bad).is_err(), "{bad:?}");
         }
+    }
+
+    /// A misspelt key would otherwise read as its default and silently
+    /// change what the queue does.
+    #[test]
+    fn every_settings_block_refuses_a_key_it_does_not_know() {
+        fn refuses<T: serde::de::DeserializeOwned + std::fmt::Debug>(known: &str, typo: &str) {
+            serde_yaml::from_str::<T>(known).unwrap_or_else(|error| panic!("{known}: {error}"));
+            let error = serde_yaml::from_str::<T>(typo).unwrap_err().to_string();
+            let key = typo.split(':').next().unwrap().trim_start_matches("{ ");
+            assert!(error.contains(key), "{typo}: {error}");
+        }
+        refuses::<MergeQueueSettings>("coalesceWindow: 2m", "coalesceWindw: 2m");
+        refuses::<MergeQueueSettings>("staleNotify: 3", "staleNotfy: 3");
+        refuses::<BatchSizing>("ceiling: 6", "cieling: 6");
+        refuses::<BreakerPolicy>("window: 30m", "windw: 30m");
+        refuses::<PlatformWaitPolicy>("renotify: 30m", "renotfy: 30m");
     }
 }
