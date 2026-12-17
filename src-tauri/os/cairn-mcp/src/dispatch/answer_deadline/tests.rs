@@ -33,9 +33,6 @@ fn rendered(answer: &DeadlineAnswer) -> cairn_common::delivery::ChangeResultText
     cairn_common::delivery::change_result_text(&answer.output.content)
 }
 
-/// A write still preparing at its deadline is abandoned and cancelled: its
-/// answer says nothing ran and nothing will, and no effect can be admitted
-/// for it afterwards.
 #[tokio::test]
 async fn a_preparing_write_at_its_deadline_is_aborted_and_takes_no_effect() {
     let delivery = Delivery::new();
@@ -71,9 +68,6 @@ async fn a_preparing_write_at_its_deadline_is_aborted_and_takes_no_effect() {
     assert!(first.contains("So far: 3 will not run."), "{first}");
 }
 
-/// A started write parked past its deadline answers what it has done so far,
-/// item by item, naming its confirmed record; it finishes the item it is on
-/// and admits nothing after the answer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_started_write_answers_applied_running_and_will_not_run_and_runs_nothing_later() {
     let delivery = Delivery::new();
@@ -89,10 +83,8 @@ async fn a_started_write_answers_applied_running_and_will_not_run_and_runs_nothi
             delivery.note_item(0, ItemState::Applied);
             delivery.note_detail(0, "Added 1 todo\nmore lines");
             assert!(delivery.admit(&[1]));
-            // Parked inside item 1 past the deadline.
             release.notified().await;
             delivery.note_item(1, ItemState::Applied);
-            // The next boundary: the deadline's stop refuses it.
             delivery.admit(&[2])
         }))
     };
@@ -134,8 +126,6 @@ async fn a_started_write_answers_applied_running_and_will_not_run_and_runs_nothi
     );
 }
 
-/// A write whose effect landed while its bookkeeping is parked answers
-/// applied, with its commit; one with no durable record names none.
 #[tokio::test]
 async fn applied_with_bookkeeping_pending_answers_applied_without_a_record() {
     let delivery = Delivery::new();
@@ -173,8 +163,6 @@ async fn applied_with_bookkeeping_pending_answers_applied_without_a_record() {
     assert!(first.ends_with("So far: 1 applied."), "{first}");
 }
 
-/// A result the work claimed at handoff just as the deadline passed is the
-/// answer: the deadline yields to it instead of composing a second one.
 #[tokio::test]
 async fn a_result_claimed_at_handoff_as_the_deadline_passes_is_delivered_inline() {
     let delivery = Delivery::new();
@@ -194,9 +182,6 @@ async fn a_result_claimed_at_handoff_as_the_deadline_passes_is_delivered_inline(
     assert_eq!(delivery.reply_owner(), ReplyOwner::InlineClaimed);
 }
 
-/// Only reads and writes under a finite bound are raced: `run` never is, an
-/// unbounded blocking append is not, and a blocking append that carries a
-/// finite bound is.
 #[test]
 fn run_and_unbounded_appends_are_never_raced() {
     let delivery = Delivery::new();
@@ -216,7 +201,6 @@ fn run_and_unbounded_appends_are_never_raced() {
         let blocking = serde_json::json!([{"target": target, "mode": "append",
                                            "payload": {"description": "d", "prompt": "p"}}]);
         let mut request = write_request(None, blocking);
-        // What cairn-cmd states for it: nothing, since its bound is unbounded.
         request.answer_bound_ms = cairn_common::callback_contract::stated_answer_bound_ms(&request);
         assert_eq!(
             answer_deadline(&request, &delivery),
@@ -252,10 +236,6 @@ fn run_and_unbounded_appends_are_never_raced() {
     }
 }
 
-/// A shorthand `cairn:~/tasks` append whose task outlives the host's
-/// ordinary bound is not answered at that bound: the race waits, and the
-/// call returns the task's result. (The task is a stand-in future here; the
-/// classification and the race are the real ones.)
 #[tokio::test]
 async fn a_shorthand_task_append_outliving_the_host_bound_returns_its_result() {
     let mut request = write_request(
@@ -264,7 +244,6 @@ async fn a_shorthand_task_append_outliving_the_host_bound_returns_its_result() {
                             "payload": {"description": "d", "prompt": "p"}}]),
     );
     request.answer_bound_ms = cairn_common::callback_contract::stated_answer_bound_ms(&request);
-    // Already past the bound a plain write gets.
     let plain = write_request(None, three_changes());
     let HostAnswerBound::Bounded(ordinary) = effective_answer_bound(&plain) else {
         panic!("a plain write is bounded");
@@ -281,8 +260,6 @@ async fn a_shorthand_task_append_outliving_the_host_bound_returns_its_result() {
     assert_eq!(delivery.reply_owner(), ReplyOwner::Pending);
 }
 
-/// A read past its bound is cancelled and says so, naming what it read; its
-/// late continuation cannot take the answer.
 #[tokio::test]
 async fn a_read_at_its_deadline_is_cancelled_and_names_its_targets() {
     let request = McpCallbackRequest {
@@ -290,8 +267,6 @@ async fn a_read_at_its_deadline_is_cancelled_and_names_its_targets() {
         payload: serde_json::json!({"paths": ["file:src/lib.rs", "cairn://p/cairn/1"]}),
         ..Default::default()
     };
-    // A read's bound is the host's own, which a stated bound cannot shorten:
-    // start its delivery's clock that long ago, less 40 ms.
     let HostAnswerBound::Bounded(bound) = effective_answer_bound(&request) else {
         panic!("a read is bounded");
     };
@@ -338,8 +313,6 @@ async fn a_read_at_its_deadline_is_cancelled_and_names_its_targets() {
     );
 }
 
-/// The read answer calls a repeat safe only where it is: a terminal read for
-/// new output may have consumed that output, and says how to get it back.
 #[test]
 fn a_read_answer_names_what_a_repeat_would_not_return() {
     let read = |paths: serde_json::Value| McpCallbackRequest {
@@ -385,9 +358,6 @@ fn a_read_answer_names_what_a_repeat_would_not_return() {
     assert!(!claims_new_terminal_output("cairn:~/todos?new=true"));
 }
 
-/// An inline wait on the operator is clamped to park before the delivery's
-/// own deadline, keeping the answer reserve; with no raced delivery it is
-/// left alone.
 #[tokio::test]
 async fn an_operator_wait_parks_before_the_deadline() {
     use cairn_common::callback_contract::ANSWER_RESERVE;
@@ -415,8 +385,6 @@ async fn an_operator_wait_parks_before_the_deadline() {
     assert_eq!(none, Duration::ZERO, "inside the reserve it parks at once");
 }
 
-/// A retransmission waiting on an earlier delivery of its call is answered
-/// with that delivery's record, never as an unapplied write safe to repeat.
 #[test]
 fn a_retransmission_names_the_earlier_deliverys_record() {
     let delivery = Delivery::new();
@@ -438,9 +406,6 @@ fn a_retransmission_names_the_earlier_deliverys_record() {
     assert!(!shown.text.contains("safe"), "{}", shown.text);
 }
 
-/// Admission racing the deadline: whatever the interleaving, every item the
-/// deadline's snapshot calls not started is refused afterwards, and every
-/// item admitted before it reads running in that snapshot.
 #[test]
 fn admission_racing_the_deadline_never_contradicts_the_answer() {
     const ITEMS: usize = 16;

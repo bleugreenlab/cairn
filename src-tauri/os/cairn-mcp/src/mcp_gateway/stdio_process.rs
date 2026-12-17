@@ -1,17 +1,3 @@
-//! The process behind a stdio MCP connection, spawned so it can be observed.
-//!
-//! rmcp's own child-process transport inherits the child's stderr and keeps the
-//! child handle private, so once a server process ends nothing can say how: the
-//! pooled connection simply starts answering "Transport closed". The gateway
-//! spawns the child itself and hands rmcp only its pipes. That keeps the two
-//! facts a dead server leaves behind, its exit status and the last thing it
-//! wrote to stderr, where the gateway can report them.
-//!
-//! Owning the child also means owning its cleanup. When the connection is
-//! released (its transport dropped, which closes the child's stdin) the child
-//! gets [`EXIT_GRACE`] to exit on its own and is then killed, matching what
-//! rmcp's transport did on close.
-
 use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
@@ -24,37 +10,26 @@ use tokio::io::{AsyncReadExt, AsyncWrite};
 use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
 use tokio::sync::{oneshot, watch};
 
-/// How long a released child has to exit after its stdin closes before it is
-/// killed.
 pub(super) const EXIT_GRACE: Duration = Duration::from_secs(3);
 
-/// How long an exited child's stderr reader may keep draining before the exit
-/// is recorded without it. A grandchild that inherited the pipe can hold it
-/// open indefinitely.
 const STDERR_DRAIN: Duration = Duration::from_millis(500);
 
 const STDERR_TAIL_LINES: usize = 20;
 const STDERR_LINE_CHARS: usize = 512;
-/// Bytes buffered for one stderr line before the rest of it is discarded, so a
-/// server that never writes a newline cannot grow the buffer without bound.
 const STDERR_LINE_BYTES: usize = 4 * STDERR_LINE_CHARS;
 
-/// A spawned server: the pipes rmcp speaks MCP over, and the watch that
-/// outlives them.
 pub(super) struct ServerProcess {
     pub stdout: ChildStdout,
     pub stdin: ReleasingStdin,
     pub watch: Arc<ProcessWatch>,
 }
 
-/// Spawn `cmd` as an MCP stdio server. `server` labels its stderr in the log.
 pub(super) fn spawn(server: &str, mut cmd: Command) -> io::Result<ServerProcess> {
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        // The supervisor owns the child and kills it itself. This only covers a
-        // runtime torn down underneath the supervisor, which would otherwise
-        // orphan the process.
+        // WHY: a backstop for a runtime torn down under the supervisor, which
+        // otherwise kills the child itself.
         .kill_on_drop(true);
     let mut child = cmd.spawn()?;
     let missing = |pipe: &str| io::Error::other(format!("spawned child has no {pipe} pipe"));
@@ -76,12 +51,6 @@ pub(super) fn spawn(server: &str, mut cmd: Command) -> io::Result<ServerProcess>
     })
 }
 
-/// The child's stdin, which releases the child when dropped.
-///
-/// rmcp drops its transport, and with it this writer, when the connection ends
-/// for any reason: cancelled, closed by the peer, or abandoned. Tying the
-/// release to the writer means every one of those paths reaches the supervisor
-/// without the gateway having to remember to tell it.
 pub(super) struct ReleasingStdin {
     inner: ChildStdin,
     _release: oneshot::Sender<()>,
@@ -117,15 +86,12 @@ impl AsyncWrite for ReleasingStdin {
     }
 }
 
-/// How a server process ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct ProcessExit {
     pub status: String,
     pub at_ms: u64,
 }
 
-/// What is known about one server process, shared by its supervisor, its
-/// stderr reader, and the pool entry that reports on it.
 pub(super) struct ProcessWatch {
     pid: Option<u32>,
     state: Mutex<ProcessState>,
@@ -159,10 +125,6 @@ impl ProcessWatch {
         self.state.lock().unwrap().stderr.lines()
     }
 
-    /// The exit, waiting up to `within` for one to be recorded. A transport
-    /// sees the child's stdout close slightly before the child is reaped, so a
-    /// caller that just found the connection closed would otherwise usually
-    /// read "still running" for a process that is already gone.
     pub async fn settle(&self, within: Duration) -> Option<ProcessExit> {
         let mut exited = self.exited.subscribe();
         let _ = tokio::time::timeout(within, exited.wait_for(|exited| *exited)).await;
@@ -193,8 +155,6 @@ pub(super) fn now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Wait for the child to exit on its own or to be released, and record how it
-/// ended either way.
 async fn supervise(
     mut child: Child,
     watch: Arc<ProcessWatch>,
@@ -220,8 +180,6 @@ async fn supervise(
             }
         },
     };
-    // Let the reader take in the last lines the child wrote before it died, so
-    // anyone woken by the exit sees the stderr that explains it.
     let _ = tokio::time::timeout(STDERR_DRAIN, reader).await;
     watch.record_exit(status);
 }
@@ -260,9 +218,6 @@ fn describe_signal(status: &ExitStatus) -> String {
     status.to_string()
 }
 
-/// Drain the child's stderr for as long as it is open: into the bounded tail,
-/// and into the log line by line. Draining is not optional, since a child
-/// whose stderr pipe fills blocks on its next write.
 async fn read_stderr(server: String, mut stderr: ChildStderr, watch: Arc<ProcessWatch>) {
     let mut buf = [0u8; 4096];
     loop {
@@ -287,7 +242,6 @@ fn log_stderr_line(server: &str, line: String) {
     );
 }
 
-/// The last few lines a process wrote to stderr, each bounded.
 #[derive(Default)]
 struct StderrTail {
     lines: VecDeque<String>,
@@ -296,7 +250,6 @@ struct StderrTail {
 }
 
 impl StderrTail {
-    /// Take in a chunk of output, returning each line it completed.
     fn push(&mut self, mut bytes: &[u8]) -> Vec<String> {
         let mut completed = Vec::new();
         while let Some(newline) = bytes.iter().position(|&byte| byte == b'\n') {
@@ -308,7 +261,6 @@ impl StderrTail {
         completed
     }
 
-    /// End of stream: an unterminated last line still counts.
     fn finish(&mut self) -> Option<String> {
         self.take_line()
     }
@@ -371,7 +323,6 @@ mod tests {
         assert_eq!(lines.len(), STDERR_TAIL_LINES);
         assert_eq!(lines[0], "line 5", "the oldest lines are dropped first");
 
-        // A server that never writes a newline cannot grow the buffer.
         for _ in 0..100 {
             tail.push(&[b'x'; 4096]);
         }

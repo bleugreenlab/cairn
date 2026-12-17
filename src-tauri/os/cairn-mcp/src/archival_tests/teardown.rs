@@ -7,10 +7,6 @@ async fn insert_test_event(db: &LocalDb, id: &str, seq: i64, event_type: &str, d
     insert_event(db, id, "run", seq, seq, event_type, data).await;
 }
 
-/// Resolving an issue archives its execution against the branch's live
-/// range in the project's jj store, before the branch is deleted: the
-/// sealed write and a read of its result become git coordinates and the
-/// execution's pack is recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(jj)]
 async fn issue_teardown_archives_against_the_live_branch() {
@@ -32,8 +28,6 @@ async fn issue_teardown_archives_against_the_live_branch() {
     let node = workspaces.path().join("node");
     cairn_core_base::jj::add_workspace(&jj, &store, &node, branch, "main", None).unwrap();
     std::fs::write(node.join("branch.rs"), "branch work\n").unwrap();
-    // The files `assistant_write` targets: archival only rewrites a write
-    // whose changes the sealed commit's diff can regenerate.
     std::fs::write(node.join("a.txt"), "HEAVYPAYLOADALPHA\n").unwrap();
     std::fs::write(node.join("c.txt"), "HEAVYPAYLOADNEWFILE\n").unwrap();
     cairn_core_base::jj::seal(&jj, &node, "branch work", None).unwrap();
@@ -80,8 +74,6 @@ async fn issue_teardown_archives_against_the_live_branch() {
         std::sync::Arc::new(db),
         search,
     ));
-    // Archival runs before the discarded branch is deleted; the mock git
-    // client reports the branch already gone so deletion is a no-op.
     let mut git = cairn_core_base::services::testing::MockGitClient::new();
     git.expect_branch_exists().returning(|_, _| Ok(false));
     let orch = cairn_core::internal::orchestrator::OrchestratorBuilder::new(

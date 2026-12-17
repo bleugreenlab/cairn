@@ -1,5 +1,3 @@
-//! Integration coverage requiring the callback host but not resources or PR actions.
-
 #[allow(dead_code)]
 #[path = "../../../cairn-core/tests/main/common/repo.rs"]
 mod repo;

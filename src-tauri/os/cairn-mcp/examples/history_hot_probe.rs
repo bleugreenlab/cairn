@@ -1,6 +1,3 @@
-//! Paired hot-reader probe, only for disposable local database/archive copies.
-//! Build with --features test-utils. The driver owns snapshot/copy/cleanup;
-//! this binary requires its marker and never opens a live data directory.
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -94,8 +91,8 @@ async fn open(db: &Path, archive: &Path) -> Res<(Arc<LocalDb>, Arc<CheckedStore>
     let started = Instant::now();
     let db = Arc::new(LocalDb::open(db).await.map_err(|e| e.to_string())?);
     db.set_archived_file_renderer(archived_file_renderer());
-    // open_existing clears orphan temporary files, hence it is used ONLY on
-    // the disposable archive copy, never the origin's only archive.
+    // WHY: open_existing clears orphan temporary files, so it runs only on the
+    // disposable archive copy.
     let inner = FileContentStore::open_existing(archive);
     inner.status().map_err(|e| e.to_string())?;
     let store = Arc::new(CheckedStore {

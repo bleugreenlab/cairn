@@ -1,5 +1,3 @@
-//! Archive reconstruction contracts that need the real file callback renderer.
-
 mod classify;
 mod durability;
 mod offload;

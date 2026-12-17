@@ -1,30 +1,3 @@
-//! The host's own answer deadline for `read`, `read_batch` and `write`.
-//!
-//! A read or write that outlives its effective answer bound
-//! ([`effective_answer_bound`], counted from when its delivery began,
-//! preparation included) is answered by the host at that bound, from memory.
-//! Without this the call ended as its sender's transport timeout, a bare
-//! failure from a side that knows nothing of what the host did. `run` is never
-//! raced here: it parks, holds or detaches by its own rules.
-//!
-//! At the deadline the transport only takes the answer, revokes admission or
-//! raises the stop, copies the progress snapshot and composes
-//! ([`Delivery::on_deadline`]). Nothing on that path awaits the database, so
-//! the answer arrives even while a store or database lock is held. What
-//! happens to the work:
-//!
-//! - A delivery still preparing (no effect admitted yet) is abandoned, so no
-//!   effect can ever be admitted for it, and its task is aborted. Its answer
-//!   says nothing ran and nothing will.
-//! - An effectful write finishes the item it is on and stops before the next
-//!   ([`Delivery::admit`] refuses every later one). The answer names each
-//!   item applied, still running, or will not run, and the task that served
-//!   it reports the final outcome late in one notice
-//!   (`write::outcome::finish_late`), exactly as after a disconnect.
-//! - A read never marks an effect, so it is always aborted. A blocking
-//!   section or remote work it had already handed off may still run to its
-//!   end; its result has no owner and is dropped.
-
 use cairn_common::callback_contract::{effective_answer_bound, HostAnswerBound};
 use cairn_core::internal::callback::delivery::{
     short_detail, Delivery, DropAction, ItemState, WriteSnapshot,
@@ -35,7 +8,6 @@ use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::security::{Crossing, ObservedSafe};
 use std::time::Duration;
 
-/// The most read targets a deadline answer names.
 const SHOWN_READ_TARGETS: usize = 5;
 
 const RUNNING_NOTE: &str =
@@ -49,11 +21,6 @@ const FAILED_NOTE: &str =
     "failed before Cairn answered; the write's final outcome carries the full error";
 const RETRANSMISSION_NOTE: &str = "an earlier delivery of this same call holds it: read the call's outcome record before repeating it";
 
-/// When `request`, served as `delivery`, must be answered: its delivery's
-/// start plus its effective answer bound. Only `read`, `read_batch` and
-/// `write` are raced, and only under a finite bound: an intentionally
-/// unbounded write (a blocking tasks or questions append that stated no
-/// bound) and every `run` answer as before.
 pub fn answer_deadline(
     request: &McpCallbackRequest,
     delivery: &Delivery,
@@ -71,33 +38,18 @@ fn raced_bound(request: &McpCallbackRequest) -> Option<Duration> {
     }
 }
 
-/// What a transport waiting on its delivery got.
 pub enum Raced<T> {
-    /// The work's own result, handed over before the deadline (or claimed at
-    /// handoff just as it passed).
     Finished(T),
-    /// The answer the deadline composed from memory.
     AtDeadline(DeadlineAnswer),
 }
 
-/// A deadline answer and what it did to the work.
 pub struct DeadlineAnswer {
     pub output: ObservedSafe<DispatchOutput>,
-    /// `Abort` when the work was still preparing and was cancelled; `Finish`
-    /// when a write was taking effect and was asked to stop after its
-    /// current item.
     pub action: DropAction,
-    /// The confirmed outcome address the answer named, if any: only when the
-    /// write's ledger row was known durable.
     pub handle: Option<String>,
     pub bound: Duration,
 }
 
-/// Wait for `work`, the task serving `request` as `delivery`, until the
-/// call's deadline ([`answer_deadline`]); past it, answer from memory.
-///
-/// The transport and the tests call this one function, so the race a test
-/// proves is the race the host runs.
 pub async fn race_answer<T>(
     request: &McpCallbackRequest,
     delivery: &Delivery,
@@ -111,7 +63,6 @@ pub async fn race_answer<T>(
         return Raced::Finished(finished);
     }
     let Some((action, snapshot)) = delivery.on_deadline() else {
-        // Claimed at handoff as the deadline passed: the result is on its way.
         return Raced::Finished(work.await);
     };
     if action == DropAction::Abort {
@@ -137,9 +88,6 @@ pub async fn race_answer<T>(
     })
 }
 
-/// A write's deadline answer: an ordinary change report, its items sorted by
-/// what the snapshot knows, with a `deadline` object whose summary leads the
-/// rendered text (`cairn_common::delivery::change_result_text`).
 fn write_answer(
     request: &McpCallbackRequest,
     action: DropAction,
@@ -171,8 +119,6 @@ fn write_answer(
         let (target, mode) = (field("target"), field("mode"));
         let file = matches!(target_family(&target), Ok(TargetFamily::File));
         let kind = if file { "file" } else { "resource" };
-        // A retransmission applied nothing itself; whether the call did is
-        // for the earlier delivery's record to say.
         let state = match snapshot.retransmission {
             true => ItemState::Unconfirmed,
             false => snapshot
@@ -241,8 +187,6 @@ fn write_answer(
     (report.to_string(), handle)
 }
 
-/// How the deadline answer names an item's state, in the words its rendered
-/// unsettled line uses.
 fn state_label(state: ItemState) -> &'static str {
     match state {
         ItemState::Applied => "applied",
@@ -266,8 +210,8 @@ fn write_summary(
         .map(|(label, count)| format!("{count} {label}"))
         .collect::<Vec<_>>()
         .join(", ");
-    // The outcome address comes before the tally: a failed call's analytics
-    // row keeps only the first 300 characters of its text.
+    // WHY: the outcome address precedes the tally because a failed call's
+    // analytics row keeps only the first 300 characters of its text.
     let what_next = match (action, handle, notice) {
         (DropAction::Abort, _, _) => {
             "Nothing of it was applied and nothing will be: repeating it is safe.".to_string()
@@ -288,15 +232,6 @@ fn write_summary(
     text
 }
 
-/// A read's deadline answer: what it read, that it was cancelled, and what
-/// reading again does. It does not claim that work already handed to a
-/// blocking thread or another machine was stopped.
-///
-/// Two reads claim state as they read, so their answer says what may have
-/// been taken rather than calling a repeat safe: a terminal read with
-/// `new=true` advances its cursor past the output it claims, and a node
-/// artifact read records the version it served as the one this job saw,
-/// which a later `confirmed:true` vouches for.
 fn read_answer(request: &McpCallbackRequest, bound: Duration) -> String {
     let targets = cairn_core::internal::callback::reminders::read_targets(&request.payload);
     let named = match targets.len() {
@@ -354,8 +289,6 @@ fn read_answer(request: &McpCallbackRequest, bound: Duration) -> String {
     serde_json::to_string(&envelope).unwrap_or(text)
 }
 
-/// A terminal read asking only for output it has not read yet (`new=true`,
-/// or a bare `new`), which claims that output as it reads.
 fn claims_new_terminal_output(target: &str) -> bool {
     let Some((path, query)) = target.split_once('?') else {
         return false;

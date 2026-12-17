@@ -1,8 +1,6 @@
 use super::*;
 use serde_json::json;
 
-/// The heart of the PR: a realistic event sequence is archived, then
-/// reconstructed, and every classification is asserted end to end.
 #[tokio::test]
 async fn keystone_roundtrip() {
     let fx = build_fixture();
@@ -15,27 +13,18 @@ async fn keystone_roundtrip() {
     let b_txt = b"unchanged-keep\n";
     let w1_short = short(&fx.repo, &fx.w1);
 
-    // Anchor read: full file + single-file grep + an unchanged file (repo
-    // layer). current == base == anchor.
     let anchor_targets: Vec<(&str, &[u8])> = vec![
         ("file:a.txt", v1),
         ("file:a.txt?grep=beta", v1),
         ("file:dir/b.txt", b_txt),
     ];
     let stored_anchor = rendered(&anchor_targets);
-    // Post-write read at W1.
     let stored_w1 = rendered(&[("file:a.txt", v2)]);
-    // Drift read: stored bytes are the drifted branch head, which no event
-    // reported. The tracker is stale at W1, but the read still proves out at the
-    // durable branch tip, the third candidate.
     let stored_drift = rendered(&[("file:a.txt", v3)]);
-    // Dirty read: bytes match no committed state at W1.
     let dirty = b"ALPHA\nbeta\ngamma\ndelta\nepsilon\nuncommitted\n";
     let stored_dirty = rendered(&[("file:a.txt", dirty)]);
-    // Task read of the unchanged file at W1 (multi-run; repo-layer blob).
     let stored_task = rendered(&[("file:dir/b.txt", b_txt)]);
 
-    // run "run": chronological created_at order.
     insert_event(
         &db,
         "a-r1",
@@ -79,7 +68,6 @@ async fn keystone_roundtrip() {
         &write_result("w1", &w1_short),
     )
     .await;
-    // Task run interleaves here (current == W1).
     insert_event(
         &db,
         "a-t1",
@@ -120,7 +108,6 @@ async fn keystone_roundtrip() {
         &read_result("r2", &stored_w1),
     )
     .await;
-    // Drift run: no "Committed changes" marker; the tracker stays at W1.
     insert_event(
         &db,
         "a-run",
@@ -211,8 +198,6 @@ async fn keystone_roundtrip() {
         &assistant_text("thinking out loud"),
     )
     .await;
-    // Extended-thinking and backend system events fall to plain zstd and must
-    // round-trip verbatim.
     insert_event(
         &db,
         "a-think",
@@ -257,9 +242,6 @@ async fn keystone_roundtrip() {
     assert_eq!(storage_mode(&db, "e-r4").await.as_deref(), Some("zstd"));
     assert!(summary.bytes_before > 0 && summary.bytes_after > 0);
 
-    // The heavy rendered payload is dropped from a gitcoord-read stub (the
-    // storage win; net byte totals only shrink at real payload sizes, where
-    // zstd's per-frame overhead on many small events no longer dominates).
     let stub_r2 = db
         .read(|conn| {
             Box::pin(async move {
@@ -281,22 +263,16 @@ async fn keystone_roundtrip() {
              raw.tool_use_result duplicate of the rendered read"
     );
 
-    // Reconstruct everything and index by id.
     let events = load_events(&db).await;
     let reconstructed = reconstruct_events(&db, events).await;
     let by_id: HashMap<&str, &Event> = reconstructed.iter().map(|e| (e.id.as_str(), e)).collect();
 
-    // gitcoord reads are byte-identical with matching render shas.
     assert_eq!(tool_result_of(by_id["e-r1"]), stored_anchor);
     assert_eq!(tool_result_of(by_id["e-r2"]), stored_w1);
     assert_eq!(tool_result_of(by_id["e-t1"]), stored_task);
 
-    // The short write result (e-w1) round-trips byte-for-byte: it IS the
-    // change summary, never replaced by a regenerated diff.
     assert_eq!(by_id["e-w1"].data, write_result("w1", &w1_short));
 
-    // The assistant event (a-w1) had its heavy change payloads stripped: the
-    // remainder stored in data_blob no longer carries them.
     let remainder_a_w1 = db
         .read(|conn| {
             Box::pin(async move {
@@ -320,8 +296,6 @@ async fn keystone_roundtrip() {
         "archived assistant remainder drops the heavy payloads"
     );
 
-    // Reconstruction re-injects the committed per-change diff where each
-    // payload was; concatenated in change order they reproduce `git show W1`.
     let recon_w1: Value = serde_json::from_str(&by_id["a-w1"].data).unwrap();
     let changes = recon_w1["toolUses"][0]["input"]["changes"]
         .as_array()
@@ -334,15 +308,10 @@ async fn keystone_roundtrip() {
     let expected_diff = expected_diff.trim_start_matches('\n');
     assert_eq!(combined, expected_diff);
 
-    // The drift read reconstructs from the tip; the dirty read landed zstd.
-    // Both round-trip their stored bytes.
     assert_eq!(tool_result_of(by_id["e-r3"]), stored_drift);
     assert_eq!(tool_result_of(by_id["e-r4"]), stored_dirty);
-    // out-of-repo read fell to plain zstd (not a mismatch) and round-trips.
     assert_eq!(tool_result_of(by_id["e-r5"]), "out of repo content");
-    // run output round-trips.
     assert_eq!(tool_result_of(by_id["e-run"]), "ran a command");
-    // model text, thinking, and system events round-trip exactly.
     assert_eq!(by_id["a-text"].data, assistant_text("thinking out loud"));
     assert_eq!(
         by_id["a-think"].data,
@@ -350,7 +319,6 @@ async fn keystone_roundtrip() {
     );
     assert_eq!(by_id["sys"].data, system_event("init"));
 
-    // The render-sha tripwire was captured for a gitcoord read.
     let render_sha = db
         .read(|conn| {
             Box::pin(async move {
@@ -375,20 +343,11 @@ async fn keystone_roundtrip() {
         Some(format!("{:x}", Sha256::digest(stored_w1.as_bytes())))
     );
 
-    // A second archival pass is a no-op (rows already archived).
     let again = archive(&db, Some(fx.range())).await.unwrap();
     assert_eq!(again.gitcoord_read, 0);
     assert_eq!(again.zstd, 0);
 }
 
-/// The genuine de-circularization: the stored `toolResult` is produced by the
-/// REAL [`handle_read_batch`](crate::handlers::read::handle_read_batch) over
-/// real worktree files — not the `render_targets` fixture — so this proves the
-/// live producer + shared `assemble` and the archival reconstruction agree
-/// byte-for-byte across the rewrite/replay round trip. Covers a full small
-/// file, a windowed read with a continue footer, a single-file grep, an empty
-/// file, and a multi-target batch in one event — plus a file edited after the
-/// read, which must fall to zstd rather than a false gitcoord match.
 #[tokio::test]
 async fn live_read_batch_round_trips_through_archival() {
     use crate::handlers::read::handle_read_batch;
@@ -400,9 +359,6 @@ async fn live_read_batch_round_trips_through_archival() {
     use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
 
-    // A real repo at one clean commit; the live worktree is a fresh clone
-    // checked out at that commit, so every live file read resolves to the
-    // committed blob and archival can address it at `anchor`.
     let origin_dir = tempfile::tempdir().unwrap();
     let origin = origin_dir.path().to_path_buf();
     init_repo(&origin);
@@ -432,8 +388,6 @@ async fn live_read_batch_round_trips_through_archival() {
         ],
     );
 
-    // Build a throwaway orchestrator whose only job is to run the live read
-    // over the worktree files (file reads never touch the DB).
     let live_db = migrated_test_db("archival-live-orch.db").await;
     let search =
         Arc::new(SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep()).unwrap());
@@ -455,8 +409,6 @@ async fn live_read_batch_round_trips_through_archival() {
                 cwd: clone.display().to_string(),
                 run_id: None,
                 tool: "read_batch".to_string(),
-                // The archived result is a model's tool result, read under its
-                // context budget.
                 payload: json!({
                     "paths": paths,
                     "_cairn_origin": cairn_common::protocol::MODEL_FACING_ORIGIN,
@@ -480,14 +432,10 @@ async fn live_read_batch_round_trips_through_archival() {
     ];
     let clean_text = live_text(json!(batch_paths)).await;
 
-    // A read whose bytes drift from the committed blob (here: an uncommitted
-    // edit on disk) cannot be addressed by the coordinate and must fall to
-    // zstd, round-tripping its stored bytes verbatim — never a false match.
     std::fs::write(clone.join("small.rs"), b"hello\nDIRTY\nworld\n").unwrap();
     let dirty_text = live_text(json!(["file:small.rs"])).await;
     assert_ne!(clean_text, dirty_text);
 
-    // Archive the reads against the committed worktree state.
     let db = migrated_test_db("archival-live-roundtrip.db").await;
     seed_chain(&db, clone.to_str().unwrap(), false).await;
     insert_event(
@@ -543,7 +491,6 @@ async fn live_read_batch_round_trips_through_archival() {
         "the post-edit read cannot match its coordinate and falls to zstd"
     );
 
-    // Reconstruct and assert byte equality with the live reads.
     let events = load_events(&db).await;
     let reconstructed = reconstruct_events(&db, events).await;
     let by_id: HashMap<&str, &Event> = reconstructed.iter().map(|e| (e.id.as_str(), e)).collect();
@@ -559,10 +506,6 @@ async fn live_read_batch_round_trips_through_archival() {
     );
 }
 
-/// A read of an image file whose bytes were promoted renders its one durable
-/// `![label](uri)` reference, which the archived segment (bytes, no address)
-/// cannot. Archival still reconstructs the live text byte for byte, with the
-/// reference exactly once.
 #[tokio::test]
 async fn a_promoted_image_read_round_trips_through_archival() {
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\nimage-bytes\x00\xff";
@@ -574,8 +517,6 @@ async fn a_promoted_image_read_round_trips_through_archival() {
     write_file(repo, "a.txt", b"alpha\nbeta\n");
     commit_all(repo, "base");
 
-    // The live read: the producer's segments, the image's address recorded
-    // on its block as promotion records it, through the live composer.
     use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
     let stored = mixed_render_targets(
         crate::handlers::read::archived_file_renderer(),
@@ -630,9 +571,6 @@ async fn a_promoted_image_read_round_trips_through_archival() {
     );
 }
 
-/// A mixed read batch — a reproducible in-repo file plus a verbatim resource
-/// section — archives per-section: the file section is git-addressed, the
-/// resource stays verbatim in the skeleton, and reconstruction is byte-exact.
 #[tokio::test]
 async fn mixed_read_batch_archives_hybrid() {
     use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
@@ -705,9 +643,6 @@ async fn mixed_read_batch_archives_hybrid() {
     );
 }
 
-/// Per-section degradation: a batch with one committed file and one file-shaped
-/// target absent from the commit coordinatizes only the resolvable section and
-/// leaves the other verbatim, recording exactly that section index.
 #[tokio::test]
 async fn hybrid_read_degrades_unresolvable_file_sections_verbatim() {
     use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
@@ -720,8 +655,6 @@ async fn hybrid_read_degrades_unresolvable_file_sections_verbatim() {
     let db = migrated_test_db("archival-hybrid-degrade.db").await;
     seed_chain(&db, repo.to_str().unwrap(), false).await;
 
-    // ghost.txt is absent from the commit, so its section cannot be regenerated
-    // and must stay verbatim in the skeleton.
     let stored = mixed_render_targets(
         crate::handlers::read::archived_file_renderer(),
         &[
@@ -783,8 +716,6 @@ async fn hybrid_read_degrades_unresolvable_file_sections_verbatim() {
     );
 }
 
-/// A pure-resource batch (no reproducible file section) still falls to plain
-/// zstd, never hybrid, and round-trips its stored bytes verbatim.
 #[tokio::test]
 async fn pure_resource_batch_falls_to_zstd() {
     use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
@@ -845,10 +776,6 @@ async fn pure_resource_batch_falls_to_zstd() {
     assert_eq!(tool_result_of(read), stored);
 }
 
-/// A `?branch` read is resolved live from jj, so no coordinate can reproduce
-/// it. Archival classifies it before verifying: straight to zstd, no coordinate
-/// resolved, no render attempted, counted as `ineligible_read` (and not as a
-/// mismatch), and the stored bytes round-trip.
 #[tokio::test]
 async fn branch_read_goes_straight_to_zstd() {
     use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};
@@ -856,8 +783,6 @@ async fn branch_read_goes_straight_to_zstd() {
     let db = migrated_test_db("archival-branch-read.db").await;
     seed_chain(&db, fx.repo.to_str().unwrap(), false).await;
 
-    // The live read rendered the branch's bytes; the fixture stores them as an
-    // opaque section, since the archived renderer refuses the shape.
     let target = "file:a.txt?grep=beta&branch=agent/other-builder-0&-C=2&head_limit=12";
     let stored = mixed_render_targets(
         crate::handlers::read::archived_file_renderer(),
@@ -900,9 +825,6 @@ async fn branch_read_goes_straight_to_zstd() {
     assert_eq!(tool_result_of(read), stored);
 }
 
-/// In a mixed batch, a `?branch` target stays verbatim in the hybrid skeleton
-/// beside the coordinatized plain file section, and is never rendered: the
-/// verification meets no render failure.
 #[tokio::test]
 async fn branch_section_of_a_mixed_read_stays_verbatim() {
     use cairn_core_base::storage::event_fixture::{mixed_render_targets, MixedSection};

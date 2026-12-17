@@ -1,20 +1,3 @@
-//! Export one project from a Cairn database file, outside the running app.
-//!
-//! The same export `write cairn://p/PROJECT {action:"export", path}` performs
-//! (`cairn_core_base::projects::export`), driven against a database file instead of
-//! the live instance. Use it when the app is quit, or against a copy-on-write
-//! clone of the live file set (`cp -c cairn.db cairn.db-log cairn.db-wal DIR/`
-//! on APFS, with `DIR` on the database's volume), which never opens the live
-//! file from a second process. It is free only at first: it pins every page the
-//! live file rewrites afterwards, so do not keep it (docs/database.md "Taking a
-//! census"). The export holds no transaction across its run, but until its
-//! production-copy probe has passed, a cairn-sized project belongs on a clone
-//! rather than the live instance.
-//!
-//! Usage:
-//!   cargo run -p cairn-mcp --example export_project -- \
-//!     <path-to-cairn.db> <project-key> <absolute-destination-dir>
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -22,7 +5,6 @@ use cairn_core_base::projects::export::export_project;
 use cairn_core_base::storage::LocalDb;
 use cairn_mcp::handlers::read::archived_file_renderer;
 
-/// The export reports progress per table through `log`; print it.
 struct Stderr;
 
 impl log::Log for Stderr {
@@ -48,8 +30,8 @@ async fn main() {
         );
         std::process::exit(2);
     };
-    // Without the renderer every archived read reconstructs to a coordinate
-    // stub; the app registers it at startup, so this must too.
+    // WHY: the app registers the archived renderer at startup; without it every
+    // archived read reconstructs to a coordinate stub.
     let db = match LocalDb::open(db_path).await {
         Ok(db) => Arc::new(db),
         Err(error) => {

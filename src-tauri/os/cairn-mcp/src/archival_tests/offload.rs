@@ -6,8 +6,6 @@ use cairn_core_base::storage::{
 };
 use cairn_db::turso::Value as SqlValue;
 
-/// A transcript with a committed write, two coordinate reads, and an assembled
-/// system prompt: everything archival packs or blobs.
 async fn seed_transcript(db: &LocalDb, fx: &Fixture) {
     let (prompt, _) = system_prompt(&[
         ("backend_base", &"BACKEND-BASE ".repeat(400)),
@@ -55,8 +53,6 @@ async fn seed_transcript(db: &LocalDb, fx: &Fixture) {
     .await;
 }
 
-/// Delete the work branch and collect its objects, so archived coordinates
-/// resolve only through the execution's pack.
 fn collect_branch(fx: &Fixture) {
     git(&fx.repo, &["checkout", "-q", "main"]);
     git(&fx.repo, &["branch", "-D", "-q", "work"]);
@@ -64,7 +60,6 @@ fn collect_branch(fx: &Fixture) {
     git(&fx.repo, &["gc", "-q", "--prune=now"]);
 }
 
-/// What every reader sees: each event's reconstructed `data` and outcome.
 async fn snapshot(db: &LocalDb) -> Vec<(String, String, Reconstruction)> {
     reconstruct_events_reporting(db, load_events(db).await)
         .await
@@ -103,7 +98,6 @@ async fn seed_history_rows(db: &LocalDb, count: usize, inline_every: Option<usiz
                 )
                 .await?;
                 let pack = if inline_every.is_some_and(|every| n % every == 0) {
-                    // Only the pending probe reads these placeholder bytes.
                     SqlValue::Blob(vec![1])
                 } else {
                     SqlValue::Null
@@ -132,10 +126,6 @@ async fn pack_hash(db: &LocalDb) -> Option<String> {
     .unwrap()
 }
 
-/// Rewrite an archived execution into the shape the private database held
-/// before it had a store: its pack inline in `execution_history` with no
-/// `pack_hash` and no catalog entry, and its segment blobs zstd-compressed in
-/// `archival_blobs` and absent from the store.
 async fn to_legacy_inline(db: &LocalDb) {
     let store = db.content_store().unwrap().clone();
     let hash = pack_hash(db).await.expect("an archived pack");
@@ -234,9 +224,6 @@ async fn offload_moves_inline_packs_and_blobs_and_every_event_reads_the_same() {
     assert!(again.drained() && again.error.is_none(), "{again}");
 }
 
-/// A crash after the puts and before the repoint and the delete leaves both
-/// copies; the next pass converges on the stored shape, and every event reads
-/// the same throughout.
 #[tokio::test]
 async fn a_pass_interrupted_after_its_puts_resumes_and_converges() {
     let (_fx, db) = archived_fixture("offload-interrupted.db").await;
@@ -246,7 +233,6 @@ async fn a_pass_interrupted_after_its_puts_resumes_and_converges() {
     let framed = store.get(&stored_pack).await.unwrap().unwrap();
     to_legacy_inline(&db).await;
 
-    // The puts of an interrupted pass, without its repoint or deletes.
     store.put(&stored_pack, &framed).await.unwrap();
     let blobs: Vec<(String, Vec<u8>)> = db
         .query_all("SELECT hash, content FROM archival_blobs", (), |row| {
@@ -267,8 +253,6 @@ async fn a_pass_interrupted_after_its_puts_resumes_and_converges() {
     assert_eq!(snapshot(&db).await, expected);
 }
 
-/// An offline archive ends the pass with nothing moved and nothing lost; once
-/// the archive is back, the next pass finishes the job.
 #[tokio::test]
 async fn an_offline_archive_halts_the_pass_and_a_later_pass_resumes() {
     let (_fx, db) = archived_fixture("offload-offline.db").await;

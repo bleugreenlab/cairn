@@ -1,9 +1,3 @@
-//! Integration tests for the `watch` long-poll handler.
-//!
-//! Covers the current-state catch-up path and the no-poll wake: a `watch`
-//! blocked on `attention_changed` returns when a recompute boundary pokes the
-//! issue, without any polling.
-
 use crate::repo::migrated_db;
 use crate::runner::{create_project, orchestrator};
 use crate::watch_attention_fixtures::{insert_issue, seed_open_pr, set_status};
@@ -114,8 +108,6 @@ async fn watch_returns_immediately_when_already_actionable() {
 async fn watch_does_not_return_for_state_at_or_before_cursor() {
     let fixture = watch_fixture("needs_input", 100).await;
 
-    // since == updated_at: this attention was already seen, so the handler must
-    // block rather than return. A short timeout proves it does not return early.
     let blocked = tokio::time::timeout(
         Duration::from_millis(400),
         handle_watch(&fixture.orch, &watch_request(WATCH_URI, Some(100))),
@@ -131,13 +123,10 @@ async fn watch_does_not_return_for_state_at_or_before_cursor() {
 async fn watch_wakes_on_poke_without_polling() {
     let fixture = watch_fixture("none", 100).await;
 
-    // Block: not actionable yet (attention none), cursor at current updated_at.
     let watcher = spawn_watch(&fixture.orch, 100);
 
-    // Let the watcher subscribe before the poke fires.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // A recompute boundary flips attention and emits.
     set_attention(&fixture.db, &fixture.issue_id, "needs_input", 200).await;
     fixture.orch.wake_for_issue(&fixture.issue_id).await;
 
@@ -154,9 +143,6 @@ async fn watch_wakes_on_poke_without_polling() {
 
 #[tokio::test]
 async fn watch_returns_resolved_for_an_already_merged_issue() {
-    // The reported bug: a merged issue has attention=none, so an attention-only
-    // gate would block forever. Terminal status must short-circuit — even when
-    // the cursor is at/after the merge's updated_at (a done issue never blocks).
     let fixture = watch_fixture("none", 100).await;
     set_status(&fixture.db, &fixture.issue_id, "merged", 100).await;
 
@@ -168,15 +154,12 @@ async fn watch_returns_resolved_for_an_already_merged_issue() {
 
 #[tokio::test]
 async fn watch_wakes_resolved_when_an_issue_merges_mid_wait() {
-    // A watch blocked on a still-active issue must return `resolved` when the
-    // issue merges and the resolve path pokes — not stall to budget expiry.
     let fixture = watch_fixture("none", 100).await;
 
     let watcher = spawn_watch(&fixture.orch, 100);
 
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Terminal transition: status flips to merged and the resolve path emits.
     set_status(&fixture.db, &fixture.issue_id, "merged", 200).await;
     fixture.orch.wake_for_issue(&fixture.issue_id).await;
 
@@ -193,15 +176,11 @@ async fn watch_wakes_resolved_when_an_issue_merges_mid_wait() {
 
 #[tokio::test]
 async fn watch_does_not_miss_a_poke_racing_the_catch_up_read() {
-    // Stresses the within-call window: the flip + poke fire with no settle delay,
-    // racing the watcher's step-1 catch-up read. Because `watch` subscribes
-    // before that read, an interim poke is buffered and still wakes the loop
-    // (or the read itself observes the committed state) — never a budget stall.
+    // WHY: `watch` subscribes before its catch-up read, so a poke during that read is buffered rather than lost.
     let fixture = watch_fixture("none", 100).await;
 
     let watcher = spawn_watch(&fixture.orch, 100);
 
-    // No sleep: flip + emit immediately, contending with the catch-up read.
     set_attention(&fixture.db, &fixture.issue_id, "needs_input", 200).await;
     fixture.orch.wake_for_issue(&fixture.issue_id).await;
 
@@ -225,12 +204,8 @@ async fn watch_returns_event_fact_in_response_json() {
 
     let watcher = spawn_watch(&fixture.orch, 100);
 
-    // Let the watcher subscribe.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // Bump updated_at past the cursor so the event passes the cursor gate, and
-    // emit a typed ArtifactWritten event. The watch handler should render the
-    // fact block into the response JSON — no follow-up read.
     set_attention(&fixture.db, &fixture.issue_id, "needs_approval", 200).await;
     fixture.orch.emit_attention_event(AttentionEvent {
         issue_id: fixture.issue_id.clone(),
@@ -269,9 +244,6 @@ async fn watch_returns_event_fact_in_response_json() {
 
 #[tokio::test]
 async fn watch_returns_on_idle_with_work_event_with_none_attention() {
-    // A typed `AgentIdleWithWork` event whose `attention` is None must still
-    // wake an in-flight `watch` when its `updated_at` is past the cursor — the
-    // attention projection no longer gates the idle-with-work fact.
     use cairn_core::internal::orchestrator::{AttentionEvent, AttentionFact};
     use cairn_core::models::{IssueAttention, IssueStatus};
 
@@ -306,9 +278,6 @@ async fn watch_returns_on_idle_with_work_event_with_none_attention() {
 
 #[tokio::test]
 async fn watch_catch_up_returns_for_open_pr_with_none_attention() {
-    // A watcher that starts after the PR opened (so the typed event was missed,
-    // not buffered) must still return via the step-1 catch-up read: an open PR
-    // updated after the cursor is actionable work even with attention `none`.
     let (temp, db) = migrated_db().await;
     let db = Arc::new(db);
     let project_id = create_project(&db, "watch").await;
@@ -326,8 +295,6 @@ async fn watch_catch_up_returns_for_open_pr_with_none_attention() {
 
 #[tokio::test]
 async fn watch_catch_up_does_not_return_for_open_pr_at_or_before_cursor() {
-    // An open PR not newer than the cursor was already seen — the catch-up read
-    // must block rather than re-return it, or the driver would spin.
     let (temp, db) = migrated_db().await;
     let db = Arc::new(db);
     let project_id = create_project(&db, "watch").await;
@@ -348,20 +315,13 @@ async fn watch_catch_up_does_not_return_for_open_pr_at_or_before_cursor() {
 
 #[tokio::test]
 async fn watch_live_open_pr_wake_carries_pr_updated_at_not_stale_issue_updated_at() {
-    // Finding 1: when create_pr's refresh fails, issue.updated_at is NOT bumped
-    // (only recompute bumps it, and recompute runs only on refresh success). The
-    // live open-PR wake must still clear a watcher whose cursor equals
-    // issue.updated_at — it does so by carrying the merge_request's updated_at,
-    // which is strictly fresher. Model that: issue.updated_at = cursor = 100, PR
-    // opens with mr.updated_at = 150, issue row left at 100 (no recompute).
+    // WHY: the live open-PR wake carries mr.updated_at because a failed
+    // post-create refresh leaves issue.updated_at unbumped.
     let fixture = watch_fixture("none", 100).await;
 
     let watcher = spawn_watch(&fixture.orch, 100);
-    // Let the watcher clear step-1 (no PR yet) and enter the long-poll.
     tokio::time::sleep(Duration::from_millis(300)).await;
 
-    // PR opens after the watcher is blocked; issue.updated_at left at 100 to
-    // model a skipped/failed post-create recompute.
     seed_open_pr(
         &fixture.db,
         &fixture.project_id,

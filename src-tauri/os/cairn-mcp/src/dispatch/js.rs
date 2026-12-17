@@ -1,5 +1,3 @@
-//! Child invocations of a JavaScript cell reuse the resolved callback fence.
-
 use super::{admit_resolved_invocation, CheckedInvocation, Crossing, ObservedSafe};
 
 pub(super) async fn execute_js_cell(
@@ -24,8 +22,6 @@ pub(super) async fn execute_js_cell(
     serde_json::to_string(&output).unwrap_or(output.text)
 }
 
-/// Derive fresh callback correlation from the already-resolved parent. The
-/// caller supplies a host-selected verb and only that verb's business payload.
 pub(super) fn js_child_request(
     parent: &cairn_core::internal::callback::types::McpCallbackRequest,
     tool: &'static str,
@@ -45,8 +41,6 @@ pub(super) fn js_child_request(
     let mut child = parent.clone();
     child.tool = tool.into();
     child.payload = payload;
-    // A child has no provider tool use. The host generates a separate
-    // callback identity for audit and approval correlation.
     child.tool_use_id = None;
     child.callback_id = Some(cairn_common::protocol::mint_callback_id());
     child.answer_bound_ms = None;
@@ -72,8 +66,8 @@ fn check_state_input(
     parent: &cairn_core::internal::callback::types::McpCallbackRequest,
     payload: serde_json::Value,
 ) -> Result<(), String> {
-    // State can store pure JSON but not credentials synthesized in the VM.
-    // Its owner is derived separately from the admitted parent, never the key.
+    // WHY: state stores pure JSON, never VM-synthesized credentials, and its
+    // owner comes from the admitted parent, never from the key.
     let child = js_child_request(parent, "js_state", payload)?;
     CheckedInvocation::from_model(&child).map_err(|refusal| refusal.refusal())?;
     Ok(())
@@ -86,7 +80,6 @@ pub(super) fn js_safe_text(text: String) -> String {
 pub(super) fn js_data(value: serde_json::Value) -> Result<djs_embed::Data, String> {
     use djs_embed::Data;
     use serde_json::Value;
-    // Apply the same outbound crossing to typed data before it reaches the VM.
     fn convert(value: Value) -> Result<Data, String> {
         match value {
             Value::Null => Ok(Data::Null),
@@ -541,9 +534,6 @@ mod tests {
         }
     }
 
-    /// `cairn.ask` through the production cell, admission and door, on a
-    /// seeded run whose band is unknown, so only the lowest band (`sm`) may
-    /// answer.
     #[tokio::test(flavor = "multi_thread")]
     async fn cells_ask_through_the_door_within_the_callers_band_and_journal_each_call() {
         use cairn_config::allotment::{parse_model_ref, ModelsConfig, Pool, PoolKind, Rung};
@@ -559,7 +549,6 @@ mod tests {
             ("slow", usage(None), None),
         ])
         .await;
-        // A request whose prompt is `slow` outlives its cell.
         let scripted = test_completion::executor_for(&orch.config_dir).unwrap();
         test_completion::install(
             &orch.config_dir,
@@ -587,7 +576,6 @@ mod tests {
         ] {
             orch.db.local.execute(sql, ()).await.unwrap();
         }
-        // The ownership fence refuses a run older than this host's boot.
         orch.db
             .local
             .execute(
@@ -660,7 +648,6 @@ mod tests {
         let reply: serde_json::Value = serde_json::from_str(&read.text).unwrap();
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["fns"], json!(["a"]));
-        // Both attempts are charged: (17 - 5 + 3) rejected, (19 - 7 + 3) accepted.
         assert_eq!(reply["charged"], 30);
         assert!(reply["trace"]
             .as_str()

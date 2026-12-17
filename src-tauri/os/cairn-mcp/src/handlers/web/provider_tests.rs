@@ -1,8 +1,3 @@
-//! The web provider slots answered through the callback handlers that send
-//! them: `read_web`, and the fetch handler, each over a
-//! fixture pack and a recording gateway. They sit with the handlers because
-//! cairn-core's tests cannot reach the callback surface.
-
 use cairn_core::config::secrets::mock_keychain;
 use cairn_core::web_providers::testing::*;
 use cairn_core::web_providers::*;
@@ -12,17 +7,13 @@ use cairn_packs::provider::{CredentialKind, Slot};
 use std::path::PathBuf;
 use tempfile::TempDir;
 
-/// The last tool call a [`MockGateway`] saw: server, tool, arguments, timeout.
 type RecordedCall = (String, String, serde_json::Value, Option<u32>);
 
-/// The text every [`MockGateway`] tool call returns.
 const MOCK_TEXT: &str = "# bmd markdown";
 
 #[derive(Default)]
 struct MockGateway {
     last: std::sync::Mutex<Option<RecordedCall>>,
-    /// The server name and URL the last call was handed: which definition of
-    /// a server won shows here.
     endpoint: std::sync::Mutex<Option<(String, Option<String>)>>,
 }
 
@@ -72,10 +63,6 @@ impl cairn_core::internal::gateway::McpGateway for MockGateway {
     async fn close_session(&self, _: &str) {}
 }
 
-/// At use, a blank fetched choice is the credential's gap while the credential
-/// holds nothing, and once it does the listing really goes out through `send`:
-/// this fixture's host cannot resolve, so it fails, and the read fails naming
-/// the option rather than sending a request with no account in it.
 #[tokio::test]
 async fn a_fetch_fills_its_blank_choice_from_the_credential_or_says_why_not() {
     mock_keychain::install();
@@ -114,7 +101,6 @@ async fn a_fetch_fills_its_blank_choice_from_the_credential_or_says_why_not() {
     .unwrap_err();
 }
 
-/// Read `target` the way `read` does for an `http(s)://` target.
 async fn read_web(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     target: &str,
@@ -127,8 +113,6 @@ async fn read_web(
     crate::handlers::web::read_web_markdown(orch, &request).await
 }
 
-/// A workspace whose `activePdf: bmd` the migration has carried onto the
-/// bundled bmd pack, with a recording gateway installed on its orchestrator.
 async fn bmd_pdf_workspace(
     temp: &TempDir,
 ) -> (
@@ -146,10 +130,6 @@ async fn bmd_pdf_workspace(
     (config, orch, gateway)
 }
 
-/// A remote PDF read with `activePdf: bmd` goes through the bmd pack's binding
-/// on the orchestrator's (sanitizing) gateway, and the reader gets exactly what
-/// the compiled bmd provider returned for the same call. A `bmd` server the
-/// user authored in settings is the one connected, not the pack's.
 #[tokio::test]
 async fn a_remote_pdf_read_goes_through_the_bmd_pack_and_returns_its_text_verbatim() {
     mock_keychain::install();
@@ -179,8 +159,6 @@ async fn a_remote_pdf_read_goes_through_the_bmd_pack_and_returns_its_text_verbat
     assert_eq!(text, MOCK_TEXT);
 }
 
-/// The pack's own bmd server needs OAuth, so until it is connected a PDF read
-/// is guidance naming the server, and nothing reaches the gateway.
 #[tokio::test]
 async fn a_remote_pdf_read_with_bmd_unconnected_is_guidance() {
     mock_keychain::install();
@@ -193,9 +171,6 @@ async fn a_remote_pdf_read_with_bmd_unconnected_is_guidance() {
     assert!(gateway.last.lock().unwrap().is_none());
 }
 
-/// A selected pack that is not installed is guidance, not a quiet fall back to
-/// the local extractor: a lost installation stays visible. The `.test` host
-/// cannot resolve, so a local download would have been an `Err`.
 #[tokio::test]
 async fn a_remote_pdf_read_with_its_pack_missing_is_guidance_not_local() {
     mock_keychain::install();

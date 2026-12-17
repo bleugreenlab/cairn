@@ -1,10 +1,5 @@
 use super::*;
 
-/// A rebase rewrites a branch's commits while the transcript keeps the ids it
-/// recorded. A recorded commit that is no longer on any branch is packed
-/// anyway: its write keeps that exact commit as its coordinate, a read of its
-/// tree coordinatizes to it, and both reconstruct after every branch is deleted
-/// and the rewritten commit is collected from the repository.
 #[tokio::test]
 async fn rewritten_commit_is_packed_and_survives_gc() {
     let fx = build_fixture();
@@ -83,9 +78,6 @@ async fn rewritten_commit_is_packed_and_survives_gc() {
     assert_eq!(combined, expected_diff.trim_start_matches('\n'));
 }
 
-/// A write whose recorded commit the repository does not know (collected
-/// before archival, or sealed somewhere never exported) keeps its assistant
-/// event verbatim as zstd, and the summary counts it.
 #[tokio::test]
 async fn unknown_write_commit_stays_zstd_and_is_counted() {
     let fx = build_fixture();
@@ -105,9 +97,6 @@ async fn unknown_write_commit_stays_zstd_and_is_counted() {
     assert_eq!(a_w1.data, write, "the write is kept verbatim");
 }
 
-/// The guarantee the pack exists for: once the branch is deleted and its
-/// objects are garbage-collected, archived reads and writes still reconstruct,
-/// and the node diff still renders from `execution_history`.
 #[tokio::test]
 async fn archive_survives_branch_deletion_and_gc() {
     let fx = build_fixture();
@@ -196,8 +185,6 @@ async fn archive_survives_branch_deletion_and_gc() {
         .collect();
     assert_eq!(combined, expected_diff.trim_start_matches('\n'));
 
-    // No live range resolves (the branch is gone and there is no jj binary), so
-    // the node diff falls back to the archived history.
     let diff = cairn_core_base::diff::node_base_tip_diff(&db, "job", "", Path::new("/nonexistent"))
         .await
         .unwrap()
@@ -208,9 +195,6 @@ async fn archive_survives_branch_deletion_and_gc() {
     assert_eq!(diff.commits_ahead, 2);
 }
 
-/// A second archival of an execution that already has history (a reopened
-/// issue torn down again) never replaces the pack the first archival's
-/// coordinates rely on.
 #[tokio::test]
 async fn rearchival_with_history_keeps_the_first_pack() {
     let fx = build_fixture();
@@ -247,7 +231,6 @@ async fn rearchival_with_history_keeps_the_first_pack() {
         .await
         .unwrap();
 
-    // The reopened session reads again; the branch has moved on.
     write_file(&fx.repo, "later.txt", b"later\n");
     commit_all(&fx.repo, "later");
     insert_event(
@@ -284,12 +267,6 @@ async fn rearchival_with_history_keeps_the_first_pack() {
     assert_eq!(tip, first_tip);
 }
 
-/// An execution spans one branch per node. A planner whose branch has no
-/// commits of its own and a builder that committed share the execution: both
-/// branches' objects are packed, the builder's write and reads are
-/// coordinates, the planner's read resolves on its own branch, and
-/// `execution_history` records the builder's range — so everything survives
-/// deleting both branches.
 #[tokio::test]
 async fn execution_spanning_two_branches_archives_each_against_its_own() {
     let fx = build_fixture();
@@ -353,7 +330,6 @@ async fn execution_spanning_two_branches_archives_each_against_its_own() {
     )
     .await;
 
-    // Teardown orders ranges by job age: the planner's branch comes first.
     let summary = archive_ranges(&db, vec![branch_range(&fx.repo, "plan"), fx.range()])
         .await
         .unwrap();
