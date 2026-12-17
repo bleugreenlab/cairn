@@ -1,7 +1,3 @@
-//! Read views of the publication ledger (`cairn://p/{project}/publish`): the
-//! publications newest first, one publication's grid of targets by legs, and
-//! one leg's log. The ledger is private to this install and read-only here;
-//! appending a start is the write dispatch's.
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
@@ -57,7 +53,6 @@ fn when(ms: Option<i64>) -> String {
         .unwrap_or_else(|| "-".into())
 }
 
-/// A table cell: one line, no pipe that would split it.
 fn cell(text: &str) -> String {
     let flat = text.replace(['\n', '\r'], " ").replace('|', "\\|");
     if flat.is_empty() {
@@ -107,7 +102,6 @@ pub(super) async fn list_page(
 ) -> Result<RecordPage, String> {
     let (offset, limit) = page_bounds(params, limits)?;
     let project_id = project_id(orch, project).await?;
-    // One lookahead row says whether a page has more after it.
     let probe = limit.and_then(|limit| limit.checked_add(1));
     let mut rows = orch
         .db
@@ -179,9 +173,6 @@ fn asset_cell(leg: &PublicationLeg) -> String {
         .join("<br>")
 }
 
-/// One publication: its identity, then a row per (target, leg) with every
-/// ledger column. Its forced targets include any carried from publications it
-/// replaced, each of which names this one in its summary.
 pub(crate) fn render_publication(
     project: &str,
     row: &Publication,
@@ -302,8 +293,6 @@ pub(super) async fn read_publication(
     }
 }
 
-/// The lines of a log after `since` (a 1-based line number), at most `limit`
-/// (every remaining line when `None`).
 pub(crate) fn window(text: &str, since: usize, limit: Option<usize>) -> (Vec<(usize, &str)>, bool) {
     let mut lines = text
         .lines()

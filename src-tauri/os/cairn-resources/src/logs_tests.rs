@@ -53,9 +53,6 @@ fn grep(
     grep_logs_window(dir, &parsed, &params, &payload, scan, scrub)
 }
 
-/// A day of synthetic entries one second apart from `day`'s midnight, where
-/// every seventh line is stamped 0.9 s before the line ahead of it, the way
-/// concurrent writers interleave. Returns each entry's stamp and message.
 fn synthetic_day(
     dir: &Path,
     prefix: &str,
@@ -73,7 +70,6 @@ fn synthetic_day(
             if i % 7 == 6 {
                 at -= TimeDelta::milliseconds(1_900);
             }
-            // Padding gives the file enough bytes that the seek bisects.
             (
                 at,
                 format!("{day} entry {i:05} {prefix} {}", "x".repeat(120)),
@@ -122,8 +118,6 @@ fn render_log_entry_appends_extra_fields_sorted_and_escapes_newlines() {
     assert!(render_log_entry("not json").is_none());
 }
 
-/// Span fields are part of the line, so grep finds a run id or a duration
-/// that lives on a span rather than on the event.
 #[test]
 fn render_log_entry_shows_the_span_chain_outermost_first() {
     let line = r#"{"timestamp":"t","level":"INFO","target":"x","fields":{"message":"m"},"span":{"name":"turn","ms":12},"spans":[{"name":"run","run_id":"r-7"},{"name":"turn","ms":12}]}"#;
@@ -132,7 +126,6 @@ fn render_log_entry_shows_the_span_chain_outermost_first() {
         rendered.ends_with("x: m in run{run_id=r-7}:turn{ms=12}"),
         "{rendered}"
     );
-    // A line with only its current span still shows it.
     let line = r#"{"timestamp":"t","level":"INFO","target":"x","fields":{"message":"m"},"span":{"name":"turn"}}"#;
     assert!(render_log_entry(line).unwrap().ends_with("x: m in turn{}"));
 }
@@ -153,8 +146,6 @@ fn tail_read_renders_recent_entries_most_recent_last() {
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("first") && lines[1].contains("second"));
 
-    // A model's read takes the file's tail and says that its start is not
-    // shown; a read from code takes the whole file.
     let long: Vec<String> = (0..=LOGS_MAX_ENTRIES)
         .map(|i| log_line("t", "INFO", "x", &format!("entry {i}")))
         .collect();
@@ -414,17 +405,14 @@ fn a_merged_window_continues_with_no_gap_or_duplicate() {
     }
 }
 
-// The explicit cfg(test) keeps the channels door's origin scan, which reads
-// this file apart from its declaring module, from counting this fixture's
-// desktop-operator origin as a production construction.
+// WHY: the explicit cfg(test) keeps the channels door's origin scan, which reads
+// this file apart from its module, from counting this fixture as a production origin.
 #[cfg(test)]
 #[test]
 fn owner_rule_serves_only_readers_acting_for_the_install_owner() {
     assert_eq!(owner_rule(LogReader::DesktopOperator, None), Ok(()));
     assert_eq!(owner_rule(LogReader::JobRun, Some("default")), Ok(()));
 
-    // A team-workspace run stands in for a run acting for a second person
-    // until runs carry who they act for.
     let team = owner_rule(LogReader::JobRun, Some("ws-team")).unwrap_err();
     assert!(
         team.contains("cross-project record") && team.contains("team workspace"),
@@ -491,7 +479,6 @@ fn window_seeks_to_exactly_the_entries_inside_it_despite_out_of_order_lines() {
     assert_eq!(messages(&rendered), expected);
     assert!(continuation(&rendered).is_none(), "{rendered}");
 
-    // The same window written as instants, with no date.
     let rendered = body(
         dir.path(),
         "process=orch&since=2026-12-11T01:00:00Z&until=2026-12-11T01:05:00Z",
@@ -506,10 +493,7 @@ fn window_seeks_to_exactly_the_entries_inside_it_despite_out_of_order_lines() {
 fn a_window_across_utc_midnight_reads_both_daily_files_in_order() {
     let dir = tempfile::tempdir().unwrap();
     let first = synthetic_day(dir.path(), "cairn-exec", "2026-12-10", 86_400 / 60);
-    // Only the first minutes of the second day are needed.
     let second = synthetic_day(dir.path(), "cairn-exec", "2026-12-11", 120);
-    // Push the first day's entries to its last minutes so the window spans the
-    // boundary: rewrite it with stamps near 23:59.
     let late: Vec<String> = first
         .iter()
         .enumerate()
@@ -588,8 +572,6 @@ fn streamed_grep_matches_the_materialized_grep_over_the_same_window() {
     }
 }
 
-/// Page through a window until it stops offering `continue:`, returning every
-/// page's entries in order.
 fn read_all_pages(dir: &Path, first: &str, scan: ScanLimits) -> (Vec<String>, usize) {
     let mut query = first.to_string();
     let mut shown = Vec::new();
@@ -609,8 +591,6 @@ fn read_all_pages(dir: &Path, first: &str, scan: ScanLimits) -> (Vec<String>, us
     }
 }
 
-/// A page cut between two entries less than a microsecond apart resumes at
-/// the second, never at a rounded instant before the first.
 #[test]
 fn a_cut_inside_one_microsecond_continues_without_repeating_or_stalling() {
     let dir = tempfile::tempdir().unwrap();
@@ -671,7 +651,6 @@ fn an_exhausted_budget_names_its_span_and_continues_with_no_gap_or_duplicate() {
         assert_eq!(shown, expected, "every entry is shown once");
     }
 
-    // A grep over a cut window says which span its counts cover.
     let window = grep(
         dir.path(),
         "process=orch&date=2026-12-11&grep=entry",
@@ -753,7 +732,6 @@ fn entries_are_scrubbed_at_read_and_grep_never_sees_the_raw_value() {
             ),
         ],
     );
-    // Registered after the file was written.
     let registry = SecretRegistry::new();
     let _guard = registry
         .register(

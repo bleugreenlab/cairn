@@ -1,5 +1,3 @@
-//! Layered node workspace diff resource.
-
 use std::collections::HashMap;
 use std::path::Path;
 #[cfg(test)]
@@ -39,12 +37,8 @@ struct DiffRequest<'a> {
     glob: Option<&'a str>,
 }
 
-/// The names a node's diff is labelled with when no range resolves for it.
 #[derive(Debug)]
 struct DiffCoords {
-    /// The branch this node's work merges into, as recorded by `base_branch`:
-    /// the parent issue's branch for a stacked child, the project default
-    /// otherwise.
     base_branch: String,
     branch: Option<String>,
 }
@@ -71,9 +65,6 @@ struct CheckData {
     whitespace_total: usize,
 }
 
-/// Where the symbols view reads a changed file's current content: the resolved
-/// range's own store at its tip, so outlines describe the same commit the
-/// summary and patch do.
 enum DiffContentSource {
     #[cfg(test)]
     Live {
@@ -193,20 +184,13 @@ struct DiffData {
     source_note: Option<String>,
     content_source: DiffContentSource,
     base_branch: String,
-    /// The commit this diff is rendered against: the live fork point of the
-    /// branch and its integration target, or an archived range's recorded base.
     fork_point: Option<String>,
-    /// The base branch's head now, for a live range. Rendered beside the fork
-    /// point because the two differ whenever the base has advanced past the
-    /// branch, and a page naming only one reads as the other.
     base_head: Option<String>,
     current_revision: Option<String>,
     branch: Option<String>,
     commits_ahead: Option<i32>,
     rows: Vec<FileChangeRow>,
     binary: BinarySizes,
-    /// `None` when no range resolved: every view then says the diff is
-    /// unavailable rather than rendering an empty change set.
     patch: Option<String>,
     commits: Option<Vec<DisplayCommit>>,
     check: CheckData,
@@ -247,8 +231,6 @@ pub(super) async fn read_node_diff(
         Err(error) => return Err(error),
     };
 
-    // The one range every rendering of "what this node changed" resolves, live
-    // or archived; summary, patch, commits, check, and symbols all read it.
     let resolved = cairn_core_base::diff::resolve_node_range(
         &db,
         &job_id,
@@ -373,21 +355,14 @@ async fn load_diff_coords(
     })
 }
 
-/// The content of `base..tip` read from the object store: the unified patch and
-/// one row per changed path. The single diff computation node `/diff` and
-/// `cairn://p/{project}/vcs/diff` share, so the two cannot render one range two
-/// ways.
 pub(super) struct RangeDiff {
     pub patch: String,
     pub rows: Vec<FileChangeRow>,
-    /// The binary changes among `rows`, keyed by path.
     pub binary: BinarySizes,
 }
 
-/// A binary change's old and new blob sizes, keyed by path.
 pub(super) type BinarySizes = HashMap<String, (Option<u64>, Option<u64>)>;
 
-/// The patch and per-file rows of `base..tip`, for the paths `include` accepts.
 pub(super) fn diff_data_between(
     store: &ObjectStore,
     base: &str,
@@ -419,7 +394,6 @@ pub(super) fn diff_data_between(
     })
 }
 
-/// Every view's data from the node's one resolved range.
 fn range_data(range: ResolvedNodeRange, limits: ReadLimits) -> Result<DiffData, String> {
     let ResolvedNodeRange {
         store,
@@ -496,9 +470,6 @@ fn range_data(range: ResolvedNodeRange, limits: ReadLimits) -> Result<DiffData, 
     })
 }
 
-/// A node with no resolvable range. Its changed files are not guessed from the
-/// write log, whose paths need not match any `base..tip`; the page says the diff
-/// is unavailable and why, labelled with the node's recorded branch names.
 fn unavailable_data(coords: DiffCoords, reason: String) -> DiffData {
     DiffData {
         source_note: Some(format!("Diff unavailable: {reason}.")),
@@ -938,7 +909,6 @@ fn scan_added_lines(patch: &str, kind: ScanKind, cap: Option<usize>) -> (Vec<Lin
                 }
                 new_line += 1;
             } else if line.starts_with('-') {
-                // Deleted lines do not advance the new-file line number.
             } else {
                 new_line += 1;
             }

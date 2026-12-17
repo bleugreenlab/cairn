@@ -1,19 +1,3 @@
-//! `cairn://logs`: a read-only projection of Cairn's daily JSONL log files.
-//!
-//! Two shapes of read share one renderer. With neither a time window nor grep,
-//! a read takes the tail of the newest (or `date=`) file, as Settings → Logs
-//! shows it. With `since=`/`until=` or `grep=`, a read seeks into the daily
-//! files by timestamp and streams forward, so a window in the middle of a 1 GB
-//! orchestrator log costs what the window costs rather than what the file does.
-//!
-//! Every entry a reader sees, including every line grep searches, has been
-//! rendered and then scrubbed against the current secret registry. Grep never
-//! runs over raw bytes, so a guessed credential cannot be tested against a
-//! match count.
-//!
-//! Nothing here touches the database except the owner check, which runs before
-//! any file work. All file work runs on a blocking thread.
-
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
@@ -32,34 +16,22 @@ use cairn_mcp::handlers::search::{grep_reader, GrepPayload};
 use cairn_uri::CairnResource;
 use chrono::{DateTime, NaiveDate, NaiveTime, SecondsFormat, TimeDelta, Utc};
 
-/// The model-facing tail window of a daily log file. Code reads start at the
-/// beginning; the shared view applies any line window the caller requested.
 const LOGS_TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
-/// Entries a model's read returns: the tail read's window within the byte
-/// tail, and a window read's page before it offers `continue:`.
 const LOGS_MAX_ENTRIES: usize = 2_000;
 
-/// Raw bytes one windowed read or grep scans before it stops and offers
-/// `continue:`. Sized so a read over the orchestrator's 1 GB day answers in a
-/// few seconds; the reply says which span the budget covered.
 const LOGS_SCAN_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
-/// How far a line's timestamp may precede the line before it. Lines are
-/// written by concurrent threads, so the file is not strictly ordered: 33,872
-/// inversions in a 2 M-line day, the largest 0.652 s. Every seek and stop
-/// allows this slack, and a page boundary is drawn on a timestamp with it.
+// WHY: concurrent writers interleave lines; the largest measured inversion in a
+// 2 M-line day was 0.652 s.
 const LOGS_ORDER_SLACK: TimeDelta = TimeDelta::seconds(2);
 
-/// Daily files one window may span.
 const LOGS_MAX_DAYS: i64 = 7;
 
-/// Below this many bytes the timestamp seek stops bisecting and streams.
 const SEEK_GRANULARITY: u64 = 64 * 1024;
 
 const VIEW_KEYS: &[&str] = &["offset", "limit", "char_offset"];
 
-/// Which family of daily files a read selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogProcess {
     App,
@@ -109,9 +81,7 @@ impl LogProcess {
         }
     }
 
-    /// The file prefixes written by `cairn_common::logging` (`ProcessTag`).
-    /// The `mcp` source keeps the older `cairn-mcp` prefix readable after the
-    /// binary was renamed to `cairn-cmd`.
+    // WHY: `mcp` keeps reading the `cairn-mcp` prefix written before the binary became `cairn-cmd`.
     fn prefixes(self) -> &'static [&'static str] {
         match self {
             Self::App => &["cairn-app"],
@@ -122,15 +92,11 @@ impl LogProcess {
         }
     }
 
-    /// The orchestrator and executor logs carry every project's calls,
-    /// commands and paths: the install owner's cross-project record.
     fn owner_only(self) -> bool {
         matches!(self, Self::Orch | Self::Exec)
     }
 }
 
-/// A window bound as written: an instant, or a UTC clock time on the read's
-/// date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bound {
     Instant(DateTime<Utc>),
@@ -167,7 +133,6 @@ impl Bound {
     }
 }
 
-/// A parsed `cairn://logs` query.
 #[derive(Debug, Clone)]
 struct LogsQuery {
     processes: Vec<LogProcess>,
@@ -252,22 +217,12 @@ fn earliest_head(heads: impl Iterator<Item = Option<Option<DateTime<Utc>>>>) -> 
     earliest.map(|(index, _)| index)
 }
 
-// ============================================================================
-// Who may read the orchestrator and executor logs
-// ============================================================================
-
-/// Who a log read's request speaks for, as far as the owner rule cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogReader {
-    /// The verified desktop operator: the install owner in person.
     DesktopOperator,
-    /// A verified job run, whose project decides whether it acts for the owner.
     JobRun,
-    /// An enrolled outside agent.
     ApiClient,
-    /// A local process that speaks for no run.
     UnverifiedLocal,
-    /// A request carrying no run at all.
     RunLess,
 }
 
@@ -287,13 +242,10 @@ fn classify_log_reader(request: &McpCallbackRequest) -> LogReader {
     }
 }
 
-/// The personal workspace's id: every project on a solo install lives in it.
 const PERSONAL_WORKSPACE_ID: &str = "default";
 
 const OWNER_RECORD: &str = "The orchestrator and executor logs (process=orch|exec) are the install owner's cross-project record, served only to a run acting for the install owner; a project-scoped log read does not exist yet.";
 
-/// The owner rule's decision, given who is reading and, for a job run, the
-/// workspace its project belongs to.
 fn owner_rule(reader: LogReader, run_workspace: Option<&str>) -> Result<(), String> {
     let why = match reader {
         LogReader::DesktopOperator => return Ok(()),
@@ -309,16 +261,6 @@ fn owner_rule(reader: LogReader, run_workspace: Option<&str>) -> Result<(), Stri
     Err(format!("{OWNER_RECORD} {why}"))
 }
 
-/// Whether `request` may read the orchestrator and executor logs: whether it
-/// acts for the install owner.
-///
-/// No resolver yet answers which person a job run acts for, so this fails
-/// closed on what the request does show. The desktop operator is served, and
-/// so is a verified job run whose project is in the personal workspace, which
-/// on today's installs is exactly a run acting for the owner. A run in a team
-/// workspace is refused, even one that does act for the owner, as are API
-/// clients, run-less callers and unverified local processes. When identity's
-/// run-to-person resolver exists, it replaces this body.
 pub(crate) async fn log_reader_acts_for_install_owner(
     dbs: &DbState,
     request: &McpCallbackRequest,
@@ -340,11 +282,6 @@ pub(crate) async fn log_reader_acts_for_install_owner(
     owner_rule(reader, workspace.as_deref())
 }
 
-// ============================================================================
-// Entry points
-// ============================================================================
-
-/// The body of a `cairn://logs` read without grep.
 pub(crate) async fn read_logs_body(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -358,8 +295,6 @@ pub(crate) async fn read_logs_body(
     let limits = ReadLimits::for_request(request);
     let params = params.to_vec();
     let scrub = cairn_common::security::registry().snapshot();
-    // Log files run to a gigabyte a day: every byte of file work stays off
-    // the async runtime, and none of it holds a database connection.
     tokio::task::spawn_blocking(move || {
         logs_body(&dir, &query, &params, ScanLimits::for_read(limits), &scrub)
     })
@@ -367,9 +302,6 @@ pub(crate) async fn read_logs_body(
     .map_err(|error| format!("Log read failed: {error}"))?
 }
 
-/// A grep of `cairn://logs`, streamed over the scrubbed rendered entries of
-/// the window rather than over a materialized body. `None` for any other
-/// resource.
 pub(crate) async fn grep_logs(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -404,11 +336,6 @@ async fn grep_logs_inner(
     .map_err(|error| format!("Log grep failed: {error}"))?
 }
 
-// ============================================================================
-// Producers (synchronous; called on a blocking thread)
-// ============================================================================
-
-/// How much one windowed read may do before it offers `continue:`.
 #[derive(Debug, Clone, Copy)]
 struct ScanLimits {
     bytes: u64,
@@ -524,20 +451,12 @@ fn scrub_entry(scrub: &RegistrySnapshot, entry: String) -> String {
     scrub.scrub_str(&entry, &mut found).unwrap_or(entry)
 }
 
-// ============================================================================
-// The tail read
-// ============================================================================
-
 fn date_from_log_filename(name: &str) -> Option<&str> {
     name.strip_suffix(".jsonl")?
         .rsplit_once('.')
         .map(|(_, date)| date)
 }
 
-/// Resolve log files for `prefixes`, optionally pinned to `date` (`YYYY-MM-DD`).
-/// Without a date, all files for the newest available date in the selected
-/// source are returned so same-day `cairn-mcp` and `cairn-cmd` logs remain visible
-/// across an upgrade.
 fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<PathBuf> {
     let mut matches: Vec<(String, PathBuf)> = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -551,8 +470,6 @@ fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<P
         let Some(entry_date) = date_from_log_filename(&name) else {
             continue;
         };
-        // The prefix is the whole stem before the date, so `cairn-orch` never
-        // also selects a file such as `cairn-orch-sample`.
         let stem = &name[..name.len() - ".jsonl".len() - entry_date.len() - 1];
         if !prefixes.contains(&stem) {
             continue;
@@ -573,10 +490,6 @@ fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<P
     matches.into_iter().map(|(_, path)| path).collect()
 }
 
-/// Read a daily log whole for code, or for a model up to [`LOGS_MAX_ENTRIES`]
-/// trailing lines bounded to the last [`LOGS_TAIL_MAX_BYTES`], and whether
-/// earlier lines were left unread. A mid-file seek can land inside a line, so
-/// the first (possibly partial) line of a seeked read is dropped.
 fn read_log_tail_lines(path: &Path, limits: ScanLimits) -> io::Result<(Vec<String>, bool)> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
@@ -683,8 +596,6 @@ fn tail_body(
     }
 }
 
-/// Escape control characters so each rendered entry stays a single greppable
-/// line (the universal grep path treats one entry as one line).
 fn escape_log_text(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -692,7 +603,6 @@ fn escape_log_text(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
-/// Render a non-string structured field value compactly for `key=value` tails.
 fn log_field_value(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
@@ -700,10 +610,6 @@ fn log_field_value(value: &serde_json::Value) -> String {
     }
 }
 
-/// Render one JSONL log line as a single plain text line:
-/// `TIMESTAMP LEVEL target: message [key=value ...]`. Returns `None` for blank
-/// or unparseable lines. Extra structured fields beyond `message` are appended
-/// in sorted-key order for determinism.
 fn render_log_entry(line: &str) -> Option<String> {
     let line = line.trim();
     if line.is_empty() {
@@ -744,9 +650,6 @@ fn render_log_entry(line: &str) -> Option<String> {
         }
     }
 
-    // The span chain the event ran in, outermost first, as tracing's text
-    // format writes it: a run id or a duration is often a span field, and grep
-    // can only find what the line shows.
     let spans: Vec<&serde_json::Value> = match value.get("spans") {
         Some(serde_json::Value::Array(spans)) if !spans.is_empty() => spans.iter().collect(),
         _ => value.get("span").into_iter().collect(),
@@ -759,7 +662,6 @@ fn render_log_entry(line: &str) -> Option<String> {
     Some(rendered)
 }
 
-/// One span as `name{key=value ...}`, its fields in sorted-key order.
 fn render_span(span: &serde_json::Value) -> Option<String> {
     let serde_json::Value::Object(map) = span else {
         return None;
@@ -780,16 +682,11 @@ fn render_span(span: &serde_json::Value) -> Option<String> {
     Some(format!("{}{{{}}}", escape_log_text(name), fields.join(" ")))
 }
 
-// ============================================================================
-// The window read
-// ============================================================================
-
 #[derive(Debug)]
 struct WindowPlan {
     sources: Vec<(LogProcess, Vec<PathBuf>)>,
     since: Option<DateTime<Utc>>,
     until: Option<DateTime<Utc>>,
-    /// Whether `date=` pinned the read to one day, which a continuation keeps.
     dated: bool,
 }
 
@@ -892,8 +789,6 @@ fn plan_window(dir: &Path, query: &LogsQuery) -> Result<WindowPlan, String> {
     })
 }
 
-/// The timestamp of a log line, read from the fixed `{"timestamp":"…"` prefix
-/// the JSON writer puts first, with no JSON parse.
 fn line_timestamp(line: &[u8]) -> Option<DateTime<Utc>> {
     let rest = line.strip_prefix(b"{\"timestamp\":\"")?;
     let end = rest.iter().position(|byte| *byte == b'"')?;
@@ -903,8 +798,6 @@ fn line_timestamp(line: &[u8]) -> Option<DateTime<Utc>> {
         .map(|instant| instant.with_timezone(&Utc))
 }
 
-/// The first timestamp on a line starting after byte `pos`, looking a few
-/// lines ahead past any that carry none.
 fn timestamp_after(file: &mut File, pos: u64) -> io::Result<Option<DateTime<Utc>>> {
     file.seek(SeekFrom::Start(pos))?;
     let mut reader = BufReader::new(file);
@@ -924,7 +817,6 @@ fn timestamp_after(file: &mut File, pos: u64) -> io::Result<Option<DateTime<Utc>
     Ok(None)
 }
 
-/// The offset of the first line that starts at or after byte `pos`.
 fn line_start_at_or_after(file: &mut File, pos: u64) -> io::Result<u64> {
     if pos == 0 {
         return Ok(0);
@@ -936,9 +828,6 @@ fn line_start_at_or_after(file: &mut File, pos: u64) -> io::Result<u64> {
     Ok(pos - 1 + read as u64)
 }
 
-/// Bisect `file` for a line start at or before the first line stamped at or
-/// after `target`. A probe that finds no timestamp moves left, which can only
-/// make the read start earlier.
 fn seek_to(file: &mut File, target: DateTime<Utc>) -> io::Result<u64> {
     let size = file.metadata()?.len();
     let (mut lo, mut hi) = (0u64, size);
@@ -1062,7 +951,6 @@ impl WindowStream {
         self.sources.iter().all(|source| source.done)
     }
 
-    /// The next scrubbed, rendered entry, or `None` once the page is done.
     fn next_entry(&mut self) -> io::Result<Option<String>> {
         loop {
             let heads = self
@@ -1127,9 +1015,6 @@ impl WindowStream {
         };
         let PeekedLine { bytes, stamped } =
             self.sources[index].peeked.take().expect("peek was present");
-        // The seek lands up to one bisection step before the window; those
-        // bytes are the seek's cost, not the window's, so they are not
-        // charged to the budget.
         let before_window = match (stamped, self.since) {
             (Some(stamped), Some(since)) => stamped < since - LOGS_ORDER_SLACK,
             _ => false,
@@ -1152,8 +1037,6 @@ impl WindowStream {
             if !in_window {
                 return Ok(());
             }
-            // A cut falls after the page's first entry, so every page moves
-            // the window forward and a continuation never repeats its read.
             if self.cut.is_none()
                 && self.first_entry.is_some_and(|first| stamped > first)
                 && (self.scanned > self.scan.bytes
@@ -1191,8 +1074,6 @@ impl WindowStream {
         Ok(())
     }
 
-    /// The sentence a page ends with when it stopped before its window did:
-    /// which span it covered and the read that resumes after it.
     fn page_note(&self, plan: &WindowPlan, params: &[QueryParam], noun: &str) -> Option<String> {
         let cut = self.cut?;
         let from = plan
@@ -1233,8 +1114,7 @@ fn continuation_uri(params: &[QueryParam], cut: DateTime<Utc>, dated: bool) -> S
             )
         })
         .collect();
-    // Full precision: the cut excludes its own instant from this page, so a
-    // `since` rounded below it would repeat entries, and could stop advancing.
+    // WHY: full precision; a rounded `since` would repeat entries and could stop advancing.
     parts.push(format!(
         "since={}",
         cut.to_rfc3339_opts(SecondsFormat::AutoSi, true)
@@ -1242,8 +1122,6 @@ fn continuation_uri(params: &[QueryParam], cut: DateTime<Utc>, dated: bool) -> S
     format!("cairn://logs?{}", parts.join("&"))
 }
 
-/// A [`WindowStream`] as a byte reader: each entry followed by a newline, so
-/// grep counts and numbers rendered entries.
 struct EntryReader {
     stream: WindowStream,
     pending: Vec<u8>,
@@ -1274,8 +1152,6 @@ impl Read for EntryReader {
                 }
                 Ok(None) => return Ok(0),
                 Err(error) => {
-                    // Kept so the caller reports the read failure itself
-                    // rather than a grep error about it.
                     let reported = io::Error::new(error.kind(), error.to_string());
                     self.error = Some(error);
                     return Err(reported);

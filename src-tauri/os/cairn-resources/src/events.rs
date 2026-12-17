@@ -1,12 +1,3 @@
-//! Read-only rendering of the durable fact log: `cairn://p/{project}/events`,
-//! its workspace view `cairn://routes/events`, and one row of either.
-//!
-//! A row is an index entry, so it renders as a pointer: what was minted, the
-//! record it points at (followed, never inlined), the threads it woke, and what
-//! its routes did. Wakes render beside the route outcome so a row that matched
-//! no route but woke a thread never reads as "nothing happened". A row that
-//! woke a thread as part of a coalesced batch renders that batch's outcome.
-
 use std::collections::HashMap;
 
 use cairn_common::query::QueryParam;
@@ -23,8 +14,6 @@ use cairn_core_base::storage::{FactFilter, FactRow, FactScope, FactWake, RouteFi
 
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 200;
-/// How many rows a model's `match=` listing examines, newest first, before it
-/// stops. A read from code examines every row.
 const MATCH_SCAN_ROWS: i64 = 10_000;
 const MATCH_SCAN_PAGE: i64 = 500;
 
@@ -34,20 +23,12 @@ struct ListQuery {
     since_ms: Option<i64>,
     from_id: Option<i64>,
     to_id: Option<i64>,
-    /// `None`: every matching row past `offset`.
     limit: Option<usize>,
     offset: i64,
-    /// `match=`, as the trigger clause a thread would declare.
     matcher: Option<cairn_core::routes::TriggerClause>,
-    /// How many rows a `match=` listing examines; `None` examines them all.
     scan_rows: Option<i64>,
 }
 
-/// `match=field:value[,field:value...]` over `source`, as a trigger clause.
-/// A value keeps everything after its first `:`, so `deliveryId:bug-report:7`
-/// tests `deliveryId`. The clause is validated by the registry the way a
-/// standing trigger is, and may name only stored fields: listing never
-/// restores content from records.
 fn parse_match(source: &str, value: &str) -> Result<cairn_core::routes::TriggerClause, String> {
     let registry = FactRegistry::default();
     if registry.source(source).is_none() {
@@ -92,7 +73,6 @@ fn parse_match(source: &str, value: &str) -> Result<cairn_core::routes::TriggerC
     Ok(clause)
 }
 
-/// Whether a row passes `clause`, by the matcher standing triggers use.
 fn row_matches(clause: &cairn_core::routes::TriggerClause, row: &FactRow) -> bool {
     let fields = serde_json::from_str(&row.fields_json).unwrap_or_default();
     cairn_core::routes::matches(
@@ -137,9 +117,6 @@ fn parse_list_query(params: &[QueryParam], limits: ReadLimits) -> Result<ListQue
         }
         seen.push(key);
         match key {
-            // An unregistered source is accepted: rows minted under a source
-            // since retired are history and still list. The listing says the
-            // source is unregistered, and `match=` refuses it.
             "source" => {
                 if param.value.trim().is_empty() {
                     return Err("Query parameter 'source' must name a fact source".to_string());
@@ -212,7 +189,6 @@ async fn project_id_for_key(orch: &Orchestrator, project: &str) -> Result<String
         .ok_or_else(|| format!("Project not found: {project}"))
 }
 
-/// Project keys by id, read once per render.
 async fn project_keys(orch: &Orchestrator) -> HashMap<String, String> {
     orch.db
         .local
@@ -255,8 +231,6 @@ fn fields_of(row: &FactRow) -> serde_json::Map<String, Value> {
     serde_json::from_str(&row.fields_json).unwrap_or_default()
 }
 
-/// What the row says, in one line: the producer's summary, and for a file
-/// change the node that wrote it.
 fn headline(row: &FactRow) -> String {
     let mut line = row.summary.clone().unwrap_or_else(|| row.identity.clone());
     if let Some(node) = fields_of(row).get("node").and_then(Value::as_str) {
@@ -272,7 +246,6 @@ fn wakes_of(row: &FactRow) -> Vec<Value> {
         .unwrap_or_default()
 }
 
-/// The coalesced wakes these rows' wake records point at, read once per render.
 async fn coalesced_wakes(orch: &Orchestrator, rows: &[FactRow]) -> HashMap<i64, FactWake> {
     let mut ids: Vec<i64> = rows
         .iter()
@@ -293,8 +266,6 @@ fn plural(count: i64, noun: &str) -> String {
     format!("{count} {noun}{}", if count == 1 { "" } else { "s" })
 }
 
-/// Where one wake record stands: delivered, still pending in a coalesced
-/// batch, or some other outcome.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WakeStanding {
     Delivered,
@@ -302,9 +273,6 @@ enum WakeStanding {
     Other,
 }
 
-/// One wake record's standing and how it reads. A coalesced record takes its
-/// batch's outcome, so a row that woke a thread as one of twenty reads as
-/// having woken it.
 fn wake_target(wake: &Value, batches: &HashMap<i64, FactWake>) -> (WakeStanding, String) {
     let target = wake["uri"]
         .as_str()
@@ -416,7 +384,6 @@ async fn firings_for(orch: &Orchestrator, row: &FactRow) -> Vec<RouteFiringRecor
         .unwrap_or_default()
 }
 
-/// `cairn://p/{project}/events` (`project` set) or `cairn://routes/events`.
 pub async fn list(
     orch: &Orchestrator,
     project: Option<&str>,
@@ -434,8 +401,6 @@ pub async fn list(
     Ok(out)
 }
 
-/// One page of [`list`], counted in rows. The total is not counted: a `match=`
-/// listing would have to scan every row to know it.
 pub(crate) async fn list_page(
     orch: &Orchestrator,
     project: Option<&str>,
@@ -467,8 +432,6 @@ pub(crate) async fn list_page(
         )
         .await
         .map_err(|error| error.to_string())?,
-        // The clause is evaluated in Rust by the trigger matcher, so the scan
-        // pages through the source's rows; `offset` and `limit` count matches.
         Some(clause) => {
             let mut matched = Vec::new();
             let mut skipped = 0;
@@ -558,7 +521,6 @@ pub(crate) async fn list_page(
         limit: query.limit,
         shown: rows.len(),
         total: None,
-        // A full page is the only signal a further one may exist.
         more: !rows.is_empty() && query.limit == Some(rows.len()),
         prelude_lines: None,
         unit_ends: Some(unit_ends),
@@ -566,8 +528,6 @@ pub(crate) async fn list_page(
     })
 }
 
-/// What a source's `record_id` is a key of. A row of a source no longer in
-/// the registry is history: its key is shown under a generic label.
 fn record_id_label(source: &str) -> &'static str {
     match source {
         "attention" => "issues.id",
@@ -583,7 +543,6 @@ fn record_id_label(source: &str) -> &'static str {
     }
 }
 
-/// `cairn://p/{project}/events/{id}` (`project` set) or `cairn://routes/events/{id}`.
 pub async fn member(
     orch: &Orchestrator,
     project: Option<&str>,
@@ -727,7 +686,6 @@ pub async fn member(
     Ok(out)
 }
 
-/// Why this row did or did not wake the thread at `home`, clause by clause.
 async fn explain_segment(orch: &Orchestrator, row: &FactRow, home: &str) -> String {
     let mut out = format!(
         "\n## Standing triggers of {home}\n\nEvaluated now, against the thread's current triggers. What was actually delivered is under Wakes, and can differ if the triggers changed since or the wake was muted.\n\n"
@@ -781,7 +739,6 @@ const FEEDBACK_OUTCOMES: [&str; 6] = [
     cairn_core_base::storage::route_feedback::OUTCOME_UNRECORDED,
 ];
 
-/// The read's filter and page, or the sentence refusing a query value.
 pub(crate) fn feedback_query(
     project: &str,
     params: &[QueryParam],
@@ -896,8 +853,6 @@ pub(crate) fn feedback_query(
     })
 }
 
-/// A label-set read: its filter, its page (`limit` `None` is every row), and
-/// why the page's `limit` differs from the one asked for, when it does.
 pub(crate) struct FeedbackQuery {
     pub(crate) filter: cairn_core_base::storage::route_feedback::RouteFeedbackFilter,
     pub(crate) offset: i64,
@@ -911,7 +866,6 @@ fn utc(seconds: i64) -> String {
         .unwrap_or_else(|| seconds.to_string())
 }
 
-/// One label-set row as the read renders it.
 pub(crate) fn render_feedback_row(
     row: &cairn_core_base::storage::route_feedback::RouteFeedbackRow,
 ) -> String {
@@ -979,8 +933,6 @@ pub(crate) fn render_feedback_row(
     lines.join("\n")
 }
 
-/// `cairn://p/{project}/events/feedback`: the label set, newest event first,
-/// under a header counting the rows and the `unrecorded` ones among them.
 pub async fn render_feedback(
     orch: &Orchestrator,
     project: &str,
@@ -992,7 +944,6 @@ pub async fn render_feedback(
         .map(|page| page.body)
 }
 
-/// One counted page of the label set, which the read view continues in rows.
 pub(crate) async fn feedback_page(
     orch: &Orchestrator,
     project: &str,
@@ -1088,8 +1039,6 @@ mod tests {
                 scan_rows: Some(MATCH_SCAN_ROWS),
             }
         );
-        // Code names no limit and gets every row, scanning all of them; a
-        // model gets its default page and a bounded scan.
         let whole = parse_list_query(&[], ReadLimits::Whole).unwrap();
         assert_eq!((whole.limit, whole.scan_rows), (None, None));
         let paged = parse_list_query(&[], ReadLimits::Paged).unwrap();
@@ -1111,8 +1060,6 @@ mod tests {
         assert!(parse(&[("limit", "1"), ("limit", "2")])
             .unwrap_err()
             .contains("once"));
-        // An unregistered source lists (its rows are history); only `match=`
-        // over it is refused, by name.
         assert_eq!(
             parse(&[("source", "tool_called")])
                 .unwrap()
@@ -1153,8 +1100,6 @@ mod tests {
         assert!(refused(&[("source", "ingress"), ("match", "fact:attention")]).contains("source="));
     }
 
-    /// A listing filtered by `match=` and a thread whose standing trigger is
-    /// the same clause select exactly the same rows.
     #[tokio::test]
     async fn match_and_a_standing_trigger_agree_on_which_rows_they_select() {
         use cairn_core::ingress::consume::{consume, EndpointEvent};
@@ -1239,11 +1184,6 @@ mod tests {
         assert_eq!(listed_ids, woken, "{listed}");
     }
 
-    /// A row minted under a fact source since retired is history: it keeps
-    /// its stored fields and record pointer, settles without being hydrated,
-    /// and still renders in the listing, its own page, and the route history
-    /// of the route that fired on it. The literal source and route names are
-    /// the retired `thread_stream` fact and its bundled route.
     #[tokio::test]
     async fn a_row_of_a_retired_source_and_its_firing_still_render() {
         use cairn_core::routes::fixture::orchestrator;
@@ -1295,7 +1235,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // A row still pending when its source was retired settles, unmatched.
         cairn_core::routes::drain_fact_log(&orch).await;
 
         let listed = list(

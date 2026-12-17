@@ -151,7 +151,6 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     assert_eq!(json["ids"]["toolUseId"], "toolu_happy");
     assert_eq!(json["unplacedMs"], 1_800_100);
 
-    // Read both public surfaces from these same receipt/placement/execution rows.
     db.execute_script(
         "INSERT INTO threads (id, project_id, name, jurisdiction, created_at, updated_at)
          VALUES ('thread', 'p', 'builder', 'test', 1, 1);
@@ -172,8 +171,6 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
         crate::test_support::test_surface_ports(),
     )
     .build();
-    // The batch page names the batch by its number, so reading it by its
-    // request id leads with the line that maps one onto the other.
     let adjusted = format!(
         "Adjusted: `address` `cairn://p/prj/builder/batches/{REQUEST}` → `cairn://p/prj/builder/batches/1` (addressed by its number; the storage-id link still resolves to the same row).\n\n"
     );
@@ -262,10 +259,6 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
     );
     assert!(!redirect.contains("batch output"), "{redirect}");
 
-    // Every batch of a job takes its own number at receipt (the ledger's
-    // `INSERT OR IGNORE` once left later ones repeating the first's), whether
-    // its call answered inline or it detached; the collection, the page and
-    // the cancel all name it by that one number.
     const INLINE: &str = "0d1a4f61-0000-4000-8000-000000000002";
     const DETACHED: &str = "0d1a4f61-0000-4000-8000-000000000003";
     seed::seed(&db, INLINE, "toolu_inline", "job", "run", "p", 3_000_000).await;
@@ -393,11 +386,6 @@ async fn a_parked_then_placed_batch_renders_every_stage_with_its_time() {
             "{batch_page}"
         );
     }
-    // A machine that has claimed the batch and is still preparing it says so
-    // on the numbered page and in the collection: the phase, the cell, the
-    // setup command and when preparation began, not "running" with no item.
-    // No task of this runner holds the batch here, so this is also the page a
-    // later runner shows from its machine's report alone.
     {
         use cairn_common::executor_protocol::{
             ExecutorSubstrateReport, FleetSnapshot, GrantedAttempt, PreparationPhase,
@@ -644,7 +632,6 @@ async fn an_open_call_from_an_earlier_runner_reads_lost_to_that_runners_end() {
     };
     let lifecycle = lifecycle(&db, REQUEST, &restarted).await;
     assert_eq!(lifecycle.end.kind, "lost");
-    // The same row read by the runner that received it is simply open.
     let open = lifecycle_open(&db).await;
     assert_eq!(open, "open");
 }
@@ -653,7 +640,6 @@ async fn lifecycle_open(db: &LocalDb) -> &'static str {
     lifecycle(db, REQUEST, &context()).await.end.kind
 }
 
-/// Every statement the lifecycle read runs, with how many text binds it takes.
 const LOOKUPS: &[(&str, usize)] = &[
     ("SELECT request_id FROM run_batch_requests WHERE request_id=?1", 1),
     ("SELECT request_id FROM run_batch_detached WHERE request_id=?1", 1),
@@ -682,7 +668,6 @@ const LOOKUPS: &[(&str, usize)] = &[
     ("SELECT id, state, started_at, end_reason FROM turns INDEXED BY idx_turns_predecessor_id WHERE predecessor_id=?1 AND start_reason='permission_response' ORDER BY created_at LIMIT 1", 1),
 ];
 
-/// File the permission an item of the batch suspended on, under its call.
 async fn file_permission(db: &LocalDb, tool_use_id: &str, created_at: i64) {
     db.execute(
         "INSERT INTO permission_requests (id, run_id, tool_use_id, tool_name, tool_input, status, created_at, turn_id) \
@@ -702,7 +687,6 @@ async fn answer_permission(db: &LocalDb, status: &str, responded_at: i64) {
     .unwrap();
 }
 
-/// Mint the `permission_response` successor of the call's turn, not started.
 async fn continue_into(db: &LocalDb, state: &str) {
     db.execute(
         "INSERT INTO turns (id, session_id, run_id, job_id, sequence, state, start_reason, predecessor_id, created_at, updated_at) \
@@ -713,12 +697,6 @@ async fn continue_into(db: &LocalDb, state: &str) {
     .unwrap();
 }
 
-/// A batch whose item suspended on a fence permission replies with the
-/// item-suspension marker and records no end. Held (its outer wait was
-/// transferred to the permission) or unheld (it never had one), it reads as
-/// handed to the permission until that answer continues the turn, never as
-/// delivered by the marker or by the transferred wait, and never as lost to a
-/// restart while the permission still owns it.
 #[tokio::test]
 async fn a_call_handed_to_its_items_permission_reads_the_permission_until_it_continues() {
     for held in [false, true] {
@@ -806,8 +784,6 @@ async fn a_call_handed_to_its_items_permission_reads_the_permission_until_it_con
             minted.end.sentence
         );
 
-        // A successor stopped before it ran is not a delivery, whatever
-        // state it reached.
         db.execute(
             "UPDATE turns SET state='cancelled', end_reason='stopped' WHERE id='successor'",
             (),
@@ -852,9 +828,6 @@ async fn a_call_handed_to_its_items_permission_reads_the_permission_until_it_con
             "held={held}: {text}"
         );
 
-        // The successor re-drives the call and its item raises a second
-        // card under the same tool call, from inside that successor. The
-        // original call's hand-off is still the first card, continued.
         db.execute(
             "INSERT INTO permission_requests (id, run_id, tool_use_id, tool_name, tool_input, status, created_at, turn_id) \
              VALUES ('perm-2', 'run', 'toolu_fence', 'run', '{}', 'pending', 6456, 'successor')",
@@ -873,9 +846,6 @@ async fn a_call_handed_to_its_items_permission_reads_the_permission_until_it_con
     }
 }
 
-/// The specimen: a call recorded `answered` when it replied with the marker,
-/// while its permission was still unanswered, reads as that marker. A call
-/// whose permission was answered before it replied carried a real result.
 #[tokio::test]
 async fn a_call_recorded_answered_with_the_marker_reads_as_its_hand_off() {
     let db = fixture("lifecycle-handoff-answered.db").await;
@@ -896,8 +866,6 @@ async fn a_call_recorded_answered_with_the_marker_reads_as_its_hand_off() {
     );
     assert_eq!(marker.end.kind, "open");
 
-    // Answered a second before the call replied: the reply carried its
-    // re-driven result.
     answer_permission(&db, "allowed", 1_001).await;
     let real = lifecycle(&db, REQUEST, &context()).await;
     assert_eq!(real.end.kind, "delivered");
@@ -907,8 +875,6 @@ async fn a_call_recorded_answered_with_the_marker_reads_as_its_hand_off() {
         real.end.sentence
     );
 
-    // Answered in the same whole second the call replied (1_002_000 ms):
-    // `responded_at` cannot order the two, so the recorded answer stands.
     answer_permission(&db, "denied", 1_002).await;
     let same_second = lifecycle(&db, REQUEST, &context()).await;
     assert!(
@@ -940,8 +906,6 @@ async fn every_lookup_searches_an_index() {
 #[tokio::test]
 async fn a_batch_older_than_the_ledger_resolves_through_the_rows_it_left() {
     let db = fixture("lifecycle-legacy.db").await;
-    // Only a wait carries this request: its own id, its tool call and its
-    // wait id all reach it, and so does the canonical link they lead to.
     db.execute_script(format!(
         r#"INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id, condition_json, state, created_at, resolved_at, successor_turn_id)
            VALUES ('wait-old', 'job', 'run', 'sess', 'turn', 'toolu_old', '{{"kind":"run_batch","request_id":"{REQUEST}"}}', 'resolved', 1000, 9000, NULL);"#
@@ -955,7 +919,6 @@ async fn a_batch_older_than_the_ledger_resolves_through_the_rows_it_left() {
         assert_eq!(lifecycle.end.source, "agent_waits", "{id}");
     }
 
-    // Only an adopted result carries this one: its request and attempt reach it.
     db.execute(
         "INSERT INTO run_batch_adopted_outcomes (request_id, attempt_id, job_id, executor_id, machine, outcome_json, state, received_ms, settled_ms) \
          VALUES ('adopted-request', 'adopted-attempt', 'job', 'exec-1', 'bginf-sp1', '{}', 'delivered', 5000, 6000)",
@@ -1004,8 +967,6 @@ async fn a_check_lane_reads_its_adoption_by_request_attempt_and_observation() {
             text.contains("## Check lane (`check_lane_adoptions`)"),
             "{text}"
         );
-        // The observation row is not in this database, so there is no
-        // number to cite it by.
         assert!(
             text.contains("  - Observation: `obs-uuid` (no number)"),
             "{text}"
@@ -1016,7 +977,6 @@ async fn a_check_lane_reads_its_adoption_by_request_attempt_and_observation() {
         );
     }
 
-    // Once the ledger row is present the lane cites it by its number.
     db.execute_script(
         "INSERT INTO check_result_observations
            (id,project_id,commit_sha,tree_hash,check_name,input_hash,environment_fingerprint,
@@ -1039,8 +999,6 @@ async fn a_check_lane_reads_its_adoption_by_request_attempt_and_observation() {
     );
 }
 
-/// A running batch's page offers its cancel beneath its owner's home only
-/// where that home has a batches collection; a service's home has none.
 #[tokio::test]
 async fn a_running_batch_offers_its_cancel_only_beneath_a_home_with_batches() {
     let db = fixture("lifecycle-owner-home.db").await;

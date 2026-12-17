@@ -14,9 +14,6 @@ fn params(query: &str) -> Vec<QueryParam> {
         .collect()
 }
 
-/// Two projects, an issue, and four pull requests in `proj` opened an hour
-/// apart (2026-12-01 10:00Z onward) plus one in `other` that no read of
-/// `proj` may show.
 async fn fixture() -> LocalDb {
     let db = cairn_core_base::storage::migrated_test_db("pull-requests.db").await;
     db.execute_script(
@@ -135,12 +132,10 @@ async fn state_and_opened_window_filter_and_count_together() {
         [None, Some(101)]
     );
     assert_eq!(numbers(&json_rows(&db, "state=open").await), [Some(104)]);
-    // 10:30Z to 12:00Z inclusive: the 11:00 and 12:00 openings.
     let window = "since=2026-12-01T10:30:00Z&until=2026-12-01T12:00:00Z";
     assert_eq!(numbers(&json_rows(&db, window).await), [None, Some(102)]);
     let counted = page(&db, &format!("state=closed&{window}")).await;
     assert_eq!(counted.total, Some(1));
-    // Epoch seconds are a bound too.
     assert_eq!(
         numbers(&json_rows(&db, "since=1796126400").await),
         [Some(104), None]
@@ -159,7 +154,6 @@ async fn pages_by_offset_and_limit_over_the_whole_count() {
     assert_eq!(numbers(&second), [Some(102), Some(101)]);
     let past = page(&db, "offset=9").await;
     assert_eq!((past.shown, past.total), (0, Some(4)));
-    // A read from code takes every row when it names no limit.
     let whole = list_page(&db, "proj", &[], ReadLimits::Whole)
         .await
         .unwrap();
