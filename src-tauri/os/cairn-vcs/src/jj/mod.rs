@@ -1,15 +1,3 @@
-//! Jujutsu (jj) driver for the runner-owned branch store.
-//!
-//! Cairn maintains one runner-owned jj store per repository. The store is the
-//! branch graph and logical-head authority; agent processes live in scratch and
-//! never own a jj workspace. Executor materializations are disposable
-//! projections whose deltas publish back through the runner's compare-and-swap
-//! transaction.
-//!
-//! jj opens `$EDITOR` for `describe`/`commit`/`squash` and writes user config
-//! under `~/.config/jj` unless redirected; every command here forces
-//! `EDITOR=true`/`JJ_EDITOR=true` and points `JJ_CONFIG` at a Cairn-managed file.
-
 mod advance;
 mod bookmark;
 mod catch_up;
@@ -92,8 +80,6 @@ pub use three_way::*;
 pub use workspace::*;
 pub use worktree::*;
 
-// Crate-internal helpers shared across jj submodules; not part of the public
-// jj API.
 pub(crate) use env::quote_fileset;
 pub(crate) use errors::LOST_SEAL_MSG;
 #[cfg(test)]
@@ -102,6 +88,5 @@ pub(crate) use packed_refs::{
     packed_refs_lock_error, reached_step, run_store_rewrite, CONTENTION_DIAGNOSIS, STALE_DIAGNOSIS,
 };
 
-// Referenced only by the jj test suite (unused in non-test builds).
 #[cfg(test)]
 pub(crate) use worktree::{parse_grep_z, parse_ls_tree};

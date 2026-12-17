@@ -1,7 +1,5 @@
 use std::path::{Path, PathBuf};
 
-/// `git` against the store's backing repository, which holds every commit
-/// the store does.
 pub struct StoreGit {
     git_dir: PathBuf,
 }
@@ -57,7 +55,6 @@ impl StoreGit {
         self.predicate(&["merge-base", "--is-ancestor", ancestor, descendant])
     }
 
-    /// Check for a commit object without accepting abbreviations, refs or rev expressions.
     pub fn has_commit(&self, oid: &str) -> Result<bool, String> {
         if !matches!(oid.len(), 40 | 64) || !oid.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Ok(false);
@@ -100,7 +97,6 @@ impl StoreGit {
         }
     }
 
-    /// Stream a bounded batch of diffs: the full diff never sits in memory.
     pub fn patch_ids(&self, commits: &[&str]) -> Result<Vec<(String, String)>, String> {
         if commits.is_empty() {
             return Ok(Vec::new());
@@ -147,8 +143,7 @@ impl StoreGit {
             .stdout(Stdio::piped())
             .spawn()
             .map_err(|e| format!("start git {}: {e}", args[0]))?;
-        // Git consumes --stdin revisions before walking them. Using stdin keeps
-        // a 2,000-OID batch below platform command-line length limits.
+        // WHY: `--stdin` keeps a 2,000-OID batch under platform command-line length limits.
         let input = producer.stdin.take().map(|mut input| {
             commits
                 .iter()

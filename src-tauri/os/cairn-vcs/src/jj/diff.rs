@@ -1,29 +1,15 @@
-//! Changed-file derivation from the live jj graph and the `git diff --git`
-//! parser it depends on.
 use super::*;
 use std::path::Path;
 
-/// One changed file derived from the live sealed jj graph: its repo-relative
-/// path, status, and `+`/`-` line counts, plus the previous path for a rename.
-/// The substrate for the node `/changed` projection, which derives the changed
-/// set from the graph rather than the best-effort
-/// `file_changes` cache, so a just-sealed commit's file is never omitted the way
-/// the decoupled async cache insert could lag or drop it (CAIRN-2101).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GraphFileChange {
     pub path: String,
     pub previous_path: Option<String>,
-    /// `added` | `modified` | `deleted` | `renamed` — the same vocabulary the
-    /// `file_changes` cache records, so the rendered table reads identically
-    /// whichever source produced it.
     pub status: String,
     pub additions: i32,
     pub deletions: i32,
 }
 
-/// Names changed between two immutable commits, without following renames.
-/// A rename is reported as a deletion and addition so either side can
-/// invalidate a proof. Invalid UTF-8 is an error, not a lossy path substitution.
 pub fn immutable_changed_paths(
     jj: &JjEnv,
     repository: &Path,
@@ -67,20 +53,8 @@ pub fn immutable_changed_paths(
     Ok(paths.split_terminator('\0').map(str::to_string).collect())
 }
 
-/// The files `head` changed since it last shared history with `base`, between
-/// two immutable logical coordinates, without consulting the workspace `@`
-/// commit.
-///
-/// This is a diff between two trees, from `fork_point(base | head)` to `head`,
-/// and never a diff over the revset `base..head`. jj refuses to diff a revset
-/// with gaps in it, and a branch that merged its base in rather than being
-/// rebased onto it has exactly that shape: its fork point is the merged base
-/// commit, and the branch's own commits behind the merge do not descend from
-/// it. For every range jj would accept, including a `base` that has moved past
-/// the fork, the tree diff gives the same answer as the range diff did.
-///
-/// The error carries jj's own message, so a caller that cannot proceed can say
-/// why.
+// WHY: a tree diff from the fork point, never a `base..head` revset diff: jj refuses to diff a
+// revset with gaps, which a branch that merged its base in has.
 pub fn logical_changed_files(
     jj: &JjEnv,
     repository: &Path,
@@ -90,8 +64,6 @@ pub fn logical_changed_files(
     logical_range_patch(jj, repository, base, head).map(|patch| parse_git_diff(&patch))
 }
 
-/// The `--git` patch [`logical_changed_files`] parses, for a caller that also
-/// needs its hunks ([`parse_changed_lines`]).
 pub fn logical_range_patch(
     jj: &JjEnv,
     repository: &Path,
@@ -117,10 +89,6 @@ pub fn logical_range_patch(
     )
 }
 
-/// The lines each file of a `--git` patch adds or modifies, numbered on the
-/// new side as sorted inclusive ranges. A pure deletion is anchored to the line
-/// that now follows it, so code removed from a region still touches it. A
-/// deleted file has no new side and is left out.
 pub fn parse_changed_lines(diff: &str) -> Vec<(String, Vec<(u32, u32)>)> {
     let mut files: Vec<(String, Vec<(u32, u32)>)> = Vec::new();
     let mut current: Option<(Option<String>, Vec<u32>, bool)> = None;
@@ -199,11 +167,6 @@ pub struct RangeCommit {
     pub timestamp: String,
     pub working_copy: bool,
 }
-/// Parse `jj diff --git` (standard git unified-diff) output into structured
-/// per-file changes. Status comes from the rename markers and the `/dev/null`
-/// side of the `---`/`+++` headers; `+`/`-` lines inside hunks are counted for
-/// the line totals. Pure (no jj invocation), so the risky bit carries its own
-/// unit tests.
 pub fn parse_git_diff(diff: &str) -> Vec<GraphFileChange> {
     let mut files: Vec<GraphFileChange> = Vec::new();
     let mut block: Option<DiffBlock> = None;
@@ -217,8 +180,6 @@ pub fn parse_git_diff(diff: &str) -> Vec<GraphFileChange> {
         }
         let Some(b) = block.as_mut() else { continue };
         if line.starts_with("@@") {
-            // First hunk header: everything after is content, where a leading
-            // `+`/`-` is an added/removed line rather than a file header.
             b.in_hunk = true;
             continue;
         }
@@ -230,7 +191,6 @@ pub fn parse_git_diff(diff: &str) -> Vec<GraphFileChange> {
             }
             continue;
         }
-        // Header region (before the first hunk): file-level metadata only.
         if let Some(p) = line.strip_prefix("rename from ") {
             b.renamed = true;
             b.old_path = Some(unquote_diff_path(p));
@@ -261,16 +221,10 @@ pub fn parse_git_diff(diff: &str) -> Vec<GraphFileChange> {
     files
 }
 
-/// Public wrapper over [`parse_git_diff`]: turn a captured `git`/`jj diff --git`
-/// patch into structured [`GraphFileChange`] rows. Lets callers outside `jj`
-/// (the run-path commit barrier) record a just-sealed commit's file changes from
-/// the working-copy patch captured before the seal, feeding the same
-/// `file_changes` cache the write path records into.
 pub fn parse_git_patch(diff: &str) -> Vec<GraphFileChange> {
     parse_git_diff(diff)
 }
 
-/// Accumulator for one `diff --git` file block while [`parse_git_diff`] scans.
 struct DiffBlock {
     header_old: Option<String>,
     header_new: Option<String>,
@@ -327,11 +281,6 @@ impl DiffBlock {
     }
 }
 
-/// Split a `diff --git a/X b/Y` header tail into (old, new) paths with the
-/// `a/`/`b/` prefixes stripped. Whitespace-split is unambiguous for the common
-/// no-space case; quoted/spaced paths fall back on the more reliable
-/// `---`/`+++`/`rename` lines, so this is only a backstop for hunkless entries
-/// (binary or pure mode changes).
 fn parse_diff_header_paths(header: &str) -> (Option<String>, Option<String>) {
     let tokens: Vec<&str> = header.split_whitespace().collect();
     if tokens.len() == 2 {
@@ -344,8 +293,6 @@ fn parse_diff_header_paths(header: &str) -> (Option<String>, Option<String>) {
     }
 }
 
-/// Strip a leading `a/`/`b/` diff prefix, then any surrounding quotes git adds
-/// for paths with special characters.
 fn strip_diff_prefix(path: &str) -> String {
     let path = path
         .strip_prefix("a/")
@@ -354,9 +301,6 @@ fn strip_diff_prefix(path: &str) -> String {
     unquote_diff_path(path)
 }
 
-/// Drop surrounding double quotes git adds around a path with special
-/// characters. C-escapes inside are left as-is (rare; the path still renders
-/// recognizably).
 fn unquote_diff_path(path: &str) -> String {
     let trimmed = path.trim();
     trimmed
