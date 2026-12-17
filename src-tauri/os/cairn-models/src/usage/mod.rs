@@ -1,4 +1,3 @@
-//! Provider usage as data: parsing what providers report.
 pub mod agy;
 pub mod book;
 pub mod codex_rate_limits;
@@ -11,16 +10,6 @@ use cairn_llm_wire::TurnUsage;
 use cairn_models_types::usage::{Charge, Measure, Meter, MeteredUsage};
 use serde_json::Value;
 
-/// What one call consumed, read from the neutral usage every protocol family
-/// reports through. This is the one interpretation of [`TurnUsage`]: transcript
-/// event columns and the responses journal both read usage through it.
-///
-/// `prompt_tokens` is the whole prompt, with the tokens read from cache
-/// (`cached_tokens`) and the tokens written to it (`cache_write_tokens`) inside
-/// it, so Input is the uncached remainder, CacheRead and CacheWrite the cached
-/// parts. Reasoning is the share of Output spent reasoning, counted inside
-/// Output the way providers report it. A meter is measured only when its source
-/// field is present.
 pub fn metered(usage: &TurnUsage) -> MeteredUsage {
     let count = |value: i64| u64::try_from(value).unwrap_or(0);
     let detail = |details: &Option<Value>, key: &str| {
@@ -105,24 +94,18 @@ mod tests {
 
     #[test]
     fn anthropic_cache_writes_are_their_own_charge_not_input() {
-        // Anthropic reports 40 uncached, 128 read from cache and 64 written to
-        // it. Cache writes are priced above input (1.25x for five minutes, 2x
-        // for an hour), so counting them as Input understates the call's cost.
         let usage = TurnUsage::from_anthropic(Some(40), Some(25), Some(128), Some(64), None);
         let metered = metered(&usage);
         assert_eq!(tokens(&metered, Charge::Input), Some(40));
         assert_eq!(tokens(&metered, Charge::CacheRead), Some(128));
         assert_eq!(tokens(&metered, Charge::CacheWrite), Some(64));
         assert_eq!(tokens(&metered, Charge::Output), Some(25));
-        // The whole prompt is unchanged by the split.
         assert_eq!(usage.prompt_tokens, Some(232));
         assert_eq!(metered.prompt_tokens(), Some(232));
     }
 
     #[test]
     fn openrouter_chat_cache_writes_are_their_own_charge_not_input() {
-        // OpenRouter's chat usage names cache writes inside the prompt the same
-        // way, for models with explicit caching.
         let usage: TurnUsage = serde_json::from_value(serde_json::json!({
             "prompt_tokens": 194,
             "completion_tokens": 2,
@@ -136,7 +119,6 @@ mod tests {
         assert_eq!(tokens(&metered, Charge::CacheRead), Some(60));
         assert_eq!(tokens(&metered, Charge::CacheWrite), Some(100));
         assert_eq!(metered.prompt_tokens(), Some(194));
-        // The customer charge, not upstream cost or a cache-adjusted estimate.
         assert_eq!(metered.cost_usd, Some(0.0042));
     }
 

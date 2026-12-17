@@ -1,8 +1,3 @@
-//! Codex's account rate limits, as the app-server reports them.
-//!
-//! Shared by the live streamed-event path and the usage probe, so a window
-//! reads the same whichever way it arrived.
-
 use cairn_models_types::usage::{
     ProviderCreditsSnapshot, ProviderUsageResetCredit, ProviderUsageResetCredits,
     ProviderUsageScope, ProviderUsageSnapshot, ProviderUsageWindow,

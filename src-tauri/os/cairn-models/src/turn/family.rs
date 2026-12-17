@@ -1,12 +1,3 @@
-//! One protocol family's moves in an agent turn.
-//!
-//! A [`ProtocolFamily`] knows how its wire builds a request, reads a reply,
-//! trims a conversation to fit, and records a tool result, all over its own
-//! native message type. Each implementation here is a thin composition of the
-//! wire crate's functions for that family; what varies per deployment
-//! (endpoint, chat dialect, extra body keys) is plain data on the struct, so a
-//! provider is configured rather than implemented.
-
 use std::borrow::Cow;
 
 use serde_json::{Map, Value};
@@ -17,58 +8,40 @@ use crate::wire::openai_compat::{self as chat, http::ChatDialect, http::Endpoint
 use crate::wire::openai_responses::{self as responses, http::ResponsesEndpoint};
 use crate::wire::{Generation, GenerationConfig, MessageContent, ToolDefinition};
 
-/// A protocol family's request, reply, and conversation moves.
 pub trait ProtocolFamily {
-    /// The family's native conversation message.
     type Message: Clone + Send;
 
-    /// What to call this provider in diagnostics and errors.
     fn provider_name(&self) -> &str;
-    /// Where a generation is posted.
     fn wire(&self) -> CompletionWire<'_>;
-    /// A streaming request body: the model, the conversation, the advertised
-    /// tools, the configured reasoning and schema knobs, and the extras.
     fn body(&self, model: &str, conversation: &[Self::Message], config: &GenerationConfig)
         -> Value;
-    /// Read a reply into a neutral generation that carries the native
-    /// assistant message. Tool names resolve only onto `advertised` tools.
     fn read(
         &self,
         reply: CompletionReply,
         advertised: &[ToolDefinition],
     ) -> Result<Generation<Self::Message>, String>;
-    /// The conversation as sent: borrowed when it fits `window`, trimmed when
-    /// it does not.
     fn fit<'c>(
         &self,
         conversation: &'c [Self::Message],
         window: Option<i64>,
     ) -> Cow<'c, [Self::Message]>;
-    /// Record one tool result in the shape replay rebuilds it in.
     fn push_tool_result(
         &self,
         conversation: &mut Vec<Self::Message>,
         call_id: &str,
         content: String,
     );
-    /// A fresh conversation: the system prompt, when there is one, and the
-    /// first user message.
     fn start_conversation(&self, system: &str, user: &MessageContent) -> Vec<Self::Message>;
 }
 
-/// OpenAI-compatible chat completions.
 #[derive(Debug, Clone)]
 pub struct ChatFamily {
     pub endpoint: Endpoint,
     pub dialect: ChatDialect,
-    /// Keys this provider adds to every body (OpenRouter's routing object,
-    /// a custom server's sampling), merged after the dialect's knobs.
     pub extras: Map<String, Value>,
 }
 
 impl ChatFamily {
-    /// Build either delivery form with the same provider policy. The neutral
-    /// wire builder knows syntax; the facet owns OpenRouter's caching rules.
     pub fn request_body(
         &self,
         dialect: &ChatDialect,
@@ -144,11 +117,9 @@ impl ProtocolFamily for ChatFamily {
     }
 }
 
-/// Anthropic Messages.
 #[derive(Debug, Clone)]
 pub struct MessagesFamily {
     pub endpoint: MessagesEndpoint,
-    /// Keys this provider adds to every body, merged last.
     pub extras: Map<String, Value>,
 }
 
@@ -217,12 +188,9 @@ impl ProtocolFamily for MessagesFamily {
     }
 }
 
-/// OpenAI Responses.
 #[derive(Debug, Clone)]
 pub struct ResponsesFamily {
     pub endpoint: ResponsesEndpoint,
-    /// Keys this provider adds to every body, merged after the knobs and
-    /// before the output schema.
     pub extras: Map<String, Value>,
 }
 

@@ -1,18 +1,10 @@
-//! The latest usage snapshot per provider and account.
-
 use std::collections::HashMap;
 use std::sync::{LockResult, RwLock, RwLockReadGuard};
 
 use cairn_models_types::usage::ProviderUsageSnapshot;
 
-/// A snapshot's key: the backend, and the account it measures (`None` for a
-/// provider that reports once for its single credential).
 pub type UsageKey = (String, Option<String>);
 
-/// The in-memory record of what each provider account last reported.
-///
-/// In-memory only, and deliberately: persisted account health is what survives
-/// a restart, and a pool reads both (see [`super::pool`]).
 #[derive(Debug, Default)]
 pub struct UsageBook {
     snapshots: RwLock<HashMap<UsageKey, ProviderUsageSnapshot>>,
@@ -23,23 +15,6 @@ impl UsageBook {
         Self::default()
     }
 
-    /// Record a snapshot, keeping the richer measurement when this one is
-    /// poorer. Returns what is now stored when anything changed, `None` when
-    /// the snapshot added nothing.
-    ///
-    /// A coarse live snapshot (Claude `rate_limit_event`, a single status
-    /// window) must not overwrite a richer canonical snapshot
-    /// (`claude_usage_oauth` / `codex_rate_limits`, the canonical 5-hour +
-    /// weekly windows) already recorded, or the panel would flip shape mid-run.
-    /// Equal-or-greater rank still updates, so Codex's rich live events and
-    /// every manual refresh flow through.
-    ///
-    /// A failed probe is not a competing measurement of those windows — it is
-    /// the status of the most recent attempt. Dropping it outright would leave
-    /// the panel presenting the retained capacity as though the refresh had
-    /// succeeded, so the richer windows stay and the failure is recorded
-    /// against them. The next success replaces the pair wholesale, which is
-    /// what clears the failure.
     pub fn record(
         &self,
         account_id: Option<&str>,
@@ -57,7 +32,6 @@ impl UsageBook {
                 retained.error_kind = snapshot.error_kind;
                 retained
             }
-            // A poorer result with nothing to report adds nothing.
             (Some(_), None) => return None,
             (None, _) => snapshot,
         };
@@ -65,7 +39,6 @@ impl UsageBook {
         Some(stored)
     }
 
-    /// Every recorded snapshot, for readers that walk or clone the whole book.
     pub fn read(
         &self,
     ) -> LockResult<RwLockReadGuard<'_, HashMap<UsageKey, ProviderUsageSnapshot>>> {
@@ -80,7 +53,6 @@ impl UsageBook {
             .cloned()
     }
 
-    /// A copy of every recorded snapshot.
     pub fn all(&self) -> HashMap<UsageKey, ProviderUsageSnapshot> {
         self.snapshots
             .read()
@@ -88,14 +60,12 @@ impl UsageBook {
             .unwrap_or_default()
     }
 
-    /// Forget one account's snapshot.
     pub fn remove(&self, backend: &str, account_id: Option<&str>) {
         if let Ok(mut guard) = self.snapshots.write() {
             guard.remove(&(backend.to_string(), account_id.map(str::to_string)));
         }
     }
 
-    /// Forget everything, as a restart would.
     pub fn clear(&self) {
         if let Ok(mut guard) = self.snapshots.write() {
             guard.clear();

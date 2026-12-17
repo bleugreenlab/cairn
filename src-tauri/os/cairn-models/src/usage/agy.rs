@@ -1,28 +1,16 @@
-//! Antigravity (`agy`) live subscription quota windows, read from the
-//! unmodified CLI's own `agy usage --output-format stream-json` output.
-//!
-//! Tenet 1472: Cairn never reads agy's credentials or calls Google's endpoints.
-//! Quota comes only from what `agy` itself prints.
-
 use cairn_llm_wire::agy_acp::{
     classify_refusal, parse_usage_event, ProviderRefusal, QuotaBucket, ResultStatus,
     UsageStreamEvent,
 };
 use cairn_models_types::usage::{ProviderUsageScope, ProviderUsageWindow};
 
-/// Snapshot source tag for an Antigravity CLI usage probe.
 pub const AGY_USAGE_SOURCE: &str = "agy_usage";
 
-/// Arguments for checking Antigravity quota without opening a conversation
-/// (`agy` 1.5.22+).
 pub const AGY_USAGE_ARGS: &[&str] = &["usage", "--output-format", "stream-json"];
 
-/// Why an `agy usage` probe could not report Gemini quota windows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyUsageError {
-    /// The private agy home is signed out; the operator signs in via `agy`.
     AuthenticationRequired(String),
-    /// Any other CLI, protocol, or empty-window failure.
     Failed(String),
 }
 
@@ -34,11 +22,6 @@ impl std::fmt::Display for AgyUsageError {
     }
 }
 
-/// Parse `agy usage --output-format stream-json` output into Cairn's
-/// percentage-based usage windows for the Gemini models group.
-///
-/// Pure so every shape (normal, exhausted, signed out, non-Gemini buckets) is
-/// testable without spawning `agy`.
 pub fn parse_agy_usage_stream(
     stdout: &str,
     stderr: &str,
