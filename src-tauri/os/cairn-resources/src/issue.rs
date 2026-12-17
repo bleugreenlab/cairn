@@ -336,6 +336,34 @@ pub(super) async fn read_issue_with_sections(
             .collect();
         format!("Fixed by: {}\n", links.join(", "))
     };
+    let project_id = db
+        .query_opt(
+            "SELECT project_id FROM issues WHERE id = ?1",
+            vec![cairn_db::turso::Value::Text(issue_id.clone())],
+            |row| {
+                use cairn_core_base::storage::RowExt;
+                row.text(0)
+            },
+        )
+        .await
+        .ok()
+        .flatten();
+    let attached = match project_id {
+        Some(project_id) => {
+            let list = cairn_core::authorization::buckets::attached_buckets(
+                db,
+                local,
+                &project_id,
+                &issue_id,
+            )
+            .await
+            .map_err(|error| format!("Failed to read attached buckets: {error}"))?;
+            cairn_core::authorization::buckets::render_attached_buckets(&list)
+                .map(|section| format!("{section}\n\n"))
+                .unwrap_or_default()
+        }
+        None => String::new(),
+    };
     let mut endorsements = String::new();
     if !endorsers.is_empty() {
         endorsements.push_str("## endorsed by\n\n");
@@ -349,7 +377,7 @@ pub(super) async fn read_issue_with_sections(
         endorsements.push('\n');
     }
     Ok(format!(
-        "{head}Created by: {created_by}\n{fixed_by}{before_endorsements}{upstream}{endorsements}{tail}"
+        "{head}Created by: {created_by}\n{fixed_by}{before_endorsements}{attached}{upstream}{endorsements}{tail}"
     ))
 }
 

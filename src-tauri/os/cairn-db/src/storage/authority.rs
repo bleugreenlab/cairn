@@ -562,7 +562,18 @@ pub async fn delegate_grants(
 ) -> DbResult<Vec<String>> {
     db.write(move |conn| {
         let delegation = delegation.clone();
-        Box::pin(async move {
+        Box::pin(async move { delegate_grants_conn(conn, &delegation, now).await })
+    })
+    .await
+}
+
+pub async fn delegate_grants_conn(
+    conn: &super::TrackedConnection,
+    delegation: &Delegation,
+    now: i64,
+) -> DbResult<Vec<String>> {
+    {
+        {
             for source in &delegation.sources {
                 let claimed = conn
                     .execute(
@@ -605,9 +616,8 @@ pub async fn delegate_grants(
                 insert_event_conn(conn, &uuid::Uuid::new_v4().to_string(), event).await?;
             }
             Ok(ended)
-        })
-    })
-    .await
+        }
+    }
 }
 
 /// Whether every grant `grant` was delegated from is still live, so a

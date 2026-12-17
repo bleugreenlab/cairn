@@ -1424,6 +1424,41 @@ fn resolve_placement_default_line(
     .flatten()
 }
 
+fn resolve_attached_buckets_section(orch: &Orchestrator, run_id: &str) -> Option<String> {
+    let dbs = orch.db.clone();
+    let grants = orch.db.local.clone();
+    let run_id = run_id.to_string();
+    run_db_blocking(move || async move {
+        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            .await
+            .map_err(|e| e.to_string())?;
+        let facts = db
+            .read(|conn| {
+                let run_id = run_id.clone();
+                Box::pin(async move {
+                    crate::authorization::holder::holder_facts_conn(conn, &run_id).await
+                })
+            })
+            .await
+            .map_err(|e| e.to_string())?;
+        let Some((project_id, issue_id)) = facts.and_then(|facts| {
+            facts
+                .issue
+                .map(|issue| (facts.project_id.clone(), issue.issue_id))
+        }) else {
+            return Ok(None);
+        };
+        let attached =
+            crate::authorization::buckets::attached_buckets(&db, &grants, &project_id, &issue_id)
+                .await?;
+        Ok::<_, String>(crate::authorization::buckets::render_attached_buckets(
+            &attached,
+        ))
+    })
+    .ok()
+    .flatten()
+}
+
 /// Whether this node is long-running by recipe topology (see
 /// [`crate::execution::jobs::is_long_running_node`]) and so gets the standing-node
 /// framing instead of an output contract. A read failure degrades to `false` — the
@@ -3775,6 +3810,7 @@ pub fn start_agent_session(
                     resolve_compile_advisory_line(orch, run_id, &db_context, prepared_launch_branch)
                 })
                 .flatten();
+            let attached_buckets = resolve_attached_buckets_section(orch, run_id);
             content.push_str(&build_orientation_block(
                 &home_uri,
                 project_key.as_deref(),
@@ -3785,6 +3821,10 @@ pub fn start_agent_session(
                 placement_default.as_deref(),
                 compile_advisory.as_deref(),
             ));
+            if let Some(section) = attached_buckets {
+                content.push_str("\n\n");
+                content.push_str(&section);
+            }
 
             // The dynamic tail = everything appended from `dynamic_start` (the
             // orientation block and its leading separator) plus the wrapper close,

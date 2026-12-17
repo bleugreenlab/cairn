@@ -68,6 +68,8 @@ pub async fn resolve_home_relative_resource_uri(
 /// own, and leaving these task-scoped would produce a URI that names nothing.
 pub const BRANCH_SCOPED_HOME_SUFFIXES: &[&str] = &["diff", "rebase", "symbols", "preview"];
 
+pub const OWNER_SCOPED_HOME_SUFFIXES: &[&str] = &["buckets"];
+
 /// Home-relative suffixes that belong to the CONVERSATION a home sits in rather
 /// than to the home itself.
 ///
@@ -115,7 +117,7 @@ pub fn resolve_home_suffix(home_uri: &str, suffix: &str) -> String {
     }
     // Project only these capabilities upward; every other home-relative resource
     // remains task-owned.
-    if matches_suffix(BRANCH_SCOPED_HOME_SUFFIXES) {
+    if matches_suffix(BRANCH_SCOPED_HOME_SUFFIXES) || matches_suffix(OWNER_SCOPED_HOME_SUFFIXES) {
         // The first `/task/` is where the owning node ends, however deep the
         // task path beneath it runs.
         if let Some((node_uri, task_path)) = home_uri.split_once(cairn_uri::TASK_PATH_SEPARATOR) {

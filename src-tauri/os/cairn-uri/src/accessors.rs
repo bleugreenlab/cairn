@@ -197,6 +197,8 @@ impl CairnResource {
             | Self::ThreadServiceLog { project, .. }
             | Self::ThreadQuestions { project, .. }
             | Self::ThreadQuestion { project, .. }
+            | Self::ThreadBuckets { project, .. }
+            | Self::ThreadBucket { project, .. }
             | Self::Node { project, .. }
             | Self::NodeChat { project, .. }
             | Self::NodeChatRaw { project, .. }
@@ -496,6 +498,8 @@ impl CairnResource {
             | Self::ThreadServiceLog { .. }
             | Self::ThreadQuestions { .. }
             | Self::ThreadQuestion { .. }
+            | Self::ThreadBuckets { .. }
+            | Self::ThreadBucket { .. }
             | Self::Project { .. }
             | Self::ProjectIssues { .. }
             | Self::Posts

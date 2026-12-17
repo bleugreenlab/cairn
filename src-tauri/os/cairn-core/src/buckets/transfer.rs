@@ -25,7 +25,7 @@ use cairn_storage::backend::{verified_stream, ByteStream, StorageError};
 use cairn_storage::signing::{PresignS3Request, PresignedUrl};
 
 use super::authorize::{authorize, Ask};
-use super::commit::{self, Lease};
+use super::commit::{self, Committed, Lease};
 use super::events::{self, EventKind, GrantEvent, GrantScope};
 use super::list::BucketEntry;
 use super::{
@@ -51,6 +51,16 @@ pub enum Transfer {
 }
 
 impl Transfer {
+    pub fn presigned_url_for_recipient(&self) -> Result<Option<String>, BucketError> {
+        match self {
+            Self::Presigned { url, .. } => url
+                .expose()
+                .map(|url| Some(url.as_str().to_string()))
+                .map_err(|error| BucketError::Unavailable(error.to_string())),
+            _ => Ok(None),
+        }
+    }
+
     pub fn kind(&self) -> &'static str {
         match self {
             Self::AlreadyPresent => "already_present",
@@ -107,13 +117,69 @@ impl BucketService<'_> {
         &self,
         actor: &BucketActor,
         bucket_id: &str,
-        path: &str,
+        path: &BucketPath,
         mutation: AuthorityMutation,
         sha256: &str,
         size: u64,
         content_type: Option<&str>,
     ) -> Result<UploadGrant, BucketError> {
-        let path = BucketPath::parse(path).map_err(BucketError::Invalid)?;
+        self.open_upload_lease(
+            actor,
+            bucket_id,
+            path,
+            mutation,
+            sha256,
+            size,
+            content_type,
+            true,
+        )
+        .await
+    }
+
+    pub async fn put_bytes(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &BucketPath,
+        mutation: AuthorityMutation,
+        bytes: Vec<u8>,
+        content_type: Option<&str>,
+    ) -> Result<Committed, BucketError> {
+        use sha2::{Digest, Sha256};
+        let sha256 = format!("{:x}", Sha256::digest(&bytes));
+        let grant = self
+            .open_upload_lease(
+                actor,
+                bucket_id,
+                path,
+                mutation,
+                &sha256,
+                bytes.len() as u64,
+                content_type,
+                false,
+            )
+            .await?;
+        if !matches!(grant.transfer, Transfer::AlreadyPresent) {
+            let payload = cairn_storage::backend::Payload::from(bytes);
+            let stream: ByteStream =
+                Box::pin(futures_util::stream::once(async move { Ok(payload) }));
+            self.local_put(actor, &grant.upload_id, stream).await?;
+        }
+        self.commit(actor, &grant.upload_id).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn open_upload_lease(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &BucketPath,
+        mutation: AuthorityMutation,
+        sha256: &str,
+        size: u64,
+        content_type: Option<&str>,
+        mint_presign: bool,
+    ) -> Result<UploadGrant, BucketError> {
         if mutation == AuthorityMutation::Delete {
             return Err(BucketError::Invalid(
                 "an upload creates or updates a path; delete one with delete_path".into(),
@@ -130,18 +196,18 @@ impl BucketService<'_> {
         let upload_id = uuid::Uuid::new_v4().to_string();
         let mut scope = GrantScope {
             bucket_id: bucket.id.clone(),
-            bucket_uri: bucket.uri(),
+            bucket_uri: bucket.address(),
             path: Some(path.as_str().to_string()),
             method: "PUT",
             sha256: Some(sha256.to_string()),
             size: Some(size),
         };
-        authorize(
+        let authorized_grant_id = authorize(
             self.orch,
             actor,
             Ask {
                 bucket: &bucket,
-                path: Some(path.as_str()),
+                path: &path.segments(),
                 action: AuthorityAction::Write,
                 mutation: Some(mutation),
                 grant_id: &upload_id,
@@ -149,9 +215,7 @@ impl BucketService<'_> {
             },
         )
         .await?;
-        if let Err(error) =
-            commit::precheck(self.db(), &bucket, path.as_str(), mutation, size_i64).await
-        {
+        if let Err(error) = commit::precheck(self.db(), &bucket, path, mutation, size_i64).await {
             return Err(self.refused(actor, &upload_id, &scope, &error).await);
         }
 
@@ -170,6 +234,7 @@ impl BucketService<'_> {
             expires_at,
             staged: true,
             state: "open".into(),
+            authorized_grant_id,
         };
         let retention_cutoff = now - bucket.retention.retention_ms();
         let opened = {
@@ -237,7 +302,7 @@ impl BucketService<'_> {
         let transfer = if !lease.staged {
             scope.method = "BIND";
             Transfer::AlreadyPresent
-        } else if self.store.presigner().is_some() {
+        } else if mint_presign && self.store.presigner().is_some() {
             match self
                 .presign(
                     actor,
@@ -328,7 +393,7 @@ impl BucketService<'_> {
         &self,
         actor: &BucketActor,
         bucket_id: &str,
-        path: &str,
+        path: &BucketPath,
     ) -> Result<DownloadGrant, BucketError> {
         let (entry, scope, download_id) = self.readable_entry(actor, bucket_id, path).await?;
         let transfer = match self.store.presigner() {
@@ -370,13 +435,76 @@ impl BucketService<'_> {
         })
     }
 
+    pub async fn read_bytes(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &BucketPath,
+        max: u64,
+    ) -> Result<(BucketEntry, Vec<u8>), BucketError> {
+        let (entry, scope, download_id) = self.readable_entry(actor, bucket_id, path).await?;
+        let size = u64::try_from(entry.size_bytes).unwrap_or(u64::MAX);
+        if size > max {
+            return Err(BucketError::Invalid(format!(
+                "{} is {size} bytes, more than the {max} read inline; fetch it with `cairn bucket get`",
+                path.as_str()
+            )));
+        }
+        let key = self.store.blob_key(&entry.sha256)?;
+        let stream = self
+            .store
+            .backend()
+            .get_stream(&key)
+            .await?
+            .ok_or_else(|| {
+                BucketError::Unavailable(format!(
+                    "the blob bound at {} is missing from bucket storage",
+                    path.as_str()
+                ))
+            })?;
+        let mut stream = verified_stream(stream, entry.sha256.clone());
+        let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0));
+        use futures_util::StreamExt;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|error| match error {
+                StorageError::Integrity => BucketError::Unavailable(format!(
+                    "the stored bytes at {} do not hash to {}",
+                    path.as_str(),
+                    entry.sha256
+                )),
+                other => other.into(),
+            })?;
+            if bytes.len() as u64 + chunk.len() as u64 > max {
+                return Err(BucketError::Unavailable(format!(
+                    "storage sent more than the {size} bytes bound at {}",
+                    path.as_str()
+                )));
+            }
+            bytes.extend_from_slice(&chunk);
+        }
+        events::record(
+            self.orch,
+            GrantEvent {
+                kind: EventKind::Served,
+                grant_id: &download_id,
+                principal: actor.principal(),
+                scope: &scope,
+                expires_at: None,
+                reason: None,
+                bytes: Some(bytes.len() as u64),
+            },
+        )
+        .await;
+        Ok((entry, bytes))
+    }
+
     /// Serve the live binding at `path` in-process: its bytes verify against
     /// their sha at the end of the stream. Records `served`.
     pub async fn local_get(
         &self,
         actor: &BucketActor,
         bucket_id: &str,
-        path: &str,
+        path: &BucketPath,
     ) -> Result<(BucketEntry, ByteStream), BucketError> {
         let (entry, scope, download_id) = self.readable_entry(actor, bucket_id, path).await?;
         let key = self.store.blob_key(&entry.sha256)?;
@@ -387,7 +515,8 @@ impl BucketService<'_> {
             .await?
             .ok_or_else(|| {
                 BucketError::Unavailable(format!(
-                    "the blob bound at {path} is missing from bucket storage"
+                    "the blob bound at {} is missing from bucket storage",
+                    path.as_str()
                 ))
             })?;
         events::record(
@@ -412,14 +541,13 @@ impl BucketService<'_> {
         &self,
         actor: &BucketActor,
         bucket_id: &str,
-        path: &str,
+        path: &BucketPath,
     ) -> Result<(BucketEntry, GrantScope, String), BucketError> {
-        let path = BucketPath::parse(path).map_err(BucketError::Invalid)?;
         let bucket = load_live_bucket(self.db(), bucket_id).await?;
         let download_id = uuid::Uuid::new_v4().to_string();
         let mut scope = GrantScope {
             bucket_id: bucket.id.clone(),
-            bucket_uri: bucket.uri(),
+            bucket_uri: bucket.address(),
             path: Some(path.as_str().to_string()),
             method: "GET",
             sha256: None,
@@ -430,7 +558,7 @@ impl BucketService<'_> {
             actor,
             Ask {
                 bucket: &bucket,
-                path: Some(path.as_str()),
+                path: &path.segments(),
                 action: AuthorityAction::Read,
                 mutation: None,
                 grant_id: &download_id,
@@ -441,10 +569,7 @@ impl BucketService<'_> {
         let entry = super::list::live_entry(self.db(), &bucket.id, path.as_str())
             .await?
             .ok_or_else(|| {
-                BucketError::NotFound(format!(
-                    "nothing is bound at {}",
-                    bucket.path_uri(path.as_str())
-                ))
+                BucketError::NotFound(format!("nothing is bound at {}", bucket.path_address(path)))
             })?;
         scope.sha256 = Some(entry.sha256.clone());
         scope.size = u64::try_from(entry.size_bytes).ok();
@@ -500,6 +625,7 @@ impl BucketService<'_> {
     ) -> BucketError {
         let reason = match error {
             BucketError::Refused(_) => "not_authorized",
+            BucketError::ApprovalRequired(_) => "approval_required",
             BucketError::NotFound(_) => "not_found",
             BucketError::Invalid(_) => "invalid",
             BucketError::Conflict(_) => "conflict",

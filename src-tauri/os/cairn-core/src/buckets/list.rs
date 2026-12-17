@@ -92,20 +92,204 @@ pub(crate) async fn live_entry(
         .await?)
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BucketSummary {
+    pub id: String,
+    pub name: String,
+    pub address: String,
+    pub max_bytes: i64,
+    pub used_bytes: i64,
+    pub sensitivity: String,
+    pub retention_days: u32,
+    pub created_at: i64,
+}
+
 impl BucketService<'_> {
-    /// Live bindings whose path starts with `prefix` (empty, or a canonical
-    /// path optionally ending in `/`), after `after`, at most `limit`.
+    pub async fn resolve_thread(
+        &self,
+        project_key: &str,
+        home: &cairn_uri::ThreadHome,
+    ) -> Result<String, BucketError> {
+        let db = self.orch.db.for_project(project_key).await;
+        cairn_core_base::threads::address::resolve_thread_home(&db, project_key, home)
+            .await?
+            .map(|resolved| resolved.thread_id)
+            .ok_or_else(|| {
+                BucketError::NotFound(format!(
+                    "no thread is named {}",
+                    cairn_uri::build_thread_uri(project_key, home)
+                ))
+            })
+    }
+
+    pub async fn resolve(
+        &self,
+        project_key: &str,
+        home: &cairn_uri::ThreadHome,
+        name: &str,
+    ) -> Result<String, BucketError> {
+        let thread_id = self.resolve_thread(project_key, home).await?;
+        self.db()
+            .query_opt(
+                "SELECT id FROM buckets WHERE thread_id = ?1 AND name = ?2 AND deleted_at IS NULL",
+                vec![text(&thread_id), text(name)],
+                |row| row.text(0),
+            )
+            .await?
+            .ok_or_else(|| {
+                BucketError::NotFound(format!(
+                    "{} has no live bucket named {name}; its buckets are listed at {}",
+                    cairn_uri::build_thread_uri(project_key, home),
+                    cairn_uri::build_thread_buckets_uri(project_key, home)
+                ))
+            })
+    }
+
+    pub async fn attachment_place(
+        &self,
+        project_key: &str,
+        uri: &str,
+    ) -> Result<(cairn_common::bucket_place::BucketPlace, String), BucketError> {
+        let not_bucket = || {
+            BucketError::Invalid(format!(
+                "`{uri}` is not a bucket address: attach cairn://p/<project>/<thread>/buckets/<name>[/<path>]"
+            ))
+        };
+        let resource = cairn_uri::parse_uri(uri).ok_or_else(not_bucket)?;
+        let resource =
+            cairn_uri::delegate_thread_descendant(resource).map_err(BucketError::Invalid)?;
+        let cairn_uri::CairnResource::ThreadBucket {
+            project,
+            home,
+            bucket,
+            path,
+        } = resource
+        else {
+            return Err(not_bucket());
+        };
+        if !project.eq_ignore_ascii_case(project_key) {
+            return Err(BucketError::Refused(format!(
+                "`{uri}` is in project {project}; a bucket is attached only within its own project, and cross-project access waits on cairn/9186"
+            )));
+        }
+        let id = self.resolve(&project, &home, &bucket).await?;
+        let bucket = super::load_live_bucket(self.db(), &id).await?;
+        Ok((bucket.place(&path)?, bucket.address_at(&path)))
+    }
+
+    pub async fn list_buckets(
+        &self,
+        actor: &BucketActor,
+        thread_id: &str,
+    ) -> Result<Vec<BucketSummary>, BucketError> {
+        let ids = self
+            .db()
+            .query_all(
+                "SELECT id FROM buckets WHERE thread_id = ?1 AND deleted_at IS NULL ORDER BY name",
+                vec![text(thread_id)],
+                |row| row.text(0),
+            )
+            .await?;
+        let facts = match actor.run() {
+            Some(run) => Some(
+                crate::authorization::holder::holder_facts_for_run(self.orch, &run.run_id)
+                    .await
+                    .map_err(BucketError::Refused)?,
+            ),
+            None if actor.is_operator() => None,
+            None => return Err(BucketError::Refused("no run acts here".into())),
+        };
+        let mut summaries = Vec::new();
+        for id in ids {
+            let bucket = load_bucket(self.db(), &id).await?;
+            let visible = match &facts {
+                None => true,
+                Some(facts) if facts.thread_id.as_deref() == Some(bucket.thread_id.as_str()) => {
+                    true
+                }
+                Some(facts) => crate::authorization::buckets::reads_inside(
+                    &self.orch.db.local,
+                    facts,
+                    &bucket.place(&[])?,
+                )
+                .await
+                .map_err(BucketError::Unavailable)?,
+            };
+            if !visible {
+                continue;
+            }
+            let (used_bytes, sensitivity, created_at) = {
+                let id = bucket.id.clone();
+                self.db()
+                    .read(move |conn| {
+                        let id = id.clone();
+                        Box::pin(async move {
+                            let used = super::live_bytes_conn(conn, &id).await?;
+                            let mut rows = conn
+                                .query(
+                                    "SELECT sensitivity, created_at FROM buckets WHERE id = ?1",
+                                    vec![text(&id)],
+                                )
+                                .await?;
+                            let row = rows.next().await?.ok_or_else(|| {
+                                cairn_core_base::storage::DbError::Row(format!(
+                                    "bucket {id} vanished"
+                                ))
+                            })?;
+                            Ok((used, row.text(0)?, row.i64(1)?))
+                        })
+                    })
+                    .await?
+            };
+            summaries.push(BucketSummary {
+                id: bucket.id.clone(),
+                name: bucket.name.as_str().to_string(),
+                address: bucket.address(),
+                max_bytes: bucket.max_bytes,
+                used_bytes,
+                sensitivity,
+                retention_days: bucket.retention.superseded_blob_retention_days,
+                created_at,
+            });
+        }
+        Ok(summaries)
+    }
+
+    pub async fn entry(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &BucketPath,
+    ) -> Result<Option<BucketEntry>, BucketError> {
+        self.authorize_read(actor, bucket_id, &path.segments())
+            .await?;
+        live_entry(self.db(), bucket_id, path.as_str()).await
+    }
+
+    pub async fn head_entry(
+        &self,
+        bucket_id: &str,
+        path: &BucketPath,
+    ) -> Result<Option<BucketEntry>, BucketError> {
+        live_entry(self.db(), bucket_id, path.as_str()).await
+    }
+
     pub async fn list(
         &self,
         actor: &BucketActor,
         bucket_id: &str,
-        prefix: &str,
+        prefix: &[String],
         after: Option<&str>,
         limit: u32,
     ) -> Result<BucketListing, BucketError> {
-        let prefix = BucketPath::parse_prefix(prefix).map_err(BucketError::Invalid)?;
+        cairn_uri::bucket::validate_segments(prefix).map_err(BucketError::Invalid)?;
         let limit = limit.clamp(1, MAX_PAGE);
-        self.authorize_read(actor, bucket_id, None).await?;
+        self.authorize_read(actor, bucket_id, prefix).await?;
+        let prefix = if prefix.is_empty() {
+            String::new()
+        } else {
+            format!("{}/", prefix.join("/"))
+        };
         let mut entries = self
             .db()
             .query_all(
@@ -139,10 +323,9 @@ impl BucketService<'_> {
         &self,
         actor: &BucketActor,
         bucket_id: &str,
-        path: &str,
+        path: &BucketPath,
     ) -> Result<Vec<HistoryEntry>, BucketError> {
-        let path = BucketPath::parse(path).map_err(BucketError::Invalid)?;
-        self.authorize_read(actor, bucket_id, Some(path.as_str()))
+        self.authorize_read(actor, bucket_id, &path.segments())
             .await?;
         Ok(self
             .db()
@@ -181,14 +364,14 @@ impl BucketService<'_> {
         &self,
         actor: &BucketActor,
         bucket_id: &str,
-        path: Option<&str>,
+        path: &[String],
     ) -> Result<(), BucketError> {
         let bucket = load_bucket(self.db(), bucket_id).await?;
         let attempt = uuid::Uuid::new_v4().to_string();
         let scope = GrantScope {
             bucket_id: bucket.id.clone(),
-            bucket_uri: bucket.uri(),
-            path: path.map(str::to_string),
+            bucket_uri: bucket.address(),
+            path: (!path.is_empty()).then(|| path.join("/")),
             method: "GET",
             sha256: None,
             size: None,
@@ -206,5 +389,6 @@ impl BucketService<'_> {
             },
         )
         .await
+        .map(|_| ())
     }
 }

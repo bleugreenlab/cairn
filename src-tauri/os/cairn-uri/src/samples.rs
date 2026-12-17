@@ -270,6 +270,13 @@ resource_samples! {
     ThreadServiceLog { project: project(), home: thread(), service: "tutor".to_string() } => ThreadResolver,
     ThreadQuestions { project: project(), home: thread() } => ThreadResolver,
     ThreadQuestion { project: project(), home: thread(), segment: "q-1".to_string() } => ThreadResolver,
+    ThreadBuckets { project: project(), home: thread() } => ThreadResolver,
+    ThreadBucket {
+        project: project(),
+        home: thread(),
+        bucket: "exp 1".to_string(),
+        path: vec!["runs".to_string(), "a%b".to_string(), "m.json".to_string()],
+    } => ThreadResolver,
 
     Node { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,
     NodeChat { project: project(), number: 42, exec_seq: 2, node_id: node() } => Parser,

@@ -16,6 +16,8 @@ mod attachments;
 pub(crate) use attachments::attachment_removal_authority;
 mod batches;
 mod browsers;
+mod buckets;
+pub(crate) use buckets::bucket_write_authority;
 mod bug;
 mod channels;
 mod checks;
@@ -834,6 +836,15 @@ pub async fn dispatch_resource_change_under_store(
         summary
     } else if let Some(summary) =
         off_frame(|| pages::dispatch(orch, request, index, item, dry_run, &resource)).await?
+    {
+        summary
+    } else if let Some(summary) = {
+        let (resource, applied_data) = (&resource, &mut applied_data);
+        off_frame(move || {
+            buckets::dispatch(orch, request, index, item, dry_run, resource, applied_data)
+        })
+    }
+    .await?
     {
         summary
     } else if let Some(summary) = {

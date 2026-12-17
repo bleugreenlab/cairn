@@ -112,6 +112,8 @@ pub(super) async fn dispatch(
             let mut execution =
                 parse_create_execution_spec(index, item, payload, &mut adjustments)?;
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
+            let bucket_items = parse_bucket_attachments(payload, false)
+                .map_err(|error| build_failure(index, item, error))?;
             let success = parse_success(index, item, payload)?;
             if let Some(success) = success.as_ref().filter(|success| !success.value.is_empty()) {
                 criteria::check_metric_names(orch, project, &success.value)
@@ -258,7 +260,26 @@ pub(super) async fn dispatch(
                     ),
                     None => None,
                 };
-                let outcome = issues::create_issue_in_project(
+                let buckets = match bucket_items {
+                    Some(items) if !items.is_empty() => {
+                        if request.is_desktop_operator() {
+                            return Err(build_failure(
+                                index,
+                                item,
+                                "Refused: delegating a bucket is a thread's act; the operator grants access from a card. Nothing was filed.",
+                            ));
+                        }
+                        Some(cairn_core::issues::mutations::BucketAttachments {
+                            granter: agent.clone(),
+                            items: items
+                                .into_iter()
+                                .filter_map(|(uri, mode)| mode.map(|mode| (uri, mode)))
+                                .collect(),
+                        })
+                    }
+                    _ => None,
+                };
+                let outcome = cairn_core::issues::mutations::create_issue_in_project_with(
                     orch,
                     project,
                     title.to_string(),
@@ -273,6 +294,7 @@ pub(super) async fn dispatch(
                     // questions, reviews, and messages back to.
                     request.run_id.clone(),
                     authorship,
+                    buckets,
                 )
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -281,6 +303,19 @@ pub(super) async fn dispatch(
                     "number": outcome.number,
                     "uri": outcome.uri,
                 });
+                if !outcome.attached.is_empty() {
+                    data["buckets"] = outcome
+                        .attached
+                        .iter()
+                        .map(|attached| {
+                            serde_json::json!({
+                                "uri": attached.address,
+                                "mode": attached.mode.short(),
+                                "grants": attached.grant_ids,
+                            })
+                        })
+                        .collect();
+                }
                 if let Some(execution) = &outcome.execution {
                     data["execution"] = execution.clone();
                 }
@@ -439,6 +474,8 @@ pub(super) async fn dispatch(
                 }
             }
             let labels = parse_string_array_field(index, item, payload, "labels", &[])?;
+            let bucket_items = parse_bucket_attachments(payload, true)
+                .map_err(|error| build_failure(index, item, error))?;
             let endorse = parse_endorse(index, item, payload)?;
             let reason = match payload.get("reason") {
                 None => None,
@@ -569,6 +606,9 @@ pub(super) async fn dispatch(
                     Some(None) => details.push("parent=cleared".to_string()),
                     Some(Some(uri)) => details.push(format!("parent={uri}")),
                 }
+                if let Some(items) = &bucket_items {
+                    details.push(format!("{} bucket attachment(s)", items.len()));
+                }
                 let mut summary = if details.is_empty() {
                     format!("Would patch issue {project}/{number}")
                 } else {
@@ -665,7 +705,10 @@ pub(super) async fn dispatch(
                     || parent.is_some()
                     || text_edit.is_some();
                 let mut reply = if has_fields
-                    || (endorse.is_none() && reason.is_none() && criteria.is_none())
+                    || (endorse.is_none()
+                        && reason.is_none()
+                        && criteria.is_none()
+                        && bucket_items.is_none())
                 {
                     issues::update_issue_by_project_number(
                         orch,
@@ -711,6 +754,39 @@ pub(super) async fn dispatch(
                         reply.push('\n');
                     }
                     reply.push_str(&criteria);
+                }
+                // WHY: after any re-parent above, so a delegation reads the new edge and the
+                // old thread's grants have already lapsed.
+                if let Some(items) = bucket_items.filter(|items| !items.is_empty()) {
+                    if request.is_desktop_operator() {
+                        return Err(build_failure(
+                            index,
+                            item,
+                            "Refused: attaching a bucket is a thread's act; the operator grants access from a card.",
+                        ));
+                    }
+                    let agent =
+                        cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
+                    let lines = cairn_platform::stack::off_frame(|| {
+                        cairn_core::issues::mutations::apply_bucket_attachments(
+                            orch, project, *number, &agent, &items,
+                        )
+                    })
+                    .await
+                    .map_err(|error| {
+                        let prior = if reply.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" (the rest of the patch applied: {reply})")
+                        };
+                        build_failure(index, item, format!("{error}{prior}"))
+                    })?;
+                    if !reply.is_empty() {
+                        reply.push('\n');
+                    }
+                    reply.push_str(&lines);
                 }
                 // `confirm` is a retired key the dispatcher still accepts; the
                 // reply says it was ignored rather than drop it without a word.
@@ -774,6 +850,40 @@ const COMMENTS_APPEND: &str =
 /// An append to an issue's `/comments` asks for a new comment, which is an
 /// append to the issue: the issue it means and the `Adjusted:` line saying so,
 /// or `None` for any other write.
+fn parse_bucket_attachments(
+    payload: &serde_json::Value,
+    detach: bool,
+) -> Result<Option<Vec<(String, Option<cairn_common::bucket_place::BucketMode>)>>, String> {
+    let Some(value) = payload.get("buckets") else {
+        return Ok(None);
+    };
+    let items = value
+        .as_array()
+        .ok_or("payload.buckets is an array of {uri, mode}")?;
+    let mut parsed = Vec::new();
+    for item in items {
+        let uri = item
+            .get("uri")
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|uri| !uri.is_empty())
+            .ok_or("each payload.buckets entry names a uri")?;
+        let mode = item
+            .get("mode")
+            .and_then(serde_json::Value::as_str)
+            .ok_or("each payload.buckets entry names a mode: ro, rw or append")?;
+        let mode = match mode {
+            "none" if detach => None,
+            "none" => {
+                return Err("mode none detaches a bucket from an existing issue; a new issue has nothing to detach".into())
+            }
+            other => Some(cairn_common::bucket_place::BucketMode::parse(other)?),
+        };
+        parsed.push((uri.to_string(), mode));
+    }
+    Ok(Some(parsed))
+}
+
 pub(super) fn comments_append_as_issue(
     index: usize,
     item: &ChangeItem,

@@ -48,7 +48,7 @@ async fn fixture_with(store: BucketBlobStore) -> Orchestrator {
     .build();
     for statement in [
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('workspace','W',1,1)",
-        "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('project','workspace','P','project','/tmp/buckets',1,1)",
+        "INSERT INTO projects(id,workspace_id,name,key,repo_path,next_issue_number,created_at,updated_at) VALUES('project','workspace','P','project','/tmp/buckets',2,1,1)",
         "INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES('thread','project','devops',1,1),('other','project','other',1,1)",
         "INSERT INTO issues(id,project_id,number,title,status,parent_thread_id,created_at,updated_at) VALUES('issue','project',1,'Issue','active','thread',1,1)",
         "INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('execution','recipe','issue','project','running',1,1)",
@@ -125,6 +125,10 @@ async fn actor(orch: &Orchestrator, run: &str) -> BucketActor {
         .unwrap()
 }
 
+fn p(path: &str) -> cairn_common::buckets::BucketPath {
+    cairn_common::buckets::BucketPath::parse(path).unwrap()
+}
+
 fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
@@ -147,7 +151,7 @@ async fn begin(
         .begin_upload(
             &actor(orch, run).await,
             bucket,
-            path,
+            &p(path),
             mutation,
             &sha(bytes),
             bytes.len() as u64,
@@ -257,7 +261,10 @@ async fn chains_keep_every_act_with_its_provenance() {
     assert_eq!(second.superseded.as_deref(), Some(first.object_id.as_str()));
     let service = orch.buckets().unwrap();
     let deleter = actor(&orch, "thread-run").await;
-    let tombstone = service.delete_path(&deleter, "b1", "a.txt").await.unwrap();
+    let tombstone = service
+        .delete_path(&deleter, "b1", &p("a.txt"))
+        .await
+        .unwrap();
     let refused = begin(&orch, "thread-run", "b1", "a.txt", Update, b"v3").await;
     assert!(
         matches!(refused, Err(BucketError::Conflict(_))),
@@ -268,7 +275,7 @@ async fn chains_keep_every_act_with_its_provenance() {
         .unwrap();
     assert_eq!(third.superseded.as_deref(), Some(tombstone.as_str()));
 
-    let history = service.history(&deleter, "b1", "a.txt").await.unwrap();
+    let history = service.history(&deleter, "b1", &p("a.txt")).await.unwrap();
     let kinds: Vec<_> = history
         .iter()
         .map(|row| (row.tombstone, row.sha256.clone()))
@@ -314,7 +321,7 @@ async fn chains_keep_every_act_with_its_provenance() {
     assert_eq!(history[2].run_id.as_deref(), Some("thread-run"));
     assert_eq!(history[2].size_bytes, 0);
 
-    let listing = service.list(&deleter, "b1", "", None, 10).await.unwrap();
+    let listing = service.list(&deleter, "b1", &[], None, 10).await.unwrap();
     assert_eq!(listing.entries.len(), 1);
     assert_eq!(listing.entries[0].sha256, sha(b"v3"));
 }
@@ -366,7 +373,7 @@ async fn quota_counts_live_logical_bytes() {
         .begin_upload(
             &actor(&orch, "thread-run").await,
             "b1",
-            "d",
+            &p("d"),
             Create,
             &sha(b"huge"),
             i64::MAX as u64,
@@ -698,8 +705,6 @@ async fn a_lease_commits_only_for_its_own_run_and_job() {
 }
 
 /// A caller that names no run is never the operator; the desktop operator
-/// may delete a bucket and nothing else; the owning thread's task is
-/// admitted and another thread's run is refused with a refused row.
 #[tokio::test]
 async fn only_the_owner_and_the_verified_operator_are_admitted() {
     let (orch, _) = fixture().await;
@@ -722,31 +727,48 @@ async fn only_the_owner_and_the_verified_operator_are_admitted() {
         .await
         .unwrap();
     for run in ["other-run", "issue-run"] {
-        let refused = begin(&orch, run, "b1", "intruder", Create, b"x").await;
+        let asked = begin(&orch, run, "b1", "intruder", Create, b"x").await;
         assert!(
-            matches!(refused, Err(BucketError::Refused(_))),
-            "{run}: {refused:?}"
+            matches!(&asked, Err(BucketError::ApprovalRequired(reason)) if reason.contains("bucket_access")),
+            "{run}: {asked:?}"
         );
     }
-    assert!(count(&orch, "SELECT count(*) FROM object_grant_events WHERE kind='refused' AND reason='not_authorized'").await >= 2);
+    assert_eq!(
+        count(
+            &orch,
+            "SELECT count(*) FROM object_grant_events WHERE kind='refused'"
+        )
+        .await,
+        0
+    );
+    assert!(
+        count(
+            &orch,
+            "SELECT count(*) FROM authorization_events WHERE reason='bucket_access' AND outcome='approval_required'"
+        )
+        .await
+            >= 2
+    );
 
     let service = orch.buckets().unwrap();
     let operator = BucketActor::from_request(&orch, &desktop()).await.unwrap();
     let refused = service
-        .begin_upload(&operator, "b1", "op", Create, &sha(b"x"), 1, None)
+        .begin_upload(&operator, "b1", &p("op"), Create, &sha(b"x"), 1, None)
         .await;
     assert!(
         matches!(refused, Err(BucketError::Refused(_))),
         "{refused:?}"
     );
     assert!(matches!(
-        service.delete_path(&operator, "b1", "by-task").await,
+        service.delete_path(&operator, "b1", &p("by-task")).await,
         Err(BucketError::Refused(_))
     ));
+    let listing = service.list(&operator, "b1", &[], None, 10).await.unwrap();
+    assert_eq!(listing.entries.len(), 1, "the operator reads listings");
     let other = actor(&orch, "other-run").await;
     assert!(matches!(
         service.delete_bucket(&other, "b1").await,
-        Err(BucketError::Refused(_))
+        Err(BucketError::ApprovalRequired(_))
     ));
     service.delete_bucket(&operator, "b1").await.unwrap();
     let deleted = begin(&orch, "thread-run", "b1", "later", Create, b"x").await;
@@ -755,9 +777,17 @@ async fn only_the_owner_and_the_verified_operator_are_admitted() {
         "{deleted:?}"
     );
     let history = service
-        .history(&actor(&orch, "thread-run").await, "b1", "by-task")
+        .history(&actor(&orch, "thread-run").await, "b1", &p("by-task"))
         .await
         .unwrap();
+    assert!(
+        count(
+            &orch,
+            "SELECT count(*) FROM authorization_events WHERE outcome='direct' AND actor_principal_json IS NOT NULL AND appearance_snapshot_json IS NOT NULL"
+        )
+        .await
+            >= 2
+    );
     assert_eq!(history.len(), 1, "a deleted bucket keeps its bindings");
 }
 
@@ -795,8 +825,24 @@ async fn grant_events_carry_the_bucket_scope() {
             "size": 3,
         })
     );
-    let refused = begin(&orch, "other-run", "b1", "dir/a.bin", Create, b"abc").await;
-    assert!(refused.is_err());
+    let operator = BucketActor::from_request(&orch, &desktop()).await.unwrap();
+    let refused = orch
+        .buckets()
+        .unwrap()
+        .begin_upload(
+            &operator,
+            "b1",
+            &p("dir/a.bin"),
+            Create,
+            &sha(b"abc"),
+            3,
+            None,
+        )
+        .await;
+    assert!(
+        matches!(refused, Err(BucketError::Refused(_))),
+        "{refused:?}"
+    );
     let scopes = orch
         .db
         .local
@@ -880,7 +926,7 @@ async fn leases_shield_and_collection_hands_off_cleanly() {
     upload(&orch, "thread-run", "b0", "a", Create, bytes)
         .await
         .unwrap();
-    service.delete_path(&who, "b0", "a").await.unwrap();
+    service.delete_path(&who, "b0", &p("a")).await.unwrap();
     let held = begin(&orch, "thread-run", "b0", "b", Create, bytes)
         .await
         .unwrap();
@@ -1017,7 +1063,7 @@ async fn staging_is_the_only_writable_key_and_strays_are_reaped() {
         b"corrupt replay!".to_vec(),
         cairn_storage::testing::now(),
     );
-    let (_, served) = service.local_get(&who, "b1", "a").await.unwrap();
+    let (_, served) = service.local_get(&who, "b1", &p("a")).await.unwrap();
     assert_eq!(read_all(served).await.unwrap(), bytes);
 
     // A binding whose blob this install never inventoried.
@@ -1090,7 +1136,7 @@ async fn blob_cache_eviction_never_touches_bucket_bytes() {
     let (entry, served) = orch
         .buckets()
         .unwrap()
-        .local_get(&who, "b1", "a")
+        .local_get(&who, "b1", &p("a"))
         .await
         .unwrap();
     assert_eq!(entry.sha256, digest);
@@ -1104,4 +1150,492 @@ async fn blob_cache_eviction_never_touches_bucket_bytes() {
         .await,
         1
     );
+}
+
+fn owner_agent() -> cairn_core_base::run_context::AuthenticatedAgent {
+    cairn_core_base::run_context::AuthenticatedAgent {
+        home: "cairn://p/project/devops".into(),
+        run_id: "thread-run".into(),
+        job_id: "thread-job".into(),
+    }
+}
+
+async fn attach(
+    orch: &Orchestrator,
+    bucket: &str,
+    path: &[&str],
+    mode: cairn_common::bucket_place::BucketMode,
+) {
+    let place = cairn_common::bucket_place::BucketPlace::new(
+        "project",
+        "thread",
+        bucket,
+        path.iter().map(|s| s.to_string()).collect(),
+    )
+    .unwrap();
+    crate::authorization::buckets::delegate(
+        &orch.db.local,
+        &orch.db.local,
+        &owner_agent(),
+        &place,
+        "issue",
+        mode,
+    )
+    .await
+    .unwrap();
+}
+
+fn needs_approval<T: std::fmt::Debug>(result: Result<T, BucketError>) {
+    assert!(
+        matches!(&result, Err(BucketError::ApprovalRequired(_))),
+        "{result:?}"
+    );
+}
+
+#[tokio::test]
+async fn an_attached_mode_opens_exactly_what_it_says() {
+    use cairn_common::bucket_place::BucketMode;
+    let (orch, _) = fixture().await;
+    upload(&orch, "thread-run", "b1", "train.jsonl", Create, b"rows")
+        .await
+        .unwrap();
+    let child = actor(&orch, "issue-run").await;
+    let service = orch.buckets().unwrap();
+    needs_approval(service.list(&child, "b1", &[], None, 10).await);
+
+    attach(&orch, "b1", &[], BucketMode::ReadOnly).await;
+    assert_eq!(
+        service
+            .list(&child, "b1", &[], None, 10)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        1
+    );
+    let (_, bytes) = service
+        .read_bytes(&child, "b1", &p("train.jsonl"), 1024)
+        .await
+        .unwrap();
+    assert_eq!(bytes, b"rows");
+    needs_approval(begin(&orch, "issue-run", "b1", "new", Create, b"x").await);
+
+    attach(&orch, "b2", &["results", "run-7"], BucketMode::Append).await;
+    upload(
+        &orch,
+        "issue-run",
+        "b2",
+        "results/run-7/a.json",
+        Create,
+        b"1",
+    )
+    .await
+    .unwrap();
+    needs_approval(
+        begin(
+            &orch,
+            "issue-run",
+            "b2",
+            "results/run-7/a.json",
+            Update,
+            b"2",
+        )
+        .await,
+    );
+    needs_approval(
+        service
+            .delete_path(&child, "b2", &p("results/run-7/a.json"))
+            .await,
+    );
+    needs_approval(
+        begin(
+            &orch,
+            "issue-run",
+            "b2",
+            "results/run-70/a.json",
+            Create,
+            b"1",
+        )
+        .await,
+    );
+    needs_approval(service.list(&child, "b2", &[], None, 10).await);
+
+    attach(&orch, "b2", &["data"], BucketMode::ReadWrite).await;
+    upload(&orch, "issue-run", "b2", "data/x", Create, b"1")
+        .await
+        .unwrap();
+    upload(&orch, "issue-run", "b2", "data/x", Update, b"2")
+        .await
+        .unwrap();
+    service
+        .delete_path(&child, "b2", &p("data/x"))
+        .await
+        .unwrap();
+    let issue: String = orch
+        .db
+        .local
+        .query_opt_text(
+            "SELECT issue_uri FROM bucket_objects WHERE path = 'results/run-7/a.json'",
+            (),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(issue.ends_with("/1"), "{issue}");
+}
+
+#[tokio::test]
+async fn a_lease_whose_issue_resolved_commits_nothing() {
+    use cairn_common::bucket_place::BucketMode;
+    let (orch, backend) = fixture().await;
+    attach(&orch, "b1", &[], BucketMode::Append).await;
+    let grant = begin(&orch, "issue-run", "b1", "late", Create, b"bytes")
+        .await
+        .unwrap();
+    let child = actor(&orch, "issue-run").await;
+    let service = orch.buckets().unwrap();
+    service
+        .local_put(&child, &grant.upload_id, stream(b"bytes"))
+        .await
+        .unwrap();
+    sql(
+        &orch,
+        "UPDATE issues SET status = 'closed' WHERE id = 'issue'",
+    )
+    .await;
+    let refused = service.commit(&child, &grant.upload_id).await;
+    assert!(
+        matches!(refused, Err(BucketError::Refused(_))),
+        "{refused:?}"
+    );
+    assert_eq!(lease_state(&orch, &grant.upload_id).await, "refused");
+    assert_eq!(count(&orch, "SELECT count(*) FROM bucket_objects").await, 0);
+    let store = service.store().clone();
+    for key in store.lease_keys(&grant.upload_id) {
+        assert!(backend.object(&key).is_none(), "{key}");
+    }
+}
+
+#[tokio::test]
+async fn a_percent_in_a_path_is_stored_decoded() {
+    let (orch, _) = fixture().await;
+    let owner = actor(&orch, "thread-run").await;
+    orch.buckets()
+        .unwrap()
+        .put_bytes(&owner, "b1", &p("a%25b"), Create, b"pct".to_vec(), None)
+        .await
+        .unwrap();
+    let stored: String = orch
+        .db
+        .local
+        .query_opt_text("SELECT path FROM bucket_objects", ())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored, "a%b");
+    let again = orch
+        .buckets()
+        .unwrap()
+        .put_bytes(&owner, "b1", &p("a%25b"), Create, b"pct".to_vec(), None)
+        .await;
+    assert!(matches!(again, Err(BucketError::Conflict(_))), "{again:?}");
+}
+
+#[tokio::test]
+async fn a_one_time_approval_carries_its_upload_through_commit() {
+    use cairn_common::authorization::{
+        AuthorityAudience, AuthorityConstraintSet, AuthorityLifetimeKind, AuthorityProvenance,
+    };
+    use cairn_common::bucket_place::BucketAct;
+    let (orch, _) = fixture().await;
+    let service = orch.buckets().unwrap();
+    let stranger = actor(&orch, "other-run").await;
+    let request = service
+        .authority_request(&stranger, "b1", &["once.bin".into()], BucketAct::Create)
+        .await
+        .unwrap()
+        .unwrap();
+    let act = request.bind_act();
+    let constraints =
+        AuthorityConstraintSet::for_approval(&request, act.as_ref(), AuthorityLifetimeKind::Once)
+            .unwrap();
+    crate::authorization::issue_grant(
+        &orch.db.local,
+        crate::authorization::GrantIssue {
+            request,
+            principal: stranger.authority().unwrap().principal.clone(),
+            audience: AuthorityAudience::workspace(crate::authorization::WORKSPACE_ID),
+            lifetime: AuthorityLifetimeKind::Once,
+            request_id: Some("perm-once".into()),
+            turn_id: None,
+            session_id: None,
+            expires_at: None,
+            provenance: AuthorityProvenance {
+                issuer: "operator_prompt".into(),
+                ..Default::default()
+            },
+            constraints,
+        },
+    )
+    .await
+    .unwrap();
+    let grant = begin(&orch, "other-run", "b1", "once.bin", Create, b"once")
+        .await
+        .unwrap();
+    service
+        .local_put(&stranger, &grant.upload_id, stream(b"once"))
+        .await
+        .unwrap();
+    service.commit(&stranger, &grant.upload_id).await.unwrap();
+    needs_approval(begin(&orch, "other-run", "b1", "twice.bin", Create, b"x").await);
+}
+
+#[tokio::test]
+async fn a_commit_is_bound_to_its_lease_address() {
+    let (orch, _) = fixture().await;
+    let service = orch.buckets().unwrap();
+    let owner = actor(&orch, "thread-run").await;
+    let grant = begin(&orch, "thread-run", "b1", "right", Create, b"r")
+        .await
+        .unwrap();
+    service
+        .local_put(&owner, &grant.upload_id, stream(b"r"))
+        .await
+        .unwrap();
+    for (bucket, path) in [("b1", "wrong"), ("b2", "right")] {
+        let refused = service
+            .commit_at(&owner, &grant.upload_id, bucket, &p(path))
+            .await;
+        assert!(
+            matches!(&refused, Err(BucketError::Invalid(reason)) if reason.contains("/buckets/data/right")),
+            "{bucket}/{path}: {refused:?}"
+        );
+    }
+    assert_eq!(count(&orch, "SELECT count(*) FROM bucket_objects").await, 0);
+    assert_eq!(lease_state(&orch, &grant.upload_id).await, "open");
+    service
+        .commit_at(&owner, &grant.upload_id, "b1", &p("right"))
+        .await
+        .unwrap();
+}
+
+async fn file_with(
+    orch: &Orchestrator,
+    title: &str,
+    items: Vec<(&str, cairn_common::bucket_place::BucketMode)>,
+) -> Result<crate::issues::mutations::CreatedIssueOutcome, String> {
+    let granter = owner_agent();
+    let (author, appearance) = granter.appearance(now_ms()).unwrap();
+    crate::issues::mutations::create_issue_in_project_with(
+        orch,
+        "project",
+        title.into(),
+        None,
+        None,
+        None,
+        None,
+        Some("thread-run".into()),
+        cairn_core_base::issues::authorship::IssueAuthorship::new(author, appearance).unwrap(),
+        Some(crate::issues::mutations::BucketAttachments {
+            granter,
+            items: items
+                .into_iter()
+                .map(|(uri, mode)| (uri.to_string(), mode))
+                .collect(),
+        }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn a_filing_attaches_every_bucket_or_files_nothing() {
+    use cairn_common::bucket_place::BucketMode;
+    let (orch, _) = fixture().await;
+    let issues = || count(&orch, "SELECT count(*) FROM issues");
+    let grants = || count(&orch, "SELECT count(*) FROM authority_grants");
+    let (issues_before, grants_before) = (issues().await, grants().await);
+    for (bad, why) in [
+        ("cairn://p/project/devops/buckets/nope", "no live bucket"),
+        (
+            "cairn://p/project/other/buckets/theirs",
+            "can hand on no more",
+        ),
+        ("cairn://p/elsewhere/devops/buckets/data", "cairn/9186"),
+    ] {
+        let refused = file_with(
+            &orch,
+            "refused",
+            vec![
+                (
+                    "cairn://p/project/devops/buckets/data",
+                    BucketMode::ReadOnly,
+                ),
+                (bad, BucketMode::ReadOnly),
+            ],
+        )
+        .await;
+        let error = refused.err().unwrap_or_else(|| panic!("{bad} was filed"));
+        assert!(error.contains(why), "{bad}: {error}");
+    }
+    assert_eq!(issues().await, issues_before, "no issue was filed");
+    assert_eq!(grants().await, grants_before, "nothing was granted");
+
+    let filed = file_with(
+        &orch,
+        "child",
+        vec![
+            (
+                "cairn://p/project/devops/buckets/data",
+                BucketMode::ReadOnly,
+            ),
+            (
+                "cairn://p/project/devops/buckets/mirror/runs",
+                BucketMode::Append,
+            ),
+        ],
+    )
+    .await
+    .unwrap();
+    assert_eq!(filed.attached.len(), 2);
+    assert!(
+        filed
+            .summary
+            .contains("Attached cairn://p/project/devops/buckets/mirror/runs (append)"),
+        "{}",
+        filed.summary
+    );
+    assert_eq!(grants().await, grants_before + 2);
+    let attached = crate::authorization::buckets::attached_buckets(
+        &orch.db.local,
+        &orch.db.local,
+        "project",
+        &filed.issue_id,
+    )
+    .await
+    .unwrap();
+    let rows: Vec<(String, String)> = attached
+        .into_iter()
+        .map(|attachment| (attachment.address, attachment.mode))
+        .collect();
+    assert_eq!(
+        rows,
+        [
+            (
+                "cairn://p/project/devops/buckets/data".to_string(),
+                "ro".to_string()
+            ),
+            (
+                "cairn://p/project/devops/buckets/mirror/runs".to_string(),
+                "append".to_string()
+            ),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_local_ticket_moves_bytes_once_for_its_own_grant_and_method() {
+    let (orch, _) = fixture().await;
+    let service = orch.buckets().unwrap();
+    let owner = actor(&orch, "thread-run").await;
+    let address = "cairn://p/project/devops/buckets/data/t.bin";
+    let grant = begin(&orch, "thread-run", "b1", "t.bin", Create, b"ticket")
+        .await
+        .unwrap();
+    assert!(
+        matches!(grant.transfer, Transfer::Local),
+        "{:?}",
+        grant.transfer
+    );
+    let upload = || TicketTarget::Upload {
+        upload_id: grant.upload_id.clone(),
+    };
+
+    let minted = service
+        .local_transfer_ticket(&owner, &grant.upload_id, upload(), address)
+        .await
+        .unwrap();
+    assert!(
+        minted
+            .url
+            .ends_with(&format!("/api/buckets/transfers/{}", grant.upload_id)),
+        "{}",
+        minted.url
+    );
+    assert!(service
+        .redeem_ticket(&minted.token, &grant.upload_id, "GET")
+        .is_none());
+    assert!(
+        service
+            .redeem_ticket(&minted.token, &grant.upload_id, "PUT")
+            .is_none(),
+        "a token shown with the wrong method is spent"
+    );
+    let minted = service
+        .local_transfer_ticket(&owner, &grant.upload_id, upload(), address)
+        .await
+        .unwrap();
+    assert!(service
+        .redeem_ticket(&minted.token, "another", "PUT")
+        .is_none());
+    assert!(
+        service
+            .redeem_ticket(&minted.token, &grant.upload_id, "PUT")
+            .is_none(),
+        "a token shown for another grant is spent"
+    );
+
+    let minted = service
+        .local_transfer_ticket(&owner, &grant.upload_id, upload(), address)
+        .await
+        .unwrap();
+    let ticket = service
+        .redeem_ticket(&minted.token, &grant.upload_id, "PUT")
+        .unwrap();
+    assert!(service
+        .redeem_ticket(&minted.token, &grant.upload_id, "PUT")
+        .is_none());
+    assert_eq!(ticket.actor.principal(), owner.principal());
+    let body = || {
+        futures_util::stream::iter([
+            Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"tic")),
+            Ok(bytes::Bytes::from_static(b"ket")),
+        ])
+    };
+    service.serve_ticket_put(&ticket, body()).await.unwrap();
+    service.commit(&owner, &grant.upload_id).await.unwrap();
+    assert!(events_for(&orch, &grant.upload_id)
+        .await
+        .contains(&("issued".to_string(), Some("local_ticket".to_string()))));
+
+    let download = service
+        .begin_download(&owner, "b1", &p("t.bin"))
+        .await
+        .unwrap();
+    let minted = service
+        .local_transfer_ticket(
+            &owner,
+            &download.download_id,
+            TicketTarget::Download {
+                bucket_id: "b1".into(),
+                path: p("t.bin"),
+            },
+            address,
+        )
+        .await
+        .unwrap();
+    let ticket = service
+        .redeem_ticket(&minted.token, &download.download_id, "GET")
+        .unwrap();
+    assert!(matches!(
+        service.serve_ticket_put(&ticket, body()).await,
+        Err(BucketError::Invalid(_))
+    ));
+    let (size, stream) = service.serve_ticket_get(&ticket).await.unwrap();
+    assert_eq!(size, 6);
+    let mut bytes = Vec::new();
+    let mut stream = std::pin::pin!(stream);
+    while let Some(chunk) = stream.next().await {
+        bytes.extend_from_slice(&chunk.unwrap());
+    }
+    assert_eq!(bytes, b"ticket");
 }

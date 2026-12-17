@@ -87,10 +87,28 @@ pub fn unparsed_uri_refusal(uri: &str, refusal: &cairn_uri::UriRefusal) -> Strin
 
 pub(crate) fn resource_uri_hint(uri: &str) -> Option<String> {
     thread_db_hint(uri)
+        .or_else(|| node_buckets_hint(uri))
         .or_else(|| task_terminal_hint(uri))
         .or_else(|| inference_recipes_hint(uri))
         .or_else(|| cairn_uri::removed_executor_verb_refusal(uri))
         .or_else(|| cairn_uri::task_home_refusal(uri))
+}
+
+fn node_buckets_hint(uri: &str) -> Option<String> {
+    let identity = split_target_query(uri)
+        .map(|split| split.identity)
+        .unwrap_or_else(|_| uri.to_string());
+    let rest = identity.strip_prefix("cairn://p/")?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    let (project, number) = (parts.first()?, parts.get(1)?);
+    if number.parse::<u32>().is_err() || !parts.iter().skip(2).any(|part| *part == "buckets") {
+        return None;
+    }
+    Some(format!(
+        "Buckets belong to threads, not issue nodes. This issue's attached buckets are listed in \
+         your orientation and at cairn://p/{project}/{number}; read and write them at the \
+         addresses listed there (cairn://p/{project}/<thread>/buckets/<name>/...)."
+    ))
 }
 
 /// Name the address inference recipes moved to when they became profiles, so

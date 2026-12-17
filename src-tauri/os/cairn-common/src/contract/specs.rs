@@ -996,6 +996,11 @@ pub(crate) const PROJECT_RELATED: &[RelatedSpec] = &[
         actions: true,
     },
 ];
+pub(crate) const ISSUE_BUCKETS: KeySpec = KeySpec::new(
+    "buckets",
+    KeyType::Array(&KeyType::Object),
+    "[{uri, mode}]: hand this thread's bucket, folder or object (cairn://p/P/THREAD/buckets/NAME[/PATH]) to its child issue as ro | rw | append, up to what the thread holds; none detaches on a patch. A refusal files nothing; access lapses when the issue resolves or moves",
+);
 pub(crate) const PROJECT_CHILD_RELATED: &[RelatedSpec] = &[RelatedSpec {
     label: "up",
     kind: ResourceKind::Project,

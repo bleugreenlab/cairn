@@ -284,8 +284,21 @@ pub async fn create_with_context(
     authorship: IssueAuthorship,
     context: IssueCreationContext,
 ) -> Result<(Issue, Vec<Label>), CairnError> {
+    let id = ids::mint_child(&input.project_id);
+    create_with_delegations(db, clock, &id, input, authorship, context, Vec::new()).await
+}
+
+pub async fn create_with_delegations(
+    db: &LocalDb,
+    clock: &dyn Clock,
+    id: &str,
+    input: CreateIssue,
+    authorship: IssueAuthorship,
+    context: IssueCreationContext,
+    delegations: Vec<cairn_db::storage::authority::Delegation>,
+) -> Result<(Issue, Vec<Label>), CairnError> {
     let project_id = input.project_id.clone();
-    let id = ids::mint_child(&project_id);
+    let id = id.to_string();
     let now = clock.now();
     // Validate before opening the transaction, preserving the public boundary.
     encode_issue_authorship(&authorship)?;
@@ -300,7 +313,15 @@ pub async fn create_with_context(
         };
         let authorship = authorship.clone();
         let context = context.clone();
-        Box::pin(async move { create_conn(conn, &id, input, authorship, context, now).await })
+        let delegations = delegations.clone();
+        Box::pin(async move {
+            let created = create_conn(conn, &id, input, authorship, context, now).await?;
+            let at = chrono::Utc::now().timestamp();
+            for delegation in &delegations {
+                cairn_db::storage::authority::delegate_grants_conn(conn, delegation, at).await?;
+            }
+            Ok(created)
+        })
     })
     .await
     .map_err(|error| match error {

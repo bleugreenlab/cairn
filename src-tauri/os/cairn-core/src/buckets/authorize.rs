@@ -1,19 +1,13 @@
 //! The one place a bucket call is authorized.
 //!
-//! Every service method calls [`authorize`] with the place it touches (the
-//! bucket's or one path's canonical URI), the action, and for a write the
-//! exact mutation. Callers never decide authority themselves, so the body
-//! below is the whole policy, and cairn/9600 (thread-scoped grants and their
-//! matcher) replaces it without changing any caller.
 //!
-//! Until then the body admits exactly the owner rule 9600 starts from: a run
-//! acting for the bucket's owning thread (its session, or a task it spawned at
-//! any depth) may read and write the bucket, and the verified desktop operator
-//! may delete the bucket itself. Everything else is refused, and every refusal
-//! leaves an `object_grant_events` `refused` row.
 
-use cairn_common::authorization::{AuthorityAction, AuthorityMutation, AuthorityPlace};
+use cairn_common::authorization::{
+    AuthorityAction, AuthorityDecision, AuthorityMutation, AuthorityRequest,
+};
+use cairn_common::bucket_place::BucketAct;
 
+use crate::authorization;
 use crate::orchestrator::Orchestrator;
 
 use super::events::{self, EventKind, GrantEvent, GrantScope};
@@ -23,7 +17,7 @@ use super::{Bucket, BucketActor, BucketError};
 /// the grant attempt a refusal is journaled under.
 pub(crate) struct Ask<'a> {
     pub bucket: &'a Bucket,
-    pub path: Option<&'a str>,
+    pub path: &'a [String],
     pub action: AuthorityAction,
     pub mutation: Option<AuthorityMutation>,
     /// The upload lease or download this call would mint or commit.
@@ -31,42 +25,167 @@ pub(crate) struct Ask<'a> {
     pub scope: &'a GrantScope,
 }
 
+pub(crate) fn act_of(
+    action: AuthorityAction,
+    mutation: Option<AuthorityMutation>,
+) -> Result<BucketAct, BucketError> {
+    match (action, mutation) {
+        (AuthorityAction::Read, _) => Ok(BucketAct::Read),
+        (_, Some(AuthorityMutation::Create)) => Ok(BucketAct::Create),
+        (_, Some(AuthorityMutation::Update)) => Ok(BucketAct::Update),
+        (_, Some(AuthorityMutation::Delete)) => Ok(BucketAct::Delete),
+        _ => Err(BucketError::Invalid(
+            "a bucket write states whether it creates, updates or deletes".into(),
+        )),
+    }
+}
+
 pub(crate) async fn authorize(
     orch: &Orchestrator,
     actor: &BucketActor,
     ask: Ask<'_>,
+) -> Result<Option<String>, BucketError> {
+    decide(orch, actor, ask, true, None).await
+}
+
+pub(crate) async fn authorize_commit(
+    orch: &Orchestrator,
+    actor: &BucketActor,
+    ask: Ask<'_>,
+    held_grant: Option<&str>,
 ) -> Result<(), BucketError> {
-    let place = AuthorityPlace::Resource {
-        canonical_uri: match ask.path {
-            Some(path) => ask.bucket.path_uri(path),
-            None => ask.bucket.uri(),
-        },
-    };
-    // cairn/9600 replaces this body with its grant matcher over `place`,
-    // `ask.action` and `ask.mutation`.
-    let owner = actor.acting_thread_id() == Some(ask.bucket.thread_id.as_str());
-    let operator_deletes_bucket = actor.is_operator()
-        && ask.path.is_none()
-        && ask.action == AuthorityAction::Write
-        && ask.mutation == Some(AuthorityMutation::Delete);
-    if owner || operator_deletes_bucket {
-        return Ok(());
+    decide(orch, actor, ask, false, held_grant)
+        .await
+        .map(|_| ())
+}
+
+async fn decide(
+    orch: &Orchestrator,
+    actor: &BucketActor,
+    ask: Ask<'_>,
+    consume: bool,
+    held_grant: Option<&str>,
+) -> Result<Option<String>, BucketError> {
+    let place = ask.bucket.place(ask.path)?;
+    let act = act_of(ask.action, ask.mutation)?;
+    let address = ask.bucket.address_at(ask.path);
+    let summary = format!("{} {address}", act.as_str());
+
+    if actor.is_operator() {
+        let allowed = act == BucketAct::Read || (act == BucketAct::Delete && ask.path.is_empty());
+        if allowed {
+            let request = match act.mutation() {
+                Some(mutation) => {
+                    AuthorityRequest::new(place.scope(act.action()), mutation, summary)
+                }
+                None => AuthorityRequest::read(place.scope(act.action()), summary),
+            };
+            authorization::journal_operator_act(
+                &orch.db.local,
+                &request,
+                actor.appearance().clone(),
+            )
+            .await
+            .map_err(|error| {
+                BucketError::Unavailable(format!(
+                    "the operator's act could not be journaled, so it was not done: {error}"
+                ))
+            })?;
+            return Ok(None);
+        }
+        let reason = format!(
+            "the desktop operator may read {address} and delete a bucket, but may not {} it: \
+             writing a bucket is its thread's act, or a run's that holds a grant there",
+            act.as_str()
+        );
+        return Err(refuse(orch, actor, &ask, reason).await);
     }
-    let AuthorityPlace::Resource { canonical_uri } = &place else {
-        unreachable!("bucket places are resources");
+
+    let Some(run) = actor.run() else {
+        return Err(refuse(orch, actor, &ask, "no run acts here".into()).await);
     };
-    let verb = match (ask.action, ask.mutation) {
-        (AuthorityAction::Read, _) => "read",
-        (_, Some(AuthorityMutation::Create)) => "create",
-        (_, Some(AuthorityMutation::Update)) => "update",
-        (_, Some(AuthorityMutation::Delete)) => "delete",
-        _ => "write",
+    let facts = authorization::holder::holder_facts_for_run(orch, &run.run_id)
+        .await
+        .map_err(BucketError::Refused)?;
+    let request = match AuthorityRequest::bucket(&place, act, facts, summary) {
+        Ok(request) => request,
+        Err(error) => return Err(refuse(orch, actor, &ask, error).await),
     };
-    let reason = format!(
-        "{} may not {verb} {canonical_uri}: only runs acting for {} (its own session or a task it spawned) use its buckets, and the operator may delete a bucket from the desktop. Ask that thread to do this; grants to other principals are not available yet (cairn/9600).",
-        actor.describe(),
-        ask.bucket.thread_uri,
-    );
+    let authority = actor
+        .authority()
+        .ok_or_else(|| BucketError::Refused("this run's authority could not be resolved".into()))?;
+    // WHY: the one-time grant a lease opened under is already spent, yet it still
+    // answers that lease's commit while unrevoked, unlapsed and matching.
+    if let Some(grant_id) = held_grant {
+        if let Some(grant) = authorization::get_grant(&orch.db.local, grant_id)
+            .await
+            .map_err(BucketError::Unavailable)?
+        {
+            let once = matches!(
+                grant.lifetime,
+                cairn_common::authorization::AuthorityLifetime::Once { .. }
+            );
+            if once && grant.revoked_at.is_none() && grant.lapsed_at.is_none() {
+                let unspent = cairn_common::authorization::AuthorityGrant {
+                    consumed_at: None,
+                    ..grant
+                };
+                if unspent.matches(&request, &authority.context, chrono::Utc::now().timestamp()) {
+                    return Ok(Some(unspent.id));
+                }
+            }
+        }
+    }
+    let decision = if consume {
+        authorization::authorize_recorded(authority, &request)
+            .await
+            .map(|(decision, _)| decision)
+    } else {
+        authorization::gate(authority, &request).await
+    }
+    .map_err(BucketError::Unavailable)?;
+    match decision {
+        AuthorityDecision::Direct => Ok(None),
+        AuthorityDecision::AllowedByGrant { grant_id, .. } => Ok(Some(grant_id)),
+        AuthorityDecision::ApprovalRequired(reason) => Err(BucketError::ApprovalRequired(
+            authorization::refusal_message(&request, reason),
+        )),
+        AuthorityDecision::Forbidden(reason) => {
+            let message = authorization::refusal_message(&request, reason);
+            Err(refuse(orch, actor, &ask, message).await)
+        }
+    }
+}
+
+impl super::BucketService<'_> {
+    pub async fn authority_request(
+        &self,
+        actor: &BucketActor,
+        bucket_id: &str,
+        path: &[String],
+        act: BucketAct,
+    ) -> Result<Option<AuthorityRequest>, BucketError> {
+        let Some(run) = actor.run() else {
+            return Ok(None);
+        };
+        let bucket = super::load_live_bucket(self.db(), bucket_id).await?;
+        let place = bucket.place(path)?;
+        let facts = authorization::holder::holder_facts_for_run(self.orch, &run.run_id)
+            .await
+            .map_err(BucketError::Refused)?;
+        let summary = format!("{} {}", act.as_str(), bucket.address_at(path));
+        AuthorityRequest::bucket(&place, act, facts, summary)
+            .map(Some)
+            .map_err(BucketError::Refused)
+    }
+}
+
+async fn refuse(
+    orch: &Orchestrator,
+    actor: &BucketActor,
+    ask: &Ask<'_>,
+    reason: String,
+) -> BucketError {
     events::record(
         orch,
         GrantEvent {
@@ -80,5 +199,5 @@ pub(crate) async fn authorize(
         },
     )
     .await;
-    Err(BucketError::Refused(reason))
+    BucketError::Refused(format!("{} may not do this: {reason}", actor.describe()))
 }

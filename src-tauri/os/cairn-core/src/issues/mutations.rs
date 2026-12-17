@@ -59,12 +59,14 @@ async fn insert_issue_with_context(
     orch: &Orchestrator,
     owning_db: &LocalDb,
     ctx: &ProjectContext,
+    issue_id: &str,
     title: String,
     description: Option<String>,
     parent_uri: Option<String>,
     labels: Option<Vec<String>>,
     caller_run_id: Option<String>,
     authorship: cairn_core_base::issues::authorship::IssueAuthorship,
+    delegations: Vec<cairn_db::storage::authority::Delegation>,
 ) -> Result<Issue, String> {
     let services = &orch.services;
     let embed_text = crate::embeddings::resources::issue_embed_text(&title, description.as_deref());
@@ -103,9 +105,10 @@ async fn insert_issue_with_context(
         backend_override: None,
         label_ids: labels,
     };
-    let (issue, created_labels) = crate::issues::crud::create_with_context(
+    let (issue, created_labels) = crate::issues::crud::create_with_delegations(
         owning_db,
         &cairn_core_base::services::RealClock,
+        issue_id,
         input,
         authorship,
         crate::issues::crud::IssueCreationContext {
@@ -113,6 +116,7 @@ async fn insert_issue_with_context(
             inferred_parent_thread_id,
             parent_job_id,
         },
+        delegations,
     )
     .await
     .map_err(|e| format!("Failed to create issue: {e}"))?;
@@ -171,6 +175,19 @@ pub struct CreatedIssueOutcome {
     /// The started execution's record (`StartedExecution::record`), when the
     /// create started one.
     pub execution: Option<serde_json::Value>,
+    pub attached: Vec<AttachedBucket>,
+}
+
+pub struct BucketAttachments {
+    pub granter: cairn_core_base::run_context::AuthenticatedAgent,
+    pub items: Vec<(String, cairn_common::bucket_place::BucketMode)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct AttachedBucket {
+    pub address: String,
+    pub mode: cairn_common::bucket_place::BucketMode,
+    pub grant_ids: Vec<String>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -185,8 +202,203 @@ pub async fn create_issue_in_project(
     caller_run_id: Option<String>,
     authorship: cairn_core_base::issues::authorship::IssueAuthorship,
 ) -> Result<CreatedIssueOutcome, String> {
+    create_issue_in_project_with(
+        orch,
+        project_key,
+        title,
+        description,
+        labels,
+        execution,
+        parent_uri,
+        caller_run_id,
+        authorship,
+        None,
+    )
+    .await
+}
+
+pub async fn apply_bucket_attachments(
+    orch: &Orchestrator,
+    project_key: &str,
+    number: i32,
+    granter: &cairn_core_base::run_context::AuthenticatedAgent,
+    items: &[(String, Option<cairn_common::bucket_place::BucketMode>)],
+) -> Result<String, String> {
     let owning_db = orch.db.for_project(project_key).await;
     let ctx = lookup_project_by_key(&owning_db, project_key).await?;
+    let issue_id =
+        crate::issues::relations::issue_id_for_project_number(&owning_db, project_key, number)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| format!("issue {project_key}/{number} not found"))?;
+    let service = orch.buckets().map_err(|error| error.to_string())?;
+    let run_db = cairn_core_base::routing::routing_db_for_id(&orch.db, &granter.run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let mut lines = Vec::new();
+    for (uri, mode) in items {
+        let applied = async {
+            let (place, address) = service
+                .attachment_place(&ctx.project_key, uri)
+                .await
+                .map_err(|error| error.to_string())?;
+            match mode {
+                Some(mode) => {
+                    crate::authorization::buckets::delegate(
+                        &run_db,
+                        &orch.db.local,
+                        granter,
+                        &place,
+                        &issue_id,
+                        *mode,
+                    )
+                    .await?;
+                    Ok::<_, String>(format!("Attached {address} ({}).", mode.short()))
+                }
+                None => {
+                    let ended = crate::authorization::buckets::detach(
+                        &run_db,
+                        &orch.db.local,
+                        granter,
+                        &place,
+                        &issue_id,
+                    )
+                    .await?;
+                    Ok(if ended.is_empty() {
+                        format!("{address} was not attached by this thread; nothing changed.")
+                    } else {
+                        format!("Detached {address}.")
+                    })
+                }
+            }
+        }
+        .await;
+        match applied {
+            Ok(line) => lines.push(line),
+            Err(error) => {
+                let done = if lines.is_empty() {
+                    String::new()
+                } else {
+                    format!(" Applied before it: {}", lines.join(" "))
+                };
+                return Err(format!("{uri}: {error}{done}"));
+            }
+        }
+    }
+    Ok(lines.join("\n"))
+}
+
+async fn recipient_thread(
+    orch: &Orchestrator,
+    owning_db: &LocalDb,
+    project_id: &str,
+    parent_uri: Option<&str>,
+    caller_run_id: Option<&str>,
+) -> Result<Option<String>, String> {
+    if let Some(parent_uri) = parent_uri {
+        let (project_id, parent_uri) = (project_id.to_string(), parent_uri.to_string());
+        return owning_db
+            .read(move |conn| {
+                let (project_id, parent_uri) = (project_id.clone(), parent_uri.clone());
+                Box::pin(async move {
+                    match crate::issues::crud::resolve_parent_edge(conn, &project_id, &parent_uri)
+                        .await?
+                    {
+                        crate::issues::crud::ParentEdge::Thread(thread_id) => Ok(Some(thread_id)),
+                        crate::issues::crud::ParentEdge::Issue(issue_id) => {
+                            Ok(cairn_db::lineage::issue_parent_thread_conn(conn, &issue_id)
+                                .await?
+                                .map(|(thread_id, _)| thread_id))
+                        }
+                    }
+                })
+            })
+            .await
+            .map_err(|error| error.to_string());
+    }
+    let Some(run_id) = caller_run_id else {
+        return Ok(None);
+    };
+    let execution_db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+        .await
+        .map_err(|error| error.to_string())?;
+    let (project_id, run_id) = (project_id.to_string(), run_id.to_string());
+    execution_db
+        .read(move |conn| {
+            let (project_id, run_id) = (project_id.clone(), run_id.clone());
+            Box::pin(async move { owning_thread_for_run(conn, &project_id, &run_id).await })
+        })
+        .await
+        .map_err(|error| error.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn create_issue_in_project_with(
+    orch: &Orchestrator,
+    project_key: &str,
+    title: String,
+    description: Option<String>,
+    labels: Option<Vec<String>>,
+    execution: Option<CreateExecutionSpec>,
+    parent_uri: Option<String>,
+    caller_run_id: Option<String>,
+    authorship: cairn_core_base::issues::authorship::IssueAuthorship,
+    buckets: Option<BucketAttachments>,
+) -> Result<CreatedIssueOutcome, String> {
+    let owning_db = orch.db.for_project(project_key).await;
+    let ctx = lookup_project_by_key(&owning_db, project_key).await?;
+    let issue_id = cairn_common::ids::mint_child(&ctx.project_id);
+    let mut attached = Vec::new();
+    let mut delegations = Vec::new();
+    if let Some(buckets) = buckets.as_ref().filter(|buckets| !buckets.items.is_empty()) {
+        // WHY: grants live in the private database; an issue row in a team replica
+        // cannot commit with them.
+        if !std::sync::Arc::ptr_eq(&owning_db, &orch.db.local) {
+            return Err(
+                "Refused; nothing was filed: bucket attachments are attached only to issues of a project this install holds itself, not a team project's."
+                    .into(),
+            );
+        }
+        let service = orch.buckets().map_err(|error| error.to_string())?;
+        let recipient = recipient_thread(
+            orch,
+            &owning_db,
+            &ctx.project_id,
+            parent_uri.as_deref(),
+            caller_run_id.as_deref(),
+        )
+        .await?;
+        let run_db = cairn_core_base::routing::routing_db_for_id(&orch.db, &buckets.granter.run_id)
+            .await
+            .map_err(|error| error.to_string())?;
+        for (uri, mode) in &buckets.items {
+            let (place, address) = service
+                .attachment_place(&ctx.project_key, uri)
+                .await
+                .map_err(|error| format!("Refused; nothing was filed: {error}"))?;
+            let prepared = crate::authorization::buckets::prepare_attachment(
+                &run_db,
+                &orch.db.local,
+                &buckets.granter,
+                recipient.as_deref(),
+                &place,
+                &issue_id,
+                *mode,
+            )
+            .await
+            .map_err(|error| format!("{error} Nothing was filed."))?;
+            attached.push(AttachedBucket {
+                address,
+                mode: *mode,
+                grant_ids: prepared
+                    .grants
+                    .iter()
+                    .map(|grant| grant.id.clone())
+                    .collect(),
+            });
+            delegations.push(prepared.delegation);
+        }
+    }
     // The recipe is resolved before the issue exists, so a refusal (a path for
     // a recipe id, no default to choose with) leaves no orphan issue behind.
     let resolution = match &execution {
@@ -278,12 +490,14 @@ pub async fn create_issue_in_project(
         orch,
         &owning_db,
         &ctx,
+        &issue_id,
         title,
         description,
         parent_uri,
         labels,
         caller_run_id,
         authorship,
+        delegations,
     )
     .await?;
     // The filer wrote the title moments ago, so the reply names the issue by
@@ -294,6 +508,17 @@ pub async fn create_issue_in_project(
     let project_key = ctx.project_key.clone();
     let number = issue.number;
     let executions_uri = cairn_uri::build_issue_executions_uri(&ctx.project_key, issue.number);
+
+    let attached_lines: String = attached
+        .iter()
+        .map(|attachment| {
+            format!(
+                "\nAttached {} ({}).",
+                attachment.address,
+                attachment.mode.short()
+            )
+        })
+        .collect();
 
     let (summary, started) = match execution.zip(resolution) {
         // Filing without work is legitimate, but the result has to say so: a
@@ -381,12 +606,13 @@ pub async fn create_issue_in_project(
     };
 
     Ok(CreatedIssueOutcome {
-        summary,
+        summary: format!("{summary}{attached_lines}"),
         issue_id,
         project_key,
         number,
         uri,
         execution: started,
+        attached,
     })
 }
 

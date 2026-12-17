@@ -55,6 +55,7 @@ pub struct BucketBlobStore {
     /// Leases with a commit in progress. The orchestrator is the one process
     /// that commits, so this serializes every commit of a lease.
     committing: std::sync::Mutex<std::collections::HashSet<String>>,
+    tickets: super::tickets::Tickets,
 }
 
 /// A held claim on committing one lease, released when dropped.
@@ -93,6 +94,7 @@ impl BucketBlobStore {
             presigner: None,
             verifications: Semaphore::new(CONCURRENT_VERIFICATIONS),
             committing: Default::default(),
+            tickets: Default::default(),
         }
     }
 
@@ -108,11 +110,16 @@ impl BucketBlobStore {
             }),
             verifications: Semaphore::new(CONCURRENT_VERIFICATIONS),
             committing: Default::default(),
+            tickets: Default::default(),
         }
     }
 
     pub fn backend(&self) -> &Arc<dyn BlobBackend> {
         &self.backend
+    }
+
+    pub(crate) fn tickets(&self) -> &super::tickets::Tickets {
+        &self.tickets
     }
 
     pub(crate) fn presigner(&self) -> Option<&Presigner> {

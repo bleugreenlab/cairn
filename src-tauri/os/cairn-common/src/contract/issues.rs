@@ -61,6 +61,7 @@ pub(crate) const ISSUE_CONTRACT: ResourceContract =
                         "in-place edit target: description | title. Without it, the description when it contains old_string, else the title when only it does (the reply says so)",
                     ),
                     SUCCESS,
+                    ISSUE_BUCKETS,
                 ],
                 authority: Authority::Anyone,
                 label: "patch issue",

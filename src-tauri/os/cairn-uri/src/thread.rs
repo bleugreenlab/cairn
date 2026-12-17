@@ -270,6 +270,23 @@ pub fn delegate_thread_descendant(resource: CairnResource) -> Result<CairnResour
             });
         }
 
+        ["buckets"] => return Ok(CairnResource::ThreadBuckets { project, home }),
+        ["buckets", name, rest @ ..] => {
+            let (bucket, path) =
+                crate::bucket::parse_bucket_segments(name, rest).map_err(|error| {
+                    format!(
+                        "{} names no bucket path: {error}",
+                        crate::build_thread_buckets_uri(&project, &home)
+                    )
+                })?;
+            return Ok(CairnResource::ThreadBucket {
+                project,
+                home,
+                bucket,
+                path,
+            });
+        }
+
         [segment @ ("diff" | "changed" | "rebase" | "preview")]
         | ["task", _, segment @ ("diff" | "changed" | "rebase" | "preview")] => {
             return Err(branchless_refusal(&project, &home, segment))

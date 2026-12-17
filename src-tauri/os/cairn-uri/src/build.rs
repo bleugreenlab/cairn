@@ -1175,6 +1175,28 @@ pub fn build_thread_metrics_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/metrics", build_thread_uri(project, home))
 }
 
+pub fn build_thread_buckets_uri(project: &str, home: &ThreadHome) -> String {
+    format!("{}/buckets", build_thread_uri(project, home))
+}
+
+pub fn build_thread_bucket_uri(
+    project: &str,
+    home: &ThreadHome,
+    bucket: &str,
+    path: &[String],
+) -> String {
+    let mut uri = format!(
+        "{}/{}",
+        build_thread_buckets_uri(project, home),
+        encode_path_segment(bucket)
+    );
+    if !path.is_empty() {
+        uri.push('/');
+        uri.push_str(&crate::bucket::encoded_path(path));
+    }
+    uri
+}
+
 fn build_thread_questions_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/questions", build_thread_uri(project, home))
 }
@@ -1414,6 +1436,13 @@ impl CairnResource {
                 home,
                 segment,
             } => format!("{}/{segment}", build_thread_questions_uri(project, home)),
+            Self::ThreadBuckets { project, home } => build_thread_buckets_uri(project, home),
+            Self::ThreadBucket {
+                project,
+                home,
+                bucket,
+                path,
+            } => build_thread_bucket_uri(project, home, bucket, path),
             Self::ThreadService {
                 project,
                 home,

@@ -4271,6 +4271,24 @@ async fn render_resource_body(
             )
             .await
         }).await?,
+        CairnResource::ThreadBuckets { project, home } => off_frame(|| async move {
+            if let Some(error) = reject_query_params("thread buckets", &params) {
+                Err(error)
+            } else {
+                super::buckets::read_thread_buckets(orch, request, &project, &home).await
+            }
+        }).await?,
+        CairnResource::ThreadBucket {
+            project,
+            home,
+            bucket,
+            path,
+        } => off_frame(|| async move {
+            super::buckets::read_thread_bucket(
+                orch, request, &project, &home, &bucket, &path, &params,
+            )
+            .await
+        }).await?,
         CairnResource::ThreadServices { project, home } => off_frame(|| async move {
             if let Some(error) = reject_query_params("thread services", &params) {
                 Err(error)

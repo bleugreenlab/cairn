@@ -81,6 +81,7 @@ const LIVE_DB: &str =
 /// threads, operator run requests and resource notices.
 const STORED_TEXT_FOLLOWUP: &str =
     "Stored text whose search kind is settled by the stored-text follow-up of cairn/9032.";
+const BUCKET: &str = "Bucket bytes and their listings: storage, not authored text; a bucket's text is grepped at its own address.";
 const CHECK_FAILURES: &str = "Check failure text, findable once the check-failure follow-up of cairn/9032 indexes it by failure signature.";
 
 /// Every resource kind's coverage. Adding a `ResourceKind` breaks the build
@@ -110,6 +111,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::Workflow => Indexed(T::Workflow),
         ResourceKind::Response => Indexed(T::Response),
         ResourceKind::Route => Indexed(T::Route),
+
+        ResourceKind::ThreadBuckets | ResourceKind::ThreadBucket => NotIndexed(BUCKET),
 
         // Stored text settled by follow-ups.
         ResourceKind::Thread

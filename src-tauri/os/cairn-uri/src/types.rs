@@ -40,6 +40,7 @@ pub const RESERVED_NODE_SEGMENTS: &[&str] = &[
     "automations",
     "pages",
     "services",
+    "buckets",
 ];
 
 pub fn is_reserved_node_segment(segment: &str) -> bool {
@@ -705,6 +706,21 @@ pub enum CairnResource {
         project: String,
         home: ThreadHome,
         segment: String,
+    },
+    /// The buckets a thread owns (tenet 1551).
+    ThreadBuckets {
+        project: String,
+        home: ThreadHome,
+    },
+    /// One bucket of a thread, or a folder or object in it. `bucket` and
+    /// `path` are decoded segments ([`crate::bucket::canonical_segments`]);
+    /// `path` is empty at the bucket root. Whether a non-empty path is an
+    /// object or a prefix is the bucket index's to say at read time.
+    ThreadBucket {
+        project: String,
+        home: ThreadHome,
+        bucket: String,
+        path: Vec<String>,
     },
     Node {
         project: String,
@@ -1849,6 +1865,8 @@ impl CairnResource {
             Self::ThreadServiceLog { .. } => ResourceKind::ThreadServiceLog,
             Self::ThreadQuestions { .. } => ResourceKind::ThreadQuestions,
             Self::ThreadQuestion { .. } => ResourceKind::ThreadQuestion,
+            Self::ThreadBuckets { .. } => ResourceKind::ThreadBuckets,
+            Self::ThreadBucket { .. } => ResourceKind::ThreadBucket,
             Self::Changed { .. } => ResourceKind::Changed,
             Self::IssueExecutions { .. } => ResourceKind::IssueExecutions,
             Self::IssueExecution { .. } => ResourceKind::IssueExecution,

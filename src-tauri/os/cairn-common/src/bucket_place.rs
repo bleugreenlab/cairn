@@ -9,94 +9,18 @@
 //! that key.
 //!
 //! Containment is by decoded path segment: `data` covers `data/x` and not
-//! `database`. Every path reaches a place only through [`canonical_segments`],
-//! which decodes each segment exactly once and refuses anything that could
-//! name a different path after a second decode or a filesystem walk (`..`,
-//! `.`, an empty segment, an embedded `/` or `\`, control bytes), so no
-//! spelling of a path escapes the prefix a grant names.
 
+use cairn_uri::bucket::encoded_path;
 use cairn_uri::percent::{decode_component, encode_component};
+
+pub use cairn_uri::bucket::{
+    canonical_segments, validate_segment, validate_segments, MAX_ENCODED_BYTES, MAX_SEGMENTS,
+};
 
 use crate::authorization::{AuthorityAction, AuthorityMutation, AuthorityPlace, AuthorityScope};
 
-/// The most segments a bucket path may have.
-pub const MAX_SEGMENTS: usize = 64;
-/// The most bytes a bucket path may take once canonically encoded.
-pub const MAX_ENCODED_BYTES: usize = 1024;
-
 const PLACE_PREFIX: &str = "cairn://p/";
 const BUCKETS_SEGMENT: &str = "buckets";
-
-/// A decoded segment that can name exactly one path element.
-fn validate_segment(segment: &str, raw: &str) -> Result<(), String> {
-    if segment.is_empty() {
-        return Err(format!(
-            "bucket path '{raw}' has an empty segment; a path may not contain '//'"
-        ));
-    }
-    if segment == "." || segment == ".." {
-        return Err(format!(
-            "bucket path '{raw}' has a '{segment}' segment; a path names its folders literally"
-        ));
-    }
-    if let Some(bad) = segment
-        .chars()
-        .find(|c| matches!(c, '/' | '\\') || c.is_control())
-    {
-        return Err(format!(
-            "bucket path '{raw}' has a segment containing {bad:?}, which no path segment may hold"
-        ));
-    }
-    Ok(())
-}
-
-/// The canonical, decoded segments of a bucket path, or why it names none.
-///
-/// `raw_path` is the part after the bucket's name, without its leading `/`.
-/// Each segment is percent-decoded exactly once, so `%252e%252e` stays the
-/// literal segment `%2e%2e` and never becomes `..`. One trailing `/` is
-/// dropped; an empty path is the bucket root. Storage keys a bucket object's
-/// path with this same function, so the place authority matches is the path
-/// the index stores.
-pub fn canonical_segments(raw_path: &str) -> Result<Vec<String>, String> {
-    if raw_path.contains(['?', '#']) {
-        return Err(format!(
-            "bucket path '{raw_path}' contains '?' or '#'; encode them as %3F and %23"
-        ));
-    }
-    let trimmed = raw_path.strip_suffix('/').unwrap_or(raw_path);
-    if trimmed.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut segments = Vec::new();
-    for raw in trimmed.split('/') {
-        let segment = decode_component(raw)
-            .map_err(|_| format!("bucket path '{raw_path}' has a malformed percent escape"))?;
-        validate_segment(&segment, raw_path)?;
-        segments.push(segment);
-    }
-    if segments.len() > MAX_SEGMENTS {
-        return Err(format!(
-            "bucket path '{raw_path}' has {} segments; at most {MAX_SEGMENTS} are allowed",
-            segments.len()
-        ));
-    }
-    let encoded = encoded_path(&segments).len();
-    if encoded > MAX_ENCODED_BYTES {
-        return Err(format!(
-            "bucket path '{raw_path}' is {encoded} bytes encoded; at most {MAX_ENCODED_BYTES} are allowed"
-        ));
-    }
-    Ok(segments)
-}
-
-fn encoded_path(segments: &[String]) -> String {
-    segments
-        .iter()
-        .map(|segment| encode_component(segment))
-        .collect::<Vec<_>>()
-        .join("/")
-}
 
 /// One bucket, or one folder or object in it, keyed by ids.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -133,13 +57,7 @@ impl BucketPlace {
         ] {
             validate_segment(id, id).map_err(|error| format!("invalid {what} id: {error}"))?;
         }
-        let joined = place.path.join("/");
-        for segment in &place.path {
-            validate_segment(segment, &joined)?;
-        }
-        if place.path.len() > MAX_SEGMENTS || encoded_path(&place.path).len() > MAX_ENCODED_BYTES {
-            return Err(format!("bucket path '{joined}' is too long"));
-        }
+        validate_segments(&place.path)?;
         Ok(place)
     }
 
@@ -220,66 +138,6 @@ impl BucketPlace {
     }
 }
 
-/// The user-facing bucket address, parsed into the names it uses. Resolving
-/// the names to ids, and so to a [`BucketPlace`], is the bucket store's.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BucketAddress {
-    pub project_key: String,
-    pub thread: String,
-    /// The child thread, for `cairn://p/<key>/<thread>/<child>/buckets/…`.
-    pub child: Option<String>,
-    pub bucket: String,
-    /// Canonical decoded segments; empty for the bucket root.
-    pub path: Vec<String>,
-}
-
-impl BucketAddress {
-    /// Parse `cairn://p/<key>/<thread>[/<child>]/buckets/<name>[/<path>]`.
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        let refuse = |why: &str| format!("'{raw}' is not a bucket address: {why}");
-        let rest = raw
-            .strip_prefix(PLACE_PREFIX)
-            .ok_or_else(|| refuse("it must start with cairn://p/"))?;
-        if rest.contains(['?', '#']) {
-            return Err(refuse("a bucket address takes no query or fragment"));
-        }
-        let parts: Vec<&str> = rest.splitn(6, '/').collect();
-        let (project_key, thread, child, after) = match parts.as_slice() {
-            [key, thread, buckets, after @ ..] if *buckets == BUCKETS_SEGMENT => {
-                (*key, *thread, None, after.join("/"))
-            }
-            [key, thread, child, buckets, after @ ..] if *buckets == BUCKETS_SEGMENT => {
-                (*key, *thread, Some(*child), after.join("/"))
-            }
-            _ => {
-                return Err(refuse(
-                    "expected cairn://p/<project>/<thread>[/<child>]/buckets/<name>[/<path>]",
-                ))
-            }
-        };
-        if project_key.is_empty() {
-            return Err(refuse("it names no project"));
-        }
-        cairn_uri::thread_name::validate_thread_name(thread).map_err(|e| refuse(&e))?;
-        if let Some(child) = child {
-            cairn_uri::thread_name::validate_child_thread_name(child).map_err(|e| refuse(&e))?;
-        }
-        let (bucket, path) = match after.split_once('/') {
-            Some((bucket, path)) => (bucket, path),
-            None => (after.as_str(), ""),
-        };
-        let bucket = decode_component(bucket).map_err(|_| refuse("malformed bucket name"))?;
-        validate_segment(&bucket, raw).map_err(|_| refuse("it names no bucket"))?;
-        Ok(Self {
-            project_key: project_key.to_string(),
-            thread: thread.to_string(),
-            child: child.map(str::to_string),
-            bucket,
-            path: canonical_segments(path)?,
-        })
-    }
-}
-
 /// One act at a bucket place.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BucketAct {
@@ -348,6 +206,14 @@ impl BucketMode {
         }
     }
 
+    pub fn short(self) -> &'static str {
+        match self {
+            BucketMode::ReadOnly => "ro",
+            BucketMode::ReadWrite => "rw",
+            BucketMode::Append => "append",
+        }
+    }
+
     pub fn parse(raw: &str) -> Result<Self, String> {
         match raw {
             "ro" | "read" | "read_only" => Ok(BucketMode::ReadOnly),
@@ -395,6 +261,14 @@ pub struct BucketAccessSet {
 }
 
 impl BucketAccessSet {
+    pub fn from_acts(acts: &[BucketAct]) -> Self {
+        let mut set = Self::default();
+        for act in acts {
+            set.allow(*act);
+        }
+        set
+    }
+
     pub fn allow(&mut self, act: BucketAct) {
         match act {
             BucketAct::Read => self.read = true,
@@ -463,35 +337,6 @@ mod tests {
     }
 
     #[test]
-    fn traversal_and_ambiguous_spellings_are_refused() {
-        for raw in [
-            "..", "a/..", ".", "a/./b", "a//b", "%2e%2e", "%2E", "a%2Fb", "a%5Cb", "a\\b", "%4",
-            "a%4", "%zz", "a%00b", "a\u{0}b", "a\nb", "a?b", "a#b", "/a",
-        ] {
-            assert!(canonical_segments(raw).is_err(), "{raw:?} must be refused");
-        }
-    }
-
-    #[test]
-    fn segments_decode_exactly_once() {
-        assert_eq!(canonical_segments("%61/b").unwrap(), vec!["a", "b"]);
-        assert_eq!(canonical_segments("%252e%252e").unwrap(), vec!["%2e%2e"]);
-        assert_eq!(canonical_segments("a/b/").unwrap(), vec!["a", "b"]);
-        assert!(canonical_segments("").unwrap().is_empty());
-        assert!(canonical_segments("/").unwrap().is_empty());
-        assert_eq!(canonical_segments("caf%C3%A9").unwrap(), vec!["café"]);
-    }
-
-    #[test]
-    fn length_bounds_hold() {
-        let many = vec!["a"; MAX_SEGMENTS + 1].join("/");
-        assert!(canonical_segments(&many).is_err());
-        let long = "a".repeat(MAX_ENCODED_BYTES + 1);
-        assert!(canonical_segments(&long).is_err());
-        assert!(canonical_segments(&vec!["a"; MAX_SEGMENTS].join("/")).is_ok());
-    }
-
-    #[test]
     fn the_canonical_key_round_trips_and_nothing_else_parses() {
         let deep = place(&["data", "a b", "café", "%2e"]);
         let uri = deep.to_canonical_uri();
@@ -521,34 +366,21 @@ mod tests {
     }
 
     #[test]
+    fn the_authority_key_never_resolves_as_an_address() {
+        for path in [&[][..], &["data"][..], &["data", "run-7", "a.json"][..]] {
+            let key = place(path).to_canonical_uri();
+            let resolved = cairn_uri::parse_uri(&key).map(cairn_uri::delegate_thread_descendant);
+            assert!(!matches!(resolved, Some(Ok(_))), "{key}: {resolved:?}");
+        }
+    }
+
+    #[test]
     fn ancestors_run_from_the_place_to_the_root() {
         let ancestors = place(&["a", "b"]).ancestors();
         assert_eq!(
             ancestors,
             vec![place(&["a", "b"]), place(&["a"]), place(&[])]
         );
-    }
-
-    #[test]
-    fn the_user_address_parses_names_and_a_canonical_path() {
-        let address =
-            BucketAddress::parse("cairn://p/cairn/storage/buckets/runs/exp%201/a/").unwrap();
-        assert_eq!(address.thread, "storage");
-        assert_eq!(address.child, None);
-        assert_eq!(address.bucket, "runs");
-        assert_eq!(address.path, vec!["exp 1", "a"]);
-        let child = BucketAddress::parse("cairn://p/cairn/storage/latency/buckets/runs").unwrap();
-        assert_eq!(child.child.as_deref(), Some("latency"));
-        assert!(child.path.is_empty());
-        for bad in [
-            "cairn://p/cairn/storage/buckets",
-            "cairn://p/cairn/storage/buckets/runs/../x",
-            "cairn://p/cairn/storage/buckets/runs?x=1",
-            "cairn://p/cairn/storage/chat/buckets/runs",
-            "cairn://p/cairn/storage/a/b/buckets/runs",
-        ] {
-            assert!(BucketAddress::parse(bad).is_err(), "{bad}");
-        }
     }
 
     #[test]

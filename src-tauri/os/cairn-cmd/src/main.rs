@@ -11,6 +11,7 @@ use rmcp::ServiceExt;
 use cairn_uri::parse_uri as parse_cairn_uri;
 
 mod auth;
+mod bucket;
 mod cli;
 mod executor;
 mod http_sink;
@@ -356,6 +357,11 @@ enum Command {
         #[command(subcommand)]
         command: storage::StorageCommand,
     },
+    /// List, fetch and upload a thread's bucket objects, verified.
+    Bucket {
+        #[command(subcommand)]
+        command: bucket::BucketCommand,
+    },
     /// Apply ordered file/resource mutations (JSON via --json or stdin).
     #[command(alias = "change", after_help = cli::WRITE_PAYLOAD_HELP)]
     Write {
@@ -444,6 +450,7 @@ async fn async_main() -> Result<()> {
             | Some(Command::Executor { .. })
             | Some(Command::Auth { .. })
             | Some(Command::Storage { .. })
+            | Some(Command::Bucket { .. })
             | None
     );
     let _log_guard = cairn_common::logging::init(cairn_common::logging::LogConfig {
@@ -500,6 +507,9 @@ async fn async_main() -> Result<()> {
         }
         Some(Command::Storage { command }) => {
             std::process::exit(storage::run(command.clone()).await);
+        }
+        Some(Command::Bucket { command }) => {
+            std::process::exit(bucket::run(command.clone()).await);
         }
         Some(Command::Write { json, commit_msg }) => {
             std::process::exit(run_cli_change(json.clone(), commit_msg.clone()).await);

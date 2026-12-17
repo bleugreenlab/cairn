@@ -184,6 +184,13 @@ impl ResourcePort for ResourcesHost {
             {
                 prepared.push(outcome);
             }
+            if let Some(outcome) = cairn_platform::stack::off_frame(|| {
+                crate::mutations::bucket_write_authority(orch, request, item)
+            })
+            .await
+            {
+                prepared.push(outcome);
+            }
             // Selecting a machine service runs a standing process outside every
             // fence, so an agent's `machineServices` patch that widens what runs
             // on a machine asks the operator with a card for exactly that act.

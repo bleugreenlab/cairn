@@ -22,14 +22,13 @@ impl BucketService<'_> {
         &self,
         actor: &BucketActor,
         bucket_id: &str,
-        path: &str,
+        path: &BucketPath,
     ) -> Result<String, BucketError> {
-        let path = BucketPath::parse(path).map_err(BucketError::Invalid)?;
         let bucket = load_live_bucket(self.db(), bucket_id).await?;
         let attempt = uuid::Uuid::new_v4().to_string();
         let scope = GrantScope {
             bucket_id: bucket.id.clone(),
-            bucket_uri: bucket.uri(),
+            bucket_uri: bucket.address(),
             path: Some(path.as_str().to_string()),
             method: "DELETE",
             sha256: None,
@@ -40,7 +39,7 @@ impl BucketService<'_> {
             actor,
             Ask {
                 bucket: &bucket,
-                path: Some(path.as_str()),
+                path: &path.segments(),
                 action: AuthorityAction::Write,
                 mutation: Some(AuthorityMutation::Delete),
                 grant_id: &attempt,
@@ -61,7 +60,7 @@ impl BucketService<'_> {
         let (bucket_id, path_text, path_uri) = (
             bucket.id.clone(),
             path.as_str().to_string(),
-            bucket.path_uri(path.as_str()),
+            bucket.path_address(path),
         );
         let tombstone = self
             .db()
@@ -131,7 +130,7 @@ impl BucketService<'_> {
         let attempt = uuid::Uuid::new_v4().to_string();
         let scope = GrantScope {
             bucket_id: bucket.id.clone(),
-            bucket_uri: bucket.uri(),
+            bucket_uri: bucket.address(),
             path: None,
             method: "DELETE",
             sha256: None,
@@ -142,7 +141,7 @@ impl BucketService<'_> {
             actor,
             Ask {
                 bucket: &bucket,
-                path: None,
+                path: &[],
                 action: AuthorityAction::Write,
                 mutation: Some(AuthorityMutation::Delete),
                 grant_id: &attempt,
@@ -167,7 +166,7 @@ impl BucketService<'_> {
         if changed == 0 {
             return Err(BucketError::NotFound(format!(
                 "bucket {} was already deleted",
-                bucket.uri()
+                bucket.address()
             )));
         }
         Ok(())

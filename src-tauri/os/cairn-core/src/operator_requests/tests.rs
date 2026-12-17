@@ -8032,7 +8032,7 @@ mod secret_slot_supply {
             .begin_upload(
                 &actor,
                 "bucket",
-                "a.bin",
+                &cairn_common::buckets::BucketPath::parse("a.bin").unwrap(),
                 AuthorityMutation::Create,
                 &"ab".repeat(32),
                 12,

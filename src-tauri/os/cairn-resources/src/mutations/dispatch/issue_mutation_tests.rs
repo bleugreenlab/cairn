@@ -3469,6 +3469,8 @@ fn sample_resource(kind: cairn_uri::ResourceKind, mode: ChangeMode) -> CairnReso
         K::ThreadService => "cairn://p/cairn/harness/services/tutor",
         K::ThreadQuestions => "cairn://p/cairn/harness/questions",
         K::ThreadQuestion => "cairn://p/cairn/harness/questions/q-1",
+        K::ThreadBuckets => "cairn://p/cairn/harness/buckets",
+        K::ThreadBucket => "cairn://p/cairn/harness/buckets/data/runs/a.json",
         other => {
             panic!("sample_resource: {other:?} carries a mutation but has no sample URI; add one")
         }

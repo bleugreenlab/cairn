@@ -39,6 +39,259 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
+pub async fn honored(
+    grants_db: &LocalDb,
+    grant: &AuthorityGrant,
+    request: &AuthorityRequest,
+    context: &AuthorityContext,
+    at: i64,
+) -> Result<bool, String> {
+    if !(matches!(grant.lifetime, AuthorityLifetime::Standing)
+        && grant.principal.actor.is_none()
+        && grant.matches(request, context, at))
+    {
+        return Ok(false);
+    }
+    store::sources_live(grants_db, grant, at)
+        .await
+        .map_err(|error| format!("could not read authority grants: {error}"))
+}
+
+fn holder_context(facts: &HolderFacts) -> AuthorityContext {
+    AuthorityContext {
+        audience: Some(AuthorityAudience::workspace(WORKSPACE_ID)),
+        run_id: Some(facts.run_id.clone()),
+        ..Default::default()
+    }
+}
+
+pub async fn reads_inside(
+    grants_db: &LocalDb,
+    facts: &HolderFacts,
+    root: &BucketPlace,
+) -> Result<bool, String> {
+    let mut keys = vec![
+        GrantHolder::Project {
+            project_id: facts.project_id.clone(),
+        }
+        .key(),
+        GrantHolder::Run {
+            project_id: facts.project_id.clone(),
+            run_id: facts.run_id.clone(),
+        }
+        .key(),
+    ];
+    if let Some(thread_id) = &facts.thread_id {
+        keys.push(
+            GrantHolder::Thread {
+                project_id: facts.project_id.clone(),
+                thread_id: thread_id.clone(),
+            }
+            .key(),
+        );
+    }
+    if let Some(issue) = &facts.issue {
+        keys.push(issue_holder_key(&facts.project_id, &issue.issue_id));
+    }
+    let context = holder_context(facts);
+    let at = now();
+    for key in keys {
+        let rows = store::live_grants(grants_db, GrantSelector::HolderKey(key))
+            .await
+            .map_err(|error| format!("could not read authority grants: {error}"))?;
+        for row in rows {
+            let Some(place) = row.grant.scope.bucket_place() else {
+                continue;
+            };
+            if !root.contains(&place) {
+                continue;
+            }
+            let request =
+                AuthorityRequest::bucket(&place, BucketAct::Read, facts.clone(), String::new())?;
+            if honored(grants_db, &row.grant, &request, &context, at).await? {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Attachment {
+    pub address: String,
+    pub mode: String,
+    pub meaning: String,
+    pub granted_by: String,
+}
+
+pub async fn attached_buckets(
+    run_db: &LocalDb,
+    grants_db: &LocalDb,
+    project_id: &str,
+    issue_id: &str,
+) -> Result<Vec<Attachment>, String> {
+    let rows = store::live_grants(
+        grants_db,
+        GrantSelector::HolderKey(issue_holder_key(project_id, issue_id)),
+    )
+    .await
+    .map_err(|error| error.to_string())?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
+    let issue = {
+        let issue_id = issue_id.to_string();
+        run_db
+            .read(move |conn| {
+                let issue_id = issue_id.clone();
+                Box::pin(async move { issue_facts_conn(conn, &issue_id).await })
+            })
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    let facts = HolderFacts {
+        project_id: project_id.to_string(),
+        run_id: String::new(),
+        thread_id: None,
+        issue: Some(issue),
+    };
+    let context = holder_context(&facts);
+    let at = now();
+    let mut places: Vec<(BucketPlace, BucketAccessSet, String)> = Vec::new();
+    for row in rows {
+        let Some(place) = row.grant.scope.bucket_place() else {
+            continue;
+        };
+        let narrowed_to_create = row.grant.constraints.constraints.iter().any(|constraint| {
+            matches!(
+                constraint,
+                AuthorityConstraint::MutationModes { modes }
+                    if modes == &[cairn_common::authorization::AuthorityMutation::Create]
+            )
+        });
+        let acts: &[BucketAct] = match row.grant.scope.action {
+            cairn_common::authorization::AuthorityAction::Read => &[BucketAct::Read],
+            _ if narrowed_to_create => &[BucketAct::Create],
+            _ => &[BucketAct::Create, BucketAct::Update, BucketAct::Delete],
+        };
+        let probe = AuthorityRequest::bucket(&place, acts[0], facts.clone(), String::new())?;
+        if !honored(grants_db, &row.grant, &probe, &context, at).await? {
+            continue;
+        }
+        let granted_by = match &row.issuer_thread_id {
+            Some(thread_id) => thread_address(run_db, thread_id).await,
+            None => "operator".to_string(),
+        };
+        let key = place.to_canonical_uri();
+        let entry = match places
+            .iter_mut()
+            .position(|(held, _, _)| held.to_canonical_uri() == key)
+        {
+            Some(index) => &mut places[index],
+            None => {
+                places.push((place, BucketAccessSet::default(), granted_by));
+                places.last_mut().expect("just pushed")
+            }
+        };
+        for act in acts {
+            entry.1.allow(*act);
+        }
+    }
+    let mut attachments = Vec::new();
+    for (place, acts, granted_by) in places {
+        let (mode, meaning) = if acts.covers(BucketMode::ReadWrite) {
+            ("rw".to_string(), "read and write".to_string())
+        } else if acts == BucketAccessSet::from_acts(&[BucketAct::Read]) {
+            ("ro".to_string(), "read only".to_string())
+        } else if acts == BucketAccessSet::from_acts(&[BucketAct::Create]) {
+            (
+                "append".to_string(),
+                "new paths only; overwriting a path is refused".to_string(),
+            )
+        } else {
+            (acts.describe(), acts.describe())
+        };
+        attachments.push(Attachment {
+            address: place_address(run_db, grants_db, &place).await,
+            mode,
+            meaning,
+            granted_by,
+        });
+    }
+    Ok(attachments)
+}
+
+pub fn render_attached_buckets(attachments: &[Attachment]) -> Option<String> {
+    if attachments.is_empty() {
+        return None;
+    }
+    let mut out = String::from("## Attached buckets\n");
+    for attachment in attachments {
+        out.push_str(&format!(
+            "- `{}`: {} ({}), from {}\n",
+            attachment.address, attachment.mode, attachment.meaning, attachment.granted_by
+        ));
+    }
+    out.push_str(
+        "Read and write them with `read`/`write` on these URIs, or `cairn bucket ls|get|put` in a shell; bytes are fetched on demand, never copied into $TMPDIR.",
+    );
+    Some(out)
+}
+
+async fn thread_address(db: &LocalDb, thread_id: &str) -> String {
+    let id = thread_id.to_string();
+    db.read(move |conn| {
+        let id = id.clone();
+        Box::pin(async move { cairn_db::lineage::home_for_thread_conn(conn, &id).await })
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(|(project, home)| cairn_uri::build_thread_uri(&project, &home))
+    .unwrap_or_else(|| format!("thread {thread_id}"))
+}
+
+async fn place_address(run_db: &LocalDb, grants_db: &LocalDb, place: &BucketPlace) -> String {
+    let bucket_id = place.bucket_id.clone();
+    let name = grants_db
+        .read(move |conn| {
+            let bucket_id = bucket_id.clone();
+            Box::pin(async move {
+                let mut rows = conn
+                    .query(
+                        "SELECT name FROM buckets WHERE id = ?1",
+                        params![bucket_id.as_str()],
+                    )
+                    .await?;
+                match rows.next().await? {
+                    Some(row) => row.opt_text(0),
+                    None => Ok(None),
+                }
+            })
+        })
+        .await
+        .ok()
+        .flatten();
+    let thread_id = place.thread_id.clone();
+    let home = run_db
+        .read(move |conn| {
+            let thread_id = thread_id.clone();
+            Box::pin(async move { cairn_db::lineage::home_for_thread_conn(conn, &thread_id).await })
+        })
+        .await
+        .ok()
+        .flatten();
+    match (name, home) {
+        (Some(name), Some((project, home))) => {
+            cairn_uri::build_thread_bucket_uri(&project, &home, &name, &place.path)
+        }
+        _ => format!(
+            "a bucket that no longer has an address (bucket {})",
+            place.bucket_id
+        ),
+    }
+}
+
 /// What `facts` may do at `place`: everything for the owning thread, and
 /// otherwise each act a live standing grant covers. Also the ids of the
 /// grants that formed it, so a delegation from it ends when they do.
@@ -47,11 +300,7 @@ pub async fn effective_access(
     facts: &HolderFacts,
     place: &BucketPlace,
 ) -> Result<(BucketAccessSet, Vec<String>), String> {
-    let context = AuthorityContext {
-        audience: Some(AuthorityAudience::workspace(WORKSPACE_ID)),
-        run_id: Some(facts.run_id.clone()),
-        ..Default::default()
-    };
+    let context = holder_context(facts);
     let at = now();
     let mut access = BucketAccessSet::default();
     let mut sources = Vec::new();
@@ -69,16 +318,7 @@ pub async fn effective_access(
         .await
         .map_err(|error| format!("could not read authority grants: {error}"))?;
         for grant in candidates {
-            if !(matches!(grant.lifetime, AuthorityLifetime::Standing)
-                && grant.principal.actor.is_none()
-                && grant.matches(&request, &context, at))
-            {
-                continue;
-            }
-            if !store::sources_live(grants_db, &grant, at)
-                .await
-                .map_err(|error| format!("could not read authority grants: {error}"))?
-            {
+            if !honored(grants_db, &grant, &request, &context, at).await? {
                 continue;
             }
             access.allow(act);
@@ -103,83 +343,46 @@ async fn facts_for(run_db: &LocalDb, run_id: &str) -> Result<HolderFacts, String
         .ok_or_else(|| "Refused: the calling run belongs to no project.".to_string())
 }
 
-/// Grant `mode` at `place` to the runs of `issue_id`, from the thread
-/// `granter` acts for.
-///
-/// The thread is the authenticated run's own, never one the payload names.
-/// Refused when the run acts for no thread, the thread is closed, the issue
-/// is resolved or another project's, the issue's nearest thread ancestor is
-/// not this thread, or `mode` exceeds what the thread itself holds there.
-/// Delegating again replaces the thread's earlier delegation to that issue
-/// at that place, in one transaction.
-pub async fn delegate(
+const NO_THREAD: &str =
+    "Refused: delegating a bucket is a thread's act, and this run acts for no thread. \
+     An issue's runs use a grant they hold but cannot hand it on.";
+const OTHER_PROJECT: &str = "Refused: a bucket is delegated only within its own project; cross-project access waits on cairn/9186.";
+const CLOSED_THREAD: &str = "Refused: a closed thread delegates nothing; reopen it first.";
+const NOT_A_CHILD: &str = "Refused: a thread delegates only to its own child issues (an issue whose nearest thread ancestor is this thread). \
+     Access for any other holder is the operator's to grant.";
+
+async fn granting_thread(
     run_db: &LocalDb,
-    grants_db: &LocalDb,
     granter: &AuthenticatedAgent,
-    place: &BucketPlace,
-    issue_id: &str,
-    mode: BucketMode,
-) -> Result<Vec<AuthorityGrant>, String> {
+) -> Result<(HolderFacts, String), String> {
     let facts = facts_for(run_db, &granter.run_id).await?;
-    let thread_id = facts.thread_id.clone().ok_or(
-        "Refused: delegating a bucket is a thread's act, and this run acts for no thread. \
-         An issue's runs use a grant they hold but cannot hand it on.",
-    )?;
-    if facts.project_id != place.project_id {
-        return Err(
-            "Refused: a bucket is delegated only within its own project; cross-project access waits on cairn/9186."
-                .into(),
-        );
-    }
-    let (thread_active, issue_project, issue) = {
-        let (thread_id, issue_id) = (thread_id.clone(), issue_id.to_string());
+    let thread_id = facts.thread_id.clone().ok_or(NO_THREAD)?;
+    let active = {
+        let thread_id = thread_id.clone();
         run_db
             .read(move |conn| {
-                let (thread_id, issue_id) = (thread_id.clone(), issue_id.clone());
-                Box::pin(async move {
-                    let active = thread_is_active_conn(conn, &thread_id).await?;
-                    let mut rows = conn
-                        .query(
-                            "SELECT project_id FROM issues WHERE id = ?1",
-                            params![issue_id.as_str()],
-                        )
-                        .await?;
-                    let project = match rows.next().await? {
-                        Some(row) => row.opt_text(0)?,
-                        None => None,
-                    };
-                    drop(rows);
-                    let issue = match project {
-                        Some(_) => Some(issue_facts_conn(conn, &issue_id).await?),
-                        None => None,
-                    };
-                    Ok((active, project, issue))
-                })
+                let thread_id = thread_id.clone();
+                Box::pin(async move { thread_is_active_conn(conn, &thread_id).await })
             })
             .await
             .map_err(|error| error.to_string())?
     };
-    if !thread_active {
-        return Err("Refused: a closed thread delegates nothing; reopen it first.".into());
+    if !active {
+        return Err(CLOSED_THREAD.into());
     }
-    let issue = issue.ok_or("Refused: no such issue.")?;
-    if issue_project.as_deref() != Some(place.project_id.as_str()) {
-        return Err(
-            "Refused: the issue is in another project; cross-project access waits on cairn/9186."
-                .into(),
-        );
+    Ok((facts, thread_id))
+}
+
+async fn within_cap(
+    grants_db: &LocalDb,
+    facts: &HolderFacts,
+    place: &BucketPlace,
+    mode: BucketMode,
+) -> Result<Vec<String>, String> {
+    if facts.project_id != place.project_id {
+        return Err(OTHER_PROJECT.into());
     }
-    if issue.resolved {
-        return Err("Refused: the issue is resolved, so nothing can be granted to it.".into());
-    }
-    if issue.parent_thread.as_ref().map(|parent| &parent.thread_id) != Some(&thread_id) {
-        return Err(
-            "Refused: a thread delegates only to its own child issues (an issue whose nearest thread ancestor is this thread). \
-             Access for any other holder is the operator's to grant."
-                .into(),
-        );
-    }
-    let (held, sources) = effective_access(grants_db, &facts, place).await?;
+    let (held, sources) = effective_access(grants_db, facts, place).await?;
     if !held.covers(mode) {
         return Err(format!(
             "Refused: this thread holds {} at this place, so it can hand on no more than that, and {} is wider. \
@@ -188,13 +391,45 @@ pub async fn delegate(
             mode.as_str()
         ));
     }
+    Ok(sources)
+}
 
+pub struct PreparedDelegation {
+    pub delegation: store::Delegation,
+    pub grants: Vec<AuthorityGrant>,
+}
+
+pub async fn prepare_attachment(
+    run_db: &LocalDb,
+    grants_db: &LocalDb,
+    granter: &AuthenticatedAgent,
+    recipient_thread: Option<&str>,
+    place: &BucketPlace,
+    issue_id: &str,
+    mode: BucketMode,
+) -> Result<PreparedDelegation, String> {
+    let (facts, thread_id) = granting_thread(run_db, granter).await?;
+    if recipient_thread != Some(thread_id.as_str()) {
+        return Err(NOT_A_CHILD.into());
+    }
+    let sources = within_cap(grants_db, &facts, place, mode).await?;
+    build_delegation(granter, &thread_id, place, issue_id, mode, sources)
+}
+
+fn build_delegation(
+    granter: &AuthenticatedAgent,
+    thread_id: &str,
+    place: &BucketPlace,
+    issue_id: &str,
+    mode: BucketMode,
+    sources: Vec<String>,
+) -> Result<PreparedDelegation, String> {
     let at = now();
     let (principal, appearance) = granter.appearance(at)?;
     let holder = GrantHolder::Issue {
         project_id: place.project_id.clone(),
         issue_id: issue_id.to_string(),
-        under_thread: Some(thread_id.clone()),
+        under_thread: Some(thread_id.to_string()),
     };
     let audience = AuthorityAudience::workspace(WORKSPACE_ID);
     let grants: Vec<AuthorityGrant> = mode
@@ -230,7 +465,6 @@ pub async fn delegate(
             }
         })
         .collect();
-
     let events = grants
         .iter()
         .map(|grant| NewAuthorizationEvent {
@@ -256,11 +490,10 @@ pub async fn delegate(
             decided_at: at,
         })
         .collect();
-    store::delegate_grants(
-        grants_db,
-        store::Delegation {
+    Ok(PreparedDelegation {
+        delegation: store::Delegation {
             holder_key: issue_holder_key(&place.project_id, issue_id),
-            issuer_thread_id: thread_id.clone(),
+            issuer_thread_id: thread_id.to_string(),
             place: place.place(),
             sources,
             grants: grants.clone(),
@@ -270,13 +503,116 @@ pub async fn delegate(
                 by: Some((principal, appearance)),
             },
         },
+        grants,
+    })
+}
+
+pub async fn delegate(
+    run_db: &LocalDb,
+    grants_db: &LocalDb,
+    granter: &AuthenticatedAgent,
+    place: &BucketPlace,
+    issue_id: &str,
+    mode: BucketMode,
+) -> Result<Vec<AuthorityGrant>, String> {
+    let (facts, thread_id) = granting_thread(run_db, granter).await?;
+    if facts.project_id != place.project_id {
+        return Err(OTHER_PROJECT.into());
+    }
+    let (issue_project, issue) = {
+        let issue_id = issue_id.to_string();
+        run_db
+            .read(move |conn| {
+                let issue_id = issue_id.clone();
+                Box::pin(async move {
+                    let mut rows = conn
+                        .query(
+                            "SELECT project_id FROM issues WHERE id = ?1",
+                            params![issue_id.as_str()],
+                        )
+                        .await?;
+                    let project = match rows.next().await? {
+                        Some(row) => row.opt_text(0)?,
+                        None => None,
+                    };
+                    drop(rows);
+                    let issue = match project {
+                        Some(_) => Some(issue_facts_conn(conn, &issue_id).await?),
+                        None => None,
+                    };
+                    Ok((project, issue))
+                })
+            })
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    let issue = issue.ok_or("Refused: no such issue.")?;
+    if issue_project.as_deref() != Some(place.project_id.as_str()) {
+        return Err(
+            "Refused: the issue is in another project; cross-project access waits on cairn/9186."
+                .into(),
+        );
+    }
+    if issue.resolved {
+        return Err("Refused: the issue is resolved, so nothing can be granted to it.".into());
+    }
+    if issue.parent_thread.as_ref().map(|parent| &parent.thread_id) != Some(&thread_id) {
+        return Err(NOT_A_CHILD.into());
+    }
+    let sources = within_cap(grants_db, &facts, place, mode).await?;
+    let prepared = build_delegation(granter, &thread_id, place, issue_id, mode, sources)?;
+    store::delegate_grants(grants_db, prepared.delegation, now())
+        .await
+        .map_err(|error| {
+            format!(
+                "Refused: the delegation could not be recorded, so nothing was granted: {error}"
+            )
+        })?;
+    Ok(prepared.grants)
+}
+
+pub async fn detach(
+    run_db: &LocalDb,
+    grants_db: &LocalDb,
+    granter: &AuthenticatedAgent,
+    place: &BucketPlace,
+    issue_id: &str,
+) -> Result<Vec<String>, String> {
+    let (_, thread_id) = granting_thread(run_db, granter).await?;
+    let key = place.to_canonical_uri();
+    let ids: Vec<String> = store::live_grants(
+        grants_db,
+        GrantSelector::HolderKey(issue_holder_key(&place.project_id, issue_id)),
+    )
+    .await
+    .map_err(|error| error.to_string())?
+    .into_iter()
+    .filter(|row| {
+        row.issuer_thread_id.as_deref() == Some(thread_id.as_str())
+            && row
+                .grant
+                .scope
+                .bucket_place()
+                .is_some_and(|held| held.to_canonical_uri() == key)
+    })
+    .map(|row| row.grant.id)
+    .collect();
+    if ids.is_empty() {
+        return Ok(ids);
+    }
+    let at = now();
+    let by = granter.appearance(at)?;
+    store::end_grants(
+        grants_db,
+        GrantSelector::Ids(ids),
+        GrantEnding {
+            reason: GrantEndReason::Revoked,
+            by: Some(by),
+        },
         at,
     )
     .await
-    .map_err(|error| {
-        format!("Refused: the delegation could not be recorded, so nothing was granted: {error}")
-    })?;
-    Ok(grants)
+    .map_err(|error| error.to_string())
 }
 
 /// Revoke a grant this thread delegated, attributed to `revoker`. Only a run

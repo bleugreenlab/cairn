@@ -11,10 +11,6 @@ use serde::{Deserialize, Serialize};
 pub const MAX_BUCKET_BYTES: u64 = 1 << 40;
 /// The longest superseded-blob retention a bucket may ask for.
 pub const MAX_RETENTION_DAYS: u32 = 3650;
-/// The longest a canonical path may be, in bytes.
-pub const MAX_PATH_BYTES: usize = 1024;
-/// The longest one path segment may be, in bytes.
-pub const MAX_SEGMENT_BYTES: usize = 255;
 /// The longest a lineage note may be, in bytes.
 pub const MAX_LINEAGE_BYTES: usize = 2048;
 
@@ -60,68 +56,42 @@ impl From<BucketName> for String {
     }
 }
 
-/// A canonical path inside a bucket: `/`-separated segments with no leading or
-/// trailing slash, no empty, `.` or `..` segment, no percent-escape, backslash
-/// or control character. Parsing never rewrites a path into another spelling;
-/// anything not already canonical is refused, so a path names one binding
-/// chain however it is written.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct BucketPath(String);
 
 impl BucketPath {
-    pub fn parse(path: &str) -> Result<Self, String> {
-        let refuse = |why: &str| Err(format!("`{path}` is not a bucket path: {why}"));
-        if path.is_empty() {
-            return refuse("it is empty");
-        }
-        if path.len() > MAX_PATH_BYTES {
-            return refuse("it is longer than 1024 bytes");
-        }
-        if path.starts_with('/') {
-            return refuse("it starts with '/'; bucket paths are relative to the bucket");
-        }
-        if path.chars().any(char::is_control) {
-            return refuse("it contains a control character");
-        }
-        if path.contains('%') {
-            return refuse("it contains '%'; paths are never percent-escaped");
-        }
-        if path.contains('\\') {
-            return refuse("it contains '\\'; segments are separated by '/'");
-        }
-        for segment in path.split('/') {
-            match segment {
-                "" => return refuse("it has an empty segment"),
-                "." | ".." => return refuse("it has a '.' or '..' segment"),
-                s if s.len() > MAX_SEGMENT_BYTES => {
-                    return refuse("a segment is longer than 255 bytes")
-                }
-                _ => {}
-            }
-        }
-        Ok(Self(path.to_string()))
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        Self::from_segments(cairn_uri::bucket::canonical_segments(raw)?)
     }
 
-    /// A listing prefix: empty, or a canonical path optionally ending in `/`.
-    pub fn parse_prefix(prefix: &str) -> Result<String, String> {
-        if prefix.is_empty() {
-            return Ok(String::new());
+    pub fn from_segments(segments: Vec<String>) -> Result<Self, String> {
+        if segments.is_empty() {
+            return Err(
+                "a bucket path names at least one segment; an empty path is the bucket root".into(),
+            );
         }
-        let trimmed = prefix.strip_suffix('/').unwrap_or(prefix);
-        Self::parse(trimmed)?;
-        Ok(prefix.to_string())
+        cairn_uri::bucket::validate_segments(&segments)?;
+        Ok(Self(segments.join("/")))
+    }
+
+    pub fn from_stored(stored: &str) -> Result<Self, String> {
+        Self::from_segments(stored.split('/').map(str::to_string).collect())
     }
 
     pub fn as_str(&self) -> &str {
         &self.0
+    }
+
+    pub fn segments(&self) -> Vec<String> {
+        self.0.split('/').map(str::to_string).collect()
     }
 }
 
 impl TryFrom<String> for BucketPath {
     type Error = String;
     fn try_from(value: String) -> Result<Self, String> {
-        Self::parse(&value)
+        Self::from_stored(&value)
     }
 }
 
@@ -210,32 +180,63 @@ mod tests {
     }
 
     #[test]
-    fn only_canonical_paths_parse() {
-        for ok in [
-            "a",
-            "a/b.txt",
-            "data/2026/12/x.parquet",
-            "ü/..x",
-            "a/.hidden",
+    fn paths_decode_once_and_store_one_form() {
+        for (raw, stored) in [
+            ("a", "a"),
+            ("a/b.txt", "a/b.txt"),
+            ("data/2026/12/x.parquet", "data/2026/12/x.parquet"),
+            ("ü/..x", "ü/..x"),
+            ("a/.hidden", "a/.hidden"),
+            ("a%25b", "a%b"),
+            ("exp%201/a", "exp 1/a"),
+            ("a/b/", "a/b"),
         ] {
-            assert_eq!(BucketPath::parse(ok).unwrap().as_str(), ok);
+            let path = BucketPath::parse(raw).unwrap();
+            assert_eq!(path.as_str(), stored, "{raw}");
+            assert_eq!(BucketPath::from_stored(stored).unwrap(), path);
         }
         for bad in [
-            "", "/a", "a/", "a//b", "./a", "a/..", "a/../b", "a%2Fb", "a\\b", "a\nb", "a\u{7f}",
+            "", "/", "/a", "a//b", "./a", "a/..", "a/../b", "a%2Fb", "a\\b", "a\nb", "a\u{7f}",
+            "%zz",
         ] {
             assert!(BucketPath::parse(bad).is_err(), "{bad:?}");
         }
-        assert!(BucketPath::parse(&"a".repeat(256)).is_err());
         assert!(BucketPath::parse(&["a"; 600].join("/")).is_err());
         assert!(serde_json::from_str::<BucketPath>("\"../x\"").is_err());
+        let literal: BucketPath = serde_json::from_str("\"a%b\"").unwrap();
+        assert_eq!(literal.segments(), vec!["a%b"]);
     }
 
     #[test]
-    fn prefixes_allow_a_trailing_slash() {
-        assert_eq!(BucketPath::parse_prefix("").unwrap(), "");
-        assert_eq!(BucketPath::parse_prefix("a/b/").unwrap(), "a/b/");
-        assert!(BucketPath::parse_prefix("/").is_err());
-        assert!(BucketPath::parse_prefix("a//").is_err());
+    fn the_index_and_the_place_grammar_agree() {
+        use cairn_uri::bucket::canonical_segments;
+        for raw in [
+            "a",
+            "a/b",
+            "a/b/",
+            "%61",
+            "a%25b",
+            "a%2Fb",
+            "a%5Cb",
+            "%2e%2e",
+            "%252e%252e",
+            "..",
+            ".",
+            "a//b",
+            "/a",
+            "",
+            "/",
+            "a?b",
+            "a#b",
+            "caf%C3%A9",
+            "%zz",
+            "a%00b",
+            "a b",
+        ] {
+            let place = canonical_segments(raw).ok().filter(|s| !s.is_empty());
+            let path = BucketPath::parse(raw).ok().map(|path| path.segments());
+            assert_eq!(place, path, "{raw:?}");
+        }
     }
 
     #[test]

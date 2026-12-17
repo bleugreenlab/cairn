@@ -159,6 +159,7 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ThreadServices
         | K::ThreadMetrics
         | K::ThreadQuestions
+        | K::ThreadBuckets
         | K::IssueExecutions
         | K::IssueMessages
         | K::IssueComments
@@ -303,6 +304,9 @@ pub fn lookup(kind: K) -> Lookup {
         }
         K::ProjectRequest => Lookup::Computed(
             "a request's lifecycle gathered by its correlation id across the project, local and checks stores; each store is probed by its own key",
+        ),
+        K::ThreadBucket => Lookup::Computed(
+            "the thread's live bucket by name (`buckets`, one live name per thread), then the head of the path's binding chain (`bucket_objects`, one head per path), or the live paths beneath it when nothing is bound there",
         ),
         K::DbRow | K::ThreadDbRow => Lookup::Computed(
             "a row of the table the address names, by that table's primary key; db_rows refuses any other column",

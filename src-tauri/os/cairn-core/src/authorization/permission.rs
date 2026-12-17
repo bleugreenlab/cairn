@@ -4629,9 +4629,8 @@ async fn binding_labels(
                 Some(thread_id) => thread_uri(conn, &thread_id).await,
                 None => None,
             };
-            // The bucket index is storage's (cairn/9601). Until it exists, or
-            // when the bucket is gone, no name is read and no durable approval
-            // is offered.
+            // WHY: a bucket that is gone has no name to show, so no lasting approval is
+            // offered for a place the operator could not check.
             let bucket_name = match bucket_id {
                 Some(bucket_id) => match conn
                     .query(

@@ -30,7 +30,11 @@ async-trait = "0.1"
 url = "2"
 base64 = "0.22"
 unicode-width = "0.2"
+sha2 = "0.10"
 crossterm = "0.28"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"

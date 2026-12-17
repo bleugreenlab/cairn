@@ -14,9 +14,10 @@
 //! deleted on commit and on refusal.
 
 use cairn_common::authorization::{AuthorityAction, AuthorityMutation};
+use cairn_common::buckets::BucketPath;
 use sha2::{Digest, Sha256};
 
-use super::authorize::{authorize, Ask};
+use super::authorize::{authorize_commit, Ask};
 use super::events::GrantScope;
 use super::{
     head_conn, int, live_bytes_conn, load_bucket_conn, load_live_bucket, now_ms, opt_text, text,
@@ -40,6 +41,7 @@ pub(crate) struct Lease {
     /// `upload_mode = 'staged'`; otherwise `already_present`.
     pub staged: bool,
     pub state: String,
+    pub authorized_grant_id: Option<String>,
 }
 
 impl Lease {
@@ -78,8 +80,8 @@ pub(crate) async fn insert_lease_conn(
     conn.execute(
         "INSERT INTO bucket_uploads
            (id, bucket_id, path, mutation, sha256, size_bytes, content_type, principal_json,
-            job_id, created_at, expires_at, upload_mode, state)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open')",
+            job_id, created_at, expires_at, upload_mode, state, authorized_grant_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 'open', ?13)",
         vec![
             text(&lease.id),
             text(&lease.bucket_id),
@@ -97,6 +99,7 @@ pub(crate) async fn insert_lease_conn(
             } else {
                 "already_present"
             }),
+            opt_text(lease.authorized_grant_id.as_deref()),
         ],
     )
     .await?;
@@ -108,7 +111,7 @@ pub(crate) async fn load_lease(db: &LocalDb, id: &str) -> Result<Option<Lease>, 
     Ok(db
         .query_opt(
             "SELECT id, bucket_id, path, mutation, sha256, size_bytes, content_type,
-                    principal_json, job_id, expires_at, upload_mode, state
+                    principal_json, job_id, expires_at, upload_mode, state, authorized_grant_id
                FROM bucket_uploads WHERE id = ?1",
             vec![text(&id)],
             |row| {
@@ -129,6 +132,7 @@ pub(crate) async fn load_lease(db: &LocalDb, id: &str) -> Result<Option<Lease>, 
                     expires_at: row.i64(9)?,
                     staged: row.text(10)? == "staged",
                     state: row.text(11)?,
+                    authorized_grant_id: row.opt_text(12)?,
                 })
             },
         )
@@ -197,7 +201,7 @@ pub(crate) fn check_quota(
     if after > i128::from(bucket.max_bytes) {
         return Err(BucketError::OverQuota(format!(
             "bucket {} holds {live_bytes} of its {} bytes; binding {size} bytes here would make it {after}",
-            bucket.uri(),
+            bucket.address(),
             bucket.max_bytes
         )));
     }
@@ -208,11 +212,11 @@ pub(crate) fn check_quota(
 pub(crate) async fn precheck(
     db: &LocalDb,
     bucket: &Bucket,
-    path: &str,
+    path: &BucketPath,
     mutation: AuthorityMutation,
     size: i64,
 ) -> Result<(), BucketError> {
-    let (bucket_id, owned_path) = (bucket.id.clone(), path.to_string());
+    let (bucket_id, owned_path) = (bucket.id.clone(), path.as_str().to_string());
     let (head, live) = db
         .read(move |conn| {
             let (bucket_id, path) = (bucket_id.clone(), owned_path.clone());
@@ -224,11 +228,38 @@ pub(crate) async fn precheck(
             })
         })
         .await?;
-    check_mutation(head.as_ref(), mutation, &bucket.path_uri(path))?;
+    check_mutation(head.as_ref(), mutation, &bucket.path_address(path))?;
     check_quota(bucket, live, head.as_ref(), size)
 }
 
 impl BucketService<'_> {
+    pub async fn commit_at(
+        &self,
+        actor: &BucketActor,
+        upload_id: &str,
+        bucket_id: &str,
+        path: &BucketPath,
+    ) -> Result<Committed, BucketError> {
+        let lease = load_lease(self.db(), upload_id)
+            .await?
+            .ok_or_else(|| BucketError::NotFound("no upload lease has that id".into()))?;
+        if lease.bucket_id != bucket_id || lease.path != path.as_str() {
+            let leased = super::load_bucket(self.db(), &lease.bucket_id)
+                .await
+                .ok()
+                .and_then(|bucket| {
+                    BucketPath::from_stored(&lease.path)
+                        .ok()
+                        .map(|leased| bucket.path_address(&leased))
+                })
+                .unwrap_or_else(|| "another address".into());
+            return Err(BucketError::Invalid(format!(
+                "upload lease {upload_id} is for {leased}; commit it at that address"
+            )));
+        }
+        self.commit(actor, upload_id).await
+    }
+
     /// Verify and bind the bytes upload lease `upload_id` declared.
     pub async fn commit(
         &self,
@@ -239,7 +270,8 @@ impl BucketService<'_> {
             .await?
             .ok_or_else(|| BucketError::NotFound("no upload lease has that id".into()))?;
         let bucket = super::load_bucket(self.db(), &lease.bucket_id).await?;
-        let scope = lease.scope(bucket.uri());
+        let scope = lease.scope(bucket.address());
+        let path = BucketPath::from_stored(&lease.path).map_err(BucketError::Invalid)?;
         // A refusal of someone else's lease is journaled, and the lease is
         // left as it was: only its holder ends it.
         if let Err(error) = check_holder(actor, &lease) {
@@ -275,28 +307,42 @@ impl BucketService<'_> {
             Ok(bucket) => bucket,
             Err(error) => return Err(self.fail(actor, &lease, &scope, error).await),
         };
-        authorize(
+        // WHY: holder facts are read again here, so an issue that resolved or moved, or
+        // a thread that closed, since the lease was minted binds nothing.
+        let authorized = authorize_commit(
             self.orch,
             actor,
             Ask {
                 bucket: &bucket,
-                path: Some(&lease.path),
+                path: &path.segments(),
                 action: AuthorityAction::Write,
                 mutation: Some(lease.mutation),
                 grant_id: &lease.id,
                 scope: &scope,
             },
+            lease.authorized_grant_id.as_deref(),
         )
-        .await?;
+        .await;
+        match authorized {
+            Ok(()) => {}
+            Err(BucketError::ApprovalRequired(reason)) => {
+                let error = BucketError::Refused(format!(
+                    "upload lease {upload_id} no longer covers this write, so nothing was bound: {reason}"
+                ));
+                return Err(self.fail(actor, &lease, &scope, error).await);
+            }
+            Err(error @ (BucketError::Unavailable(_) | BucketError::Retry(_))) => {
+                return Err(error)
+            }
+            Err(error) => {
+                mark_refused(self.db(), &lease.id).await;
+                self.delete_staging(&lease).await;
+                return Err(error);
+            }
+        }
         // Bytes that could not be bound are not promoted.
-        if let Err(error) = precheck(
-            self.db(),
-            &bucket,
-            &lease.path,
-            lease.mutation,
-            lease.size_bytes,
-        )
-        .await
+        if let Err(error) =
+            precheck(self.db(), &bucket, &path, lease.mutation, lease.size_bytes).await
         {
             return Err(self.fail(actor, &lease, &scope, error).await);
         }
@@ -516,13 +562,17 @@ impl BucketService<'_> {
                     if current.as_ref().is_none_or(|current| current.deleted_at.is_some()) {
                         return Ok(Err(BucketError::NotFound(format!(
                             "bucket {} was deleted",
-                            bucket.uri()
+                            bucket.address()
                         ))));
                     }
                     let head = head_conn(conn, &bucket.id, &lease.path).await?;
                     let live = live_bytes_conn(conn, &bucket.id).await?;
+                    let path_address = match BucketPath::from_stored(&lease.path) {
+                        Ok(path) => bucket.path_address(&path),
+                        Err(_) => lease.path.clone(),
+                    };
                     if let Err(error) =
-                        check_mutation(head.as_ref(), lease.mutation, &bucket.path_uri(&lease.path))
+                        check_mutation(head.as_ref(), lease.mutation, &path_address)
                             .and_then(|()| {
                                 check_quota(&bucket, live, head.as_ref(), lease.size_bytes)
                             })

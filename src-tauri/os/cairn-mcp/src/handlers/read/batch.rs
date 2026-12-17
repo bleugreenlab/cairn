@@ -1839,23 +1839,17 @@ mod tests {
         assert_eq!(envelope.affordances[0], affordance);
         assert_eq!(envelope.affordances[1], affordance);
     }
-    /// Content outranks affordances. Under agy's 10 KB delivery budget, a batch
-    /// whose full blocks would cut a target carries the blocks as their help
-    /// pointers and the target whole. The control composes the same batch
-    /// without the shedding and cuts the target.
     #[test]
     fn affordances_go_out_as_pointers_before_content_is_cut() {
-        let budget = view::ReadBudget::Context {
-            byte_ceiling: cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES,
-        };
         let meter = &cairn_core::token_meters::O200K_TOKEN_METER;
+        let lines = 220;
         let mut segments: Vec<ReadSegment> = [
             ("cairn://p/X/1", cairn_uri::ResourceKind::Issue),
             ("cairn://p/X/topic", cairn_uri::ResourceKind::Thread),
         ]
         .into_iter()
         .map(|(uri, kind)| {
-            let mut segment = file_segment(uri, 220);
+            let mut segment = file_segment(uri, lines);
             segment.meta.kind = SegmentKind::Resource;
             segment.affordance = Some(full_affordance(kind, uri));
             segment
@@ -1866,11 +1860,11 @@ mod tests {
             .map(|segment| segment.affordance.as_ref().unwrap().block.len())
             .sum();
         let content: usize = segments.iter().map(|segment| segment.body.len()).sum();
-        assert!(
-            content < cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES
-                && content + blocks > cairn_common::delivery::AGY_TOOL_RESULT_DELIVERY_BYTES,
-            "the content fits alone but not beside the full blocks: {content} + {blocks}"
-        );
+        // WHY: sized from the blocks, not a client ceiling, so a contract that grows a
+        // key keeps the batch in the case under test.
+        let budget = view::ReadBudget::Context {
+            byte_ceiling: content + blocks / 2,
+        };
 
         let control = view::assemble(segments.clone(), budget, meter);
         assert!(
@@ -1886,7 +1880,11 @@ mod tests {
         for segment in &envelope.segments {
             assert!(!segment.truncated, "{}", envelope.text);
         }
-        assert!(envelope.text.contains("line 220"), "{}", envelope.text);
+        assert!(
+            envelope.text.contains(&format!("line {lines}")),
+            "{}",
+            envelope.text
+        );
         assert!(!envelope.text.contains("## Issue"), "{}", envelope.text);
         for slug in ["issue", "thread"] {
             assert!(

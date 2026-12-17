@@ -481,6 +481,22 @@ impl CairnResource {
             | Self::ThreadServiceLog { project, home, .. }
             | Self::ThreadChildren { project, home }
             | Self::ThreadQueue { project, home } => thread(project, home, &self.to_uri()),
+            Self::ThreadBuckets { project, home } => {
+                format!("{}/{} / buckets", key(project), home.path())
+            }
+            Self::ThreadBucket {
+                project,
+                home,
+                bucket,
+                path,
+            } => {
+                let mut label = format!("{}/{} / bucket {bucket}", key(project), home.path());
+                for segment in path {
+                    label.push('/');
+                    label.push_str(segment);
+                }
+                label
+            }
 
             Self::Node {
                 project,

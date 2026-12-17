@@ -10,6 +10,7 @@
 
 use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
 
+use crate::authorization::{self, AuthorityActor};
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::run_context::{self, AuthenticatedAgent};
@@ -33,6 +34,7 @@ pub struct BucketActor {
     principal: PrincipalRef,
     appearance: AppearanceSnapshot,
     run: Option<RunAttribution>,
+    authority: Option<AuthorityActor>,
     operator: bool,
 }
 
@@ -55,13 +57,19 @@ impl BucketActor {
         let agent = run_context::authenticated_agent(&orch.db, request)
             .await
             .map_err(BucketError::Refused)?;
-        Self::from_agent(orch, &agent).await
+        let authority = authorization::resolve_actor(orch, request)
+            .await
+            .ok_or_else(|| {
+                BucketError::Refused("the calling run's authority could not be resolved".into())
+            })?;
+        Self::from_agent(orch, &agent, authority).await
     }
 
     /// The actor for an authenticated agent run.
-    pub async fn from_agent(
+    async fn from_agent(
         orch: &Orchestrator,
         agent: &AuthenticatedAgent,
+        authority: AuthorityActor,
     ) -> Result<Self, BucketError> {
         let (principal, appearance) = agent.appearance(now_ms()).map_err(BucketError::Refused)?;
         let db = cairn_core_base::routing::routing_db_for_id(&orch.db, &agent.run_id)
@@ -100,6 +108,7 @@ impl BucketActor {
                 issue_uri,
                 acting_thread_id: owning.filter(|_| !service).map(|owning| owning.thread_id),
             }),
+            authority: Some(authority),
             operator: false,
         })
     }
@@ -119,8 +128,13 @@ impl BucketActor {
             principal: origin.author,
             appearance: origin.appearance,
             run: None,
+            authority: None,
             operator: true,
         })
+    }
+
+    pub(crate) fn authority(&self) -> Option<&AuthorityActor> {
+        self.authority.as_ref()
     }
 
     pub fn principal(&self) -> &PrincipalRef {
@@ -139,7 +153,7 @@ impl BucketActor {
         self.run.as_ref().map(|run| run.job_id.as_str())
     }
 
-    pub(crate) fn acting_thread_id(&self) -> Option<&str> {
+    pub fn acting_thread_id(&self) -> Option<&str> {
         self.run.as_ref()?.acting_thread_id.as_deref()
     }
 

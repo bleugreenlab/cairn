@@ -13,6 +13,7 @@
 //! together so neither can drift without failing CI — it must live there, not
 //! here, because `cairn-common` cannot see `CairnResource` or the dispatcher.
 
+mod buckets;
 mod events;
 mod globals;
 mod inference;
@@ -316,6 +317,8 @@ pub const RESOURCE_CONTRACTS: &[ResourceContract] = &[
     services::THREAD_SERVICE_CONTRACT,
     services::THREAD_SERVICE_STATUS_CONTRACT,
     services::THREAD_SERVICE_LOG_CONTRACT,
+    buckets::THREAD_BUCKETS_CONTRACT,
+    buckets::THREAD_BUCKET_CONTRACT,
     routes::ROUTES_CONTRACT,
     routes::ROUTE_CONTRACT,
     routes::ROUTE_HISTORY_CONTRACT,

@@ -403,6 +403,8 @@ impl CairnResource {
             | Self::ThreadService { .. }
             | Self::ThreadServiceStatus { .. }
             | Self::ThreadServiceLog { .. }
+            | Self::ThreadBuckets { .. }
+            | Self::ThreadBucket { .. }
             | Self::ThreadQuestions { .. }
             | Self::ThreadQuestion { .. } => self.read(),
 

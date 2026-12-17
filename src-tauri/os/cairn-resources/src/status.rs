@@ -125,6 +125,8 @@ fn status_source(kind: K) -> StatusSource {
         | K::ThreadServices
         | K::ThreadMetrics
         | K::ThreadQuestions
+        | K::ThreadBuckets
+        | K::ThreadBucket
         | K::IssueExecutions
         | K::IssueMessages
         | K::IssueComments

@@ -439,7 +439,6 @@ fn reserved_thread_segments_cover_every_sub_path() {
         "images",
         "attachments",
         "question",
-        "buckets",
     ];
     let sample_firsts: Vec<String> = crate::samples::every_resource_variant()
         .into_iter()
@@ -483,5 +482,58 @@ fn the_session_coordinate_round_trips_and_refuses_malformed_forms() {
             crate::NodeAddress::new(0, 0, bad),
             crate::NodeAddress::Thread { ref home } if home.child().is_none() && home.parts().0 == bad
         ));
+    }
+}
+
+#[test]
+fn bucket_addresses_round_trip_and_refuse_ambiguous_paths() {
+    use crate::{CairnResource, ThreadHome};
+    let samples = [
+        CairnResource::ThreadBuckets {
+            project: "cairn".into(),
+            home: ThreadHome::nested("experiments", "latency"),
+        },
+        CairnResource::ThreadBucket {
+            project: "cairn".into(),
+            home: ThreadHome::top("experiments"),
+            bucket: "datasets".into(),
+            path: Vec::new(),
+        },
+        CairnResource::ThreadBucket {
+            project: "cairn".into(),
+            home: ThreadHome::nested("experiments", "latency"),
+            bucket: "exp 1".into(),
+            path: vec!["results".into(), "a%b".into(), "run 7.json".into()],
+        },
+    ];
+    for sample in samples {
+        let uri = sample.to_uri();
+        assert!(!uri.ends_with('/'), "{uri}");
+        let parsed = delegate_thread_descendant(parse_uri(&uri).unwrap()).unwrap();
+        assert_eq!(parsed, sample, "{uri}");
+    }
+    let encoded = CairnResource::ThreadBucket {
+        project: "cairn".into(),
+        home: ThreadHome::top("experiments"),
+        bucket: "exp 1".into(),
+        path: vec!["a%b".into()],
+    };
+    assert_eq!(
+        encoded.to_uri(),
+        "cairn://p/cairn/experiments/buckets/exp%201/a%25b"
+    );
+    assert_eq!(
+        encoded.label(&crate::LabelContext::default()),
+        "cairn/experiments / bucket exp 1/a%b"
+    );
+    for bad in [
+        "cairn://p/cairn/experiments/buckets/runs/a%2Fb",
+        "cairn://p/cairn/experiments/buckets/runs/%2e%2e",
+        "cairn://p/cairn/experiments/buckets/%2e%2e",
+    ] {
+        assert!(
+            delegate_thread_descendant(parse_uri(bad).unwrap()).is_err(),
+            "{bad}"
+        );
     }
 }

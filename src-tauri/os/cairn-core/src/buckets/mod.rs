@@ -22,6 +22,7 @@ mod events;
 pub mod gc;
 mod list;
 mod store;
+mod tickets;
 mod transfer;
 
 #[cfg(test)]
@@ -29,16 +30,19 @@ mod tests;
 
 use std::sync::Arc;
 
-use cairn_common::buckets::{BucketName, RetentionPolicy};
+use cairn_common::bucket_place::BucketPlace;
+use cairn_common::buckets::{BucketName, BucketPath, RetentionPolicy};
 use cairn_db::turso::Value;
+use cairn_uri::ThreadHome;
 
 use crate::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
 pub use actor::BucketActor;
 pub use commit::Committed;
-pub use list::{BucketEntry, BucketListing, HistoryEntry};
+pub use list::{BucketEntry, BucketListing, BucketSummary, HistoryEntry};
 pub use store::BucketBlobStore;
+pub use tickets::{MintedTicket, Ticket, TicketTarget};
 pub use transfer::{DownloadGrant, Transfer, UploadGrant};
 
 pub(crate) use store::install as install_store;
@@ -57,6 +61,8 @@ pub enum BucketError {
     /// The actor may not do this here, or is not an actor at all.
     #[error("{0}")]
     Refused(String),
+    #[error("{0}")]
+    ApprovalRequired(String),
     #[error("{0}")]
     NotFound(String),
     #[error("{0}")]
@@ -128,28 +134,40 @@ impl<'a> BucketService<'a> {
     }
 }
 
-/// One `buckets` row, with the address it is authorized and journaled at.
 #[derive(Debug, Clone)]
 pub(crate) struct Bucket {
     pub id: String,
+    pub project_id: String,
     pub thread_id: String,
     pub name: BucketName,
     pub max_bytes: i64,
     pub retention: RetentionPolicy,
     pub deleted_at: Option<i64>,
-    /// The owning thread's URI as it is named now.
-    pub thread_uri: String,
+    pub project_key: String,
+    pub home: ThreadHome,
 }
 
 impl Bucket {
-    /// `<thread uri>/buckets/<name>`, the place the bucket is authorized at.
-    pub fn uri(&self) -> String {
-        format!("{}/buckets/{}", self.thread_uri, self.name.as_str())
+    pub fn place(&self, path: &[String]) -> Result<BucketPlace, BucketError> {
+        BucketPlace::new(
+            self.project_id.clone(),
+            self.thread_id.clone(),
+            self.id.clone(),
+            path.to_vec(),
+        )
+        .map_err(BucketError::Invalid)
     }
 
-    /// The place one path of the bucket is authorized at.
-    pub fn path_uri(&self, path: &str) -> String {
-        format!("{}/{path}", self.uri())
+    pub fn address(&self) -> String {
+        self.address_at(&[])
+    }
+
+    pub fn path_address(&self, path: &BucketPath) -> String {
+        self.address_at(&path.segments())
+    }
+
+    pub fn address_at(&self, path: &[String]) -> String {
+        cairn_uri::build_thread_bucket_uri(&self.project_key, &self.home, self.name.as_str(), path)
     }
 }
 
@@ -171,7 +189,7 @@ pub(crate) async fn load_bucket_conn(
 ) -> Result<Option<Bucket>, DbError> {
     let mut rows = conn
         .query(
-            "SELECT id, thread_id, name, max_bytes, retention_policy_json, deleted_at
+            "SELECT id, thread_id, name, max_bytes, retention_policy_json, deleted_at, project_id
                FROM buckets WHERE id = ?1",
             vec![text(id)],
         )
@@ -179,29 +197,32 @@ pub(crate) async fn load_bucket_conn(
     let Some(row) = rows.next().await? else {
         return Ok(None);
     };
-    let (id, thread_id, name, max_bytes, retention, deleted_at) = (
+    let (id, thread_id, name, max_bytes, retention, deleted_at, project_id) = (
         row.text(0)?,
         row.text(1)?,
         row.text(2)?,
         row.i64(3)?,
         row.text(4)?,
         row.opt_i64(5)?,
+        row.text(6)?,
     );
     drop(rows);
     let name = BucketName::parse(&name).map_err(DbError::Row)?;
     let retention: RetentionPolicy = serde_json::from_str(&retention)
         .map_err(|error| DbError::Row(format!("bucket {id} retention policy: {error}")))?;
-    let (project, home) = cairn_db::lineage::home_for_thread_conn(conn, &thread_id)
+    let (project_key, home) = cairn_db::lineage::home_for_thread_conn(conn, &thread_id)
         .await?
         .ok_or_else(|| DbError::Row(format!("bucket {id}'s thread is missing")))?;
     Ok(Some(Bucket {
         id,
+        project_id,
         thread_id,
         name,
         max_bytes,
         retention,
         deleted_at,
-        thread_uri: cairn_uri::build_thread_uri(&project, &home),
+        project_key,
+        home,
     }))
 }
 
@@ -210,8 +231,8 @@ pub(crate) async fn load_live_bucket(db: &LocalDb, id: &str) -> Result<Bucket, B
     let bucket = load_bucket(db, id).await?;
     if bucket.deleted_at.is_some() {
         return Err(BucketError::NotFound(format!(
-            "bucket {} was deleted; its history is still listed, but nothing more is written to it",
-            bucket.uri()
+            "bucket {} was deleted: nothing more is written to it, and its history is kept in the bucket index",
+            bucket.address()
         )));
     }
     Ok(bucket)

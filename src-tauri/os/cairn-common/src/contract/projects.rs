@@ -455,7 +455,7 @@ pub(crate) const PROJECT_ISSUES_CONTRACT: ResourceContract =
         mutations: &[MutationSpec {
             mode: ChangeMode::Append,
             required: &[TITLE],
-            optional: &[DESCRIPTION, EXECUTION, PARENT, LABELS, KeySpec::new("endorse", KeyType::Bool, "true spends a share of your thread's one unit on this issue; false withdraws it"), SUCCESS],
+            optional: &[DESCRIPTION, EXECUTION, PARENT, LABELS, KeySpec::new("endorse", KeyType::Bool, "true spends a share of your thread's one unit on this issue; false withdraws it"), SUCCESS, ISSUE_BUCKETS],
             authority: Authority::Anyone,
             label: "create issue",
             example: "write({changes:[{target:\"cairn://p/PROJECT/issues\",mode:\"append\",payload:{title:\"...\"}}]})",

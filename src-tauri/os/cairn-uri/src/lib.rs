@@ -1,4 +1,5 @@
 mod accessors;
+pub mod bucket;
 mod build;
 mod executor_name;
 mod kind;
