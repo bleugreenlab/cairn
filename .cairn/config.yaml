@@ -1661,12 +1661,9 @@ checks:
   # 4.8 s, peaking at 262 MiB building and 142 MiB testing. It still runs at
   # review, not write: a write cell holds no build of the crate, and the
   # lane's first write rows took 14 to 20 s, half the write cadence's 30 s
-  # budget. The audits share one read of the sources.
+  # budget. The Rust boundary audits share one read of their corpus.
   # Never rerun: every audit is a whole-surface guard (tenet 1505), and the
-  # script hands off libtest's rows as a `cargo-test` result. Its first
-  # placement stands on the cold-start prior until the lane has measured its
-  # own peak. It keys on every Rust source (the corpus), the manifests and
-  # frontend files some audits read, and its script's closure.
+  # script hands off libtest's rows as a `cargo-test` result.
   source-audits:
     command: bun run check:source-audits
     executor:
@@ -1679,20 +1676,17 @@ checks:
     when: review
     timeout: 120
     impact:
-    - src-tauri/**/*.rs
+    # The comments audit reads every first-party source file.
+    - "**/*.rs"
+    - "**/*.ts"
+    - "**/*.tsx"
     - src-tauri/**/Cargo.toml
     - src-tauri/source-audits/Cargo.lock
     - src/lib/tauri/**
-    - src/**/*.ts
-    - src/**/*.tsx
     - src/**/*.css
     - src/**/*.json
-    - packages/**/*.ts
-    - packages/**/*.tsx
     - packages/**/*.css
     - packages/**/*.json
-    - web/src/**/*.ts
-    - web/src/**/*.tsx
     - web/src/**/*.css
     - web/src/**/*.json
     - web/package.json
