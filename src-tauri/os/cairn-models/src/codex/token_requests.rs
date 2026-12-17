@@ -1,49 +1,3 @@
-//! Answering a Codex app-server's request for fresh ChatGPT tokens.
-//!
-//! A Codex session authenticates from inside its app-server, on the login the
-//! host handed it at launch. When those tokens stop working the app-server
-//! asks the host for new ones with an `account/chatgptAuthTokens/refresh`
-//! server request and holds the turn until it is answered. Renewing is
-//! subscription mechanics, behind [`Subscriptions::refresh_codex`]: the one
-//! spender of the account's rotating credential, which also coordinates
-//! concurrent requests across the machine. This module is everything around
-//! that call, for Cairn's runtime and for any host built on the facet alike:
-//! what the renewal is asked for, what the session adopts, and what the
-//! app-server is told.
-//!
-//! What a host owes a Codex session once it is launched:
-//!
-//! 1. Hold the session's [`CodexAuthState`] in an `Arc<Mutex<_>>` for as long
-//!    as the session lives.
-//! 2. Answer the token request with [`token_request_reply`] from the scoped
-//!    handler of the [`ThreadRouter`](crate::codex::thread_router::ThreadRouter)
-//!    the session's app-server is read through, shared or the session's own.
-//!    The handler sees the request as it arrives, even while `thread/start`
-//!    is still pending, and Codex gives up on a refresh after ten seconds.
-//! 3. Never answer on an async executor's thread: a renewal can wait on the
-//!    machine-wide lease another process holds. A router's dispatcher is a
-//!    thread of its own.
-//!
-//! That handler is the one place the request is answered. Every Codex
-//! app-server is read through a router (a dedicated session's through
-//! [`ThreadRouter::start_owned`](crate::codex::thread_router::ThreadRouter::start_owned)),
-//! and a handler that passes the request on leaves it to the session's
-//! reader, which starts only once the thread is open, too late for a refresh
-//! asked for during the start. Cairn's pooled and dedicated servers answer
-//! this way, and so does the external example host (`examples/llm-host`).
-//!
-//! Before any of that, a host launching a Codex app-server on a subscription
-//! passes the session's tokens through [`renew_for_launch`], so the app-server
-//! is never signed in on an access token that has already expired.
-//!
-//! The app-server drops a refusal's message and reports its own error for the
-//! turn instead (a routing or auth failure that names nothing Cairn did). So
-//! every refusal is logged here with which branch refused and for which
-//! account, every renewal is logged with the generation it adopted, and the
-//! refusal is remembered on the session's [`CodexAuthState`] until a renewal
-//! succeeds. A host whose session's turn fails meanwhile reports
-//! [`standing_refusal_notice`] beside the app-server's error.
-
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -56,7 +10,6 @@ use crate::codex::tokens::{
 use crate::interface::session::ServerReply;
 use crate::subscription::{ModelHost, Subscriptions};
 
-/// The JSON-RPC error code a token request is refused with.
 pub const TOKEN_REQUEST_REFUSED: i32 = -32000;
 
 const NO_TOKENS_HELD: &str =
@@ -71,11 +24,6 @@ fn refused(message: impl Into<String>) -> ServerReply {
     }
 }
 
-/// Refuse a token request, saying so in the log and on the session.
-///
-/// `branch` names which refusal fired, so the log alone answers "why did
-/// Cairn refuse". Only the operator message is logged: it names the account
-/// and never a token.
 fn refuse(
     auth: Option<&Arc<Mutex<CodexAuthState>>>,
     branch: &str,
@@ -92,13 +40,6 @@ fn refuse(
     refused(message)
 }
 
-/// The answer to an app-server's request for fresh ChatGPT tokens for the
-/// session running on `auth`: renew through [`Subscriptions::refresh_codex`],
-/// adopt what is now durable, and reply with it. A session with no tokens of
-/// its own, or a renewal that failed, is refused with a message an operator
-/// can act on; the request is never left unanswered.
-///
-/// Blocks while the renewal runs.
 pub fn token_request_reply(
     host: &dyn ModelHost,
     subscriptions: &dyn Subscriptions,
@@ -133,8 +74,6 @@ pub fn token_request_reply(
                 NO_ACCOUNT_ID.to_string(),
             ),
         },
-        // The authority has already named the account and graded the failure;
-        // wrapping a reconnect instruction around it would undo that.
         Err(failure) => refuse(
             Some(auth),
             &format!("renewal {}", failure.kind.as_str()),
@@ -149,9 +88,6 @@ pub fn token_request_reply(
     }
 }
 
-/// Renew `auth` through [`Subscriptions::refresh_codex`] and adopt what is now
-/// durable, answering with the tokens and, when the authority published, the
-/// Cairn account and generation it published for the log.
 fn renew_and_adopt(
     host: &dyn ModelHost,
     subscriptions: &dyn Subscriptions,
@@ -174,30 +110,8 @@ fn renew_and_adopt(
     (outcome, renewed)
 }
 
-/// How near its expiry a session's access token may be and still be launched
-/// on.
-///
-/// Codex asks for fresh tokens only once the ones it holds are refused, and
-/// gives up on its request after ten seconds. A token that would expire during
-/// startup or a turn's first minutes is therefore renewed before launch, so
-/// the session's first turn never waits on a refresh at all. ChatGPT access
-/// tokens live for days, so the margin costs at most one early rotation per
-/// token.
 pub const LAUNCH_RENEWAL_MARGIN_SECS: i64 = 30 * 60;
 
-/// Make the tokens a Codex app-server is about to be signed in on worth
-/// presenting: if the session's access token has expired, or expires within
-/// [`LAUNCH_RENEWAL_MARGIN_SECS`], renew it through
-/// [`Subscriptions::refresh_codex`] first and adopt the result.
-///
-/// Every subscription launch passes through here before `account/login/start`.
-/// An unrecoverable renewal refuses the launch: the app-server would start on
-/// dead tokens and fail every request in its own words. A busy or transient
-/// renewal launches on what the session holds, since Codex asks again once
-/// those are refused and that attempt may succeed. A token with no readable
-/// expiry is presented as it is.
-///
-/// Blocks while a renewal runs.
 pub fn renew_for_launch(
     host: &dyn ModelHost,
     subscriptions: &dyn Subscriptions,
@@ -251,11 +165,6 @@ pub fn renew_for_launch(
     }
 }
 
-/// What a run is told when its Codex turn fails while a token request Cairn
-/// refused for this session still stands, or `None` if none does.
-///
-/// The app-server has already reported the failure in its own words; this is
-/// the cause, in Cairn's.
 pub fn standing_refusal_notice(auth: Option<&Arc<Mutex<CodexAuthState>>>) -> Option<String> {
     let refusal = auth?.lock().ok()?.token_refusal()?;
     Some(format!(
@@ -274,7 +183,6 @@ mod tests {
     use crate::subscription::testing::RenewingCodex;
     use crate::subscription::{SignInOutcome, SignInRecordError, SignInTarget};
 
-    /// The least a host is: a store, and every secret it is handed.
     struct Host {
         store: CredentialStoreHandle,
         spawner: RealProcessSpawner,
@@ -344,8 +252,6 @@ mod tests {
         }
     }
 
-    /// Every line logged at Info or louder, by the thread that logged it, so
-    /// tests running side by side each read only their own.
     mod captured {
         use std::sync::{Mutex, Once};
         use std::thread::ThreadId;
@@ -370,7 +276,6 @@ mod tests {
             fn flush(&self) {}
         }
 
-        /// Run `f`, answering what it returned and every line it logged.
         pub fn logged<R>(f: impl FnOnce() -> R) -> (R, Vec<(log::Level, String)>) {
             static INSTALL: Once = Once::new();
             INSTALL.call_once(|| {
@@ -392,8 +297,6 @@ mod tests {
         }
     }
 
-    /// The token text a session's credential carries; none of it may reach
-    /// the log.
     const SESSION_SECRETS: [&str; 3] = ["id-1", "at-1", "rt-1"];
 
     fn assert_no_secrets(lines: &[(log::Level, String)]) {
@@ -412,7 +315,6 @@ mod tests {
             .collect()
     }
 
-    /// A session on ChatGPT account `chatgpt-1`, holding access token `at-1`.
     fn session_auth(host: &Host) -> Arc<Mutex<CodexAuthState>> {
         let login = json!({"tokens": {
             "id_token": "id-1",
@@ -509,9 +411,6 @@ mod tests {
         assert_eq!(auth.lock().unwrap().tokens().access_token, "at-1");
     }
 
-    /// Each kind of failed renewal is one warning naming the kind, the
-    /// account, and what Codex was told, and the refusal stands on the
-    /// session for the host to report.
     #[test]
     fn every_kind_of_failed_renewal_is_logged_and_remembered() {
         for kind in [
@@ -557,8 +456,6 @@ mod tests {
         assert_eq!(standing_refusal_notice(None), None);
     }
 
-    /// An unsigned JWT whose `exp` is `secs_from_now` away. Codex reads
-    /// nothing else of an access token at launch.
     fn access_token_expiring_in(secs_from_now: i64) -> String {
         use base64::engine::general_purpose::URL_SAFE_NO_PAD;
         use base64::Engine;
@@ -573,8 +470,6 @@ mod tests {
         )
     }
 
-    /// A session like [`session_auth`]'s, whose access token expires
-    /// `secs_from_now` from now.
     fn launching_auth(host: &Host, secs_from_now: i64) -> Arc<Mutex<CodexAuthState>> {
         let login = json!({"tokens": {
             "id_token": "id-1",
@@ -630,7 +525,6 @@ mod tests {
         let authority = RenewingCodex::default();
 
         renew_for_launch(&host, &authority, &auth).unwrap();
-        // A token with no readable expiry is presented as it is.
         renew_for_launch(&host, &authority, &session_auth(&host)).unwrap();
 
         assert!(authority.asked().is_empty());
@@ -652,8 +546,6 @@ mod tests {
         assert_no_secrets(&lines);
     }
 
-    /// Codex asks again once the tokens it launched on are refused, and that
-    /// attempt may succeed where this one did not.
     #[test]
     fn a_busy_or_transient_renewal_launches_on_the_current_tokens() {
         for kind in [

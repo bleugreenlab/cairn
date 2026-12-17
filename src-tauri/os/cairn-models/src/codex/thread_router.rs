@@ -1,35 +1,3 @@
-//! One shared Codex app-server, many threads: routing each thread's messages
-//! to the reader that owns it.
-//!
-//! [`AppServerClient::notifications`] is a single multi-consumer channel, so
-//! each message reaches exactly one reader. A host running several threads on
-//! one app-server at once therefore needs a demultiplexer: one dispatcher owns
-//! the server's channel and hands every message carrying a `params.threadId`
-//! to that thread's own channel. Messages without a `threadId` (account rate
-//! limits, login completion, the `account/chatgptAuthTokens/refresh` request)
-//! are the server's owner's to handle; the router passes them to the owner's
-//! scoped handler and declines any request it leaves unanswered, so the server
-//! never waits on a reply that will not come.
-//!
-//! A server with one owner (a session's own app-server) is read by an owned
-//! router ([`ThreadRouter::start_owned`]) instead: no thread is routed, and
-//! every message the scoped handler leaves goes, in order, to the owner's one
-//! channel rather than being dropped or declined. Its dispatcher runs from
-//! before the session's first thread opens, so a scoped request the server
-//! makes while `thread/start` is pending is answered as it arrives. The token
-//! refresh is the one that matters: the app-server gives up on it after ten
-//! seconds, and a session's own reader only starts once its thread is open.
-//!
-//! When the server's channel closes (the process died) the router closes every
-//! route, so each reader blocked on its channel unwinds, and then tells the
-//! owner once.
-//!
-//! A route belongs to whoever took it. Taking a route hands back a
-//! [`RouteOwner`], unique on its router, and only that owner can remove the
-//! route; a live route is never replaced. So a guard, reader or release that
-//! outlives its turn on a thread can never close the channel of the owner that
-//! holds the thread after it.
-
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -39,22 +7,16 @@ use serde_json::Value;
 
 use crate::codex::app_server::AppServerClient;
 
-/// The JSON-RPC error code a request the router cannot place is declined with.
 const DECLINED: i32 = -32601;
 
-/// What the owner's scoped handler did with a message that has no `threadId`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Scoped {
-    /// The handler answered it (or, for a notification, consumed it).
     Answered,
-    /// The handler left it; a request is declined by the router.
     Passed,
 }
 
 type ScopedHandler = Box<dyn Fn(&AppServerClient, &Value) -> Scoped + Send + Sync>;
 
-/// Who holds a thread's route: issued when the route is taken, never twice on
-/// one router. Its number is the route's generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct RouteOwner(u64);
 
@@ -64,7 +26,6 @@ impl RouteOwner {
     }
 }
 
-/// A thread was asked to be routed while a live owner already holds it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RouteTaken {
     pub thread_id: String,
@@ -90,21 +51,12 @@ struct Route {
 #[derive(Default)]
 struct Routes {
     senders: HashMap<String, Route>,
-    /// An owned router's owner: every message no route claims and the scoped
-    /// handler passed. `None` on a router that drops and declines them.
     owner: Option<Sender<Value>>,
-    /// Set once the server's channel has closed. A thread registered after
-    /// that gets a channel that is already closed, so its reader never waits
-    /// on a server that is gone.
     closed: bool,
-    /// The last [`RouteOwner`] issued.
     issued: u64,
-    /// Whether a dispatcher reads the server's channel. There is never more
-    /// than one: a second would compete for messages and reorder them.
     dispatched: bool,
 }
 
-/// Routes one app-server's messages to its threads by `params.threadId`.
 pub struct ThreadRouter {
     client: Arc<AppServerClient>,
     routes: Mutex<Routes>,
@@ -112,10 +64,6 @@ pub struct ThreadRouter {
 }
 
 impl ThreadRouter {
-    /// Take `client`'s notification channel and route it on a dispatcher
-    /// thread. `scoped` sees every message without a `threadId` and says
-    /// whether it answered it; `closed` runs once when the server's channel
-    /// closes, after every route has been closed.
     pub fn start(
         client: Arc<AppServerClient>,
         scoped: impl Fn(&AppServerClient, &Value) -> Scoped + Send + Sync + 'static,
@@ -126,12 +74,6 @@ impl ThreadRouter {
         router
     }
 
-    /// Take `client`'s notification channel for its one owner, and route it
-    /// on a dispatcher thread: `scoped` sees every message without a
-    /// `threadId` as it arrives, and every message it passes (and every one
-    /// with a `threadId`) reaches the returned channel, in order. A request
-    /// passed this way is the owner's to answer, never declined. The channel
-    /// closes when the server's does.
     pub fn start_owned(
         client: Arc<AppServerClient>,
         scoped: impl Fn(&AppServerClient, &Value) -> Scoped + Send + Sync + 'static,
@@ -143,13 +85,6 @@ impl ThreadRouter {
         (router, events)
     }
 
-    /// Start routing the server's channel on a dispatcher thread, for a
-    /// router made with [`Self::new`] whose owner needed the router before
-    /// it could say what to do when the channel closes. `closed` runs once,
-    /// after every route has been closed.
-    ///
-    /// # Panics
-    /// If the router already has a dispatcher.
     pub fn dispatch(self: &Arc<Self>, closed: impl FnOnce() + Send + 'static) {
         {
             let mut routes = self.routes.lock().unwrap();
@@ -170,8 +105,6 @@ impl ThreadRouter {
         });
     }
 
-    /// A router with no dispatcher: its owner reads the server's channel and
-    /// hands each message to [`Self::deliver`].
     pub fn new(
         client: Arc<AppServerClient>,
         scoped: impl Fn(&AppServerClient, &Value) -> Scoped + Send + Sync + 'static,
@@ -183,14 +116,10 @@ impl ThreadRouter {
         })
     }
 
-    /// The shared transport: a thread's reader answers its server requests
-    /// through it.
     pub fn client(&self) -> Arc<AppServerClient> {
         self.client.clone()
     }
 
-    /// Route `thread_id`'s notifications to a channel of its own. Register
-    /// before `turn/start`; dropping the route deregisters it.
     pub fn register(
         self: &Arc<Self>,
         thread_id: &str,
@@ -204,13 +133,6 @@ impl ThreadRouter {
         Ok((receiver, route))
     }
 
-    /// Route `thread_id` without a guard; the caller owes a
-    /// [`Self::deregister`] with the owner this returns. Prefer
-    /// [`Self::register`].
-    ///
-    /// Refused while another owner holds the thread. On a router whose server
-    /// has died the route is granted with a channel that is already closed, so
-    /// its reader never waits on a server that is gone.
     pub fn route(&self, thread_id: &str) -> Result<(Receiver<Value>, RouteOwner), RouteTaken> {
         let (sender, receiver) = unbounded();
         let mut routes = self.routes.lock().unwrap();
@@ -229,10 +151,6 @@ impl ThreadRouter {
         Ok((receiver, owner))
     }
 
-    /// Stop routing `thread_id` for `owner`, closing its channel. Says whether
-    /// `owner` still held it: `false` once the thread was deregistered, once
-    /// the server's death closed every route, or when another owner holds the
-    /// thread now, whose route is left alone.
     pub fn deregister(&self, thread_id: &str, owner: RouteOwner) -> bool {
         let mut routes = self.routes.lock().unwrap();
         if routes
@@ -246,7 +164,6 @@ impl ThreadRouter {
         false
     }
 
-    /// Who holds `thread_id`'s route now.
     pub fn owner_of(&self, thread_id: &str) -> Option<RouteOwner> {
         self.routes
             .lock()
@@ -256,25 +173,18 @@ impl ThreadRouter {
             .map(|route| route.owner)
     }
 
-    /// How many threads are routed now.
     pub fn routed_count(&self) -> usize {
         self.routes.lock().unwrap().senders.len()
     }
 
-    /// Whether `thread_id` is routed now.
     pub fn is_routed(&self, thread_id: &str) -> bool {
         self.routes.lock().unwrap().senders.contains_key(thread_id)
     }
 
-    /// Whether the server's channel has closed (or [`Self::close`] ran).
     pub fn is_closed(&self) -> bool {
         self.routes.lock().unwrap().closed
     }
 
-    /// Close the router if no thread is routed, and say whether this call
-    /// closed it. Decided under the lock [`Self::route`] takes, so a thread
-    /// registering at the same moment either keeps the router open or gets an
-    /// already-closed channel; the caller shuts the server down on `true`.
     pub fn close_if_idle(&self) -> bool {
         let mut routes = self.routes.lock().unwrap();
         if routes.closed || !routes.senders.is_empty() || routes.owner.is_some() {
@@ -284,8 +194,6 @@ impl ThreadRouter {
         true
     }
 
-    /// Close every route, as the server's death does: each reader's channel
-    /// disconnects, so a reader blocked on it unwinds instead of leaking.
     pub fn close(&self) {
         let mut routes = self.routes.lock().unwrap();
         routes.closed = true;
@@ -293,10 +201,6 @@ impl ThreadRouter {
         routes.owner = None;
     }
 
-    /// One message, routed: to its thread's channel, or (for a finalized
-    /// thread) dropped and, if it is a request, declined. A message without
-    /// a `threadId` goes to the owner's scoped handler. On an owned router,
-    /// what would be dropped goes to the owner instead.
     pub fn deliver(&self, message: Value) {
         let expects_response = message.get("id").is_some()
             && message.get("result").is_none()
@@ -339,8 +243,6 @@ impl ThreadRouter {
         }
     }
 
-    /// Hand `message` to the owner, if this router has one; give it back if
-    /// it has none.
     fn to_owner(&self, message: Value) -> Option<Value> {
         let owner = self.routes.lock().unwrap().owner.clone();
         match owner {
@@ -361,8 +263,6 @@ impl ThreadRouter {
     }
 }
 
-/// A thread's route, held by whoever reads it; dropping it deregisters the
-/// thread on every exit path.
 pub struct ThreadRoute {
     router: Arc<ThreadRouter>,
     thread_id: String,
@@ -483,9 +383,6 @@ mod tests {
         );
     }
 
-    /// A live route is never replaced, and only the owner that took it can
-    /// remove it: a stale guard dropped after the thread changed hands leaves
-    /// the new owner's channel open.
     #[test]
     fn a_live_route_is_never_replaced_and_only_its_owner_removes_it() {
         let (client, _) = scripted();
@@ -535,8 +432,6 @@ mod tests {
         let (client, sent) = scripted();
         let router = ThreadRouter::new(client, |client, message| {
             if message["method"] == "account/chatgptAuthTokens/refresh" {
-                // The scripted server records the answer, then errors: no
-                // request of its own waits on it.
                 let _ = client.respond(&message["id"], json!({"ok": true}));
                 Scoped::Answered
             } else {
@@ -564,9 +459,6 @@ mod tests {
         );
     }
 
-    /// An owned router answers what its handler takes as it arrives, and
-    /// hands everything else, requests included, to its owner in order; the
-    /// owner's channel closes with the server's.
     #[test]
     fn an_owned_router_hands_its_owner_everything_its_handler_leaves() {
         let sent = Arc::new(Mutex::new(Vec::new()));

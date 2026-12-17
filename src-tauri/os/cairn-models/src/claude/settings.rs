@@ -1,39 +1,13 @@
-//! The one CLI setting Cairn writes into every Claude home it launches in.
-//!
-//! On startup the CLI deletes every conversation record under its home's
-//! `projects/` older than `cleanupPeriodDays` (30 by default), and every
-//! managed account home links `projects/` to one shared store, so any CLI
-//! Cairn starts (a session, `auth status`, a sign-in) would sweep every
-//! account's transcripts on that default. Cairn decides when a transcript goes
-//! instead, from the lifecycle of the session that wrote it (core's
-//! `backends::claude_transcript_retention`), so each home names a period long
-//! enough that the CLI's sweep never reaches a file Cairn still holds.
-//!
-//! The value is the one the 2.1.346 CLI's own validation message recommends
-//! for keeping transcripts "for a long time"; 0 is refused there, and a
-//! settings file with an invalid value pauses the sweep rather than falling
-//! back to the default.
-
 use std::path::Path;
 
 use serde_json::{Map, Value};
 
-/// The user settings file the CLI reads from its home (`--setting-sources
-/// user`).
 pub const SETTINGS_FILE: &str = "settings.json";
 
-/// The setting that bounds the CLI's own transcript sweep.
 pub const CLEANUP_PERIOD_KEY: &str = "cleanupPeriodDays";
 
-/// About ten years: longer than Cairn keeps any transcript.
 pub const CLAUDE_CLEANUP_PERIOD_DAYS: u32 = 3650;
 
-/// Set [`CLEANUP_PERIOD_KEY`] to [`CLAUDE_CLEANUP_PERIOD_DAYS`] in `home`'s
-/// [`SETTINGS_FILE`], keeping every other key, and answer whether the file
-/// changed. The file is written only when the value differs, through a staged
-/// sibling renamed over it, so a CLI starting on this home reads the old file
-/// or the new one and never a torn one. A file that is not a JSON object is an
-/// error rather than something to overwrite.
 pub fn ensure_cleanup_period(home: &Path) -> Result<bool, String> {
     let path = home.join(SETTINGS_FILE);
     let mut settings = match std::fs::read_to_string(&path) {
@@ -53,6 +27,8 @@ pub fn ensure_cleanup_period(home: &Path) -> Result<bool, String> {
     settings.insert(CLEANUP_PERIOD_KEY.to_string(), wanted);
     let rendered = serde_json::to_string_pretty(&Value::Object(settings))
         .map_err(|err| format!("Failed to render {}: {err}", path.display()))?;
+    // WHY: a CLI starting on this home may read the file at any moment, so it
+    // must see the old file or the new one, never a torn write.
     let staged = home.join(format!(
         "{SETTINGS_FILE}.cairn-{}-{}",
         std::process::id(),

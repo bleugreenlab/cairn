@@ -19,21 +19,14 @@ use cairn_common::stack_sample::{PlatformSampler, StackSampler};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
-/// How a request the server never answered within its bound opens its error,
-/// whatever stack sample follows.
 const REQUEST_TIMED_OUT: &str = "codex app-server request timed out: ";
 
-/// Whether `error`, as a request returned it, is one the server never
-/// answered within the request's bound (as opposed to one it refused, or a
-/// server that closed).
 pub fn is_request_timeout(error: &str) -> bool {
     error.starts_with(REQUEST_TIMED_OUT)
 }
 
 type PendingMap = HashMap<u64, Sender<Result<Value, String>>>;
 
-/// When a pending request's server is sampled, and when the request is
-/// given up on.
 #[derive(Debug, Clone, Copy)]
 struct RequestTimeouts {
     sample_after: Duration,
@@ -51,26 +44,15 @@ pub struct AppServerClient {
     next_id: Arc<Mutex<u64>>,
     pending: Arc<Mutex<PendingMap>>,
     notification_rx: Receiver<Value>,
-    /// The MCP servers this process was started with, by name, so a thread
-    /// opened tool-free can switch each of them off for itself.
     mcp_servers: Vec<String>,
     timeouts: RequestTimeouts,
-    /// Samples the process's stacks when a request hangs
-    /// (see [`crate::codex::stack_sample`]).
     sampler: Arc<dyn StackSampler>,
-    /// `$CODEX_HOME/log`, where a sample's full report is written.
     log_dir: Option<PathBuf>,
-    /// Why each turn this server was asked to interrupt was interrupted, by
-    /// provider turn id, until that turn's terminal notification takes it.
     interrupt_causes: Arc<Mutex<HashMap<String, InterruptCause>>>,
-    /// The release this process reported in its `initialize` answer, when it
-    /// was read.
     server_version: Option<String>,
 }
 
 impl AppServerClient {
-    /// Spawn `codex app-server`. Each of `config_overrides` is passed as one
-    /// `-c <key=value>`; this is how a process receives its MCP servers.
     pub fn spawn(
         process: &dyn ProcessSpawner,
         codex_path: &str,
@@ -85,8 +67,6 @@ impl AppServerClient {
         Self::launch(|config| process.spawn(config), spawn_config)
     }
 
-    /// `codex app-server` in `cwd`, each of `config_overrides` passed as one
-    /// `-c <key=value>`. The caller adds the environment.
     pub fn spawn_config(codex_path: &str, config_overrides: &[String], cwd: &str) -> SpawnConfig {
         let mut spawn_config = SpawnConfig::new(codex_path)
             .arg("app-server")
@@ -102,7 +82,6 @@ impl AppServerClient {
         spawn_config
     }
 
-    /// Start the app-server `config` describes with `spawn`, and connect to it.
     pub fn launch(
         spawn: impl FnOnce(SpawnConfig) -> Result<Box<dyn ChildProcess>, String>,
         config: SpawnConfig,
@@ -204,21 +183,15 @@ impl AppServerClient {
         }
     }
 
-    /// Record the release the process reported when it was initialized.
     pub fn with_server_version(mut self, version: Option<String>) -> Self {
         self.server_version = version;
         self
     }
 
-    /// The release this process runs, as its `initialize` answer reported
-    /// it; not necessarily the one installed now, which an update may have
-    /// replaced since the process started.
     pub fn server_version(&self) -> Option<&str> {
         self.server_version.as_deref()
     }
 
-    /// Sample with `sampler` after `sample_after`, give up after `give_up`,
-    /// and write full samples into `log_dir`.
     #[cfg(test)]
     fn with_stack_sampling(
         mut self,
@@ -236,13 +209,11 @@ impl AppServerClient {
         self
     }
 
-    /// Record the names of the MCP servers this process was started with.
     pub fn with_mcp_servers(mut self, names: Vec<String>) -> Self {
         self.mcp_servers = names;
         self
     }
 
-    /// The MCP servers this process was started with, by name.
     pub fn mcp_servers(&self) -> &[String] {
         &self.mcp_servers
     }
@@ -282,8 +253,6 @@ impl AppServerClient {
         Self::for_test_with_notifications(respond, requests).0
     }
 
-    /// A scripted client whose notification stream the test writes to. The
-    /// stream stays open while the returned sender lives.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test_with_notifications(
         respond: impl FnMut(&Value) -> Result<Value, String> + Send + 'static,
@@ -302,8 +271,6 @@ impl AppServerClient {
         (client, notif_tx)
     }
 
-    /// A client whose server records every request and never answers one:
-    /// a hung server, with its pipe still open.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test_silent(requests: Arc<Mutex<Vec<Value>>>) -> Self {
         let (_notifications, notif_rx) = unbounded();
@@ -315,8 +282,6 @@ impl AppServerClient {
         Self::new(None, Box::new(writer), pending, notif_rx, None)
     }
 
-    /// A client whose every write blocks until `gate`'s sender is dropped,
-    /// then fails: a server that has stopped reading its stdin.
     #[cfg(any(test, feature = "test-utils"))]
     pub fn for_test_unread(gate: Receiver<()>) -> Self {
         let (_notifications, notif_rx) = unbounded();
@@ -335,9 +300,6 @@ impl AppServerClient {
         self.await_response(method, &rx)?.and_then(Self::result_of)
     }
 
-    /// [`Self::send_request`], given up at `deadline` rather than after the
-    /// full request timeout: for cleanup that must finish on a server that
-    /// has stopped answering.
     pub fn send_request_within(
         &self,
         method: &str,
@@ -365,8 +327,6 @@ impl AppServerClient {
         }
     }
 
-    /// Send `method` and answer the request's id and the channel its
-    /// response arrives on.
     fn dispatch(
         &self,
         method: &str,
@@ -397,9 +357,6 @@ impl AppServerClient {
         Ok((id, rx))
     }
 
-    /// Wait for `method`'s response. Past `sample_after` the server's stacks
-    /// are sampled on another thread, and the error a request that then times
-    /// out returns carries what the sample has found by then.
     fn await_response(
         &self,
         method: &str,
@@ -435,18 +392,6 @@ impl AppServerClient {
             .map_err(|_| format!("{}\n{}", timed_out(), sample.report()))
     }
 
-    /// Ask the server to stop `turn_id` on `thread_id` because of `cause`, and
-    /// keep the cause until that turn's terminal notification takes it
-    /// ([`Self::take_interrupt_cause`]). Every `turn/interrupt` Cairn sends
-    /// goes through here, so every abort Cairn caused can say why.
-    ///
-    /// The cause is recorded before the request is written, because the abort
-    /// can arrive before the answer does. The first cause recorded for a turn
-    /// stands: a later interrupt of the same turn (a pooled release after a
-    /// teardown) echoes it. A request refused because that turn is not the
-    /// active one takes its cause back; any other failure leaves it, since the
-    /// interrupt may still have been delivered. `deadline` bounds the wait for
-    /// the answer; `None` waits the client's full request timeout.
     pub fn interrupt_turn(
         &self,
         thread_id: &str,
@@ -454,6 +399,8 @@ impl AppServerClient {
         cause: InterruptCause,
         deadline: Option<std::time::Instant>,
     ) -> Result<Value, String> {
+        // WHY: recorded before the write, because the abort can arrive before the
+        // server answers the request.
         let recorded = match self.interrupt_causes.lock() {
             Ok(mut causes) if !causes.contains_key(turn_id) => {
                 causes.insert(turn_id.to_string(), cause);
@@ -476,9 +423,6 @@ impl AppServerClient {
         result
     }
 
-    /// Why Cairn interrupted `turn_id`, removing the record: `None` when it
-    /// never asked. A reader calls this on each terminal notification, so a
-    /// record lives exactly as long as the turn it names.
     pub fn take_interrupt_cause(&self, turn_id: &str) -> Option<InterruptCause> {
         self.interrupt_causes
             .lock()
@@ -513,7 +457,6 @@ impl AppServerClient {
         }))
     }
 
-    /// Answer the server request `id` with `reply`.
     pub fn reply(&self, id: &Value, reply: ServerReply) -> Result<(), String> {
         match reply {
             ServerReply::Result(result) => self.respond(id, result),
@@ -521,17 +464,9 @@ impl AppServerClient {
         }
     }
 
-    /// Force the app-server transport closed.
-    ///
-    /// Normal user Stop uses `turn/interrupt`, which hard-aborts the active turn
-    /// while preserving the app-server for a warm follow-up. Reserve shutdown for
-    /// hard teardown paths such as crashes, watchdog expiry, and session eviction.
-    ///
-    /// Never waits on the writer: a write blocked on a server that has stopped
-    /// reading holds the writer lock, and only the child's death releases it.
-    /// So the child is killed first, and the writer is dropped only if no
-    /// write holds it; a write still in flight then fails on the dead pipe.
     pub fn shutdown(&self) {
+        // WHY: a write blocked on a server that stopped reading holds the writer
+        // lock until the child dies, so kill first and only try-lock the writer.
         if let Ok(mut child_guard) = self.child.lock() {
             if let Some(child) = child_guard.as_mut() {
                 let _ = child.kill();
@@ -542,9 +477,8 @@ impl AppServerClient {
         }
     }
 
-    /// [`Self::shutdown`], then wait at most `bound` for the killed server to
-    /// be reaped. Answers whether it was: only then is the process provably
-    /// gone, so nothing else can start on what it held.
+    // WHY: only a reaped process is known gone, so a false answer leaves the
+    // caller to establish the exit some other way.
     pub fn shutdown_and_reap(&self, bound: Duration) -> bool {
         self.shutdown();
         let Ok(mut child_guard) = self.child.lock() else {
@@ -555,9 +489,8 @@ impl AppServerClient {
         })
     }
 
-    /// Close the server's stdin and signal nothing: a server exits on EOF by
-    /// itself, as it does when the runner holding its pipe dies. Every later
-    /// request fails with stdin unavailable.
+    // WHY: the app-server exits by itself on stdin EOF, so closing the pipe is its
+    // graceful stop and no signal is sent.
     pub fn close_stdin(&self) {
         if let Ok(mut writer) = self.writer.lock() {
             let _ = writer.take();
@@ -716,7 +649,6 @@ mod tests {
         drop(client);
     }
 
-    /// Every line written to the app-server's stdin.
     struct Written(Arc<Mutex<Vec<u8>>>);
 
     impl Write for Written {
@@ -768,7 +700,6 @@ mod tests {
         );
     }
 
-    /// A sampler that answers `outcome` after `delay`, recording each pid.
     struct FakeSampler {
         pids: Mutex<Vec<u32>>,
         delay: Duration,
@@ -796,7 +727,6 @@ mod tests {
     const SAMPLE_AFTER: Duration = Duration::from_millis(50);
     const GIVE_UP: Duration = Duration::from_millis(600);
 
-    /// A server (pid 42) that reads every request and answers none.
     fn silent_server(sampler: Arc<FakeSampler>, log_dir: Option<PathBuf>) -> AppServerClient {
         AppServerClient::launch(
             |_| Ok(Box::new(MockChildProcess::with_stdout(42, vec![]))),
@@ -861,8 +791,6 @@ mod tests {
         );
         assert!(elapsed >= GIVE_UP, "{elapsed:?}");
 
-        // Far longer than the request waits: a timeout that waited on the
-        // sample would take all of it.
         let hanging = FakeSampler::new(Duration::from_secs(10), Ok("late".to_string()));
         let logs = tempfile::tempdir().unwrap();
         let (error, elapsed) =
@@ -905,8 +833,6 @@ mod tests {
         assert_eq!(client.log_dir, Some(PathBuf::from("/homes/codex/log")));
     }
 
-    /// cairn/8733: only a request the server never answered reads as a
-    /// timeout, whatever stack sample follows; a server that closed does not.
     #[test]
     fn only_an_unanswered_request_reads_as_a_timeout() {
         assert!(is_request_timeout(
