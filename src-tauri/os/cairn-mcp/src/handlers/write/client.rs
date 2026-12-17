@@ -1,12 +1,3 @@
-//! The `write` an enrolled outside agent makes.
-//!
-//! A client may append `{content}` to an issue's, node's, task's or thread's
-//! `/messages` and nothing else. Each item is judged on its own
-//! ([`item_refusal`]); a refused item becomes that item's failure and the
-//! others still apply, so one stray item never costs a client its messages.
-//! Each admitted item is then served alone by the ordinary write, so its
-//! delivery, its wake and the report it gets are exactly an agent's.
-
 use cairn_common::protocol::ApiClientOrigin;
 use cairn_uri::parse_uri;
 
@@ -20,8 +11,6 @@ use cairn_core::internal::callback::write_report::{
 use cairn_core::internal::orchestrator::served_api::clients;
 use cairn_core::internal::orchestrator::Orchestrator;
 
-/// What the batch as a whole is told it cannot carry: a client batch never
-/// commits and never names a branch, so every item fails with the reason.
 fn batch_refusal(request: &McpCallbackRequest) -> Option<&'static str> {
     ["commit_msg", "branch"].into_iter().find(|key| {
         request
@@ -31,11 +20,6 @@ fn batch_refusal(request: &McpCallbackRequest) -> Option<&'static str> {
     })
 }
 
-/// Why item `index` may not apply, or `None` when it is a message append the
-/// client may make. Keys outside the grant are refused first, by name, before
-/// a collection's contract (which may not know `cc` at all) can call them
-/// merely unknown; the remaining keys are then read the way an agent's are, so
-/// a misspelt `content` is corrected or explained exactly as it is for an agent.
 fn item_refusal(
     origin: &ApiClientOrigin,
     index: usize,
@@ -76,8 +60,6 @@ fn item_refusal(
     ) {
         return Some(error);
     }
-    // A key the correction folds into one of them (`URGENCY`, `Cc`) is the
-    // same key; delivery refuses it again, whatever path the write takes.
     if let Some(refusal) =
         api_client::message_key_refusal(origin, probe.payload.as_ref().unwrap_or(&null))
     {
@@ -93,8 +75,6 @@ fn item_refusal(
     None
 }
 
-/// Serve a client's `write`: judge each item, serve each admitted one alone,
-/// and report every item in one change report.
 pub(crate) async fn serve_client_write(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -220,8 +200,6 @@ mod tests {
         }
     }
 
-    /// Only an append of `{content}` to a message collection is a client's
-    /// to make; each other item says why, in the words its case calls for.
     #[test]
     fn each_item_is_judged_on_its_own() {
         let origin = origin();
@@ -317,8 +295,6 @@ mod tests {
         );
     }
 
-    /// A misspelt `content` meets the mapping every agent's write meets, not
-    /// a client refusal.
     #[test]
     fn a_misspelt_key_is_read_the_way_an_agents_is() {
         let origin = origin();

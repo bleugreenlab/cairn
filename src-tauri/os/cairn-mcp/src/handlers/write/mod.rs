@@ -1,5 +1,3 @@
-//! Write-verb MCP handler.
-
 mod client;
 pub(crate) mod file_mutations;
 mod home_targets;
@@ -35,11 +33,6 @@ use cairn_platform::stack::{off_frame, off_frame_typed};
 
 use cairn_core::internal::callback::types::is_change_tool_name;
 
-/// The first item that addresses a node's `rebase` resource. Every one of its
-/// actions (`replay`, `fast-forward-from-origin`, `dismiss-acceptance`) takes
-/// the project store lock
-/// inline, which a batch carrying file edits already holds for its whole
-/// logical transaction, and that lock is not reentrant.
 fn rebase_item_index(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
 ) -> Option<usize> {
@@ -48,11 +41,6 @@ fn rebase_item_index(
         .position(|item| target_is_rebase(&item.target))
 }
 
-/// The first item that patches a node artifact with a pull-request `action`
-/// (merge, close, refresh, publish). Each pushes, merges, or queries the
-/// remote, and takes the store lock or a branch reservation to do it, so it
-/// cannot run inside a file batch's store-lock hold. An artifact content edit
-/// is not one: its pull-request sync is deferred past the hold instead.
 fn pr_action_item_index(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
 ) -> Option<usize> {
@@ -70,16 +58,6 @@ fn pr_action_item_index(
     })
 }
 
-/// What a page-origin batch may not be: anything but structured row writes to
-/// canonical thread-database targets, with no batch-level option.
-///
-/// The page bridge (`pages::write`) checks the page's manifest before it
-/// dispatches; this is the write path's own floor under it, so a request
-/// carrying a page origin reaches nothing else here however it was built: not
-/// a file, not an operator-only resource such as a tenet verdict or a
-/// settings section, and not a `cairn:~/` shorthand that would need a run to
-/// resolve. Ownership of the named thread is then `owned_thread_scope`'s, which
-/// takes the owner from the same origin.
 fn row_origin_refusal(
     payload: &ChangePayload,
     instrument: &cairn_common::protocol::RowWriteInstrument,
@@ -96,8 +74,8 @@ fn row_origin_refusal(
     payload.changes.iter().enumerate().find_map(|(index, item)| {
         let resource = cairn_uri::parse_uri(&item.target)
             .and_then(|parsed| cairn_uri::delegate_thread_descendant(parsed).ok());
-        // A collection patch or delete is admitted only scoped by where=,
-        // which the dispatch arm enforces as it does for every writer.
+        // WHY: a table patch or delete passes here because the thread-db dispatch arm
+        // refuses one without where=.
         let allowed = matches!(
             (resource, item.mode),
             (
@@ -120,9 +98,6 @@ fn row_origin_refusal(
     })
 }
 
-/// [`refused_delivery`] for a delivery refused before its payload is
-/// normalized: its items come from the raw payload when it parses as a batch,
-/// and otherwise the refusal stands for the batch as a whole.
 fn refused_raw_delivery(payload: &serde_json::Value, message: &str) -> String {
     let mut payload = payload.clone();
     cairn_common::change_validation::normalize_change_value(&mut payload);
@@ -143,8 +118,6 @@ fn refused_raw_delivery(payload: &serde_json::Value, message: &str) -> String {
     }
 }
 
-/// The report of a batch refused at item `index` before anything applied: that
-/// item carries `message`, and every other item says it was not applied.
 fn deny_change(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
     index: usize,
@@ -168,8 +141,6 @@ fn deny_change(
     .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"))
 }
 
-/// The report of an atomic write that stopped at its first failure: what
-/// applied before it, the failure, and every item it did not reach.
 fn atomic_stop_report(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
     applied: Vec<AppliedChange>,
@@ -189,10 +160,6 @@ fn atomic_stop_report(
     change_report_json(applied, failures, commit, true)
 }
 
-/// Build a single-failure change report carrying the rendered multi-error
-/// validation message. The validator reports every problem at once; this maps
-/// that into the report's `failures` shape, keyed to the first offending item so
-/// the index/target/mode fields point somewhere useful.
 fn validation_failure_report(
     request: &McpCallbackRequest,
     errors: &[cairn_common::change_validation::ChangeValidationError],
@@ -221,8 +188,6 @@ fn validation_failure_report(
         error,
     };
 
-    // The rendered message covers every problem; each other item is reported
-    // too, so none is missing from the report.
     let mut failures = vec![failure_at(first_index, message)];
     failures.extend((0..items.len()).filter(|i| *i != first_index).map(|index| {
         failure_at(
@@ -261,8 +226,6 @@ fn change_report_json(
     .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"))
 }
 
-/// Append the synchronous when:write check-runner summary (when present) to a
-/// tool result, separated by a blank line. A no-op when no checks applied.
 fn append_check_summary(text: String, summary: &Option<String>) -> String {
     match summary {
         Some(s) => format!("{text}\n\n{s}"),
@@ -343,11 +306,8 @@ fn apply_snapshot_mutations(
 
 pub(crate) use client::serve_client_write;
 
-/// Serve one `write` call.
-///
-/// Returned erased, so a caller's `Send` proof stops here instead of descending
-/// through the whole write, which can itself reach this function again (a
-/// preview's apply).
+// WHY: erased because a preview's apply re-enters this function, and an unboxed
+// future would make its Send proof recursive.
 pub fn handle_write<'a>(
     orch: &'a Orchestrator,
     request: &'a McpCallbackRequest,
@@ -355,26 +315,6 @@ pub fn handle_write<'a>(
     handle_write_with_expected_hashes(orch, request, &[])
 }
 
-/// Serve one `write` a JavaScript cell makes, answered to that cell by
-/// `deadline`.
-///
-/// `request` is the child the host derived from the cell's authenticated
-/// parent: a fresh callback id, no provider tool use, a payload the host
-/// checked carries no call metadata. It is served by the ordinary write, with
-/// its validation, permissions, fences, branch serialization and commit rules,
-/// under a delivery and replay identity of its own, so nothing it does is
-/// recorded against the outer call or a sibling child. An approval it needs
-/// is asked for this child alone and waited on inline until `deadline`, then
-/// withdrawn. What completes only by parking the run is refused before any
-/// effect ([`inline_child_refusal`]).
-///
-/// The write runs as its own task, which this future owns as a transport
-/// owns a top-level call's. Dropped before an effect began (the cell was
-/// cancelled, exited or ran out of time), the task is aborted and any approval
-/// it is waiting on is withdrawn. Dropped after, it is asked to stop at its
-/// next item boundary and left to finish; it then reports its outcome to its
-/// job in one late notice (`outcome::finish_late`), keyed by the child's own
-/// callback id.
 pub async fn handle_inline_child_write(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -403,8 +343,8 @@ pub async fn handle_inline_child_write(
         cairn_common::task::spawn(async move {
             let content = serve_delivery(
                 delivery.clone(),
-                // A fresh identity cell: the outer call's, if dispatch scoped
-                // one, would hand this child a sibling child's ledger identity.
+                // WHY: a fresh identity cell; the outer call's would hand this child a sibling
+                // child's ledger identity.
                 replay::scope_delivery(async {
                     if request.api_client().is_some() {
                         serve_client_write(&orch, &request).await
@@ -435,14 +375,8 @@ pub async fn handle_inline_child_write(
     })
 }
 
-/// What a JavaScript cell's child write is told in place of a suspension. Its
-/// permission waits withdraw rather than park, so this guards the one answer
-/// a child must never return.
 const INLINE_CHILD_SUSPENDED: &str = "Not applied: this change needs an approval that was not answered while the JavaScript cell could wait, so the request was withdrawn and nothing in this batch was applied. Make the change with a top-level write call, which waits for the answer.";
 
-/// The answer to a permission wait that suspended the run: the suspend
-/// `marker` for an ordinary call, a refusal of item `index` for a JavaScript
-/// cell's child.
 fn suspended_answer(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
     index: usize,
@@ -455,12 +389,6 @@ fn suspended_answer(
     }
 }
 
-/// Why a JavaScript cell's child write cannot run, if it cannot: the first
-/// item that completes only by parking its call (a waiting task, call,
-/// question or request append; a resume-gate artifact), or a preview or apply,
-/// whose round trip is addressed to a transcript event a child call does not
-/// have. Asked once targets are canonical and before anything applies or any
-/// approval is raised; each refusal names the top-level call that does it.
 async fn inline_child_refusal(
     orch: &Orchestrator,
     payload: &ChangePayload,
@@ -528,16 +456,13 @@ fn handle_write_with_expected_hashes<'a>(
             replay::scope_write(replay::DELIVERY_INPUT.scope(
                 request.payload.clone(),
                 off_frame(|| async {
-                    // Resolve before normalization, barrier draining, or planning.
-                    // Keep teardown registration through all post-write settlement.
-                    // An identity that could not be established is refused here,
-                    // before anything with an effect runs.
                     let call = match replay::invoking_write_call(orch, request).await {
                         Ok(call) => call,
                         Err(unavailable) => {
                             return refused_raw_delivery(&request.payload, &unavailable.message())
                         }
                     };
+                    // WHY: bound to a name, not `_`, or its teardown would end before settlement.
                     let _registration = call.as_ref().map(|call| call.register_found(orch));
                     serve_write(orch, request, expected_hashes).await
                 }),
@@ -577,20 +502,12 @@ async fn serve_write(
     attach_adjustments(report, &adjustments)
 }
 
-/// A write's payload in the form it is carried out.
 struct NormalizedWrite {
-    /// The payload as normalized; the original whenever nothing was adjusted.
     payload: serde_json::Value,
     adjustments: Vec<(usize, cairn_common::adjustment::Adjustment)>,
-    /// Items refused on their own, which are never planned.
     refused: Vec<ChangeFailure>,
 }
 
-/// A write whose items can each mean exactly one thing is carried out in that
-/// form, and the report names what was changed on the way in. An item whose
-/// keys have no single meaning is refused on its own, where the batch reaches
-/// it, exactly as any other item failure is. Applying a stored preview plans
-/// through this too, so it hashes exactly the items its write will plan.
 async fn normalize_write(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -610,8 +527,6 @@ async fn normalize_write(
                 .await;
             let mut rewritten = !mapped.is_empty();
             adjustments.extend(mapped);
-            // An item aimed at a thread's former address is carried out at its
-            // current one (tenet 1517), named once on that item.
             for (index, item) in items.iter_mut().enumerate() {
                 if let Some((canonical, adjustment)) =
                     canonical_thread_target(orch, request, &item.target).await
@@ -642,9 +557,6 @@ async fn normalize_write(
     }
 }
 
-/// [`cairn_core::threads::aliases::canonical_target`] for a write item's target. A
-/// `cairn:~` target is the caller's own home and always current, so only an
-/// absolute or project-relative address is looked up.
 async fn canonical_thread_target(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -664,8 +576,6 @@ async fn canonical_thread_target(
     cairn_core::threads::aliases::canonical_target(&orch.db, &absolute).await
 }
 
-/// One write under its commit barrier, with the held commits it drained
-/// settled after the store lock is released.
 async fn serve_one_step(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -678,8 +588,6 @@ async fn serve_one_step(
     if drained.is_empty() {
         report
     } else {
-        // The store lock was released when the write returned, so the held
-        // commits' remaining rungs (the origin push among them) can run now.
         attach_held_notes(
             report,
             cairn_core::internal::runs::batches::held::settle_drained(
@@ -692,10 +600,6 @@ async fn serve_one_step(
     }
 }
 
-/// Name each adjustment under the item it was made to: in that item's applied
-/// summary, or beside its failure when it did not apply. One whose item the
-/// report names nowhere rides the report's own `adjustments`, and a report
-/// that is not a change report carries them on the lines before it.
 fn attach_adjustments(
     report: String,
     adjustments: &[(usize, cairn_common::adjustment::Adjustment)],
@@ -722,7 +626,6 @@ fn attach_adjustments(
     serde_json::to_string(&parsed).unwrap_or(report)
 }
 
-/// Carry what the write's commit barrier republished in its change report.
 fn attach_held_notes(report: String, notes: Vec<String>) -> String {
     match serde_json::from_str::<self::types::ChangeReport>(&report) {
         Ok(mut parsed) => {
@@ -733,14 +636,6 @@ fn attach_held_notes(report: String, notes: Vec<String>) -> String {
     }
 }
 
-/// A write's report held to `room`, the final-text bytes its client delivers
-/// beside this call's reminders, as the client will see it (led by its failure
-/// line, [`cairn_common::delivery::change_result_text`]). A report that fits is
-/// returned as it is. One that does not keeps what fits and ends on a
-/// `continue:` to the write's own transcript event, whose read renders the
-/// report recorded whole in the replay ledger. Reading it applies nothing, and
-/// a redelivery of the call is answered from that same record, so a cut
-/// report never invites the write to run again.
 pub async fn fit_report_to_delivery(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -755,16 +650,12 @@ pub async fn fit_report_to_delivery(
         return report;
     }
     if request.run_id.is_none() {
-        // No transcript or ledger to continue in: the compact receipt, which
-        // [`runless_preflight`] admitted only when it fits, is the whole answer.
         return compact_runless_report(&report);
     }
     let footer = match recorded_report_address(orch, request, &report).await {
         Ok(uri) => format!(
             "\n\n[change report cut to fit this client's tool-result limit — continue: {uri}]"
         ),
-        // Recording failed outright (the database refused the write), so there
-        // is no record to point at; the report says so rather than pretend.
         Err(error) => {
             log::error!("a cut write report could not be recorded: {error}");
             format!(
@@ -775,20 +666,12 @@ pub async fn fit_report_to_delivery(
     cut_report(&report, room, &footer)
 }
 
-/// Where the whole of this call's report can be read, once it is durably
-/// recorded. A call matched to its provider invocation continues at that
-/// invocation's transcript event, which renders the report recorded under the
-/// call in the replay ledger (the first record wins, as for any delivery). A
-/// call with no matched invocation records the report as its own transcript
-/// event and continues there.
 async fn recorded_report_address(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     report: &str,
 ) -> Result<String, String> {
     let db = &orch.db.local;
-    // A delivery refused for an unavailable identity applied nothing and has
-    // nothing to record under a call.
     let call = replay::invoking_write_call(orch, request)
         .await
         .map_err(|unavailable| {
@@ -798,9 +681,6 @@ async fn recorded_report_address(
         if let Ok(None) = replay::recorded_report_checked(db, &call).await {
             replay::record_report(db, &call, report).await;
         }
-        // The ledger answers only when it holds this whole result: a report
-        // the call extended after recording (check summaries, republished
-        // commits, adjustments) is recorded whole below instead.
         let recorded = replay::replayable_report_checked(db, &call)
             .await
             .ok()
@@ -830,7 +710,6 @@ async fn recorded_report_address(
     .await
 }
 
-/// Drop the last entry of the list at `key`; false when it is empty or absent.
 fn pop_last(map: &mut serde_json::Map<String, serde_json::Value>, key: &str) -> bool {
     map.get_mut(key)
         .and_then(serde_json::Value::as_array_mut)
@@ -838,22 +717,10 @@ fn pop_last(map: &mut serde_json::Map<String, serde_json::Value>, key: &str) -> 
         .is_some()
 }
 
-/// Bytes a run-less receipt keeps of one failure's error.
 const RUNLESS_ERROR_BYTES: usize = 160;
-/// Bytes a run-less receipt allows a created record's address beyond its
-/// target (a `/` and an id).
 const RUNLESS_URI_ID_BYTES: usize = 21;
-/// A run-less receipt's own frame: its braces, counts, commit status, and
-/// closing note.
 const RUNLESS_RECEIPT_FRAME: usize = 512;
 
-/// A model-facing write with no run has no transcript or ledger in which to
-/// continue a cut report, so its report must fit its client in compact form:
-/// every item's outcome line and target, with summaries and echoes elided
-/// ([`compact_runless_report`]). A batch whose compact receipt could exceed
-/// `limit` is refused before any effect, naming the largest prefix that fits.
-/// A request with a run is never refused here: its report continues at its
-/// transcript.
 pub(crate) fn runless_preflight(request: &McpCallbackRequest, limit: usize) -> Option<String> {
     if request.run_id.is_some() || !request.is_model_facing() || !is_change_tool_name(&request.tool)
     {
@@ -866,8 +733,6 @@ pub(crate) fn runless_preflight(request: &McpCallbackRequest, limit: usize) -> O
             .unwrap_or_default()
             .to_string()
     };
-    // A rename or a unified patch reports one entry per file it touches, so
-    // one such change has no receipt bound to check.
     if let Some((index, item)) = changes
         .iter()
         .enumerate()
@@ -899,20 +764,14 @@ pub(crate) fn runless_preflight(request: &McpCallbackRequest, limit: usize) -> O
     })
 }
 
-/// Modes whose single change reports an entry per file it touches. `revert`
-/// is not among them: it must be a batch's sole change and reports one entry
-/// targeting `file:`. Nor is `apply`, which refuses a call with no run before
-/// any effect.
+// WHY: `revert` and `apply` are absent: `revert` reports one entry and must be the
+// sole change, and `apply` is refused before effects on a run-less call.
 const RUNLESS_FANOUT_MODES: [&str; 2] = ["rename", "unified_patch"];
 
-/// The longest mode name a report can carry for a change that passed
-/// [`runless_preflight`]: a request's mode synonym is reported under its
-/// canonical name, which can be longer.
+// WHY: a mode synonym is reported under its canonical name, which can be longer
+// than the name written.
 const RUNLESS_LONGEST_MODE: &str = "replace";
 
-/// The most one item adds to a compact run-less receipt: its entry applied
-/// with a created address, or failed with its error, and its share of the
-/// failure line, each as serialized.
 fn runless_receipt_bound(index: usize, target: &str, mode: &str) -> usize {
     let mode = if mode.len() < RUNLESS_LONGEST_MODE.len() {
         RUNLESS_LONGEST_MODE
@@ -921,7 +780,7 @@ fn runless_receipt_bound(index: usize, target: &str, mode: &str) -> usize {
     };
     let uri = format!("{target}/{}", "9".repeat(RUNLESS_URI_ID_BYTES));
     let applied = serde_json::json!({"index": index, "target": target, "mode": mode, "uri": uri});
-    // A quote escapes to two bytes, the most any kept byte can cost.
+    // WHY: serde escapes a quote to two bytes, the worst case per kept byte.
     let error = "\"".repeat(RUNLESS_ERROR_BYTES);
     let failed =
         serde_json::json!({"index": index, "target": target, "mode": mode, "error": error});
@@ -929,10 +788,6 @@ fn runless_receipt_bound(index: usize, target: &str, mode: &str) -> usize {
     (applied.to_string().len() + 1).max(failed.to_string().len() + 1 + line)
 }
 
-/// A run-less report in the compact form [`runless_preflight`] bounds: each
-/// applied item's index, target, mode, and the address it created; each
-/// failure's index, target, mode, and the head of its error; the commit's
-/// status. Nothing an item did is left out, only how it was described.
 fn compact_runless_report(report: &str) -> String {
     use serde_json::Value;
     let head = report.split_once("\n\n").map_or(report, |(head, _)| head);
@@ -1001,11 +856,6 @@ fn compact_runless_report(report: &str) -> String {
     )
 }
 
-/// `report` cut to `room` with `footer` last. A change report keeps its
-/// failures ahead of its applied items, sheds structured echoes first and then
-/// items from the end of each list, and states the full counts under
-/// `truncated` so the failure line still names them. Anything else is cut at a
-/// line.
 fn cut_report(report: &str, room: usize, footer: &str) -> String {
     use serde_json::Value;
     let fits = |text: &str| cairn_common::delivery::change_result_text(text).text.len() <= room;
@@ -1040,8 +890,6 @@ fn cut_report(report: &str, room: usize, footer: &str) -> String {
             if fits(&text) {
                 return text;
             }
-            // Applied items go first, then the optional echoes, and failures
-            // only after both: they are what the reader most needs.
             if pop_last(&mut map, "applied") {
                 continue;
             }
@@ -1052,8 +900,6 @@ fn cut_report(report: &str, room: usize, footer: &str) -> String {
             if pop_last(&mut map, "unsettled") || pop_last(&mut map, "failures") {
                 continue;
             }
-            // Last, the commit keeps only its status and sha: its message (a
-            // long conflict or hook error) is in the full report.
             match map.get_mut("commit").and_then(Value::as_object_mut) {
                 Some(commit) if commit.contains_key("message") => {
                     commit.remove("message");
@@ -1063,10 +909,6 @@ fn cut_report(report: &str, room: usize, footer: &str) -> String {
             }
         }
     }
-    // Reached only for a report that is not a change report (a refusal or a
-    // preparation failure, which carry no structured failure to keep). The
-    // footer always lands; the structure reserved for a write keeps it within
-    // room.
     let budget = room.saturating_sub(footer.len()).min(report.len());
     let mut end = budget;
     while !report.is_char_boundary(end) {
@@ -1079,9 +921,6 @@ fn cut_report(report: &str, room: usize, footer: &str) -> String {
     format!("{}{footer}", &report[..end])
 }
 
-/// A parking point an integration test can put right after an optimistic
-/// write's unlocked replay-ledger lookup, to make a second delivery of the
-/// same call seal in exactly that window.
 #[cfg(feature = "test-utils")]
 pub mod test_pause {
     use std::collections::HashMap;
@@ -1099,8 +938,6 @@ pub mod test_pause {
     static INTERPRETATIONS: LazyLock<Mutex<HashMap<String, Arc<Mutex<Coordinates>>>>> =
         LazyLock::new(Default::default);
 
-    /// Observe the immutable head/base pair at each file interpretation, not
-    /// merely the eventual success of a seal.
     pub struct Interpretations {
         tool_use_id: String,
         entries: Arc<Mutex<Coordinates>>,
@@ -1163,9 +1000,6 @@ pub mod test_pause {
         }
     }
 
-    /// Park the next optimistic delivery of `tool_use_id` after its replay
-    /// lookup. Returns `(reached, resume)`: `reached` is notified when it
-    /// parks, and notifying `resume` lets it continue.
     pub fn after_replay_lookup(tool_use_id: &str) -> Pause {
         let pause = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         PAUSES
@@ -1175,8 +1009,6 @@ pub mod test_pause {
         pause
     }
 
-    /// Park after file interpretation, immediately before acquiring the seal
-    /// lock. Preparation may itself need the store lock before this boundary.
     pub fn before_seal(tool_use_id: &str) -> Pause {
         let pause = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         SEAL_PAUSES
@@ -1186,7 +1018,6 @@ pub mod test_pause {
         pause
     }
 
-    /// Park the locked attempt after preparation and before its writer guard.
     pub fn before_locked_write(tool_use_id: &str) -> Pause {
         let pause = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         LOCK_PAUSES
@@ -1224,9 +1055,6 @@ pub mod test_pause {
     static PUBLISHED_PAUSES: LazyLock<Mutex<HashMap<String, Pause>>> =
         LazyLock::new(Default::default);
 
-    /// Park after the commit was published and before its ledger row is
-    /// recorded: the window an aborted write would leave a landed commit with
-    /// no row.
     pub fn after_publication(tool_use_id: &str) -> Pause {
         let pause = (Arc::new(Notify::new()), Arc::new(Notify::new()));
         PUBLISHED_PAUSES
@@ -1241,36 +1069,19 @@ pub mod test_pause {
     }
 }
 
-/// How a file write serializes against other writers of its store.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum WriteLocking {
-    /// Prepare against the head read without the lock, and take the lock only
-    /// to seal, with that head as the expected one. Used only for batches
-    /// whose preparation has no side effects, so a seal that finds the head
-    /// moved can discard everything and run again locked.
     Optimistic,
-    /// Hold the lock from head resolution through the seal.
     Locked,
 }
 
-/// Whether an optimistic attempt's outcome has been checked against the
-/// replay ledger under the store lock (I5).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReplayEpoch {
-    /// The attempt was not optimistic, so it held the lock throughout.
     Locked,
-    /// Optimistic, and it ended before any locked re-check: a preparation
-    /// failure, or nothing applied. Another delivery of the same call may have
-    /// sealed meanwhile, so its report is not yet the answer.
     Unchecked,
-    /// Optimistic, and its outcome is settled: it replayed a recorded report,
-    /// re-entered locked, or sealed after its locked re-checks passed.
     Checked,
 }
 
-/// The write itself. A file write is a commit barrier on its branch: the
-/// branch's held deltas are republished into `drained` under the same store
-/// lock, before the head this write builds on is read.
 async fn handle_write_under_barrier(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1279,8 +1090,8 @@ async fn handle_write_under_barrier(
     refused: &[ChangeFailure],
 ) -> String {
     let mut epoch = ReplayEpoch::Locked;
-    // Off this frame: the attempt carries every preparation and sealing state
-    // of the write (see `cairn_platform::stack`).
+    // WHY: off this frame, because the attempt carries every preparation and sealing
+    // state of the write and would deepen this poll stack.
     let report = {
         let (drained, epoch) = (&mut *drained, &mut epoch);
         off_frame(move || {
@@ -1300,12 +1111,6 @@ async fn handle_write_under_barrier(
     if epoch != ReplayEpoch::Unchecked {
         return report;
     }
-    // The optimistic attempt read the replay ledger without the lock and then
-    // returned before sealing. A second delivery of a call whose first
-    // delivery sealed in between would otherwise report what it found on the
-    // moved head — an anchor that no longer matches — instead of the recorded
-    // success. Re-read the ledger under the lock; if a record appeared, the
-    // locked attempt replays it.
     let call = match replay::invoking_write_call(orch, request).await {
         Ok(Some(call)) => call,
         Ok(None) => return report,
@@ -1320,15 +1125,11 @@ async fn handle_write_under_barrier(
         cairn_core::internal::orchestrator::STORE_LOCK_TIMEOUT,
     )
     .await;
-    // A ledger that cannot be read sends the write to the locked attempt,
-    // whose own checked read refuses it.
     let replayed = match guard {
         Ok(_) => !matches!(
             replay::recorded_report_checked(&orch.db.local, &call).await,
             Ok(None)
         ),
-        // The epoch could not be checked; the locked attempt waits for the
-        // lock itself and reports a busy store if it cannot get it either.
         Err(_) => true,
     };
     drop(guard);
@@ -1357,9 +1158,6 @@ struct PreparedWrite {
 }
 
 impl PreparedWrite {
-    /// Owner publications may have extended the prepared head before this
-    /// writer acquired its guard. That extension still carries the prepared
-    /// base, but a replacement history is not permission to skip preparation.
     async fn revalidate_locked(
         &self,
         guard: &cairn_core::internal::orchestrator::JjStoreGuard,
@@ -1399,10 +1197,6 @@ impl PreparedWrite {
     }
 }
 
-/// Resolve the declaration before reading a moving branch name. A branchless
-/// job writes directly to its integration target, not onto a second base.
-/// `None` means this exact delivery already published: its ledger row, not a
-/// fresh patch interpretation, owns the answer.
 async fn prepare_current_write(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1451,12 +1245,8 @@ async fn prepare_current_write(
         Err(
             cairn_core::internal::orchestrator::base_advance::preparation::PreparationRefusal::AlreadyPublished,
         ) => {
-            // The same delivery sealed while this one waited to prepare.
-            // Its existing replay row owns the answer, not another advance.
             return Ok(None);
         }
-        // The job's own minted branch is gone: the same terminal refusal its
-        // reads give (`branch::map_own_coordinate_error`).
         Err(cairn_core::internal::orchestrator::base_advance::preparation::PreparationRefusal::Absent {
             coordinate,
         }) if own_branch.as_deref() == Some(coordinate.as_str()) => {
@@ -1502,9 +1292,6 @@ fn preparation_failure(payload: &ChangePayload, error: String) -> String {
     )
 }
 
-/// Whether a batch's commit lands on a branch, and so answers to the
-/// direct-to-base posture. A batch whose only commit goes to a Workspace
-/// configuration store names a message for that store and touches no branch.
 fn commits_to_branch(
     has_message: bool,
     preview: bool,
@@ -1514,10 +1301,6 @@ fn commits_to_branch(
     has_message && !preview && (has_file_targets || !store_bound)
 }
 
-/// One attempt at the write. An optimistic attempt that meets a moved head,
-/// held work, or a replay record at its seal re-enters here locked: nothing it
-/// did before that point is visible, so the locked attempt produces exactly
-/// the report a fully locked write would have.
 #[allow(clippy::too_many_arguments)]
 async fn handle_write_attempt(
     orch: &Orchestrator,
@@ -1527,25 +1310,14 @@ async fn handle_write_attempt(
     epoch: &mut ReplayEpoch,
     preparation_attempt: u32,
     expected_hashes: &[types::TargetHash],
-    // Items whose payload keys could not be resolved, refused where the batch
-    // reaches them.
     refused: &[ChangeFailure],
 ) -> String {
-    // Authoritative validation gate, shared with cairn-cmd's pre-flight check so
-    // the contract and error text are identical everywhere. Collects every
-    // blocking problem (structural shape, target/mode, and the commit_msg
-    // requirement) in one pass before any typed deserialize or side effect.
-    // committing is non-optional for file-target changes: file edits live only in
-    // the worktree until committed, so a missing commit_msg is rejected here too.
     let validation_errors =
         cairn_common::change_validation::validate_change_value(&request.payload);
     if !validation_errors.is_empty() {
         return validation_failure_report(request, &validation_errors);
     }
 
-    // After validation passes this deserialize is an invariant, not the
-    // user-facing gate; the `Invalid payload` branch is a defensive
-    // internal-error path.
     let mut payload: ChangePayload = match crate::handlers::parse_payload(request) {
         Ok(payload) => payload,
         Err(error) => return error,
@@ -1558,14 +1330,6 @@ async fn handle_write_attempt(
         }
     }
 
-    // Resolve home-relative (`cairn:~/...`) targets to canonical up front, so
-    // blocking-append classification — which runs on the raw target before the
-    // dispatch that would otherwise resolve it — sees the real resource. All
-    // clients forward `cairn:~/` raw, so the run's home is looked up here and
-    // carried across the batch: an item that renames this run's own thread moves
-    // the home the items after it name, and the record this returns is what lets
-    // a failure be reported in the shorthand the caller wrote. See
-    // [`home_targets`].
     let home_targets = home_targets::resolve(orch, request, &mut payload.changes).await;
     if cairn_core::internal::callback::delivery::serving_inline_child() {
         if let Some((index, message)) = inline_child_refusal(orch, &payload).await {
@@ -1573,10 +1337,8 @@ async fn handle_write_attempt(
         }
     }
 
-    // An item refused at normalization still carries the keys that had no
-    // meaning, so it is never planned: a planning error of its own would refuse
-    // its valid siblings, and planned bytes of its own would publish with the
-    // Workspace store group or lie beneath the library items after it.
+    // WHY: refused items are never planned: planning one would refuse its valid
+    // siblings and publish its bytes beside the Workspace store group.
     let refused_indices: Vec<usize> = refused.iter().map(|failure| failure.index).collect();
     let library_plan = match orch
         .resources()
@@ -1591,9 +1353,6 @@ async fn handle_write_attempt(
     {
         Ok(plan) => plan,
         Err(failure) => {
-            // A replayed create may now fail planning because its definition is
-            // already present. Only a sealed file report supersedes that error;
-            // resource-only claims retain their normal structured stall path.
             if !payload.preview.unwrap_or(false) {
                 let call = match replay::invoking_write_call(orch, request).await {
                     Ok(call) => call,
@@ -1620,8 +1379,6 @@ async fn handle_write_attempt(
                             )
                             .await;
                         }
-                        // A settled store publication supersedes the error the
-                        // same way: its effects already landed in the store.
                         if !replay::is_pending(&report)
                             && parsed.as_ref().is_some_and(workspace_store::published)
                         {
@@ -1633,16 +1390,11 @@ async fn handle_write_attempt(
             return deny_change(&payload.changes, failure.index, failure.error);
         }
     };
-    // Only an in-tree plan is bound to a checkout head.
     let library_plan_commit = library_plan
         .as_ref()
         .filter(|plan| plan.workspace.is_none())
         .map(|plan| plan.commit_id.clone());
-    // Planner-prepared bytes per original item; the carriers that replace
-    // those items only name their paths.
     let mut file_effects = file_mutations::ItemFileEffects::new();
-    // A Workspace project's library effects. Their items stay resource items,
-    // published together through one store transaction (see `workspace_store`).
     let mut store_plan = None;
     if let Some(plan) = library_plan {
         payload.changes = plan.changes;
@@ -1656,10 +1408,6 @@ async fn handle_write_attempt(
         store_plan = plan.workspace;
     }
     if let Some(plan) = store_plan.as_ref() {
-        // A refused item between Workspace items has no effect, so the group
-        // publishes around it. An atomic batch must stop at it, which the
-        // group's one publication cannot do once it landed the items after it;
-        // that batch is refused on the item's own failure, before anything.
         let passable: &[usize] = if payload.atomic.unwrap_or(false) {
             &[]
         } else {
@@ -1702,11 +1450,6 @@ async fn handle_write_attempt(
         !scratch.items.contains_key(&index)
             && matches!(target_family(&item.target), Ok(TargetFamily::File))
     });
-    // A file-bearing batch holds the store lock from head resolution through the
-    // seal, and dispatches its resource items inside that hold. A rebase action
-    // dispatched there would queue on the lock its own batch holds and never be
-    // served. Refused here, before preview or any acquisition, so the preview
-    // answers exactly what the apply would.
     if has_file_targets {
         if let Some(index) = rebase_item_index(&payload.changes) {
             return deny_change(
@@ -1724,8 +1467,6 @@ async fn handle_write_attempt(
         }
     }
 
-    // Direct-to-base remains forbidden: a thread's commit would land on the
-    // default branch with no pull request.
     if commits_to_branch(
         payload.commit_msg.is_some(),
         payload.preview.unwrap_or(false),
@@ -1746,12 +1487,6 @@ async fn handle_write_attempt(
         return result;
     }
 
-    // Rename items default to the preview path: a bare `mode:"rename"` call
-    // computes the edit set and returns it (plus apply_uri) WITHOUT mutating, so
-    // the agent never has to pass preview:true. The `mode:"apply"` round-trip
-    // re-runs the stored call with preview=Some(false), which falls through to
-    // the mutating path below. An explicit `preview:false` is the one-shot-apply
-    // escape hatch.
     if payload.preview.is_none()
         && payload
             .changes
@@ -1785,9 +1520,6 @@ async fn handle_write_attempt(
         .await;
     }
 
-    // Targets are canonical now, and preview/apply have selected the actual
-    // mutating batch. Only filing doors need shared advisory enrichment and
-    // the single wait shared by the batch's filing receipts.
     let filing_batch = payload.changes.iter().any(|item| {
         item.mode == ChangeMode::Append
             && matches!(
@@ -1805,15 +1537,6 @@ async fn handle_write_attempt(
             payload.changes.len()
         );
 
-        // Resolve what this batch would actually DO, before any of it happens.
-        //
-        // Ahead of the fence on purpose. Whether a change may cross a filesystem
-        // boundary and whether it may rewrite this workspace's capability set are
-        // different questions with different answers, and asking them in this order
-        // means an agent under `fence: ask` is refused for the real reason instead
-        // of first being prompted about a host path it was never going to be
-        // allowed to write. It also means `fence: allow` skips nothing: containment
-        // policy relaxes containment, never authority.
         let prepared = cairn_core::internal::authorization::prepare::prepare_batch(
             orch,
             request,
@@ -1821,15 +1544,11 @@ async fn handle_write_attempt(
             &scratch_indices,
         )
         .await;
-        // Every item's refusal is answered before any card is raised for another:
-        // a batch that cannot succeed must not spend an approval on its way to
-        // failing.
         for (index, outcome) in &prepared {
             match outcome {
                 cairn_core::internal::authorization::prepare::Prepared::Refused(message) => {
                     return deny_change(&payload.changes, *index, message.clone());
                 }
-                // A target with no nameable place cannot be approved at all.
                 cairn_core::internal::authorization::prepare::Prepared::Invalid(error) => {
                     return deny_change(&payload.changes, *index, format!("Refused: {error}"));
                 }
@@ -1837,22 +1556,9 @@ async fn handle_write_attempt(
             }
         }
 
-        // Logical namespace fence (writes). Repository-relative names are always
-        // handled by the runner logical-head transaction and never joined to cwd.
-        // Detect explicit host paths up front
-        // and gate it BEFORE applying anything, so a suspend leaves no partial side
-        // effects and the slow-path resume can safely re-drive the whole batch.
-        // `allow_escape` then permits the approved escaping write(s) on the apply
-        // path. Resolution is once per call:
-        //   - no active run -> host-path writes refused
-        //   - fence allow -> writes anywhere, no fence
-        //   - fence ask/deny -> fence each escaping target; allow_escape iff any
-        //     escaping target was approved.
         let allow_escape = {
             use cairn_core::internal::authorization::fence;
             use cairn_core::models::Fence;
-            // Resource-only changes (cairn:// mutations, todos, return, messages)
-            // never reach the filesystem, so they never touch the fence path.
             if !has_file_targets {
                 false
             } else {
@@ -1886,7 +1592,7 @@ async fn handle_write_attempt(
                                     true,
                                 )
                             else {
-                                continue; // invalid target — the apply path reports it
+                                continue;
                             };
                             let Ok(full) =
                                 cairn_core_base::git::file_targets::resolve_change_target(
@@ -1897,17 +1603,9 @@ async fn handle_write_attempt(
                             else {
                                 continue;
                             };
-                            // Anything not classified as a logical target must be an
-                            // explicit absolute host path. Traversal and malformed
-                            // targets fail later without receiving a capability.
                             if !full.is_absolute() {
                                 continue;
                             }
-                            // Temp dirs + toolchain caches are in the sandbox
-                            // writable set, so a structured write there is
-                            // in-sandbox (parity with a shell write under `run`) and
-                            // takes no prompt. Mark the escape so the apply path
-                            // permits the absolute target, but don't raise the fence.
                             if cairn_core_base::git::file_targets::path_within_any(
                                 &full,
                                 &in_sandbox,
@@ -1948,27 +1646,10 @@ async fn handle_write_attempt(
             }
         };
 
-        // Named authority boundaries for workspace configuration.
-        //
-        // A workspace settings write or a workspace MCP mutation changes what every
-        // FUTURE agent in this workspace can do, which is an authority question,
-        // not a containment one. This used to be gated by raising the fence on
-        // `~/.cairn/settings.yaml` as though it were an ordinary host path escape;
-        // that prompt could only say "a file outside the project is being written",
-        // when the thing the operator actually needed to decide was whether to hand
-        // over a capability. The authorization service names the scope instead, and
-        // the approval it produces is journaled, listable, and revocable.
-        //
-        // Raised before any change applies, so a suspend leaves no partial side
-        // effects. Each authority-bearing section or server is adjudicated in turn;
-        // a suspend re-drives the whole batch on resume, at which point the granted
-        // one passes and the next unapproved one prompts.
         let authority_requests: Vec<(usize, AuthorityRequest)> = prepared
             .into_iter()
             .filter_map(|(index, outcome)| match outcome {
                 cairn_core::internal::authorization::prepare::Prepared::Authority(request) => {
-                    // Non-atomic queue moves own their one-item ask and return
-                    // from dispatch; they must not take the batch's continuation.
                     let deferred_move = !payload.atomic.unwrap_or(false)
                         && matches!(
                             request.scope.place,
@@ -1980,7 +1661,6 @@ async fn handle_write_attempt(
                             .is_some_and(|p| p.get("move").is_some());
                     (!deferred_move).then_some((index, request))
                 }
-                // Already returned above; nothing reaches here.
                 cairn_core::internal::authorization::prepare::Prepared::Invalid(_)
                 | cairn_core::internal::authorization::prepare::Prepared::Refused(_) => None,
             })
@@ -1992,8 +1672,6 @@ async fn handle_write_attempt(
             };
             let deny =
                 |index: usize, msg: String| -> String { deny_change(&payload.changes, index, msg) };
-            // An instrument has no one to ask and holds no grant: an approval
-            // boundary is closed to it rather than raised.
             if let Some(origin) = request.row_write_origin() {
                 let index = authority_requests[0].0;
                 return deny(
@@ -2004,16 +1682,11 @@ async fn handle_write_attempt(
                     ),
                 );
             }
-            // An authenticated principal is the one hard requirement: a grant has to
-            // be attributable to someone, so a request with no resolvable run is
-            // refused rather than written.
             let Some(actor) =
                 cairn_core::internal::authorization::resolve_actor(orch, request).await
             else {
                 let (index, first) = &authority_requests[0];
                 let message = match first {
-                    // A queue act is a thread's to ask for; the operator's own
-                    // Position and membership actions are on the queue page.
                     first if first.requires_thread_binding() => format!(
                         "Denied: to {} is a named authority boundary, and only a run acting for a \
                      thread can ask the operator for it. The operator moves held work and starts \
@@ -2027,12 +1700,6 @@ async fn handle_write_attempt(
                 };
                 return deny(*index, message);
             };
-            // The fence policy answers only "is there anyone to ask". An
-            // unresolvable policy is not evidence that nobody is there — a run
-            // without an execution snapshot still has an operator — so it defaults
-            // to asking. Hard-denying here would make the boundary unreachable for
-            // such a run even when it holds a standing grant, which is the opposite
-            // of what a grant is for.
             let fence_mode = match cairn_core::internal::authorization::fence::resolve_run_fence(orch, request).await {
             cairn_core::internal::authorization::fence::RunFenceResolution::Resolved(_, mode) => mode,
             cairn_core::internal::authorization::fence::RunFenceResolution::Unavailable(error) => return error,
@@ -2068,14 +1735,6 @@ async fn handle_write_attempt(
             }
         }
 
-        // Logical namespace fence for explicit repository-host operations. Creating
-        // a project initializes an arbitrary `repoPath`, attach-remote runs git on
-        // the project's live repository, and export writes the project's record to
-        // a local directory. They route through the same fence keyed on the target
-        // path. Pure-DB project writes (rename/hide, or a create with an empty
-        // repoPath) return no crossing and skip this. Raised before any change
-        // applies. Resolving the crossing for attach-remote needs a DB lookup, so
-        // detection is async.
         let mut project_crossing = None;
         for (index, item) in payload.changes.iter().enumerate() {
             if let Some(crossing) = orch.resources().project_write_crossing(orch, item).await {
@@ -2123,19 +1782,13 @@ async fn handle_write_attempt(
             delivery.note_items(payload.changes.len());
         }
 
-        // Resolve the provider call before either serialization boundary: file
-        // batches use the store lock, and any batch carrying a resource item also
-        // claims the replay ledger itself before dispatching any effects.
         let write_call = match replay::invoking_write_call(orch, request).await {
             Ok(call) => call,
             Err(unavailable) => return refused_delivery(&payload.changes, &unavailable.message()),
         };
 
-        // A generated draft is a new revision of its generation (it clears the
-        // revision's verification and the profile shown), so it applies only
-        // under this ledger's resource claim: a delivery that cannot name its own
-        // call, or that rides a file batch's ledger, could be a second delivery
-        // landing as a second revision.
+        // WHY: a generated draft is a new revision that clears verification, so it applies
+        // only under its own call's resource claim, never under a file batch's ledger.
         let draft_item = payload
             .changes
             .iter()
@@ -2149,14 +1802,6 @@ async fn handle_write_attempt(
             );
         }
 
-        // The logical coordinate and every anchor evaluation must belong to the
-        // same writer epoch as publication. A locked write holds the store lock
-        // from here to the seal. An optimistic one reads the head without it and
-        // takes the lock only to seal, re-reading the head, the replay ledger, and
-        // the branch's held work under it first (I3, I5): any of them changed, and
-        // the write runs again locked. Optimistic only where nothing before the
-        // seal has a side effect — every item a file edit, no host-path escape or
-        // authority prompt that a second run would raise again.
         let optimistic = locking == WriteLocking::Optimistic
             && has_file_targets
             && !has_scratch
@@ -2169,8 +1814,6 @@ async fn handle_write_attempt(
         if optimistic {
             *epoch = ReplayEpoch::Unchecked;
         }
-        // A recorded delivery owns its sealed answer, even if the branch or its
-        // declaration can no longer be prepared. It never interprets the patch again.
         if has_file_targets {
             if let Some(call) = write_call.as_ref() {
                 match replay::recorded_report_checked(&orch.db.local, call).await {
@@ -2217,8 +1860,6 @@ async fn handle_write_attempt(
         } else {
             None
         };
-        // Immutable preparation does not reserve the branch for the whole patch
-        // interpretation. Reserve only before taking the mutation guard.
         let mut write_reservation = None;
         let mut write_store_guard = if has_file_targets && !optimistic {
             #[cfg(feature = "test-utils")]
@@ -2269,10 +1910,6 @@ async fn handle_write_attempt(
         };
         let mut store_trace = write_store_guard.as_ref().map(|guard| guard.trace());
 
-        // The replay guard. The lookup belongs inside the store-lock epoch that the
-        // matching record is written in: that is what serializes two deliveries of
-        // one call against each other, so the second cannot read an empty ledger
-        // while the first is still publishing.
         if has_file_targets {
             if let Some(call) = write_call.as_ref() {
                 let recorded = match replay::recorded_report_checked(&orch.db.local, call).await {
@@ -2285,8 +1922,6 @@ async fn handle_write_attempt(
                     }
                 };
                 if recorded.is_some() {
-                    // The row itself now owns completion. Release the repository-wide
-                    // lock before waiting on or resuming remote work for this call.
                     drop(write_store_guard);
                     drop(write_reservation);
                     *epoch = ReplayEpoch::Checked;
@@ -2375,7 +2010,6 @@ async fn handle_write_attempt(
         } else {
             None
         };
-        // Held work lands ahead of this write, and landing it needs the lock.
         if optimistic {
             if let Some(resolution) = logical_resolution.as_ref() {
                 let held = cairn_core::internal::runs::batches::held::held_rows(
@@ -2534,9 +2168,6 @@ async fn handle_write_attempt(
         {
             test_pause::interpreting(request.tool_use_id.as_deref(), &resolution.commit_id, base);
         }
-        // Planning and publication must use the same immutable tree. Preparation
-        // may carry the branch onto a newer base; re-plan instead of publishing
-        // definitions synthesized from the previous head.
         if library_plan_commit.as_ref().is_some_and(|commit| {
             logical_resolution
                 .as_ref()
@@ -2559,8 +2190,6 @@ async fn handle_write_attempt(
             })
             .await;
         }
-        // The same holds for the configuration store: a plan made on a store
-        // commit that has since moved is re-planned, before any claim or effect.
         if let Some(plan) = store_plan.as_ref() {
             match workspace_store::current_sha(orch, &plan.project_id).await {
                 Ok(sha) if sha == plan.sha => {}
@@ -2639,9 +2268,6 @@ async fn handle_write_attempt(
             }
         }
 
-        // Preparation may replay or adopt held work after the preview's initial
-        // drift check. Validate the exact snapshot this attempt will interpret;
-        // an optimistic seal retries here if that immutable head moves.
         for expected in expected_hashes.iter().filter(|hash| {
             matches!(
                 hash.kind.as_str(),
@@ -2661,8 +2287,6 @@ async fn handle_write_attempt(
                     .map(|plan| plan.effects_hash().into())
                     .ok_or_else(|| "no Workspace configuration effects are planned".to_string())
             } else if expected.kind == "resource-effects" {
-                // This attempt's own plan, so a source that moved after the
-                // preview cannot publish bytes the preview never showed.
                 Ok(
                     cairn_core::internal::resource_support::values::resource_file_effects_hash(
                         &file_effects,
@@ -2692,8 +2316,6 @@ async fn handle_write_attempt(
             }
         }
 
-        // Blocking appends (task/question collections) are deferred to the end of the
-        // call and run as a single group; everything else applies first in order.
         let mut blocking_indices: Vec<usize> = payload
             .changes
             .iter()
@@ -2728,8 +2350,6 @@ async fn handle_write_attempt(
                 .unwrap_or_else(|e| format!("Failed to serialize change report: {e}"));
             }
         };
-        // A resume-gate write parks its call too, so it is held to the blocking
-        // group's rule: one call waits on one thing.
         let mut resume_gate_indices = Vec::new();
         for (index, item) in payload.changes.iter().enumerate() {
             if refused.iter().any(|failure| failure.index == index)
@@ -2766,27 +2386,15 @@ async fn handle_write_attempt(
         }
 
         let atomic = payload.atomic.unwrap_or(false);
-        // A file-only batch has no effect before its commit, and records its row at
-        // that seal. A batch carrying a resource item has effects before it, so it
-        // claims its row here, before dispatching anything. For a mixed batch this
-        // runs under the store lock, so the locked replay check above already saw
-        // any row a previous delivery claimed.
         let has_resource_items = payload
             .changes
             .iter()
             .any(|item| matches!(target_family(&item.target), Ok(TargetFamily::Resource)));
-        // A claimed write's progress: checkpointed after each resource item and at
-        // its commit, stopped between items or before the commit by an operator
-        // Stop, and sealed if this future is dropped before it finalizes (see
-        // `replay::ResourceWriteProgress`). Every return past the claim settles it
-        // through `settle_claim`.
         let mut resource_progress: Option<replay::ResourceWriteProgress> = None;
         if let Some(call) = write_call
             .as_ref()
             .filter(|_| !has_file_targets || has_resource_items || has_scratch)
         {
-            // The claim is this write's first effect: from here a dropped
-            // callback lets it reach its next boundary instead of aborting it.
             if !cairn_core::internal::callback::delivery::begin_delivery_effect() {
                 return replay::stopped_unclaimed_report(&payload, &[], &[], atomic);
             }
@@ -2803,8 +2411,6 @@ async fn handle_write_attempt(
                         orch, call, &payload, atomic,
                     ));
                 }
-                // Never a gate on the effect: the write proceeds as an
-                // unidentified one would, with no confirmed record.
                 replay::ResourceClaim::Unrecorded {
                     reason,
                     admitted_by_ms,
@@ -2843,8 +2449,6 @@ async fn handle_write_attempt(
                                 .unwrap_or("append")
                                 .to_string(),
                             kind: "replay".to_string(),
-                            // A retransmission waited only what was left of its
-                            // own answer bound.
                             error: call.stalled_error(replay::collision_wait(remaining)),
                         }],
                         None,
@@ -2877,26 +2481,15 @@ async fn handle_write_attempt(
         let mut recorded_changes = Vec::new();
         let mut logical_mutations = Vec::new();
         let mut first_file_change: Option<IndexedChange<'_>> = None;
-        // create-pr artifacts stored under this batch's store guard; their pull
-        // requests are synced in completion, after the guard is released.
         let mut deferred_pr_syncs: Vec<(usize, String, String, cairn_pr::actions::DeferredPrSync)> =
             Vec::new();
         let mut store_publication = workspace_store::StorePublication::default();
-        // The resume-gate write this batch defers to its end, once the loop
-        // reached it without refusing it.
         let mut deferred_gate: Option<usize> = None;
         let mut index = 0;
 
         while index < payload.changes.len() {
             let item = &payload.changes[index];
 
-            // An item whose `cairn:~` shorthand never reached a real resource — the
-            // home lookup failed, or the rename it resolved through did not apply —
-            // is refused here, in the vocabulary of the shorthand the caller wrote.
-            // Dispatching it would instead fail downstream against a canonical URI
-            // the caller never typed, in whatever terms that dispatcher happens to
-            // use. A refused item also leaves the deferred blocking group, so a
-            // target that resolves to nothing is not run at the end of the call.
             if let Some(error) = home_targets.blocked(index, &applied) {
                 blocking_indices.retain(|blocked| *blocked != index);
                 let IndexedFailure { failure, .. } = *build_failure(index, item, error);
@@ -3004,12 +2597,6 @@ async fn handle_write_attempt(
                 continue;
             }
 
-            // Rename is its own branch: its target is a file URI (so the contiguous
-            // File slice below would otherwise swallow it), but the edit set is
-            // computed out of band by the structural engine, not the textual file path.
-            // A `cairn://` resource target with mode=rename is not a structural rename;
-            // let it fall through to the resource dispatch, which rejects it through the
-            // contract gate as an unsupported mutation rather than a rename-payload error.
             if item.mode == ChangeMode::Rename
                 && matches!(target_family(&item.target), Ok(TargetFamily::File))
             {
@@ -3130,9 +2717,6 @@ async fn handle_write_attempt(
             };
 
             if family == TargetFamily::Resource {
-                // Blocking appends run after all other changes, as one group,
-                // and so does a resume-gate write, whose admission parks the
-                // call: everything else in the batch applies before it.
                 if blocking_append_kind(item).is_some() {
                     index += 1;
                     continue;
@@ -3142,8 +2726,6 @@ async fn handle_write_attempt(
                     index += 1;
                     continue;
                 }
-                // Reported with the batch's one store publication: nothing of
-                // it is left to dispatch, or for a Stop to land before.
                 if store_publication.reported(index) {
                     index += 1;
                     continue;
@@ -3162,10 +2744,6 @@ async fn handle_write_attempt(
                     )
                     .await;
                 }
-                // A batch with file targets holds its store guard through here; a
-                // resource item on that store runs under it. A Workspace library
-                // item is never dispatched: the first one publishes the batch's
-                // whole store plan and reports every Workspace item's outcome.
                 let store_item = store_plan
                     .as_ref()
                     .filter(|plan| plan.mutations.contains_key(&index));
@@ -3173,10 +2751,6 @@ async fn handle_write_attempt(
                     Some(plan) => plan.mutations.keys().copied().collect(),
                     None => vec![index],
                 };
-                // A stopped write stops here, between items: an item already
-                // dispatching runs to completion. Admission checks the stop and
-                // marks the items running in one step, so an item a deadline
-                // answer called not started never runs after it.
                 if let Some(progress) = resource_progress.as_mut() {
                     if !progress.begin(index, &admitted, &applied, &failures) {
                         return seal_stopped_before_commit(
@@ -3188,9 +2762,6 @@ async fn handle_write_attempt(
                         .await;
                     }
                 } else if !cairn_core::internal::callback::delivery::admit_effect(&admitted) {
-                    // No ledger claim (the call could not be named), but the item is
-                    // still an effect: its delivery's stop and abandonment hold here
-                    // exactly as a claimed write's do.
                     return stop_unclaimed(
                         &payload,
                         &deferred_pr_syncs,
@@ -3358,8 +2929,6 @@ async fn handle_write_attempt(
         let had_file_change = first_file_change.is_some();
         let mut publication_requirement =
             cairn_core::merge_requests::queries::PublicationRequirement::DeferredUntilPublication;
-        // The publication ladder's second rung, carried out of the transaction:
-        // `Err` means the commit reached the jj bookmark but not the branch ref.
         let mut export = Ok(());
         let mut ordinary_ledger_claim = replay::LedgerClaim::NotClaimed;
         if optimistic && first_file_change.is_some() {
@@ -3408,8 +2977,8 @@ async fn handle_write_attempt(
             let resolution = logical_resolution
                 .as_ref()
                 .expect("file writes require a resolved logical head");
-            // Nothing is sealed yet, and an optimistic batch is all file items,
-            // so refusing on an unreadable ledger leaves nothing applied.
+            // WHY: an optimistic batch holds only file items, so refusing on an unreadable
+            // ledger here leaves nothing applied.
             let replayed = match write_call.as_ref() {
                 Some(call) => match replay::recorded_report_checked(&orch.db.local, call).await {
                     Ok(recorded) => recorded.is_some(),
@@ -3493,10 +3062,6 @@ async fn handle_write_attempt(
             write_store_guard = guard;
         }
         if let Some(first_file_change) = first_file_change {
-            // Nothing is committed yet, so the commit is one more step a Stop can
-            // land before, exactly like a resource item. Past this point the
-            // commit is this write's effect, and a dropped callback lets it finish
-            // and record its row rather than cutting it off between the two.
             if let Some(progress) = resource_progress.as_mut() {
                 if !progress.committing(&applied, &failures) {
                     return seal_stopped_before_commit(
@@ -3512,8 +3077,6 @@ async fn handle_write_attempt(
                 &failures,
                 &scratch_indices,
             )) {
-                // Unclaimed: no row is recorded, so a file-only write stays freely
-                // retryable, exactly as one that published nothing always was.
                 return stop_unclaimed(
                     &payload,
                     &deferred_pr_syncs,
@@ -3615,17 +3178,8 @@ async fn handle_write_attempt(
             #[cfg(feature = "test-utils")]
             test_pause::published(request.tool_use_id.as_deref()).await;
 
-            // Record the publication against the call that produced it, still inside
-            // the epoch that published it, so a crash cannot leave a landed commit
-            // with no ledger row for a later delivery to find. A claimed write
-            // checkpoints its row, still behind the pending marker. An unclaimed
-            // file-only one records only if it actually sealed a commit: a write that
-            // published nothing has no application to suppress and should stay
-            // freely retryable.
-            //
-            // A file-only write's items take effect here, at commit acceptance:
-            // the snapshot says so before any bookkeeping, so a later ledger
-            // failure cannot erase the effect from the answer.
+            // WHY: the commit is noted before the ledger write, so a ledger failure cannot
+            // erase an accepted commit from the answer.
             if resource_progress.is_none() {
                 if let (Some(delivery), Some(sha)) = (
                     cairn_core::internal::callback::delivery::current_delivery(),
@@ -3664,13 +3218,10 @@ async fn handle_write_attempt(
             }
             drop(_seal_phase);
         }
-        // Local publication and its crash-resumable replay claim are durable. Remote
-        // origin, cloud, GitHub, artifact, and check work must not serialize every
-        // repository writer behind this call.
         drop(write_store_guard);
         drop(write_reservation);
-        // Boxed so a resource-only write does not carry the whole completion future
-        // on its poll stack.
+        // WHY: boxed so a resource-only write does not carry the completion future on its
+        // poll stack.
         let completion = Box::pin(async {
             if commit
                 .as_ref()
@@ -3702,8 +3253,6 @@ async fn handle_write_attempt(
                     });
                 }
             };
-            // The branch the origin push below publishes, when it runs: a deferred
-            // create-pr sync on that branch does not push it a second time.
             let pushed_branch = matches!(
                 publication_requirement,
                 cairn_core::merge_requests::queries::PublicationRequirement::RequiredForOpenPr
@@ -3714,11 +3263,6 @@ async fn handle_write_attempt(
                     .map(|resolution| resolution.rev.clone())
             })
             .flatten();
-            // The publication ladder past the store transaction: the export already ran
-            // under the store lock inside it, and the origin push runs here because it is
-            // network I/O that must not hold the lock. Both legs report the same way,
-            // because both leave the same state behind — a commit that exists only where
-            // Cairn can see it.
             let published = match (export, publication_requirement) {
             (Err(error), _) => Err(error),
             (Ok(()), cairn_core::merge_requests::queries::PublicationRequirement::RequiredForOpenPr) => {
@@ -3733,8 +3277,6 @@ async fn handle_write_attempt(
                         )
                         .await
                     }
-                    // Only a file change reaches a required push, and a file change
-                    // cannot be prepared without a resolved logical head.
                     None => Ok(None),
                 }
             }
@@ -3772,8 +3314,6 @@ async fn handle_write_attempt(
                     kind: "publication".to_string(),
                     error: error.clone(),
                 });
-                // The branch these pull requests present did not reach origin, so
-                // none of them is synced, and none is pushed again here.
                 for (index, target, mode, deferral) in &deferred_pr_syncs {
                     settle_deferred_pr_sync(&mut applied, *index, "pull request not synced");
                     failures.push(ChangeFailure {
@@ -3798,9 +3338,6 @@ async fn handle_write_attempt(
                     message: Some(error),
                 });
                 let report = change_report_json(applied, failures, commit, atomic);
-                // The ledger recorded `committed` inside the store lock, before the
-                // export and push could say otherwise. Correct it here or a redelivery of
-                // this same call is answered, durably, with a success that did not happen.
                 if let (Some(call), replay::LedgerClaim::Claimed) =
                     (write_call.as_ref(), ordinary_ledger_claim)
                 {
@@ -3808,7 +3345,6 @@ async fn handle_write_attempt(
                 }
                 return settle_claim(&mut resource_progress, report).await;
             }
-            // No store guard or branch reservation is held from here on.
             let pushed_head = published.ok().flatten();
             let pushed =
                 pushed_branch
@@ -3891,13 +3427,6 @@ async fn handle_write_attempt(
                 }
             }
 
-            // when:write check runner: a write that sealed a source-touching commit
-            // fires the affected when:write checks against that sealed commit, streams
-            // their output live into this tool's transcript, and appends a compact
-            // pass/fail line to the change report — or a pending line once the bounded
-            // inline wait elapses, with the wave finishing in the background. Gated on
-            // an actual file change that produced a real commit sha — a
-            // cairn://-resource-only write has no file change and never triggers.
             let sealed_sha = commit.as_ref().and_then(|report| report.sha.clone());
             let check_summary: Option<String> = if let (true, Some(sealed_sha)) =
                 (had_file_change, sealed_sha.as_deref())
@@ -3905,17 +3434,10 @@ async fn handle_write_attempt(
                 let run_context = cairn_core_base::run_context::lookup_run(&orch.db.local, request)
                     .await
                     .ok();
-                // The wave is keyed by the call the ledger is keyed by, so
-                // the two never name different calls.
                 let tool_use_id = write_call
                     .as_ref()
                     .map(|call| call.tool_use_id().to_string())
                     .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-                // This write sealed a source-touching commit → the branch advanced.
-                // Cancel any in-flight when:review suite for this job so the write-cadence
-                // checks below and the agent's next manual run inherit the freed CPU
-                // rather than competing with a dying suite. See
-                // cancel_stale_review_on_branch_advance for the rationale and job-id scoping.
                 if let Some(ctx) = run_context.as_ref() {
                     cairn_core::internal::execution::checks::cancel_stale_review_on_branch_advance(
                         orch,
@@ -3924,8 +3446,6 @@ async fn handle_write_attempt(
                     )
                     .await;
                 }
-                // `logical_resolution` was resolved before this write applied, so its
-                // commit is the parent; the wave evaluates the commit just sealed.
                 let target = match logical_resolution.as_ref() {
                     Some(branch) => {
                         cairn_core::internal::execution::checks::WriteCheckTarget::Sealed {
@@ -3956,16 +3476,10 @@ async fn handle_write_attempt(
                     .as_ref()
                     .and_then(|prepared| prepared.coordinate.advance_pending.clone());
             }
-            // From here the carrier settles the row itself: the blocking group
-            // through its own checkpoints, everything else just below.
             if let Some(progress) = resource_progress.as_mut() {
                 progress.disarm();
             }
             let mut blocking_checkpointed = false;
-            // The group is an effect too, and may be this delivery's first: it is
-            // admitted like any item. A stopped write (a deadline, an operator
-            // Stop, a dropped transport) or an abandoned one starts none of it,
-            // and its report says so.
             let blocking_group = blocking_kind.filter(|_| !blocking_indices.is_empty());
             let blocking_admitted = blocking_group.is_some()
                 && cairn_core::internal::callback::delivery::admit_effect(&blocking_indices);
@@ -3983,8 +3497,6 @@ async fn handle_write_attempt(
             }
             if let Some(kind) = blocking_group.filter(|_| blocking_admitted) {
                 let mut blocking_request = request.clone();
-                // Questions and child tasks link to the call the ledger is keyed
-                // by, and to no call when this delivery has none.
                 blocking_request.tool_use_id = write_call
                     .as_ref()
                     .map(|call| call.tool_use_id().to_string());
@@ -3994,8 +3506,6 @@ async fn handle_write_attempt(
                         &check_summary,
                     );
                     if resource_progress.is_some() {
-                        // This delivery holds the resource claim, and its per-item
-                        // checkpoints already follow the marker: update behind it.
                         replay::update_blocking_checkpoint(
                             &orch.db.local,
                             call,
@@ -4018,9 +3528,6 @@ async fn handle_write_attempt(
                 match checkpoint {
                     Ok(()) => {
                         blocking_checkpointed = write_call.is_some();
-                        // The group's appends are dispatched together. Each
-                        // producer marks what it created applied before it
-                        // waits for a result: waiting is not failing.
                         let delivery = cairn_core::internal::callback::delivery::current_delivery();
                         if let Some(delivery) = delivery.as_ref() {
                             delivery.note_items(payload.changes.len());
@@ -4044,9 +3551,6 @@ async fn handle_write_attempt(
                             for (index, _) in &outcome.failures {
                                 delivery.note_item(*index, ItemState::Failed);
                             }
-                            // The group returned, so nothing of it still runs;
-                            // an append it neither listed nor marked cannot be
-                            // vouched for.
                             let snapshot = delivery.snapshot();
                             for &index in &blocking_indices {
                                 if snapshot.items.get(index) == Some(&ItemState::Running) {
@@ -4075,10 +3579,6 @@ async fn handle_write_attempt(
                         }
                         report.partial_success =
                             !report.applied.is_empty() && !report.failures.is_empty();
-                        // The checkpoint above was taken before the group created
-                        // anything. Re-save it so the report a parked parent resumes
-                        // into, and the one a redelivery replays, list the tasks this
-                        // call created even if the final report is never written.
                         if let (Some(call), true) = (write_call.as_ref(), lists_effects) {
                             let outer = append_check_summary(
                                 serde_json::to_string(&report).expect("write report serializes"),
@@ -4108,11 +3608,6 @@ async fn handle_write_attempt(
                     }
                 }
             }
-            // The resume-gate write runs last, after everything else in the
-            // batch applied (the group check above refused a second gate or a
-            // blocking group beside it). Its admission parks the call before
-            // its version is published; the call's result is the hand-off,
-            // and the gate owner's answer lands on the same call.
             if let Some(gate_index) = deferred_gate {
                 let item = &payload.changes[gate_index];
                 if cairn_core::internal::callback::delivery::admit_effect(&[gate_index]) {
@@ -4209,8 +3704,6 @@ async fn handle_write_attempt(
 
 #[cfg(test)]
 mod resume_gate_group_tests {
-    /// Ordinary items ride beside one resume-gate write; a second gate or a
-    /// blocking append does not.
     #[test]
     fn a_gate_shares_its_call_only_with_items_that_do_not_wait() {
         assert_eq!(super::resume_gate_group_refusal(0, true), None);
@@ -4220,11 +3713,6 @@ mod resume_gate_group_tests {
     }
 }
 
-/// Why a batch carrying `gates` resume-gate writes cannot run, if it cannot.
-/// A resume-gate write parks its call, and one call waits on one thing: a
-/// batch carries at most one, and none beside a blocking append
-/// (`with_blocking`), which waits too. Ordinary items beside it apply first;
-/// the gate write runs last.
 fn resume_gate_group_refusal(gates: usize, with_blocking: bool) -> Option<String> {
     if gates > 1 {
         return Some(
@@ -4238,8 +3726,6 @@ fn resume_gate_group_refusal(gates: usize, with_blocking: bool) -> Option<String
     })
 }
 
-/// What is left of the call's answer bound: the most a best-effort step on
-/// the write's own path may spend. `None` for an unbounded call.
 fn remaining_answer_time(request: &McpCallbackRequest) -> Option<std::time::Duration> {
     use cairn_common::callback_contract::{effective_answer_bound, HostAnswerBound};
     match effective_answer_bound(request) {
@@ -4253,9 +3739,6 @@ fn remaining_answer_time(request: &McpCallbackRequest) -> Option<std::time::Dura
     }
 }
 
-/// An item dispatched by a write holding no ledger claim has returned: copy
-/// what it did into the delivery's snapshot, as a claimed write's progress
-/// does, so an answer composed from the snapshot never calls it not started.
 fn note_unclaimed_settled(
     dispatched: &[usize],
     applied: &[AppliedChange],
@@ -4280,8 +3763,6 @@ fn note_unclaimed_settled(
     }
 }
 
-/// The items a write's commit takes effect for: its file items that did not
-/// already fail.
 fn file_commit_indices(
     changes: &[cairn_core::internal::callback::types::ChangeItem],
     failures: &[ChangeFailure],
@@ -4299,10 +3780,8 @@ fn file_commit_indices(
         .collect()
 }
 
-/// Settle the replay row this delivery claimed, if it holds one, with the
-/// report it is about to return. Every return past the claim comes through
-/// here: a claimed row left to the carrier's drop would be sealed as if the
-/// write had been stopped.
+// WHY: every return past a claim passes here; a claimed row left to its carrier's
+// drop is sealed as stopped.
 async fn settle_claim(
     progress: &mut Option<replay::ResourceWriteProgress>,
     report: String,
@@ -4314,9 +3793,6 @@ async fn settle_claim(
     report
 }
 
-/// Seal a claimed write that a Stop reached before its commit. A create-pr
-/// artifact it stored keeps its version, but its deferred pull-request sync
-/// never runs, and its summary says so.
 async fn seal_stopped_before_commit(
     progress: &mut replay::ResourceWriteProgress,
     deferred_pr_syncs: &[(usize, String, String, cairn_pr::actions::DeferredPrSync)],
@@ -4338,10 +3814,6 @@ async fn seal_stopped_before_commit(
     progress.seal_stopped(applied, failures).await
 }
 
-/// Stop a write holding no ledger claim at a boundary, the way
-/// [`seal_stopped_before_commit`] stops a claimed one, recording nothing: its
-/// deferred pull-request syncs never run, and its report lists what it
-/// dispatched.
 async fn stop_unclaimed(
     payload: &ChangePayload,
     deferred_pr_syncs: &[(usize, String, String, cairn_pr::actions::DeferredPrSync)],
@@ -4364,7 +3836,6 @@ async fn stop_unclaimed(
     replay::stopped_unclaimed_report(payload, applied, failures, atomic)
 }
 
-/// Replace a deferred create-pr item's pending marker with what its sync did.
 fn settle_deferred_pr_sync(applied: &mut [AppliedChange], index: usize, outcome: &str) {
     if let Some(change) = applied.iter_mut().find(|change| change.index == index) {
         change.summary = change
@@ -4373,14 +3844,8 @@ fn settle_deferred_pr_sync(applied: &mut [AppliedChange], index: usize, outcome:
     }
 }
 
-/// What a fenced `write` may target by absolute path without a prompt: what a
-/// shell write under `run` may write, excluding process-only grants. That is the
-/// static carve-outs, plus `residence` when it is a job's own directory under
-/// the scratch root, which a host spawn is granted as its `TMPDIR`. The rest of
-/// the scratch root is refused by the fence.
 fn in_sandbox_write_roots(residence: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut roots = cairn_core_base::services::sandbox::default_direct_write_extra();
-    // Strictly beneath the root: the root itself is no job's.
     if residence
         .parent()
         .is_some_and(cairn_core_base::services::sandbox::scratch_refusal::is_scratch_root_write)
@@ -4462,8 +3927,6 @@ mod in_sandbox_write_tests {
     #[test]
     fn a_jobs_own_scratch_dir_is_in_sandbox_and_its_siblings_are_not() {
         let root = cairn_common::scratch::scratch_root();
-        // A job's directory exists before anything writes into it, and the
-        // classification resolves a target through its existing ancestors.
         let own = root.join(format!("P.1.1.builder-{}", uuid::Uuid::new_v4().simple()));
         std::fs::create_dir_all(&own).unwrap();
         let roots = in_sandbox_write_roots(&own);
@@ -4471,7 +3934,6 @@ mod in_sandbox_write_tests {
         assert!(!roots.contains(&root));
         assert!(!roots.contains(&root.join("triome-45-measure")));
 
-        // A cwd that is the root itself, or no scratch dir at all, adds nothing.
         assert_eq!(
             in_sandbox_write_roots(&root),
             cairn_core_base::services::sandbox::default_direct_write_extra()
@@ -4525,8 +3987,6 @@ mod change_preview_tests {
         }
     }
 
-    /// Text modes decode at their own boundary; replacing or deleting a
-    /// non-UTF-8 file never decodes it.
     #[test]
     fn binary_files_are_replaced_and_deleted_without_decoding() {
         let binary = [0xff_u8, 0x00, 0xfe];
@@ -4565,8 +4025,6 @@ mod change_preview_tests {
         assert_eq!(hash.hash, sha256_hex(&binary));
     }
 
-    /// A planner-prepared item publishes its exact bytes, never its carrier's
-    /// payload, and refuses when the in-flight view drifted from its `before`.
     #[test]
     fn prepared_item_effects_replace_carrier_interpretation() {
         use cairn_core::internal::resource_support::values::ResourceFileMutation;
@@ -4691,10 +4149,6 @@ mod change_preview_tests {
 
     #[test]
     fn prepare_file_changes_applies_wildcard_span_specimen() {
-        // End-to-end through the change patch dispatch: the motivating specimen
-        // (head ends in `{`, tail starts with a non-closer) resolves as a span
-        // delete-and-replace, where the old global-balance net produced an
-        // unsatisfiable brace constraint.
         let mut snapshot = SnapshotFixture::default();
         let file = "specimen.rs";
         let original = "fn lookup_project_by_cwd() {\n    old_impl();\n}\n\npub async fn handle_read_resource() {\n    body();\n}\n";
@@ -4750,8 +4204,6 @@ mod change_preview_tests {
 
     #[test]
     fn prepare_file_changes_treats_escaped_marker_as_literal() {
-        // A single escaped marker is not a wildcard edit — it is a literal
-        // find/replace of the text `~~*~~`.
         let mut snapshot = SnapshotFixture::default();
         let file = "escaped.txt";
         snapshot.insert(file, "keep ~~*~~ here\n");
@@ -4812,8 +4264,6 @@ mod change_preview_tests {
         }
     }
 
-    /// Every index of a write that is refused or stops early is in its report,
-    /// as applied or as a failure.
     #[test]
     fn a_refused_or_stopped_write_reports_every_item() {
         let changes = vec![
@@ -5047,17 +4497,10 @@ mod change_preview_tests {
 
     #[test]
     fn prepare_file_changes_patch_non_unique_after_earlier_item_errors() {
-        // Bug #81: a later item's old_string is unique in the snapshot but becomes
-        // non-unique against the in-flight content an earlier item produced.
-        // The count runs against the working content the patch operates on, so
-        // item B errors with a clear count message instead of failing-and-
-        // reverting the whole batch with an empty error.
         let mut snapshot = SnapshotFixture::default();
         let file = "batch.txt";
         snapshot.insert(file, "alpha\nbeta\ngamma\n");
-        // Item A makes a second "beta" appear in the in-flight content.
         let item_a = patch_item("file:batch.txt", "gamma", "beta");
-        // Item B's old_string is unique in the snapshot but non-unique after A.
         let item_b = patch_item("file:batch.txt", "beta", "delta");
         let changes = vec![
             IndexedChange {
@@ -5121,7 +4564,6 @@ mod change_preview_tests {
     }
 
     fn assistant_rename_event(sequence: i32, id: &str, name: &str) -> (i32, String) {
-        // A bare rename call: no `preview` field in the input, mode "rename".
         (
             sequence,
             serde_json::json!({
@@ -5141,9 +4583,6 @@ mod change_preview_tests {
 
     #[test]
     fn rename_call_without_explicit_preview_is_preview_shaped() {
-        // Mirrors the runtime bug: a rename defaults to the preview path without
-        // the agent passing preview:true, so the transcript matcher must still
-        // recognize it as a preview event to mark pending and enable apply.
         let rows = vec![assistant_rename_event(11, "rename-1", "mcp__cairn__write")];
         let found = find_change_preview_in_assistant_rows("run", rows, "rename-1").unwrap();
         assert_eq!(found.tool_use_id, "rename-1");
@@ -5153,11 +4592,9 @@ mod change_preview_tests {
     fn input_is_preview_shaped_classifies_inputs() {
         use super::preview::input_is_preview_shaped;
         use serde_json::json;
-        // An explicit `preview` boolean wins in either direction.
         assert!(!input_is_preview_shaped(
             &json!({"preview": false, "changes": [{"mode": "rename"}]})
         ));
-        // Absent `preview`: only a rename item makes the call preview-shaped.
         assert!(!input_is_preview_shaped(
             &json!({"changes": [{"mode": "patch"}]})
         ));
@@ -5165,10 +4602,8 @@ mod change_preview_tests {
 
     #[test]
     fn applied_change_data_serializes_for_frontend_parser() {
-        // Pins the wire shape the todos transcript renderer parses out of a
-        // change result: applied[i].data is the post-mutation collection with
-        // camelCase TodoItem fields. If this shape drifts, the UI parser breaks
-        // silently, so this test is the contract.
+        // WHY: the todos transcript renderer parses `applied[].data` by these camelCase
+        // field names.
         let change = AppliedChange {
             index: 0,
             target: "cairn:~/todos".to_string(),
@@ -5216,11 +4651,6 @@ mod change_preview_tests {
         );
     }
 
-    /// The write's two serialization shapes, pinned in source order. A locked
-    /// write takes the lock before it resolves the head. An optimistic one
-    /// takes it after preparing and, under it, re-reads the head and the
-    /// replay ledger before the seal — the compare-and-set that makes
-    /// preparing outside the lock safe (I3, I5).
     #[test]
     fn logical_write_lock_precedes_head_resolution_and_publication() {
         let source = include_str!("mod.rs")
@@ -5284,9 +4714,6 @@ mod change_preview_tests {
     }
 }
 
-/// Advance a read-only authoring view of exact repository bytes using the same
-/// interpreter as file preview/publication. Host paths never participate in
-/// this logical view.
 pub fn advance_file_planning_bytes(
     cwd: &str,
     files: &mut std::collections::BTreeMap<String, Vec<u8>>,
@@ -5338,8 +4765,6 @@ pub fn advance_file_planning_bytes(
     Ok(())
 }
 
-/// Read only configuration plus explicitly addressed file inputs for library
-/// lowering. Unrelated repository blobs and gitignore visibility are irrelevant.
 pub fn library_planning_files(
     resolution: &cairn_core::internal::runs::branch::BranchResolution,
     request: &McpCallbackRequest,
@@ -5384,13 +4809,9 @@ mod commit_posture_tests {
 
     #[test]
     fn only_a_branch_commit_answers_to_the_direct_to_base_posture() {
-        // A store-only Workspace batch names its store commit's message.
         assert!(!commits_to_branch(true, false, false, true));
-        // Ordinary and in-tree library batches keep the existing check,
-        // including a resource-only batch that passes a message.
         assert!(commits_to_branch(true, false, true, false));
         assert!(commits_to_branch(true, false, false, false));
-        // A store plan beside checkout file edits still commits to the branch.
         assert!(commits_to_branch(true, false, true, true));
         assert!(!commits_to_branch(true, true, true, false));
         assert!(!commits_to_branch(false, false, true, false));

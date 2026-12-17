@@ -742,7 +742,8 @@ search before filing. So every new issue's reply names the earlier issues of its
 project that look like the same work, or work it builds on: the filer can link
 one, or close the new issue as its duplicate. The receipt is advice. The issue
 and any execution it starts already exist when it runs, and nothing it finds
-can refuse, hold or undo them.
+can refuse, hold or undo them. A batch's filing receipts share one advisory
+lookup and one wait, taken once its targets are canonical.
 
 The lookup is the ranked read's own lexical lane (`search::resource::issue_matches`),
 not a second matcher. It searches the issue's title against the issues of its

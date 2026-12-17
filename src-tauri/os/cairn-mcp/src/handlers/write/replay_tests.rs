@@ -1,13 +1,8 @@
-//! The replay ledger's write identity, through the write handler's delivery:
-//! which call a redelivered write is, which report it is answered with, and
-//! that fitting a report to its client never records it under another call.
-
 use cairn_core::internal::callback::write_replay::testing::*;
 use cairn_core::internal::callback::write_replay::*;
 
 #[tokio::test]
 async fn available_transcript_wins_once_and_logs_mismatch_with_one_ledger_row() {
-    // The warning is logged by the module under test, not by `tests`.
     const REPLAY: &str = "cairn_core::callback::write_replay";
     cairn_core::log_capture::capture_log(REPLAY);
     let (orch, _dir) = identity_orch().await;
@@ -20,7 +15,6 @@ async fn available_transcript_wins_once_and_logs_mismatch_with_one_ledger_row() 
             record_report(&orch.db.local, &first, &report("saved")).await,
             LedgerClaim::Claimed
         );
-        // Even removing the event cannot change the selected identity.
         orch.db
             .local
             .execute("DELETE FROM events WHERE run_id='r'", ())
@@ -72,7 +66,6 @@ async fn carried_identity_has_no_retry_wait_and_late_event_cannot_change_it() {
                 .tool_use_id(),
             "native-or-carried"
         );
-        // Formatting happens after scope_write, under the outer dispatch scope.
         crate::handlers::write::fit_report_to_delivery(&orch, &request, report("saved"), 1).await;
         assert!(stored(&orch.db.local, &key("r", "late-transcript"))
             .await
@@ -103,11 +96,6 @@ async fn carried_identity_has_no_retry_wait_and_late_event_cannot_change_it() {
     .await;
 }
 
-/// The answered-ids read is what excludes an earlier, already-answered
-/// invocation of the identical input. When it fails, that invocation must
-/// not be adopted over the carried id (whose write would then be answered
-/// with the earlier call's report and never applied): the delivery is
-/// refused before any effect, with no row recorded.
 #[tokio::test]
 async fn an_unreadable_answered_ids_read_never_adopts_an_earlier_calls_id() {
     let (orch, _dir) = identity_orch().await;
@@ -138,10 +126,6 @@ async fn an_unreadable_answered_ids_read_never_adopts_an_earlier_calls_id() {
     }
 }
 
-/// A run that provably has no home leaves the input without a digest, so
-/// a carried id could never be verified: the delivery has no identity,
-/// exactly as before carried ids were trusted. It is never refused for
-/// being homeless, and it cannot record a digest-less row under the id.
 #[tokio::test]
 async fn a_homeless_run_ignores_its_carried_id_and_records_no_row() {
     let (orch, _dir) = identity_orch().await;
@@ -157,7 +141,6 @@ async fn a_homeless_run_ignores_its_carried_id_and_records_no_row() {
             .unwrap();
         }
     };
-    // A service job with no segment has no home.
     set_home("service", None).await;
     let resolved = scope_delivery(invoking_write_call(&orch, &request)).await;
     assert_eq!(
@@ -174,7 +157,6 @@ async fn a_homeless_run_ignores_its_carried_id_and_records_no_row() {
     .await;
     assert!(stored(&orch.db.local, &key("r", "carried")).await.is_none());
 
-    // A repaired job gives the identical redelivery a digest.
     set_home("thread", Some("thread")).await;
     let call = scope_delivery(invoking_write_call(&orch, &request))
         .await
@@ -184,10 +166,6 @@ async fn a_homeless_run_ignores_its_carried_id_and_records_no_row() {
     assert!(call.has_input_digest_for_test());
 }
 
-/// The home query failing to read (here `threads`, which the home query
-/// joins and the run lookup does not) is transient: the delivery is
-/// refused retryably before any row, never with 'different input', and
-/// the identical redelivery succeeds once the read does.
 #[tokio::test]
 async fn a_failed_home_read_refuses_retryably_before_any_row() {
     let (orch, _dir) = identity_orch().await;
