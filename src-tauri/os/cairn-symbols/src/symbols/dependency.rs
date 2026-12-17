@@ -1,24 +1,3 @@
-//! Import-graph extraction: the per-file dependency edges of a worktree.
-//!
-//! [`nav`](super::nav) answers "where is this name"; this module answers "which
-//! file does this file depend on". Both parse with the same bundled grammars and
-//! accept the same trade -- structural, not semantic. An edge is recovered in two
-//! steps that are deliberately kept apart:
-//!
-//! 1. [`specifiers`] lifts the raw specifier text out of one file's syntax tree
-//!    (`use crate::a::b`, `mod x;`, `import ... from "./y"`). Pure, per-file, and
-//!    language-shaped.
-//! 2. [`Layout`] resolves a specifier to a canonical worktree-relative path using
-//!    the project's own layout -- Cargo crate roots, tsconfig `paths`/`baseUrl`,
-//!    and workspace package names -- discovered once per walk.
-//!
-//! Only edges whose target is a walked source file are emitted, so `use std::..`
-//! and a `node_modules` import contribute nothing. That is the point: the graph
-//! describes this repository, not its dependency closure.
-//!
-//! Rust and TypeScript/JavaScript are implemented. Another grammar is a new arm
-//! in [`specifiers`] plus a resolution rule; nothing else here is language-aware.
-
 use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
@@ -28,39 +7,25 @@ use ignore::WalkBuilder;
 use super::engine::parse;
 use super::walk::relative;
 
-/// Extensions a bare TS/JS specifier is probed with, in resolution order.
 const MODULE_SUFFIXES: &[&str] = &[
     ".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs", ".d.ts",
 ];
 
-/// Rust path roots that name the language or the test harness, not this worktree.
 const RUST_EXTERNAL_ROOTS: &[&str] = &["std", "core", "alloc", "proc_macro", "test"];
 
-/// One import specifier lifted from a syntax tree, before resolution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Specifier {
-    /// The specifier as written, normalized to a single path (`crate::a::b`,
-    /// `./x`). A braced Rust use tree expands to one `Specifier` per leaf.
     pub text: String,
     pub kind: SpecifierKind,
 }
 
-/// What syntax produced a specifier, which decides how it resolves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpecifierKind {
-    /// A Rust `use` path: `crate::a::b`, `super::x`, `other_crate::y`.
     RustUse,
-    /// A Rust `mod x;` declaration with no inline body. It names a sibling
-    /// module *file*, which no `use` in this file need mention.
     RustMod,
-    /// A JS/TS module specifier: `./x`, `@/lib/y`, `@cairn/ui`.
     Module,
 }
 
-/// Lift every import specifier out of one source file.
-///
-/// A language without an arm returns empty rather than erroring: a worktree is a
-/// mix of grammars, and an unmapped one simply contributes no edges.
 pub fn specifiers(src: &str, lang: SupportLang) -> Vec<Specifier> {
     match lang {
         SupportLang::Rust => rust_specifiers(src),
@@ -89,8 +54,6 @@ fn rust_specifiers(src: &str) -> Vec<Specifier> {
                     }
                 }
             }
-            // `mod x { .. }` is an inline module: no file, no edge. Only the
-            // bodyless declaration points at another file.
             "mod_item" if node.field("body").is_none() => {
                 if let Some(name) = node.field("name") {
                     out.push(Specifier {
@@ -110,14 +73,9 @@ fn module_specifiers(src: &str, lang: SupportLang) -> Vec<Specifier> {
     let mut out = Vec::new();
     for node in ast.root().dfs() {
         let raw = match node.kind().as_ref() {
-            // `import x from "m"`, `import "m"`, and `export * from "m"` all
-            // carry the module in the same `source` field.
             "import_statement" | "export_statement" => {
                 node.field("source").map(|source| source.text().to_string())
             }
-            // `import("m")` and `require("m")`: the callee is a bare `import`
-            // node or the `require` identifier, and the module is the first
-            // string argument.
             "call_expression" => {
                 let callee = node.field("function");
                 let dynamic = callee.as_ref().is_some_and(|callee| {
@@ -150,8 +108,6 @@ fn is_string_node(kind: &str) -> bool {
     kind == "string" || kind == "template_string"
 }
 
-/// Strip the surrounding quotes from a string literal. A template literal with
-/// an interpolation is not a static specifier and is dropped.
 fn unquote(text: &str) -> Option<&str> {
     let text = text.trim();
     let quote = text.chars().next()?;
@@ -166,10 +122,6 @@ fn unquote(text: &str) -> Option<&str> {
     Some(inner)
 }
 
-/// Expand a Rust use tree into one path per leaf.
-///
-/// `a::{b, c::{d, self}}` becomes `a::b`, `a::c::d`, `a::c`. Glob and alias
-/// tails carry no extra module: `a::*` is `a`, and `a::b as c` is `a::b`.
 fn expand_use_tree(text: &str) -> Vec<String> {
     let text = text.trim().trim_end_matches(';').trim();
     let Some(open) = text.find('{') else {
@@ -188,7 +140,6 @@ fn expand_use_tree(text: &str) -> Vec<String> {
     out
 }
 
-/// Drop the alias tail and any glob segment, leaving the module path itself.
 fn normalize_use_path(text: &str) -> String {
     let text = text.trim();
     let text = text.split(" as ").next().unwrap_or(text).trim();
@@ -200,7 +151,6 @@ fn normalize_use_path(text: &str) -> String {
 }
 
 fn join_use(prefix: &str, leaf: &str) -> String {
-    // A `self` leaf inside a brace group names the prefix module itself.
     if leaf.is_empty() || leaf == "self" {
         prefix.to_string()
     } else if prefix.is_empty() {
@@ -252,14 +202,10 @@ fn split_top_level(inner: &str) -> Vec<&str> {
         .collect()
 }
 
-/// The worktree-relative path of `path`, with forward slashes on every platform
-/// so a stored edge reads the same everywhere.
 fn rel_string(root: &Path, path: &Path) -> String {
     relative(root, path).to_string_lossy().replace('\\', "/")
 }
 
-/// The directory containing `path`, or `None` when `path` has no parent inside
-/// the worktree. A top-level file yields the empty string (the worktree root).
 fn parent_dir(path: &str) -> Option<String> {
     match path.rfind('/') {
         Some(index) => Some(path[..index].to_string()),
@@ -275,8 +221,6 @@ fn join_rel(dir: &str, rest: &str) -> String {
     }
 }
 
-/// Join `spec` onto `dir` and collapse `.` / `..`. Returns `None` when the
-/// specifier climbs past the worktree root.
 fn normalize_rel(dir: &str, spec: &str) -> Option<String> {
     let mut parts: Vec<&str> = if dir.is_empty() {
         Vec::new()
@@ -295,35 +239,23 @@ fn normalize_rel(dir: &str, spec: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
-/// The project layout a specifier resolves against: which files exist, where
-/// each Cargo crate roots, and which module aliases the TypeScript configs and
-/// workspace packages declare. Discovered once per walk, reused for every file.
 #[derive(Debug, Default)]
 pub struct Layout {
     files: HashSet<String>,
     crates: Vec<RustCrate>,
-    /// Alias scopes, most specific directory first, so a nested `tsconfig.json`
-    /// wins over the root one for the files it governs.
     scopes: Vec<AliasScope>,
 }
 
 #[derive(Debug)]
 struct RustCrate {
-    /// Underscored crate name -- the form a `use` path spells, regardless of the
-    /// hyphens the Cargo package name uses.
     name: String,
-    /// Worktree-relative crate source root (the directory holding `lib.rs`).
     src_dir: String,
 }
 
 #[derive(Debug)]
 struct AliasScope {
-    /// Worktree-relative directory this scope governs; empty means the whole
-    /// worktree (workspace package names).
     dir: String,
-    /// `compilerOptions.baseUrl`, worktree-relative, when the config sets one.
     base_url: Option<String>,
-    /// Aliases, longest prefix first.
     aliases: Vec<Alias>,
 }
 
@@ -335,16 +267,12 @@ impl AliasScope {
 
 #[derive(Debug)]
 struct Alias {
-    /// The pattern with any trailing `/*` removed.
     prefix: String,
-    /// Whether the pattern ended in `*` and therefore also covers subpaths.
     wildcard: bool,
-    /// Worktree-relative substitution roots, in declaration order.
     targets: Vec<String>,
 }
 
 impl Alias {
-    /// The paths `spec` could name under this alias, most likely first.
     fn candidates(&self, spec: &str) -> Vec<String> {
         let rest = if spec == self.prefix {
             ""
@@ -367,8 +295,6 @@ impl Alias {
 }
 
 impl Layout {
-    /// Construct a layout entirely in memory from `(path, Cargo.toml text)` and
-    /// `(path, Rust source)` slices — no filesystem walk.
     pub fn from_rust_sources(cargo_manifests: &[(&str, &str)], rust_paths: &[&str]) -> Self {
         let file_set: HashSet<String> = rust_paths.iter().map(|p| (*p).to_string()).collect();
         let mut crates: Vec<RustCrate> = Vec::new();
@@ -389,12 +315,6 @@ impl Layout {
         }
     }
 
-    /// Discover the layout of `root` given the walked source files.
-    ///
-    /// The config walk is separate from the source walk because `Cargo.toml`,
-    /// `tsconfig.json`, and `package.json` are layout facts rather than graph
-    /// nodes -- they are never themselves edges. Both walks honor gitignore, so
-    /// `node_modules` and `target` cost nothing.
     pub fn discover(root: &Path, files: &[(PathBuf, SupportLang)]) -> Self {
         let file_set: HashSet<String> = files
             .iter()
@@ -435,8 +355,6 @@ impl Layout {
                         scopes.push(scope);
                     }
                 }
-                // The root package.json names the repository, not an importable
-                // module; only nested workspace packages become aliases.
                 "package.json" if !dir.is_empty() => {
                     if let Some(package) = json_string_field(&text, "name") {
                         package_aliases.push(Alias {
@@ -450,8 +368,6 @@ impl Layout {
             }
         }
 
-        // Longest crate source root first: a workspace member nested inside
-        // another crate's directory must claim its own files.
         crates.sort_by_key(|item| std::cmp::Reverse(item.src_dir.len()));
         for scope in &mut scopes {
             scope
@@ -475,9 +391,6 @@ impl Layout {
     }
 }
 
-/// The `[package] name` of a Cargo manifest, underscored to the form `use`
-/// spells. A `name.workspace = true` inheritance line carries no literal name
-/// and is skipped.
 fn cargo_package_name(text: &str) -> Option<String> {
     let mut in_package = false;
     for line in text.lines() {
@@ -503,8 +416,6 @@ fn cargo_package_name(text: &str) -> Option<String> {
     None
 }
 
-/// The alias scope one `tsconfig.json` declares. Returns `None` when the config
-/// carries neither `paths` nor `baseUrl` -- there is nothing to resolve with.
 fn tsconfig_scope(dir: &str, text: &str) -> Option<AliasScope> {
     let value: serde_json::Value = serde_json::from_str(&strip_json_comments(text)).ok()?;
     let options = value.get("compilerOptions")?;
@@ -512,8 +423,6 @@ fn tsconfig_scope(dir: &str, text: &str) -> Option<AliasScope> {
         .get("baseUrl")
         .and_then(serde_json::Value::as_str)
         .and_then(|raw| normalize_rel(dir, raw));
-    // `paths` targets are relative to `baseUrl` when one is set, and to the
-    // config's own directory otherwise.
     let alias_root = base_url.clone().unwrap_or_else(|| dir.to_string());
     let mut aliases = Vec::new();
     if let Some(paths) = options.get("paths").and_then(serde_json::Value::as_object) {
@@ -542,7 +451,6 @@ fn tsconfig_scope(dir: &str, text: &str) -> Option<AliasScope> {
     })
 }
 
-/// Split a tsconfig path pattern into its literal head and whether it wildcards.
 fn split_pattern(pattern: &str) -> (String, bool) {
     match pattern.strip_suffix('*') {
         Some(head) => (head.trim_end_matches('/').to_string(), true),
@@ -558,9 +466,6 @@ fn json_string_field(text: &str, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// `tsconfig.json` is JSON with comments and trailing commas in practice, which
-/// `serde_json` rejects. Strip both so a commented config still yields aliases
-/// instead of silently resolving nothing.
 fn strip_json_comments(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
@@ -644,9 +549,6 @@ fn strip_trailing_commas(text: &str) -> String {
 }
 
 impl Layout {
-    /// Resolve one specifier named by `from` (worktree-relative) to another
-    /// worktree-relative source file, or `None` when it leaves this worktree.
-    /// A file importing itself is not an edge.
     pub fn resolve(&self, from: &str, specifier: &Specifier) -> Option<String> {
         let resolved = match specifier.kind {
             SpecifierKind::RustUse => self.resolve_rust_use(from, &specifier.text),
@@ -656,16 +558,12 @@ impl Layout {
         (resolved != from).then_some(resolved)
     }
 
-    /// The crate whose source root contains `path`, longest root first.
     fn crate_for(&self, path: &str) -> Option<&RustCrate> {
         self.crates
             .iter()
             .find(|krate| path.starts_with(&format!("{}/", krate.src_dir)))
     }
 
-    /// The directory holding a Rust file's child modules. `lib.rs`, `main.rs`,
-    /// and `mod.rs` own their own directory; every other file owns the
-    /// directory named after its stem.
     fn rust_module_dir(path: &str) -> Option<String> {
         let parent = parent_dir(path)?;
         let stem = Path::new(path).file_stem()?.to_str()?;
@@ -692,7 +590,6 @@ impl Layout {
                 let mut consumed = 0;
                 while segments.get(consumed).copied() == Some("super") {
                     dir = parent_dir(&dir)?;
-                    // `super` never climbs out of its own crate.
                     if dir != krate.src_dir && !dir.starts_with(&format!("{}/", krate.src_dir)) {
                         return None;
                     }
@@ -715,9 +612,6 @@ impl Layout {
         self.rust_module_file(&join_rel(&dir, name))
     }
 
-    /// Walk the module path from longest to shortest: `crate::a::b::Type`
-    /// resolves to `a/b.rs` once `a/b/Type.rs` fails, because the tail segments
-    /// of a `use` name items inside a module, not deeper modules.
     fn resolve_rust_module(&self, base: &str, rest: &[&str]) -> Option<String> {
         for take in (0..=rest.len()).rev() {
             let mut candidate = base.to_string();
@@ -777,8 +671,6 @@ impl Layout {
         if self.files.contains(base) {
             return Some(base.to_string());
         }
-        // Under NodeNext a TypeScript file imports its sibling by the extension
-        // the emit will have, so `./x.js` addresses `x.ts` on disk.
         for (emitted, authored) in [
             (".js", ".ts"),
             (".jsx", ".tsx"),
@@ -808,48 +700,26 @@ impl Layout {
     }
 }
 
-/// One walked source file, measured by the same read its parse used.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceFile {
-    /// Worktree-relative path with forward slashes.
     pub path: String,
-    /// The bundled grammar that claimed this extension.
     pub language: SupportLang,
-    /// Bytes of the source this walk read. Taken from the read itself rather
-    /// than a separate `stat`, which would double the syscalls a whole-tree
-    /// walk makes for a number the read already knows.
     pub size_bytes: u64,
-    /// Newline-terminated lines. A file that is not valid UTF-8 counts zero
-    /// lines and zero bytes rather than being dropped -- it still occupies the
-    /// tree, and its shape is simply not something a text parse can report.
     pub line_count: u32,
 }
 
-/// A worktree's source inventory together with the import graph over it.
 #[derive(Debug, Default)]
 pub struct ImportGraph {
     pub files: Vec<SourceFile>,
-    /// `(from, to)` worktree-relative pairs, deduplicated and sorted so the
-    /// payload is byte-stable for the same tree.
     pub edges: Vec<(String, String)>,
 }
 
-/// Walk `root` for source files with a bundled grammar and return both the
-/// inventory and its import graph, reading each file exactly once.
-///
-/// This is the whole surface a code-map producer needs: the walk honors
-/// gitignore, the measurements come from the read the parse already performed,
-/// and the edges are resolved against the project's own layout.
 pub fn import_graph(root: &Path) -> ImportGraph {
     let walked = super::walk::source_files(root, root, None);
     let (files, edges) = collect(root, &walked);
     ImportGraph { files, edges }
 }
 
-/// Compute deduplicated, sorted `(from, to)` Rust import edges entirely in
-/// memory from `(path, Cargo.toml text)` manifests and `(path, source)` pairs.
-/// Reuses the exact same `rust_specifiers` + `Layout::resolve` machinery as
-/// `import_graph`, without requiring a filesystem checkout.
 pub fn import_edges_from_sources(
     cargo_manifests: &[(&str, &str)],
     rust_sources: &[(&str, &str)],
@@ -867,10 +737,6 @@ pub fn import_edges_from_sources(
     graph.into_iter().collect()
 }
 
-/// Every import edge among `files`, as `(from, to)` worktree-relative pairs.
-///
-/// `files` is a walked source set (see [`super::walk`]); a file that cannot be
-/// read as UTF-8 contributes no edges rather than failing the whole graph.
 pub fn edges(root: &Path, files: &[(PathBuf, SupportLang)]) -> Vec<(String, String)> {
     collect(root, files).1
 }

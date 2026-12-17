@@ -1,9 +1,3 @@
-//! Native, repo-agnostic Rust Arm-0 symbolic preparer and compact Rep S builder.
-//!
-//! Pure leaf module with zero git, database, filesystem, or model I/O: callers
-//! inject base/head file snapshots, `Cargo.toml` manifests, and unified diffs
-//! directly from an object store or in-memory fixture.
-
 pub mod analysis;
 pub mod cargo_graph;
 pub mod deltas;
@@ -28,10 +22,8 @@ pub use rep_s::{
 };
 pub use scrub::scrub;
 
-/// Canonical version identifier for this native Rust Arm-0 preparer.
 pub const PREPARER_VERSION: &str = "rust-arm0-v1";
 
-/// Tunable Arm-0 preparation budgets (all defaults repo-agnostic).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Arm0Config {
@@ -52,7 +44,6 @@ impl Default for Arm0Config {
     }
 }
 
-/// One edited `.rs` file in the patch under evaluation.
 #[derive(Debug, Clone)]
 pub struct EditedFileInput {
     pub path: String,
@@ -61,37 +52,22 @@ pub struct EditedFileInput {
     pub unified_diff: String,
 }
 
-/// Complete injected input for [`prepare_patch`].
 #[derive(Debug, Clone, Default)]
 pub struct Arm0Input {
     pub base_commit_sha: String,
     pub head_sha: String,
     pub base_cargo_manifests: BTreeMap<String, String>,
     pub head_cargo_manifests: BTreeMap<String, String>,
-    /// Normalized crate name -> base tree OID hex (for byte-stable KV-prefix keys).
     pub crate_base_tree_oids: BTreeMap<String, String>,
-    /// Normalized crate name -> `(file_path -> base_source)` for non-test `src/` files
-    /// used to render the base crate public API outline prefix.
     pub crate_base_api_sources: BTreeMap<String, BTreeMap<String, String>>,
-    /// Edited `.rs` files in `(base_commit_sha, head_sha)`.
     pub edited_files: Vec<EditedFileInput>,
-    /// Changed `Cargo.toml` manifest paths in `(base_commit_sha, head_sha)`.
-    /// Recorded in `CheckInSymbolDelta` without emitting Rust Rep S scoring units.
     pub edited_manifest_paths: Vec<String>,
-    /// Head `.rs` sources needed for module resolution, cross-crate struct lookup,
-    /// and untouched reverse-importer omission scanning.
     pub head_module_sources: BTreeMap<String, String>,
-    /// Untouched reverse-importer candidate `.rs` paths (their source is read from
-    /// `head_module_sources`).
     pub untouched_candidate_paths: Vec<String>,
-    /// Optional `(from, to)` import edges (e.g. from commit-keyed `CodeMap.imports`
-    /// or `dependency::import_edges_from_sources`) for exact reverse-importer
-    /// provenance in `CheckInSymbolDelta`.
     pub reverse_importer_edges: Vec<(String, String)>,
     pub config: Arm0Config,
 }
 
-/// Complete output of [`prepare_patch`].
 #[derive(Debug, Clone)]
 pub struct Arm0Output {
     pub preparer_version: String,
@@ -104,7 +80,6 @@ pub struct Arm0Output {
     pub untouched_flagged_files: usize,
 }
 
-/// Run the full deterministic Arm-0 pipeline and build Rep S prompt units.
 pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
     let base_layout = WorkspaceLayout::from_manifests(
         input
@@ -119,7 +94,6 @@ pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
             .map(|(p, t)| (p.as_str(), t.as_str())),
     );
 
-    // Ensure all edited head sources are also visible in the module resolution map.
     let mut head_modules = input.head_module_sources.clone();
     for ef in &input.edited_files {
         if let Some(ref hs) = ef.head_source {
@@ -164,7 +138,6 @@ pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
         );
     }
 
-    // 1. Compute base-vs-head API deltas.
     let deltas = compute_api_deltas(edited_parsed.iter().map(|(path, entry)| {
         (
             path.as_str(),
@@ -178,7 +151,6 @@ pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
     let mut all_findings: Vec<Arm0Finding> = Vec::new();
     let mut findings_by_path: BTreeMap<String, Vec<Arm0Finding>> = BTreeMap::new();
 
-    // 2. Scan edited files (both API omissions and edited-file import/lint ledger).
     for ef in &edited_files_sorted {
         let Some(ref head_src) = ef.head_source else {
             continue;
@@ -223,7 +195,6 @@ pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
         }
     }
 
-    // 3. Scan untouched reverse-importer candidates for omissions.
     let mut untouched_candidates: BTreeSet<String> = BTreeSet::new();
     for p in &input.untouched_candidate_paths {
         if !edited_set.contains(p) {
@@ -264,7 +235,6 @@ pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
         }
     }
 
-    // Rank untouched hits by (-sum_severity, -count, path) and cap at max_untouched_per_patch (default 12).
     untouched_hits.sort_by(|a, b| {
         b.2.total_cmp(&a.2)
             .then_with(|| b.1.len().cmp(&a.1.len()))
@@ -277,8 +247,6 @@ pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
         findings_by_path.insert(up.clone(), ufs.clone());
     }
 
-    // 4. Assemble CheckInSymbolDelta with source-qualified reverse-importer provenance
-    //    and changed Cargo.toml manifest ownership (without creating Rust scoring units).
     let mut delta_edited_files: BTreeSet<String> = edited_set.clone();
     for mp in &input.edited_manifest_paths {
         delta_edited_files.insert(mp.clone());
@@ -332,10 +300,6 @@ pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
         }
     }
 
-    // Attribute untouched Arm-0 findings using ONLY positively resolved AST/import
-    // provenance carried directly on each finding (never heuristic name/arity matches
-    // or diagnostic substring checks). Unverified heuristic hits remain in `findings`
-    // and scoring units, but stay out of `reverse_importer_files` and qualified maps.
     for (up, ufs, _) in &untouched_hits {
         let mut has_verified_provenance = false;
         for f in ufs {
@@ -398,7 +362,6 @@ pub fn prepare_patch(input: &Arm0Input) -> Arm0Output {
         reverse_importers_by_crate,
     };
 
-    // 5. Build byte-stable crate prefixes and Rep S units.
     let mut prefixes: BTreeMap<String, String> = BTreeMap::new();
     let mut prefix_cache: BTreeMap<String, (String, String)> = BTreeMap::new();
     let mut get_prefix = |cname: &str| -> (String, String) {

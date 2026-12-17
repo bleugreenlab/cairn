@@ -1,90 +1,40 @@
-//! The lists in a Rust file whose elements commute: what an ordered-set merge
-//! may merge element by element instead of line by line.
-//!
-//! A registry is a list two branches append to independently. A line merge sees
-//! only the lines, so two appends at one list's end are a conflict, and taking
-//! both sides' regions whole has closed a list twice (cairn/5192). This module
-//! names each list's elements, so a merge can take the union of what each side
-//! inserted and still render one list.
-//!
-//! The allowlist is deliberately conservative:
-//! - a comma-separated array literal (`[a, b]`, but never the `[x; N]` repeat);
-//! - a macro token tree whose top level is comma-separated and holds no `;`
-//!   (the `*_lineage![…]` composers, `vec![…]`, a pin passed as `&[…]` inside a
-//!   macro body);
-//! - a `use` list (`use a::{b, c}`);
-//! - a run of consecutive bodiless `mod name;`, `use`, and `extern crate`
-//!   declarations in a file or an inline module body.
-//!
-//! Functions, impls, structs, and every other item are never elements: two
-//! same-named functions both kept would parse and not compile, and an item
-//! edited on one side and replaced on the other is not two entries.
-//!
-//! A comment or attribute attaches to the element it precedes; a comment on the
-//! same line after an element stays with that element. Anything else in a file
-//! is not a list here, and a merge leaves it to the line merge.
-
 use std::ops::Range;
 
 use ast_grep_language::SupportLang;
 
 use super::engine::{parse, SymbolNode};
 
-/// Which shape a list has, which decides how its elements are separated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ListKind {
-    /// `[a, b]`.
     Array,
-    /// The comma-separated contents of a macro token tree.
     TokenTree,
-    /// `use a::{b, c}`.
     UseList,
-    /// A run of consecutive module declarations and imports, separated by
-    /// whitespace.
     Items,
 }
 
 impl ListKind {
-    /// Whether elements are separated by commas.
     pub fn comma_separated(self) -> bool {
         !matches!(self, Self::Items)
     }
 }
 
-/// One element of a list, as byte ranges into the source it came from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ListElement {
-    /// The element with its attached leading comments and attributes, and for
-    /// an item its same-line trailing comment. Never includes a separating
-    /// comma.
     pub span: Range<usize>,
-    /// The element proper: what identifies it.
     pub body: Range<usize>,
-    /// For a comma list, a comment on the element's line after its comma.
     pub trailing: Option<Range<usize>>,
 }
 
-/// One list in a parsed file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RustList {
     pub kind: ListKind,
-    /// Byte offset of the opening delimiter; `None` for a declaration run,
-    /// which has none.
     pub open: Option<usize>,
-    /// Everything between the delimiters; for a declaration run, its first
-    /// element's start to its last element's end.
     pub content: Range<usize>,
     pub elements: Vec<ListElement>,
-    /// For a comma list, whether the last element is followed by a comma.
     pub trailing_comma: bool,
-    /// Comments after the last element and before the closing delimiter, which
-    /// belong to no element.
     pub tail: Option<Range<usize>>,
 }
 
-/// Every allowlisted list in `src`, outermost first. `None` when the file does
-/// not parse cleanly: a tree with error nodes says nothing reliable about where
-/// its lists begin and end.
 pub fn rust_lists(src: &str) -> Option<Vec<RustList>> {
     let ast = parse(src, SupportLang::Rust);
     let root = ast.root();
@@ -112,7 +62,6 @@ pub fn rust_lists(src: &str) -> Option<Vec<RustList>> {
     Some(lists)
 }
 
-/// The opening delimiter's offset and the children between the delimiters.
 fn delimited<'r>(node: &SymbolNode<'r>) -> Option<(usize, Vec<SymbolNode<'r>>)> {
     let children: Vec<SymbolNode<'r>> = node.children().collect();
     let (first, last) = (children.first()?, children.last()?);
@@ -131,8 +80,6 @@ fn is_comment(node: &SymbolNode<'_>) -> bool {
     matches!(node.kind().as_ref(), "line_comment" | "block_comment")
 }
 
-/// A node's byte range, except that a comment's ends before any newline the
-/// grammar folded into it (doc comments carry their line terminator).
 fn range_of(src: &str, node: &SymbolNode<'_>) -> Range<usize> {
     let range = node.range();
     if !is_comment(node) {
@@ -221,8 +168,6 @@ fn comma_list(src: &str, node: &SymbolNode<'_>, kind: ListKind) -> Option<RustLi
     })
 }
 
-/// Whether an item commutes with its neighbours as a registry entry: a module
-/// declaration without a body, an import, or an extern crate.
 fn is_declaration(node: &SymbolNode<'_>) -> bool {
     match node.kind().as_ref() {
         "use_declaration" | "extern_crate_declaration" => true,
@@ -247,8 +192,6 @@ fn close_run(run: &mut Vec<ListElement>, runs: &mut Vec<RustList>) {
     }
 }
 
-/// The runs of consecutive declarations among a file's or module body's
-/// items. Anything else ends a run, together with the comments before it.
 fn declaration_runs(src: &str, children: &[SymbolNode<'_>]) -> Vec<RustList> {
     let mut runs = Vec::new();
     let mut run: Vec<ListElement> = Vec::new();
@@ -325,7 +268,6 @@ mod tests {
             texts(src, composer),
             vec!["a!()", "// tail\n            b!()"]
         );
-        // The rules body `{ () => { … }; }` holds a `;`, so it is not a list.
         assert!(lists
             .iter()
             .filter(|list| list.kind == ListKind::TokenTree)

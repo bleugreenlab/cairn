@@ -1,18 +1,3 @@
-//! Symbol navigation as grammar-driven structural queries.
-//!
-//! These are the LSP read-surface replacement ops. They are *structural*, not
-//! semantic: there is no cross-file name resolution or type inference, so a
-//! query matches by name + node kind across the worktree. The trade is
-//! deliberate — instant, zero-config, universal — and agents triangulate with
-//! `grep` and the compiler for the cases that need semantic precision.
-//!
-//! - `definition` — declaration sites of a name (functions, types, etc.).
-//! - `references` — every identifier occurrence of a name.
-//! - `callers` — functions that call a name (incoming calls).
-//! - `implementations` — `impl` blocks (Rust) / `implements`/`extends` clauses
-//!   (TS) naming the symbol.
-//! - overview (no op) — definition sites + a reference count.
-
 use std::path::{Path, PathBuf};
 
 use ast_grep_language::SupportLang;
@@ -22,12 +7,6 @@ use super::grammar::{self, LangSpec};
 use super::render::{render_locations, render_locations_with_context, LocationHit, Rendered};
 use super::walk::{build_globset, relative, source_files};
 
-/// Apply the row cap, reporting what it elided.
-///
-/// A truncated location list that says nothing is indistinguishable from a
-/// complete one — the same defect `head_limit` carried on grep — and "every
-/// caller of this symbol" is exactly the question these ops are asked before a
-/// signature change. Returns `(shown, total)` when rows were dropped.
 fn cap_locations(hits: &mut Vec<LocationHit>, limit: Option<usize>) -> Option<(usize, usize)> {
     let total = hits.len();
     let limit = limit?;
@@ -38,9 +17,6 @@ fn cap_locations(hits: &mut Vec<LocationHit>, limit: Option<usize>) -> Option<(u
     Some((limit, total))
 }
 
-/// Append the elision notice to a rendered location list. The symbols renderer
-/// has no resource URI to build a continue from, so it names the total and the
-/// knob that widens the window.
 fn with_window_notice(mut rendered: Rendered, window: Option<(usize, usize)>) -> Rendered {
     let Some((shown, total)) = window else {
         return rendered;
@@ -51,7 +27,6 @@ fn with_window_notice(mut rendered: Rendered, window: Option<(usize, usize)>) ->
     rendered
 }
 
-/// The structural navigation operations the symbols resource exposes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SymbolOp {
     Definition,
@@ -60,7 +35,6 @@ pub enum SymbolOp {
     Implementations,
 }
 
-/// Run structural navigation over a store-native logical file set.
 pub fn query_texts(
     files: &[(String, String)],
     op: Option<SymbolOp>,
@@ -158,9 +132,6 @@ impl SymbolOp {
     }
 }
 
-/// Read projections for symbol navigation: a context window around each
-/// location row plus an optional cap on the number of rows. Mirrors the grep
-/// modifier vocabulary (`-A`/`-B`/`-C`/`context`, `head_limit`/`limit`).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct NavProjection {
     pub before: usize,
@@ -168,9 +139,6 @@ pub struct NavProjection {
     pub limit: Option<usize>,
 }
 
-/// Run a symbol navigation query over `dir` (rooted at `root` for output paths).
-/// `op = None` returns the overview (definition sites + reference count); the
-/// projection applies only to the location-list ops, not the overview.
 pub fn query(
     root: &Path,
     dir: &Path,
@@ -216,8 +184,6 @@ fn overview(root: &Path, files: &[(PathBuf, SupportLang)], name: &str) -> Render
         body.push_str(&format!("no declaration of '{name}' found"));
     } else {
         body.push_str("definition:\n");
-        // Through the same renderer as every other location list, so the
-        // overview's rows never drift from the ones `?op=definition` returns.
         body.push_str(&render_locations(&defs).body);
     }
     body.push_str(&format!("\n\nreferences: {ref_count}"));
@@ -247,7 +213,6 @@ fn collect(
     hits
 }
 
-/// Per-file, per-op line extraction. Returns deduplicated, sorted 0-based lines.
 fn lines_for(src: &str, lang: SupportLang, op: SymbolOp, name: &str) -> Vec<usize> {
     let spec = grammar::spec(lang);
     let ast = parse(src, lang);
@@ -290,7 +255,6 @@ fn lines_for(src: &str, lang: SupportLang, op: SymbolOp, name: &str) -> Vec<usiz
     lines
 }
 
-/// The callee name of a call node: the trailing identifier of its callee field.
 fn call_callee(node: &SymbolNode, spec: &LangSpec) -> Option<String> {
     for field in spec.callee_fields() {
         if let Some(callee) = node.field(field) {
@@ -302,15 +266,12 @@ fn call_callee(node: &SymbolNode, spec: &LangSpec) -> Option<String> {
     None
 }
 
-/// The nearest enclosing declaration's start line (the calling function).
 fn enclosing_decl_line(node: &SymbolNode, spec: &LangSpec) -> Option<usize> {
     node.ancestors()
         .find(|ancestor| spec.is_decl(ancestor.kind().as_ref()) && ancestor.field("name").is_some())
         .map(|ancestor| ancestor.start_pos().line())
 }
 
-/// Implementation/inheritance line for a name: Rust `impl` blocks naming the
-/// type or trait, and TS class/interface heritage clauses naming the symbol.
 fn implementation_line(node: &SymbolNode, name: &str) -> Option<usize> {
     match node.kind().as_ref() {
         "impl_item" => {
@@ -333,8 +294,6 @@ fn implementation_line(node: &SymbolNode, name: &str) -> Option<usize> {
     }
 }
 
-/// The last identifier-like descendant of a node, e.g. `baz` of `foo::bar::baz`
-/// or `method` of `obj.method`.
 fn trailing_identifier(node: &SymbolNode) -> Option<String> {
     let mut last = None;
     for descendant in node.dfs() {
@@ -345,7 +304,6 @@ fn trailing_identifier(node: &SymbolNode) -> Option<String> {
     last
 }
 
-/// The trimmed source line at a 0-based line number.
 fn line_text(src: &str, line0: usize) -> String {
     src.lines()
         .nth(line0)
@@ -371,7 +329,6 @@ mod tests {
     fn finds_references_across_occurrences() {
         let src = "fn alpha() {}\nfn gamma() { alpha(); alpha(); }\n";
         let lines = lines_for(src, SupportLang::Rust, SymbolOp::References, "alpha");
-        // Declaration line 0 and call line 1 (deduped to one row per line).
         assert_eq!(lines, vec![0, 1]);
     }
 
@@ -379,7 +336,6 @@ mod tests {
     fn finds_callers_as_enclosing_function() {
         let src = "fn alpha() {}\nfn gamma() {\n    alpha();\n}\n";
         let lines = lines_for(src, SupportLang::Rust, SymbolOp::Callers, "alpha");
-        // The caller is `gamma`, whose declaration starts on line 1.
         assert_eq!(lines, vec![1]);
     }
 
@@ -431,14 +387,9 @@ mod tests {
         );
         assert!(r.body.contains("definition:"));
         assert!(r.body.contains("a.rs\n1:"), "body: {}", r.body);
-        // Three occurrences across two lines: decl line + the call line.
         assert!(r.body.contains("references: 2"));
     }
 
-    /// The cap counts rows, and a capped list says what it left out: one row of
-    /// three, plus the notice that makes the difference visible. A location list
-    /// answers "every reference to this name", so a silent cap turns a complete
-    /// answer and a sample into the same document.
     #[test]
     fn limit_caps_rows_and_says_what_it_elided() {
         let dir = tempfile::tempdir().unwrap();
@@ -447,7 +398,6 @@ mod tests {
             "fn alpha() {}\nfn beta() { alpha(); }\nfn gamma() { alpha(); }\n",
         )
         .unwrap();
-        // References span three lines; cap to a single row.
         let proj = NavProjection {
             limit: Some(1),
             ..Default::default()
@@ -460,7 +410,6 @@ mod tests {
             None,
             &proj,
         );
-        // The path heading, the single kept row, then the notice.
         let lines: Vec<&str> = r.body.lines().collect();
         assert_eq!(lines.len(), 3, "body: {}", r.body);
         assert_eq!(lines[0], "a.rs", "body: {}", r.body);
@@ -471,8 +420,6 @@ mod tests {
             r.body
         );
 
-        // An uncapped read of the same symbol carries no notice — the marker
-        // means something because a complete list does not have it.
         let complete = query(
             dir.path(),
             dir.path(),
@@ -481,7 +428,6 @@ mod tests {
             None,
             &NavProjection::default(),
         );
-        // One heading plus three rows, and no notice.
         assert_eq!(complete.body.lines().count(), 4, "body: {}", complete.body);
         assert!(!complete.body.contains("raise head_limit"));
     }
@@ -507,8 +453,6 @@ mod tests {
             None,
             &proj,
         );
-        // Caller is `beta`, declared on 1-based line 2 (the match), with line 1
-        // and line 3 as context rows rendered with `-` separators.
         assert!(r.body.starts_with("a.rs\n"), "body: {}", r.body);
         assert!(r.body.contains("\n2:"), "body: {}", r.body);
         assert!(r.body.contains("\n1-"), "body: {}", r.body);

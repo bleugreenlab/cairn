@@ -34,19 +34,15 @@ fn scrub_redacts_secrets_and_preserves_rust_syntax() {
          }}\n"
     );
     let out = scrub(&input);
-    // PEM newlines preserved (3 newlines inside PEM -> 3 newlines after [REDACTED KEY])
     assert!(out.contains("[REDACTED KEY]\n\n\n"));
     assert!(!out.contains("MIIEvQIBADAN"));
-    // All 4 token shapes redacted
     assert!(!out.contains("sk-proj-"));
     assert!(!out.contains("ghp_123456"));
     assert!(!out.contains("github_pat_123456"));
     assert!(!out.contains("xoxb-123456"));
     assert_eq!(out.matches("[REDACTED TOKEN]").count(), 4);
-    // High-entropy quoted secret redacted, keeping quotes
     assert!(out.contains("\"[REDACTED SECRET]\""));
     assert!(!out.contains("aB3dE6gH9jK2"));
-    // Preserved Rust constructs
     assert!(out.contains("fn demo<'a>(s: &'a str)"));
     assert!(out.contains("#[cfg(test)]"));
     assert!(out.contains("/// Doc comment with lifetime `'a`"));
@@ -84,18 +80,15 @@ fn leaf_enclosing_and_prefix_stability() {
     let huge_changed_line = src.lines().position(|l| l.contains("line_180")).unwrap() + 1;
     let changed: BTreeSet<usize> = [changed_line, huge_changed_line].into_iter().collect();
     let enclosing = extract_compact_enclosing(&src, &pf, &changed, 16_000);
-    // Must chain headers and omit untouched_method
     assert!(enclosing.contains("mod outer { > impl Widget {"));
     assert!(enclosing.contains("/// Doc for changed"));
     assert!(enclosing.contains("changed_method"));
     assert!(!enclosing.contains("untouched_method"));
-    // Huge span > 6KB must be windowed
     assert!(enclosing.contains("// ... ("));
     assert!(enclosing.contains("line_000"));
     assert!(enclosing.contains("line_180"));
     assert!(!enclosing.contains("line_310"));
 
-    // Byte-identical crate prefix across two PRs sharing (crate, base_tree_oid)
     let mut manifests = BTreeMap::new();
     manifests.insert(
         "Cargo.toml".to_string(),
@@ -322,7 +315,6 @@ pub fn after_test_mod() {}
         codes.contains("unresolved_crate_dep"),
         "missing unresolved_crate_dep"
     );
-    // dev_only_pkg inside #[cfg(test)] mod tests must NOT be flagged, only top-level line 1
     assert_eq!(
         out.findings
             .iter()
@@ -373,7 +365,6 @@ pub fn after_test_mod() {}
     );
 }
 
-/// Fix #1 (cairn/9302): 14 untouched reverse-importer files -> top 12 retained.
 #[test]
 fn fix1_untouched_reverse_importer_cap_is_12() {
     let mut manifests = BTreeMap::new();
@@ -431,7 +422,6 @@ fn fix1_untouched_reverse_importer_cap_is_12() {
     );
 }
 
-/// Fix #2 (cairn/9302): visibility check in `unresolved_import_leaf` (`E0603`).
 #[test]
 fn fix2_unresolved_import_leaf_checks_visibility() {
     let mut manifests = BTreeMap::new();
@@ -518,7 +508,6 @@ pub fn g() {}
         .filter(|f| f.code == "unresolved_import_leaf")
         .collect();
 
-    // SecretCause from sibling module MUST be flagged as E0603 despite `pub use crate::other::*;`
     assert!(
         vis_findings
             .iter()
@@ -527,7 +516,6 @@ pub fn g() {}
                 && f.detail.contains("SecretCause")),
         "expected E0603 for SecretCause, got {vis_findings:?}"
     );
-    // Same-crate CrateCause, PublicCause, and inline mod tests `use super::local_private_helper` MUST pass cleanly
     assert!(!vis_findings
         .iter()
         .any(|f| f.path == "crates/pkg_a/src/imp.rs" && f.detail.contains("CrateCause")));
@@ -537,7 +525,6 @@ pub fn g() {}
     assert!(!vis_findings
         .iter()
         .any(|f| f.detail.contains("local_private_helper")));
-    // Cross-crate pub(crate) CrateCause MUST be flagged as E0603
     assert!(
         vis_findings
             .iter()
@@ -548,8 +535,6 @@ pub fn g() {}
     );
 }
 
-/// Fix #3 (cairn/9302): function-scoped `use Enum as Alias;` (and grouped `{Enum as Alias, Other}`)
-/// in `or_pattern` match arms.
 #[test]
 fn fix3_function_scoped_enum_alias_in_or_pattern() {
     let mut manifests = BTreeMap::new();
@@ -631,8 +616,6 @@ pub fn classify_grouped(ev: crate::EventKind) -> u8 {
     );
 }
 
-/// Fix #4 (cairn/9302): transitive 3-crate `E0063` AND unmodified cross-crate struct literals
-/// (both direct and inside `vec![RemoteStruct { ... }]`).
 #[test]
 fn fix4_cross_crate_transitive_and_unmodified_struct_e0063() {
     let mut manifests = BTreeMap::new();
@@ -717,7 +700,6 @@ pub fn make_in_vec() -> Vec<RemoteStruct> {
     };
 
     let out = prepare_patch(&input);
-    // Transitive 3-crate E0063 on untouched crate_c/src/untouched.rs
     assert!(
         out.findings.iter().any(|f| {
             f.path == "crates/crate_c/src/untouched.rs"
@@ -728,7 +710,6 @@ pub fn make_in_vec() -> Vec<RemoteStruct> {
         "expected transitive E0063 in crate_c/src/untouched.rs, got {:?}",
         out.findings
     );
-    // Unmodified cross-crate RemoteStruct E0063 both direct and inside vec![]
     let remote_hits: Vec<_> = out
         .findings
         .iter()
@@ -840,7 +821,6 @@ fn untouched_provenance_does_not_bleed_on_substring_or_duplicate_symbol_names() 
         simple_cargo("crate-b", &["crate-a", "crate-x"], &[]),
     );
 
-    // Substring collision (`RemoteConfig` vs `Config`) + exact duplicate name (`Shared`).
     let base_a = "pub struct RemoteConfig { pub a: u32 }\npub struct Shared { pub s: u32 }\n";
     let head_a = "pub struct RemoteConfig { pub a: u32, pub b: u32 }\npub struct Shared { pub s: u32, pub t: u32 }\n";
     let diff_a = "@@ -1,2 +1,2 @@\n-pub struct RemoteConfig { pub a: u32 }\n-pub struct Shared { pub s: u32 }\n+pub struct RemoteConfig { pub a: u32, pub b: u32 }\n+pub struct Shared { pub s: u32, pub t: u32 }\n";
@@ -849,7 +829,6 @@ fn untouched_provenance_does_not_bleed_on_substring_or_duplicate_symbol_names() 
     let head_x = "pub struct Config { pub x: u32, pub y: u32 }\npub struct Shared { pub s: u32, pub z: u32 }\n";
     let diff_x = "@@ -1,2 +1,2 @@\n-pub struct Config { pub x: u32 }\n-pub struct Shared { pub s: u32 }\n+pub struct Config { pub x: u32, pub y: u32 }\n+pub struct Shared { pub s: u32, pub z: u32 }\n";
 
-    // Untouched consumer imports ONLY crate_a's RemoteConfig and crate_a's Shared.
     let consumer_b = "use crate_a::{RemoteConfig, Shared};\npub fn make() -> (RemoteConfig, Shared) {\n    (RemoteConfig { a: 1 }, Shared { s: 2 })\n}\n";
 
     let mut head_modules = BTreeMap::new();
@@ -885,7 +864,6 @@ fn untouched_provenance_does_not_bleed_on_substring_or_duplicate_symbol_names() 
     };
 
     let out = prepare_patch(&input);
-    // Qualified maps must attribute consumer.rs ONLY to crate_a (never crate_x).
     assert_eq!(
         out.symbol_delta
             .reverse_importers_by_crate
@@ -928,8 +906,6 @@ fn unverified_method_call_heuristic_stays_out_of_directional_importer_maps() {
         "pub struct Client;\nimpl Client { pub fn rebalance_queue(&self, _force: bool) {} }\n";
     let diff_x = "@@ -1,2 +1,2 @@\n pub struct Client;\n-impl Client { pub fn rebalance_queue(&self) {} }\n+impl Client { pub fn rebalance_queue(&self, _force: bool) {} }\n";
 
-    // crate_b depends on crate_x in Cargo.toml, has NO `use crate_x::...`,
-    // and calls `.rebalance_queue()` on its own local type.
     let consumer_b = "struct Local;\nimpl Local { fn rebalance_queue(&self) {} }\npub fn run() { let l = Local; l.rebalance_queue(); }\n";
 
     let mut head_modules = BTreeMap::new();
@@ -956,7 +932,6 @@ fn unverified_method_call_heuristic_stays_out_of_directional_importer_maps() {
     };
 
     let out = prepare_patch(&input);
-    // Heuristic omission candidate is preserved for Arm-0 scoring, with no verified origin.
     let method_findings: Vec<_> = out
         .findings
         .iter()
@@ -966,8 +941,18 @@ fn unverified_method_call_heuristic_stays_out_of_directional_importer_maps() {
     assert!(method_findings[0].origin_source_path.is_none());
     assert!(method_findings[0].origin_crate_name.is_none());
 
-    // Unverified method call must NOT enter reverse_importer_files or qualified maps.
-    assert!(out.symbol_delta.reverse_importer_files.is_empty());
-    assert!(out.symbol_delta.reverse_importers_by_source_file.is_empty());
-    assert!(out.symbol_delta.reverse_importers_by_crate.is_empty());
+    let unverified =
+        "an unverified method-call heuristic must stay out of directional importer maps";
+    assert!(
+        out.symbol_delta.reverse_importer_files.is_empty(),
+        "{unverified}"
+    );
+    assert!(
+        out.symbol_delta.reverse_importers_by_source_file.is_empty(),
+        "{unverified}"
+    );
+    assert!(
+        out.symbol_delta.reverse_importers_by_crate.is_empty(),
+        "{unverified}"
+    );
 }

@@ -1,11 +1,3 @@
-//! The `?outline` read lens: a file's signature skeleton — top-level items and
-//! their direct members — with no bodies. Backed by the vendored
-//! `ast_grep_outline::model` types as the output contract; extraction is driven
-//! from the same per-language structural knowledge that powers `nav`.
-//!
-//! Composes with `?glob=` to produce a whole-subtree structural map for cold
-//! orientation without reading bodies.
-
 use std::borrow::Cow;
 use std::path::Path;
 
@@ -18,12 +10,8 @@ use super::engine::{first_line, lang_for_path, parse, SymbolNode};
 use super::render::Rendered;
 use super::walk::{build_globset, relative, source_files};
 
-/// Produce an outline for a file or directory `target`, rooted at `root`.
 pub fn outline(root: &Path, target: &Path, glob: Option<&str>) -> Rendered {
     if target.is_file() {
-        // Single file: rows are path-less (`line:signature  [tags]`). The read
-        // header (`=== uri ===`) already carries the path, so repeating it on
-        // every row is pure noise.
         let display = relative(root, target).to_string_lossy().into_owned();
         return match outline_file(target) {
             Some(rows) => single_file_outline(rows),
@@ -39,9 +27,6 @@ pub fn outline(root: &Path, target: &Path, glob: Option<&str>) -> Rendered {
         },
         None => None,
     };
-    // Multi-file walk: group each file's path-less rows under a single path
-    // header line, separated by a blank line, rather than prefixing the path
-    // onto every row.
     let mut blocks = Vec::new();
     for (path, _lang) in source_files(root, target, globset.as_ref()) {
         let display = relative(root, &path).to_string_lossy().into_owned();
@@ -54,17 +39,11 @@ pub fn outline(root: &Path, target: &Path, glob: Option<&str>) -> Rendered {
     multi_file_outline(blocks)
 }
 
-/// A single file's path-less rows, counted as one entry per line. There is no
-/// path dimension to count, and no heading to mistake a row for.
 fn single_file_outline(rows: String) -> Rendered {
     let entries = rows.lines().filter(|line| !line.is_empty()).count();
     Rendered::counted(rows, entries, 0)
 }
 
-/// Join per-file `(path, rows)` blocks into the heading layout, counting the
-/// entries and files while the blocks are still separate. Reading those counts
-/// back off the joined text would mean deciding which lines are headings, which
-/// a path like `1:foo.rs` makes unanswerable.
 fn multi_file_outline(blocks: Vec<(String, String)>) -> Rendered {
     if blocks.is_empty() {
         return Rendered::message("no outline entries");
@@ -110,10 +89,6 @@ fn outline_file(path: &Path) -> Option<String> {
     Some(outline_text(&src, Some(lang)))
 }
 
-/// Outline a single in-memory source as path-less rows (`line:signature  [tags]`).
-/// The bytes-based entry the archival/gitcoord read path uses: a recorded
-/// single-file outline reconstructs identically from a git blob (the engine
-/// only parses text). `None` lang → empty (no bundled grammar).
 pub fn outline_text(src: &str, lang: Option<SupportLang>) -> String {
     match lang {
         Some(lang) => render_items(&extract_items(src, lang)),
@@ -121,21 +96,15 @@ pub fn outline_text(src: &str, lang: Option<SupportLang>) -> String {
     }
 }
 
-/// The single-file bytes entry, carrying its entry count. Callers need the
-/// count and must not re-derive it from the rows.
 pub fn outline_text_rendered(src: &str, lang: Option<SupportLang>) -> Rendered {
     single_file_outline(outline_text(src, lang))
 }
 
-/// Extract top-level items with their direct members from a source string.
 fn extract_items(src: &str, lang: SupportLang) -> Vec<OutlineItem<'static>> {
     let ast = parse(src, lang);
     let root = ast.root();
     let mut items = Vec::new();
     for child in root.children() {
-        // Some grammars wrap declarations (e.g. an exported TS declaration is an
-        // `export_statement` around the real node); unwrap one layer to the
-        // inner declaration when the wrapper is not itself a declaration.
         let node = unwrap_decl(&child);
         let Some(symbol_type) = item_symbol_type(node.kind().as_ref()) else {
             continue;
@@ -212,8 +181,6 @@ fn source_range(node: &SymbolNode) -> SourceRange {
     }
 }
 
-/// The declared name of a node: its `name` field, else the trailing identifier
-/// of its `type` field (Rust `impl` blocks), else empty.
 fn declared_name(node: &SymbolNode) -> String {
     if let Some(name) = node.field("name") {
         return name.text().into_owned();
@@ -232,34 +199,27 @@ fn declared_name(node: &SymbolNode) -> String {
     String::new()
 }
 
-/// The body/member-list child of a container item, if any.
 fn member_list<'r>(node: &SymbolNode<'r>) -> Option<SymbolNode<'r>> {
     node.children()
         .find(|child| MEMBER_LIST_KINDS.contains(&child.kind().as_ref()))
         .or_else(|| {
-            // Rust structs/impls nest the list one level under the `body` field.
             node.field("body")
                 .filter(|body| MEMBER_LIST_KINDS.contains(&body.kind().as_ref()))
         })
 }
 
 const MEMBER_LIST_KINDS: &[&str] = &[
-    // Rust
     "field_declaration_list",
     "enum_variant_list",
     "declaration_list",
-    // TypeScript / JavaScript
     "class_body",
     "interface_body",
     "object_type",
     "enum_body",
-    // Python
     "block",
-    // Go
     "interface_type",
 ];
 
-/// Top-level item kinds → outline symbol category. `None` means "not an item".
 fn item_symbol_type(kind: &str) -> Option<SymbolType> {
     Some(match kind {
         "function_item"
@@ -283,7 +243,6 @@ fn item_symbol_type(kind: &str) -> Option<SymbolType> {
     })
 }
 
-/// Direct-member kinds → outline symbol category. `None` means "not a member".
 fn member_symbol_type(kind: &str) -> Option<SymbolType> {
     Some(match kind {
         "function_item" | "function_signature_item" | "function_definition" => SymbolType::Method,
@@ -298,15 +257,11 @@ fn member_symbol_type(kind: &str) -> Option<SymbolType> {
     })
 }
 
-/// Whether a node's first source line marks it exported/public at the top level
-/// (`pub` in Rust, `export` in TS/JS).
 fn is_exported(node: &SymbolNode) -> bool {
     let line = first_line(&node.text());
     line.starts_with("pub") || line.starts_with("export")
 }
 
-/// Whether a member is syntactically public (`pub` in Rust; TS members are
-/// public unless marked `private`/`protected`).
 fn is_public(node: &SymbolNode) -> bool {
     let line = first_line(&node.text());
     if line.starts_with("private") || line.starts_with("protected") {
@@ -315,8 +270,6 @@ fn is_public(node: &SymbolNode) -> bool {
     if line.starts_with("pub") {
         return true;
     }
-    // Rust function/field/const members are private by default; enum variants
-    // and TS/Python members are public by default.
     !matches!(
         node.kind().as_ref(),
         "function_item" | "function_signature_item" | "field_declaration" | "const_item"
@@ -438,7 +391,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("a.rs"), "pub fn alpha() {}\n").unwrap();
         let r = outline(dir.path(), &dir.path().join("a.rs"), None);
-        // A single-file outline is path-less: the read header carries the path.
         assert_eq!(r.body, "1:pub fn alpha() {}  [function exported]");
         assert!(!r.body.contains("a.rs"));
     }
@@ -449,31 +401,27 @@ mod tests {
         std::fs::write(dir.path().join("a.rs"), "pub fn alpha() {}\n").unwrap();
         std::fs::write(dir.path().join("b.rs"), "pub fn beta() {}\n").unwrap();
         let r = outline(dir.path(), dir.path(), Some("**/*.rs"));
-        // Each file contributes a bare path header followed by path-less rows.
         assert!(r
             .body
             .contains("a.rs\n1:pub fn alpha() {}  [function exported]"));
         assert!(r
             .body
             .contains("b.rs\n1:pub fn beta() {}  [function exported]"));
-        // Two files, one entry each, counted as the blocks were built rather
-        // than parsed back out of the joined body.
         assert_eq!((r.matches, r.files), (2, 2));
     }
 
     #[test]
     fn counts_survive_a_path_that_looks_like_an_entry_row() {
-        // A file named `1:odd.rs` renders a heading indistinguishable from an
-        // entry row, and `--.rs` one indistinguishable from a group separator.
-        // Counting at assembly time cannot be fooled by either. (Both need a
-        // known extension to be outlined at all, so the separator case is
-        // spelled `--.rs`.)
         let files = vec![
             ("1:odd.rs".to_string(), "pub fn alpha() {}\n".to_string()),
             ("--.rs".to_string(), "pub fn beta() {}\n".to_string()),
         ];
         let r = outline_texts(&files, None);
-        assert_eq!((r.matches, r.files), (2, 2));
+        assert_eq!(
+            (r.matches, r.files),
+            (2, 2),
+            "`1:odd.rs` reads as an entry row and `--.rs` as a group separator; counts are taken at assembly"
+        );
     }
 
     #[test]

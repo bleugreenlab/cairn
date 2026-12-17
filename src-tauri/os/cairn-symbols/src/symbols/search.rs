@@ -1,13 +1,3 @@
-//! The `?ast=` read modifier: a raw structural pattern search over a file or a
-//! directory tree. Sibling to `?grep=` — it composes with `?glob=` and renders
-//! through the same grep renderer, so its results read identically.
-//!
-//! A pattern is language-specific (it parses under one grammar), so over a mixed
-//! tree the engine compiles the pattern lazily per language and skips files
-//! whose language the pattern does not compile against. When nothing in scope
-//! compiles, the friendly compile error is surfaced rather than a bare
-//! "0 matches".
-
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -18,8 +8,6 @@ use super::engine::{compile_pattern, lang_for_path, parse, run_pattern};
 use super::render::{render_locations, LocationHit, Rendered};
 use super::walk::{build_globset, relative, source_files};
 
-/// Run an `?ast=` structural search rooted at `root`. `target` is the file or
-/// directory being read (under `root`); `glob` optionally filters walked files.
 pub fn search(root: &Path, target: &Path, pattern: &str, glob: Option<&str>) -> Rendered {
     if target.is_file() {
         return search_file(root, target, pattern);
@@ -76,12 +64,6 @@ pub fn search_texts(files: &[(String, String)], pattern: &str, glob: Option<&str
     }
 }
 
-/// Parse `src` under `lang`, run `compiled`, and label rows with `display_path`.
-///
-/// The row snippet is the full source line containing the match start (trimmed),
-/// matching `?grep=`'s line-oriented output rather than the matched node's own
-/// text — so a pattern that resolves to a small node (a bare keyword, a call)
-/// still shows the readable enclosing line instead of a fragment.
 fn collect_hits(
     display_path: &str,
     src: &str,
@@ -103,10 +85,6 @@ fn collect_hits(
         .collect()
 }
 
-/// The 0-match result for a pattern that compiled but matched nothing. The
-/// reported confusion is that `?ast=` looks like a node-kind selector; it is
-/// not, so a clean miss spells out the actual pattern grammar instead of a bare
-/// "0 matches".
 fn empty_ast_result() -> Rendered {
     Rendered {
         body: "no matches. `?ast=` takes an ast-grep pattern — real code with \
@@ -133,12 +111,6 @@ fn hits_for_file(
     collect_hits(&display, &src, lang, compiled)
 }
 
-/// Run an `?ast=` search over a single in-memory source, labeling rows with
-/// `display_path`. This is the bytes-based entry the archival/gitcoord read path
-/// uses: a recorded single-file structural search reconstructs identically from
-/// a git blob because the engine only parses source text — it has no live-server
-/// or whole-tree dependency. `lang` is the grammar detected from the path
-/// (`None` → no bundled grammar for that file type).
 pub fn search_text(
     display_path: &str,
     src: &str,
@@ -179,9 +151,6 @@ fn search_dir(root: &Path, dir: &Path, pattern: &str, glob: Option<&str>) -> Ren
         None => None,
     };
 
-    // Per-language compiled pattern (None = the pattern does not compile for
-    // that language). `compile_err` keeps the first compile failure so an
-    // all-skipped search reports the real reason instead of "0 matches".
     let mut compiled: HashMap<SupportLang, Option<Pattern>> = HashMap::new();
     let mut compile_err: Option<String> = None;
     let mut any_lang_ok = false;
@@ -247,7 +216,6 @@ mod tests {
         write(dir.path(), "src/b.rs", "fn two() {}\n");
         let r = search(dir.path(), dir.path(), "fn $N() {}", None);
         assert_eq!(r.suffix.as_deref(), Some("2 matches in 2 files"));
-        // Each path once, as a heading over its own rows.
         assert_eq!(r.body, "src/a.rs\n1:fn one() {}\n\nsrc/b.rs\n1:fn two() {}");
     }
 
@@ -263,7 +231,6 @@ mod tests {
 
     #[test]
     fn search_text_runs_over_in_memory_source() {
-        // The archival/gitcoord path hands raw blob text + the relative path.
         let r = search_text(
             "src/a.rs",
             "fn one() {}\nfn two() {}\n",
@@ -276,8 +243,6 @@ mod tests {
 
     #[test]
     fn search_text_reconstructs_disk_search_output() {
-        // Equivalence the gitcoord reconstruction relies on: running over blob
-        // text yields the same rows as the live single-file disk search.
         let dir = tempfile::tempdir().unwrap();
         write(dir.path(), "a.rs", "fn one() {}\nfn two() {}\n");
         let disk = search(dir.path(), &dir.path().join("a.rs"), "fn $N() {}", None);
@@ -304,8 +269,6 @@ mod tests {
     #[test]
     fn snippet_is_the_full_source_line_not_the_node_fragment() {
         let dir = tempfile::tempdir().unwrap();
-        // The call `alpha()` is a small node, but the row shows its enclosing
-        // source line, like grep.
         write(dir.path(), "a.rs", "fn beta() { alpha(); }\n");
         let r = search(dir.path(), &dir.path().join("a.rs"), "alpha()", None);
         assert!(

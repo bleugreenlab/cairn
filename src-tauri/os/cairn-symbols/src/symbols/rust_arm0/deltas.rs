@@ -1,5 +1,3 @@
-//! Base-vs-head API delta extraction and canonical `CheckInSymbolDelta` builder.
-
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
@@ -7,8 +5,6 @@ use serde::{Deserialize, Serialize};
 use super::cargo_graph::WorkspaceLayout;
 use super::parser::{ParsedRustFile, Visibility};
 
-/// Hyper-common Rust method/function names that collide across unrelated types;
-/// only flag arity changes on these when qualified by an explicit owner type without `self`.
 pub const COMMON_FN_NAMES: &[&str] = &[
     "new",
     "default",
@@ -253,7 +249,6 @@ pub fn is_common_fn_name(name: &str) -> bool {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StructDelta {
-    /// Struct name, or `Enum::Variant` for struct-variant field changes.
     pub name: String,
     pub crate_name: String,
     pub source_path: String,
@@ -301,7 +296,6 @@ pub struct ApiDeltas {
 }
 
 impl ApiDeltas {
-    /// Sorted unique leaf symbols relevant for reverse-importer pre-filtering.
     pub fn changed_symbols(&self) -> Vec<String> {
         let mut syms = BTreeSet::new();
         for d in &self.structs {
@@ -331,7 +325,6 @@ impl ApiDeltas {
         syms.into_iter().collect()
     }
 
-    /// Crates directly owning any API delta.
     pub fn delta_crates(&self) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for d in &self.structs {
@@ -349,7 +342,6 @@ impl ApiDeltas {
         out
     }
 
-    /// Transitive reverse-dependency crates affected by any API delta.
     pub fn affected_crates(&self, layout: &WorkspaceLayout) -> BTreeSet<String> {
         let mut out = BTreeSet::new();
         for c in self.delta_crates() {
@@ -362,7 +354,6 @@ impl ApiDeltas {
         out
     }
 
-    /// Render the concise `### Patch API Delta` markdown bullet list.
     pub fn render_summary(&self) -> String {
         let mut lines = Vec::new();
         for d in self.structs.iter().take(15) {
@@ -421,7 +412,6 @@ impl ApiDeltas {
     }
 }
 
-/// Qualified modified/removed API symbol recorded in `CheckInSymbolDelta`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModifiedApiSymbol {
@@ -433,8 +423,6 @@ pub struct ModifiedApiSymbol {
     pub name: String,
 }
 
-/// Canonical per-PR structural symbol delta persisted alongside Check-In risk
-/// evaluations and consumed by `compute_structural_coupling`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckInSymbolDelta {
@@ -446,15 +434,12 @@ pub struct CheckInSymbolDelta {
     pub reverse_importer_files: Vec<String>,
     pub reverse_importer_crates: Vec<String>,
     pub file_crate_map: BTreeMap<String, String>,
-    /// Source-qualified verified reverse-importer files keyed by edited source file path.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reverse_importers_by_source_file: BTreeMap<String, Vec<String>>,
-    /// Source-qualified verified reverse-importer files keyed by edited crate name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub reverse_importers_by_crate: BTreeMap<String, Vec<String>>,
 }
 
-/// Compute base-vs-head API deltas across edited Rust files.
 pub fn compute_api_deltas<'a>(
     edited: impl IntoIterator<
         Item = (
@@ -473,7 +458,6 @@ pub fn compute_api_deltas<'a>(
             continue;
         };
 
-        // 1. Structs
         let base_structs: BTreeMap<&str, _> = base_pf
             .structs
             .iter()
@@ -526,7 +510,6 @@ pub fn compute_api_deltas<'a>(
             }
         }
 
-        // 2. Enums and struct-variant field diffs
         let base_enums: BTreeMap<&str, _> = base_pf
             .enums
             .iter()
@@ -581,7 +564,6 @@ pub fn compute_api_deltas<'a>(
                         });
                     }
                 }
-                // Struct-variant field diffs (e.g. `Enum::Variant { a, b }`)
                 for (vname, bv) in &b_vars {
                     if let Some(hv) = h_vars.get(vname) {
                         if !bv.fields.is_empty() && !hv.fields.is_empty() {
@@ -623,7 +605,6 @@ pub fn compute_api_deltas<'a>(
             }
         }
 
-        // 3. Function arities & removed pub functions
         type FnKey = (Option<String>, String, bool);
         let mut base_fns: BTreeMap<FnKey, (BTreeSet<usize>, bool)> = BTreeMap::new();
         for f in &base_pf.fns {
@@ -680,7 +661,6 @@ pub fn compute_api_deltas<'a>(
             }
         }
 
-        // 4. Removed pub const / type / trait
         let head_others: BTreeSet<(&str, &str)> = head_pf
             .others
             .iter()
@@ -709,7 +689,6 @@ pub fn compute_api_deltas<'a>(
     deltas
 }
 
-/// Convert `ApiDeltas` into the canonical sorted `Vec<ModifiedApiSymbol>` list.
 pub fn modified_api_symbols_from_deltas(deltas: &ApiDeltas) -> Vec<ModifiedApiSymbol> {
     let mut set = BTreeSet::new();
     for d in &deltas.structs {
