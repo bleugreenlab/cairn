@@ -1786,7 +1786,6 @@ mod callback_surface {
                 std::fs::write(&path, body).unwrap();
                 paths.push(format!("file:{}", path.display()));
             }
-            // The smaller batch has room in the dispatch count for a refused target.
             let rejected = if count == 16 {
                 paths.insert(8, oversized.clone());
                 8

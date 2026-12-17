@@ -963,7 +963,6 @@ mod tests {
                     let mut interrupted = interrupted.clone();
                     let settled = &settled;
                     async move {
-                        // Keep all three large values live before allowing a crossing.
                         let value = Data::String("x".repeat(9 * VALUE_BYTES));
                         if concurrent {
                             barrier.wait().await;
