@@ -1,4 +1,3 @@
-//! Authored MCP server configuration and pure substitution/fingerprint operations.
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::PathBuf;
@@ -7,172 +6,67 @@ use cairn_common::authorization::CanonicalEncoder;
 
 use crate::mcp::McpVarRequirement;
 
-/// Filesystem context carried only by an installed Agent Plugin MCP server.
-///
-/// This is deliberately excluded from serde: plugin roots are installation
-/// state, not authored MCP configuration, and must not become a way for native
-/// or user entries to opt into plugin placeholder semantics.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AgentPluginRuntime {
     pub root: PathBuf,
     pub data: PathBuf,
 }
 
-/// Configuration for a single external MCP server.
-///
-/// A struct (rather than a tagged enum) so the stdio fields and the remote
-/// (`http`/`sse`) fields share one schema; the active transport selects which
-/// fields apply. `type` defaults to `stdio`. `machine-service` is the third
-/// shape: only `service`, because its process is that service's resident.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct McpServerConfig {
-    /// Transport type: `stdio` (spawned child process), `http` (streamable
-    /// HTTP), `sse` (legacy HTTP+SSE), or `machine-service` (a service the same
-    /// pack ships, running on a machine). `http`/`sse` use `url` + `headers`.
     #[serde(rename = "type", default = "default_transport")]
     pub transport: String,
-    /// Stdio: command to spawn the server process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
-    /// Stdio: arguments passed to the command.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub args: Vec<String>,
-    /// Stdio: environment variables for the spawned process.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub env: HashMap<String, String>,
-    /// Stdio: working directory for the spawned process.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
-    /// Remote (`http`/`sse`): server URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// Remote (`http`/`sse`): headers sent on every request (e.g. auth).
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub headers: HashMap<String, String>,
-    /// Whether this server is exposed to agents. A disabled server stays in
-    /// settings but is filtered out of agent-facing resolution
-    /// (`read cairn://mcp` / `run cairn://mcp/...`); the management UI still
-    /// loads and can toggle it. Defaults to true, and is omitted from
-    /// serialized output while true so existing and hand-written configs stay
-    /// enabled.
     #[serde(default = "default_enabled", skip_serializing_if = "is_enabled")]
     pub enabled: bool,
-    /// Remote (`http`/`sse`): OAuth 2.1 authorization for this server. Presence
-    /// signals "this server authenticates via the browser OAuth flow" — the
-    /// gateway resolves a bearer token from the keychain (see
-    /// the host OAuth client) and attaches it at connect time. Only
-    /// non-secret fields live here; tokens and any client secret live in the
-    /// keychain, never in `settings.yaml`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<OAuthServerConfig>,
-    /// Which of this server's `${VAR}` references carry credentials.
-    ///
-    /// The declared-secret signal the broker consumes. A value stored in the OS
-    /// keychain is already declared by the choice of store, so this list exists
-    /// for the other case: a `${VAR}` that resolves from the *process
-    /// environment* and really is a token, which nothing about the bytes can
-    /// distinguish from `${HOME}`. Naming it here makes the resolved value a
-    /// scrub target.
-    ///
-    /// Deliberately not "every referenced var". `${VAR}` interpolation reaches
-    /// `command`, `args`, and `url` as well as `env` and `headers`, so most
-    /// references are ordinary configuration; registering those would refuse
-    /// every model-authored write that mentions the path. See
-    /// `security::broker` for the full reasoning.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub secrets: Vec<String>,
-    /// `machine-service`: the id of the service the same pack ships.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub service: Option<String>,
-    /// Installation-only Agent Plugin launch context.
     #[serde(skip)]
     pub agent_plugin_runtime: Option<AgentPluginRuntime>,
-    /// Set only by the runner, for a `placement: fleet` machine service's
-    /// entry the gateway launches as stdio: never read from or written to any
-    /// configuration, so no authored server can claim it.
     #[serde(skip)]
     pub fleet_launch: Option<FleetLaunchMark>,
 }
 
-/// How the gateway launches a fleet machine service's program, and what it
-/// records of the launch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FleetLaunchMark {
-    /// `<pack>/<service>`.
     pub service_key: String,
-    /// The machine whose view served it: the runner's own host.
     pub machine: String,
-    /// Whether the program is an override rather than the pack's artifact.
     pub overridden: bool,
-    /// Whether to spawn it under the operator credential floor, which an
-    /// override always is.
     pub credential_floor: bool,
-    /// The row's setter for the selection, as JSON.
     pub set_by_json: Option<String>,
 }
 
-/// Non-secret OAuth configuration persisted in `settings.yaml`. The interactive
-/// authorize flow discovers endpoints and obtains tokens; what is durable and
-/// non-secret (a pre-registered `client_id`, the granted/requested `scopes`)
-/// rides here so a re-authorize starts from the right place. Tokens, the client
-/// secret, and a Dynamic-Client-Registration result live in the OS keychain.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthServerConfig {
-    /// Pre-registered OAuth client id, if the user supplied one. Absent when the
-    /// client is obtained via Dynamic Client Registration at authorize time.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_id: Option<String>,
-    /// Scopes to request. Empty means "let discovery decide" (challenge scope →
-    /// server `scopes_supported` → omit).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scopes: Vec<String>,
 }
 
-// ============================================================================
-// Configuration identity
-// ============================================================================
-
-/// Digest algorithm behind [`fingerprint_mcp_config`].
 pub const MCP_CONFIG_FINGERPRINT_ALGORITHM: &str = "sha256";
 
-/// Version of the canonical encoding fed to that digest. Bump on any change to
-/// the field set or its order, so a digest can never mean two things.
-///
-/// v2 added the `secrets` declaration. It is identity-bearing because removing
-/// a var from it downgrades that credential from "scrubbed everywhere" to "in
-/// the clear if the server echoes it", and a standing grant must not carry a
-/// server across that change silently. Bumping re-prompts on the next
-/// reconfigure, which is the intended cost.
-/// v3 added stdio `cwd`, which changes where a server executes and therefore
-/// belongs to the authority identity just like its command and arguments.
-/// v4 added `service`, which decides which process a `machine-service` entry
-/// reaches.
 pub const MCP_CONFIG_FINGERPRINT_ENCODING_VERSION: u32 = 4;
 
-/// Domain separator. Keeps these digests from colliding with any other
-/// sha256-over-config in the system, now or later.
 const MCP_CONFIG_FINGERPRINT_DOMAIN: &str = "cairn.authority.mcp-config";
 
-/// Fingerprint the **resultant** configuration of an MCP registry mutation:
-/// what would be registered under this name once the change has been applied,
-/// or — for a delete — the entry that would be removed.
-///
-/// This is the identity an authority grant binds to, so it must cover
-/// everything that decides what gets executed or connected to, and nothing that
-/// does not. `config` is `None` only when there is genuinely no entry (an
-/// unresolvable target), which fingerprints distinctly from any real one rather
-/// than collapsing into some default.
-///
-/// # Secrets
-///
-/// Values are hashed **exactly as authored**. A `${TOKEN}` reference contributes
-/// the literal seven characters `${TOKEN}`, so repointing a server at a
-/// different secret changes its identity and re-prompts, while nothing here
-/// reads the keychain, the process environment, or any resolved bearer value.
-/// The digest is one-way regardless, but not resolving is what keeps a secret
-/// value from ever entering this code path at all.
 pub fn fingerprint_mcp_config(
     workspace_id: &str,
     project_id: Option<&str>,
@@ -192,15 +86,6 @@ pub fn fingerprint_mcp_config(
     match config {
         None => encoder.field("config", "absent"),
         Some(config) => {
-            // Destructured exhaustively, not field-accessed, on purpose. The
-            // whole value of this constraint is the claim that every
-            // security-relevant field changes the digest; a field added to
-            // `McpServerConfig` later must be a compile error HERE rather than a
-            // digest that silently keeps its old value while the configuration
-            // it names has changed. If you are reading this because the
-            // destructure stopped compiling: decide whether the new field is
-            // identity-bearing, and either hash it or bind it to `_` with a note
-            // saying why it is not.
             let McpServerConfig {
                 transport,
                 command,
@@ -214,8 +99,6 @@ pub fn fingerprint_mcp_config(
                 secrets,
                 service,
                 agent_plugin_runtime: _,
-                // A runner-set launch mark is not part of what was authored,
-                // so it never changes a server's identity.
                 fleet_launch: _,
             } = config;
             encoder.field("config", "present");
@@ -227,10 +110,6 @@ pub fn fingerprint_mcp_config(
             encoder.field("url", url.as_deref().unwrap_or(""));
             encoder.map("headers", headers);
             encoder.field("enabled", if *enabled { "true" } else { "false" });
-            // Identity-bearing: which references are treated as credentials
-            // decides whether their resolved values are scrubbed from observed
-            // output, so widening or narrowing it is a change to what the
-            // approval covered.
             encoder.sequence("secrets", secrets);
             encoder.field("service", service.as_deref().unwrap_or(""));
             match oauth.as_ref() {
@@ -251,43 +130,27 @@ pub fn fingerprint_mcp_config(
     }
 }
 
-/// Version of the catalog binding's canonical encoding. Bump when its field
-/// set, order, or interpretation changes; validators must reject other versions.
 pub const CATALOG_BINDING_VERSION: u32 = 1;
 
 const CATALOG_BINDING_DOMAIN: &str = "cairn.mcp.catalog-binding";
 
-/// Token-free identity of the context under which a catalog was fetched.
-///
-/// Ownership paths must already be canonicalized by the caller. The config
-/// identity must come from `fingerprint_mcp_config` over the authored config,
-/// with the requesting project's identity, server name, and "catalog" operation.
-/// Server-provided cacheScope is deliberately not authority-bearing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogBinding {
     pub binding_version: u32,
-    /// "workspace" or "project:{canonical path}".
     pub ownership_scope: String,
-    /// Authorization identity, separate from filesystem ownership.
     pub project_id: Option<String>,
-    /// "user" or "pack:{id}".
     pub owner: String,
     pub config_identity: cairn_common::authorization::McpConfigFingerprint,
     pub credential_key: String,
     pub credential_context: CatalogCredentialContext,
     pub protocol_version: String,
-    /// The operation being cached: "tools/list".
     pub method: String,
     pub authorization_revision: u32,
 }
 
-/// Stable credential witnesses, never credential values.
-///
-/// Static credentials and OAuth may coexist on one server. An absent witness
-/// means that credential kind is not used, NOT that its storage is unavailable.
-/// Callers must reject missing, unreadable, or updating required witnesses before
-/// constructing a binding; this pure encoder cannot establish credential state.
+// WHY: callers reject missing, unreadable or updating witnesses before building a binding,
+// because this encoder cannot tell an unused credential kind from unavailable storage.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogCredentialContext {
@@ -295,16 +158,9 @@ pub struct CatalogCredentialContext {
     pub oauth: CatalogOAuthState,
 }
 
-/// The OAuth state a catalog was fetched under.
-///
-/// Signed-out carries its tombstone generation rather than collapsing into
-/// "no OAuth": a sign-in and sign-out that both land during one fetch must leave
-/// the witness different, or the signed-in account's catalog would be recorded
-/// as anonymous.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CatalogOAuthState {
-    /// No OAuth credential has ever been stored under this key.
     Never,
     SignedOut(CredentialGeneration),
     SignedIn(CatalogOAuthContext),
@@ -326,13 +182,6 @@ impl CatalogOAuthState {
     }
 }
 
-/// A credential witness that is never reused for a different credential.
-///
-/// Writers that share Cairn's credential mutation lock advance `counter`
-/// strictly, and keep it across sign-out, so no two committed credentials share
-/// one. `incarnation` is random and chosen whenever a witness has to be created
-/// from nothing, which is what keeps a witness deleted outside Cairn (a cleared
-/// keychain entry) from restarting at a counter an old catalog still carries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CredentialGeneration {
@@ -340,27 +189,17 @@ pub struct CredentialGeneration {
     pub counter: u64,
 }
 
-/// Non-secret OAuth context projected by the credential store.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogOAuthContext {
     pub issuer: Option<String>,
     pub resource: String,
     pub client_id: String,
-    /// Granted scopes are encoded as a set, independent of order or duplicates.
     pub scopes: Vec<String>,
     pub generation: CredentialGeneration,
 }
 
-/// Compute a lowercase SHA-256 digest of the structured catalog binding.
-///
-/// This is encoding, not validation: callers must check the supported binding
-/// version, stable credential witnesses, protocol and authorization context.
-/// Persisted digests are only inspection copies and must be recomputed from the
-/// binding at verification time. No keychain, environment or filesystem is read.
 pub fn fingerprint_catalog_binding(binding: &CatalogBinding) -> String {
-    // Exhaustive destructures keep newly added identity fields from silently
-    // escaping the digest, including fields added to nested witness types.
     let CatalogBinding {
         binding_version,
         ownership_scope,
@@ -474,18 +313,7 @@ fn is_enabled(enabled: &bool) -> bool {
 }
 
 impl McpServerConfig {
-    /// Return a copy with every `${VAR}` reference replaced by `resolve(var)`.
-    ///
-    /// The pure substitution mechanism, with no opinion about where a value
-    /// comes from. Supplying the resolver is the
-    /// credential broker's job, and a second caller with its own closure is
-    /// exactly the parallel resolution chain that left the settings-save
-    /// connection test registering nothing.
     pub fn expand_vars(&self, resolve: &dyn Fn(&str) -> String) -> McpServerConfig {
-        // Agent Plugin portable fields use only PLUGIN_ROOT / PLUGIN_DATA and
-        // are expanded by the gateway after the managed data directory exists.
-        // Sending them through Cairn's credential broker would erase them as
-        // unknown native `${VAR}` references.
         if self.agent_plugin_runtime.is_some() {
             return self.clone();
         }
@@ -503,26 +331,18 @@ impl McpServerConfig {
                 .map(|(k, v)| (k.clone(), map(v)))
                 .collect(),
             enabled: self.enabled,
-            // OAuth config is non-secret and carries no `${VAR}` references; the
-            // bearer token is resolved separately from the keychain at connect.
             oauth: self.oauth.clone(),
-            // The declaration names variables, not values, so it survives
-            // expansion unchanged.
             secrets: self.secrets.clone(),
             service: self.service.clone(),
             agent_plugin_runtime: None,
-            // Runner-set, never a `${VAR}`: it survives expansion as it is.
             fleet_launch: self.fleet_launch.clone(),
         }
     }
 
-    /// Whether `var` is declared to carry a credential. See [`Self::secrets`].
     pub fn declares_secret(&self, var: &str) -> bool {
         self.secrets.iter().any(|declared| declared == var)
     }
 
-    /// The set of `${VAR}` names referenced across all string fields. Drives the
-    /// settings UI (which secrets to prompt for) and secret cleanup on delete.
     pub fn referenced_vars(&self) -> BTreeSet<String> {
         let mut vars = BTreeSet::new();
         let mut scan = |s: &str| collect_vars(s, &mut vars);
@@ -548,13 +368,9 @@ impl McpServerConfig {
     }
 }
 
-/// The `type` of an MCP entry whose process is a machine service's resident.
 pub const MACHINE_SERVICE_TRANSPORT: &str = "machine-service";
 
 impl McpServerConfig {
-    /// What is wrong with this entry's `machine-service` shape, naming the key.
-    /// Whether the service it references exists is a separate question, answered
-    /// where declarations can be read.
     pub fn machine_service_shape_error(&self) -> Option<String> {
         if self.transport != MACHINE_SERVICE_TRANSPORT {
             return self.service.is_some().then(|| {
@@ -564,8 +380,6 @@ impl McpServerConfig {
                 )
             });
         }
-        // Destructured exhaustively, so a field added later must say whether a
-        // resident has any use for it.
         let McpServerConfig {
             transport: _,
             service,
@@ -607,8 +421,6 @@ impl McpServerConfig {
     }
 }
 
-/// A machine service instance's state, on the wire. Mirrors the supervisor's
-/// instance state one to one; the state itself is derived live and never stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MachineStateTag {
@@ -622,7 +434,6 @@ pub enum MachineStateTag {
     Failed,
 }
 
-/// One selected machine's part in why a machine service is not ready.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineVerdict {
@@ -655,36 +466,33 @@ impl MachineVerdict {
     }
 }
 
-/// Why a configured MCP server cannot connect yet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "reason")]
 pub enum NotReady {
-    /// `${VAR}` references with no value in the keychain or the environment.
-    MissingVars { vars: Vec<String> },
-    /// OAuth is configured but no usable token is stored.
+    MissingVars {
+        vars: Vec<String>,
+    },
     NeedsAuth,
-    /// A credential store could not be read; absence has not been established.
-    CredentialUnavailable { error: String },
-    /// A `${slot:...}` the server references is held, but no grant lets this
-    /// server use it. `slot` names it for the operator; `error` is the one
-    /// refusal sentence a connect gets, for an agent, which says what to do and
-    /// not which check failed.
-    SlotRefused { slot: String, error: String },
-    /// Something the operator configures is missing: a required provider
-    /// option, or the MCP server a provider binds. Names each by its label.
-    NeedsSetup { missing: Vec<String> },
-    /// No machine has this service's resident ready. `machines` lists every
-    /// selected machine and its state; empty means it is selected on none.
+    CredentialUnavailable {
+        error: String,
+    },
+    SlotRefused {
+        slot: String,
+        error: String,
+    },
+    NeedsSetup {
+        missing: Vec<String>,
+    },
     MachineService {
         service: String,
         machines: Vec<MachineVerdict>,
     },
-    /// The entry names a service it cannot reach: `error` says which key is why.
-    MachineServiceInvalid { error: String },
+    MachineServiceInvalid {
+        error: String,
+    },
 }
 
 impl NotReady {
-    /// Compact rendering for logs and the catalog resource.
     pub fn summary(&self) -> String {
         match self {
             NotReady::MissingVars { vars } => format!("missing_vars({})", vars.join(", ")),
@@ -706,31 +514,18 @@ impl NotReady {
     }
 }
 
-/// Where a workspace-visible MCP server came from, and whether it can connect.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkspaceMcpEntry {
     #[serde(flatten)]
     pub config: McpServerConfig,
-    /// `workspace` for a user-authored entry, `pack:<id>` for a pack default.
     pub origin: String,
-    /// Present when the server is configured but cannot connect yet. A
-    /// pack-origin entry in this state is withheld from agents; the settings
-    /// surface still shows it so the user can supply what it needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_ready: Option<NotReady>,
-    /// What to ask the user for, one entry per variable [`Self::not_ready`]
-    /// names, described the way the providing pack described it.
-    ///
-    /// This is what makes the gate an action rather than a dead end: the
-    /// verdict says a variable is unset, and this says what the value is, what
-    /// kind of field takes it, and where to get it. Empty for a user-authored
-    /// entry, which is never gated.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<McpVarRequirement>,
 }
 
-/// Append every `${VAR}` name found in `input` to `out`.
 fn collect_vars(input: &str, out: &mut BTreeSet<String>) {
     let bytes = input.as_bytes();
     let mut i = 0;
@@ -746,8 +541,6 @@ fn collect_vars(input: &str, out: &mut BTreeSet<String>) {
     }
 }
 
-/// Expand `${VAR}` occurrences in `input`, resolving each name via `resolve`.
-/// A literal `${` with no closing brace is left untouched.
 fn expand_with(input: &str, resolve: &dyn Fn(&str) -> String) -> String {
     let mut out = String::with_capacity(input.len());
     let bytes = input.as_bytes();
@@ -767,8 +560,6 @@ fn expand_with(input: &str, resolve: &dyn Fn(&str) -> String) -> String {
     out
 }
 
-/// Expand `${VAR}` occurrences in `input` from the process environment only.
-/// Unknown variables expand to an empty string.
 pub fn expand_env_vars(input: &str) -> String {
     expand_with(input, &|name| std::env::var(name).unwrap_or_default())
 }
@@ -806,9 +597,6 @@ mod fingerprint_tests {
 
     #[test]
     fn map_iteration_order_does_not_change_the_identity() {
-        // HashMap order varies run to run. If it leaked into the digest, the
-        // same configuration would fingerprint differently on each attempt and
-        // no standing grant could ever be reused.
         let mut wide = base();
         wide.env = HashMap::from([
             ("A".to_string(), "1".to_string()),
@@ -825,7 +613,11 @@ mod fingerprint_tests {
             let mut shuffled = wide.clone();
             shuffled.env = wide.env.clone().into_iter().collect();
             shuffled.headers = wide.headers.clone().into_iter().collect();
-            assert_eq!(first, digest_of(&shuffled));
+            assert_eq!(
+                first,
+                digest_of(&shuffled),
+                "HashMap iteration order must not reach the digest"
+            );
         }
     }
 
@@ -956,10 +748,6 @@ mod fingerprint_secret_tests {
 
     #[test]
     fn the_authored_form_is_what_gets_hashed_never_a_resolved_secret() {
-        // If the digest were taken after expansion, two installs of the same
-        // server would disagree whenever the environment did -- and a secret's
-        // plaintext would have had to be read into the authorization path to
-        // get there.
         let expanded = authored().expand_vars(&|_var| "super-secret-value".to_string());
         assert_eq!(
             expanded.env.get("TOKEN").map(String::as_str),
@@ -969,7 +757,7 @@ mod fingerprint_secret_tests {
         assert_ne!(
             fingerprint_mcp_config("default", None, "linear", "create", Some(&authored())).digest,
             fingerprint_mcp_config("default", None, "linear", "create", Some(&expanded)).digest,
-            "authored and expanded are different inputs; only the authored one may reach here"
+            "only the authored config may reach the digest: an expanded one varies with the environment and carries secret plaintext"
         );
     }
 
@@ -1149,7 +937,6 @@ mod catalog_binding_tests {
             static_generation: None,
             oauth: CatalogOAuthState::Never,
         };
-        // Same incarnation and counter on both kinds: only the kind may differ.
         let shared = generation("oauth-incarnation", 8);
         let mut static_only = none.clone();
         static_only.credential_context.static_generation = Some(shared.clone());
@@ -1157,7 +944,6 @@ mod catalog_binding_tests {
         oauth_only.credential_context.oauth = binding().credential_context.oauth;
         let mut both = oauth_only.clone();
         both.credential_context.static_generation = Some(shared);
-        // Signed out at the same generation is neither signed in nor never.
         let mut signed_out = none.clone();
         signed_out.credential_context.oauth =
             CatalogOAuthState::SignedOut(generation("oauth-incarnation", 8));
@@ -1165,7 +951,11 @@ mod catalog_binding_tests {
             .iter()
             .map(fingerprint_catalog_binding)
             .collect();
-        assert_eq!(digests.len(), 5);
+        assert_eq!(
+            digests.len(),
+            5,
+            "credential kinds must not alias when generations are equal"
+        );
     }
 
     #[test]

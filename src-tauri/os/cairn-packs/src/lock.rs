@@ -1,35 +1,17 @@
-//! Install locks: what an installed pack is, where it came from, and what it
-//! holds.
-//!
-//! A pack's items are read where the pack installed them
-//! (`packs/<id>/<item path>`), so the lock carries an inventory rather than
-//! ownership: the items, the items the user removed, the hash of the pack's
-//! source and the hash of the tree staged from it. Locks written before items
-//! were read in place (cairnVersion 1 and 2) are read once by
-//! [`crate::migrate_v3`], which owns their per-item ownership fields.
-
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use super::manifest::{PackAuthor, PackFormat, PackItem, PackItemKind, PackManifest};
 use cairn_platform::services::FileSystem;
 
-/// Subdirectory of the workspace config home holding per-pack locks and MCP
-/// definitions. The lock is the live ownership authority; workspace Git may
-/// retain these files only as passive audit history.
 pub const PACKS_DIR: &str = "packs";
-/// The lock filename inside `packs/<id>/`.
 pub const LOCK_FILE: &str = "pack.yaml";
 
-/// Where an installed pack came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PackSourceKind {
-    /// Shipped in the app's resource directory.
     Bundled,
-    /// Fetched from a URL.
     Url,
-    /// Imported from a local Agent Plugin directory and installed from a managed snapshot.
     Local,
 }
 
@@ -39,30 +21,20 @@ pub struct PackSource {
     pub kind: PackSourceKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
-    /// The requested revision (branch or tag), when installed from a URL.
     #[serde(default, rename = "ref", skip_serializing_if = "Option::is_none")]
     pub git_ref: Option<String>,
-    /// The RESOLVED commit. Without this an "update" has nothing to compare
-    /// against, so the fetch paths record it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub format: Option<PackFormat>,
-    /// Canonical original directory for a local import. Runtime reads use the managed snapshot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
-    /// The id of the trusted key whose signature over the library index vouched
-    /// for this install. Absent for anything not installed from a signed index.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
-    /// For content a library index references from another repository: where
-    /// the bytes were actually fetched from. `url`/`sha` above stay the
-    /// library's, because that is the index that vouched for them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<UpstreamRef>,
 }
 
-/// A repository and pinned commit a library entry's content was fetched from.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamRef {
@@ -97,7 +69,6 @@ impl PackSource {
         }
     }
 
-    /// A pack installed from a library source's signed index.
     pub fn library(
         url: String,
         git_ref: String,
@@ -119,22 +90,17 @@ impl PackSource {
     }
 }
 
-/// The lock format this build writes: items read in place.
 pub const LOCK_VERSION: u32 = 3;
 
-/// A lock with no `cairnVersion` predates the field, which arrived with v2.
 fn default_cairn_version() -> u32 {
     1
 }
 
-/// One active item of an installed pack.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackLockItem {
     pub kind: PackItemKind,
     pub id: String,
-    /// The item's path inside its pack, which is also where it is installed
-    /// under `packs/<id>/`. Absent for an MCP server.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
 }
@@ -159,7 +125,6 @@ impl PackLockItem {
     }
 }
 
-/// What one installed pack put in the workspace.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackLock {
@@ -177,25 +142,12 @@ pub struct PackLock {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub keywords: Vec<String>,
     pub installed_at: String,
-    /// Content hash of the pack's source tree at install time: the version
-    /// installed, compared with what a source now offers.
     pub content_hash: String,
-    /// Hash of the tree staged under `packs/<id>/` from that source. A tree
-    /// that no longer hashes to it was changed by something other than a sync,
-    /// and the next sync stages the same version again.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub staged_hash: Option<String>,
     pub source: PackSource,
     #[serde(default)]
     pub items: Vec<PackLockItem>,
-    /// Items the user removed from this pack (tenet 1121).
-    ///
-    /// Removing one item must not mean uninstalling the pack that ships it: a
-    /// user who wants MATLAB's skill but not its MCP server should be able to
-    /// say so. The pack stays installed and keeps updating. A removed library
-    /// item stays staged in place, so restoring it is clearing this record, but
-    /// resolution skips it; a removed MCP server is left out of the pack's MCP
-    /// layer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub removed: Vec<PackItem>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -203,7 +155,6 @@ pub struct PackLock {
 }
 
 impl PackLock {
-    /// Build a lock recording `manifest` as installed with `content_hash`.
     pub fn new(
         manifest: &PackManifest,
         content_hash: String,
@@ -229,7 +180,6 @@ impl PackLock {
         }
     }
 
-    /// Workspace-relative destination paths this pack installed.
     pub fn item_paths(&self) -> Vec<String> {
         self.items
             .iter()
@@ -237,7 +187,6 @@ impl PackLock {
             .collect()
     }
 
-    /// Workspace-relative paths the user removed from this pack.
     pub fn removed_paths(&self) -> Vec<String> {
         self.removed
             .iter()
@@ -269,11 +218,6 @@ impl PackLock {
     }
 }
 
-/// Record that the user removed one item from whichever installed pack ships it.
-///
-/// Returns the owning pack's id, or `None` when no installed pack claims the
-/// item — in which case the deletion is an ordinary one against the user's own
-/// content and needs no record.
 pub fn record_item_removal(
     fs: &dyn FileSystem,
     config_dir: &Path,
@@ -287,9 +231,6 @@ pub fn record_item_removal(
             .position(|item| item.kind == kind && item.id == id);
         let item = match position {
             Some(position) => lock.items.remove(position).manifest_item(),
-            // A lock written by an older build may not list the item even though
-            // its pack supplies it. Fall back to what the pack actually ships,
-            // so a removal is never silently dropped.
             None if kind == PackItemKind::Mcp && pack_supplies_mcp(config_dir, &lock.id, id) => {
                 PackItem::mcp(id)
             }
@@ -298,11 +239,8 @@ pub fn record_item_removal(
         if lock.is_removed(kind, id) {
             return Some(lock.id);
         }
-        // The file this record describes is already gone from the tree, and has
-        // to land in the SAME commit as the record: one user action, one commit.
-        // Split apart, a `git checkout` reverts the deletion while the record
-        // persists, leaving a resurrected item that no pack's `items` claims and
-        // that no future sync will ever update.
+        // WHY: the record must land in the same commit as the deletion it describes; split
+        // apart, a checkout of the earlier commit restores an item that no pack claims.
         lock.removed.push(item);
         lock.removed
             .sort_by(|a, b| (a.kind, &a.id).cmp(&(b.kind, &b.id)));
@@ -319,8 +257,6 @@ pub fn record_item_removal(
     None
 }
 
-/// Record that the user removed `kind` `id` from the installed pack `pack_id`,
-/// returning the lock's path. Idempotent for an item already removed.
 pub fn record_removal_from(
     fs: &dyn FileSystem,
     config_dir: &Path,
@@ -354,8 +290,6 @@ fn pack_supplies_mcp(config_dir: &Path, pack_id: &str, server: &str) -> bool {
             .unwrap_or(false)
 }
 
-/// Undo every recorded removal for a pack, so the next sync materializes its
-/// full item set again. Returns the items that came back.
 pub fn restore_removed_items(
     fs: &dyn FileSystem,
     config_dir: &Path,
@@ -380,29 +314,19 @@ pub fn restore_removed_items(
     Ok(restored)
 }
 
-/// Put a lock back exactly as it was.
-///
-/// A recorded removal is the only trace of a decision the user made, and
-/// [`restore_removed_items`] discards it before the sync that materializes the
-/// items has run. If that sync then fails, the items are still absent and the
-/// record that would bring them back is gone — a state the user cannot see and
-/// cannot undo. This is how that window is closed.
 pub fn rewrite_lock(fs: &dyn FileSystem, config_dir: &Path, lock: &PackLock) -> Result<(), String> {
     write_lock(fs, config_dir, lock)?;
     Ok(())
 }
 
-/// `<config_dir>/packs/<id>`.
 pub fn pack_dir(config_dir: &Path, id: &str) -> PathBuf {
     config_dir.join(PACKS_DIR).join(id)
 }
 
-/// `<config_dir>/packs/<id>/pack.yaml`.
 pub fn lock_path(config_dir: &Path, id: &str) -> PathBuf {
     pack_dir(config_dir, id).join(LOCK_FILE)
 }
 
-/// `<config_dir>/packs/<id>/mcp.yaml` — an installed pack's MCP layer.
 pub fn mcp_path(config_dir: &Path, id: &str) -> PathBuf {
     pack_dir(config_dir, id).join(super::manifest::PACK_MCP_FILE)
 }
@@ -419,8 +343,6 @@ pub fn read_lock(config_dir: &Path, id: &str) -> Option<PackLock> {
     }
 }
 
-/// Write an install lock. Routed through [`FileSystem`] rather than `std::fs`
-/// because the workspace sync that calls it is itself filesystem-injected.
 pub fn write_lock(
     fs: &dyn FileSystem,
     config_dir: &Path,
@@ -437,8 +359,6 @@ pub fn write_lock(
     Ok(path)
 }
 
-/// Remove an installed pack's whole `packs/<id>/` directory — lock and MCP
-/// layer alike. Idempotent.
 pub fn remove_pack_dir(fs: &dyn FileSystem, config_dir: &Path, id: &str) -> Result<(), String> {
     let dir = pack_dir(config_dir, id);
     if fs.exists(&dir) {
@@ -447,18 +367,12 @@ pub fn remove_pack_dir(fs: &dyn FileSystem, config_dir: &Path, id: &str) -> Resu
     Ok(())
 }
 
-/// Filename recording that the user explicitly uninstalled a pack.
-///
-/// Without a record of the decision, a pack marked `default: true` would
-/// reinstall wholesale at the very next startup. This marker is what makes
-/// the catalog's delete hold: an explicit choice outranks the default.
 pub const UNINSTALL_MARKER: &str = "uninstalled";
 
 pub fn uninstall_marker_path(config_dir: &Path, id: &str) -> PathBuf {
     pack_dir(config_dir, id).join(UNINSTALL_MARKER)
 }
 
-/// Whether the user has uninstalled this pack and not since reinstalled it.
 pub fn is_uninstalled(config_dir: &Path, id: &str) -> bool {
     uninstall_marker_path(config_dir, id).is_file()
 }
@@ -483,8 +397,6 @@ pub fn record_uninstall(
     Ok(path)
 }
 
-/// Revoke an uninstall. Installing a pack again is an explicit choice that
-/// supersedes the earlier one. Idempotent.
 pub fn clear_uninstall(fs: &dyn FileSystem, config_dir: &Path, id: &str) -> Result<(), String> {
     let path = uninstall_marker_path(config_dir, id);
     if fs.exists(&path) {
@@ -493,7 +405,6 @@ pub fn clear_uninstall(fs: &dyn FileSystem, config_dir: &Path, id: &str) -> Resu
     Ok(())
 }
 
-/// Every pack installed in `config_dir`, sorted by id.
 pub fn installed_packs(config_dir: &Path) -> Vec<PackLock> {
     let root = config_dir.join(PACKS_DIR);
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -605,8 +516,6 @@ mod tests {
         assert!(installed_packs(temp.path()).is_empty());
     }
 
-    /// A v2 lock's per-item ownership fields are read by nothing but the
-    /// migration; the v3 lock reads such a file as its plain inventory.
     #[test]
     fn a_v2_lock_reads_as_its_inventory() {
         let yaml = "cairnVersion: 2\nid: old\nname: Old\nversion: 1.0.0\ninstalledAt: now\ncontentHash: old\nsource:\n  kind: bundled\nitems:\n  - kind: agent\n    id: build\n    path: agents/build.md\n    contentHash: abc\n    forked: true\n";

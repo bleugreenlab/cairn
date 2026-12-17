@@ -1,13 +1,3 @@
-//! Claude Code's `.claude-plugin/marketplace.json`.
-//!
-//! A marketplace lists plugins, each with a `source`: a directory of the same
-//! repository, or another repository. Cairn reads the subset it can verify:
-//! relative directories, and git repositories pinned to a full commit `sha`.
-//! An entry may also list explicit `skills`/`agents` paths (`strict: false` in
-//! Claude Code terms), which is how `anthropics/skills` exposes its document
-//! skills from a single repository root. Anything else becomes a note on the
-//! index rather than an error, so one unusual plugin does not cost the rest.
-
 use serde_json::Value;
 
 use super::{is_full_commit, is_safe_relative};
@@ -15,12 +5,9 @@ use crate::manifest::PackAuthor;
 
 pub const MARKETPLACE_FILE: &str = ".claude-plugin/marketplace.json";
 
-/// Where one plugin's tree lives.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginSource {
-    /// A directory of the marketplace's own repository (`""` is its root).
     Relative(String),
-    /// A git repository at a pinned commit, optionally a subdirectory of it.
     Git {
         url: String,
         commit: String,
@@ -28,14 +15,11 @@ pub enum PluginSource {
     },
 }
 
-/// One plugin entry Cairn can derive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginSpec {
     pub name: String,
     pub source: PluginSource,
-    /// Explicit skill directories, relative to the plugin root.
     pub skills: Option<Vec<String>>,
-    /// Explicit agent files, relative to the plugin root.
     pub agents: Option<Vec<String>>,
     pub description: Option<String>,
     pub version: Option<String>,
@@ -43,7 +27,6 @@ pub struct PluginSpec {
     pub license: Option<String>,
     pub homepage: Option<String>,
     pub keywords: Vec<String>,
-    /// Components the entry declares that Cairn has no equivalent for.
     pub notes: Vec<String>,
 }
 
@@ -53,8 +36,6 @@ impl PluginSpec {
     }
 }
 
-/// Parse a marketplace file into the plugins Cairn can derive, plus a note for
-/// each one it skipped.
 pub fn parse(text: &str) -> Result<(Vec<PluginSpec>, Vec<String>), String> {
     let value: Value =
         serde_json::from_str(text).map_err(|e| format!("{MARKETPLACE_FILE} is not JSON: {e}"))?;

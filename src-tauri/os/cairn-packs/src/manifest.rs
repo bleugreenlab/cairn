@@ -1,68 +1,25 @@
-//! Pack manifests: the source-side description of an installable resource pack.
-//!
-//! A **pack** is a directory holding Cairn resources — skills, agents, recipes,
-//! workflows, response templates, machine services, and MCP server definitions
-//! — plus an optional manifest naming it. Packs are the unit of *offering and installing*; they are
-//! deliberately NOT a namespace. Installation copies a pack's contents into the
-//! flat `~/.cairn` layout (`agents/`, `recipes/`, `skills/`, …) that discovery
-//! and global ids already assume, so repacking the shipped tree is a pure source
-//! reorganization that existing workspaces never see.
-//!
-//! ## Manifest resolution
-//!
-//! [`load`] resolves a directory into a [`PackManifest`] by trying, in order:
-//!
-//! 1. `cairn-pack.yaml` — the native manifest.
-//! 2. `.claude-plugin/plugin.json` — a Claude Code plugin, normalized. Cairn
-//!    adopts that ecosystem's *directory conventions* verbatim (`skills/<name>/
-//!    SKILL.md`, `agents/*.md`, an `mcpServers` map) but keeps its own manifest,
-//!    because recipes, workflows, and OAuth config have no slot in their schema
-//!    and that schema is version-gated and actively churning.
-//! 3. `SKILL.md` at the root — the degenerate single-skill pack.
-//! 4. Conventional content directories with no manifest at all.
-//!
-//! Unrecognized manifest keys are ignored rather than rejected, matching Claude
-//! Code's own tolerance, so one directory can carry both manifests and satisfy
-//! both tools.
-
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
 use crate::lock::PackSourceKind;
 
-/// The native manifest filename, at the pack root.
 pub const MANIFEST_FILE: &str = "cairn-pack.yaml";
-/// Where a pack's machine services live, in its source and in the workspace.
 pub const SERVICES_DIR: &str = "services";
-/// The one file a pack's service directory holds: its declaration.
 pub const SERVICE_MANIFEST_FILE: &str = "service.yaml";
-/// Claude Code's plugin manifest, relative to the pack root.
 pub const CLAUDE_PLUGIN_MANIFEST: &str = ".claude-plugin/plugin.json";
-/// A pack's MCP server definitions, native form.
 pub const PACK_MCP_FILE: &str = "mcp.yaml";
-/// A pack's MCP server definitions, Claude Code form.
 pub const CLAUDE_MCP_FILE: &str = ".mcp.json";
 
-/// Which manifest shape a pack directory was read from. Recorded on the install
-/// lock so a later update knows how to re-read the source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PackFormat {
-    /// `cairn-pack.yaml` at the root.
     Cairn,
-    /// Agent Plugins 1.0.0 `plugin.json` at the root.
     AgentPlugin,
-    /// `.claude-plugin/plugin.json` at the root.
     ClaudeCode,
-    /// A bare `SKILL.md` at the root — one skill, no manifest.
     BareSkill,
-    /// Conventional content directories with no manifest.
     Conventional,
 }
 
-/// The kinds of content a pack can carry. Every kind but [`PackItemKind::Mcp`]
-/// is a file or directory discovered by convention under the pack root and
-/// installed to the same relative path in the workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PackItemKind {
@@ -94,8 +51,6 @@ impl PackItemKind {
         }
     }
 
-    /// The inverse of [`Self::as_str`], for a kind that arrives as text from a
-    /// resource payload or a settings invoke.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "agent" => Some(PackItemKind::Agent),
@@ -112,7 +67,6 @@ impl PackItemKind {
         }
     }
 
-    /// Every kind, for error text that enumerates the alternatives.
     pub const ALL: [PackItemKind; 10] = [
         PackItemKind::Agent,
         PackItemKind::Credential,
@@ -126,43 +80,25 @@ impl PackItemKind {
         PackItemKind::Workflow,
     ];
 
-    /// Whether this kind is installed into the pack's own `packs/<id>/` layer
-    /// rather than the flat workspace. Every provider pack ships the same file
-    /// names (`providers/web-search.yaml`, `credentials/api-key.yaml`), so the
-    /// pack id is their namespace, as it is for `packs/<id>/mcp.yaml`.
     pub fn in_pack_layer(self) -> bool {
         matches!(self, PackItemKind::Credential | PackItemKind::Provider)
     }
 }
 
-/// What installing an item lets happen on this machine.
-///
-/// Derived from the item, never declared by it, so a library index cannot
-/// describe a stdio server as inert. The Library shows it, and a library index
-/// update that changes an [`ItemRuns::Endpoint`] or [`ItemRuns::Here`] item waits
-/// for the operator's click instead of being applied in the background.
+// WHY: derived here rather than read from the index; `library::verify` refuses an index entry
+// whose `runs` disagrees, so an index cannot describe a stdio server as inert.
 #[derive(
     Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
 )]
 #[serde(rename_all = "lowercase")]
 pub enum ItemRuns {
-    /// Text an agent reads: skills, agents, recipes, responses, routes. A
-    /// skill's `scripts/` stay content, because running them is an agent act.
     #[default]
     Content,
-    /// Something that reaches an external host: a remote MCP server
-    /// (`http`/`sse`) the workspace connects to, or a web-service provider and
-    /// its credential, which send a stored secret to the host they name.
     Endpoint,
-    /// Something that executes on this machine: a stdio MCP server, a workflow,
-    /// whose `main.ts` runs, or a machine service.
     Here,
 }
 
 impl ItemRuns {
-    /// `mcp` is an MCP item's own definition, or the server a provider binds.
-    /// An HTTP provider binds none and sends its credential to the host it
-    /// names; a provider bound to a stdio server spawns that server.
     pub fn classify(
         kind: PackItemKind,
         mcp: Option<&crate::server_config::McpServerConfig>,
@@ -177,7 +113,6 @@ impl ItemRuns {
                 Some(server) if !remote(server) => ItemRuns::Here,
                 _ => ItemRuns::Endpoint,
             },
-            // An MCP item with no readable definition is assumed to spawn.
             PackItemKind::Mcp => match mcp {
                 Some(server) if remote(server) => ItemRuns::Endpoint,
                 _ => ItemRuns::Here,
@@ -198,27 +133,14 @@ impl ItemRuns {
         }
     }
 
-    /// Whether a change to an item of this class changes what runs.
     pub fn is_runnable(self) -> bool {
         self != ItemRuns::Content
     }
 }
 
-/// Why a pack from anywhere but the app bundle does not bring its machine
-/// services with it. A service declaration names artifact URLs, hashes and a
-/// command, and only the app's own bundle is trusted to declare one, so
-/// materializing a remote one would be a catalog row no machine can ever run.
 pub const NON_BUNDLED_SERVICES_NOTE: &str =
     "machine services from a remote or local source are not supported yet";
 
-/// One installable unit inside a pack.
-///
-/// `path` is the workspace-relative destination (`skills/matlab`,
-/// `agents/build.md`) and, for every file-backed kind, is also the pack-relative
-/// source path — that identity is what lets the sync copy a pack subtree into
-/// the flat workspace layout with no rewriting. An MCP item has no such path:
-/// its definition lives in the pack's `mcp.yaml`, so `path` is `None` and `id`
-/// is the server name.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackItem {
@@ -246,8 +168,6 @@ impl PackItem {
     }
 }
 
-/// Author metadata. Cairn's native form is an object; Claude Code allows either
-/// a bare string or an object, and both normalize to this.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackAuthor {
@@ -259,9 +179,6 @@ pub struct PackAuthor {
     pub url: Option<String>,
 }
 
-/// A resolved pack: its identity plus the root it was read from. Contents are
-/// discovered from the root by convention ([`PackManifest::items`]) rather than
-/// being indexed in the manifest, so a manifest-less directory installs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackManifest {
     pub id: String,
@@ -272,28 +189,14 @@ pub struct PackManifest {
     pub homepage: Option<String>,
     pub license: Option<String>,
     pub keywords: Vec<String>,
-    /// Whether this pack installs on a fresh workspace.
     pub default: bool,
-    /// Workspace-relative paths this pack no longer ships. The sync walks the
-    /// SOURCE tree, so deleting a file from a pack leaves every existing
-    /// workspace holding a stale copy; listing it here removes it when it is
-    /// still pack-owned.
     pub retired: Vec<String>,
-    /// Machine services this pack ships, by id. Contents are otherwise
-    /// discovered, but a service only ever runs from the app bundle's own
-    /// declaration, so a pack names the ones it ships in its manifest, which
-    /// every build carries: a build whose bundle left a declaration out then
-    /// says so ([`Self::missing_services`]) instead of reading as a pack that
-    /// never had it.
     pub services: Vec<String>,
     pub format: PackFormat,
-    /// Ingest warnings surfaced on the catalog — components of a foreign pack
-    /// format that Cairn has no equivalent for and skipped.
     pub notes: Vec<String>,
     pub root: PathBuf,
 }
 
-/// The native manifest as written on disk. Unknown keys are ignored.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RawManifest {
@@ -314,9 +217,6 @@ struct RawManifest {
     services: Vec<String>,
 }
 
-/// Claude Code plugin components Cairn has no equivalent for. Their presence is
-/// recorded as a note so a user installing a plugin can see what was skipped
-/// rather than silently losing it.
 const CLAUDE_UNSUPPORTED: &[&str] = &[
     "commands",
     "hooks",
@@ -326,8 +226,6 @@ const CLAUDE_UNSUPPORTED: &[&str] = &[
     "bin",
 ];
 
-/// Resolve `dir` into a pack manifest. Errors only when the directory is not a
-/// pack at all — no manifest and no conventional content.
 pub fn load(dir: &Path) -> Result<PackManifest, String> {
     let fallback_id = dir_id(dir)?;
 
@@ -397,7 +295,6 @@ fn load_claude_plugin(
 
     let raw = RawManifest {
         id: string("name"),
-        // Claude Code's `displayName` is the human label; `name` is the id.
         name: string("displayName").or_else(|| string("name")),
         version: string("version"),
         description: string("description"),
@@ -414,7 +311,6 @@ fn load_claude_plugin(
                     .collect()
             })
             .unwrap_or_default(),
-        // A foreign pack is never part of Cairn's default set.
         default: false,
         retired: Vec::new(),
         services: Vec::new(),
@@ -438,7 +334,6 @@ fn load_claude_plugin(
     ))
 }
 
-/// Claude Code's `author` is either a bare string or an object.
 fn claude_author(value: Option<&serde_json::Value>) -> Option<PackAuthor> {
     match value {
         Some(serde_json::Value::String(name)) => Some(PackAuthor {
@@ -480,8 +375,6 @@ fn from_raw(
     }
 }
 
-/// Pack ids are kebab-case so they can double as `bundles:` names (which the
-/// contextual-selection config normalizes the same way).
 pub fn normalize_id(value: &str) -> String {
     let lowered = value.trim().to_ascii_lowercase();
     let mapped: String = lowered
@@ -519,12 +412,6 @@ fn has_conventional_content(dir: &Path) -> bool {
 }
 
 impl PackManifest {
-    /// The pack's installable contents, discovered from its root by convention.
-    ///
-    /// A bare-skill pack has no `skills/` directory — its root *is* the skill —
-    /// so it reports the single skill it holds. Fetch stages such a tree into
-    /// the conventional layout before installing, keeping the sync's
-    /// source-path-equals-destination-path invariant intact everywhere else.
     pub fn items(&self) -> Vec<PackItem> {
         if self.format == PackFormat::BareSkill {
             return vec![PackItem::file(
@@ -539,8 +426,6 @@ impl PackManifest {
         items
     }
 
-    /// The services [`Self::services`] names that this tree carries no
-    /// declaration for: a build whose bundle omitted the file.
     pub fn missing_services(&self) -> Vec<String> {
         self.services
             .iter()
@@ -556,8 +441,6 @@ impl PackManifest {
             .collect()
     }
 
-    /// What installing this pack from a source of `kind` puts in the workspace:
-    /// [`Self::items`], less the machine services only the app bundle may carry.
     pub fn items_from(&self, kind: PackSourceKind) -> Vec<PackItem> {
         let items = self.items();
         if kind == PackSourceKind::Bundled {
@@ -569,8 +452,6 @@ impl PackManifest {
             .collect()
     }
 
-    /// [`Self::notes`] for an install from a source of `kind`, saying what
-    /// [`Self::items_from`] left out.
     pub fn notes_from(&self, kind: PackSourceKind) -> Vec<String> {
         let mut notes = self.notes.clone();
         if kind != PackSourceKind::Bundled {
@@ -590,7 +471,6 @@ impl PackManifest {
         notes
     }
 
-    /// Path to this pack's MCP definitions in its source tree, if it ships any.
     pub fn mcp_source(&self) -> Option<PathBuf> {
         let native = self.root.join(PACK_MCP_FILE);
         if native.is_file() {
@@ -603,9 +483,6 @@ impl PackManifest {
         None
     }
 
-    /// Server names declared by this pack, sorted. Both the native `mcp.yaml`
-    /// and Claude Code's `.mcp.json` carry the same `mcpServers` map, and
-    /// `serde_yaml` reads JSON, so one parse covers both.
     pub fn mcp_server_names(&self) -> Vec<String> {
         let Some(path) = self.mcp_source() else {
             return Vec::new();
@@ -624,8 +501,6 @@ impl PackManifest {
     }
 }
 
-/// Walk a pack root's conventional content directories and report what it ships.
-/// File-backed items only; MCP servers come from the manifest's `mcp.yaml`.
 pub fn discover_items(root: &Path) -> Vec<PackItem> {
     let mut items = Vec::new();
     for dir_name in super::CONTENT_DIRS
@@ -672,8 +547,8 @@ pub fn discover_items(root: &Path) -> Vec<PackItem> {
                         "credentials" => (PackItemKind::Credential, ext == "yaml"),
                         "providers" => (PackItemKind::Provider, ext == "yaml"),
                         "responses" => (PackItemKind::Response, ext == "md"),
-                        // The route loader reads `.yaml` only, so a `.yml` route
-                        // would install and then never load.
+                        // WHY: routes load only from `.yaml` (cairn-core `config::routes`),
+                        // so a `.yml` route would install and never load.
                         "routes" => (PackItemKind::Route, ext == "yaml"),
                         _ => (PackItemKind::Recipe, ext == "yaml" || ext == "yml"),
                     };
@@ -956,7 +831,6 @@ mod tests {
                 "{kind:?} sends a stored secret to an external host"
             );
         }
-        // A provider bound to an MCP server runs what that server runs.
         assert_eq!(
             ItemRuns::classify(PackItemKind::Provider, Some(&remote)),
             ItemRuns::Endpoint

@@ -1,11 +1,3 @@
-//! Deriving an index from a source tree.
-//!
-//! One implementation, run by the library repository's CI (through the
-//! `cairn-library-index` binary) and by this crate's tests, so the hashes CI
-//! signs and the hashes the app checks cannot drift: both come from
-//! [`entry_from_staged`], which reads a staged root with the lock's own hash
-//! functions.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -18,14 +10,10 @@ use crate::manifest::{self, normalize_id, ItemRuns, PackItemKind};
 use crate::server_config::McpServerConfig;
 use crate::ContentHash;
 
-/// Fetches another repository at a pinned commit.
 pub trait GitFetch {
-    /// Fetch `commit` of `url` into the new directory `dest`; returns the
-    /// resolved commit.
     fn fetch(&self, url: &str, commit: &str, dest: &Path) -> Result<String, String>;
 }
 
-/// [`GitFetch`] through [`super::git::fetch_tree`] under a policy.
 pub struct PolicyFetch(pub super::git::GitPolicy);
 
 impl GitFetch for PolicyFetch {
@@ -34,7 +22,6 @@ impl GitFetch for PolicyFetch {
     }
 }
 
-/// Derive the index for the source tree checked out at `root`.
 pub fn derive_index(
     root: &Path,
     source: IndexSource,
@@ -67,8 +54,6 @@ pub fn derive_index(
             }
         }
     } else {
-        // A source with no marketplace is one pack at its root. Its id falls
-        // back to the repository name, never to wherever CI checked it out.
         let id = source
             .url
             .trim_end_matches('/')
@@ -184,8 +169,6 @@ fn derive_entry(
     };
     stage(&plan, &origin_root, &dest)?;
     let entry = entry_from_staged(&id, origin, &dest, &from_paths, spec.notes.clone())?;
-    // Every listed path must surface as an item, or an install that stages
-    // from the index (which knows only items) would build a different root.
     for to in from_paths.keys() {
         if !entry
             .items
@@ -199,14 +182,11 @@ fn derive_entry(
         }
     }
     if spec.is_selection() {
-        // A license the marketplace states is what the entry carries; a
-        // selection has no manifest of its own to say otherwise.
         debug_assert_eq!(entry.license, spec.license);
     }
     Ok(entry)
 }
 
-/// The MCP server a provider item binds, read from its validated declaration.
 fn bound_server(
     root: &Path,
     pack: &str,
@@ -226,8 +206,6 @@ fn bound_server(
     )
 }
 
-/// Read a staged pack root into an index entry, hashing every item exactly as
-/// the install lock does.
 pub fn entry_from_staged(
     id: &str,
     origin: EntryOrigin,
@@ -254,7 +232,6 @@ pub fn entry_from_staged(
         let definition = (item.kind == PackItemKind::Mcp)
             .then(|| mcp.get(&item.id).cloned())
             .flatten();
-        // A provider runs what the server it binds runs.
         let bound = match bound_server(root, id, &item)? {
             Some(server) => mcp.get(&server).cloned(),
             None => None,
@@ -352,9 +329,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The bytes CI signs for the fixture marketplace. A change here changes
-    /// every hash a published index carries, so it must be deliberate:
-    /// regenerate with `CAIRN_UPDATE_GOLDEN=1`.
     #[test]
     fn the_golden_vector_pins_the_derived_index() {
         let actual = derive(&fixture()).to_canonical_json().unwrap();
@@ -365,7 +339,10 @@ mod tests {
             std::fs::write(&path, &actual).unwrap();
         }
         let expected = std::fs::read_to_string(&path).expect("golden vector is checked in");
-        assert_eq!(actual, expected);
+        assert_eq!(
+            actual, expected,
+            "the derived index changed; regenerate deliberately with CAIRN_UPDATE_GOLDEN=1"
+        );
     }
 
     #[test]
@@ -530,8 +507,6 @@ mod tests {
         );
     }
 
-    /// A provider is listed as running what its bound server runs: bmd's remote
-    /// server makes its provider an endpoint, a stdio server makes it run here.
     #[test]
     fn a_bound_provider_is_classified_by_its_server() {
         let bundled = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/bmd");

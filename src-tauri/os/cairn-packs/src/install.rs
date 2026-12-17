@@ -1,14 +1,3 @@
-//! Pack-aware workspace sync.
-//!
-//! A pack's items are staged under `packs/<id>/`, at the paths they have in
-//! the pack's source, and read there by `cairn_config::library` (tenet 1434).
-//! Nothing is copied out into the workspace and nothing is owned by hash: a
-//! sync replaces the pack's staged tree with what its source holds, and a
-//! user's own definition is a different file in front of it. The lock records
-//! the source's hash and the staged tree's, which is how a startup sync skips
-//! a pack that has not moved and re-stages one whose tree was changed by
-//! anything else.
-
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -24,9 +13,6 @@ use cairn_platform::services::{guarded_copy_file, guarded_copy_tree, FileSystem,
 
 const LEGACY_BUNDLE_SYNC_MARKER: &str = ".bundle-sync";
 
-/// The directories under `packs/<id>/` that hold items read in place. A
-/// machine service is not among them: it runs from the app bundle's own
-/// declaration, never from a copy.
 pub const STAGED_DIRS: [&str; 8] = [
     "agents",
     "credentials",
@@ -38,15 +24,12 @@ pub const STAGED_DIRS: [&str; 8] = [
     "workflows",
 ];
 
-/// Where a sync assembles a pack's next tree before swapping it in.
 const INCOMING_DIR: &str = ".incoming";
 
-/// Whether items of this kind are staged under `packs/<id>/`.
 fn is_staged(kind: PackItemKind) -> bool {
     !matches!(kind, PackItemKind::Mcp | PackItemKind::Service)
 }
 
-/// Whether this kind installs as a whole directory rather than one file.
 fn is_tree_item(kind: PackItemKind) -> bool {
     matches!(
         kind,
@@ -54,7 +37,6 @@ fn is_tree_item(kind: PackItemKind) -> bool {
     )
 }
 
-/// Sync an already resolved source: stage it in place and record the lock.
 pub fn sync_resolved_pack(
     git: &dyn GitClient,
     fs: &dyn FileSystem,
@@ -84,19 +66,14 @@ pub fn sync_resolved_pack(
     )
 }
 
-/// A bare name that more than one installed pack defines. Resolving it is
-/// refused until something local defines it or a reference names one pack's
-/// address; installing such a pack is not, so this is a warning.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackCollision {
     pub kind: PackItemKind,
     pub name: String,
-    /// Every installed pack that defines it, sorted.
     pub packs: Vec<String>,
 }
 
-/// Whether a kind is addressed by a bare name across packs.
 fn has_bare_address(kind: PackItemKind) -> bool {
     matches!(
         kind,
@@ -109,16 +86,6 @@ fn has_bare_address(kind: PackItemKind) -> bool {
     )
 }
 
-/// Refuse a non-bundled install whose pack id or MCP server name already
-/// belongs to something else, naming both sides, and report the bare names it
-/// shares with other installed packs.
-///
-/// A pack's items live in its own directory, so two packs never write the same
-/// file and a user's own definition simply shadows a pack's. A bare name two
-/// packs define is refused when it is resolved, not here. MCP server names are
-/// one registry, so a taken name is still refused. Runs before anything is
-/// written. An update of the same pack from the same origin skips what that
-/// pack already holds.
 pub fn check_install_collisions(
     config_dir: &Path,
     manifest: &PackManifest,
@@ -198,8 +165,6 @@ pub fn check_install_collisions(
     Ok(collisions)
 }
 
-/// The bare names pack `pack_id` shares with other installed packs, as they
-/// stand now (after an install or update).
 pub fn installed_collisions(config_dir: &Path, pack_id: &str) -> Vec<PackCollision> {
     let installed = pack_lock::installed_packs(config_dir);
     let Some(lock) = installed.iter().find(|lock| lock.id == pack_id) else {
@@ -227,7 +192,6 @@ pub fn installed_collisions(config_dir: &Path, pack_id: &str) -> Vec<PackCollisi
     collisions
 }
 
-/// Where a pack came from, in the words a refusal uses.
 pub fn describe_source(source: &PackSource) -> String {
     match source.kind {
         pack::PackSourceKind::Bundled => "the app bundle".to_string(),
@@ -257,7 +221,6 @@ fn same_origin(left: &PackSource, right: &PackSource) -> bool {
         }
 }
 
-/// Server names the user's own `settings.yaml` defines.
 fn settings_mcp_server_names(config_dir: &Path) -> BTreeSet<String> {
     std::fs::read_to_string(config_dir.join("settings.yaml"))
         .ok()
@@ -273,8 +236,6 @@ fn settings_mcp_server_names(config_dir: &Path) -> BTreeSet<String> {
         .unwrap_or_default()
 }
 
-/// Refuse a whole pack when any skill its source ships fails the skill-package
-/// rules, before anything is written.
 fn refuse_invalid_skills(manifest: &PackManifest) -> Result<(), String> {
     let skills: Vec<_> = manifest
         .items()
@@ -316,9 +277,6 @@ fn refuse_invalid_skills(manifest: &PackManifest) -> Result<(), String> {
     ))
 }
 
-/// Refuse a whole pack whose provider or credential declarations do not
-/// validate, before anything is written. A declaration that would send its
-/// credential to an undeclared host is refused here, naming the key.
 fn refuse_invalid_providers(manifest: &PackManifest) -> Result<(), String> {
     if !manifest
         .items()
@@ -337,9 +295,6 @@ fn refuse_invalid_providers(manifest: &PackManifest) -> Result<(), String> {
         })
 }
 
-/// Refuse a pack whose OAuth credential claims a relay segment a credential in
-/// another installed pack already holds. The relay is how an authorization
-/// response finds its credential, so two claims would make it ambiguous.
 fn refuse_relay_collision(config_dir: &Path, manifest: &PackManifest) -> Result<(), String> {
     let Ok(credentials) = pack::provider::load_pack_credentials(&manifest.root, &manifest.id)
     else {
@@ -367,7 +322,6 @@ fn refuse_relay_collision(config_dir: &Path, manifest: &PackManifest) -> Result<
 pub struct PackSyncResult {
     pub updated: bool,
     pub changed_paths: Vec<String>,
-    /// What a migration from copied-out packs kept and the user should know.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
 }
@@ -422,15 +376,6 @@ impl PackPlan {
     }
 }
 
-/// The startup sync of every bundled pack, and the integrity check of every
-/// installed library or local pack.
-///
-/// A bundled pack whose source and staged tree both match its lock is left
-/// alone. A pack of any origin whose staged tree no longer hashes to its lock
-/// is staged again from the version the lock records: the app bundle's for a
-/// bundled pack whose bundle has not moved, or the verified snapshot for a
-/// library or local pack. A newer library version is never applied here; that
-/// is the operator's update.
 pub fn sync_workspace_packs(
     git: &dyn GitClient,
     fs: &dyn FileSystem,
@@ -477,7 +422,6 @@ pub fn sync_workspace_packs(
     Ok(outcome.finish())
 }
 
-/// The user's own definitions live in these workspace directories.
 fn ensure_workspace_content_dirs(fs: &dyn FileSystem, config_dir: &Path) -> Result<(), String> {
     for dir_name in pack::CONTENT_DIRS {
         if dir_name != pack::manifest::SERVICES_DIR {
@@ -519,9 +463,6 @@ pub fn sync_one_pack(
     )
 }
 
-/// Uninstall a pack: its directory goes whole, and a record of the decision
-/// keeps a default pack from coming back. A user's own definitions are
-/// separate files, so nothing of theirs is touched.
 pub fn uninstall_pack(
     _git: &dyn GitClient,
     fs: &dyn FileSystem,
@@ -618,8 +559,6 @@ fn plan_packs(
             let hash = pack::content_hash(&manifest.root)?;
             let mut lock = pack_lock::read_lock(config_dir, &manifest.id);
             let uninstalled = pack_lock::is_uninstalled(config_dir, &manifest.id);
-            // A workspace from before install locks holds a pack's items as
-            // flat copies and no lock; adopting it migrates those copies.
             let adopted =
                 lock.is_none() && !uninstalled && legacy_copies_exist(fs, config_dir, &manifest);
             if adopted {
@@ -651,8 +590,6 @@ fn plan_packs(
         .collect()
 }
 
-/// Whether a pack's items sit as flat copies in the workspace, the way every
-/// sync before v3 left them.
 fn legacy_copies_exist(fs: &dyn FileSystem, config_dir: &Path, manifest: &PackManifest) -> bool {
     manifest.items().iter().any(|item| {
         !item.kind.in_pack_layer()
@@ -678,12 +615,9 @@ fn sync_pack(
         .iter()
         .map(|item| (item.kind, item.id.clone()))
         .collect();
-    // A removal of something no longer shipped has nothing left to record.
     lock.removed
         .retain(|item| shipped.contains(&(item.kind, item.id.clone())));
 
-    // Report what moved: every staged item whose bytes differ, retired ones
-    // included.
     let tracked: BTreeMap<String, PackItemKind> = lock
         .items
         .iter()
@@ -716,7 +650,6 @@ fn sync_pack(
         }
     }
 
-    // The MCP layer: what the source defines, less what the user removed.
     let mut servers = source_mcp_servers(manifest)?;
     servers.retain(|name, _| !lock.is_removed(PackItemKind::Mcp, name));
     if servers != installed_mcp_servers(config_dir, &pack_id)? {
@@ -751,15 +684,13 @@ fn sync_pack(
     lock.staged_hash = Some(staged_hash(config_dir, &pack_id)?);
     lock.source = source.clone();
     lock.sort_items();
-    // Content always lands before the lock that records it.
     pack_lock::write_lock(fs, config_dir, lock)?;
     Ok(())
 }
 
-/// Assemble the pack's next tree under `.incoming/` and swap each staged
-/// directory into place, so a directory is either the old version or the new
-/// one and a file the new version dropped does not linger. Removed items are
-/// staged too: resolution skips them, and restoring one only clears its record.
+// WHY: `.incoming` sits inside `packs/<id>/` so each rename stays on one volume. The target is
+// removed before its rename, because a rename cannot replace a non-empty directory; a crash
+// between the two leaves the directory absent until the next startup re-stages it.
 fn stage_items(
     fs: &dyn FileSystem,
     config_dir: &Path,
@@ -799,7 +730,8 @@ fn stage_items(
     fs.remove_dir_all(&incoming)
 }
 
-/// The hash of everything staged under `packs/<id>/`, OS metadata left out.
+const INCLUDE_OS_METADATA: bool = false;
+
 pub fn staged_hash(config_dir: &Path, pack_id: &str) -> Result<String, String> {
     let pack_dir = pack_lock::pack_dir(config_dir, pack_id);
     let mut entries = Vec::new();
@@ -807,13 +739,12 @@ pub fn staged_hash(config_dir: &Path, pack_id: &str) -> Result<String, String> {
         entries.extend(pack::tree_entries(
             &pack_dir.join(dir),
             &format!("{dir}/"),
-            false,
+            INCLUDE_OS_METADATA,
         )?);
     }
     Ok(pack::hash_entries(entries))
 }
 
-/// Whether a pack's staged tree is exactly what its last sync staged.
 fn staged_is_current(config_dir: &Path, lock: &PackLock) -> bool {
     match (&lock.staged_hash, staged_hash(config_dir, &lock.id)) {
         (Some(recorded), Ok(current)) => *recorded == current,
@@ -821,10 +752,6 @@ fn staged_is_current(config_dir: &Path, lock: &PackLock) -> bool {
     }
 }
 
-/// The hash of one installed item as it sits in its pack: the staged file or
-/// tree, or the definition in the pack's MCP layer. A source's per-item hashes
-/// are computed the same way, which is how an update is compared against what
-/// is installed.
 pub fn installed_item_hash(
     config_dir: &Path,
     pack_id: &str,
@@ -845,14 +772,10 @@ pub fn installed_item_hash(
     pack::hash_item_path(item.kind, config_dir, &destination)
 }
 
-/// `<config>/packs/<id>/source/`: the verified copy of what a library or local
-/// pack shipped, which its staged tree is made from.
 pub fn snapshot_root(config_dir: &Path, pack_id: &str) -> std::path::PathBuf {
     pack_lock::pack_dir(config_dir, pack_id).join("source")
 }
 
-/// The shipped copy of a local or library pack, refused when it is missing or
-/// no longer hashes to what the lock recorded.
 pub fn snapshot_manifest(config_dir: &Path, lock: &PackLock) -> Result<PackManifest, String> {
     let root = snapshot_root(config_dir, &lock.id);
     if !root.is_dir() {
@@ -871,8 +794,6 @@ pub fn snapshot_manifest(config_dir: &Path, lock: &PackLock) -> Result<PackManif
         PackSourceKind::Local => pack::agent_plugin::load(&root)?.manifest,
         _ => pack::manifest::load(&root)?,
     };
-    // A manifest without an explicit id names itself after its directory,
-    // which here is `source`; the lock is the authority on what it is called.
     manifest.id = lock.id.clone();
     manifest.name = lock.name.clone();
     manifest.root = root;
@@ -905,7 +826,6 @@ fn installed_mcp_servers(
         .collect())
 }
 
-/// The `setup` copy a pack ships for its servers' `${VAR}`s.
 fn source_mcp_setup(manifest: &PackManifest) -> Result<BTreeMap<String, McpVarSetup>, String> {
     match manifest.mcp_source() {
         Some(path) => Ok(pack::mcp::parse_pack_mcp_file(&path)?.setup),
@@ -954,22 +874,10 @@ fn marker_matches(fs: &dyn FileSystem, marker_path: &Path, hash: &str) -> bool {
 }
 
 const RUNTIME_DIR: &str = "runtime";
-/// Marker recording the content hash of the last-provisioned runtime, so a
-/// version change re-syncs and staleness is detectable.
 const RUNTIME_MARKER: &str = ".runtime-version";
 
-/// Provision the Cairn-owned workflow runtime (`@cairn/harness` + `@cairn/sdk`)
-/// into `<cairn_home>/runtime` from the app's bundled `runtime/` resource
-/// (CAIRN-2504). A workflow spawned from ANY project sets `NODE_PATH` to this
-/// runtime first (see `backends::workflow`), so the harness resolves regardless
-/// of the invoking project's own `node_modules`.
-///
-/// The runtime is app-owned rather than pack content: it is machinery, never
-/// user-edited, and not something a user installs or removes. So a content-hash
-/// change replaces the tree wholesale, making version skew self-healing on the
-/// next startup. No-op when the bundle ships no `runtime/` (a dev build resolves
-/// the harness from the Cairn repo's own `node_modules`). Returns whether it
-/// (re)synced.
+// WHY: cairn-core `runtime::runtime_package` reads the release tree from
+// `<CAIRN_HOME>/runtime/node_modules`, so this layout is coupled to it.
 pub fn provision_workflow_runtime(
     fs: &dyn FileSystem,
     resource_dir: &Path,
@@ -1004,7 +912,6 @@ mod tests {
         std::fs::write(path, content).unwrap();
     }
 
-    /// A bundled pack holding one oauth credential on relay `relay`.
     fn oauth_pack(resources: &Path, id: &str, relay: &str) {
         let root = resources.join("packs").join(id);
         write(
@@ -1017,8 +924,6 @@ mod tests {
         );
     }
 
-    /// One relay segment, one credential: a second pack claiming an installed
-    /// pack's relay is refused naming the holder, and nothing is written.
     #[test]
     fn a_second_claim_on_an_oauth_relay_is_refused_naming_the_holder() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -1036,11 +941,10 @@ mod tests {
         );
         assert!(pack_lock::read_lock(&config, "second").is_none());
         sync_one_pack(&git, &RealFileSystem, &resources, &config, "third").unwrap();
-        // Re-syncing the holder itself is not a second claim.
-        sync_one_pack(&git, &RealFileSystem, &resources, &config, "first").unwrap();
+        sync_one_pack(&git, &RealFileSystem, &resources, &config, "first")
+            .expect("re-syncing the holder is not a second claim");
     }
 
-    /// A pack source with one skill and one MCP server.
     fn incoming(root: &Path, id: &str, skill: &str, server: &str) -> PackManifest {
         let dir = root.join(id);
         write(&dir.join("cairn-pack.yaml"), &format!("id: {id}\n"));
@@ -1071,8 +975,6 @@ mod tests {
         pack_lock::write_lock(&RealFileSystem, config, &lock).unwrap();
     }
 
-    /// A bundled resource tree with pack `core` at `version`, holding one agent
-    /// whose body names the version.
     fn core_resources(root: &Path, version: &str) {
         let core = root.join("packs/core");
         let _ = std::fs::remove_dir_all(&core);
@@ -1094,8 +996,6 @@ mod tests {
         sync_workspace_packs(&RealGitClient, &RealFileSystem, resources, config, "1.0.0").unwrap()
     }
 
-    /// A pack's items are staged where they are read, at their source paths,
-    /// and nothing is copied out into the workspace.
     #[test]
     fn a_pack_is_installed_in_place_and_nothing_is_copied_out() {
         let temp = tempfile::tempdir().unwrap();
@@ -1117,8 +1017,6 @@ mod tests {
         );
     }
 
-    /// An update applies in place; a workspace definition in front of the
-    /// pack's is a different file, and the update never touches it.
     #[test]
     fn a_pack_update_applies_in_place_under_a_workspace_override() {
         let temp = tempfile::tempdir().unwrap();
@@ -1147,8 +1045,6 @@ mod tests {
             .contains(&"agents/build.md".to_string()));
     }
 
-    /// An unchanged pack is skipped at startup; a pack whose staged tree was
-    /// edited by something other than a sync gets the same version back.
     #[test]
     fn startup_skips_an_unchanged_pack_and_restages_a_tampered_one() {
         let temp = tempfile::tempdir().unwrap();
@@ -1168,8 +1064,6 @@ mod tests {
         assert!(!config.join("packs/core/agents/stray.md").exists());
     }
 
-    /// A library pack's tampered tree is staged again from its verified
-    /// snapshot, the locked version, never from anything newer.
     #[test]
     fn a_library_pack_is_restaged_from_its_locked_snapshot() {
         let temp = tempfile::tempdir().unwrap();
@@ -1191,7 +1085,6 @@ mod tests {
         let shipped = std::fs::read_to_string(&staged).unwrap();
         std::fs::write(&staged, "tampered\n").unwrap();
 
-        // A newer version waiting in the source tree is not what comes back.
         write(
             &manifest.root.join("skills/kit/SKILL.md"),
             "---\nname: kit\ndescription: d\n---\nnewer\n",
@@ -1199,11 +1092,13 @@ mod tests {
         let resources = temp.path().join("no-bundle");
         std::fs::create_dir_all(resources.join("packs")).unwrap();
         sync(&resources, &config);
-        assert_eq!(std::fs::read_to_string(&staged).unwrap(), shipped);
+        assert_eq!(
+            std::fs::read_to_string(&staged).unwrap(),
+            shipped,
+            "a newer source version must not be staged at startup"
+        );
     }
 
-    /// A removed item stays staged, so restoring it only clears the record,
-    /// but it leaves the lock's items; a removed MCP server leaves the layer.
     #[test]
     fn a_removed_item_stays_staged_and_its_server_leaves_the_layer() {
         let temp = tempfile::tempdir().unwrap();
@@ -1262,8 +1157,6 @@ mod tests {
         );
     }
 
-    /// Every provider pack ships the same file names. Installed into their own
-    /// pack directories they never collide, and an uninstall takes only its own.
     #[test]
     fn two_provider_packs_install_side_by_side_in_their_own_layers() {
         let temp = tempfile::tempdir().unwrap();
@@ -1341,9 +1234,6 @@ mod tests {
         assert!(!config.join("packs/leaky").exists());
     }
 
-    /// Your own definition at a pack item's name is no conflict: it shadows
-    /// the pack's. A name another installed pack defines is a warning naming
-    /// both, since resolving it is what is refused.
     #[test]
     fn a_shared_name_is_a_warning_and_your_own_file_is_no_conflict() {
         let temp = tempfile::tempdir().unwrap();
@@ -1445,8 +1335,6 @@ mod tests {
         );
     }
 
-    /// The installed layer keeps the pack's `setup` copy, so a gated server
-    /// explains what it needs after install rather than only in the source.
     #[test]
     fn an_installed_mcp_layer_keeps_the_setup_copy() {
         let temp = tempfile::tempdir().unwrap();
@@ -1474,8 +1362,6 @@ mod tests {
         );
     }
 
-    /// A remote or local source's service would be a catalog row with machines
-    /// that can never run it, so it never reaches the workspace.
     #[test]
     fn a_non_bundled_source_installs_around_its_service_and_notes_why() {
         for (name, source) in [

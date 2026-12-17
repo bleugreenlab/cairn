@@ -1,8 +1,5 @@
-//! A minisign-format signer for fixture indexes.
-//!
-//! Produces exactly what `minisign -S` writes (prehashed Ed25519 over a
-//! BLAKE2b-512 digest, plus the global signature over the trusted comment), so
-//! tests exercise the production verifier without the production key.
+// WHY: the signer must emit minisign's prehashed layout, or the production verifier rejects
+// the fixture.
 
 use base64::Engine;
 use blake2::Digest;
@@ -17,7 +14,6 @@ pub struct TestSigner {
 }
 
 impl TestSigner {
-    /// A deterministic key: the same `seed` always yields the same key.
     pub fn new(id: &str, seed: u8) -> Self {
         let pair = Ed25519KeyPair::from_seed_unchecked(&[seed; 32]).expect("valid seed");
         TestSigner {
@@ -37,7 +33,6 @@ impl TestSigner {
         }
     }
 
-    /// The `.minisig` text for `bytes`.
     pub fn sign(&self, bytes: &[u8]) -> String {
         let digest = blake2::Blake2b512::digest(bytes);
         let signature = self.pair.sign(&digest);
@@ -57,7 +52,6 @@ impl TestSigner {
     }
 }
 
-/// A signed-index source at `url` trusting exactly `signer`.
 pub fn signed_source(url: &str, signer: &TestSigner) -> LibrarySource {
     LibrarySource {
         id: "test-library".to_string(),
@@ -71,7 +65,6 @@ pub fn signed_source(url: &str, signer: &TestSigner) -> LibrarySource {
     }
 }
 
-/// A throwaway git repository for `file://` fetch tests.
 pub struct FixtureRepo {
     pub root: std::path::PathBuf,
 }
@@ -98,7 +91,6 @@ impl FixtureRepo {
         std::fs::write(path, content).unwrap();
     }
 
-    /// Copy a directory tree into the repository at `relative`.
     pub fn copy_dir(&self, from: &std::path::Path, relative: &str) {
         let to = self.root.join(relative);
         for entry in std::fs::read_dir(from).unwrap() {
@@ -113,15 +105,12 @@ impl FixtureRepo {
         }
     }
 
-    /// Commit everything on the current branch; returns the commit.
     pub fn commit(&self, message: &str) -> String {
         self.git(&["add", "-A"]);
         self.git(&["commit", "-q", "--allow-empty", "-m", message]);
         self.git(&["rev-parse", "HEAD"]).trim().to_string()
     }
 
-    /// Publish `index_json` and its signature on the orphan `cairn-index`
-    /// branch, as the library's CI does, leaving `main` checked out.
     pub fn publish_index(&self, index_json: &str, signature: &str) -> String {
         let has_branch = !self
             .git(&["branch", "--list", "cairn-index"])
@@ -186,9 +175,6 @@ fn write_file(root: &std::path::Path, relative: &str, content: &str) {
     std::fs::write(path, content).unwrap();
 }
 
-/// A library repository in marketplace layout covering every derivation case:
-/// a native pack, a Claude Code plugin, a root selection, a SHA-pinned
-/// upstream selection, an unpinned remote, and an npm source.
 pub fn write_fixture_library(root: &std::path::Path) {
     let marketplace = format!(
         r#"{{
@@ -245,7 +231,6 @@ pub fn write_fixture_library(root: &std::path::Path) {
     write_file(root, "README.md", "The fixture library.\n");
 }
 
-/// The upstream repository `document-skills` selects from.
 pub fn write_fixture_upstream(root: &std::path::Path) {
     write_file(
         root,
@@ -266,8 +251,6 @@ pub fn write_fixture_upstream(root: &std::path::Path) {
     write_file(root, "README.md", "Upstream.\n");
 }
 
-/// A [`super::derive::GitFetch`] that copies a local directory per URL and
-/// reports the requested commit, for derivation tests with stable URLs.
 pub struct DirFetch(pub std::collections::BTreeMap<String, std::path::PathBuf>);
 
 impl super::derive::GitFetch for DirFetch {

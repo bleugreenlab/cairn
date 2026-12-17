@@ -1,7 +1,4 @@
 pub const DEFAULT_WORKSPACE_PROMPT: &str = include_str!("default_workspace_prompt.md");
-/// Seed the default workspace character prompt to `<config_dir>/AGENTS.md`, but
-/// only when that file does not already exist. An existing workspace file is the
-/// user's and is never clobbered. Returns whether the seed was written.
 pub fn seed_default_workspace_instructions(config_dir: &std::path::Path) -> std::io::Result<bool> {
     let path = config_dir.join("AGENTS.md");
     if path.exists() {

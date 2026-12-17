@@ -1,56 +1,3 @@
-//! The declarative HTTP adapter: a request template and an explicit result
-//! mapping, compiled once and shared by every provider that declares one.
-//!
-//! # The language
-//!
-//! A request is a literal method, a URL, header values and an optional JSON
-//! body, any of which may interpolate `${query}` (web search), `${target}` (web
-//! fetch), `${credential}`, or `${options.<key>}` (a declared option's stored
-//! value, else its default). The URL's scheme and host are literal and checked
-//! against the credential's `hosts` at load; every URL interpolation names its
-//! encoding (`|query` percent-encodes everything outside the RFC 3986
-//! unreserved set, `|raw` inserts the value as is), so the choice is never
-//! implicit. A JSON scalar that is exactly `${x}` takes `x`'s typed value; one
-//! embedded in a longer string interpolates as text. Header names and JSON keys
-//! are literal.
-//!
-//! A web-search response names the dotted path to its results array and, for
-//! each of `title`, `url`, `snippet` and `score`, an ordered list of paths
-//! inside an item: the first value that is present, not null, and (for text)
-//! not blank wins, untrimmed. A missing or null node means "absent", so a
-//! missing results array is an empty list. A blank title falls back to the url;
-//! that is the slot's rule, not something a provider declares.
-//!
-//! A fetch response is either `markdown: body`, the body itself handed to the
-//! slot's content-type-aware conversion, or `markdown: {json: [paths]}`, an
-//! ordered path list into a JSON body under the same first-present rule, whose
-//! value must be text and is returned as is. A JSON response may add a success
-//! gate, `success: {path, error: [paths]}`: on a 2xx response the value at
-//! `path` must be boolean `true`, and `false` is a failed fetch carrying the
-//! first `error` path's text. On a non-2xx response the same `error` paths name
-//! the failure's detail.
-//!
-//! A stored option value of the wrong type, or a select value that is no
-//! longer one of the declared choices, falls back to the declared default.
-//!
-//! # Choices fetched with the credential
-//!
-//! A select option may declare `select: {from: {request, items, value,
-//! label}}` instead of a literal list: its choices are what that request
-//! returns ([`ChoiceSource`]). The request is the same grammar as an adapter's,
-//! checked against the same credential `hosts`, but it may interpolate only
-//! `${credential}`: it runs before any option is known, and is never shaped by
-//! a target or a query. `items` is the dotted path to the array, and `value`
-//! and `label` are dotted paths inside each item.
-//!
-//! # What it deliberately cannot do
-//!
-//! No conditionals, loops beyond the one results array, arithmetic, regex,
-//! string functions, scripting, guessing at a response's shape, interpolation
-//! into a host or a header name, multi-request flows, or reading response
-//! headers. A provider that needs one of these is not a declarative provider:
-//! it binds an MCP tool or ships its adapter as a pack tool instead.
-
 use std::collections::HashMap;
 
 use serde::Deserialize;
@@ -59,33 +6,25 @@ use serde_json::Value;
 use super::{CredentialDecl, ProviderDecl, Slot};
 use crate::provider_options::{Choice, OptionControl, ProviderOption};
 
-/// A parsed, validated HTTP adapter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HttpAdapter {
     pub request: RequestTemplate,
     pub response: ResponseMapping,
 }
 
-/// The request half of an adapter.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RequestTemplate {
     pub method: String,
-    /// The literal host the URL names, lowercased.
     pub host: String,
     url: Template,
     headers: Vec<(String, Template)>,
     json: Option<JsonTemplate>,
 }
 
-/// How a slot reads the provider's response.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ResponseMapping {
-    /// A web-search results array and its field paths.
     Search(SearchMapping),
-    /// The response body itself, handed to the fetch slot's markdown
-    /// conversion (content-type aware, binary refused).
     MarkdownBody,
-    /// Markdown read out of a JSON body, optionally behind a success gate.
     MarkdownJson(JsonMarkdown),
 }
 
@@ -101,8 +40,6 @@ struct SuccessGate {
     error: Vec<Vec<String>>,
 }
 
-/// Where a select option's choices come from: a request sent with the
-/// provider's credential, and the paths that read its response.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChoiceSource {
     pub request: RequestTemplate,
@@ -142,8 +79,6 @@ pub(crate) enum Piece {
 
 pub(crate) type Template = Vec<Piece>;
 
-/// A JSON value with interpolations: an HTTP body, or an MCP binding's tool
-/// arguments.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum JsonTemplate {
     Typed(Var),
@@ -235,11 +170,7 @@ enum Place {
 struct Scope<'a> {
     slot: Slot,
     options: &'a [ProviderOption],
-    /// Whether `${credential}` is defined: an HTTP adapter sends its pack
-    /// credential, an MCP binding has none.
     credential: bool,
-    /// A choice request, which may interpolate `${credential}` and nothing
-    /// else.
     choice: bool,
 }
 
@@ -370,7 +301,6 @@ fn parse_paths(paths: &[String]) -> Result<Vec<Vec<String>>, String> {
     paths.iter().map(|path| parse_path(path)).collect()
 }
 
-/// Check the URL's literal scheme and host, returning the host.
 fn url_host(url: &str, credential: &CredentialDecl) -> Result<String, String> {
     let rest = url
         .strip_prefix("https://")
@@ -402,8 +332,6 @@ fn url_host(url: &str, credential: &CredentialDecl) -> Result<String, String> {
     Ok(host)
 }
 
-/// Parse a JSON template with the slot's variables and the provider's options,
-/// and no credential: an MCP binding's tool arguments.
 pub(crate) fn json_template(
     slot: Slot,
     options: &[ProviderOption],
@@ -509,8 +437,6 @@ pub(super) fn parse_adapter(
     Ok(HttpAdapter { request, response })
 }
 
-/// Parse a select option's `from` block: a request that may send only the
-/// provider's credential, to a host that credential lists.
 pub(crate) fn parse_choice_source(
     slot: Slot,
     credential: &CredentialDecl,
@@ -580,16 +506,13 @@ fn parse_request(
     })
 }
 
-/// The values a request interpolates.
 pub struct Inputs<'a> {
     pub query: Option<&'a str>,
     pub target: Option<&'a str>,
     pub credential: &'a str,
-    /// The stored options, `<mapkey>.<pack>` in `settings.yaml`.
     pub options: &'a HashMap<String, serde_yaml::Value>,
 }
 
-/// A fully resolved request, separated from the network so it is testable.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PreparedRequest {
     pub method: String,
@@ -598,10 +521,6 @@ pub struct PreparedRequest {
     pub body: Option<String>,
 }
 
-/// One option's effective value: the stored value when it has the right type,
-/// else the declared default. A stored non-integer for an integer option falls
-/// back to the default, as a negative one clamps to zero, and a stored select
-/// value that is not one of the declared choices falls back to the default.
 fn option_value(option: &ProviderOption, stored: Option<&serde_yaml::Value>) -> Value {
     match &option.control {
         OptionControl::Text { default, .. } => Value::String(
@@ -617,8 +536,8 @@ fn option_value(option: &ProviderOption, stored: Option<&serde_yaml::Value>) -> 
                 .unwrap_or(default)
                 .to_string(),
         ),
-        // Membership is only knowable over the network, so the stored value is
-        // sent as is; a blank one never reaches here (the slot gates on it).
+        // WHY: a fetched select's membership is known only over the network, so its stored
+        // value is sent unchecked.
         OptionControl::DynamicSelect { .. } => Value::String(
             stored
                 .and_then(serde_yaml::Value::as_str)
@@ -658,8 +577,6 @@ fn text_of(value: &Value) -> String {
     }
 }
 
-/// Percent-encode a URL query component: the RFC 3986 unreserved set passes
-/// through, every other byte becomes `%XX` in uppercase.
 fn encode_component(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
@@ -728,7 +645,6 @@ impl Resolver<'_> {
     }
 }
 
-/// Resolve a JSON template against the provider's options and the inputs.
 pub(crate) fn resolve_json(
     options: &[ProviderOption],
     template: &JsonTemplate,
@@ -737,8 +653,6 @@ pub(crate) fn resolve_json(
     Resolver { options, inputs }.json(template)
 }
 
-/// Build the provider's request. Pure: the credential is passed in, nothing is
-/// sent, and every variable was checked when the declaration loaded.
 pub fn prepare(
     provider: &ProviderDecl,
     adapter: &HttpAdapter,
@@ -753,7 +667,6 @@ pub fn prepare(
     )
 }
 
-/// Build a choice request. Its only variable is the credential.
 pub fn prepare_choices(source: &ChoiceSource, credential: &str) -> PreparedRequest {
     let options = HashMap::new();
     resolve_request(
@@ -786,7 +699,6 @@ fn resolve_request(request: &RequestTemplate, resolver: &Resolver<'_>) -> Prepar
     }
 }
 
-/// One web-search result in the slot's contract.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SearchHit {
     pub title: String,
@@ -803,8 +715,6 @@ fn describe(path: &[String]) -> String {
     }
 }
 
-/// Follow `path` from `value`. A missing or null node is `None`; stepping into
-/// a value that is neither an object nor a list is a shape error.
 fn lookup<'a>(value: &'a Value, path: &[String]) -> Result<Option<&'a Value>, String> {
     let mut node = value;
     for (depth, segment) in path.iter().enumerate() {
@@ -875,14 +785,10 @@ fn first_number(item: &Value, paths: &[Vec<String>], index: usize) -> Result<Opt
     Ok(None)
 }
 
-/// Why a JSON markdown response yielded no markdown.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MarkdownFailure {
-    /// The success gate read `false`; carries the declared error text, if any.
     Unsuccessful(Option<String>),
-    /// No markdown path held text.
     Missing,
-    /// The body did not have the declared shape.
     Shape(String),
 }
 
@@ -895,7 +801,6 @@ fn gate_error(value: &Value, gate: &SuccessGate) -> Option<String> {
         })
 }
 
-/// Read the markdown out of a 2xx JSON body, through the success gate.
 pub fn map_markdown(mapping: &JsonMarkdown, body: &str) -> Result<String, MarkdownFailure> {
     let value: Value =
         serde_json::from_str(body).map_err(|e| MarkdownFailure::Shape(e.to_string()))?;
@@ -929,22 +834,14 @@ pub fn map_markdown(mapping: &JsonMarkdown, body: &str) -> Result<String, Markdo
     Err(MarkdownFailure::Missing)
 }
 
-/// The declared error text in a non-2xx JSON body, if the gate names one.
 pub fn error_detail(mapping: &JsonMarkdown, body: &str) -> Option<String> {
     let gate = mapping.success.as_ref()?;
     let value: Value = serde_json::from_str(body).ok()?;
     gate_error(&value, gate)
 }
 
-/// The label a choice with no name of its own is shown under.
 const UNNAMED_CHOICE: &str = "Unnamed";
 
-/// Read a choice response's 2xx body into choices sorted by label. An item
-/// whose value is not text (or a number, written as text) is a shape error.
-///
-/// A value is an identifier the operator has no use for, so a label never
-/// falls back to it: a blank label reads [`UNNAMED_CHOICE`], and labels that
-/// repeat are told apart by a numeric suffix (`Acme`, `Acme 2`).
 pub fn map_choices(source: &ChoiceSource, body: &str) -> Result<Vec<Choice>, String> {
     let value: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let items = match lookup(&value, &source.items)? {
@@ -991,8 +888,6 @@ pub fn map_choices(source: &ChoiceSource, body: &str) -> Result<Vec<Choice>, Str
     Ok(choices)
 }
 
-/// Map a web-search response body into the slot's result list. The error is a
-/// description of what did not fit, for the slot's shape-error message.
 pub fn map_search(mapping: &SearchMapping, body: &str) -> Result<Vec<SearchHit>, String> {
     let value: Value = serde_json::from_str(body).map_err(|e| e.to_string())?;
     let items = match lookup(&value, &mapping.results)? {

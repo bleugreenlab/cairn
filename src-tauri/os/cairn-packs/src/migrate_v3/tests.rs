@@ -1,5 +1,3 @@
-//! The migration's ownership table, row by row, on a v2 home.
-
 use super::*;
 use crate::{install, lock as pack_lock, manifest};
 use cairn_platform::services::{RealFileSystem, RealGitClient};
@@ -22,8 +20,6 @@ struct Home {
     config: PathBuf,
 }
 
-/// A bundle with pack `core` shipping five agents and a skill, and a v2 home
-/// holding their flat copies in every pre-upgrade state.
 fn v2_home() -> Home {
     let temp = tempfile::tempdir().unwrap();
     let resources = temp.path().join("res");
@@ -38,7 +34,6 @@ fn v2_home() -> Home {
     }
     write(&core.join("skills/notes/SKILL.md"), SHIPPED);
 
-    // Flat copies as a v2 sync left them.
     write(&config.join("agents/forked.md"), "my fork\n");
     write(&config.join("agents/owned.md"), SHIPPED);
     write(&config.join("agents/edited.md"), "edited since sync\n");
@@ -122,8 +117,6 @@ fn the_first_v3_sync_migrates_stages_and_rewrites_the_lock() {
     let text = std::fs::read_to_string(pack_lock::lock_path(&home.config, "core")).unwrap();
     assert!(!text.contains("forked: true"), "{text}");
 
-    // Migration runs once: the next sync finds a v3 lock and leaves the
-    // user's files alone.
     std::fs::write(home.config.join("agents/legacy.md"), SHIPPED).unwrap();
     install::sync_workspace_packs(
         &RealGitClient,
@@ -133,7 +126,10 @@ fn the_first_v3_sync_migrates_stages_and_rewrites_the_lock() {
         "2.0.0",
     )
     .unwrap();
-    assert!(home.config.join("agents/legacy.md").exists());
+    assert!(
+        home.config.join("agents/legacy.md").exists(),
+        "migration runs once: a v3 lock leaves the user's files alone"
+    );
 }
 
 #[test]
@@ -143,13 +139,17 @@ fn a_path_last_committed_by_a_sync_is_the_packs_without_a_baseline() {
     }
     assert!(is_pack_authored_subject("Sync pack resources: core"));
     assert!(is_pack_authored_subject("Update bundled defaults to 0.8.7"));
-    assert!(!is_pack_authored_subject("Snapshot workspace config"));
-    assert!(!is_pack_authored_subject("Merge branch 'bundle'"));
+    assert!(
+        !is_pack_authored_subject("Snapshot workspace config"),
+        "a snapshot commit holds the user's own pending edits"
+    );
+    assert!(
+        !is_pack_authored_subject("Merge branch 'bundle'"),
+        "a merge may combine the user's side with the bundle's"
+    );
     assert!(!is_pack_authored_subject("User edits explore"));
 }
 
-/// A machine service's mirror goes when it is the pack's and is kept, with a
-/// note, when it was edited, since a service never runs from it.
 #[test]
 fn a_service_mirror_is_deleted_or_kept_and_noted() {
     let temp = tempfile::tempdir().unwrap();
@@ -174,7 +174,10 @@ fn a_service_mirror_is_deleted_or_kept_and_noted() {
     let manifest = manifest::load(&axon).unwrap();
     let migration = migrate_pack(&RealGitClient, &RealFileSystem, &config, &manifest).unwrap();
     assert_eq!(migration.deleted, vec!["services/axon".to_string()]);
-    assert!(config.join("services/probe/service.yaml").exists());
+    assert!(
+        config.join("services/probe/service.yaml").exists(),
+        "an edited service mirror is kept, because services run only from the app bundle"
+    );
     assert!(
         migration.notes[0].contains("never run"),
         "{:?}",

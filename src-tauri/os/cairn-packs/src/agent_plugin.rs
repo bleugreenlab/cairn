@@ -1,5 +1,3 @@
-//! Strict Agent Plugins 1.0.0 import and export codec.
-
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -214,9 +212,6 @@ fn read_cairn_extension_manifest(
     Ok(Some(metadata))
 }
 
-/// The Agent Skills package rules a skill must meet to be installed: contained
-/// in `root` (which must be canonical), a `SKILL.md` opening with frontmatter
-/// whose `name` is the directory's own and whose `description` is 1-1024 bytes.
 pub(crate) fn validate_skill(root: &Path, id: &str, dir: &Path) -> Result<(), String> {
     let resolved = dir.canonicalize().map_err(|e| e.to_string())?;
     contained(root, &resolved)?;
@@ -287,8 +282,6 @@ fn discover_extension(
             None
         }
     };
-    // No `services` row: the extension carries no machine service, because only
-    // the app bundle may declare one.
     for (dir, kind, suffix, marker) in [
         ("agents", PackItemKind::Agent, "md", None),
         ("recipes", PackItemKind::Recipe, "yaml", None),
@@ -550,8 +543,6 @@ pub fn export(
     if !servers.is_empty() {
         let mut values = Map::new();
         for (name, server) in servers {
-            // Left behind: it reaches a service the plugin cannot carry, so
-            // nothing on the other side could ever answer it.
             if server.config.transport == crate::server_config::MACHINE_SERVICE_TRANSPORT {
                 continue;
             }
