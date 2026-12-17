@@ -1,3 +1,5 @@
+mod series;
+
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{LazyLock, Mutex};
 
@@ -5,6 +7,9 @@ use cairn_common::batch_progress::{ProgressFields, ProgressSnapshot, ProgressVie
 use serde::{Deserialize, Serialize};
 
 use crate::fleet::batch_progress::SampledProgress;
+pub use series::{
+    Axis, MetricSeries, SeriesDelta, SeriesPoint, SeriesView, MAX_POINTS, MAX_SERIES_ITEMS,
+};
 
 pub const EVENT: &str = "batch-progress";
 pub const MAX_ITEMS: usize = 64;
@@ -13,44 +18,70 @@ pub const MAX_ITEMS: usize = 64;
 pub const KEEPALIVE_MS: u64 = 10_000;
 pub const STALE_AFTER_MS: u64 = 30_000;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ItemProgress {
     pub item: u32,
     pub live: bool,
     pub received_at_ms: u64,
     pub snapshot: ProgressSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series: Option<MetricSeries>,
 }
 
 impl ItemProgress {
     pub fn view(&self, now_ms: u64) -> ProgressView {
         ProgressView::at(self.snapshot.clone(), self.received_at_ms, now_ms)
     }
+
+    pub fn series_view(&self) -> Option<SeriesView> {
+        self.series
+            .as_ref()
+            .map(|series| series.view(&self.snapshot.fields, self.snapshot.written_at_unix_ms))
+    }
+
+    fn series_delta(&self, accepted: bool) -> Option<Box<SeriesDelta>> {
+        self.series.as_ref().map(|series| {
+            Box::new(series.delta(
+                accepted,
+                &self.snapshot.fields,
+                self.snapshot.written_at_unix_ms,
+            ))
+        })
+    }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum Emission {
-    Live(u32, ProgressView),
+    Live(u32, ProgressView, Option<Box<SeriesDelta>>),
     Cleared(u32),
 }
 
 impl Emission {
     pub fn item(&self) -> u32 {
         match self {
-            Self::Live(item, _) | Self::Cleared(item) => *item,
+            Self::Live(item, ..) | Self::Cleared(item) => *item,
         }
     }
 
     pub fn payload(&self, uri: &str) -> serde_json::Value {
-        let progress = match self {
-            Self::Live(_, view) => serde_json::to_value(view).unwrap_or_default(),
-            Self::Cleared(_) => serde_json::Value::Null,
-        };
-        serde_json::json!({ "uri": uri, "progress": progress })
+        match self {
+            Self::Live(_, view, series) => {
+                let mut payload = serde_json::json!({
+                    "uri": uri,
+                    "progress": serde_json::to_value(view).unwrap_or_default(),
+                });
+                if let Some(series) = series {
+                    payload["series"] = serde_json::to_value(series).unwrap_or_default();
+                }
+                payload
+            }
+            Self::Cleared(_) => serde_json::json!({ "uri": uri, "progress": null }),
+        }
     }
 }
 
-type Shown = Vec<(u32, bool, ProgressFields, u64)>;
+type Shown = Vec<(u32, bool, ProgressFields, u64, Option<(u64, u64)>)>;
 
 #[derive(Default)]
 pub struct Tracker {
@@ -77,6 +108,7 @@ impl Tracker {
             return Vec::new();
         }
         let mut changed = HashSet::new();
+        let mut accepted = HashSet::new();
         let mut emissions = Vec::new();
         if let Some(sampled) = sampled {
             let mut present = HashSet::new();
@@ -94,18 +126,38 @@ impl Tracker {
                 if existing.is_none() && self.held.len() >= MAX_ITEMS {
                     continue;
                 }
-                let differs = existing.is_none_or(|held| {
-                    !held.live
-                        || held.snapshot.fields != reported.snapshot.fields
-                        || held.snapshot.written_at_unix_ms != reported.snapshot.written_at_unix_ms
+                let mut snapshot = reported.snapshot.clone();
+                snapshot.fields = snapshot.fields.bounded();
+                let new_write = existing.is_none_or(|held| {
+                    held.snapshot.written_at_unix_ms != snapshot.written_at_unix_ms
                 });
+                let differs = new_write
+                    || existing
+                        .is_none_or(|held| !held.live || held.snapshot.fields != snapshot.fields);
+                let with_series = self
+                    .held
+                    .values()
+                    .filter(|held| held.series.is_some())
+                    .count();
+                let mut series = self.held.get_mut(&item).and_then(|held| held.series.take());
+                if new_write && !snapshot.fields.metrics.is_empty() {
+                    if series.is_none() && with_series < MAX_SERIES_ITEMS {
+                        series = Some(MetricSeries::start(snapshot.written_at_unix_ms));
+                    }
+                    if let Some(series) = &mut series {
+                        if series.record(&snapshot.fields, snapshot.written_at_unix_ms) {
+                            accepted.insert(item);
+                        }
+                    }
+                }
                 self.held.insert(
                     item,
                     ItemProgress {
                         item,
                         live: true,
                         received_at_ms: sampled.received_at_ms,
-                        snapshot: reported.snapshot.clone(),
+                        snapshot,
+                        series,
                     },
                 );
                 if differs {
@@ -132,7 +184,11 @@ impl Tracker {
                     .get(item)
                     .is_none_or(|at| now_ms.saturating_sub(*at) >= KEEPALIVE_MS);
             if due {
-                emissions.push(Emission::Live(*item, held.view(now_ms)));
+                emissions.push(Emission::Live(
+                    *item,
+                    held.view(now_ms),
+                    held.series_delta(accepted.contains(item)),
+                ));
                 self.emitted_at.insert(*item, now_ms);
             }
         }
@@ -177,6 +233,7 @@ impl Tracker {
                     held.live,
                     held.snapshot.fields.clone(),
                     held.snapshot.written_at_unix_ms,
+                    held.series.as_ref().map(MetricSeries::stamp),
                 )
             })
             .collect()
@@ -232,6 +289,13 @@ pub fn current(request_id: &str, stored: Option<&str>) -> Vec<ItemProgress> {
             .and_then(|json| serde_json::from_str(json).ok())
             .unwrap_or_default()
     })
+}
+
+pub fn item_series(request_id: &str, item: u32, stored: Option<&str>) -> Option<SeriesView> {
+    current(request_id, stored)
+        .into_iter()
+        .find(|held| held.item == item)?
+        .series_view()
 }
 
 pub fn output_uris(json: &str) -> HashMap<u32, String> {
@@ -326,7 +390,7 @@ mod tests {
         tracker.observe(Some(&last), 1_000);
         tracker.observe(Some(&last), 50_000);
         let emitted = tracker.observe(None, 62_000);
-        let [Emission::Live(0, view)] = emitted.as_slice() else {
+        let [Emission::Live(0, view, None)] = emitted.as_slice() else {
             panic!("a keepalive of the still-live item: {emitted:?}");
         };
         assert_eq!(view.since_sample_ms, 61_000);
@@ -343,7 +407,7 @@ mod tests {
                 Some(&sample(5_000, vec![reported(0, "a", at(1_000), at(4_000))])),
                 8_000,
             );
-            let [Emission::Live(0, view)] = emitted.as_slice() else {
+            let [Emission::Live(0, view, None)] = emitted.as_slice() else {
                 panic!("{emitted:?}");
             };
             assert_eq!(view.since_sample_ms, 3_000, "skew {skew}");
@@ -374,12 +438,14 @@ mod tests {
                 live: false,
                 received_at_ms: 500,
                 snapshot: reported(0, "done", 1, 2).snapshot,
+                series: None,
             },
             ItemProgress {
                 item: 1,
                 live: true,
                 received_at_ms: 500,
                 snapshot: reported(1, "b", 1, 2).snapshot,
+                series: None,
             },
         ];
         let mut tracker = Tracker::resumed(stored);
@@ -393,6 +459,128 @@ mod tests {
         assert_eq!(stored[0].snapshot.fields.phase.as_deref(), Some("done"));
         assert!(stored[1].live);
         assert_eq!(stored[1].snapshot.fields.phase.as_deref(), Some("b2"));
+    }
+
+    fn metered(item: u32, step: u64, written: u64, received: u64) -> BatchItemProgress {
+        let mut progress = reported(item, "train", written, received);
+        progress.snapshot.fields.current = Some(step);
+        progress.snapshot.fields.total = None;
+        progress.snapshot.fields.metrics = [("loss".to_owned(), 1.0 / (step + 1) as f64)].into();
+        progress
+    }
+
+    fn series_of(tracker: &Tracker, item: u32) -> Option<SeriesView> {
+        tracker
+            .items()
+            .into_iter()
+            .find(|held| held.item == item)?
+            .series_view()
+    }
+
+    #[test]
+    fn only_a_new_write_adds_a_point_and_only_that_emission_carries_it() {
+        let mut tracker = Tracker::default();
+        let emitted = tracker.observe(Some(&sample(1_000, vec![metered(0, 0, 900, 1_000)])), 1_000);
+        let [Emission::Live(0, _, Some(delta))] = emitted.as_slice() else {
+            panic!("{emitted:?}");
+        };
+        assert_eq!(delta.seq, 1);
+        assert_eq!(delta.point.as_ref().map(|point| point.x), Some(0));
+        tracker.persisted();
+
+        let emitted = tracker.observe(
+            Some(&sample(6_000, vec![metered(0, 0, 900, 6_000)])),
+            12_000,
+        );
+        let [Emission::Live(0, _, Some(keepalive))] = emitted.as_slice() else {
+            panic!("a keepalive still carries the series head: {emitted:?}");
+        };
+        assert_eq!(keepalive.point, None);
+        assert_eq!(keepalive.seq, 1);
+        assert_eq!(tracker.to_persist(), None, "a resample of one write");
+        assert_eq!(series_of(&tracker, 0).unwrap().x, [0]);
+
+        let emitted = tracker.observe(
+            Some(&sample(13_000, vec![metered(0, 5, 5_900, 13_000)])),
+            13_000,
+        );
+        let [Emission::Live(0, _, Some(delta))] = emitted.as_slice() else {
+            panic!("{emitted:?}");
+        };
+        assert_eq!(delta.point.as_ref().map(|point| point.x), Some(5));
+        let payload = emitted[0].payload("u");
+        assert_eq!(payload["series"]["point"]["values"]["loss"], 0.166667);
+        assert!(tracker.to_persist().is_some());
+        assert_eq!(series_of(&tracker, 0).unwrap().x, [0, 5]);
+    }
+
+    #[test]
+    fn an_item_without_metrics_carries_no_series() {
+        let mut tracker = Tracker::default();
+        let emitted = tracker.observe(Some(&sample(1_000, vec![reported(0, "a", 10, 20)])), 1_000);
+        assert!(matches!(emitted.as_slice(), [Emission::Live(0, _, None)]));
+        let payload = emitted[0].payload("u");
+        assert!(payload.get("series").is_none(), "{payload}");
+        assert!(!tracker.to_persist().unwrap().contains("series"));
+    }
+
+    #[test]
+    fn only_the_first_four_metered_items_keep_a_series() {
+        let mut tracker = Tracker::default();
+        let items = (0..5).map(|item| metered(item, 1, 900, 1_000)).collect();
+        tracker.observe(Some(&sample(1_000, items)), 1_000);
+        for item in 0..4 {
+            assert!(series_of(&tracker, item).is_some(), "item {item}");
+        }
+        let fifth = &tracker.items()[4];
+        assert!(fifth.series.is_none());
+        assert_eq!(
+            fifth.snapshot.fields.metrics.len(),
+            1,
+            "it keeps its latest values"
+        );
+    }
+
+    #[test]
+    fn a_resumed_tracker_continues_the_series_the_dead_one_held() {
+        let feed = |tracker: &mut Tracker, writes: std::ops::Range<u64>| {
+            for write in writes {
+                let at = 1_000 + write * 5_000;
+                tracker.observe(Some(&sample(at, vec![metered(0, write, at - 100, at)])), at);
+            }
+        };
+        let mut whole = Tracker::default();
+        feed(&mut whole, 0..400);
+
+        let mut first = Tracker::default();
+        feed(&mut first, 0..250);
+        let stored: Vec<ItemProgress> = serde_json::from_str(&first.to_persist().unwrap()).unwrap();
+        let mut resumed = Tracker::resumed(stored);
+        assert_eq!(resumed.to_persist(), None);
+        feed(&mut resumed, 250..400);
+
+        assert_eq!(series_of(&resumed, 0), series_of(&whole, 0));
+        let view = series_of(&whole, 0).unwrap();
+        assert_eq!(view.seq, 400);
+        assert_eq!(view.stride, 4);
+        assert!(view.x.len() <= MAX_POINTS);
+    }
+
+    #[test]
+    fn a_bounded_snapshot_is_what_the_runner_keeps() {
+        let mut progress = metered(0, 1, 900, 1_000);
+        progress
+            .snapshot
+            .fields
+            .metrics
+            .insert("bad".into(), f64::NAN);
+        let mut tracker = Tracker::default();
+        tracker.observe(Some(&sample(1_000, vec![progress])), 1_000);
+        assert!(!tracker.items()[0]
+            .snapshot
+            .fields
+            .metrics
+            .contains_key("bad"));
     }
 
     #[test]

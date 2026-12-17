@@ -33,6 +33,7 @@ pub(crate) struct OutputRequest {
     pub tail: bool,
     /// `from` and `max`: a byte range rather than the tail.
     pub range: Option<ByteRange>,
+    pub series: bool,
 }
 
 /// A logical byte range: offsets `from..from + max`.
@@ -123,6 +124,7 @@ pub(crate) fn parse_request(
         json: false,
         tail: false,
         range: None,
+        series: false,
     };
     let mut view_key = None;
     let mut from = None;
@@ -143,6 +145,15 @@ pub(crate) fn parse_request(
                 other => {
                     return Err(format!(
                         "Invalid value '{other}' for `tail` (expected true or false)."
+                    ))
+                }
+            },
+            "series" => match param.value.as_str() {
+                "true" | "1" | "" => request.series = true,
+                "false" | "0" => {}
+                other => {
+                    return Err(format!(
+                        "Invalid value '{other}' for `series` (expected true or false)."
                     ))
                 }
             },
@@ -168,7 +179,7 @@ pub(crate) fn parse_request(
             key => {
                 return Err(format!(
                     "Unsupported query parameter `{key}` for execution output reads. Supported: \
-                     `format`, `tail`, `from`, `max`, plus the universal `offset`/`limit`/`grep` grammar."
+                     `format`, `tail`, `from`, `max`, `series`, plus the universal `offset`/`limit`/`grep` grammar."
                 ))
             }
         }
@@ -176,6 +187,11 @@ pub(crate) fn parse_request(
     if request.tail && !request.json {
         return Err(
             "`tail` applies to format=json; to read the end of the text, use offset=-N.".into(),
+        );
+    }
+    if request.series && !request.json {
+        return Err(
+            "`series` applies to format=json; a batch item's metric series is a JSON field.".into(),
         );
     }
     match (from, max) {
@@ -397,36 +413,55 @@ pub(crate) fn render_json(uri: &str, view: &OutputView, text: JsonText) -> Strin
         .unwrap_or_else(|error| serde_json::json!({ "error": error.to_string() }).to_string())
 }
 
-fn live_item_progress(owner: &OutputOwner) -> Option<cairn_common::batch_progress::ProgressView> {
-    let (OutputOwner::NodeBatchItem {
-        request_id, item, ..
+fn batch_item(owner: &OutputOwner) -> Option<(&str, u32)> {
+    match owner {
+        OutputOwner::NodeBatchItem {
+            request_id, item, ..
+        }
+        | OutputOwner::TaskBatchItem {
+            request_id, item, ..
+        } => Some((request_id, *item)),
+        _ => None,
     }
-    | OutputOwner::TaskBatchItem {
-        request_id, item, ..
-    }) = owner
-    else {
-        return None;
-    };
+}
+
+fn live_item_progress(owner: &OutputOwner) -> Option<cairn_common::batch_progress::ProgressView> {
+    let (request_id, item) = batch_item(owner)?;
     let now_ms = chrono::Utc::now().timestamp_millis().max(0) as u64;
     cairn_core::internal::runs::batches::progress::live(request_id)?
         .into_iter()
-        .find(|held| held.item == *item && held.live)
+        .find(|held| held.item == item && held.live)
         .map(|held| held.view(now_ms))
 }
 
-pub(crate) fn with_progress(
-    body: String,
-    progress: Option<cairn_common::batch_progress::ProgressView>,
-) -> String {
-    let Some(progress) = progress else {
+async fn item_series(
+    orch: &Orchestrator,
+    owner: &OutputOwner,
+) -> Option<cairn_core::internal::runs::batches::progress::SeriesView> {
+    use cairn_core_base::storage::RowExt;
+    let (request_id, item) = batch_item(owner)?;
+    let stored = orch
+        .db
+        .local
+        .query_opt(
+            "SELECT progress_json FROM run_batch_requests WHERE request_id=?1",
+            (request_id.to_owned(),),
+            |row| row.opt_text(0),
+        )
+        .await
+        .ok()
+        .flatten()
+        .flatten();
+    cairn_core::internal::runs::batches::progress::item_series(request_id, item, stored.as_deref())
+}
+
+pub(crate) fn with_field(body: String, key: &str, value: Option<impl Serialize>) -> String {
+    let Some(value) = value else {
         return body;
     };
     match serde_json::from_str::<serde_json::Value>(&body) {
         Ok(serde_json::Value::Object(mut object)) => {
-            object.insert(
-                "progress".into(),
-                serde_json::to_value(progress).unwrap_or_default(),
-            );
+            object.insert(key.into(), serde_json::to_value(value).unwrap_or_default());
             serde_json::Value::Object(object).to_string()
         }
         _ => body,
@@ -608,13 +643,11 @@ pub(crate) async fn produce(
         let progress = matches!(view.state, OutputState::Pending | OutputState::Live)
             .then(|| live_item_progress(owner))
             .flatten();
-        return RenderedResource::line(
-            BodyFormat::Text,
-            with_progress(body, progress),
-            None,
-            None,
-            None,
-        );
+        let mut body = with_field(body, "progress", progress);
+        if asked.series {
+            body = with_field(body, "series", item_series(orch, owner).await);
+        }
+        return RenderedResource::line(BodyFormat::Text, body, None, None, None);
     }
     // A reader of the text wants the screen the bytes drew: escape sequences,
     // carriage-return redraws and backspaces applied. JSON tails stay raw.

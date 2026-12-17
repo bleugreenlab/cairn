@@ -107,3 +107,9 @@ fn register_live_run(orch: &Orchestrator, backend: &str) {
         .unwrap()
         .register("run-1".to_string(), handle);
 }
+
+/// Publish a batch's in-memory progress as its follower would; an empty list
+/// forgets it.
+pub fn publish_progress_for_test(request_id: &str, items: Vec<super::progress::ItemProgress>) {
+    super::progress::publish(request_id, items);
+}

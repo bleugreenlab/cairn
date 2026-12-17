@@ -12160,6 +12160,14 @@ pub struct LearnedResourceEstimate {
 /// older executor sends none, which a runner reads as no progress reported:
 /// the run card and `cairn:~/batches/<id>` show what they always have. Nothing
 /// placement or admission decides on changes.
+///
+/// cairn/9738 does not move the number. Progress metrics ride the same
+/// carrier: [`crate::batch_progress::ProgressFields`] gains a defaulted
+/// `metrics` map, skipped when empty. No carrier decodes with
+/// `deny_unknown_fields`, so an older runner ignores the key, and an older
+/// executor never parses it from the file, so metrics appear once a machine
+/// runs this build. The runner bounds every reported map again where it
+/// adopts it.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 #[cfg(test)]
@@ -35430,6 +35438,7 @@ mod tests {
                                 total: Some(9),
                                 unit: Some("shards".into()),
                                 message: None,
+                                metrics: Default::default(),
                             },
                             written_at_unix_ms: 5,
                             sampled_at_unix_ms: 8,

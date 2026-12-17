@@ -35,6 +35,7 @@ fn the_query_takes_json_with_tail_or_text_with_the_view_grammar() {
             json: true,
             tail: true,
             range: None,
+            series: false,
         })
     );
     assert_eq!(
@@ -43,8 +44,21 @@ fn the_query_takes_json_with_tail_or_text_with_the_view_grammar() {
             json: false,
             tail: false,
             range: None,
+            series: false,
         })
     );
+    assert_eq!(
+        parse(&[param("format", "json"), param("series", "true")]),
+        Ok(OutputRequest {
+            json: true,
+            tail: false,
+            range: None,
+            series: true,
+        })
+    );
+    assert!(parse(&[param("series", "true")])
+        .unwrap_err()
+        .contains("`series` applies to format=json"));
     assert!(parse(&[param("tail", "true")])
         .unwrap_err()
         .contains("offset=-N"));
@@ -66,6 +80,7 @@ fn a_range_is_json_only_bounded_and_never_beside_tail() {
             json: true,
             tail: false,
             range: Some(ByteRange { from, max }),
+            series: false,
         })
     };
     assert_eq!(
@@ -491,6 +506,79 @@ mod through_the_store {
         assert_eq!(past["text"], "");
         assert_eq!(past["startOffset"].as_u64(), Some(BYTES.len() as u64));
         assert_eq!(past["truncated"], false);
+    }
+
+    fn metered_progress(
+        live: bool,
+    ) -> Vec<cairn_core::internal::runs::batches::progress::ItemProgress> {
+        serde_json::from_value(serde_json::json!([{
+            "item": 0, "live": live, "receivedAtMs": 1_000,
+            "snapshot": {"current": 2, "unit": "mb", "metrics": {"loss": 0.5},
+                         "writtenAtUnixMs": 9_000, "sampledAtUnixMs": 9_500},
+            "series": {"originUnixMs": 1_000, "seq": 2, "stride": 1, "t": [0, 5],
+                       "n": [1, 2], "y": {"loss": [0.9, 0.5]}}
+        }]))
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_series_read_carries_the_live_series_then_the_stored_one() {
+        use cairn_core::internal::runs::batches::{ledger::testing as seed, testing};
+        let orch = live_capture().await;
+        let json = |query: &'static str| {
+            let orch = orch.clone();
+            async move {
+                let rendered =
+                    produce_cairn_resource(&orch, &desktop(), &format!("{ITEM}?{query}")).await;
+                assert!(!rendered.failed, "{query}: {}", rendered.content);
+                serde_json::from_str::<serde_json::Value>(&rendered.content).unwrap()
+            }
+        };
+        assert!(json("format=json&series=true")
+            .await
+            .get("series")
+            .is_none());
+
+        testing::publish_progress_for_test("7", metered_progress(true));
+        let live = json("format=json&series=true").await;
+        assert_eq!(live["series"]["axis"], "step");
+        assert_eq!(live["series"]["unit"], "mb");
+        assert_eq!(live["series"]["x"], serde_json::json!([1, 2]));
+        assert_eq!(
+            live["series"]["metrics"]["loss"],
+            serde_json::json!([0.9, 0.5])
+        );
+        assert_eq!(live["series"]["latest"]["values"]["loss"], 0.5);
+        let plain = json("format=json&tail=true").await;
+        assert!(plain.get("series").is_none(), "{plain}");
+        assert!(plain.get("progress").is_some(), "{plain}");
+
+        seed::seed(&orch.db.local, "7", "tool", "job-1", "run-1", "p", 100).await;
+        orch.db
+            .local
+            .execute(
+                "UPDATE run_batch_requests SET progress_json=?1 WHERE request_id='7'",
+                (serde_json::to_string(&metered_progress(false)).unwrap(),),
+            )
+            .await
+            .unwrap();
+        testing::publish_progress_for_test("7", Vec::new());
+        store::finish_batch(
+            orch.output_access(),
+            &owner("prj", 0),
+            Some("a1"),
+            store::CaptureEnd {
+                exit_code: Some(0),
+                exit_reason: None,
+                summary: None,
+            },
+        )
+        .await
+        .unwrap();
+        let settled = json("format=json&series=true").await;
+        assert_eq!(settled["state"], "settled");
+        assert!(settled.get("progress").is_none());
+        assert_eq!(settled["series"]["x"], serde_json::json!([1, 2]));
     }
 
     #[tokio::test]

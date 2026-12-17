@@ -15,7 +15,7 @@ impl BatchProgressIndex {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SampledProgress {
     pub received_at_ms: u64,
     pub items: Vec<BatchItemProgress>,

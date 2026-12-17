@@ -1164,18 +1164,21 @@ pub(crate) mod tests {
         let orch = crate::runs::batches::testing::env().await;
         let db = orch.db.local.clone();
         testing::seed(&db, "survivor", "tool", "job-1", "run-1", "p", 100).await;
+        let now = chrono::Utc::now().timestamp_millis() as u64;
+        let stored_row = serde_json::json!([
+            {"item":0,"live":true,"receivedAtMs":50,
+             "snapshot":{"phase":"prefill","current":2,"metrics":{"loss":0.8},"writtenAtUnixMs":now - 6_000,"sampledAtUnixMs":now - 5_000},
+             "series":{"originUnixMs":now - 11_000,"seq":2,"stride":1,"t":[0,5],"n":[1,2],"y":{"loss":[0.9,0.8]}}},
+            {"item":1,"live":false,"receivedAtMs":50,"snapshot":{"phase":"done","writtenAtUnixMs":1,"sampledAtUnixMs":2}}
+        ]);
         db.execute(
             "UPDATE run_batch_requests SET progress_json=?2 WHERE request_id=?1",
-            params![
-                "survivor",
-                r#"[{"item":1,"live":false,"receivedAtMs":50,"snapshot":{"phase":"done","writtenAtUnixMs":1,"sampledAtUnixMs":2}}]"#
-            ],
+            params!["survivor", stored_row.to_string()],
         )
         .await
         .unwrap();
         let _frames = orch.fleet.attach_reported_machine_for_test("exec-a", &[]);
         let generation = orch.fleet.link_generation("exec-a").unwrap();
-        let now = chrono::Utc::now().timestamp_millis() as u64;
         orch.fleet.handle_executor_message(
             "exec-a",
             generation,
@@ -1191,6 +1194,7 @@ pub(crate) mod tests {
                                 phase: Some("prefill".into()),
                                 current: Some(3),
                                 total: Some(9),
+                                metrics: [("loss".to_owned(), 0.7)].into(),
                                 ..Default::default()
                             },
                             written_at_unix_ms: now - 1_000,
@@ -1233,6 +1237,15 @@ pub(crate) mod tests {
             .expect("the follower persisted it");
         assert!(stored.contains("\"phase\":\"prefill\""), "{stored}");
         assert!(stored.contains("\"phase\":\"done\""), "{stored}");
+        let series = super::super::progress::item_series("survivor", 0, Some(&stored))
+            .expect("the follower kept the stored series");
+        assert_eq!(series.seq, 3, "{stored}");
+        assert_eq!(
+            series.x,
+            [1, 2, 3],
+            "the follower appended rather than restarting"
+        );
+        assert_eq!(series.metrics["loss"], [Some(0.9), Some(0.8), Some(0.7)]);
         assert!(ProgressClaim::take("survivor").is_none());
     }
 
