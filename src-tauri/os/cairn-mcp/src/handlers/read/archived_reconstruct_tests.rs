@@ -1,15 +1,3 @@
-//! Byte-exact archived-read reconstruction tests.
-//!
-//! These live in the mcp read layer rather than beside `reconstruct` because they
-//! assert that low-level reconstruction reproduces EXACTLY what the high-level mcp
-//! renderer produced (`tool_result(reconstructed) == render_targets(targets)`),
-//! and so must name the real renderer — which `storage` cannot, since it carries
-//! no upward edge into the callback surface (it will descend into `cairn-db`). Each test
-//! supplies the renderer to its database handle, then
-//! drives reconstruction through public `cairn_core_base::storage` APIs. The
-//! renderer-agnostic reconstruction tests stay in
-//! `cairn_core_base::storage::events::reconstruct`.
-
 use super::archived_file_renderer;
 use cairn_core_base::storage::event_fixture::render_targets;
 
@@ -33,8 +21,6 @@ async fn gitcoord_reads_are_byte_identical() {
     )
     .await;
 
-    // Tip read: full file, line window, tail, single-file grep (all pack-layer
-    // a.txt) plus an unchanged file (pack-layer tree, repo-layer blob).
     let tip_a = b"ALPHA\nbeta\ngamma\ndelta\nepsilon\n";
     let b_txt = b"unchanged-keep\n";
     let targets: Vec<(&str, &[u8])> = vec![
@@ -49,8 +35,6 @@ async fn gitcoord_reads_are_byte_identical() {
     let out = reconstruct_events(&db, vec![event]).await;
     assert_eq!(tool_result(&out[0]), expected_read(&targets));
 
-    // Anchor read resolves entirely from the repo layer (anchor is not in the
-    // range pack).
     let anchor_a = b"alpha\nbeta\ngamma\ndelta\n";
     let anchor_targets: Vec<(&str, &[u8])> = vec![("file:a.txt", anchor_a)];
     let anchor_event = read_event(&fx.anchor, &["file:a.txt"]);
@@ -63,7 +47,6 @@ async fn null_pack_reconstructs_via_repo_layer() {
     let fx = build_fixture();
     let db = migrated_db().await;
     db.set_archived_file_renderer(archived_file_renderer());
-    // No range pack: an anchor read still resolves from the project repo ODB.
     seed_chain(&db, fx.origin.to_str().unwrap(), None).await;
 
     let anchor_a = b"alpha\nbeta\ngamma\ndelta\n";
@@ -76,9 +59,6 @@ async fn null_pack_reconstructs_via_repo_layer() {
 }
 
 mod recorded_sha {
-    //! The recorded render sha as the oracle for which read composition an
-    //! archived read was rendered under (cairn/6792).
-
     use super::*;
     use cairn_core::models::Event;
     use cairn_core_base::storage::compress;
@@ -118,9 +98,6 @@ mod recorded_sha {
         reconstructed(event).await
     }
 
-    /// The specimen's shape: one match in a named file. Under the current
-    /// composition its path is a heading; the builds that archived it put it on
-    /// the row.
     const GREP: &str = "file:a.txt?grep=beta&head_limit=5";
     const GREP_SUMMER_2026: &str =
         "=== file:a.txt?grep=beta&head_limit=5 [1 matches] ===\na.txt:2:beta";
@@ -144,14 +121,11 @@ mod recorded_sha {
         );
     }
 
-    /// No recorded sha is nothing to check against, not a mismatch.
     #[tokio::test]
     async fn a_read_with_no_recorded_sha_is_restored() {
         assert_eq!(gitcoord(GREP, None).await.1, Reconstruction::Restored);
     }
 
-    /// A stub legitimately differs from what was recorded and is never
-    /// compared.
     #[tokio::test]
     async fn a_stubbed_read_is_degraded_without_a_compare() {
         let (text, outcome) = gitcoord("file:ghost.txt?grep=beta", Some("0".repeat(64))).await;
@@ -159,9 +133,6 @@ mod recorded_sha {
         assert_eq!(outcome, Reconstruction::Degraded);
     }
 
-    /// A capped grep then counted output lines and said nothing of what it
-    /// left out: `[2 matches]` with no window footer, where the current
-    /// composition says `3 matches; 2 of 3 matches shown` and continues.
     #[tokio::test]
     async fn a_capped_grep_restores_the_line_capped_body_and_bare_count() {
         const CAPPED: &str = "file:a.txt?grep=a&head_limit=2";
@@ -174,7 +145,6 @@ mod recorded_sha {
                 Reconstruction::RestoredLegacy
             )
         );
-        // With context, `head_limit` counted the context rows too.
         const CONTEXT: &str = "file:a.txt?grep=gamma&-C=1&head_limit=2";
         const CONTEXT_SUMMER_2026: &str =
             "=== file:a.txt?grep=gamma&-C=1&head_limit=2 [1 matches] ===\na.txt:2-beta\na.txt:3:gamma";
@@ -187,9 +157,6 @@ mod recorded_sha {
         );
     }
 
-    /// The stub prefix in a fully resolved render is content, not a stub, so
-    /// the recorded sha is still checked: here it is the echoed pattern of a
-    /// grep that matched nothing.
     #[tokio::test]
     async fn a_resolved_render_containing_the_stub_prefix_is_still_verified() {
         let target = format!("file:a.txt?grep={STUB_PREFIX}");
@@ -198,8 +165,6 @@ mod recorded_sha {
         assert_eq!(outcome, Reconstruction::Unverified);
     }
 
-    /// A hybrid read whose kept resource section quotes the stub prefix still
-    /// verifies, and still restores the Summer 2026 bytes its sha names.
     #[tokio::test]
     async fn a_hybrid_read_quoting_the_stub_prefix_is_verified_and_repaired() {
         let resource = format!("\n=== cairn://p/P/1 ===\nwhy: {STUB_PREFIX}: abc:x.rs");
@@ -231,8 +196,6 @@ mod recorded_sha {
         );
     }
 
-    /// A hybrid read verifies as a whole: its excised file section re-renders
-    /// under each composition in turn and the spliced result is checked.
     #[tokio::test]
     async fn a_hybrid_read_re_splices_each_section_under_the_matching_composition() {
         let resource = "\n=== cairn://p/P/1 ===\nthe resource body";
