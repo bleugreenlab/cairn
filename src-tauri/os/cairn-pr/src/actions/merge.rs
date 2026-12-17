@@ -457,6 +457,25 @@ async fn merge_pr_for_job_measured(
         .await
         .map_err(|e| e.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
+    // An agent's or recipe's merge onto the default branch checks in where
+    // the merge queue is open; the operator's withdraws any entry and lands.
+    let resolved_default = resolve_project_default_branch(
+        orch,
+        &merge_context.project_id,
+        &merge_context.default_branch,
+    )
+    .await?;
+    if let super::merge_queue_ingress::Route::Answered(answer) = super::merge_queue_ingress::route(
+        orch,
+        &db,
+        &merge_context,
+        &resolved_default,
+        attribution.as_ref(),
+    )
+    .await
+    {
+        return answer;
+    }
     super::merge_metrics::identify(
         &merge_context.mr.mr_id,
         merge_context.mr.github_pr_number,

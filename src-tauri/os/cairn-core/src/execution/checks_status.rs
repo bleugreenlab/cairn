@@ -1107,6 +1107,54 @@ pub(crate) fn newer_attempt_note(lane: &LaneRow) -> Option<String> {
 ///
 /// A lane with no row is `Pending` only while a wave of its own cadence is in
 /// flight; with nothing in flight, nothing is coming, and it is `Absent`.
+/// Where one `gate` lane stands for a submitted head.
+pub enum GateLane {
+    /// Passed at this head, or does not apply to it.
+    Clear,
+    /// A real failure: a red verdict, not a run that ended without one.
+    Failed,
+    /// Passed only at an earlier head of this branch.
+    PassedEarlier,
+    /// No verdict at this head, and why.
+    NoVerdict(String),
+}
+
+pub fn gate_lane(lane: &NodeCheckStatus) -> GateLane {
+    match lane_existence(lane, WaveCadence::default()) {
+        None => GateLane::Clear,
+        Some(LaneExistence::Complete) if lane.state == NodeCheckState::Failed => GateLane::Failed,
+        Some(LaneExistence::Complete) if lane.verified_on.is_some() => GateLane::PassedEarlier,
+        Some(LaneExistence::Complete) => GateLane::Clear,
+        Some(existence) => GateLane::NoVerdict(existence.describe()),
+    }
+}
+
+/// Why each gate lane does not clear a submitted head: a red verdict, a pass
+/// only at an earlier head, or no verdict yet. An agent lands, or checks into
+/// the merge queue, a submission-gated change only once every gate lane passed
+/// at the head it submitted, so all three refuse there, where readiness only
+/// notes the last two.
+pub fn submitted_gate_refusals(lanes: &[NodeCheckStatus], head: &str) -> Vec<String> {
+    let head = &head[..head.len().min(12)];
+    lanes
+        .iter()
+        .filter(|lane| lane.policy == "gate")
+        .filter_map(|lane| {
+            let name = &lane.name;
+            match gate_lane(lane) {
+                GateLane::Clear => None,
+                GateLane::Failed => Some(format!("gate check '{name}' failed at {head}")),
+                GateLane::PassedEarlier => Some(format!(
+                    "gate check '{name}' passed only at an earlier head, not at {head}"
+                )),
+                GateLane::NoVerdict(why) => Some(format!(
+                    "gate check '{name}' has no verdict at {head} ({why})"
+                )),
+            }
+        })
+        .collect()
+}
+
 pub fn lane_existence(status: &NodeCheckStatus, cadence: WaveCadence) -> Option<LaneExistence> {
     if status.is_compile_held() {
         return Some(LaneExistence::Unverified(UnverifiedReason::Declared(

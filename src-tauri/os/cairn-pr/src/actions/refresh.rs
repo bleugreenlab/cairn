@@ -743,6 +743,26 @@ pub async fn observe_external_resolutions(orch: &Orchestrator, project_id: &str,
     }
 }
 
+/// The active merge-queue entry of the merge request's issue, if any. A read
+/// failure is no entry: refresh never refuses for the queue.
+async fn queued_entry_for_mr(
+    db: &cairn_db::storage::LocalDb,
+    mr_id: &str,
+) -> Option<cairn_db::storage::merge_queue::QueueEntry> {
+    let issue_id = db
+        .query_opt_text(
+            "SELECT issue_id FROM merge_requests WHERE id = ?1",
+            (mr_id.to_string(),),
+        )
+        .await
+        .ok()
+        .flatten()?;
+    cairn_db::storage::merge_queue::active_entry_for_issue(db, &issue_id)
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The one place a PR projection is produced.
 ///
 /// Every surface — the desktop panel, the `/pr` artifact, the invoke command —
@@ -917,6 +937,10 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     let (owner, repo) = get_owner_repo_for_pr(&pr_url, &repo_path)?;
     let auth = installation_authority(&orch.db.local, &owner).await?;
 
+    // The merge-queue entry this refresh may judge, read before GitHub is
+    // asked: an observation can only say that this entry's head moved, never
+    // one checked in while the fetch was in flight.
+    let queued = queued_entry_for_mr(&db, &mr_id).await;
     let http = &*orch.services.http;
     let mut pr_details = fetch_pr_via_api(http, &auth, &owner, &repo, pr_number).await?;
     let branches = load_mr_branches(&db, &mr_id).await.ok().flatten();
@@ -936,6 +960,36 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     } else {
         None
     };
+    // GitHub's head is authoritative for the PR: when someone pushed to the
+    // branch outside Cairn (which records no submission), the head the merge
+    // queue holds is no longer the PR's, so its entry is withdrawn.
+    if let (Some((source_branch, _)), PrState::Open, Some(entry)) =
+        (branches.as_ref(), &pr_details.state, queued.as_ref())
+    {
+        if entry.branch == *source_branch && entry.head_sha != pr_details.head_sha {
+            use cairn_core::internal::orchestrator::merge_queue::check_in;
+            match check_in::withdraw(
+                orch,
+                &mr_context.project_id,
+                &entry.id,
+                cairn_db::storage::merge_queue::WithdrawReason::HeadMoved,
+            )
+            .await
+            {
+                Ok(withdrawal) => log::info!(
+                    "merge queue: PR #{pr_number}'s head moved to {} off entry {} ({}): \
+                     {withdrawal:?}",
+                    pr_details.head_sha,
+                    entry.id,
+                    entry.head_sha
+                ),
+                Err(error) => log::info!(
+                    "merge queue: withdrawing entry {} after its head moved failed: {error}",
+                    entry.id
+                ),
+            }
+        }
+    }
     let view = StoreView::capture(&orch.jj_binary_path, &orch.config_dir, &repo_path);
     let mut conflict_observation = None;
     let (heads, conflict) = match branches.as_ref() {

@@ -352,6 +352,7 @@ const OPERATIONAL: &[&str] = &[
     "merge_queue_batches",
     "merge_queue_entries",
     "merge_queue_events",
+    "merge_queue_fixes",
     "merge_queue_incidents",
     "merge_queue_outbox",
     "merge_queue_project_state",

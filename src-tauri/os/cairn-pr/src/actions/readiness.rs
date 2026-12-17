@@ -11,8 +11,7 @@ use super::merge::{
     unsettled_approval_refusal, BaseMergeGate,
 };
 use cairn_core::execution::checks_status::{
-    landing_check_read, lane_existence, LandingCheckRead, LaneExistence, NodeCheckState,
-    NodeCheckStatus, WaveCadence,
+    gate_lane, landing_check_read, GateLane, LandingCheckRead, NodeCheckStatus,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::merge_requests::context::resolve_merge_mr_context_for_job;
@@ -243,52 +242,7 @@ fn conflict_findings(pull_request: &PullRequestFacts, landing: &LandingFacts) ->
 }
 
 /// What one gate lane says about landing at the current head.
-enum GateLane {
-    /// Passed at this head, or does not apply to it.
-    Clear,
-    /// A real failure: a red verdict, not a run that ended without one.
-    Failed,
-    /// Passed only at an earlier head of this branch.
-    PassedEarlier,
-    /// No verdict at this head, and why.
-    NoVerdict(String),
-}
-
-fn gate_lane(lane: &NodeCheckStatus) -> GateLane {
-    match lane_existence(lane, WaveCadence::default()) {
-        None => GateLane::Clear,
-        Some(LaneExistence::Complete) if lane.state == NodeCheckState::Failed => GateLane::Failed,
-        Some(LaneExistence::Complete) if lane.verified_on.is_some() => GateLane::PassedEarlier,
-        Some(LaneExistence::Complete) => GateLane::Clear,
-        Some(existence) => GateLane::NoVerdict(existence.describe()),
-    }
-}
-
-/// Why each gate lane does not clear a submitted head: a red verdict, a pass
-/// only at an earlier head, or no verdict yet. An agent lands a
-/// submission-gated change only once every gate lane passed at the head it
-/// submitted, so all three refuse there, where readiness only notes the last
-/// two.
-pub(super) fn submitted_gate_refusals(lanes: &[NodeCheckStatus], head: &str) -> Vec<String> {
-    let head = &head[..head.len().min(12)];
-    lanes
-        .iter()
-        .filter(|lane| lane.policy == "gate")
-        .filter_map(|lane| {
-            let name = &lane.name;
-            match gate_lane(lane) {
-                GateLane::Clear => None,
-                GateLane::Failed => Some(format!("gate check '{name}' failed at {head}")),
-                GateLane::PassedEarlier => Some(format!(
-                    "gate check '{name}' passed only at an earlier head, not at {head}"
-                )),
-                GateLane::NoVerdict(why) => Some(format!(
-                    "gate check '{name}' has no verdict at {head} ({why})"
-                )),
-            }
-        })
-        .collect()
-}
+pub(super) use cairn_core::execution::checks_status::submitted_gate_refusals;
 
 /// The gate lanes' findings. A red verdict refuses: landing's combined-tree
 /// gate reuses the verdicts recorded for a tree, so when the landed tree is the
@@ -483,7 +437,7 @@ pub async fn landing_readiness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::execution::checks_status::VerifiedHead;
+    use cairn_core::execution::checks_status::{NodeCheckState, VerifiedHead};
 
     fn lane(name: &str, policy: &str, state: NodeCheckState) -> NodeCheckStatus {
         cairn_core::execution::checks_status::test_status(name, policy, "review", state)

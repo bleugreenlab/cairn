@@ -1077,11 +1077,55 @@ impl std::fmt::Display for BranchRetired {
     }
 }
 
+/// The stable code a merge-queue freeze refusal leads with.
+pub(crate) const BRANCH_IN_MERGE_QUEUE: &str = "BRANCH_IN_MERGE_QUEUE";
+
+/// The merge queue holds a job's issue, so its branch takes no commits
+/// (tenet 1547). Unlike [`BranchRetired`] it ends: when the head lands, is
+/// escalated, or is withdrawn.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchFrozen {
+    pub branch: String,
+    /// The active entry, or the ejected entry whose repair is open.
+    pub entry_id: String,
+    /// The entry's state, or `repair` while another execution repairs it.
+    pub state: String,
+}
+
+impl std::fmt::Display for BranchFrozen {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.state == "repair" {
+            return write!(
+                f,
+                "{BRANCH_IN_MERGE_QUEUE}: branch `{branch}` was ejected from the merge queue \
+                 (entry `{entry}`) and its queue-fix repair is the only work that commits to it \
+                 until the repair checks back in or is escalated. Nothing was committed. \
+                 Reading, running commands without commit_msg, and scratch files are \
+                 unaffected.",
+                branch = self.branch,
+                entry = self.entry_id,
+            );
+        }
+        write!(
+            f,
+            "{BRANCH_IN_MERGE_QUEUE}: branch `{branch}` is checked in to the merge queue as \
+             entry `{entry}` ({state}) and is frozen until it lands or is escalated. Nothing was \
+             committed. Reading, running commands without commit_msg, and scratch files are \
+             unaffected. To change the code, ask the filer to withdraw it.",
+            branch = self.branch,
+            entry = self.entry_id,
+            state = self.state,
+        )
+    }
+}
+
 /// Whether a job may still publish to its managed branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationAuthority {
     Authorized,
     Retired(BranchRetired),
+    /// The merge queue holds the job's issue: not now, but not for good.
+    Frozen(BranchFrozen),
     /// The job's lifecycle could not be read. Publication must not proceed on
     /// an unknown answer, but nothing is retired either: the caller fails the
     /// way it fails any retryable publication.
@@ -1207,18 +1251,51 @@ pub async fn publication_authority_in(
             Err(error) => return PublicationAuthority::Unknown(error.to_string()),
         }
     }
-    match cause {
-        None => PublicationAuthority::Authorized,
-        Some(cause) => PublicationAuthority::Retired(BranchRetired {
-            branch: branch
-                .map(str::to_string)
-                .or(job_branch)
-                .unwrap_or_else(|| "this session's branch".to_string()),
+    let branch = branch
+        .map(str::to_string)
+        .or(job_branch)
+        .unwrap_or_else(|| "this session's branch".to_string());
+    if let Some(cause) = cause {
+        return PublicationAuthority::Retired(BranchRetired {
+            branch,
             job_id: job_id.to_string(),
             issue: issue_number.map(|number| format!("{project_key}/{number}")),
             cause,
-        }),
+        });
     }
+    match merge_queue_hold(db, job_id).await {
+        Ok(None) => PublicationAuthority::Authorized,
+        Ok(Some((entry_id, state))) => PublicationAuthority::Frozen(BranchFrozen {
+            branch,
+            entry_id,
+            state,
+        }),
+        Err(error) => PublicationAuthority::Unknown(error.to_string()),
+    }
+}
+
+/// The merge queue's hold on `job_id`'s issue: its active entry, which
+/// freezes every writer, or an open queue fix, which freezes every writer but
+/// the repair's own execution. One predicate for every commit path, the
+/// commit gate, the seal, run publication and the base-advance preparer.
+pub(crate) async fn merge_queue_hold(
+    db: &crate::storage::LocalDb,
+    job_id: &str,
+) -> crate::storage::DbResult<Option<(String, String)>> {
+    db.query_opt(
+        "SELECT q.id, q.state FROM jobs j
+           JOIN merge_queue_entries q ON q.issue_id = j.issue_id
+          WHERE j.id = ?1 AND q.state IN ('queued', 'batched')
+         UNION ALL
+         SELECT f.entry_id, 'repair' FROM jobs j
+           JOIN merge_queue_fixes f ON f.issue_id = j.issue_id
+          WHERE j.id = ?1 AND f.state = 'open'
+            AND f.execution_id <> COALESCE(j.execution_id, '')
+         LIMIT 1",
+        params![job_id.to_string()],
+        |row| Ok((row.text(0)?, row.text(1)?)),
+    )
+    .await
 }
 
 /// The authority for a held delta that does not name the run that sealed it

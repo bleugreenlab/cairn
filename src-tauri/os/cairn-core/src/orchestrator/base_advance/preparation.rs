@@ -846,6 +846,12 @@ pub enum PreparationRefusal {
     Fenced {
         refusal: String,
     },
+    /// The merge queue holds the branch (tenet 1547): the head it checked in
+    /// is the exact head the queue tests, so nothing carries it until it lands
+    /// or is escalated. Not terminal; nothing was installed.
+    InMergeQueue {
+        refusal: String,
+    },
     Repository(String),
 }
 
@@ -874,6 +880,7 @@ impl PreparationRefusal {
             Self::AlreadyPublished => "already published",
             Self::AmbiguousOwnership { .. } => "ambiguous ownership",
             Self::Fenced { .. } => "fenced",
+            Self::InMergeQueue { .. } => "in merge queue",
             Self::Repository(_) => "repository error",
         }
     }
@@ -1060,6 +1067,7 @@ impl std::fmt::Display for PreparationRefusal {
                  built on it cannot be told, so nothing was replayed"
             ),
             Self::Fenced { refusal } => write!(f, "{refusal}"),
+            Self::InMergeQueue { refusal } => write!(f, "{refusal}"),
             Self::Repository(error) => write!(f, "preparation failed: {error}"),
         }
     }
@@ -3762,6 +3770,7 @@ impl Context<'_> {
             return Ok(Attempt::Raced(relationship_change(&relationship, &current)));
         }
         self.refuse_held_branch(&current).await?;
+        self.refuse_merge_queue_hold(&current).await?;
         if let Some(clause) = self.held_by_batch() {
             // Bound to the branch while this candidate computed: the next
             // attempt defers the advance at its snapshot.
@@ -4801,6 +4810,39 @@ impl Context<'_> {
     /// batch: the hold is recorded ([`Self::held_by_batch`]), and the callers
     /// defer the advance at the snapshot and restart an install it appeared
     /// under, so the branch is never carried under the batch.
+    /// Refuse to install onto a branch the merge queue holds: a carry from a
+    /// check request, `run branch:`, an owner's `/rebase` or a fast-forward
+    /// would move the exact head the queue checked in. The same predicate as
+    /// the commit gate ([`crate::runs::branch::merge_queue_hold`]), asked for
+    /// the requesting job when there is one, so a queue-fix repair's own
+    /// preparations still install. Asked under the install lock, so the carried
+    /// branch's push after it never runs either.
+    async fn refuse_merge_queue_hold(
+        &self,
+        relationship: &BaseRelationship,
+    ) -> Result<(), PreparationRefusal> {
+        let job_id = self
+            .request
+            .owner_job_id
+            .as_deref()
+            .unwrap_or(&relationship.owner_job_id);
+        match crate::runs::branch::merge_queue_hold(self.db, job_id).await {
+            Ok(None) => Ok(()),
+            Ok(Some((entry_id, state))) => Err(PreparationRefusal::InMergeQueue {
+                refusal: crate::runs::branch::BranchFrozen {
+                    branch: self.request.branch.clone(),
+                    entry_id,
+                    state,
+                }
+                .to_string(),
+            }),
+            Err(error) => Err(PreparationRefusal::Repository(format!(
+                "whether the merge queue holds `{}` could not be read: {error}",
+                self.request.branch
+            ))),
+        }
+    }
+
     async fn refuse_held_branch(
         &self,
         relationship: &BaseRelationship,

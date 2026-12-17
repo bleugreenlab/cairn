@@ -4731,6 +4731,9 @@ impl Orchestrator {
                 // A session's containment grants end with it, whichever writer
                 // closed it.
                 crate::authorization::containment_grants::prune_ended_sessions(&orch).await;
+                // Merge-queue repairs: a passed budget, a declined or failed
+                // repair, and a launch a crash cut off (tenet 1547).
+                crate::orchestrator::merge_queue::repair::sweep(&orch).await;
                 let orch = orch.clone();
                 // Off the async worker: the eviction lookup and kills block on
                 // DB round-trips, so keep the runtime responsive.

@@ -210,6 +210,8 @@ pub const AUDITED_TRIGGERS: &[AuditedTrigger] = &[
     trigger("merge_queue_batches_identity_immutable", "merge_queue_batches", IMMUTABLE),
     trigger("merge_queue_batch_members_immutable", "merge_queue_batch_members", IMMUTABLE),
     trigger("merge_queue_incidents_identity_immutable", "merge_queue_incidents", IMMUTABLE),
+    trigger("merge_queue_fixes_identity_immutable", "merge_queue_fixes", IMMUTABLE),
+    trigger("merge_queue_fixes_settle_once", "merge_queue_fixes", IMMUTABLE),
     trigger("pr_submissions_identity_immutable", "pr_submissions", IMMUTABLE),
     trigger("pr_submissions_supersede_once", "pr_submissions", IMMUTABLE),
     trigger("message_replacements_terminal_stage", "message_replacements", IMMUTABLE),

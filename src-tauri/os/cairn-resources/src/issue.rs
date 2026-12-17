@@ -558,6 +558,33 @@ mod upstream_pr_tests {
     }
 }
 
+/// The issue's merge-queue state, one line each: checked in (an active entry)
+/// and a queue-fix repair in progress (an open fix). Empty for an issue the
+/// queue does not hold. Checked in is derived from the entry, never an issue
+/// status: `merged` stays bound to the landing.
+async fn merge_queue_lines(conn: &cairn_db::storage::TrackedConnection, issue_id: &str) -> String {
+    use cairn_db::storage::{merge_queue, merge_queue_fixes};
+    let mut out = String::new();
+    if let Ok(Some(entry)) = merge_queue::active_entry_for_issue_conn(conn, issue_id).await {
+        let since = cairn_core::internal::clock::stamp(entry.first_checked_in_at_ms / 1000)
+            .unwrap_or_else(|| "unknown".to_string());
+        out.push_str(&format!(
+            "Merge queue: checked in (entry `{}`, {}, since {since})\n",
+            entry.id,
+            entry.state.as_str()
+        ));
+    }
+    if let Ok(Some(fix)) = merge_queue_fixes::open_for_issue_conn(conn, issue_id).await {
+        out.push_str(&format!(
+            "Merge queue: queue-fix round {} in progress (entry `{}` ejected, {})\n",
+            fix.fix_round + 1,
+            fix.entry_id,
+            fix.ejection.replace('_', " ")
+        ));
+    }
+    out
+}
+
 /// The issue page around its "Created by" line: everything before it, the
 /// authorship that line names, and everything after it. Statements, and the
 /// formatting of the rows they return, only; it runs inside the read.
@@ -668,6 +695,7 @@ async fn render_issue_parts(
         };
         head.push_str(&format!("Resolved: done {when}{what}\n"));
     }
+    head.push_str(&merge_queue_lines(conn, &issue_id).await);
     let duplicates = cairn_core::issues::duplicates::of_issue_conn(conn, &issue_id)
         .await
         .map_err(|error| storage_error("Failed to load duplicates", error))?;

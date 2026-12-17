@@ -428,6 +428,21 @@ pub async fn after_recorded(orch: &crate::orchestrator::Orchestrator, submission
     );
     file_handoff_lanes(orch, submission).await;
     if !head.issue_id.is_empty() {
+        // A checked-in branch is frozen, so a new head of it came from
+        // outside Cairn (a push to the forge): the queued head is no longer
+        // the PR's.
+        use crate::orchestrator::merge_queue::ingress;
+        ingress::withdraw_issue_logged(
+            orch,
+            &head.project_id,
+            &head.issue_id,
+            ingress::EntryMatch::MovedOff {
+                branch: &head.branch,
+                head: &head.head_oid,
+            },
+            cairn_db::storage::merge_queue::WithdrawReason::HeadMoved,
+        )
+        .await;
         crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &head.issue_id).await;
     }
 }

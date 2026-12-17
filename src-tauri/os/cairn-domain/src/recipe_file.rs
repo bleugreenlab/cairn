@@ -2040,6 +2040,10 @@ edges: []
                 include_str!("../../../packs/core/recipes/chore.yaml"),
             ),
             (
+                "queue-fix",
+                include_str!("../../../packs/core/recipes/queue-fix.yaml"),
+            ),
+            (
                 "coordinator",
                 include_str!("../../../packs/core/recipes/coordinator.yaml"),
             ),

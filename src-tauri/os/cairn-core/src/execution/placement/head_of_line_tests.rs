@@ -59,14 +59,24 @@ async fn stamp(db: &LocalDb, incident: &str, fix: &str, cleared: bool) {
     .unwrap();
 }
 
-async fn heads(db: &LocalDb, ids: &[&str]) -> HashMap<String, HeadOfLine> {
+async fn facts(db: &LocalDb, ids: &[&str], now_ms: i64) -> Facts {
     let ids: Vec<String> = ids.iter().map(|id| id.to_string()).collect();
     db.read(move |conn| {
         let ids = ids.clone();
-        Box::pin(async move { issues_conn(conn, &ids).await })
+        Box::pin(async move { issues_conn(conn, &ids, now_ms).await })
     })
     .await
     .unwrap()
+}
+
+/// The main-break reason each issue stores.
+async fn heads(db: &LocalDb, ids: &[&str]) -> HashMap<String, HeadOfLine> {
+    facts(db, ids, 0)
+        .await
+        .by_issue
+        .into_iter()
+        .filter_map(|(issue, reasons)| HeadOfLine::first(reasons).map(|head| (issue, head)))
+        .collect()
 }
 
 /// Each lookup seeks its table by the issue id, never a project-wide index
@@ -91,7 +101,10 @@ async fn every_lookup_seeks_by_issue() {
         ),
         (
             queue_fix_sql(2),
-            &["SEARCH n USING INDEX idx_merge_queue_entries_issue (issue_id=?)"][..],
+            &[
+                "SEARCH n USING INDEX idx_merge_queue_entries_issue (issue_id=?)",
+                "sqlite_autoindex_merge_queue_fixes_1 (entry_id=?)",
+            ][..],
         ),
     ] {
         let plan = db
@@ -340,15 +353,49 @@ async fn eject(db: &LocalDb, entry_id: &str) {
     );
 }
 
+/// The harness's open fix for an ejected entry, repaired by `x-{issue}` until
+/// `deadline_ms`.
+async fn open_fix(db: &LocalDb, entry_id: &str, issue: &str, deadline_ms: i64) {
+    use cairn_db::storage::merge_queue_fixes as fixes;
+    let opened = fixes::open(
+        db,
+        &fixes::NewFix {
+            entry_id: entry_id.into(),
+            project_id: "p".into(),
+            issue_id: issue.into(),
+            incident_ref: None,
+            ejection: "code_failure".into(),
+            landed_sha: "landed".into(),
+            original_head: "head".into(),
+            diagnostics: String::new(),
+            fix_round: 0,
+            execution_id: format!("x-{issue}"),
+            opened_at_ms: 1,
+            deadline_ms,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(matches!(opened, fixes::Opened::Inserted(_)), "{opened:?}");
+}
+
 #[tokio::test]
-async fn a_latest_ejected_entry_whose_incident_has_not_escalated_is_a_queue_fix() {
+async fn only_the_open_unexpired_repair_of_a_latest_ejected_entry_leads() {
     let db = fixture().await;
     let first = check_in(&db, entry("round0", 1, 0, None)).await;
     eject(&db, &first).await;
+    open_fix(&db, &first, "round0", 100).await;
     let second = check_in(&db, entry("round1", 2, 1, None)).await;
     eject(&db, &second).await;
+    open_fix(&db, &second, "round1", 100).await;
+    let late = check_in(&db, entry("late", 2, 0, None)).await;
+    eject(&db, &late).await;
+    open_fix(&db, &late, "late", 40).await;
+    let unfixed = check_in(&db, entry("unfixed", 2, 0, None)).await;
+    eject(&db, &unfixed).await;
     let spent = check_in(&db, entry("spent", 3, 2, None)).await;
     eject(&db, &spent).await;
+    open_fix(&db, &spent, "spent", 100).await;
     // The breaker escalated the incident it was ejected under.
     let incident = mq::open_incident(&db, "p", "[]", 3).await.unwrap();
     mq::attach_incident(&db, std::slice::from_ref(&spent), &incident, 3)
@@ -359,6 +406,7 @@ async fn a_latest_ejected_entry_whose_incident_has_not_escalated_is_a_queue_fix(
         .unwrap();
     let old = check_in(&db, entry("reentered", 4, 0, None)).await;
     eject(&db, &old).await;
+    open_fix(&db, &old, "reentered", 100).await;
     check_in(&db, entry("reentered", 5, 1, Some(old))).await;
     check_in(&db, entry("queued", 6, 0, None)).await;
     let withdrawn = check_in(&db, entry("withdrawn", 7, 0, None)).await;
@@ -368,31 +416,41 @@ async fn a_latest_ejected_entry_whose_incident_has_not_escalated_is_a_queue_fix(
     let batched = check_in(&db, entry("batched", 9, 0, None)).await;
     batch(&db, &batched).await;
 
-    let found = heads(
+    let found = facts(
         &db,
         &[
             "round0",
             "round1",
+            "late",
+            "unfixed",
             "spent",
             "reentered",
             "queued",
             "withdrawn",
             "batched",
         ],
+        50,
     )
     .await;
-    let mut qualified: Vec<&str> = found.keys().map(String::as_str).collect();
+    let mut qualified: Vec<&str> = found.by_execution.keys().map(String::as_str).collect();
     qualified.sort();
-    assert_eq!(qualified, ["round0", "round1"]);
+    // A passed deadline, no fix, an escalated incident and a later entry each
+    // take the grant away.
+    assert_eq!(qualified, ["x-round0", "x-round1"]);
     assert_eq!(
-        found["round0"],
-        HeadOfLine::QueueFix {
+        found.for_entry("round0", "x-round0"),
+        Some(HeadOfLine::QueueFix {
             entry_id: first,
             fix_round: 0
-        }
+        })
     );
     assert_eq!(
-        found["round1"].phrase(),
+        found.for_entry("round0", "build-round0"),
+        None,
+        "the issue's resting build execution does not lead"
+    );
+    assert_eq!(
+        found.by_execution["x-round1"].phrase(),
         "queue-fix repair, round 2, of an ejected merge-queue head"
     );
 }

@@ -179,6 +179,17 @@ impl ScopeConfig {
         }
     }
 
+    /// The checks that carry a `mergeQueue` block: the lanes the queue runs
+    /// itself for every candidate.
+    pub fn queue_check_names(&self) -> BTreeSet<String> {
+        self.checks
+            .checks
+            .iter()
+            .filter(|(_, check)| check.merge_queue.is_some())
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
     fn queue_checks(&self) -> HashMap<String, CheckCommand> {
         self.checks
             .checks

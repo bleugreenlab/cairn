@@ -12,13 +12,15 @@
 //!   `main_incidents.issue_id`, written only by main cadence's filing
 //!   transaction and immutable, or a `main_incident_fixes` row stamped by the
 //!   incident's owning thread or the operator (`issues::incident_fix`).
-//! - [`HeadOfLine::QueueFix`]: the issue's latest merge-queue entry is
-//!   `ejected` and the incident it was ejected under has not escalated
-//!   (tenet 1547). Check-in already released that issue's seat, so an
-//!   execution waiting on it is the repair. The bound on repairs is the
-//!   queue's breaker (`mergeQueue.breaker`), which escalates the incident; this
-//!   predicate reads only that escalation, in [`queue_fix_sql`], never a
-//!   second count.
+//! - [`HeadOfLine::QueueFix`]: the execution is the open repair of its
+//!   issue's latest merge-queue entry (tenet 1547). Two conjuncts bound it, both
+//!   in [`queue_fix_sql`]: the incident the entry was ejected under has not
+//!   escalated (the queue's breaker, `mergeQueue.breaker`, never a second
+//!   count), and the harness's `merge_queue_fixes` row for the entry is open
+//!   and inside its deadline. The grant is keyed by that row's execution, so
+//!   only the repair leads the line: the issue's resting build execution does
+//!   not, and check-in already released its seat (`execution::queue`'s live
+//!   read leaves out an execution whose issue the merge queue holds).
 //!
 //! The tier is the boolean alone, so different reasons never split a band;
 //! [`HeadOfLine`] is the reason stored on the entry and shown on the queue.
@@ -183,12 +185,15 @@ pub fn stamped_sql(n: usize) -> String {
     )
 }
 
-/// Each of `n` issues whose latest merge-queue entry was ejected with
-/// no escalated incident.
+/// The open, unexpired repair execution of each of `n` issues whose latest
+/// merge-queue entry was ejected with no escalated incident. The last bound
+/// value is now, in milliseconds: it follows the issue list because the list's
+/// markers are anonymous and number themselves after any marker before them.
 pub fn queue_fix_sql(n: usize) -> String {
     format!(
-        "SELECT q.issue_id, q.id, q.fix_round FROM merge_queue_entries q
-          WHERE q.issue_id IN ({}) AND q.state = 'ejected'
+        "SELECT f.execution_id, q.id, q.fix_round FROM merge_queue_entries q
+           JOIN merge_queue_fixes f ON f.entry_id = q.id AND f.state = 'open'
+          WHERE q.issue_id IN ({}) AND q.state = 'ejected' AND f.deadline_ms > ?
             AND NOT EXISTS (SELECT 1 FROM merge_queue_incidents i
                              WHERE i.id = q.incident_ref AND i.state = 'escalated')
             AND NOT EXISTS (SELECT 1 FROM merge_queue_entries n
@@ -246,16 +251,18 @@ pub async fn main_break_conn(
     Ok(out)
 }
 
-/// Every owed queue-fix repair among `issue_ids`, in one database, by issue.
+/// Every open queue-fix repair among `issue_ids`, in one database, by the
+/// repair's execution id.
 pub async fn queue_fix_conn(
     conn: &TrackedConnection,
     issue_ids: &[String],
+    now_ms: i64,
 ) -> DbResult<HashMap<String, HeadOfLine>> {
     let mut out = HashMap::new();
     for chunk in issue_ids.chunks(IN_LIST_CHUNK) {
-        let mut rows = conn
-            .query(&queue_fix_sql(chunk.len()), text_values(chunk))
-            .await?;
+        let mut values = text_values(chunk);
+        values.push(Value::Integer(now_ms));
+        let mut rows = conn.query(&queue_fix_sql(chunk.len()), values).await?;
         while let Some(row) = rows.next().await? {
             out.insert(
                 row.text(0)?,
@@ -269,20 +276,37 @@ pub async fn queue_fix_conn(
     Ok(out)
 }
 
-/// Every head-of-line fact among `issue_ids` in one database, one reason per
-/// issue.
+/// Every head-of-line fact among `issue_ids` in one database: main-break
+/// fixes by issue, queue-fix repairs by execution.
+#[derive(Debug, Default)]
+pub struct Facts {
+    pub by_issue: HashMap<String, Vec<HeadOfLine>>,
+    pub by_execution: HashMap<String, HeadOfLine>,
+}
+
+impl Facts {
+    /// The one reason `execution_id` of `issue_id` stores, if any.
+    pub fn for_entry(&self, issue_id: &str, execution_id: &str) -> Option<HeadOfLine> {
+        let reasons = self
+            .by_issue
+            .get(issue_id)
+            .into_iter()
+            .flatten()
+            .cloned()
+            .chain(self.by_execution.get(execution_id).cloned());
+        HeadOfLine::first(reasons)
+    }
+}
+
 pub async fn issues_conn(
     conn: &TrackedConnection,
     issue_ids: &[String],
-) -> DbResult<HashMap<String, HeadOfLine>> {
-    let mut found = main_break_conn(conn, issue_ids).await?;
-    for (issue, fix) in queue_fix_conn(conn, issue_ids).await? {
-        found.entry(issue).or_default().push(fix);
-    }
-    Ok(found
-        .into_iter()
-        .filter_map(|(issue, reasons)| HeadOfLine::first(reasons).map(|head| (issue, head)))
-        .collect())
+    now_ms: i64,
+) -> DbResult<Facts> {
+    Ok(Facts {
+        by_issue: main_break_conn(conn, issue_ids).await?,
+        by_execution: queue_fix_conn(conn, issue_ids, now_ms).await?,
+    })
 }
 
 /// The head-of-line reason of every known entry of `rows`, by execution id,
@@ -314,18 +338,19 @@ pub async fn read(
         if issues.is_empty() {
             continue;
         }
+        let now_ms = chrono::Utc::now().timestamp_millis();
         let found = db
             .read(move |conn| {
                 let issues = issues.clone();
-                Box::pin(async move { issues_conn(conn, &issues).await })
+                Box::pin(async move { issues_conn(conn, &issues, now_ms).await })
             })
             .await
             .map_err(|error| {
                 format!("failed to read the run queue's head-of-line facts: {error}")
             })?;
         for row in here {
-            if let Some(head) = found.get(&row.issue_id) {
-                out.insert(row.execution_id.clone(), head.clone());
+            if let Some(head) = found.for_entry(&row.issue_id, &row.execution_id) {
+                out.insert(row.execution_id.clone(), head);
             }
         }
     }

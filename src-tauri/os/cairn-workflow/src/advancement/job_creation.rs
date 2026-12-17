@@ -358,6 +358,32 @@ async fn insert_job_for_node_conn(
         None => None,
     };
 
+    // A merge-queue repair works on the checked-in branch itself: its
+    // top-level agent takes that branch and the base its first job recorded,
+    // which preparation reads as a restart, so the branch must still resolve
+    // and is never minted again.
+    let (adopted_branch, adopted_base) = match snapshot.adopted_branch.as_deref() {
+        Some(branch)
+            if node.node_type == "agent"
+                && parent_job_id.is_none()
+                && delegated_packet.is_none() =>
+        {
+            let mut rows = conn
+                .query(
+                    "SELECT base_commit FROM jobs
+                      WHERE project_id = ?1 AND branch = ?2 AND base_commit IS NOT NULL
+                      ORDER BY created_at, rowid LIMIT 1",
+                    (project_id, branch),
+                )
+                .await?;
+            let base = match rows.next().await? {
+                Some(row) => Some(row.text(0)?),
+                None => None,
+            };
+            (Some(branch.to_string()), base)
+        }
+        _ => (None, None),
+    };
     conn.execute(
         "INSERT INTO jobs(
             id, execution_id, recipe_node_id, parent_job_id,
@@ -369,7 +395,7 @@ async fn insert_job_for_node_conn(
          )
          VALUES(
             ?1, ?2, ?3, ?4,
-            NULL, NULL, ?5, NULL,
+            ?17, ?18, ?5, NULL,
             'pending', ?6, ?7, ?8, ?9,
             ?10, ?10, NULL, NULL, NULL,
             NULL, ?11, ?12, ?13, NULL, ?14,
@@ -396,6 +422,8 @@ async fn insert_job_for_node_conn(
             uri_segment.as_str(),
             thread_id.as_deref(),
             i64::from(crate::inputs::is_delivery_node(snapshot, &node.id)),
+            adopted_branch.as_deref(),
+            adopted_base.as_deref(),
         ],
     )
     .await?;

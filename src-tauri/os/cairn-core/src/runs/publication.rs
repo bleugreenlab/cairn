@@ -2232,6 +2232,12 @@ async fn recover_prior_publication(
             branch::PublicationAuthority::Retired(retired) => {
                 return Err(PublishFailure::Retired(retired))
             }
+            // The commit gate refuses a frozen branch before its batch runs,
+            // so only a batch that raced the check-in arrives here; its delta
+            // stays held, as any unpublished delta is.
+            branch::PublicationAuthority::Frozen(frozen) => {
+                return Err(PublishFailure::Failed(frozen.to_string()))
+            }
             branch::PublicationAuthority::Unknown(error) => {
                 return Err(PublishFailure::Failed(format!(
                     "could not confirm that this job may still publish to `{branch}`: {error}"

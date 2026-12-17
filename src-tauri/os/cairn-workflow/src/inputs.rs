@@ -1242,6 +1242,7 @@ mod port_model_tests {
             branch_target: Default::default(),
             contribution: None,
             cut: None,
+            adopted_branch: None,
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Recipe".to_string(),

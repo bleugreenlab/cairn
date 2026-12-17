@@ -8,7 +8,7 @@
 //! ([`scope`]), and the sealed tree the queue tests and publishes ([`seal`]).
 //!
 //! Its boundaries: the harness checks heads in and withdraws them
-//! ([`check_in`]), the base-merge policy gates check-in and publication
+//! ([`check_in`], driven by the harness's [`ingress`]), the base-merge policy gates check-in and publication
 //! ([`policy`]), siblings are reached through installed [`ports`] whose real
 //! delegates are [`adapters`], and lane observations are read as verdicts and
 //! failure identities ([`evidence`]). The effect driver that runs a batch
@@ -19,11 +19,13 @@ pub mod adapters;
 pub mod check_in;
 pub mod driver;
 pub mod evidence;
+pub mod ingress;
 pub mod planner;
 pub mod policy;
 pub mod ports;
 pub mod recovery;
 pub mod regenerator;
+pub mod repair;
 pub mod scope;
 pub mod screen;
 pub mod seal;

@@ -168,6 +168,7 @@ fn host_snapshot(tasks: &[Task]) -> String {
     serde_json::to_string(&ExecutionSnapshot {
         contribution: None,
         cut: None,
+        adopted_branch: None,
         continuity: Default::default(),
         branch_target: Default::default(),
         recipe: RecipeSnapshot {

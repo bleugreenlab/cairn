@@ -392,6 +392,7 @@ mod tests {
         ExecutionSnapshot {
             contribution: None,
             cut: None,
+            adopted_branch: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

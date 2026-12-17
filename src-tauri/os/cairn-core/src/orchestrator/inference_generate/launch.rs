@@ -1184,6 +1184,7 @@ mod tests {
         ExecutionSnapshot {
             contribution: None,
             cut: None,
+            adopted_branch: None,
             branch_target: Default::default(),
             continuity: Default::default(),
             recipe: crate::models::RecipeSnapshot {

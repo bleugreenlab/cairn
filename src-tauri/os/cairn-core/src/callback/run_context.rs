@@ -399,6 +399,7 @@ pub async fn commit_posture_refusal(
     match branch::publication_authority_in(&db, &context.job_id, Some(&context.run_id), None).await
     {
         branch::PublicationAuthority::Retired(retired) => Some(retired.to_string()),
+        branch::PublicationAuthority::Frozen(frozen) => Some(frozen.to_string()),
         _ => None,
     }
 }

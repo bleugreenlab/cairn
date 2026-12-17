@@ -191,6 +191,7 @@ const EXPORT_EXCLUDED: &[(&str, &str)] = &[
     ("merge_queue_outbox", "follow-up effects this runner's merge queue owes its own harness and ledgers"),
     ("merge_queue_project_state", "this runner's adaptive batch-size cap, relearned by a destination queue"),
     ("merge_queue_incidents", "this runner's recovery breaker over its own merge queue batches, which do not travel"),
+    ("merge_queue_fixes", "this runner's queue-fix repairs of its own ejected merge queue entries, which do not travel"),
     ("executor_leases", "holds on this runner's own executors by its own jobs; a destination's machines are not held"),
     ("run_batch_payloads", "a 14-day re-run cache of the run calls the exported transcript already carries (under its disclosure quarantine)"),
     ("host_offline_relaunches", "this runner's recovery debt for starts its own network outage cut off; the successor runs and turns travel"),

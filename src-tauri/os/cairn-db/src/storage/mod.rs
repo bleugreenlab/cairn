@@ -56,6 +56,7 @@ pub mod host_network;
 pub mod js_cell_state;
 pub mod mac_keys;
 pub mod merge_queue;
+pub mod merge_queue_fixes;
 pub mod message_replacements;
 pub mod metrics;
 pub mod migration_files;

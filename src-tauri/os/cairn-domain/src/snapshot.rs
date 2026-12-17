@@ -357,6 +357,13 @@ pub struct ExecutionSnapshot {
     /// request instead of opening a fork PR. Absent for every other execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<UpstreamCut>,
+    /// An existing branch this execution's top-level agent works on instead of
+    /// minting its own: a merge-queue repair's (tenet 1547), so its commits
+    /// and its PR node's push land on the checked-in branch and update that
+    /// branch's PR. Set only by the queue-fix launcher, never by a recipe. The
+    /// branch must already exist in the store; nothing re-creates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub adopted_branch: Option<String>,
     /// When the snapshot was created
     pub created_at: i64,
 }
@@ -496,6 +503,7 @@ impl ExecutionSnapshot {
             continuity: Continuity::default(),
             contribution: None,
             cut: None,
+            adopted_branch: None,
             created_at: chrono::Utc::now().timestamp(),
         }
     }
@@ -516,6 +524,7 @@ mod tests {
             continuity: Default::default(),
             contribution: None,
             cut: None,
+            adopted_branch: None,
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Test Recipe".to_string(),

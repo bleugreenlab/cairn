@@ -264,6 +264,41 @@ pub(crate) async fn start_recipe_execution_and_advance_attributed(
         filing_capture,
         upstream,
         placement,
+        None,
+    )
+    .await
+}
+
+/// Launch a merge-queue repair (tenet 1547) under the execution id its fix
+/// row minted, on `adopted_branch`, the checked-in branch: its top-level agent
+/// works on that branch instead of minting one, so its PR node's push updates
+/// the same pull request. It never supersedes the issue's resting attempt.
+pub(crate) async fn start_queue_fix_execution(
+    orch: &Orchestrator,
+    execution_id: String,
+    issue_id: &str,
+    project_id: &str,
+    adopted_branch: String,
+    customization: Option<LaunchCustomization>,
+) -> Result<Launched, String> {
+    start_and_advance(
+        orch,
+        Some(execution_id),
+        issue_id,
+        Some("queue-fix"),
+        project_id,
+        None,
+        None,
+        None,
+        customization,
+        TriggerType::Manual,
+        LaunchIntent::AutomaticTrigger,
+        &[],
+        None,
+        FilingCapture::NoReply,
+        None,
+        LaunchPlacement::default(),
+        Some(adopted_branch),
     )
     .await
 }
@@ -301,6 +336,7 @@ pub(crate) async fn start_recipe_execution_and_advance_as(
         FilingCapture::NoReply,
         None,
         LaunchPlacement::default(),
+        None,
     )
     .await
 }
@@ -323,6 +359,7 @@ async fn start_and_advance(
     filing_capture: FilingCapture,
     upstream: Option<crate::upstream_contributions::UpstreamWork>,
     placement: LaunchPlacement,
+    adopted_branch: Option<String>,
 ) -> Result<Launched, String> {
     let gates = crate::execution::gates::authoring::canonical_predicates(after, "after")?;
     let launched = launch_recipe_execution(
@@ -342,6 +379,7 @@ async fn start_and_advance(
         &gates,
         principal,
         upstream,
+        adopted_branch,
     )
     .await?;
     let execution = &launched.execution;
@@ -443,6 +481,7 @@ pub async fn start_recipe_execution_impl(
             id: None,
         }),
         None,
+        None,
     )
     .await
     .map(|launched| launched.execution)
@@ -474,6 +513,7 @@ async fn launch_recipe_execution(
     gates: &[String],
     principal: Option<crate::execution::gates::cancellation::Actor>,
     upstream: Option<crate::upstream_contributions::UpstreamWork>,
+    adopted_branch: Option<String>,
 ) -> Result<Launched, String> {
     let now = chrono::Utc::now().timestamp() as i32;
     let this_device = orch.anon_device_manager.device_id();
@@ -514,6 +554,7 @@ async fn launch_recipe_execution(
         Some(crate::upstream_contributions::UpstreamWork::Cut(cut)) => snapshot.cut = Some(cut),
         None => {}
     }
+    snapshot.adopted_branch = adopted_branch;
     crate::storage::skill_prompts::share_skill_prompts(&db, &mut snapshot)
         .await
         .map_err(|e| e.to_string())?;

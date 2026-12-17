@@ -829,6 +829,14 @@ pub fn resolve_terminal_locked<'a>(
                 return Ok(settle_repeat(orch, owning_db, issue_id, resolution, guard).await);
             }
         }
+        // Closing without a merge takes the issue out of the merge queue
+        // before its live work stops; a merge leaves its entry to land.
+        if !matches!(resolution, Resolution::Merged) {
+            crate::orchestrator::merge_queue::ingress::withdraw_closed_issue(
+                orch, owning_db, issue_id,
+            )
+            .await;
+        }
         let issue_uri = issue_uri_of(owning_db, issue_id).await;
         let mut report = SettlementReport::new(resolution);
         let mut steps = SettlementTimings::default();

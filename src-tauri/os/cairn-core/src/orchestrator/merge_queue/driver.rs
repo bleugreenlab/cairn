@@ -457,6 +457,24 @@ async fn read_settings(git_dir: PathBuf, tip: String) -> Result<MergeQueueSettin
     .map_err(|error| format!("read the queue's settings: {error}"))?
 }
 
+/// The project's queue settings and checks contract at its default tip: what
+/// the harness's check-in reads to decide whether the queue is open and which
+/// gate lanes the queue runs itself.
+pub(crate) async fn config_at_tip(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<ScopeConfig, String> {
+    let context = ProjectContext::read(orch, project_id).await?;
+    let tip = default_tip(orch, project_id).await?;
+    let git_dir = context.git_dir.clone();
+    tokio::task::spawn_blocking(move || {
+        let tree = GitTree::read(&git_dir, &tip)?;
+        Ok(ScopeConfig::in_tree(&tree).unwrap_or_default())
+    })
+    .await
+    .map_err(|error| format!("read the queue's settings: {error}"))?
+}
+
 struct ProjectContext {
     db: Arc<LocalDb>,
     repo_path: String,

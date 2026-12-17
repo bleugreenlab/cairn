@@ -180,6 +180,7 @@ mod artifact_present_tests {
         serde_json::to_string(&ExecutionSnapshot {
             contribution: None,
             cut: None,
+            adopted_branch: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -235,6 +236,7 @@ mod artifact_present_tests {
         serde_json::to_string(&ExecutionSnapshot {
             contribution: None,
             cut: None,
+            adopted_branch: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -270,6 +272,7 @@ mod artifact_present_tests {
         ExecutionSnapshot {
             contribution: None,
             cut: None,
+            adopted_branch: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -819,6 +822,7 @@ mod port_gate_tests {
         let snap = ExecutionSnapshot {
             contribution: None,
             cut: None,
+            adopted_branch: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -984,6 +988,7 @@ mod port_gate_tests {
         let snap = ExecutionSnapshot {
             contribution: None,
             cut: None,
+            adopted_branch: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {
@@ -1158,6 +1163,7 @@ pub mod warm_provider_run_testing {
             snapshot: ExecutionSnapshot {
                 contribution: None,
                 cut: None,
+                adopted_branch: None,
                 continuity: Default::default(),
                 branch_target: Default::default(),
                 recipe: RecipeSnapshot {
