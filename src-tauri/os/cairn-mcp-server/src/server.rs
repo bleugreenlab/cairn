@@ -1,13 +1,3 @@
-//! The Cairn MCP server: the `CairnMcpServer` service, its three `#[tool]`
-//! verbs (`write`/`read`/`run`), and the `ServerHandler` implementation (tool
-//! listing, resource reads).
-//!
-//! One implementation serves every transport. `cairn-cmd mcp` serves it over
-//! stdio and forwards each call to the runner's HTTP callback; the orchestrator
-//! serves it over streamable HTTP at `/mcp` and dispatches in process. The two
-//! differ only in the [`CallbackSink`] that executes a call and in where the
-//! run identity comes from ([`Caller`]), so tool descriptions, validation,
-//! target resolution, reminder assembly, and output caps cannot drift apart.
 use rmcp::{
     handler::server::{
         tool::{ToolCallContext, ToolRouter},
@@ -29,11 +19,6 @@ use cairn_common::read::{ReadBatchEnvelope, RunBatchEnvelope};
 use cairn_common::uri_refusal::{refusal_data, refusal_message};
 use cairn_uri::classify_uri;
 
-/// Provider correlation assertion only; never used to select the caller's run.
-///
-/// A blank id is no id: it would key every such call of the run to the same
-/// ledger row, so the second would be refused as a different input. Blank under
-/// one key falls through to the other, as a missing or non-string value does.
 fn provider_tool_use_id(meta: &rmcp::model::RequestMetaObject) -> Option<String> {
     ["claudecode/toolUseId", "callId"]
         .into_iter()
@@ -55,13 +40,6 @@ use crate::panic_guard::{catch_panic, mark_dispatched};
 use crate::schemas::{validate_raw_run_input, ChangeInput, RawRunInput, ReadFileInput};
 use crate::sink::{CallbackSink, RequestCaller};
 
-/// Every tool's `_meta`: the client carries its results inline up to
-/// [`AGENT_TOOL_RESULT_CHAR_CEILING`] rather than moving a long one to a file,
-/// so the host's own composer, sized to the session's window
-/// ([`window_share_delivery_bytes`]), decides what a result shows.
-///
-/// [`AGENT_TOOL_RESULT_CHAR_CEILING`]: cairn_common::delivery::AGENT_TOOL_RESULT_CHAR_CEILING
-/// [`window_share_delivery_bytes`]: cairn_common::delivery::window_share_delivery_bytes
 fn tool_result_size_meta() -> rmcp::model::MetaObject {
     let mut meta = serde_json::Map::new();
     meta.insert(
@@ -71,41 +49,21 @@ fn tool_result_size_meta() -> rmcp::model::MetaObject {
     rmcp::model::MetaObject(meta)
 }
 
-/// Where a server learns which run each tool call belongs to.
 #[derive(Clone, Debug)]
 pub enum Caller {
-    /// The process speaks for one run for its whole life. The stdio server and
-    /// the `cairn` CLI read the run id and residence from their environment. A
-    /// pooled Codex app-server names a different thread per call via
-    /// `_meta.threadId`, which the host maps back to that thread's run; a per-run
-    /// Codex session sends one too, and the host drops it.
     Fixed { run_id: Option<String>, cwd: String },
-    /// Every request names its own caller through the [`RequestCaller`] the
-    /// HTTP layer attached after verifying that request's credential: a run,
-    /// or an enrolled outside agent. The server holds no caller of its own,
-    /// and a request without one is refused.
-    /// `_meta.threadId` is ignored: honoring a client-chosen thread would let
-    /// one run's bearer act as another run.
     PerRequest,
 }
 
-/// Cairn's MCP server. See the module docs for how transports share it.
 #[derive(Clone)]
 pub struct CairnMcpServer {
     sink: Arc<dyn CallbackSink>,
     per_request: bool,
-    /// Process residence forwarded for diagnostics and explicit host operations.
     cwd: Arc<String>,
-    /// Authenticated run identity for project-scoped agent operations.
     run_id: Option<Arc<String>>,
-    /// The enrolled outside agent this request was authenticated as, stamped
-    /// on every callback it makes. Set only per request, from the HTTP layer.
     client: Option<Arc<cairn_common::protocol::ApiClientOrigin>>,
     tool_router: Arc<ToolRouter<Self>>,
-    /// How often a held call that carried a progress token reports progress.
     heartbeat_every: Duration,
-    /// The file written each time this server answers `tools/list`, named by
-    /// the launcher in `cairn_common::mcp_readiness::TOOLS_LISTED_FILE_ENV`.
     tools_listed_file: Option<Arc<std::path::PathBuf>>,
 }
 
@@ -114,8 +72,7 @@ impl CairnMcpServer {
     pub fn new(sink: Arc<dyn CallbackSink>, caller: Caller) -> Self {
         let (per_request, run_id, cwd) = match caller {
             Caller::Fixed { run_id, cwd } => (false, run_id, cwd),
-            // Process location is not callback authority, and a remote caller's
-            // would name a directory on another machine: report none.
+            // WHY: a per-request caller's process location would name a directory on another machine.
             Caller::PerRequest => (true, None, String::new()),
         };
         Self {
@@ -130,16 +87,11 @@ impl CairnMcpServer {
         }
     }
 
-    /// Write `path` each time this server answers `tools/list`, so the process
-    /// that launched it can tell its tools are listed
-    /// (`cairn_common::mcp_readiness`).
     pub fn with_tools_listed_file(mut self, path: std::path::PathBuf) -> Self {
         self.tools_listed_file = Some(Arc::new(path));
         self
     }
 
-    /// The origin every callback this server builds carries: the enrolled
-    /// outside agent it answers as, if any.
     fn origin(&self) -> Option<cairn_common::protocol::DispatchOrigin> {
         self.client.as_ref().map(|client| {
             cairn_common::protocol::DispatchOrigin::ApiClient(Box::new((**client).clone()))
@@ -152,7 +104,6 @@ impl CairnMcpServer {
         self
     }
 
-    /// Apply ordered file and resource mutations through the canonical change carrier.
     #[tool(
         description = r#"Apply ordered file and resource mutations through one carrier. Items in `changes` apply in input order.
 
@@ -188,15 +139,8 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
         standalone_cli: bool,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
         let input = params.0;
-        // Pooled Codex calls inject the originating thread as `_meta.threadId` so
-        // the host can select the run. Deictic targets are always forwarded raw
-        // and the host expands them from that run.
         let thread_id = self.thread_id(&meta);
 
-        // Validate the raw input ourselves, in one pass, before any rewrite or
-        // forward. This owns the error text the model sees (the rmcp-facing
-        // struct is lenient precisely so control reaches here) and returns every
-        // problem at once with no server round-trip.
         let raw = serde_json::to_value(&input).unwrap_or(serde_json::Value::Null);
         let payload_bytes = serde_json::to_vec(&input).map(|v| v.len()).unwrap_or(0);
         let change_count = input.changes.as_ref().map(|c| c.len()).unwrap_or(0);
@@ -208,10 +152,6 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
             payload_bytes
         );
 
-        // Validated in the form the host will serve: a mode synonym or a
-        // missing commit_msg the host carries out (and reports) is not a
-        // problem to refuse here. The call is forwarded as written, so the
-        // host's report names the adjustments.
         let mut raw = raw;
         cairn_common::change_validation::normalize_change_value(&mut raw);
         let validation_errors = cairn_common::change_validation::validate_change_value(&raw);
@@ -242,9 +182,8 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
             tool_use_id: provider_tool_use_id(&meta),
             thread_id,
             origin: self.origin(),
-            // Minted once, before the first transmission; the sink's retries
-            // resend this same request, so they keep it. A run-less call has
-            // no outcome record to name.
+            // WHY: minted once, before the first send: the sink's retries resend this request and must
+            // keep its id.
             callback_id: self
                 .run_id
                 .is_some()
@@ -261,7 +200,6 @@ Notes: `atomic` defaults to false: matching items apply, failed items are report
         ))
     }
 
-    /// Read one or more files, directories, or Cairn resources in a single call.
     #[tool(
         description = r#"Read one or more files, directories, or Cairn resources in a single call. `paths` is an ordered, non-empty array of target URIs; results return in order, each under a `=== <uri> [suffix] ===` header.
 
@@ -331,8 +269,6 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
                 standalone_cli,
             )
             .await;
-        // Before any fallback that shows the raw text: a read whose answer
-        // was lost is an error, never a successful read of the failure text.
         if !outcome.transport_ok {
             return Ok(CallToolResult::error(vec![ContentBlock::text(
                 read_transport_error_text(&outcome, self.sink.describe()),
@@ -349,12 +285,9 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
             ));
         }
 
-        // The handler content is the bare envelope JSON — augmentation reminders
-        // ride separately, so this parses cleanly with no trailing-text split.
         let envelope = match serde_json::from_str::<ReadBatchEnvelope>(&outcome.result) {
             Ok(envelope) => envelope,
             Err(_) => {
-                // A delivered answer that is not an envelope: show it as text.
                 return Ok(CallToolResult::success(vec![ContentBlock::text(
                     outcome.result,
                 )]));
@@ -367,12 +300,6 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         )))
     }
 
-    /// Issue one `read_batch` callback for `input`.
-    ///
-    /// The single request builder behind every read: the MCP tool, the `cairn
-    /// read` subcommand, and the shell all reach the backend through here, so
-    /// they cannot resolve targets or frame the call differently from one
-    /// another.
     async fn read_batch(
         &self,
         input: &ReadFileInput,
@@ -380,10 +307,6 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         tool_use_id: Option<String>,
         standalone_cli: bool,
     ) -> CallbackOutcome {
-        // Resolve each target client-side (home-URI + base-URI shorthand). Web
-        // URLs pass through unresolved — the backend classifies and fetches them.
-        // A target that fails resolution is forwarded as-is so the backend emits
-        // it as that target's inline error block (partial failure never aborts).
         let resolved: Vec<String> = input
             .paths
             .as_deref()
@@ -399,8 +322,6 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
             })
             .collect();
 
-        // The MCP tool's result lands in the model's context; the CLI and the
-        // shell print theirs for whoever ran them.
         let mut payload = match &input.js {
             Some(js) => serde_json::json!({ "js": js }),
             None => serde_json::json!({ "paths": resolved }),
@@ -425,13 +346,6 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         self.callback(&request).await
     }
 
-    /// Read one target and hand back the envelope itself.
-    ///
-    /// The shell needs both halves of a read: the composed text to print, which
-    /// is byte-identical to what `cairn read` prints, and the structured
-    /// affordances, which are its command set at that location. A tool result
-    /// carries only the first, so the shell takes the envelope directly rather
-    /// than parsing the rendered markdown back apart.
     pub async fn read_envelope(&self, target: &str) -> Result<ReadBatchEnvelope, String> {
         let input = ReadFileInput::for_paths(vec![target.to_string()]);
         let outcome = self.read_batch(&input, None, None, true).await;
@@ -444,9 +358,6 @@ Partial failures never abort: a failed target stays in place under an `[error]` 
         }
     }
 
-    /// Execute an ordered batch of shell commands, inline code, and skill-script
-    /// invocations, synchronously. Parallel by default; `sequential: true` runs
-    /// in order. Long-running terminals are managed by `write` on terminals.
     #[tool(
         description = r#"Execute an ordered batch of synchronous invocations, or suspend this turn on a sole `waitFor` item. Each item in `commands` is exactly one of: a shell `command`; a `target` skill-script URI (cairn://skills/<id>/scripts/<name>) with optional `payload.args`; a `target` external MCP tool (cairn://mcp/<server>/<tool>) with named arguments in `payload.args_json` (read cairn://mcp/<server> for each tool's arg shape); or inline `code` with a required `interpreter` (`typescript`/`javascript` via bun, `python` via uv, `matlab`). Inline code is the default way to run code that isn't a CLI invocation — the interpreter execs the source directly, so there is no shell and no quoting; keep it synchronous and run-to-completion, and put long-running or background processes in a terminal resource via `write`. A long item can report progress by writing a status line or a JSON object (`phase`, `current`, `total`, `unit`, `message`) to `$CAIRN_BATCH_PROGRESS`; it shows live on `cairn:~/batches/<id>` and the run card. Add `repl:<slug>` to an inline item to evaluate it in a stateful REPL session created at `cairn:~/repl/<slug>`. A batch may not mix tree-bound items (shell, inline code, skill scripts) with MCP or REPL items.
 
@@ -484,7 +395,6 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
             truncate_chars(&redact_command(first), 100)
         );
 
-        // Preserve raw keys through transport; only the host normalizes them.
         let mut payload = input.clone();
         stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
         let request = CallbackRequest {
@@ -500,8 +410,6 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
         };
 
         let outcome = self.callback(&request).await;
-        // A call the host refused before any handler ran is an error carrying
-        // its class, as `read` and `write` answer one: nothing ran.
         if let Some(class) = outcome.refusal {
             return Ok(crate::output::refused_callback_result(outcome, class));
         }
@@ -511,14 +419,8 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
                 &outcome.reminders,
             ));
         }
-        // The run handler returns a RunBatchEnvelope (composed text + image
-        // content blocks) like read_batch; parse it and lift each image into its
-        // own content block at its place in the text, so an image-bearing MCP
-        // tool result (e.g. an Axon look screenshot) reaches the agent in order.
         let envelope = match serde_json::from_str::<RunBatchEnvelope>(&outcome.result) {
             Ok(envelope) => envelope,
-            // No host answer arrived: an error, with the one line that says
-            // what the batch may have done and what to do next.
             Err(_) if !outcome.transport_ok => {
                 let normalized = cairn_common::run_grammar::normalize_run_input(&input)
                     .map(|(value, _)| value)
@@ -539,15 +441,6 @@ A sole `{waitFor:...}` item suspends until the thing it names happens, and resum
     }
 }
 
-/// A run batch's answer as an MCP tool result. `isError` is the envelope's
-/// one rule ([`RunBatchEnvelope::is_error`]): a malformed call, or an item or
-/// batch that did not succeed. The text is the result's only payload: it
-/// carries no `structuredContent`, because the Claude and Codex clients show
-/// the model `structuredContent` in place of the text whenever it is present.
-/// A failed item reaches the agent as `isError` plus the text's first-line
-/// summary; typed per-item statuses reach code through the SDK's `items`.
-/// Core composes the text within its own cap, and a model door's reply must
-/// arrive whole, so the edge passes the text through untouched.
 fn run_tool_result(envelope: RunBatchEnvelope, reminders: &[String]) -> CallToolResult {
     let is_error = envelope.is_error();
     let (text, images) = envelope.presented();
@@ -565,8 +458,6 @@ mod run_result_tests {
     use crate::test_support::get_text;
     use cairn_common::read::{RunItemEnd, RunItemStatus};
 
-    /// A run result's only model-visible payload is its text: a client shows
-    /// the model `structuredContent` instead of the text when it is present.
     fn assert_text_only(result: &CallToolResult, text: &str) {
         assert_eq!(result.structured_content, None);
         assert_eq!(result.content.len(), 1);
@@ -596,9 +487,6 @@ mod run_result_tests {
         assert_text_only(&result, text);
     }
 
-    /// A failed committing batch reports both outcomes: the failure first, and
-    /// the commit that landed after it. The edge passes both through as one
-    /// error result.
     #[test]
     fn a_failed_batch_that_committed_is_an_error_carrying_both_outcomes() {
         let text = "1 of 2 items failed: item 2 exited 1.\n\nRan on x.\n\n\u{26a0}\u{fe0f} Committed changes (0123abcd4567) +2/-1 — despite item failure";
@@ -653,22 +541,14 @@ mod run_result_tests {
 }
 
 impl CairnMcpServer {
-    /// Process residence reported with each callback.
     pub fn cwd(&self) -> &str {
         &self.cwd
     }
 
-    /// The run this server speaks for, when it has a fixed one.
     pub fn run_id(&self) -> Option<&str> {
         self.run_id.as_deref().map(String::as_str)
     }
 
-    /// Extract Codex's per-call thread id from a `tools/call` request's `_meta`
-    /// (CAIRN-2549). Codex injects it under the `"threadId"` key for every tool
-    /// call, pooled or not; other callers send no such meta and this returns
-    /// `None`. The host resolves it only for a pool credential and drops it for
-    /// every other. A per-request server never honors it (see
-    /// [`Caller::PerRequest`]).
     fn thread_id(&self, meta: &rmcp::model::RequestMetaObject) -> Option<String> {
         if self.per_request {
             return None;
@@ -678,26 +558,17 @@ impl CairnMcpServer {
             .map(str::to_string)
     }
 
-    /// Execute one callback through this server's sink and return the full
-    /// outcome (handler result plus augmentation reminders). Verbs assemble
-    /// reminders into the model-visible text at the edge, after parsing any
-    /// structured result.
     pub async fn callback(&self, request: &CallbackRequest) -> CallbackOutcome {
-        // From here a panic can no longer claim the call was not sent, and its
-        // answer can name the outcome handle the call carries.
         mark_dispatched(request.callback_id.as_deref());
         self.sink.call(request).await
     }
 
-    /// `call_tool` without its panic boundary.
     async fn answer_tool_call(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let server = self.for_request(&context.extensions)?;
-        // Every verb can be held open; a client that asked for progress hears
-        // a heartbeat while it waits (see `heartbeat`).
         let beat = context.meta.get_progress_token().map(|token| {
             (
                 context.peer.clone(),
@@ -716,7 +587,6 @@ impl CairnMcpServer {
         .await
     }
 
-    /// `read_resource` without its panic boundary.
     async fn answer_resource_read(
         &self,
         request: ReadResourceRequestParams,
@@ -740,9 +610,8 @@ impl CairnMcpServer {
             ));
         }
 
-        // Resource reads use the same composer as the read tool. The host
-        // reserves reminders against the receiving backend's limit; re-capping
-        // here would cut notices whose delivery has already been recorded.
+        // WHY: no re-cap here: the host already reserved these reminders, and cutting them would lose
+        // notices recorded as delivered.
         let mut payload = serde_json::json!({ "paths": [uri] });
         stamp_callback_origin(&mut payload, MODEL_FACING_ORIGIN);
         let callback_request = CallbackRequest {
@@ -765,9 +634,6 @@ impl CairnMcpServer {
         Ok(ReadResourceResult::new(contents).into())
     }
 
-    /// The server that answers one request. A fixed server answers as itself. A
-    /// per-request server answers as the caller the HTTP layer authenticated
-    /// for this request, and refuses a request that carries none.
     fn for_request(&self, extensions: &Extensions) -> Result<Cow<'_, Self>, ErrorData> {
         if !self.per_request {
             return Ok(Cow::Borrowed(self));
@@ -798,9 +664,6 @@ impl ServerHandler for CairnMcpServer {
         &self,
         _context: RequestContext<RoleServer>,
     ) -> impl Future<Output = Result<DiscoverResult, ErrorData>> + MaybeSendFuture + '_ {
-        // Cairn selects classic initialization. HTTP discovery is stateless;
-        // stdio must decline it in classic_stdio_transport before rmcp locks
-        // the connection into requiring inline metadata.
         std::future::ready(Err(ErrorData::new(
             ErrorCode::METHOD_NOT_FOUND,
             "Method not found",
@@ -833,8 +696,6 @@ impl ServerHandler for CairnMcpServer {
         _context: RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, rmcp::ErrorData> {
         let result = ListToolsResult::with_all_items(self.tool_router.list_all());
-        // Best-effort and tiny: a launcher that cannot see the file times out
-        // on its own, and `tools/list` is answered either way.
         if let Some(path) = &self.tools_listed_file {
             if let Err(error) = std::fs::write(path.as_path(), b"") {
                 tracing::warn!(
@@ -846,16 +707,12 @@ impl ServerHandler for CairnMcpServer {
         Ok(result)
     }
 
-    /// Every return and `?` in the handler yields a `Result`, which rmcp
-    /// answers either way; a panic is the one exit that would leave the call
-    /// unanswered, so it is caught here and answered as a tool error.
     async fn call_tool(
         &self,
         request: CallToolRequestParams,
         context: RequestContext<RoleServer>,
     ) -> Result<CallToolResponse, rmcp::ErrorData> {
         let tool = request.name.clone();
-        // Only a write's answer draws recovery reads from what it submitted.
         let submitted = (tool == "write")
             .then(|| request.arguments.clone().map(serde_json::Value::Object))
             .flatten();
@@ -1000,9 +857,6 @@ mod tests {
         server.await.expect("server task");
     }
 
-    /// Claude moves a tool result past about 50,000 characters to a file unless
-    /// the tool declares a larger size, so every tool declares the ceiling and
-    /// the host's composer, not the client, decides what a result shows.
     #[test]
     fn every_tool_declares_its_result_size() {
         let key = "anthropic/maxResultSizeChars";
@@ -1021,11 +875,6 @@ mod tests {
         }
     }
 
-    /// Antigravity (`agy acp`) injects `toolSummary` into every eager MCP
-    /// tool's `required` list; if a tool schema already declares `toolSummary`,
-    /// `agy` silently ends the turn. Guard every Cairn MCP tool schema
-    /// recursively against declaring `toolSummary` in any `properties` or
-    /// `required` field.
     #[test]
     fn no_tool_schema_declares_tool_summary() {
         fn assert_no_tool_summary(tool_name: &str, path: &str, value: &serde_json::Value) {
@@ -1070,8 +919,6 @@ mod tests {
         }
     }
 
-    /// `tools/list` writes the readiness file it was given, and is answered
-    /// all the same when that file cannot be written.
     #[tokio::test]
     async fn list_tools_writes_its_readiness_file_and_answers_when_it_cannot() {
         let dir = std::env::temp_dir().join(format!(
@@ -1115,12 +962,6 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// The `run` tool's advertised timeout contract is prose in two places — the
-    /// tool description and the `RunItemInput.timeout` schema description — while
-    /// the bound is enforced in cairn-core. They drifted once already: both
-    /// surfaces promised a 600,000 ms maximum that no layer enforced, so an agent
-    /// asking for an hour had no way to know whether it would get one. Bind the
-    /// advertised text to the shared constant so it cannot silently rot again.
     #[test]
     fn the_advertised_run_timeout_contract_matches_the_enforced_ceiling() {
         use cairn_common::run_contract::{RUN_BATCH_CEILING_HOURS, RUN_GRACE_WINDOW_MS};
@@ -1134,9 +975,6 @@ mod tests {
             .expect("run tool should exist");
 
         let ceiling = format!("{RUN_BATCH_CEILING_HOURS}-hour");
-        // Both surfaces must name the grace window, but prose reads it either as
-        // "120 seconds" or "120-second" depending on position. Normalize the
-        // hyphen so the assertion pins the number and unit, not the grammar.
         let grace = format!("{} second", RUN_GRACE_WINDOW_MS / 1_000);
         let normalize = |text: &str| text.replace('-', " ");
         let description = run
@@ -1152,8 +990,6 @@ mod tests {
             normalize(&description).contains(&grace),
             "the run description must name the grace window ({grace}): {description}"
         );
-        // Tenet 1297: a fully declared batch stays open for its declared need,
-        // and only a batch past its window suspends.
         assert!(
             description.contains("every item declares a `timeout` stays open")
                 && description.contains("Only a batch that outlives its window suspends"),
@@ -1171,10 +1007,6 @@ mod tests {
             "RunItemInput.timeout must say what omitting it means: {timeout}"
         );
 
-        // Host items that cannot suspend (REPL sends, decide items) are bounded
-        // by the grace window, not the batch ceiling. Advertising one generic
-        // bound over both classes is what made the contract describe states the
-        // system cannot reach.
         for surface in [&description, &timeout] {
             assert!(
                 normalize(surface).contains(&grace),
@@ -1182,8 +1014,6 @@ mod tests {
             );
         }
 
-        // MCP-tool items suspend with their batch, so no surface may claim the
-        // host-item cap cuts them.
         for surface in [&description, &timeout] {
             assert!(
                 !surface.contains("MCP-tool, REPL"),
@@ -1191,8 +1021,6 @@ mod tests {
             );
         }
 
-        // The retired maximum. Any layer re-advertising it is advertising a bound
-        // nothing enforces, which is the exact defect being fixed here.
         for surface in [&description, &timeout] {
             assert!(
                 !surface.contains("600000") && !surface.contains("600,000"),
@@ -1201,10 +1029,6 @@ mod tests {
         }
     }
 
-    /// A committing batch commits what it left whatever its items' exit codes,
-    /// so neither the run description nor the `commit_msg` field may promise a
-    /// commit only after success: an agent reading that uses a committing batch
-    /// as a gate and lands a failing tree.
     #[test]
     fn the_advertised_commit_msg_contract_commits_despite_failed_items() {
         let run = test_server()
@@ -1231,9 +1055,6 @@ mod tests {
         }
     }
 
-    /// Pull `RunItemInput.timeout`'s description out of the generated schema,
-    /// tolerating either schemars definition key. A panic here means the schema
-    /// shape moved and the assertion above stopped covering anything.
     fn run_item_timeout_description(schema: &serde_json::Value) -> String {
         for defs in ["definitions", "$defs"] {
             if let Some(description) = schema
@@ -1278,8 +1099,6 @@ mod tests {
     }
     #[test]
     fn only_a_fixed_server_honors_the_pooled_thread_id() {
-        // Codex injects `_meta.threadId` on every pooled tool call (CAIRN-2549);
-        // other callers send no such key.
         let mut meta = rmcp::model::RequestMetaObject::default();
         assert_eq!(test_server().thread_id(&meta), None);
         meta.insert(
@@ -1291,8 +1110,6 @@ mod tests {
             Some("thread-xyz")
         );
 
-        // A per-request server answers only as its authenticated run, so a
-        // client-chosen thread never reaches the host.
         let per_request = CairnMcpServer::new(
             RecordingSink::answering(CallbackOutcome::default()),
             Caller::PerRequest,
@@ -1348,16 +1165,12 @@ mod tests {
             .expect("read result");
 
         assert_eq!(get_text(&result), canonical);
-        // The home shorthand is forwarded raw; the host resolves it from the run.
         assert_eq!(
             sink.requests()[0].payload["paths"][0],
             "cairn:~/db/intent/1?format=json"
         );
     }
 
-    /// The host collapses repeated affordance blocks only for reads marked
-    /// model-facing, so the MCP tool
-    /// must mark its reads and the CLI must not.
     #[tokio::test]
     async fn the_read_tool_marks_its_reads_model_facing_and_the_cli_does_not() {
         let envelope = serde_json::json!({"text": "body", "images": [], "segments": []});
@@ -1390,10 +1203,6 @@ mod tests {
         assert_eq!(requests[1].payload["_cairn_origin"], "cli");
     }
 
-    /// The host claims a run's queued deliveries only at a model-facing tool
-    /// boundary, so the write and run tools must mark their calls too, or
-    /// Codex's mid-turn steers would wait for the turn end. The CLI's write is
-    /// not model-facing.
     #[tokio::test]
     async fn the_write_and_run_tools_mark_their_calls_model_facing_and_the_cli_does_not() {
         let sink = RecordingSink::answering(CallbackOutcome {
@@ -1441,7 +1250,6 @@ mod tests {
         assert_eq!(requests[1].payload["_cairn_origin"], "cli");
         assert_eq!(requests[2].tool, "run");
         assert!(requests[2].is_model_facing(), "{:?}", requests[2].payload);
-        // What the host's front door will see: the stamp passes the grammar.
         assert!(
             cairn_common::run_grammar::normalize_run_input(&requests[2].payload)
                 .expect("origin stamp is accepted")
@@ -1474,11 +1282,6 @@ mod tests {
         )
     }
 
-    /// A lost read answer used to come back as a SUCCESSFUL read whose text
-    /// was the transport string, because the envelope parse fell back to raw
-    /// text. Transport failure is checked first, on the tool and the shell's
-    /// envelope path alike; a delivered non-envelope answer still shows as
-    /// text.
     #[tokio::test]
     async fn a_lost_read_answer_is_an_error_never_a_successful_read() {
         use crate::output::CallbackFailureKind::Timeout;
@@ -1531,8 +1334,6 @@ mod tests {
         );
     }
 
-    /// A write whose answer was lost forbids its own repeat and names the
-    /// reads that settle it, drawn from the targets it sent.
     #[tokio::test]
     async fn a_lost_write_answer_names_its_recovery_reads() {
         use crate::output::CallbackFailureKind::Reset;
@@ -1595,9 +1396,6 @@ mod tests {
         .expect("run result")
     }
 
-    /// A lost `run` answer used to come back as a SUCCESSFUL tool result whose
-    /// text was the transport string. It is an error now, carrying the verdict
-    /// line that tells the agent what its batch may have done.
     #[tokio::test]
     async fn a_run_transport_failure_is_an_error_with_its_verdict() {
         use crate::output::CallbackFailureKind::*;

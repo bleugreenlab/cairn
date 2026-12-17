@@ -1,5 +1,3 @@
-//! Decline discovery before a stdio connection enters rmcp's inline lifecycle.
-//! HTTP discovery is already request-scoped; its rejection stays in the handler.
 use rmcp::{
     model::{
         ClientJsonRpcMessage, ClientRequest, DiscoverRequestMethod, ErrorData, ServerJsonRpcMessage,
@@ -8,9 +6,6 @@ use rmcp::{
     RoleServer,
 };
 
-/// Keep discovery probes outside rmcp's connection lifecycle. In rmcp 3,
-/// first-request discovery permanently requires inline metadata, even when the
-/// handler rejects it and the client subsequently initializes on the same pipe.
 pub fn classic_stdio_transport<T, E, A>(transport: T) -> impl Transport<RoleServer, Error = E>
 where
     T: IntoTransport<RoleServer, E, A>,
