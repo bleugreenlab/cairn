@@ -12148,6 +12148,9 @@ pub struct LearnedResourceEstimate {
 /// different `publishIsolation`, so a publication leg waiting for a settling
 /// publisher wakes on it. Nothing is sent or read that was not before; an
 /// older executor's attach and advertisements move the same count.
+///
+/// cairn/9704 does not move the number. The runner's placement-rejection
+/// logging is its own; no frame, field or placement verdict changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 /// The version `build.rs` derived from the paragraphs above

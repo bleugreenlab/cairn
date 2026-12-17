@@ -11191,6 +11191,150 @@ fn a_placement_rejection_line_names_its_attempt_and_summarizes_repeats() {
     );
 }
 
+#[test]
+fn an_unplaced_retry_under_the_same_request_id_stays_suppressed() {
+    let pool = Fleet::default();
+    let request_id = "residency-acquire:service:channel-imessage".to_string();
+    let mut request = targeted_request("linux");
+    request.request_id = request_id.clone();
+    let rejection = |id: &str, reason| PlacementRejection {
+        unreadable_memory: Vec::new(),
+        drain_blockers: Vec::new(),
+        prediction: None,
+        executor_name: id.into(),
+        executor_id: id.into(),
+        reason,
+    };
+    let decision = selection::placement_decision(
+        &request,
+        NOW,
+        None,
+        None,
+        PlacementOutcome::Waiting {
+            diagnostic: "waiting".into(),
+        },
+        vec![
+            rejection("mac-id", PlacementRejectionReason::Drained),
+            rejection(
+                "linux-id",
+                PlacementRejectionReason::SelectorMismatch {
+                    requested: "os=macos".into(),
+                },
+            ),
+        ],
+    );
+    pool.record_placement_decision(decision);
+    // WHY: the reporter stamps with its own clock while recording, so `now`
+    // must not be earlier than that stamp.
+    let now = std::time::Instant::now();
+    let guard = |granted_to: Option<&str>| EntryDropGuard {
+        pool: pool.clone(),
+        request_id: request_id.clone(),
+        attempt_id: request.attempt_id.clone(),
+        entry_id: "e".into(),
+        granted_to: granted_to.map(Into::into),
+        cause: None,
+        armed: false,
+    };
+    let key = || (request_id.clone(), "mac-id".to_string());
+    let note = |at, signature: &str| {
+        pool.placement_rejection_log
+            .lock()
+            .unwrap()
+            .note(at, key(), signature)
+            .map(|due| due.line("x"))
+    };
+
+    drop(guard(None));
+    assert_eq!(note(now + Duration::from_secs(2), "drained"), None);
+    assert_eq!(
+        note(now + PLACEMENT_REJECTION_REPORT_INTERVAL, "drained").as_deref(),
+        Some("x (1 identical attempts suppressed)")
+    );
+    assert_eq!(
+        note(
+            now + PLACEMENT_REJECTION_REPORT_INTERVAL + Duration::from_secs(1),
+            "connectionStale"
+        )
+        .as_deref(),
+        Some("x")
+    );
+
+    // WHY: one second after the last note this signature would be suppressed
+    // had the key survived, so it reports only if the placed drop forgot it.
+    drop(guard(Some("mac-id")));
+    assert_eq!(
+        note(
+            now + PLACEMENT_REJECTION_REPORT_INTERVAL + Duration::from_secs(2),
+            "connectionStale"
+        )
+        .as_deref(),
+        Some("x")
+    );
+}
+
+#[test]
+fn structural_filters_log_at_debug_and_operational_blocks_at_warn() {
+    use cairn_common::executor_protocol::{MachineMeasurement, MachineRole, PlacementWorkClass};
+    use cairn_common::wire_vocabulary::MeasurementGap;
+
+    let row = |reason| PlacementRejection {
+        unreadable_memory: Vec::new(),
+        drain_blockers: Vec::new(),
+        prediction: None,
+        executor_name: "m".into(),
+        executor_id: "m".into(),
+        reason,
+    };
+    let level = |reason| selection::placement_rejection_log_level(&row(reason));
+    for structural in [
+        PlacementRejectionReason::SelectorMismatch {
+            requested: "os=macos".into(),
+        },
+        PlacementRejectionReason::PinMismatch {
+            pinned_executor_id: "other".into(),
+        },
+        PlacementRejectionReason::RoleExcluded {
+            role: MachineRole::BuildsOnly,
+            work_class: PlacementWorkClass::ReviewChecks,
+            publication_leg: false,
+        },
+        PlacementRejectionReason::UntrustedVerdictPlatform {
+            os: "windows".into(),
+            trusted: vec!["linux".into()],
+        },
+        PlacementRejectionReason::NotColocated,
+        PlacementRejectionReason::AvoidedInfrastructure,
+    ] {
+        assert_eq!(
+            level(structural.clone()),
+            log::Level::Debug,
+            "{structural:?}"
+        );
+    }
+    for operational in [
+        PlacementRejectionReason::Drained,
+        PlacementRejectionReason::ConnectionStale {
+            silence_ms: 120_000,
+            stale_after_ms: 30_000,
+        },
+        PlacementRejectionReason::TelemetryGap {
+            measurement: MachineMeasurement::Memory,
+            gap: MeasurementGap::NotSampled,
+        },
+        PlacementRejectionReason::InsufficientMemory {
+            required_bytes: 8 * GIB,
+            available_bytes: GIB,
+        },
+    ] {
+        assert_eq!(
+            level(operational.clone()),
+            log::Level::Warn,
+            "{operational:?}"
+        );
+    }
+}
+
 /// A machine's last decline replaces what the runner reads of it now, a
 /// structural reason is kept, and a decliner the rows no longer name is
 /// still accounted for.

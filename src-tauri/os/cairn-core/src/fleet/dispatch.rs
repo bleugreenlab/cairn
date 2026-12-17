@@ -475,13 +475,17 @@ impl EntryDropGuard {
 
 impl Drop for EntryDropGuard {
     fn drop(&mut self) {
-        // Whatever ended this entry, its rejections are no longer news.
-        let request_id = &self.request_id;
-        self.pool
-            .placement_rejection_log
-            .lock()
-            .unwrap()
-            .forget(|(rejected, _)| rejected == request_id);
+        // WHY: a residency acquisition retries unplaced under one deterministic
+        // request id, so forgetting on every drop restates every rejection on
+        // every retry; the reporter prunes idle keys itself.
+        if self.granted_to.is_some() {
+            let request_id = &self.request_id;
+            self.pool
+                .placement_rejection_log
+                .lock()
+                .unwrap()
+                .forget(|(rejected, _)| rejected == request_id);
+        }
         if !self.armed {
             return;
         }

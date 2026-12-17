@@ -3239,6 +3239,14 @@ pub(super) fn placement_rejection_log_level(rejection: &PlacementRejection) -> l
         | PlacementRejectionReason::ProvisioningTurn { .. }
         | PlacementRejectionReason::CadenceTurn { .. }
         | PlacementRejectionReason::WaitingForRoom { .. } => log::Level::Debug,
+        // WHY: a structural filter says why a machine was never a candidate,
+        // not that anything is wrong with it.
+        PlacementRejectionReason::SelectorMismatch { .. }
+        | PlacementRejectionReason::PinMismatch { .. }
+        | PlacementRejectionReason::RoleExcluded { .. }
+        | PlacementRejectionReason::UntrustedVerdictPlatform { .. }
+        | PlacementRejectionReason::NotColocated
+        | PlacementRejectionReason::AvoidedInfrastructure => log::Level::Debug,
         // A standing fact about the machine and the project, restated on every
         // placement for as long as it holds; the refusal itself was logged
         // at WARN when it was recorded, and the placement record keeps it.
