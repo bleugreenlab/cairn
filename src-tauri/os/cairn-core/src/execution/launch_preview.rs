@@ -16,6 +16,7 @@ use std::collections::HashMap;
 
 use cairn_config::allotment::{model_ref, parse_model_ref, AllotmentEntry};
 use cairn_db::turso::params;
+use cairn_models::interface::{ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
 
 use crate::execution::model_selection::{
@@ -273,25 +274,33 @@ pub(crate) fn session_admitter<'a>(
     }
 }
 
-/// Every model a session could launch with in `project_id`: the ladder's band
-/// members, then the served models no band holds, each once, kept only where
-/// the session door admits it. What a launch composer offers to pin.
+/// Models the composer can pin: band members, then unplaced models, each once.
+/// Both catalog pin resolution and provider session admission must accept them.
 pub fn session_offers(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<Vec<ModelSelection>, String> {
     let ladder = orch.models_ladder(Some(project_id))?;
-    Ok(ladder_session_offers(
+    ladder_session_offers(
+        orch,
+        project_id,
         &ladder,
         &session_admitter(orch, project_id),
-    ))
+    )
 }
 
-/// [`session_offers`] over a ladder already read, with its admitter.
+/// Apply both checks to an already loaded ladder, reusing the provider session admitter.
 pub(crate) fn ladder_session_offers(
+    orch: &Orchestrator,
+    project_id: &str,
     ladder: &LadderView,
-    admit: &impl Fn(&ModelSelection) -> Result<(), String>,
-) -> Vec<ModelSelection> {
+    serves_session: &impl Fn(&ModelSelection) -> Result<(), String>,
+) -> Result<Vec<ModelSelection>, String> {
+    let catalog = orch
+        .catalog(&ModelScope {
+            project_id: Some(project_id.to_string()),
+        })
+        .map_err(|error| format!("the model catalog is unavailable: {error}"))?;
     let models = ladder
         .bands
         .iter()
@@ -303,19 +312,27 @@ pub(crate) fn ladder_session_offers(
                 .iter()
                 .map(|unplaced| unplaced.model.as_str()),
         );
-    admitted_offers(models, admit)
+    Ok(admitted_offers(models, &|selection| {
+        catalog
+            .pinned_offer(OfferQuery {
+                requested: Some(selection.model.as_str()),
+                provider: Some(selection.backend.as_str()),
+                ..OfferQuery::new(VerbKind::Session)
+            })
+            .is_ok()
+            && serves_session(selection).is_ok()
+    }))
 }
 
-/// `models` parsed, de-duplicated in order, and narrowed to what `admit` lets
-/// hold a session.
+/// Parse and de-duplicate references in order, keeping only those that pass `admit`.
 fn admitted_offers<'a>(
     models: impl Iterator<Item = &'a str>,
-    admit: &impl Fn(&ModelSelection) -> Result<(), String>,
+    admit: &impl Fn(&ModelSelection) -> bool,
 ) -> Vec<ModelSelection> {
     let mut offered: Vec<ModelSelection> = Vec::new();
     for raw in models {
         if let Ok(selection) = parse_model_ref(raw) {
-            if !offered.contains(&selection) && admit(&selection).is_ok() {
+            if !offered.contains(&selection) && admit(&selection) {
                 offered.push(selection);
             }
         }
@@ -499,10 +516,7 @@ mod tests {
                 "not a model ref",
             ]
             .into_iter(),
-            &|selection: &ModelSelection| match selection.backend.as_str() {
-                "codex" => Err("not signed in".to_string()),
-                _ => Ok(()),
-            },
+            &|selection: &ModelSelection| selection.backend != "codex",
         );
         assert_eq!(
             offered,

@@ -1253,7 +1253,12 @@ pub async fn resolve_recipe_launch(
 
     let serves_session = crate::execution::launch_preview::session_admitter(orch, project_id);
     let ladder = orch.models_ladder(Some(project_id))?;
-    let offered = crate::execution::launch_preview::ladder_session_offers(&ladder, &serves_session);
+    let offered = crate::execution::launch_preview::ladder_session_offers(
+        orch,
+        project_id,
+        &ladder,
+        &serves_session,
+    )?;
     let nodes = resolve_launch_nodes(
         &recipe_snapshot,
         &overrides,
