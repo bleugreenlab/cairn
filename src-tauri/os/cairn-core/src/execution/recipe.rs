@@ -68,7 +68,7 @@ use crate::models::{
 };
 use crate::orchestrator::Orchestrator;
 use crate::storage::LocalDb;
-use cairn_config::allotment::{model_ref, parse_model_ref, AllotmentEntry};
+use cairn_config::allotment::{model_ref, AllotmentEntry};
 use cairn_db::turso::params;
 use serde::Serialize;
 use std::collections::HashMap;
@@ -1253,25 +1253,7 @@ pub async fn resolve_recipe_launch(
 
     let serves_session = crate::execution::launch_preview::session_admitter(orch, project_id);
     let ladder = orch.models_ladder(Some(project_id))?;
-    let mut offered: Vec<ModelSelection> = Vec::new();
-    for raw in ladder
-        .bands
-        .iter()
-        .flat_map(|band| &band.members)
-        .map(|member| member.model.as_str())
-        .chain(
-            ladder
-                .unplaced
-                .iter()
-                .map(|unplaced| unplaced.model.as_str()),
-        )
-    {
-        if let Ok(selection) = parse_model_ref(raw) {
-            if !offered.contains(&selection) && serves_session(&selection).is_ok() {
-                offered.push(selection);
-            }
-        }
-    }
+    let offered = crate::execution::launch_preview::ladder_session_offers(&ladder, &serves_session);
     let nodes = resolve_launch_nodes(
         &recipe_snapshot,
         &overrides,
@@ -2080,6 +2062,7 @@ fn load_all_skills(roots: &LibraryRoots) -> std::collections::HashMap<String, Sk
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_config::allotment::parse_model_ref;
 
     /// A former name is carried only when no file answers it; a definition of
     /// that name stands, so a disabled one is refused by selection rather than

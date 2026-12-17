@@ -14,7 +14,7 @@
 
 use std::collections::HashMap;
 
-use cairn_config::allotment::{model_ref, AllotmentEntry};
+use cairn_config::allotment::{model_ref, parse_model_ref, AllotmentEntry};
 use cairn_db::turso::params;
 use cairn_models::types::catalog::VerbKind;
 
@@ -22,6 +22,7 @@ use crate::execution::model_selection::{
     effective_allotment, ResolvedConstraints, SelectionRecord,
 };
 use crate::models::{ExecutionSnapshot, ModelSelection, RecipeNodeType, RecipeSnapshot};
+use crate::orchestrator::model_selection::LadderView;
 use crate::orchestrator::Orchestrator;
 use crate::storage::{LocalDb, RowExt};
 
@@ -272,6 +273,56 @@ pub(crate) fn session_admitter<'a>(
     }
 }
 
+/// Every model a session could launch with in `project_id`: the ladder's band
+/// members, then the served models no band holds, each once, kept only where
+/// the session door admits it. What a launch composer offers to pin.
+pub fn session_offers(
+    orch: &Orchestrator,
+    project_id: &str,
+) -> Result<Vec<ModelSelection>, String> {
+    let ladder = orch.models_ladder(Some(project_id))?;
+    Ok(ladder_session_offers(
+        &ladder,
+        &session_admitter(orch, project_id),
+    ))
+}
+
+/// [`session_offers`] over a ladder already read, with its admitter.
+pub(crate) fn ladder_session_offers(
+    ladder: &LadderView,
+    admit: &impl Fn(&ModelSelection) -> Result<(), String>,
+) -> Vec<ModelSelection> {
+    let models = ladder
+        .bands
+        .iter()
+        .flat_map(|band| &band.members)
+        .map(|member| member.model.as_str())
+        .chain(
+            ladder
+                .unplaced
+                .iter()
+                .map(|unplaced| unplaced.model.as_str()),
+        );
+    admitted_offers(models, admit)
+}
+
+/// `models` parsed, de-duplicated in order, and narrowed to what `admit` lets
+/// hold a session.
+fn admitted_offers<'a>(
+    models: impl Iterator<Item = &'a str>,
+    admit: &impl Fn(&ModelSelection) -> Result<(), String>,
+) -> Vec<ModelSelection> {
+    let mut offered: Vec<ModelSelection> = Vec::new();
+    for raw in models {
+        if let Ok(selection) = parse_model_ref(raw) {
+            if !offered.contains(&selection) && admit(&selection).is_ok() {
+                offered.push(selection);
+            }
+        }
+    }
+    offered
+}
+
 /// One node's live job, as the launch reads it.
 struct NodeJob {
     model: Option<String>,
@@ -424,4 +475,41 @@ fn preview_with_jobs(
         },
         serves_session,
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selection(backend: &str, model: &str) -> ModelSelection {
+        ModelSelection {
+            backend: backend.to_string(),
+            model: model.into(),
+        }
+    }
+
+    #[test]
+    fn offers_drop_what_the_door_refuses_and_repeat_nothing() {
+        let offered = admitted_offers(
+            [
+                "claude/sonnet",
+                "codex/gpt-5",
+                "claude/sonnet",
+                "ollama/gemma4:e4b",
+                "not a model ref",
+            ]
+            .into_iter(),
+            &|selection: &ModelSelection| match selection.backend.as_str() {
+                "codex" => Err("not signed in".to_string()),
+                _ => Ok(()),
+            },
+        );
+        assert_eq!(
+            offered,
+            vec![
+                selection("claude", "sonnet"),
+                selection("ollama", "gemma4:e4b")
+            ]
+        );
+    }
 }
