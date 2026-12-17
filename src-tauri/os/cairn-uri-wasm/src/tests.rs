@@ -2,8 +2,6 @@ use super::*;
 use cairn_uri::samples::every_resource_variant;
 use cairn_uri::{delegate_thread_descendant, parse_uri};
 
-/// The JSON tag is the kind's slug, so the frontend keys on the same
-/// names `cairn://help?kind=` and the contract table use.
 #[test]
 fn every_sample_is_tagged_with_its_kind_slug() {
     for sample in every_resource_variant() {
@@ -78,13 +76,6 @@ fn a_refused_thread_path_resolves_to_nothing() {
     }
 }
 
-/// What every export, and the thread resolver's refusal, returned for a corpus
-/// of thread addresses before thread-scoped addresses carried a typed
-/// `ThreadHome`. Captured from the base the change was made on, so a refactor
-/// of how a home is carried is held to the bytes it replaced: the bare
-/// session-artifact fallback, the refused and retired suffixes, task nesting,
-/// attachment scopes, the reserved node coordinate, relative resolution and
-/// the thread builders.
 const THREAD_GOLDEN: &str = include_str!("thread_home_golden.json");
 
 const NAMED: &str = r#"{"nodeLabel":"Builder","taskLabel":"Review"}"#;
@@ -93,11 +84,6 @@ fn thread_golden() -> serde_json::Value {
     serde_json::from_str(THREAD_GOLDEN).expect("the golden fixture is JSON")
 }
 
-/// A resource or surface JSON in the wire shape it had before a home carried
-/// a child: a top-level home `{"name": n, "child": null}` was the string `n`,
-/// under the key `name` (`thread` on a thread queue). Applied to output, it
-/// holds every top-level address to the bytes the golden fixture recorded,
-/// with the one deliberate wire change factored out.
 fn as_pre_child_wire(json: Option<String>) -> serde_json::Value {
     fn fold(value: serde_json::Value) -> serde_json::Value {
         match value {
@@ -137,9 +123,6 @@ fn as_pre_child_wire(json: Option<String>) -> serde_json::Value {
 
 const CHILD_GRAMMAR_CHANGED: &[&str] = &[
     "cairn://p/cairn/design-review/plan",
-    // A session's questions became the thread's own kind, so they parse as
-    // `thread-questions`/`thread-question`; label, surface and canonical
-    // form are unchanged.
     "cairn://p/cairn/design-review/questions",
     "cairn://p/cairn/design-review/questions/q-1",
     "cairn://p/cairn/design-review/unknown/deeper/path",
@@ -183,8 +166,6 @@ fn thread_addresses_read_exactly_as_they_did_before_the_typed_home() {
         .chain(golden["childEntries"].as_array().expect("child entries"))
     {
         let uri = expected["uri"].as_str().expect("uri");
-        // The fixture holds the JSON exports as strings; compare them as
-        // values, which the wire fold above re-serializes.
         let mut expected = expected.clone();
         for key in ["parse", "surface"] {
             expected[key] = expected[key]
@@ -197,10 +178,6 @@ fn thread_addresses_read_exactly_as_they_did_before_the_typed_home() {
             changed.push(uri.to_string());
         }
     }
-    // The child-thread grammar (tenet 1510) changed these on purpose: a bare
-    // segment under a thread is a child, not a session artifact, and beneath
-    // a child an unknown segment is refused. `child_addresses_never_show_the_session_coordinate`
-    // pins what they mean now.
     assert_eq!(changed, CHILD_GRAMMAR_CHANGED);
     for expected in golden["relative"].as_array().expect("relative") {
         let base = expected["base"].as_str().expect("base");
@@ -233,7 +210,6 @@ fn thread_addresses_read_exactly_as_they_did_before_the_typed_home() {
     assert_eq!(built, golden["builders"]);
 }
 
-/// Every thread home a resource, its node coordinate, or its surface carries.
 fn homes_in(resource: &CairnResource) -> Vec<cairn_uri::ThreadHome> {
     use cairn_uri::{AttachmentRef, AttachmentScopeRef, NodeAddress, Surface};
     let mut homes = Vec::new();
@@ -276,7 +252,6 @@ fn homes_in(resource: &CairnResource) -> Vec<cairn_uri::ThreadHome> {
         } => homes.push(home.clone()),
         _ => {}
     }
-    // Every node-family variant serializes its coordinate under these keys.
     let json = serde_json::to_value(resource).unwrap();
     if let (Some(number), Some(exec_seq), Some(node_id)) = (
         json["number"].as_i64(),
@@ -298,8 +273,6 @@ fn homes_in(resource: &CairnResource) -> Vec<cairn_uri::ThreadHome> {
     homes
 }
 
-/// A top-level address never produces a child home: only an address that
-/// names a child does.
 #[test]
 fn every_top_level_address_produces_a_top_level_home() {
     let mut resources: Vec<CairnResource> = every_resource_variant()
@@ -323,9 +296,6 @@ fn every_top_level_address_produces_a_top_level_home() {
     }
 }
 
-/// What every export answers for a child thread's addresses: the child's home,
-/// its own label and route, and never the `(0, 0)` session coordinate, which
-/// only `ThreadHome` reads and writes (uri-parity's ruling on cairn/8650).
 #[test]
 fn child_addresses_never_show_the_session_coordinate() {
     let child = cairn_uri::ThreadHome::nested("design-review", "child-x");
@@ -348,7 +318,6 @@ fn child_addresses_never_show_the_session_coordinate() {
         .into_iter()
         .flatten()
         {
-            // The coordinate rides in `node_id`; no other output may hold it.
             let without_node_id = output.replace("\"node_id\":\"design-review:child-x\"", "");
             assert!(
                 !without_node_id.contains("design-review:child-x"),
@@ -423,8 +392,6 @@ fn child_addresses_never_show_the_session_coordinate() {
     assert_eq!(thread_home("cairn://p/cairn/42/1/builder/chat"), None);
 }
 
-/// `threadUri` builds the address `threadHome` reads, for a top-level home
-/// and a child's, and refuses a home no thread could have.
 #[test]
 fn thread_uri_is_the_inverse_of_thread_home() {
     for home in [

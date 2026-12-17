@@ -1,13 +1,3 @@
-//! Prints the JSON Schema of every type the module's exports carry, which
-//! `bun run build:uri-wasm` renders as the frontend's TypeScript types
-//! (`scripts/lib/json-schema-ts.ts`), so those types come from the Rust ones
-//! rather than from a TypeScript mirror of them.
-//!
-//! `CairnResource` and `Surface` are what `parse` and `surface` serialize, so
-//! their schemas take the serialize contract: every field, `None` included,
-//! is present. `LabelContext` is what `label` deserializes, so its fields are
-//! optional.
-
 use cairn_uri::{CairnResource, LabelContext, Surface};
 use schemars::generate::SchemaSettings;
 
