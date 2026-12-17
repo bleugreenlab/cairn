@@ -39,8 +39,8 @@ use crate::resource_support::sql_policy::validate_read_only_sql;
 use crate::resource_support::sql_rows::coerce_for_column;
 use crate::resource_support::sql_rows::load_shape;
 use crate::resource_support::sql_rows::pk_segment;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
-use cairn_core_base::threads::db_schema::quote_identifier;
+use crate::resource_support::sql_schema::quote_identifier;
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// Ranked keys one `hits()` call contributes at most to a model-facing read;
 /// a read from code joins every match, so its aggregates count them all.
@@ -853,8 +853,8 @@ async fn execute(
     sql: String,
     offset: usize,
     limit: Option<usize>,
-    read: cairn_core_base::storage::AdHocRead,
-) -> DbResult<cairn_core_base::storage::AdHoc<Page>> {
+    read: crate::storage::AdHocRead,
+) -> DbResult<crate::storage::AdHoc<Page>> {
     db.read_ad_hoc(read, move |conn| {
         let sql = sql.clone();
         Box::pin(async move {
@@ -938,7 +938,7 @@ async fn thread_rows_json(keys: &BTreeSet<String>) -> HashMap<String, String> {
     }
     let mut out = HashMap::new();
     for ((thread_id, table), members) in groups {
-        let Ok(Some(db)) = cairn_core_base::threads::store::open_existing(thread_id).await else {
+        let Ok(Some(db)) = crate::threads::db_store::open_existing(thread_id).await else {
             continue;
         };
         let Ok(Some(shape)) = load_shape(&db, table).await else {
@@ -1055,7 +1055,7 @@ struct SnippetQuery<'a> {
 /// naming a key outside the caller's scope or grant becomes NULL.
 async fn hydrate(
     orch: &Orchestrator,
-    index: &cairn_core_base::storage::SearchIndex,
+    index: &crate::storage::SearchIndex,
     metadata: &LocalDb,
     scope: &Scope,
     grant: &SearchGrant,
@@ -1240,7 +1240,7 @@ type RankedHits = (Vec<(String, f64)>, Option<String>);
 /// ranked ahead of an eligible match: a refused key would otherwise surface
 /// in joins and aggregates though no view row carries it.
 fn ranked_hits(
-    index: &cairn_core_base::storage::SearchIndex,
+    index: &crate::storage::SearchIndex,
     query: &str,
     filters: &crate::models::SearchFilters,
     project_ids: &[String],
@@ -1381,7 +1381,7 @@ async fn run_statement(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::storage::{SearchDocumentMeta, SearchIndex};
+    use crate::storage::{SearchDocumentMeta, SearchIndex};
 
     /// Files of projects `p` and `q`, one of `p`'s under a deny entry, and a
     /// skill in `p`'s scope and in the workspace's, as index metadata.
@@ -1725,8 +1725,7 @@ mod tests {
         assert_eq!(rows(view(&run_less)).await, ["skill::y"]);
 
         // The refusal step hydration runs on its eligible keys.
-        let outbox =
-            cairn_core_base::storage::migrated_test_db("search-sql-refused-files.db").await;
+        let outbox = crate::storage::migrated_test_db("search-sql-refused-files.db").await;
         let config = tempfile::tempdir().unwrap();
         let deny = vec![checkout.path().join("private")];
         std::fs::create_dir_all(&deny[0]).unwrap();
@@ -1949,7 +1948,7 @@ mod tests {
         // Hydration trusts no placeholder's shape: a key a statement forged
         // with char(57344) is filled only when the scope and grant admit it.
         let dir = tempfile::tempdir().unwrap();
-        let index = cairn_core_base::storage::SearchIndex::open_or_create(dir.path()).unwrap();
+        let index = crate::storage::SearchIndex::open_or_create(dir.path()).unwrap();
         let metadata = index.metadata_db().await.unwrap();
         metadata
             .execute_script(
@@ -1987,7 +1986,7 @@ mod tests {
 
         // A page past an offset holds only its own rows, and an offset past
         // the walk's bound is refused rather than added to.
-        let read = || cairn_core_base::storage::AdHocRead {
+        let read = || crate::storage::AdHocRead {
             bound: SEARCH_SQL_READ_BOUND,
             on_behalf_of: None,
         };

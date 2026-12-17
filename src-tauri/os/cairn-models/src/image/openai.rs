@@ -1,6 +1,12 @@
+//! The OpenAI Images route: OpenAI itself, or any OpenAI-compatible image
+//! server a host or operator points at.
+
 use crate::image_wire::ImagesEndpoint;
 use crate::interface::image::ImageRoute;
 
+/// The route to an Images API at `base_url` (the API root, such as
+/// `https://api.openai.com/v1`), authenticated with `api_key` when one is
+/// given, plus the operator's own `headers`.
 pub fn route_for(
     provider_name: &str,
     backend_key: &str,

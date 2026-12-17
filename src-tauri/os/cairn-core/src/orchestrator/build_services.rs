@@ -27,8 +27,8 @@ use crate::config::build_services::{
     LaunchFingerprint, ReadyProbe, Templates,
 };
 use crate::config::settings;
-use cairn_core_base::services::sandbox::{self, SandboxPolicy};
-use cairn_core_base::services::{ChildProcess, ProcessSpawner, SpawnConfig};
+use crate::services::sandbox::{self, SandboxPolicy};
+use crate::services::{ChildProcess, ProcessSpawner, SpawnConfig};
 
 use super::Orchestrator;
 
@@ -4097,11 +4097,9 @@ impl Orchestrator {
 pub(crate) mod tests {
     use super::*;
     use crate::config::build_services::{canonical_path, target_grant_glob};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::{
-        MockChildProcess, MockProcessSpawner, TestServicesBuilder,
-    };
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::db::DbState;
+    use crate::services::testing::{MockChildProcess, MockProcessSpawner, TestServicesBuilder};
+    use crate::storage::{LocalDb, SearchIndex};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 

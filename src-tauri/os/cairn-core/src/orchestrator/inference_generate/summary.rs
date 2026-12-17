@@ -29,7 +29,7 @@ use serde::{Deserialize, Serialize};
 
 use super::{GenerationRow, PoolFacts};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// The longest one-line reason a draft carries.
 pub const RATIONALE_MAX: usize = 300;
@@ -340,12 +340,12 @@ pub fn render(summary: &DraftSummary) -> String {
 /// Record the agent's reason for `generation`'s draft `revision`, inside the
 /// transaction that writes the draft.
 pub(crate) async fn record_rationale_in(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     generation: &str,
     revision: i64,
     rationale: Option<&str>,
     at: i64,
-) -> cairn_core_base::storage::DbResult<()> {
+) -> crate::storage::DbResult<()> {
     conn.execute(
         "INSERT INTO inference_draft_summaries (generation_id, revision, rationale, created_at)
          VALUES (?1, ?2, ?3, ?4)
@@ -460,10 +460,10 @@ mod tests {
 
     use super::super::{insert_generation, MachineFacts, RUNNING};
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::inference::{load_inventory, write_inventory, Authoring};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
 
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
 
@@ -585,9 +585,7 @@ requirements:
     async fn a_revisions_summary_is_snapshotted_once_and_later_changes_do_not_rewrite_it() {
         let root = tempfile::tempdir().unwrap().keep();
         let state = Arc::new(DbState::new(
-            Arc::new(
-                cairn_core_base::storage::migrated_test_db("inference-summary-snapshot").await,
-            ),
+            Arc::new(crate::storage::migrated_test_db("inference-summary-snapshot").await),
             Arc::new(SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
         let orch = Orchestrator::builder(

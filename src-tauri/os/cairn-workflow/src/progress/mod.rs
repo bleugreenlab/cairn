@@ -1,17 +1,45 @@
+//! CAIRN-2499: durable phase/log progress timeline for a workflow node.
+//!
+//! A workflow node's script drives ephemeral `agent()` calls and, between them,
+//! signals its progress with the harness `phase(name)` / `log(msg)` verbs. Those
+//! verbs append typed entries to the `workflow_progress` table keyed by the
+//! workflow node's `job_id` with a monotonic per-job `seq`. The workflow
+//! monitoring panel reads them back as an ordered phase spine (the `phase`
+//! entries) plus a log stream (the `log` entries).
+//!
+//! Progress is durable typed execution state, not transcript events: keeping it
+//! out of the `events` stream keeps chat reconstruction and the analytics
+//! token/tool extraction (which both scan `events`) clean. `workflow_progress`
+//! is a project-scoped SHARED table living alongside the jobs/runs it is joined
+//! against, so it resolves through the same DB routing (`for_project` on write,
+//! `owning_db_for_job` on read) and a team workflow's progress syncs to
+//! teammates rather than being stranded on the runner's private database.
+//!
+//! Every write is best-effort from the script's side (a failed progress write
+//! must never fail the workflow), so these functions surface errors to the
+//! dispatch layer, which swallows them for the caller.
+
 use cairn_db::turso::params;
 
 use crate::storage::{LocalDb, RowExt};
 
 pub mod monitor;
 
+/// One appended progress entry: a `phase` boundary (its `text` is the phase
+/// name) or a `log` line (its `text` is the message).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProgressEntry {
+    /// Monotonic per-job append order.
     pub seq: i64,
+    /// `"phase"` or `"log"` (guarded by the table CHECK constraint).
     pub kind: String,
+    /// The phase name (kind=`phase`) or the log message (kind=`log`).
     pub text: String,
     pub created_at: i64,
 }
 
+/// Append a progress entry for a workflow node's job, allocating the next
+/// monotonic `seq`. Returns the inserted row.
 pub async fn append_entry(
     db: &LocalDb,
     job_id: &str,
@@ -27,8 +55,9 @@ pub async fn append_entry(
         let kind = kind.clone();
         let text = text.clone();
         Box::pin(async move {
-            // WHY: MAX(seq) is read without a lock; UNIQUE(job_id, seq) turns a concurrent
-            // append for one job into an error rather than a duplicate.
+            // Allocate the next per-job seq. Workflow progress writes originate
+            // from one straight-line script, so there is no concurrent-writer
+            // race; the UNIQUE(job_id, seq) constraint is the backstop.
             let mut rows = conn
                 .query(
                     "SELECT COALESCE(MAX(seq), -1) FROM workflow_progress WHERE job_id = ?1",
@@ -66,6 +95,7 @@ pub async fn append_entry(
     .map_err(|error| error.to_string())
 }
 
+/// List a workflow node job's progress entries in append order (oldest first).
 pub async fn list_entries(db: &LocalDb, job_id: &str) -> Result<Vec<ProgressEntry>, String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -130,6 +160,7 @@ mod tests {
         let db = test_db().await;
         append_entry(&db, "job-1", "phase", "scope").await.unwrap();
         let other = append_entry(&db, "job-2", "phase", "scope").await.unwrap();
+        // A distinct job starts its own seq at 0.
         assert_eq!(other.seq, 0);
         assert_eq!(list_entries(&db, "job-1").await.unwrap().len(), 1);
         assert_eq!(list_entries(&db, "job-2").await.unwrap().len(), 1);

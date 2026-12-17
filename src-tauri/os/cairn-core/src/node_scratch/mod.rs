@@ -8,7 +8,7 @@
 //!   `node_scratches.head_commit` is what the scratch holds, advanced by
 //!   compare-and-swap, and `node_scratch_replicas` records which machines hold a
 //!   copy and how current it is.
-//! - [`cairn_core_base::node_scratch::store`] is the content: an isolated bare Git store per scratch on this
+//! - [`store`] is the content: an isolated bare Git store per scratch on this
 //!   runner, whose one ref is derived from the row.
 //! - [`merge`] folds a write-back into the head path by path.
 //! - [`plane`] serves the object channel's `scratch/*` routes every machine
@@ -19,11 +19,13 @@
 
 pub mod holders;
 pub mod lifecycle;
+pub mod merge;
 pub mod owner;
 pub mod placement;
 pub mod plane;
 pub mod put;
 pub mod report;
+pub mod store;
 
 #[cfg(test)]
 mod sync_tests;
@@ -33,7 +35,7 @@ pub use owner::{resolve_scratch, NodeScratch, ResolvedScratch};
 use cairn_common::executor_protocol::NodeScratchGrant;
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// The grant a run's job's work carries, resolved through the database the run
 /// routes to, or the runner's own when there is no run.
@@ -43,7 +45,7 @@ pub async fn grant_for_run(
     job_id: &str,
 ) -> Result<Option<NodeScratchGrant>, String> {
     let db = match run_id {
-        Some(run_id) => cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+        Some(run_id) => crate::execution::routing::routing_db_for_id(&orch.db, run_id)
             .await
             .map_err(|error| error.to_string())?,
         None => orch.db.local.clone(),

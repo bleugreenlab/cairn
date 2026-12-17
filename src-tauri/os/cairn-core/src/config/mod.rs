@@ -56,6 +56,7 @@ pub mod mcp_setup;
 pub mod mcp_tools;
 pub mod operator_save;
 pub mod pack;
+pub mod project_config_store;
 pub mod project_settings;
 pub mod project_source_context;
 pub mod recipes;
@@ -69,16 +70,16 @@ pub mod skills;
 pub mod snapshot_migrate;
 pub mod tree_readers;
 pub mod workflows;
+pub mod yaml_edit;
 pub use cairn_config::files::*;
 pub use cairn_config::library;
 pub use cairn_config::project_source;
 pub use cairn_config::served_api;
-pub use cairn_config::storage;
 
 use cairn_config::library::LibraryRoots;
 use std::path::{Path, PathBuf};
 
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use crate::storage::{DbError, LocalDb, RowExt};
 
 /// Get the base config directory (~/.cairn/ for prod, ~/.cairn-dev/ for dev).
 ///

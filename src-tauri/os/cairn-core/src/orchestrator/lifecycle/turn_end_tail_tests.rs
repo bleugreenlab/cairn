@@ -14,7 +14,7 @@ use super::watchdog_recovery::test_hooks::{self, Seam};
 use crate::fleet::runner_events::RunnerEventKind;
 use crate::orchestrator::lifecycle::transition_to_warm_state;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, RowExt};
+use crate::storage::{run_db_blocking, RowExt};
 
 const HOLD: Duration = Duration::from_secs(10);
 
@@ -677,7 +677,6 @@ async fn a_slow_tail_is_recorded_with_every_step() {
         "recompute",
         "missing_return",
         "missing_handoff",
-        "operator_command_nudge",
         "goal_reconcile",
         "idle_flush",
         "parent_resume",

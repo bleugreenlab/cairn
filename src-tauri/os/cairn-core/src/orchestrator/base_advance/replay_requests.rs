@@ -61,7 +61,7 @@ use crate::orchestrator::conflict_session::{
     self, AssessmentScope, ConflictSession, PendingReplayRequest, ReplayDecision, RestoreProof,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// One cumulative allowance for an owner-requested replay: proof, resolution
@@ -372,7 +372,7 @@ async fn replay_receipt(db: &LocalDb, request: &PendingReplayRequest) -> String 
                     Ok(result) => {
                         let pass = &result["pass"];
                         let failure = pass["failure_kind"].as_str();
-                        if failure == Some(cairn_core_base::jj::RECONCILE_TIMEOUT) {
+                        if failure == Some(crate::jj::RECONCILE_TIMEOUT) {
                             "timed out".to_string()
                         } else {
                             pass["outcome_kind"]
@@ -457,24 +457,19 @@ async fn replay_attempt(
     };
     // A team project's synced path names another machine's checkout; the
     // replay runs in this machine's clone or not at all.
-    project.repo_path = match cairn_core_base::projects::crud::resolve_local_repo_path_and_key(
-        &orch.db,
-        &project.id,
-    )
-    .await
-    {
-        Ok((Some(path), _)) => path,
-        Ok((None, _)) => {
-            return Err(refuse(
-                "Clone this team project's repository before requesting replay".to_string(),
-            )
-            .await)
-        }
-        Err(error) => return Err(refuse(error.to_string()).await),
-    };
-    let store =
-        cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    project.repo_path =
+        match crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &project.id).await {
+            Ok((Some(path), _)) => path,
+            Ok((None, _)) => {
+                return Err(refuse(
+                    "Clone this team project's repository before requesting replay".to_string(),
+                )
+                .await)
+            }
+            Err(error) => return Err(refuse(error.to_string()).await),
+        };
+    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&project.repo_path));
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let merge_mode = crate::orchestrator::catch_up::mode_for(db, &project.id, &store, branch)
         .await?
         .is_some();
@@ -819,7 +814,7 @@ async fn replay_attempt(
                         base_commit: base_commit.clone(),
                         record: Some(Verdict {
                             outcome: "failed",
-                            failure: Some(cairn_core_base::jj::RECONCILE_TIMEOUT),
+                            failure: Some(crate::jj::RECONCILE_TIMEOUT),
                             tip: Some(head.clone()),
                         }),
                     },
@@ -1398,7 +1393,7 @@ pub fn on_branch_hold_released_for_run(orch: &Orchestrator, run_id: &str) {
         return;
     };
     cairn_common::task::spawn_on(&runtime, async move {
-        let db = match cairn_core_base::routing::owning_db_for_run(&orch.db, &run_id).await {
+        let db = match crate::execution::routing::owning_db_for_run(&orch.db, &run_id).await {
             Ok(db) => db,
             Err(error) => {
                 log::warn!("hold release of run {run_id}: {error}");
@@ -1421,7 +1416,7 @@ pub fn on_branch_hold_released_for_run(orch: &Orchestrator, run_id: &str) {
 }
 
 async fn release_hold(orch: &Orchestrator, job_id: &str) {
-    let db = match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
+    let db = match crate::execution::routing::owning_db_for_job(&orch.db, job_id).await {
         Ok(db) => db,
         Err(error) => {
             log::warn!("hold release of job {job_id}: {error}");
@@ -1464,7 +1459,7 @@ async fn release_hold(orch: &Orchestrator, job_id: &str) {
             return;
         }
     }
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo));
+    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo));
     let (served, closed, held) =
         serve_in(orch, &db, Some((&store, &branch)), EXPLICIT_REPLAY_BUDGET).await;
     if served + closed + held > 0 {
@@ -1510,7 +1505,7 @@ fn refuse_sessionless_artifacts(
 async fn repoint_superseded_base(
     orch: &Orchestrator,
     db: &LocalDb,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     project_id: &str,
     ask: &ExplicitReplay<'_>,
@@ -1552,7 +1547,7 @@ async fn repoint_superseded_base(
         })?;
     let (resolved, recoveries) = {
         let _phase = guard.phase(format!("resolve replay destination branch={branch}"));
-        let jj = jj.with_operation_budget(cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET);
+        let jj = jj.with_operation_budget(crate::jj::BACKGROUND_RECONCILE_BUDGET);
         let resolved =
             crate::orchestrator::replay_base::resolve_base(&jj, store, branch, &candidates);
         (resolved, jj.take_recoveries())
@@ -1621,7 +1616,7 @@ enum PlanStop {
 async fn plan_take_committed_tip(
     db: &LocalDb,
     home: &Path,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     project_id: &str,
     ask: &ExplicitReplay<'_>,
@@ -1670,7 +1665,7 @@ async fn plan_take_committed_tip(
     #[cfg(test)]
     tests::after_budgeted_assessment(store, budget);
     let proof = proof.outcome.map_err(|error| {
-        if cairn_core_base::jj::is_jj_timeout_error(&error) {
+        if crate::jj::is_jj_timeout_error(&error) {
             PlanStop::Answer(format!(
                 "{}{}",
                 timed_out_step(branch, ASSESSMENT, &error),
@@ -1685,7 +1680,7 @@ async fn plan_take_committed_tip(
         }
     })?;
     if let RestoreProof::Unavailable(why) = &proof {
-        if cairn_core_base::jj::is_jj_timeout_error(why) {
+        if crate::jj::is_jj_timeout_error(why) {
             return Err(PlanStop::Answer(format!(
                 "{}{}",
                 timed_out_step(branch, ASSESSMENT, why),
@@ -1699,7 +1694,7 @@ async fn plan_take_committed_tip(
                 Some((assessment.tip.clone(), session.destination_commit.clone()));
             Some(assessment.tip.clone())
         }
-        _ => cairn_core_base::jj::bookmark_commit(jj, store, branch),
+        _ => crate::jj::bookmark_commit(jj, store, branch),
     }
     .ok_or_else(|| {
         PlanStop::Refused(format!(
@@ -1793,7 +1788,7 @@ async fn plan_take_committed_tip(
             exact,
             placed,
             plan: CarryPlan {
-                carry: cairn_core_base::jj::ResolutionCarry::from_tip(&tip, &paths),
+                carry: crate::jj::ResolutionCarry::from_tip(&tip, &paths),
                 refused: Vec::new(),
             },
         });
@@ -1840,7 +1835,7 @@ async fn plan_take_committed_tip(
     .await;
     budget.record_assessment(CARRY, carry_paths, &plan, plan.outcome.is_ok());
     let plan = plan.outcome.map_err(|error| {
-        if cairn_core_base::jj::is_jj_timeout_error(&error) {
+        if crate::jj::is_jj_timeout_error(&error) {
             PlanStop::Answer(format!(
                 "{}{}",
                 timed_out_step(branch, CARRY, &error),

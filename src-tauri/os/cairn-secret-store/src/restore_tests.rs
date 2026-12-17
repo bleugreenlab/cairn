@@ -1,3 +1,5 @@
+//! Escrow, backup and restore, end to end over temporary homes.
+
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -19,7 +21,9 @@ use crate::*;
 
 const BOUND: Duration = Duration::from_secs(10);
 const VALUE: &str = "lin_api_7Qp2xVb9Kd4mWz8Rt3Ny";
+/// A device id that appears only in the sealed issuer of escrow records.
 const ISSUER_DEVICE: &str = "dev_issuer_only_8f3k2q";
+/// The fixture's data key. Pinned: the fixture below was sealed under it.
 const FIXTURE_DEK: &[u8; 32] = b"cairn-secret-store-v1-fixture-!!";
 
 fn machine() -> PrincipalRef {
@@ -113,6 +117,7 @@ fn open(bytes: &[u8], text: &str) -> Result<VerifiedBackup, RestoreRefusal> {
     open_backup(bytes, &code(text))
 }
 
+/// A store with two secrets and a code; answers the code and a backup.
 fn source(home: &Path, custody: Arc<dyn KeyCustody>) -> (SealedFileStore, String, Vec<u8>) {
     let store = ready(home, custody);
     put(&store, "linear", VALUE);
@@ -133,6 +138,8 @@ fn replacing() -> RestoreOptions {
     }
 }
 
+/// The issue's acceptance test: a store, a code and a backup on one machine
+/// become a working store on a fresh one whose holder minted its own key.
 #[test]
 fn a_backup_and_its_code_restore_onto_a_fresh_install() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -165,16 +172,22 @@ fn a_backup_and_its_code_restore_onto_a_fresh_install() {
         "provenance is kept"
     );
     assert!(restored.generation > old_meta.generation);
+    // Sealed under this machine's key, so the old key's escrow is dropped,
+    // which is what raises the "set up a recovery code" notice.
     assert!(!outcome.recovery_code_kept);
     assert!(fresh.escrow_status().unwrap().recovery_code.is_none());
+    // Witness groups moved past both sides, so catalog bindings refresh.
     assert!(fresh.group_generation("mcp/workspace/servers").unwrap() > 2);
 }
 
+/// An empty holder takes the backup's own key, so its escrow stays good and
+/// the same code opens the restored store's own file.
 #[test]
 fn an_empty_holder_takes_the_backups_key_and_keeps_its_escrow() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
     let (_, code, backup) = source(a.path(), Arc::new(MemoryCustody::new()));
     let custody = Arc::new(MemoryCustody::new());
+    // A lost key beside a store of another key with a secret in it.
     put(
         &ready(b.path(), custody.clone()),
         "other",
@@ -218,6 +231,8 @@ fn an_empty_holder_takes_the_backups_key_and_keeps_its_escrow() {
     open(&lost.snapshot_bytes().unwrap(), &code).unwrap();
 }
 
+/// A lost key restored for the very file on disk: the key is installed and
+/// the file kept byte for byte, generations and escrow included.
 #[test]
 fn a_lost_key_is_installed_for_the_local_file_unchanged() {
     let home = tempfile::tempdir().unwrap();
@@ -248,6 +263,9 @@ fn a_lost_key_is_installed_for_the_local_file_unchanged() {
     assert!(lost.escrow_status().unwrap().recovery_code.is_some());
 }
 
+/// Section 5a (a): an older backup on the same install lands above every
+/// generation the install has seen, so a grant at the newer generation does
+/// not match a restored value, and the next supply does not reuse it.
 #[test]
 fn an_older_backup_never_lands_on_a_granted_generation() {
     let home = tempfile::tempdir().unwrap();
@@ -281,6 +299,8 @@ fn an_older_backup_never_lands_on_a_granted_generation() {
     assert!(next.generation > granted);
 }
 
+/// Section 5a (b) and (c): a grant's generation, from the database, lifts a
+/// restored slot above it even where nothing in either file shows it.
 #[test]
 fn a_grant_generation_lifts_the_restored_slot_ready_or_key_lost() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -371,6 +391,9 @@ fn a_reissued_code_opens_only_backups_sealed_after_it() {
     );
 }
 
+/// Two issuances asked for against the same current code: the one that lands
+/// first wins, and the late one (a timed-out invoke the runner still ran) is
+/// refused, so the code on screen still opens the store.
 #[test]
 fn a_late_issuance_never_replaces_a_newer_code() {
     let home = tempfile::tempdir().unwrap();
@@ -403,6 +426,7 @@ fn a_late_issuance_never_replaces_a_newer_code() {
             .code_id,
         code_id(&b)
     );
+    // Expecting no code where one exists is refused the same way.
     assert!(store.issue_recovery_code(&issuer(), None).is_err());
 }
 
@@ -410,6 +434,7 @@ fn code_id(text: &str) -> String {
     recovery::parse(text).unwrap().code_id()
 }
 
+/// A copied backup names nobody: the issuer is sealed.
 #[test]
 fn a_backup_carries_no_issuer_in_the_clear() {
     let home = tempfile::tempdir().unwrap();
@@ -429,6 +454,8 @@ fn a_backup_carries_no_issuer_in_the_clear() {
     );
 }
 
+/// Each refusal names its reason and leaves the local store and its holder
+/// exactly as they were.
 #[test]
 fn every_refusal_changes_nothing_local() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -512,6 +539,8 @@ fn every_refusal_changes_nothing_local() {
     unchanged();
 }
 
+/// A stale backup by the local copy's epoch, refused until the operator says
+/// to restore it anyway.
 #[test]
 fn a_stale_backup_is_refused_until_allowed() {
     let home = tempfile::tempdir().unwrap();
@@ -547,6 +576,9 @@ fn a_stale_backup_is_refused_until_allowed() {
     assert_eq!(value_of(&store, "linear").as_deref(), Some(VALUE));
 }
 
+/// A lost key's file is read without authentication, so its counters can be
+/// anything. One at its maximum is refused, never wrapped below a grant, and
+/// nothing local changes.
 #[test]
 fn altered_local_counters_at_their_maximum_are_refused_not_wrapped() {
     let (a, b) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -565,6 +597,7 @@ fn altered_local_counters_at_their_maximum_are_refused_not_wrapped() {
         .to_string();
     const MAX: &str = "18446744073709551615";
     for altered in [
+        // The slot's generation (its record, not its group's).
         original.replacen(
             "generation: 1\n  state",
             &format!("generation: {MAX}\n  state"),
@@ -612,6 +645,9 @@ fn every_put_raises_a_high_water_mark_that_outlives_the_slot() {
     assert!(file.written_at.is_some());
 }
 
+/// A store written by a v1 build reads, and the next write emits v2 with the
+/// old values still opening. Pinned bytes: the v1 layout is what is on disk
+/// on every install that ran a v1 build.
 #[test]
 fn a_v1_store_reads_and_is_upgraded_on_the_next_write() {
     let home = tempfile::tempdir().unwrap();
@@ -640,8 +676,6 @@ fn a_v1_store_reads_and_is_upgraded_on_the_next_write() {
     );
 }
 
-// WHY: pinned bytes: the layout on disk on every install that ran a v1 build.
-// The ignored print_v1_fixture only records how they were made.
 const V1_FIXTURE: &str = r"# Cairn secret store. Sealed; do not edit. Requires a Cairn build that knows format cairn-secret-store v1.
 format: cairn-secret-store
 version: 1
@@ -675,6 +709,8 @@ slots:
 manifest: 1lHCIM+7cwm7FKdOluNzysHQZTzaQGT1dKbQx+wJScRbXY+vU7wltQ==
 ";
 
+/// Writes the v1 fixture's layout. Kept to document how it was made, not
+/// run: the pinned bytes are the point.
 #[test]
 #[ignore]
 fn print_v1_fixture() {

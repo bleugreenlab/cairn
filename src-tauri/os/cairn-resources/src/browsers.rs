@@ -1,3 +1,11 @@
+//! Browser resource rendering and scope resolution (Tauri-free).
+//!
+//! Unlike terminals, browser reads do NOT route through `read_resource`: the
+//! durable url/title/status in the `job_browsers` row (kept fresh by the
+//! app-side navigation handlers) is the read surface. No page content this
+//! slice. Scope resolution is shared by the read renderer and the write
+//! dispatch arms.
+
 use std::time::Duration;
 
 use cairn_common::query::QueryParam;
@@ -9,24 +17,43 @@ use cairn_uri::{
 use serde::Deserialize;
 use tokio::sync::broadcast::error::RecvError;
 
-use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::browser_network::{BrowserNetworkEntry, BrowserNetworkRecord, CapturedBody};
-use cairn_core_base::browsers::{
+use cairn_core::browser_network::{BrowserNetworkEntry, BrowserNetworkRecord, CapturedBody};
+use cairn_core::browsers::{
     capture_browser_png, ensure_open_browser, find_browser_by_scope_and_slug,
     find_most_recently_active_open_browser, get_browser, open_webview_for_read, BridgeFormat,
     BridgeRequest, BridgeResponse, BrowserCommand, BrowserScope, ConsoleEntry, InteractiveElement,
     JobBrowser, STATUS_OPEN,
 };
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::{DbError, DbResult, LocalDb, RowExt};
 
+/// Default budget for an extract/interaction bridge round-trip with the page.
+/// A `waitFor` action passes a larger budget that must exceed its own timeout.
 pub(crate) const BRIDGE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Budget for waiting for a still-loading page to become interactive before a
+/// content-script read. Distinct from — and larger than — [`BRIDGE_TIMEOUT`],
+/// which now measures only post-ready bridge responsiveness. A slow first
+/// compile (Vite dep-optimization, 5–15s) should read as "still loading" and be
+/// re-read, not be masked by an inflated bridge timeout.
 const READINESS_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a read waits for the host to ack an `OpenForRead` before proceeding.
+/// Best-effort: on timeout the read continues (degrading to the pre-fix sampling
+/// behavior, still protected by the readiness wait + post-failure retry), so a
+/// wedged main thread can never hang a read indefinitely.
 const OPEN_ACK_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// Budget for the reachability probe a read runs once a page has failed to
+/// become interactive within [`READINESS_TIMEOUT`]. A loopback connect answers
+/// in microseconds and a LAN one in milliseconds, so this only bounds a
+/// resolver or a silently-dropped SYN; reaching it reports reachability as
+/// unknown rather than delaying the read further.
 const REACHABILITY_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
+/// The time budgets of one readiness-gated read. A value rather than the consts
+/// directly so the soft/hard/unreachable classification is unit-testable with
+/// tiny budgets.
 #[derive(Debug, Clone, Copy)]
 struct ReadBudgets {
     readiness: Duration,
@@ -44,6 +71,8 @@ impl ReadBudgets {
     };
 }
 
+/// Resolve a browser resource URI to its owning scope plus slug. Node/task
+/// browsers resolve to the backing job; project browsers to the project row.
 async fn resolve_browser_scope(
     db: &LocalDb,
     resource: &CairnResource,
@@ -134,6 +163,16 @@ async fn resolve_browser_scope(
     .map_err(|error| error.to_string())
 }
 
+/// Resolve a browser resource URI to its owning scope plus a CONCRETE slug,
+/// applying focus-following for the bare/default form. The bare `cairn:~/browser`
+/// URI collapses to [`DEFAULT_BROWSER_SLUG`] at parse time, so resolution treats
+/// that slug as the scope's focus-following alias: it picks the most-recently
+/// user-active open browser in the scope, landing the agent on the tab the user
+/// is actually looking at. When none is open it falls back to the literal
+/// `default` slug, which the downstream `ensure_open_browser` creates — preserving
+/// the zero-ceremony contract. An explicit non-default slug resolves exactly,
+/// bypassing focus-following. Returning a concrete slug keeps every downstream
+/// `find_browser_by_scope_and_slug`/`ensure_open_browser` step unchanged.
 pub(crate) async fn resolve_browser_target(
     db: &LocalDb,
     resource: &CairnResource,
@@ -147,6 +186,9 @@ pub(crate) async fn resolve_browser_target(
     Ok((scope, slug))
 }
 
+/// A browser's owning job, by the coordinate that addresses it. Owner-aware
+/// through the shared resolver, so a thread session's browser resolves to the
+/// session job exactly as a node's resolves to the node job.
 async fn find_node_job_id(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -154,7 +196,7 @@ async fn find_node_job_id(
     exec_seq: i32,
     node_id: &str,
 ) -> DbResult<Option<String>> {
-    cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
+    cairn_core::jobs::queries::job_id_for_node_coordinate_conn(
         conn,
         project_key,
         issue_number,
@@ -173,7 +215,7 @@ async fn find_task_job_id(
     parent_node_id: &str,
     task_name: &str,
 ) -> DbResult<Option<String>> {
-    cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
+    cairn_core::jobs::queries::job_id_for_node_coordinate_conn(
         conn,
         project_key,
         issue_number,
@@ -184,6 +226,11 @@ async fn find_task_job_id(
     .await
 }
 
+/// How a browser read should be rendered. The default is live page content
+/// (markdown/text via the content-script bridge), the whole page unless
+/// `?main` asks for its main content; `?screenshot` switches to a host-native
+/// image capture; `?console`/`?network` return the page's captured runtime
+/// buffers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BrowserReadMode {
     Content(BridgeFormat, cairn_web::Mode),
@@ -193,6 +240,23 @@ pub(crate) enum BrowserReadMode {
     Interactive { limit: Option<u32> },
 }
 
+/// Parse the query parameters a browser read accepts: `?format=markdown|text`
+/// (default markdown) for live content, optionally narrowed to the page's main
+/// content by the bare `?main` flag (markdown only: `innerText` carries no DOM
+/// to extract from), `?screenshot` for a native image capture, or
+/// `?console`/`?network` for the page's captured runtime buffers. The
+/// content/screenshot/console/network facets are mutually exclusive.
+///
+/// Content defaults to the whole page because agents read the browser to test
+/// running apps, and extraction would strip the navigation and controls under
+/// test.
+///
+/// `?offset` and `?limit` are the universal read line-window: the read view
+/// layer consumes them centrally (`read.rs`) to window any text body and to
+/// emit the `continue:` footer, so a long content read pages like every other
+/// resource. On `?console`/`?network` `limit` additionally caps the page-side
+/// buffer the producer returns (pre-existing double meaning). Any other
+/// parameter is rejected.
 pub(crate) fn parse_browser_read_mode(params: &[QueryParam]) -> Result<BrowserReadMode, String> {
     let mut format = BridgeFormat::Markdown;
     let mut screenshot = false;
@@ -208,6 +272,10 @@ pub(crate) fn parse_browser_read_mode(params: &[QueryParam]) -> Result<BrowserRe
             "console" => console = true,
             "network" => network = true,
             "interactive" => interactive = true,
+            // `offset` is a universal line-window applied centrally by the read
+            // view layer (read.rs consumes it before the producer runs); accept
+            // and ignore it here so a paged content read — and the `continue:`
+            // footer URI the view itself emits — both parse rather than erroring.
             "offset" => {}
             "limit" => {
                 let value = param.value.trim();
@@ -255,6 +323,8 @@ pub(crate) fn parse_browser_read_mode(params: &[QueryParam]) -> Result<BrowserRe
                 .to_string(),
         )
     } else {
+        // For content/screenshot `limit` is a view line-window consumed
+        // centrally; the content producer ignores it here.
         let mode = if main {
             cairn_web::Mode::Main
         } else {
@@ -264,24 +334,24 @@ pub(crate) fn parse_browser_read_mode(params: &[QueryParam]) -> Result<BrowserRe
     }
 }
 
+/// Send a bridge request to a live browser webview and await the matching
+/// response (keyed by a freshly generated request id). Mirrors the orchestrator's
+/// other blocking-resume channels: subscribe BEFORE sending so a fast page reply
+/// cannot race the awaiter. Returns an error when no webview layer is wired
+/// (headless/server) or the page does not respond within `timeout`.
 pub(crate) async fn browser_bridge_roundtrip(
     orch: &Orchestrator,
     browser_id: &str,
     request: &BridgeRequest,
     timeout: Duration,
 ) -> Result<BridgeResponse, String> {
-    cairn_core_base::browsers::dispatch_browser_bridge(
-        orch.browser_command_tx.as_ref(),
-        &orch.browser_bridge_responses,
-        browser_id,
-        request,
-        timeout,
-    )
-    .await
+    cairn_core::browsers::dispatch_browser_bridge(orch, browser_id, request, timeout).await
 }
 
-pub(crate) use cairn_core_base::browsers::await_browser_nav;
+pub(crate) use cairn_core::browsers::await_browser_nav;
 
+/// The host's reply to a [`BrowserCommand::ClearData`], parsed from the
+/// reqId-keyed payload string.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct ClearReply {
     #[serde(default)]
@@ -290,6 +360,13 @@ struct ClearReply {
     error: Option<String>,
 }
 
+/// Clear the live webview's website data via the host-native primitive and await
+/// the host's `{ ok, error }` reply (keyed by a freshly generated request id). A
+/// near-twin of [`capture_browser_png`]: the producer is the host's clear
+/// completion rather than the page content script, so it is independent of the
+/// content-script bridge and works on `about:blank`. Same headless fallback:
+/// errors cleanly when no webview layer is wired. `kinds` are lowercase bucket
+/// names (`cookies`/`cache`/`storage`); empty means the host default.
 pub(crate) async fn browser_clear_data_roundtrip(
     orch: &Orchestrator,
     browser_id: &str,
@@ -335,6 +412,11 @@ pub(crate) async fn browser_clear_data_roundtrip(
     }
 }
 
+/// Render a browser screenshot read: the url/title/status header text plus, when
+/// a webview is live, a PNG [`ImageBlock`] from the host-native capture. The
+/// caller (the resource read path) lifts the image into the read envelope so the
+/// agent sees the rendered page. Mirrors [`render_browser`]'s zero-ceremony row
+/// ensure and webview rehydrate.
 pub(crate) async fn render_browser_screenshot(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -377,12 +459,25 @@ pub(crate) async fn render_browser_screenshot(
         ));
     }
 
-    // WHY: sampled and subscribed before the open so a cold create is told apart
-    // from a page already loading, and a fast Finished cannot race the awaiter.
+    // Sample the loading flag BEFORE the open so we can tell a cold-create open
+    // (the case this gate exists for) from a page that was already loading. The
+    // freshly-created webview path is the ONLY open path that flips the flag to
+    // loading synchronously inside the open closure; the reuse/no-window paths ack
+    // without touching it. Subscribe before the open too, so a fast cold-load
+    // Finished cannot race the awaiter.
     let was_loading = orch.is_browser_loading(&browser.id);
     let mut nav_rx = orch.browser_nav_events.subscribe();
     open_for_read(orch, &browser, OPEN_ACK_TIMEOUT).await;
 
+    // A capture of a still-loading page is useful and already works, so the
+    // screenshot path is never gated into a hard failure. The two cases differ:
+    //   * Cold rehydrate: the open just CREATED the webview (not-loading → loading
+    //     across the ack), so wait the readiness budget for the first paint before
+    //     capturing — without it the frame would be blank. Note partiality only if
+    //     it never finishes in time.
+    //   * Already-loading live page: capture an immediate partial frame and note
+    //     it, preserving the screenshot's value as a quick visual sample of a slow
+    //     page rather than blocking on the readiness budget.
     let now_loading = orch.is_browser_loading(&browser.id);
     let cold_create = !was_loading && now_loading;
     let partial = if cold_create {
@@ -398,14 +493,7 @@ pub(crate) async fn render_browser_screenshot(
         header
     };
 
-    match capture_browser_png(
-        orch.browser_command_tx.as_ref(),
-        &orch.browser_bridge_responses,
-        &browser.id,
-        BRIDGE_TIMEOUT,
-    )
-    .await
-    {
+    match capture_browser_png(orch, &browser.id, BRIDGE_TIMEOUT).await {
         Ok(data) => Ok((header, Some(ImageBlock::inline("image/png", data)))),
         Err(error) => Err(format!(
             "{header}\n\n(Could not capture screenshot: {error})"
@@ -413,6 +501,11 @@ pub(crate) async fn render_browser_screenshot(
     }
 }
 
+/// Soft "page still loading" message: a page that has not become interactive
+/// within the readiness budget. The promised recovery (read again) is something
+/// the agent can actually do, and the readiness wait already gave the page time,
+/// so this is deliberately NOT a hard error: the read answers with the header
+/// and this note.
 fn still_loading_message(header: &str, url: &str) -> String {
     format!(
         "{header}\n\n(Page is still loading at {url} — it has not become interactive after {}s. Read again shortly once it settles.)",
@@ -420,6 +513,9 @@ fn still_loading_message(header: &str, url: &str) -> String {
     )
 }
 
+/// Hard "loaded but bridge failed" message: the page reached a loaded state yet
+/// the content-script bridge did not respond. Names the url and the bridge
+/// budget so the failure is actionable rather than a bare timeout string.
 fn bridge_failed_message(header: &str, url: &str) -> String {
     format!(
         "{header}\n\n(The page finished loading but its content bridge did not respond within {}s at {url}. Reload the pane and retry.)",
@@ -427,17 +523,32 @@ fn bridge_failed_message(header: &str, url: &str) -> String {
     )
 }
 
+/// What a TCP connect says about a page that never became interactive.
+///
+/// A failed navigation has no representation in the nav pipeline (a refused
+/// load emits `Started` and never `Finished`), and the content script that
+/// feeds the network archive never runs on a page that never loaded, so
+/// nothing else observes the failure. The connect is the right instrument
+/// because it runs on the browser's own machine: the orchestrator is
+/// loopback-bound, and only the desktop attached to it as its local runner
+/// hosts its inline browsers (`docs/cairn-orch.md`, `docs/data-flow.md`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Reachability {
+    /// Something accepted the connection, so the page is genuinely slow.
     Reachable,
+    /// No address accepted and at least one refused: nothing is listening, so
+    /// the page cannot load however long the read waits.
     Refused { authority: String, loopback: bool },
+    /// The probe could not decide; `reason` says why, for the reader.
     Unknown { reason: String },
 }
 
+/// The host and port a page's URL would connect to.
 #[derive(Debug, Clone)]
 struct ProbeTarget {
     host: url::Host<String>,
     port: u16,
+    /// `host:port` as the reader should see it (IPv6 bracketed).
     authority: String,
 }
 
@@ -473,6 +584,11 @@ fn is_loopback_host(host: &url::Host<String>) -> bool {
     }
 }
 
+/// Resolve the target and try each address in turn. Any accepted connection is
+/// `Reachable`. Otherwise one refusal decides `Refused`: the other addresses
+/// failed too (an address family this machine lacks, say), so the browser has
+/// no route to a listener either. Failures with no refusal among them are
+/// reported as `Unknown` with the error, never as unreachable.
 async fn connect_probe(target: ProbeTarget) -> Reachability {
     let addrs: Vec<std::net::SocketAddr> = match &target.host {
         url::Host::Ipv4(ip) => vec![(*ip, target.port).into()],
@@ -511,6 +627,10 @@ async fn connect_probe(target: ProbeTarget) -> Reachability {
     }
 }
 
+/// Probe whether the page's server accepts connections from this machine.
+/// Infallible by construction: every failure of the probe itself, including a
+/// URL with no host/port, a timeout, or a panic, is `Unknown`, so the probe can
+/// only add information to a read and never becomes a way for it to fail.
 async fn probe_reachability(url: Option<&str>, budget: Duration) -> Reachability {
     match probe_target(url) {
         Ok(target) => {
@@ -521,11 +641,15 @@ async fn probe_reachability(url: Option<&str>, budget: Duration) -> Reachability
     }
 }
 
+/// Run `probe` under `budget`, mapping every way it can fail to `Unknown`.
 async fn bounded_probe(
     authority: &str,
     probe: impl std::future::Future<Output = Reachability> + Send + 'static,
     budget: Duration,
 ) -> Reachability {
+    // Spawned so a panic inside the probe arrives here as a JoinError instead
+    // of unwinding through the read; aborted on timeout so a hung connect does
+    // not outlive it.
     let mut probe = cairn_common::task::spawn(probe);
     match tokio::time::timeout(budget, &mut probe).await {
         Ok(Ok(reachability)) => reachability,
@@ -544,6 +668,11 @@ async fn bounded_probe(
     }
 }
 
+/// The message for a page that did not become interactive within the readiness
+/// budget, chosen by what the reachability probe observed. Only a refusal
+/// replaces the still-loading message, because only a refusal makes its
+/// "read again" advice wrong; an undecided probe keeps that message and says
+/// reachability is unknown rather than asserting either way.
 fn not_ready_message(header: &str, url: &str, reachability: &Reachability) -> String {
     match reachability {
         Reachability::Reachable => still_loading_message(header, url),
@@ -570,6 +699,7 @@ fn not_ready_message(header: &str, url: &str, reachability: &Reachability) -> St
     }
 }
 
+/// Probe the page's server and compose the not-ready message for `browser`.
 async fn page_not_ready_message(
     header: &str,
     browser: &JobBrowser,
@@ -580,12 +710,21 @@ async fn page_not_ready_message(
     not_ready_message(header, url, &reachability)
 }
 
+/// Send a read-path `OpenForRead` and await the host's ack on the reqId
+/// broadcast, so the caller knows the rehydrated webview is registered and (for a
+/// fresh create) its loading flag is established before it samples readiness,
+/// primes, bridges, or captures. This closes the cold-rehydrate race: the bare
+/// `Open` only QUEUES async main-thread webview creation, so a caller that read
+/// the loading flag immediately could sample it before the open closure ran.
+/// Best-effort: returns on ack, on `ack_timeout`, or when no webview layer is
+/// wired (headless/server). The `{}` ack payload is intentionally ignored; only
+/// the reqId match matters, and a fresh uuid avoids cross-talk with concurrent
+/// bridge/capture awaiters on the same broadcast.
 async fn open_for_read(orch: &Orchestrator, browser: &JobBrowser, ack_timeout: Duration) {
     orch.browser_network
         .activate(&browser.id, &browser.webview_label);
     open_webview_for_read(
-        orch.browser_command_tx.as_ref(),
-        &orch.browser_bridge_responses,
+        orch,
         &browser.id,
         &browser.webview_label,
         browser.url.clone(),
@@ -594,11 +733,27 @@ async fn open_for_read(orch: &Orchestrator, browser: &JobBrowser, ack_timeout: D
     .await;
 }
 
+/// What a readiness-gated bridge read yields when the round-trip itself did
+/// not fail.
 enum Bridged {
+    /// The bridge replied; the caller inspects `response.ok`.
     Replied(BridgeResponse),
+    /// The page never became interactive: the header plus a still-loading or
+    /// unreachable note, which is the read's answer rather than its failure.
     NotReady(String),
 }
 
+/// Run a content-script bridge round-trip for an agent read, gating on page
+/// readiness so a still-compiling page reads as "still loading" rather than a
+/// hard bridge timeout — without inflating [`BRIDGE_TIMEOUT`]. Sends the
+/// rehydrate `Open`, waits (bounded) for a loading page to finish, runs the
+/// round-trip (which the dispatch layer brackets with off-screen render
+/// priming), and on a transport failure RE-checks the loading flag to close the
+/// rehydrate/cold-start race — a reload may have begun loading AFTER the first
+/// check. Returns the bridge's reply, or for a page that never becomes
+/// interactive a not-ready page (still-loading or unreachable, probed for
+/// reachability first, see [`Reachability`]), both prefixed with `header`. Only
+/// a loaded page whose bridge does not answer is `Err`.
 async fn read_bridge_with_readiness(
     orch: &Orchestrator,
     browser: &JobBrowser,
@@ -607,12 +762,21 @@ async fn read_bridge_with_readiness(
     budgets: ReadBudgets,
 ) -> Result<Bridged, String> {
     let url = browser.url.as_deref().unwrap_or("(blank)");
-    // WHY: subscribed before the rehydrate Open so a fast Finished cannot race
-    // the readiness awaiter.
+    // Subscribe BEFORE the rehydrate Open so a fast page-load Finished cannot
+    // race the readiness awaiter.
     let mut nav_rx = orch.browser_nav_events.subscribe();
 
+    // Rehydrate the webview before the round-trip (recreate one a restart wiped,
+    // loading the stored url; a live webview no-ops). Awaiting the open ack makes
+    // the loading-flag sample below happen AFTER the host's open closure ran: on a
+    // cold rehydrate that closure both registers the webview (so BeginRenderPriming
+    // and the bridge find it) and flags a freshly created one loading (so the gate
+    // waits for the load instead of bridging a not-yet-loaded page).
     open_for_read(orch, browser, budgets.open_ack).await;
 
+    // If the page is loading, wait (bounded) for it to become interactive before
+    // bridging. No Finished within the readiness budget → not ready, classified
+    // by reachability.
     if orch.is_browser_loading(&browser.id)
         && await_browser_nav(&mut nav_rx, &browser.id, budgets.readiness, true)
             .await
@@ -626,6 +790,9 @@ async fn read_bridge_with_readiness(
     match browser_bridge_roundtrip(orch, &browser.id, request, budgets.bridge).await {
         Ok(response) => Ok(Bridged::Replied(response)),
         Err(_) => {
+            // Transport failed. Re-check the loading flag to close the
+            // rehydrate/cold-start race: the Open above may have kicked off a
+            // reload that started loading AFTER the first check.
             if orch.is_browser_loading(&browser.id) {
                 if await_browser_nav(&mut nav_rx, &browser.id, budgets.readiness, true)
                     .await
@@ -635,16 +802,23 @@ async fn read_bridge_with_readiness(
                         page_not_ready_message(header, browser, budgets.probe).await,
                     ));
                 }
+                // Retry once after a confirmed Finished; a second failure on a
+                // now-loaded page is a genuine bridge failure.
                 return browser_bridge_roundtrip(orch, &browser.id, request, budgets.bridge)
                     .await
                     .map(Bridged::Replied)
                     .map_err(|_| bridge_failed_message(header, url));
             }
+            // Not loading: the page loaded but the bridge genuinely failed.
             Err(bridge_failed_message(header, url))
         }
     }
 }
 
+/// Render a browser resource read: the live url/title/status from the row plus,
+/// when a webview is live, an extraction of the current page content (markdown
+/// from `outerHTML` through [`cairn_web`], whole or main content per `mode`, or
+/// raw `innerText` for text).
 pub(crate) async fn render_browser(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -660,6 +834,9 @@ pub(crate) async fn render_browser(
         Ok(pair) => pair,
         Err(error) => return Err(error),
     };
+    // Zero-ceremony read: auto-create a blank row when none exists so the read
+    // always succeeds (and the user's pane appears). The row is the read surface;
+    // a live webview, when present, adds page content below.
     let browser = match find_browser_by_scope_and_slug(db, scope.clone(), &slug).await {
         Ok(Some(browser)) => browser,
         Ok(None) => {
@@ -687,6 +864,9 @@ pub(crate) async fn render_browser(
         ));
     }
 
+    // The readiness-gated round-trip sends the rehydrate Open, primes off-screen
+    // render inside the dispatch layer, and classifies a still-loading page vs a
+    // loaded-but-broken bridge.
     let response = match read_bridge_with_readiness(
         orch,
         &browser,
@@ -701,6 +881,8 @@ pub(crate) async fn render_browser(
     };
     if response.ok {
         let content = response.content.unwrap_or_default();
+        // The header above already names the page's URL and title, so only
+        // the converted body is kept.
         let body = if response.format.as_deref() == Some("html") {
             cairn_web::html_to_markdown(&content, browser.url.as_deref(), mode).markdown
         } else {
@@ -722,7 +904,12 @@ pub(crate) async fn render_browser(
     }
 }
 
+/// A resolved browser row for a live-data read (console, interactive): either
+/// ready for a bridge round-trip, or answerable only by its row because the
+/// host has no webview or the pane is closed.
 enum LiveBrowser {
+    // Boxed so the ready variant doesn't bloat every `LiveBrowser` (the row
+    // is ~256 bytes vs the row-only page's handful).
     Ready {
         browser: Box<JobBrowser>,
         header: String,
@@ -730,6 +917,8 @@ enum LiveBrowser {
     RowOnly(String),
 }
 
+/// Resolve and ensure the browser row for a live-data read. Mirrors the
+/// preamble [`render_browser`] runs inline.
 async fn prepare_live_browser(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -766,6 +955,11 @@ async fn prepare_live_browser(
     })
 }
 
+/// Best-effort rehydrate of a known, open browser's webview, for callers driven
+/// from the frontend where the browser id is already known: a pane becoming
+/// visible (the desktop opens pane webviews lazily, never at launch) and the
+/// console panel before its bridge round-trip. Idempotent host-side: a live
+/// webview is reused. A closed row is left closed.
 pub async fn rehydrate_browser(orch: &Orchestrator, browser_id: &str) {
     let Some(tx) = &orch.browser_command_tx else {
         return;
@@ -805,6 +999,9 @@ async fn console_roundtrip(
     }
 }
 
+/// Fetch a live browser's captured console buffer by id (frontend panel path).
+/// Rehydrates the webview first, then round-trips. Headless hosts and pages
+/// without the content script surface as errors.
 pub async fn fetch_browser_console(
     orch: &Orchestrator,
     browser_id: &str,
@@ -814,6 +1011,7 @@ pub async fn fetch_browser_console(
     console_roundtrip(orch, browser_id, limit).await
 }
 
+/// Fetch sanitized network summaries from the runner-owned archive.
 pub async fn fetch_browser_network(
     orch: &Orchestrator,
     browser_id: &str,
@@ -834,6 +1032,8 @@ pub async fn fetch_browser_network_request(
     })
 }
 
+/// Render a browser console read: the url/title/status header plus the page's
+/// captured `console.*` output and uncaught errors as a markdown list.
 pub(crate) async fn render_browser_console(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -870,6 +1070,8 @@ pub(crate) async fn render_browser_console(
     }
 }
 
+/// Render network summaries from the runner-owned archive. Unlike page content,
+/// the archive does not require a live bridge and survives full-page navigation.
 pub(crate) async fn render_browser_network(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -984,6 +1186,9 @@ fn expired_network_handle(request_id: &str) -> String {
     format!("# Browser network request `{request_id}`\n\nNetwork request handle expired: the browser was closed, the runner restarted, or the bounded archive evicted it.")
 }
 
+/// Render a browser interactive read: the url/title/status header plus the
+/// page's actionable elements, each a compact list item with its handle,
+/// descriptor, context, and selector. Mirrors the console/network renderers.
 pub(crate) async fn render_browser_interactive(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -1021,6 +1226,8 @@ pub(crate) async fn render_browser_interactive(
     ))
 }
 
+/// A short human label for an interactive element: its aria-label, else its
+/// visible-text snippet, else its input name or link href.
 fn interactive_label(el: &InteractiveElement) -> Option<String> {
     if let Some(aria) = el.meta.aria_label.as_deref() {
         let aria = aria.trim();
@@ -1038,6 +1245,8 @@ fn interactive_label(el: &InteractiveElement) -> Option<String> {
     el.meta.href.clone()
 }
 
+/// Format the actionable elements as a compact markdown list:
+/// `` - `e7` button "Sign In" — under heading "Account" · selector: `nav > button` ``
 fn format_interactive_body(elements: &[InteractiveElement]) -> String {
     if elements.is_empty() {
         return "(No actionable elements found on this page.)".to_string();
@@ -1052,6 +1261,8 @@ fn format_interactive_body(elements: &[InteractiveElement]) -> String {
         if let Some(hint) = el.meta.context_hint.as_deref() {
             line.push_str(&format!(" — {hint}"));
         }
+        // A dropdown's choices are what `select` may be given; without them the
+        // agent has to read the whole page just to learn what it may pick.
         if !el.meta.options.is_empty() {
             line.push_str(&format!(" · options: {}", el.meta.options.join(" | ")));
             if let Some(selected) = el.meta.selected.as_deref() {
@@ -1065,6 +1276,8 @@ fn format_interactive_body(elements: &[InteractiveElement]) -> String {
     out.trim_end().to_string()
 }
 
+/// Format captured console entries as a markdown list. Each entry is one item
+/// (`- **LEVEL** message`); a stack, when present, follows as indented lines.
 fn format_console_body(entries: &[ConsoleEntry]) -> String {
     if entries.is_empty() {
         return "(No console output captured on this page.)".to_string();
@@ -1094,6 +1307,8 @@ fn format_size(size: Option<u64>) -> String {
     }
 }
 
+/// Format captured network summaries as a compact markdown table. A failed
+/// request shows `ERR` in the status column and its error message inline.
 fn format_network_body(resource: &CairnResource, entries: &[BrowserNetworkEntry]) -> String {
     if entries.is_empty() {
         return "(No network activity captured yet.)".to_string();
@@ -1333,7 +1548,7 @@ fn emit_browser_db_change(orch: &Orchestrator, action: &str) {
     }
 }
 
-fn format_browser_header(browser: &cairn_core_base::browsers::JobBrowser) -> String {
+fn format_browser_header(browser: &cairn_core::browsers::JobBrowser) -> String {
     let url = browser.url.as_deref().unwrap_or("(blank)");
     let title = browser.title.as_deref().unwrap_or("(untitled)");
     format!(
@@ -1346,13 +1561,13 @@ fn format_browser_header(browser: &cairn_core_base::browsers::JobBrowser) -> Str
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::browsers::{
+    use cairn_core::browsers::{
         insert_browser, BrowserNavEvent, BrowserScope, JobBrowser, NavPhase,
     };
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use cairn_core::internal::db::DbState;
+    use cairn_core::internal::orchestrator::OrchestratorBuilder;
+    use cairn_core::internal::services::testing::TestServicesBuilder;
+    use cairn_core::internal::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     async fn orch_with_db() -> (Orchestrator, tempfile::TempDir) {
@@ -1424,6 +1639,7 @@ mod tests {
             cairn_web::Mode::Full,
         )
         .await;
+        // Zero-ceremony: the read auto-creates a blank row instead of erroring.
         let found = find_browser_by_scope_and_slug(
             &orch.db.local,
             BrowserScope::Project("p-brw".to_string()),
@@ -1434,12 +1650,13 @@ mod tests {
         assert!(found.is_some(), "read auto-created the row");
     }
 
+    /// Insert an open project browser with an explicit `last_active_at`.
     async fn seed_browser(orch: &Orchestrator, slug: &str, last_active: i64, open: bool) {
         let scope = BrowserScope::Project("p-brw".to_string());
         let mut browser = JobBrowser::new(&scope, slug, None, last_active);
         browser.last_active_at = Some(last_active);
         if !open {
-            browser.status = cairn_core_base::browsers::STATUS_CLOSED.to_string();
+            browser.status = cairn_core::browsers::STATUS_CLOSED.to_string();
             browser.closed_at = Some(last_active);
         }
         insert_browser(&orch.db.local, browser).await.unwrap();
@@ -1457,6 +1674,7 @@ mod tests {
         let (orch, _dir) = orch_with_db().await;
         seed_browser(&orch, "tab-a", 10, true).await;
         seed_browser(&orch, "tab-b", 20, true).await;
+        // The bare/default form lands on the most-recently user-active open tab.
         let (_scope, slug) = resolve_browser_target(&orch.db.local, &default_project_browser())
             .await
             .unwrap();
@@ -1466,6 +1684,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_target_no_open_falls_back_to_default() {
         let (orch, _dir) = orch_with_db().await;
+        // No open browser in scope ⇒ the literal `default` slug (created downstream).
         let (_scope, slug) = resolve_browser_target(&orch.db.local, &default_project_browser())
             .await
             .unwrap();
@@ -1476,7 +1695,7 @@ mod tests {
     async fn resolve_target_ignores_closed_more_recent() {
         let (orch, _dir) = orch_with_db().await;
         seed_browser(&orch, "tab-a", 10, true).await;
-        seed_browser(&orch, "tab-b", 99, false).await;
+        seed_browser(&orch, "tab-b", 99, false).await; // closed but most recent
         let (_scope, slug) = resolve_browser_target(&orch.db.local, &default_project_browser())
             .await
             .unwrap();
@@ -1486,7 +1705,10 @@ mod tests {
     #[tokio::test]
     async fn resolve_target_ignores_agent_created_null_row() {
         let (orch, _dir) = orch_with_db().await;
+        // The user's active tab carries a real activation timestamp.
         seed_browser(&orch, "browser-a", 100, true).await;
+        // An agent creates an explicit missing browser LATER via the shared
+        // ensure path, so it has a NULL last_active_at and must not steal focus.
         ensure_open_browser(
             &orch.db.local,
             BrowserScope::Project("p-brw".to_string()),
@@ -1505,7 +1727,7 @@ mod tests {
     #[tokio::test]
     async fn resolve_target_explicit_slug_bypasses_focus_following() {
         let (orch, _dir) = orch_with_db().await;
-        seed_browser(&orch, "tab-a", 99, true).await;
+        seed_browser(&orch, "tab-a", 99, true).await; // a more-recent OTHER tab
         let resource = CairnResource::ProjectBrowser {
             project: "brw".to_string(),
             slug: "explicit".to_string(),
@@ -1523,6 +1745,9 @@ mod tests {
             value: "pdf".to_string(),
         }];
         assert!(parse_browser_read_mode(&bad).is_err());
+        // `?offset` is the universal line-window; it parses to a content read
+        // (consumed centrally) rather than erroring, so the continue-footer URI
+        // a truncated body emits actually works.
         let offset = vec![QueryParam {
             key: "offset".to_string(),
             value: "300".to_string(),
@@ -1531,6 +1756,8 @@ mod tests {
             parse_browser_read_mode(&offset).unwrap(),
             BrowserReadMode::Content(BridgeFormat::Markdown, cairn_web::Mode::Full)
         );
+        // Content is the whole page unless the bare `?main` flag narrows it,
+        // which only markdown can honour.
         let main = vec![QueryParam {
             key: "main".to_string(),
             value: String::new(),
@@ -1547,6 +1774,7 @@ mod tests {
             },
         ];
         assert!(parse_browser_read_mode(&main_text).is_err());
+        // A genuinely-unknown parameter is still rejected.
         let other = vec![QueryParam {
             key: "bogus".to_string(),
             value: "3".to_string(),
@@ -1556,6 +1784,7 @@ mod tests {
 
     #[test]
     fn parse_mode_accepts_console_network_and_limit() {
+        // Mutually exclusive facets are rejected.
         let both = vec![
             QueryParam {
                 key: "console".to_string(),
@@ -1567,6 +1796,8 @@ mod tests {
             },
         ];
         assert!(parse_browser_read_mode(&both).is_err());
+        // `?limit` without console/network is the universal line-window on a
+        // content read (consumed centrally), so it parses rather than erroring.
         let content_limit = vec![QueryParam {
             key: "limit".to_string(),
             value: "300".to_string(),
@@ -1575,11 +1806,14 @@ mod tests {
             parse_browser_read_mode(&content_limit).unwrap(),
             BrowserReadMode::Content(BridgeFormat::Markdown, cairn_web::Mode::Full)
         );
+        // a non-numeric limit is still rejected on a content read.
         let bad_content_limit = vec![QueryParam {
             key: "limit".to_string(),
             value: "lots".to_string(),
         }];
         assert!(parse_browser_read_mode(&bad_content_limit).is_err());
+        // ?interactive is its own facet, carries an optional element-cap limit,
+        // and is mutually exclusive with the other facets.
         let interactive_and_console = vec![
             QueryParam {
                 key: "interactive".to_string(),
@@ -1649,9 +1883,12 @@ mod tests {
             },
         ];
         let body = format_network_body(&resource, &entries);
+        // The pipe in the query string is escaped so the table stays intact.
         assert!(body.contains("a=1\\|2"), "{body}");
     }
 
+    /// Build an orchestrator with a browser command channel wired, returning the
+    /// receiver so a test can stand in for the host drain task.
     async fn orch_with_browser_tx() -> (
         Orchestrator,
         tokio::sync::mpsc::UnboundedReceiver<BrowserCommand>,
@@ -1677,6 +1914,9 @@ mod tests {
         (orch, rx, dir)
     }
 
+    /// Join the stand-in host drain after `drop(orch)`. The drain ends only when
+    /// every BrowserCommandTx clone is gone, so a hang here means something still
+    /// holds the orchestrator (or the sender) after it was dropped.
     async fn join_host_drain(task: tokio::task::JoinHandle<()>) {
         tokio::time::timeout(Duration::from_secs(5), task)
             .await
@@ -1687,6 +1927,8 @@ mod tests {
     #[tokio::test]
     async fn capture_roundtrip_correlates_reply_and_returns_base64() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
+        // Stand in for the host: when the Capture command arrives, publish a
+        // matching-reqId ok reply carrying base64 image data.
         let responses = orch.browser_bridge_responses.clone();
         cairn_common::task::spawn(async move {
             if let Some(BrowserCommand::Capture { request_id, .. }) = rx.recv().await {
@@ -1695,13 +1937,7 @@ mod tests {
                 let _ = responses.send((request_id, payload));
             }
         });
-        let result = capture_browser_png(
-            orch.browser_command_tx.as_ref(),
-            &orch.browser_bridge_responses,
-            "bid",
-            Duration::from_secs(2),
-        )
-        .await;
+        let result = capture_browser_png(&orch, "bid", Duration::from_secs(2)).await;
         assert_eq!(result.unwrap(), "UE5HX0RBVEE=");
     }
 
@@ -1717,36 +1953,28 @@ mod tests {
                 let _ = responses.send((request_id, payload));
             }
         });
-        let err = capture_browser_png(
-            orch.browser_command_tx.as_ref(),
-            &orch.browser_bridge_responses,
-            "bid",
-            Duration::from_secs(2),
-        )
-        .await
-        .unwrap_err();
+        let err = capture_browser_png(&orch, "bid", Duration::from_secs(2))
+            .await
+            .unwrap_err();
         assert!(err.contains("no live webview"), "{err}");
     }
 
     #[tokio::test]
     async fn capture_roundtrip_times_out_when_host_never_replies() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
+        // Drain the command but never reply, so the awaiter must time out.
         cairn_common::task::spawn(async move {
             let _ = rx.recv().await;
         });
-        capture_browser_png(
-            orch.browser_command_tx.as_ref(),
-            &orch.browser_bridge_responses,
-            "bid",
-            Duration::from_millis(80),
-        )
-        .await
-        .unwrap_err();
+        capture_browser_png(&orch, "bid", Duration::from_millis(80))
+            .await
+            .unwrap_err();
     }
 
     #[tokio::test]
     async fn clear_roundtrip_forwards_kinds_and_returns_ok() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
+        // Stand in for the host: confirm the kinds rode the command, then ack.
         let responses = orch.browser_bridge_responses.clone();
         cairn_common::task::spawn(async move {
             if let Some(BrowserCommand::ClearData {
@@ -1807,6 +2035,8 @@ mod tests {
         assert!(header.contains("no webview layer"), "{header}");
     }
 
+    // ===== Render priming + readiness classification (Parts 1 & 2) =====
+
     fn browser_with_id(id: &str, url: &str) -> JobBrowser {
         JobBrowser {
             id: id.to_string(),
@@ -1832,6 +2062,8 @@ mod tests {
         }
     }
 
+    /// A loopback URL on a port nothing listens on: bound to reserve a free
+    /// port, then released, so a connect to it is refused.
     fn refused_loopback_url() -> String {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
@@ -1839,6 +2071,9 @@ mod tests {
         format!("http://127.0.0.1:{port}/app")
     }
 
+    /// Drive a read against a page that is loading and never finishes, so the
+    /// readiness gate always gives up and the reachability probe decides the
+    /// message.
     async fn read_never_finishing_page(url: &str) -> String {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
         orch.set_browser_loading("bid", true);
@@ -1869,6 +2104,7 @@ mod tests {
         }
     }
 
+    /// The bridge reply a readiness-gated read must have produced.
     fn replied(res: Result<Bridged, String>, expected: &str) -> BridgeResponse {
         match res {
             Ok(Bridged::Replied(response)) => response,
@@ -1877,6 +2113,8 @@ mod tests {
         }
     }
 
+    /// A refused connection reads as unreachable, never as "wait and re-read":
+    /// re-reading can never load a page whose server is not listening.
     #[tokio::test]
     async fn read_readiness_refused_server_reads_as_unreachable() {
         let url = refused_loopback_url();
@@ -1884,6 +2122,8 @@ mod tests {
         assert!(err.contains(&url), "{err}");
     }
 
+    /// A probe that hangs or panics is bounded and reported as unknown; neither
+    /// escapes into the read.
     #[tokio::test]
     async fn bounded_probe_maps_hang_and_panic_to_unknown() {
         let hung = bounded_probe(
@@ -1933,6 +2173,8 @@ mod tests {
                 loopback: true,
             }
         );
+        // A name resolving to several loopback addresses (localhost → ::1 and
+        // 127.0.0.1) is refused only when no address accepts.
         let by_name = format!("http://localhost:{port}/");
         assert!(
             matches!(
@@ -1972,6 +2214,9 @@ mod tests {
         );
     }
 
+    /// Part 1: a content-script bridge round-trip brackets the dispatch with
+    /// BeginRenderPriming → Bridge → EndRenderPriming, in that order, so a
+    /// backgrounded webview is held realized off-screen for the round-trip.
     #[tokio::test]
     async fn bridge_roundtrip_brackets_with_render_priming() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
@@ -1999,6 +2244,7 @@ mod tests {
         )
         .await;
         assert!(result.is_ok(), "{result:?}");
+        // End is sent on the guard's drop after the round-trip returns.
         tokio::time::sleep(Duration::from_millis(60)).await;
         drop(orch);
         join_host_drain(task).await;
@@ -2016,11 +2262,14 @@ mod tests {
         );
     }
 
+    /// Part 1: EndRenderPriming is emitted even when the round-trip times out —
+    /// the RAII guard must release the off-screen hold on every exit path.
     #[tokio::test]
     async fn bridge_roundtrip_emits_end_priming_even_on_timeout() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
         let collected = Arc::new(std::sync::Mutex::new(Vec::new()));
         let collected2 = collected.clone();
+        // Drain commands but never reply, so the round-trip times out.
         let task = cairn_common::task::spawn(async move {
             while let Some(cmd) = rx.recv().await {
                 collected2.lock().unwrap().push(cmd);
@@ -2052,6 +2301,8 @@ mod tests {
         );
     }
 
+    /// Part 2: a loading page that finishes within the readiness budget proceeds
+    /// to a successful bridge read.
     #[tokio::test]
     async fn read_readiness_finishes_then_succeeds() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
@@ -2067,6 +2318,7 @@ mod tests {
                 }
             }
         });
+        // Publish Finished shortly after the helper subscribes.
         let nav = orch.browser_nav_events.clone();
         cairn_common::task::spawn(async move {
             tokio::time::sleep(Duration::from_millis(30)).await;
@@ -2098,6 +2350,9 @@ mod tests {
         join_host_drain(task).await;
     }
 
+    /// Part 2: the rehydrate race — not loading at entry, but a reload starts
+    /// AFTER the first bridge attempt fails. The post-failure re-check waits for
+    /// the new load to finish and retries once, succeeding.
     #[tokio::test]
     async fn read_readiness_handles_rehydrate_race_then_retries() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
@@ -2109,7 +2364,9 @@ mod tests {
                 if let BrowserCommand::Bridge { request_id, .. } = cmd {
                     if first {
                         first = false;
+                        // A rehydrate reload begins AFTER the first readiness check.
                         loading.lock().unwrap().insert("bid".to_string(), true);
+                        // No reply → the first attempt times out.
                     } else {
                         let _ = responses.send((
                             request_id,
@@ -2119,6 +2376,8 @@ mod tests {
                 }
             }
         });
+        // Publish Finished after the first attempt has timed out and the
+        // post-failure re-check is awaiting readiness.
         let nav = orch.browser_nav_events.clone();
         cairn_common::task::spawn(async move {
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -2150,9 +2409,20 @@ mod tests {
         join_host_drain(task).await;
     }
 
+    /// Part 3: the cold-creation ordering the OpenForRead ack exists to fix. On a
+    /// cold rehydrate the freshly created webview reads as loading only AFTER the
+    /// host's open closure runs; awaiting the ack makes the gate sample the loading
+    /// flag after that closure, so it waits for the load and bridges the loaded
+    /// page. The stand-in's Bridge arm answers ok only once the page has finished
+    /// loading, so an early bridge (the bug — sampling before the open ran) would
+    /// get ok:false and fail the read: this exercises the fix rather than passing
+    /// regardless.
     #[tokio::test]
     async fn read_readiness_cold_open_waits_for_registration_and_load() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
+        // Cold: the loading flag starts unset (registry wiped). The stand-in flags
+        // it only when OpenForRead arrives, mimicking open_browser's fresh-create
+        // path, then clears it and publishes Finished after a short delay.
         let responses = orch.browser_bridge_responses.clone();
         let nav = orch.browser_nav_events.clone();
         let loading = orch.browser_loading.clone();
@@ -2174,6 +2444,8 @@ mod tests {
                         });
                     }
                     BrowserCommand::Bridge { request_id, .. } => {
+                        // ok only once the page has finished loading; an early
+                        // bridge sees an unloaded page and gets ok:false.
                         let loaded = loading.lock().unwrap().get("bid").copied() == Some(false);
                         let body = if loaded {
                             "{\"ok\":true,\"content\":\"ready\",\"format\":\"text\"}"
@@ -2211,9 +2483,15 @@ mod tests {
         join_host_drain(task).await;
     }
 
+    /// Part 3: the screenshot cold path. A cold rehydrate waits for the load before
+    /// capturing, so it returns a real frame with NO partiality note. The stand-in
+    /// replies to Capture with image data only once the page has finished loading,
+    /// so an early capture (the bug) would yield no image and fail the assertion.
     #[tokio::test]
     async fn screenshot_cold_open_waits_for_load_then_captures_real_frame() {
         let (orch, mut rx, _dir) = orch_with_browser_tx().await;
+        // Seed the project + a known browser row so the screenshot path resolves to
+        // the id "bid" the stand-in keys on.
         orch.db
             .local
             .write(|conn| {
@@ -2253,6 +2531,7 @@ mod tests {
                         });
                     }
                     BrowserCommand::Capture { request_id, .. } => {
+                        // Image data only once the page has finished loading.
                         let loaded = loading.lock().unwrap().get("bid").copied() == Some(false);
                         let payload = if loaded {
                             serde_json::json!({ "ok": true, "dataB64": "UE5HX0RBVEE=" }).to_string()
@@ -2278,6 +2557,8 @@ mod tests {
         join_host_drain(task).await;
     }
 
+    /// Part 2: the classified messages name the url and the relevant budget so an
+    /// agent can act on them.
     #[test]
     fn classified_messages_name_url_and_budget() {
         let soft = still_loading_message("# Browser main", "http://localhost:5173");

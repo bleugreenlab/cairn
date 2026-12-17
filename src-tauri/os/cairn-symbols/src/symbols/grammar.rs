@@ -1,20 +1,35 @@
+//! Per-language structural knowledge: which tree-sitter node kinds declare a
+//! named symbol and which are call expressions. This is the data that adapts
+//! the language-agnostic navigation walk in [`super::nav`] to each grammar.
+//!
+//! Adding a language is a data addition here, not new plumbing. References work
+//! for every bundled grammar without an entry (the walk matches any node whose
+//! kind ends in `identifier`); declarations and callers need the kind tables.
+
 use ast_grep_language::SupportLang;
 
+/// The structural node-kind tables for one language.
 pub(crate) struct LangSpec {
+    /// Declaration node kinds that carry a `name` field (functions, types, etc.).
     decls: &'static [&'static str],
+    /// Call-expression node kinds.
     calls: &'static [&'static str],
+    /// Fields to try, in order, for the callee of a call node.
     callee_fields: &'static [&'static str],
 }
 
 impl LangSpec {
+    /// Whether `kind` declares a named symbol.
     pub(crate) fn is_decl(&self, kind: &str) -> bool {
         self.decls.contains(&kind)
     }
 
+    /// Whether `kind` is a call expression.
     pub(crate) fn is_call(&self, kind: &str) -> bool {
         self.calls.contains(&kind)
     }
 
+    /// Fields to probe, in order, for a call node's callee.
     pub(crate) fn callee_fields(&self) -> &'static [&'static str] {
         self.callee_fields
     }
@@ -84,6 +99,8 @@ const EMPTY: LangSpec = LangSpec {
     callee_fields: &["function"],
 };
 
+/// The structural spec for a language. Languages without a first-cut spec fall
+/// back to [`EMPTY`] — references still work, declarations/callers return empty.
 pub(crate) fn spec(lang: SupportLang) -> &'static LangSpec {
     match lang {
         SupportLang::Rust => &RUST,

@@ -1,17 +1,24 @@
+//! Shared `#[cfg(test)]` fixtures for the `actions` submodule tests: a migrated
+//! in-memory DB, a test `Orchestrator`, and merge-request seed helpers.
+
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::{CapturingEmitter, MockGitClient, TestServicesBuilder};
-use cairn_core_base::storage::{LocalDb, SearchIndex};
+use cairn_core::internal::services::testing::{
+    CapturingEmitter, MockGitClient, TestServicesBuilder,
+};
+use cairn_core::internal::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use std::sync::Arc;
 
 pub(super) async fn migrated_db() -> LocalDb {
-    cairn_core_base::storage::migrated_test_db("reconcile-test.db").await
+    cairn_core::internal::storage::migrated_test_db("reconcile-test.db").await
 }
 
+/// The service builder takes an emitter by value; the test also needs to read
+/// what was emitted, so it keeps a handle and hands the builder this shim.
 struct SharedEmitter(Arc<CapturingEmitter>);
 
-impl cairn_core_base::services::EventEmitter for SharedEmitter {
+impl cairn_core::internal::services::EventEmitter for SharedEmitter {
     fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String> {
         self.0.emit(event, payload)
     }
@@ -25,6 +32,8 @@ pub(super) fn test_orchestrator(db: LocalDb, git: MockGitClient) -> Orchestrator
     test_orchestrator_with_emitter(db, git).0
 }
 
+/// A test orchestrator beside the emitter its notifications land in, for the
+/// assertions that care about how many `db-change` events a path produces.
 pub(super) fn test_orchestrator_with_emitter(
     db: LocalDb,
     git: MockGitClient,
@@ -55,6 +64,9 @@ pub(super) fn test_orchestrator_with_emitter(
     )
 }
 
+/// Seed a project + issue + a `merge_requests` row owned by `owner_id` whose
+/// PR merges into `target_branch`. No jobs are seeded, so worktree teardown
+/// during reconcile is a no-op (the issue has nothing to tear down).
 pub(super) async fn seed_merge_request(
     db: &LocalDb,
     owner_id: &str,
@@ -124,6 +136,8 @@ pub(super) async fn seed_local_open_merge_request(db: &LocalDb, owner_id: &str) 
         .unwrap();
 }
 
+/// A merge request bound to a live GitHub pull request, so the create-pr
+/// artifact sync has an external head to advance.
 pub(super) async fn seed_remote_open_merge_request(db: &LocalDb, owner_id: &str, repo_path: &str) {
     let owner_id = owner_id.to_string();
     let repo_path = repo_path.to_string();

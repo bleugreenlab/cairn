@@ -2,8 +2,8 @@ use crate::common;
 use crate::coordinator_attention_fixtures::*;
 use cairn_core::internal::orchestrator::attention_push::list_pending;
 use cairn_core::internal::orchestrator::lifecycle::finalize_run;
+use cairn_core::internal::storage::RowExt;
 use cairn_core::models::{IssueStatus, RunStatus};
-use cairn_core_base::storage::RowExt;
 use std::sync::Arc;
 #[tokio::test(flavor = "current_thread")]
 async fn failed_child_finalize_wakes_once_and_delivers_failure_to_idle_coordinator() {

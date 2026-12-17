@@ -2,7 +2,7 @@ use super::{DbError, DbResult, LocalDb, RowExt};
 use crate::turso::params;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 const COLUMNS: &str = "request_id,workspace_key,resource_lane,launch_key,claim_json,priority,enqueue_seq,state,lease_owner,lease_generation,lease_expires_at,failure_detail,created_at,updated_at";
@@ -63,12 +63,7 @@ pub async fn enqueue_prepared_ordinary_launch(
     new: NewAdmissionRequest,
     mut launch: PreparedOrdinaryLaunch,
     network_wait: Option<HostOfflineHold>,
-    route: Option<(&str, Option<&str>)>,
 ) -> DbResult<AdmissionRequest> {
-    let (route, pool_ineligible_reason) = match route {
-        Some((route, reason)) => (Some(route.to_string()), reason.map(str::to_string)),
-        None => (None, None),
-    };
     let claim_json = encode_json(&new.resource_claim, "runtime resource claim")?;
     let reason = decode_json::<String>(
         &encode_json(&launch.reason, "ordinary launch reason")?,
@@ -106,8 +101,6 @@ pub async fn enqueue_prepared_ordinary_launch(
         let identity_override = identity_override.clone();
         let launch_branch = launch_branch.clone();
         let network_wait = network_wait.clone();
-        let route = route.clone();
-        let pool_ineligible_reason = pool_ineligible_reason.clone();
         Box::pin(async move {
             let request_id = insert_admission_request(conn, &new, &claim_json).await?;
             if let Some(hold) = network_wait {
@@ -117,8 +110,8 @@ pub async fn enqueue_prepared_ordinary_launch(
                 ).await?;
             }
             conn.execute(
-                "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json,launch_branch_json,route,pool_ineligible_reason) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21)",
-                params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id.as_str(),launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json,launch_branch,route,pool_ineligible_reason],
+                "INSERT OR IGNORE INTO prepared_ordinary_launches(request_id,job_id,run_id,session_id,turn_id,execution_id,prompt,reason,session_start_json,model,agent_config_json,output_schema_json,runtime_capability_json,provider_account_id,identity_override_json,created_at,origin,resume_json,launch_branch_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
+                params![request_id.clone(),launch.job_id,launch.run_id,launch.session_id,launch.turn_id,launch.execution_id.as_str(),launch.prompt,reason,session_start,launch.model,agent_config,output_schema,capability,launch.provider_account_id,identity_override,launch.created_at,launch.origin.as_str(),launch.resume_json,launch_branch],
             ).await?;
             let mut prepared = conn.query(
                 "SELECT 1 FROM prepared_ordinary_launches WHERE request_id=?1",
@@ -377,289 +370,24 @@ pub async fn prepared_launch_capability_for_run(
     .await
 }
 
-/// The lane every shared Codex app-server is charged to while it runs.
-pub const CODEX_POOL_SERVER_LANE: &str = "codex-session-process";
-
-/// One shared Codex app-server as its durable row records it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PoolServerRecord {
-    pub server_id: String,
-    pub pool_key: String,
-    pub pid: Option<u32>,
-    pub start_token: Option<String>,
-    pub boot_id: Option<String>,
-    pub started_at: i64,
-    pub exited_at: Option<i64>,
-}
-
-/// Record a shared server as started: charged to [`CODEX_POOL_SERVER_LANE`]
-/// from now until [`close_pool_server`].
-pub async fn record_pool_server(db: &LocalDb, record: &PoolServerRecord) -> DbResult<()> {
-    db.execute(
-        "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,pid,start_token,boot_id,started_at)
-         VALUES(?1,?2,?3,?4,?5,?6,?7)
-         ON CONFLICT(server_id) DO UPDATE SET pool_key=?2,pid=?4,start_token=?5,boot_id=?6,started_at=?7,exited_at=NULL",
-        params![
-            record.server_id.clone(),
-            record.pool_key.clone(),
-            CODEX_POOL_SERVER_LANE,
-            record.pid.map(i64::from),
-            record.start_token.clone(),
-            record.boot_id.clone(),
-            record.started_at
-        ],
-    )
-    .await?;
-    db.provider_admission_changed();
-    Ok(())
-}
-
-/// Record a shared server's exit as confirmed: it is charged no more.
-pub async fn close_pool_server(db: &LocalDb, server_id: &str, now: i64) -> DbResult<()> {
-    db.execute(
-        "UPDATE codex_pool_servers SET exited_at=?2 WHERE server_id=?1 AND exited_at IS NULL",
-        params![server_id.to_string(), now],
-    )
-    .await?;
-    db.provider_admission_changed();
-    Ok(())
-}
-
-fn pool_server_from_row(row: &crate::turso::Row) -> DbResult<PoolServerRecord> {
-    Ok(PoolServerRecord {
-        server_id: row.text(0)?,
-        pool_key: row.text(1)?,
-        pid: row.opt_i64(2)?.and_then(|pid| u32::try_from(pid).ok()),
-        start_token: row.opt_text(3)?,
-        boot_id: row.opt_text(4)?,
-        started_at: row.i64(5)?,
-        exited_at: row.opt_i64(6)?,
-    })
-}
-
-const POOL_SERVER_COLUMNS: &str = "server_id,pool_key,pid,start_token,boot_id,started_at,exited_at";
-
-/// One shared server's row.
-pub async fn pool_server(db: &LocalDb, server_id: &str) -> DbResult<Option<PoolServerRecord>> {
-    db.query_opt(
-        format!("SELECT {POOL_SERVER_COLUMNS} FROM codex_pool_servers WHERE server_id=?1"),
-        (server_id.to_string(),),
-        pool_server_from_row,
-    )
-    .await
-}
-
-/// Every shared server's row, open or closed.
-pub async fn pool_servers(db: &LocalDb) -> DbResult<Vec<PoolServerRecord>> {
-    db.query_all(
-        format!("SELECT {POOL_SERVER_COLUMNS} FROM codex_pool_servers ORDER BY started_at"),
-        (),
-        pool_server_from_row,
-    )
-    .await
-}
-
-/// Forget the rows of servers reconciliation has settled.
-pub async fn delete_pool_servers(db: &LocalDb, server_ids: &[String]) -> DbResult<()> {
-    for server_id in server_ids {
-        db.execute(
-            "DELETE FROM codex_pool_servers WHERE server_id=?1",
-            (server_id.clone(),),
-        )
-        .await?;
-    }
-    if !server_ids.is_empty() {
-        db.provider_admission_changed();
-    }
-    Ok(())
-}
-
-/// Point `request_id`'s claim, on its admission row and its prepared launch
-/// alike, at the shared server `server_instance_key`. Inside the caller's
-/// transaction.
-async fn write_claim_server(
-    conn: &crate::storage::TrackedConnection,
-    request_id: &str,
-    server_instance_key: &str,
-) -> DbResult<()> {
-    let mut rows = conn
-        .query(
-            "SELECT r.claim_json,p.runtime_capability_json FROM runtime_admission_requests r
-               JOIN prepared_ordinary_launches p ON p.request_id=r.request_id
-              WHERE r.request_id=?1",
-            params![request_id.to_string()],
-        )
-        .await?;
-    let Some(row) = rows.next().await? else {
-        return Ok(());
-    };
-    let mut claim: RuntimeResourceClaim = decode_json(&row.text(0)?, "runtime resource claim")?;
-    let mut capability: PreparedRuntimeCapability =
-        decode_json(&row.text(1)?, "ordinary runtime capability")?;
-    drop(rows);
-    claim.server_instance_key = Some(server_instance_key.to_string());
-    capability.claim.server_instance_key = Some(server_instance_key.to_string());
-    conn.execute(
-        "UPDATE runtime_admission_requests SET claim_json=?2 WHERE request_id=?1",
-        params![
-            request_id.to_string(),
-            encode_json(&claim, "runtime resource claim")?
-        ],
-    )
-    .await?;
-    conn.execute(
-        "UPDATE prepared_ordinary_launches SET runtime_capability_json=?2 WHERE request_id=?1",
-        params![
-            request_id.to_string(),
-            encode_json(&capability, "ordinary runtime capability")?
-        ],
-    )
-    .await?;
-    Ok(())
-}
-
-/// Pin a leased launch's claim to the one shared server it was given a slot
-/// on: `concrete_key` is `pool_key#server_id`. Written by the lease's pass
-/// before its start runs, so the next lease decides against that server: a
-/// launch joining a running one adds no process, and one that starts a new
-/// shard is charged one. Fenced on the lease generation; answers whether it
-/// held.
-pub async fn pin_leased_claim(
-    db: &LocalDb,
-    request_id: &str,
-    generation: i64,
-    concrete_key: &str,
-) -> DbResult<bool> {
-    let (request_id, concrete_key) = (request_id.to_string(), concrete_key.to_string());
-    let pinned = db
-        .write(move |conn| {
-            let (request_id, concrete_key) = (request_id.clone(), concrete_key.clone());
-            Box::pin(async move {
-                let mut fence = conn
-                    .query(
-                        "SELECT 1 FROM runtime_admission_requests WHERE request_id=?1 AND lease_generation=?2 AND state='leased'",
-                        params![request_id.clone(), generation],
-                    )
-                    .await?;
-                if fence.next().await?.is_none() {
-                    return Ok(false);
-                }
-                drop(fence);
-                write_claim_server(conn, &request_id, &concrete_key).await?;
-                Ok(true)
-            })
-        })
-        .await?;
-    if pinned {
-        db.provider_admission_changed();
-    }
-    Ok(pinned)
-}
-
-/// Repoint a running pooled session's claim at the server its thread now
-/// lives on, after its own was lost and the thread was resumed on another.
-/// Only a live (`starting` or `active`) claim on a shared server moves.
-pub async fn repoint_pooled_claim(
+/// Record where `run_id`'s prepared launch runs: `route` is `pooled` or
+/// `dedicated`, and `pool_ineligible_reason` why it could not pool.
+pub async fn record_launch_route(
     db: &LocalDb,
     run_id: &str,
-    concrete_key: &str,
-) -> DbResult<bool> {
-    let (launch_key, concrete_key) = (ordinary_launch_key(run_id), concrete_key.to_string());
-    let moved = db
-        .write(move |conn| {
-            let (launch_key, concrete_key) = (launch_key.clone(), concrete_key.clone());
-            Box::pin(async move {
-                let mut rows = conn
-                    .query(
-                        "SELECT request_id,claim_json FROM runtime_admission_requests
-                          WHERE launch_key=?1 AND state IN ('starting','active')",
-                        params![launch_key],
-                    )
-                    .await?;
-                let mut live = Vec::new();
-                while let Some(row) = rows.next().await? {
-                    let claim: RuntimeResourceClaim =
-                        decode_json(&row.text(1)?, "runtime resource claim")?;
-                    if claim.server_instance_key.is_some() {
-                        live.push(row.text(0)?);
-                    }
-                }
-                drop(rows);
-                for request_id in &live {
-                    write_claim_server(conn, request_id, &concrete_key).await?;
-                }
-                Ok(!live.is_empty())
-            })
-        })
-        .await?;
-    if moved {
-        db.provider_admission_changed();
-    }
-    Ok(moved)
-}
-
-/// Return a leased launch to the queue, keeping its place (`enqueue_seq`),
-/// because where it would start changed while it waited: its claim and
-/// prepared capability become `capability`'s, and its recorded route
-/// becomes `route` and `pool_ineligible_reason`. Nothing has started. Fenced
-/// on the lease generation; answers whether it held.
-#[allow(clippy::too_many_arguments)]
-pub async fn readmit_ordinary_launch(
-    db: &LocalDb,
-    request_id: &str,
-    generation: i64,
-    capability: &PreparedRuntimeCapability,
-    requires_network: bool,
     route: &str,
     pool_ineligible_reason: Option<&str>,
-    now: i64,
-) -> DbResult<bool> {
-    let mut claim = capability.claim.clone();
-    claim.requires_network = requires_network;
-    let claim_json = encode_json(&claim, "runtime resource claim")?;
-    let mut capability = capability.clone();
-    capability.claim = claim;
-    let capability_json = encode_json(&capability, "ordinary runtime capability")?;
-    let (request_id, route, reason) = (
-        request_id.to_string(),
-        route.to_string(),
-        pool_ineligible_reason.map(str::to_string),
-    );
-    let readmitted = db
-        .write(move |conn| {
-            let (request_id, route, reason, claim_json, capability_json) = (
-                request_id.clone(),
-                route.clone(),
-                reason.clone(),
-                claim_json.clone(),
-                capability_json.clone(),
-            );
-            Box::pin(async move {
-                let changed = conn
-                    .execute(
-                        "UPDATE runtime_admission_requests SET state='queued',claim_json=?3,updated_at=?4
-                          WHERE request_id=?1 AND lease_generation=?2 AND state='leased'",
-                        params![request_id.clone(), generation, claim_json, now],
-                    )
-                    .await?;
-                if changed != 1 {
-                    return Ok(false);
-                }
-                conn.execute(
-                    "UPDATE prepared_ordinary_launches
-                        SET runtime_capability_json=?2,route=?3,pool_ineligible_reason=?4
-                      WHERE request_id=?1",
-                    params![request_id, capability_json, route, reason],
-                )
-                .await?;
-                Ok(true)
-            })
-        })
-        .await?;
-    if readmitted {
-        db.provider_admission_changed();
-    }
-    Ok(readmitted)
+) -> DbResult<()> {
+    db.execute(
+        "UPDATE prepared_ordinary_launches SET route=?2,pool_ineligible_reason=?3 WHERE run_id=?1",
+        params![
+            run_id.to_string(),
+            route.to_string(),
+            pool_ineligible_reason.map(str::to_string)
+        ],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Requeue leases owned by a runner process which is being reconstructed after
@@ -1207,7 +935,6 @@ pub async fn lease_next_admission_with_capacity(
             MemoryPriority::Interactive,
             None,
             None,
-            None,
         )
         .await?
         {
@@ -1361,10 +1088,7 @@ pub enum MemoryPriority<'a> {
     /// waiting on a batch process. It has no empty-lane exemption: on a host
     /// that interactive work has filled, batch work waiting is the intended
     /// outcome.
-    YieldsTo {
-        workspace: &'a str,
-        room: &'a SharedServerRoom,
-    },
+    YieldsTo(&'a str),
 }
 
 /// Writes the host's spawn guard row inside the caller's transaction.
@@ -1393,187 +1117,14 @@ fn adds_resident_process(claim: &RuntimeResourceClaim, resident_servers: &HashSe
             .is_none_or(|key| !resident_servers.contains(key))
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct SharedServerRoom(HashSet<String>);
-
-impl SharedServerRoom {
-    pub fn new(pool_keys: HashSet<String>) -> Self {
-        Self(pool_keys)
-    }
-
-    pub fn admits(&self, pool_key: &str) -> bool {
-        self.0.contains(pool_key)
-    }
-}
-
-fn joins_shared_server(claim: &RuntimeResourceClaim, room: Option<&SharedServerRoom>) -> bool {
-    claim.server_instance_key.as_deref().is_some_and(|key| {
-        !key.contains(CONCRETE_KEY_SEPARATOR) && room.is_some_and(|room| room.admits(key))
-    })
-}
-
-const CONCRETE_KEY_SEPARATOR: char = '#';
-
-struct LiveClaim {
-    workspace: String,
-    lane: String,
-    spawning: bool,
-    claim: RuntimeResourceClaim,
-}
-
-#[derive(Debug, Clone, Default)]
-struct LaneCharge {
-    process_units: u64,
-    stream_units: u64,
-    occupied: u64,
-    in_flight_requests: u64,
-    in_flight_estimated_bytes: u64,
-    in_flight_unestimated: u64,
-    unit_keys: HashSet<String>,
-}
-
-impl LaneCharge {
-    fn seeded(open_servers: Option<&HashSet<String>>) -> Self {
-        let unit_keys = open_servers.cloned().unwrap_or_default();
-        Self {
-            process_units: unit_keys.len() as u64,
-            unit_keys,
-            ..Self::default()
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct ChargeLedger {
-    lanes: HashMap<(String, String), LaneCharge>,
-    open_servers: HashMap<String, HashSet<String>>,
-    spawned_servers: HashSet<String>,
-    in_flight_estimated_bytes: u64,
-    in_flight_unestimated: u64,
-}
-
-impl ChargeLedger {
-    fn new(open_servers: Vec<(String, String)>, claims: Vec<LiveClaim>) -> Self {
-        let mut ledger = Self::default();
-        for (lane, key) in open_servers {
-            ledger.open_servers.entry(lane).or_default().insert(key);
-        }
-        ledger.spawned_servers = ledger
-            .open_servers
-            .values()
-            .flatten()
-            .cloned()
-            .chain(
-                claims
-                    .iter()
-                    .filter(|live| !live.spawning)
-                    .filter_map(|live| live.claim.server_instance_key.clone()),
-            )
-            .collect();
-        for live in claims {
-            let open = ledger.open_servers.get(&live.lane);
-            let entry = ledger
-                .lanes
-                .entry((live.workspace, live.lane.clone()))
-                .or_insert_with(|| LaneCharge::seeded(open));
-            let claim = &live.claim;
-            entry.occupied += 1;
-            entry.stream_units += u64::from(claim.logical_stream_units);
-            if adds_resident_process(claim, &entry.unit_keys) {
-                entry.process_units += u64::from(claim.resident_process_units);
-                if let Some(key) = &claim.server_instance_key {
-                    entry.unit_keys.insert(key.clone());
-                }
-            }
-            if !live.spawning {
-                continue;
-            }
-            entry.in_flight_requests += 1;
-            let spawns = claim.resident_process_units > 0
-                && claim
-                    .server_instance_key
-                    .as_ref()
-                    .is_none_or(|key| ledger.spawned_servers.insert(key.clone()));
-            if spawns {
-                match claim.estimated_memory_bytes {
-                    Some(bytes) => {
-                        entry.in_flight_estimated_bytes =
-                            entry.in_flight_estimated_bytes.saturating_add(bytes);
-                        ledger.in_flight_estimated_bytes =
-                            ledger.in_flight_estimated_bytes.saturating_add(bytes);
-                    }
-                    None => {
-                        entry.in_flight_unestimated += 1;
-                        ledger.in_flight_unestimated += 1;
-                    }
-                }
-            }
-        }
-        ledger
-    }
-
-    async fn load(conn: &crate::storage::TrackedConnection) -> DbResult<Self> {
-        let mut rows = conn
-            .query(
-                "SELECT resource_lane,pool_key,server_id FROM codex_pool_servers WHERE exited_at IS NULL",
-                (),
-            )
-            .await?;
-        let mut open_servers = Vec::new();
-        while let Some(row) = rows.next().await? {
-            open_servers.push((
-                row.text(0)?,
-                format!("{}{CONCRETE_KEY_SEPARATOR}{}", row.text(1)?, row.text(2)?),
-            ));
-        }
-        drop(rows);
-        let mut rows = conn
-            .query(
-                "SELECT workspace_key,resource_lane,state,claim_json FROM runtime_admission_requests
-                  WHERE state IN ('leased','starting','active')
-                  ORDER BY enqueue_seq,workspace_key,resource_lane,request_id",
-                (),
-            )
-            .await?;
-        let mut claims = Vec::new();
-        while let Some(row) = rows.next().await? {
-            claims.push(LiveClaim {
-                workspace: row.text(0)?,
-                lane: row.text(1)?,
-                spawning: matches!(row.text(2)?.as_str(), "leased" | "starting"),
-                claim: decode_json(&row.text(3)?, "live runtime resource claim")?,
-            });
-        }
-        Ok(Self::new(open_servers, claims))
-    }
-
-    fn open_server_lanes(&self) -> impl Iterator<Item = &String> {
-        self.open_servers.keys()
-    }
-
-    fn lane(&self, workspace: &str, lane: &str) -> LaneCharge {
-        self.lanes
-            .get(&(workspace.to_string(), lane.to_string()))
-            .cloned()
-            .unwrap_or_else(|| LaneCharge::seeded(self.open_servers.get(lane)))
-    }
-
-    fn has_spawned(&self, key: &str) -> bool {
-        self.spawned_servers.contains(key)
-    }
-
-    fn in_flight_bytes(&self, unmeasured_claim_bytes: u64) -> u64 {
-        self.in_flight_estimated_bytes.saturating_add(
-            self.in_flight_unestimated
-                .saturating_mul(unmeasured_claim_bytes),
-        )
-    }
-}
-
 /// Lease the next queued request that fits both the unit ceilings in `capacity`
 /// and, when `memory` is measured, the host memory envelope.
 ///
-/// An interactive lane holding nothing at all always admits one request, so a host below its
+/// Memory is charged only for spawns the probe cannot see yet: `leased` and
+/// `starting` rows, on every lane of every workspace in this ledger, because
+/// all of them spawn on this host. An `active` row's process is resident, so
+/// the measured `available_bytes` already accounts for it. An interactive lane
+/// holding nothing at all always admits one request, so a host below its
 /// reserve still makes progress (the executor substrate follows the same
 /// liveness rule); a batch lane also keeps room for interactive launches (see
 /// [`MemoryPriority`]). An unmeasured host admits on memory: the unit ceilings
@@ -1615,41 +1166,72 @@ pub async fn lease_next_admission_within(
     priority: MemoryPriority<'_>,
     process_floor: Option<&cairn_common::pipe_health::PipeHealthAssessment>,
     host_offline: Option<&HostOfflineHold>,
-    shared_room: Option<&SharedServerRoom>,
 ) -> DbResult<LeaseDecision> {
     let (workspace, lane, owner) = (workspace.to_string(), lane.to_string(), owner.to_string());
-    let shared_room = shared_room.cloned();
     let process_floor = process_floor.filter(|floor| !floor.admits()).cloned();
     let host_offline = host_offline.cloned();
     let offline = host_offline.is_some();
     let held_offline = move |claim: &RuntimeResourceClaim| offline && claim.requires_network;
-    let (yields_to, yielded_room) = match priority {
-        MemoryPriority::Interactive => (None, SharedServerRoom::default()),
-        MemoryPriority::YieldsTo { workspace, room } => (Some(workspace.to_string()), room.clone()),
+    let yields_to = match priority {
+        MemoryPriority::Interactive => None,
+        MemoryPriority::YieldsTo(interactive) => Some(interactive.to_string()),
     };
     enum Outcome {
         Leased(String),
         Empty,
         Blocked(String, LaneShortfall, u64),
     }
-    let outcome = db.write(move |conn| { let (workspace,lane,owner,yields_to,yielded_room,process_floor,host_offline,shared_room)=(workspace.clone(),lane.clone(),owner.clone(),yields_to.clone(),yielded_room.clone(),process_floor.clone(),host_offline.clone(),shared_room.clone()); Box::pin(async move {
+    let outcome = db.write(move |conn| { let (workspace,lane,owner,yields_to,process_floor,host_offline)=(workspace.clone(),lane.clone(),owner.clone(),yields_to.clone(),process_floor.clone(),host_offline.clone()); Box::pin(async move {
         conn.execute("INSERT OR IGNORE INTO runtime_admission_cursors(workspace_key,resource_lane) VALUES(?1,?2)", params![workspace.clone(),lane.clone()]).await?;
         let mut cursor = conn.query("SELECT urgent_streak FROM runtime_admission_cursors WHERE workspace_key=?1 AND resource_lane=?2", params![workspace.clone(),lane.clone()]).await?;
         let streak = cursor.next().await?.expect("cursor row").i64(0)?;
         let prefer_urgent = streak < DEFAULT_URGENT_BURST;
-        let ledger = ChargeLedger::load(conn).await?;
-        let LaneCharge {
-            process_units: active_process_units,
-            stream_units: active_stream_units,
-            occupied,
-            in_flight_requests,
-            unit_keys,
-            ..
-        } = ledger.lane(&workspace, &lane);
+        let mut active_rows = conn.query("SELECT claim_json,state FROM runtime_admission_requests WHERE workspace_key=?1 AND resource_lane=?2 AND state IN ('leased','starting','active')", params![workspace.clone(),lane.clone()]).await?;
+        let mut occupied = 0_u64;
+        let mut in_flight_requests = 0_u64;
+        let mut in_flight_bytes = 0_u64;
+        let mut active_process_units = 0_u64;
+        let mut active_stream_units = 0_u64;
+        let mut resident_servers = HashSet::new();
+        while let Some(active_row) = active_rows.next().await? {
+            let claim: RuntimeResourceClaim = serde_json::from_str(&active_row.text(0)?)
+                .map_err(|error| DbError::internal(format!("invalid active runtime resource claim: {error}")))?;
+            let spawning = matches!(active_row.text(1)?.as_str(), "leased" | "starting");
+            occupied += 1;
+            active_stream_units += u64::from(claim.logical_stream_units);
+            if spawning {
+                in_flight_requests += 1;
+            }
+            if adds_resident_process(&claim, &resident_servers) {
+                active_process_units += u64::from(claim.resident_process_units);
+                if spawning {
+                    in_flight_bytes = in_flight_bytes
+                        .saturating_add(memory.map_or(0, |memory| memory.charge(&claim)));
+                }
+                if let Some(key) = &claim.server_instance_key {
+                    resident_servers.insert(key.clone());
+                }
+            }
+        }
         // Units are a lane's own, but memory is one host: a spawn in flight on
         // any other lane (another private lane, an ephemeral call, a team
         // launch) spends the same headroom the probe has not seen yet.
-        let in_flight_bytes = memory.map_or(0, |memory| ledger.in_flight_bytes(memory.unmeasured_claim_bytes));
+        let mut other_rows = conn.query("SELECT workspace_key,resource_lane,claim_json FROM runtime_admission_requests WHERE NOT (workspace_key=?1 AND resource_lane=?2) AND state IN ('leased','starting')", params![workspace.clone(),lane.clone()]).await?;
+        let mut other_servers = HashSet::new();
+        while let Some(other_row) = other_rows.next().await? {
+            let other_lane = (other_row.text(0)?, other_row.text(1)?);
+            let claim: RuntimeResourceClaim = serde_json::from_str(&other_row.text(2)?)
+                .map_err(|error| DbError::internal(format!("invalid in-flight runtime resource claim: {error}")))?;
+            let new_process = claim.resident_process_units > 0
+                && match &claim.server_instance_key {
+                    None => true,
+                    Some(key) => other_servers.insert((other_lane, key.clone())),
+                };
+            if new_process {
+                in_flight_bytes = in_flight_bytes
+                    .saturating_add(memory.map_or(0, |memory| memory.charge(&claim)));
+            }
+        }
 
         // A batch lane leaves room for the interactive launches waiting on this
         // host: each queued launch that would add a process, and at least one
@@ -1657,31 +1239,41 @@ pub async fn lease_next_admission_within(
         let interactive_room = match (memory, &yields_to) {
             (Some(memory), Some(interactive)) => {
                 let interactive_sql = format!(
-                    "SELECT claim_json FROM runtime_admission_requests
-                     WHERE workspace_key=?1 AND state='queued' AND {RUN_QUEUE_ALLOWS_ADMISSION_SQL}
+                    "SELECT resource_lane,state,claim_json FROM runtime_admission_requests
+                     WHERE workspace_key=?1 AND state IN ('queued','leased','starting','active')
+                       AND (state<>'queued' OR {RUN_QUEUE_ALLOWS_ADMISSION_SQL})
                      ORDER BY enqueue_seq"
                 );
                 let mut rows = conn.query(&interactive_sql, params![interactive.clone()]).await?;
-                let mut charged = HashSet::new();
-                let mut room = 0_u64;
+                let mut servers = HashSet::new();
+                let mut queued = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    let claim: RuntimeResourceClaim = serde_json::from_str(&row.text(0)?)
+                    let interactive_lane = row.text(0)?;
+                    let claim: RuntimeResourceClaim = serde_json::from_str(&row.text(2)?)
                         .map_err(|error| DbError::internal(format!("invalid interactive runtime resource claim: {error}")))?;
-                    if held_offline(&claim)
-                        || claim.resident_process_units == 0
-                        || joins_shared_server(&claim, Some(&yielded_room))
-                    {
-                        continue;
-                    }
-                    let spawns = claim
-                        .server_instance_key
-                        .as_ref()
-                        .is_none_or(|key| !ledger.has_spawned(key) && charged.insert(key.clone()));
-                    if spawns {
-                        room = room.saturating_add(memory.charge(&claim));
+                    if row.text(1)? == "queued" {
+                        // A session held for the network will not spawn until
+                        // the route returns, so it reserves no room now.
+                        if held_offline(&claim) {
+                            continue;
+                        }
+                        queued.push((interactive_lane, claim));
+                    } else if let Some(key) = &claim.server_instance_key {
+                        servers.insert((interactive_lane, key.clone()));
                     }
                 }
-                room.max(memory.unmeasured_claim_bytes)
+                queued
+                    .into_iter()
+                    .filter(|(interactive_lane, claim)| {
+                        claim.resident_process_units > 0
+                            && claim
+                                .server_instance_key
+                                .as_ref()
+                                .is_none_or(|key| servers.insert((interactive_lane.clone(), key.clone())))
+                    })
+                    .map(|(_, claim)| memory.charge(&claim))
+                    .fold(0_u64, u64::saturating_add)
+                    .max(memory.unmeasured_claim_bytes)
             }
             _ => 0,
         };
@@ -1708,9 +1300,7 @@ pub async fn lease_next_admission_within(
                 network_held.push(id);
                 continue;
             }
-            let candidate_process_units = if !joins_shared_server(&candidate, shared_room.as_ref())
-                && adds_resident_process(&candidate, &unit_keys)
-            {
+            let candidate_process_units = if adds_resident_process(&candidate, &resident_servers) {
                 u64::from(candidate.resident_process_units)
             } else {
                 0
@@ -1810,75 +1400,102 @@ pub async fn lease_next_admission_within(
     }
 }
 
+/// One lane's non-terminal admission rows, summed the way the lease sums them.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaneOccupancy {
     pub lane: String,
+    /// Resident-process units held by `leased`/`starting`/`active` rows.
     pub active_units: u64,
     /// `leased`/`starting` rows: spawns the host probe cannot see yet.
     pub in_flight_requests: u64,
     pub in_flight_estimated_bytes: u64,
+    /// In-flight claims that declared no memory estimate.
     pub in_flight_unestimated: u64,
     pub queued: u64,
     /// The largest per-process estimate any non-terminal claim declared.
     pub typical_claim_bytes: Option<u64>,
 }
 
+/// Every lane of `workspace` that holds a non-terminal admission row.
 pub async fn lane_occupancy(db: &LocalDb, workspace: &str) -> DbResult<Vec<LaneOccupancy>> {
-    let workspace = workspace.to_string();
-    db.read(move |conn| {
-        Box::pin(async move {
-            let ledger = ChargeLedger::load(conn).await?;
-            let mut rows = conn
-                .query(
-                    "SELECT resource_lane,state,claim_json FROM runtime_admission_requests WHERE workspace_key=?1 AND state IN ('queued','leased','starting','active')",
-                    params![workspace.clone()],
-                )
-                .await?;
-            let mut lanes: BTreeMap<String, LaneOccupancy> = BTreeMap::new();
-            if workspace != CALL_ADMISSION_WORKSPACE {
-                for lane in ledger.open_server_lanes() {
-                    lanes.insert(
-                        lane.clone(),
-                        LaneOccupancy {
-                            lane: lane.clone(),
-                            ..LaneOccupancy::default()
-                        },
-                    );
+    let rows = db
+        .query_all(
+            "SELECT resource_lane,state,claim_json FROM runtime_admission_requests WHERE workspace_key=?1 AND state IN ('queued','leased','starting','active') ORDER BY resource_lane,enqueue_seq",
+            (workspace.to_string(),),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        )
+        .await?;
+    let mut lanes: Vec<LaneOccupancy> = Vec::new();
+    let mut resident_servers: HashSet<(String, String)> = HashSet::new();
+    for (lane, state, claim_json) in rows {
+        let claim: RuntimeResourceClaim = decode_json(&claim_json, "runtime resource claim")?;
+        if lanes.last().is_none_or(|last| last.lane != lane) {
+            lanes.push(LaneOccupancy {
+                lane: lane.clone(),
+                ..LaneOccupancy::default()
+            });
+        }
+        let entry = lanes.last_mut().expect("lane pushed above");
+        entry.typical_claim_bytes = entry.typical_claim_bytes.max(claim.estimated_memory_bytes);
+        if state == "queued" {
+            entry.queued += 1;
+            continue;
+        }
+        let spawning = matches!(state.as_str(), "leased" | "starting");
+        if spawning {
+            entry.in_flight_requests += 1;
+        }
+        let new_process = claim.resident_process_units > 0
+            && claim
+                .server_instance_key
+                .as_ref()
+                .is_none_or(|key| resident_servers.insert((lane.clone(), key.clone())));
+        if new_process {
+            entry.active_units += u64::from(claim.resident_process_units);
+            if spawning {
+                match claim.estimated_memory_bytes {
+                    Some(bytes) => {
+                        entry.in_flight_estimated_bytes =
+                            entry.in_flight_estimated_bytes.saturating_add(bytes)
+                    }
+                    None => entry.in_flight_unestimated += 1,
                 }
             }
-            while let Some(row) = rows.next().await? {
-                let lane = row.text(0)?;
-                let claim: RuntimeResourceClaim = decode_json(&row.text(2)?, "runtime resource claim")?;
-                let entry = lanes.entry(lane.clone()).or_insert_with(|| LaneOccupancy {
-                    lane,
-                    ..LaneOccupancy::default()
-                });
-                entry.typical_claim_bytes = entry.typical_claim_bytes.max(claim.estimated_memory_bytes);
-                if row.text(1)? == "queued" {
-                    entry.queued += 1;
-                }
-            }
-            Ok(lanes
-                .into_values()
-                .map(|mut occupancy| {
-                    let charge = ledger.lane(&workspace, &occupancy.lane);
-                    occupancy.active_units = charge.process_units;
-                    occupancy.in_flight_requests = charge.in_flight_requests;
-                    occupancy.in_flight_estimated_bytes = charge.in_flight_estimated_bytes;
-                    occupancy.in_flight_unestimated = charge.in_flight_unestimated;
-                    occupancy
-                })
-                .collect())
-        })
-    })
-    .await
+        }
+    }
+    Ok(lanes)
 }
 
+/// Bytes charged for spawns in flight anywhere on this host: every `leased` or
+/// `starting` row that adds a process, across every workspace and lane in this
+/// ledger. The same sum a lease nets out of the measured headroom, so a surface
+/// reports the headroom the lease decided against.
 pub async fn host_in_flight_bytes(db: &LocalDb, unmeasured_claim_bytes: u64) -> DbResult<u64> {
-    let ledger = db
-        .read(|conn| Box::pin(async move { ChargeLedger::load(conn).await }))
+    let rows = db
+        .query_all(
+            "SELECT workspace_key,resource_lane,claim_json FROM runtime_admission_requests WHERE state IN ('leased','starting')",
+            (),
+            |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
+        )
         .await?;
-    Ok(ledger.in_flight_bytes(unmeasured_claim_bytes))
+    let mut servers: HashSet<(String, String, String)> = HashSet::new();
+    let mut bytes = 0_u64;
+    for (workspace, lane, claim_json) in rows {
+        let claim: RuntimeResourceClaim = decode_json(&claim_json, "runtime resource claim")?;
+        let new_process = claim.resident_process_units > 0
+            && claim
+                .server_instance_key
+                .as_ref()
+                .is_none_or(|key| servers.insert((workspace, lane, key.clone())));
+        if new_process {
+            bytes = bytes.saturating_add(
+                claim
+                    .estimated_memory_bytes
+                    .unwrap_or(unmeasured_claim_bytes),
+            );
+        }
+    }
+    Ok(bytes)
 }
 
 /// What a private lane admits against and where it stands, as one projection:
@@ -2283,7 +1900,7 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
         now: 1,
     };
     let admission =
-        enqueue_prepared_ordinary_launch(&db, ordinary_request.clone(), launch.clone(), None, None)
+        enqueue_prepared_ordinary_launch(&db, ordinary_request.clone(), launch.clone(), None)
             .await
             .unwrap();
     assert_eq!(admission.request_id, "ordinary");
@@ -2302,7 +1919,7 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
     let mut duplicate_launch = launch.clone();
     duplicate_launch.request_id = "duplicate-wake".into();
     let duplicate =
-        enqueue_prepared_ordinary_launch(&db, duplicate_request, duplicate_launch, None, None)
+        enqueue_prepared_ordinary_launch(&db, duplicate_request, duplicate_launch, None)
             .await
             .unwrap();
     assert_eq!(duplicate.request_id, admission.request_id);
@@ -2370,7 +1987,6 @@ async fn prepared_ordinary_launch_round_trips_and_is_immutable() {
             now: 1,
         },
         live_launch,
-        None,
         None,
     )
     .await
@@ -3133,7 +2749,6 @@ mod tests {
             MemoryPriority::Interactive,
             None,
             None,
-            None,
         )
         .await
         .unwrap()
@@ -3164,11 +2779,7 @@ mod tests {
             capacity,
             memory,
             None,
-            MemoryPriority::YieldsTo {
-                workspace: INTERACTIVE,
-                room: &SharedServerRoom::default(),
-            },
-            None,
+            MemoryPriority::YieldsTo(INTERACTIVE),
             None,
             None,
         )
@@ -3188,7 +2799,6 @@ mod tests {
             None,
             Some(SpawnWindow { warming, window: 4 }),
             MemoryPriority::Interactive,
-            None,
             None,
             None,
         )
@@ -3377,7 +2987,6 @@ mod tests {
                         envelope(2_000, 1_000),
                         None,
                         MemoryPriority::Interactive,
-                        None,
                         None,
                         None,
                     ))
@@ -3682,7 +3291,6 @@ mod tests {
             MemoryPriority::Interactive,
             None,
             hold,
-            None,
         )
         .await
         .unwrap()
@@ -3781,13 +3389,9 @@ mod tests {
                 unbounded(),
                 envelope(1_000 + 1_024 + 450, 1_000),
                 None,
-                MemoryPriority::YieldsTo {
-                    workspace: INTERACTIVE,
-                    room: &SharedServerRoom::default(),
-                },
+                MemoryPriority::YieldsTo(INTERACTIVE),
                 None,
                 hold.as_ref(),
-                None,
             )
             .await
             .unwrap()
@@ -3840,7 +3444,6 @@ mod tests {
                 None,
                 MemoryPriority::Interactive,
                 floor.as_ref(),
-                None,
                 None,
             )
             .await
@@ -4311,359 +3914,6 @@ mod tests {
         .await
         .unwrap()
         .is_none());
-    }
-
-    /// A shared server's row on the `process` lane of workspace `w`, open.
-    async fn open_server(db: &LocalDb, server_id: &str, pool_key: &str) {
-        db.execute(
-            "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,started_at) VALUES(?1,?2,'process',1)",
-            (server_id.to_string(), pool_key.to_string()),
-        )
-        .await
-        .unwrap();
-    }
-
-    fn ceiling(units: u32) -> RuntimeResourceCapacity {
-        RuntimeResourceCapacity {
-            resident_process_units: units,
-            logical_stream_units: u32::MAX,
-        }
-    }
-
-    fn units_blocked(decision: &LeaseDecision, active: u64) -> bool {
-        matches!(
-            decision,
-            LeaseDecision::Blocked {
-                shortfall: LaneShortfall::Units { active: a, .. },
-                ..
-            } if *a == active
-        )
-    }
-
-    /// An open shared server is one process unit on its lane however many
-    /// claims name it, on that lane or another, and its spawn is not charged
-    /// to host memory again by a claim in flight on either lane.
-    #[tokio::test]
-    async fn an_open_shared_server_is_charged_once_across_lanes() {
-        let db = crate::storage::migrated_test_db("admission-open-server.db").await;
-        open_server(&db, "s1", "codex:k@codex-1").await;
-        let concrete = "codex:k@codex-1#s1";
-        enqueue_admission_request(&db, claimed_request("here", false, 1, 1, Some(concrete), 1))
-            .await
-            .unwrap();
-        let mut elsewhere = claimed_request("elsewhere", false, 2, 1, Some(concrete), 1);
-        elsewhere.resource_lane = "other".into();
-        enqueue_admission_request(&db, elsewhere).await.unwrap();
-        assert_eq!(leased_id(lease_within(&db, ceiling(1), None).await), "here");
-        lease_next_admission_within(
-            &db,
-            "w",
-            "other",
-            "runner",
-            10,
-            300,
-            unbounded(),
-            None,
-            None,
-            MemoryPriority::Interactive,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        // Room for exactly one unmeasured claim above the reserve.
-        enqueue_admission_request(&db, claimed_request("dedicated", false, 3, 1, None, 1))
-            .await
-            .unwrap();
-        let decision = lease_within(&db, ceiling(2), envelope(1024 + 1024, 1024)).await;
-        assert_eq!(
-            leased_id(decision),
-            "dedicated",
-            "the server and both claims on it cost one unit and no in-flight memory"
-        );
-    }
-
-    /// A server's unit is freed once its exit is confirmed.
-    #[tokio::test]
-    async fn a_closed_shared_server_frees_its_unit() {
-        let db = crate::storage::migrated_test_db("admission-closed-server.db").await;
-        open_server(&db, "s1", "codex:k@codex-1").await;
-        enqueue_admission_request(&db, claimed_request("dedicated", false, 1, 1, None, 1))
-            .await
-            .unwrap();
-        assert!(units_blocked(&lease_within(&db, ceiling(1), None).await, 1));
-        close_pool_server(&db, "s1", 5).await.unwrap();
-        assert_eq!(
-            leased_id(lease_within(&db, ceiling(1), None).await),
-            "dedicated"
-        );
-    }
-
-    const POOL: &str = "codex:k@codex-1";
-
-    fn on(mut request: NewAdmissionRequest, workspace: &str, lane: &str) -> NewAdmissionRequest {
-        request.workspace_key = workspace.into();
-        request.resource_lane = lane.into();
-        request
-    }
-
-    async fn open_server_on(db: &LocalDb, server_id: &str, lane: &str) {
-        db.execute(
-            "INSERT INTO codex_pool_servers(server_id,pool_key,resource_lane,started_at) VALUES(?1,?2,?3,1)",
-            (server_id.to_string(), POOL.to_string(), lane.to_string()),
-        )
-        .await
-        .unwrap();
-    }
-
-    async fn set_state(db: &LocalDb, id: &str, state: &str) {
-        db.execute(
-            "UPDATE runtime_admission_requests SET state=?2 WHERE request_id=?1",
-            (id.to_string(), state.to_string()),
-        )
-        .await
-        .unwrap();
-    }
-
-    async fn lease_on(
-        db: &LocalDb,
-        (workspace, lane): (&str, &str),
-        capacity: RuntimeResourceCapacity,
-        memory: Option<HostMemoryEnvelope>,
-        priority: MemoryPriority<'_>,
-        room: Option<&SharedServerRoom>,
-    ) -> LeaseDecision {
-        lease_next_admission_within(
-            db, workspace, lane, "runner", 10, 300, capacity, memory, None, priority, None, None,
-            room,
-        )
-        .await
-        .unwrap()
-    }
-
-    fn pool_room() -> SharedServerRoom {
-        SharedServerRoom::new(HashSet::from([POOL.to_string()]))
-    }
-
-    async fn host_spawns(db: &LocalDb) -> i64 {
-        db.query_opt_i64(
-            "SELECT process_leases FROM runtime_admission_host_guard WHERE host='local'",
-            (),
-        )
-        .await
-        .unwrap()
-        .unwrap_or(0)
-    }
-
-    #[tokio::test]
-    async fn an_open_servers_in_flight_claim_charges_no_memory_on_another_lane() {
-        for joined_lane in ["process", "third"] {
-            let db = crate::storage::migrated_test_db(&format!(
-                "admission-open-server-in-flight-{joined_lane}.db"
-            ))
-            .await;
-            open_server(&db, "s1", POOL).await;
-            let concrete = format!("{POOL}#s1");
-            enqueue_admission_request(
-                &db,
-                on(
-                    claimed_request("joined", false, 1, 1, Some(&concrete), 1),
-                    "w",
-                    joined_lane,
-                ),
-            )
-            .await
-            .unwrap();
-            set_state(&db, "joined", "starting").await;
-            enqueue_admission_request(&db, on(request("busy", false, 2), "w", "other"))
-                .await
-                .unwrap();
-            set_state(&db, "busy", "active").await;
-            enqueue_admission_request(&db, on(request("dedicated", false, 3), "w", "other"))
-                .await
-                .unwrap();
-            let decision = lease_on(
-                &db,
-                ("w", "other"),
-                unbounded(),
-                envelope(1024 + 1024, 1024),
-                MemoryPriority::Interactive,
-                None,
-            )
-            .await;
-            assert_eq!(
-                leased_id(decision),
-                "dedicated",
-                "a claim starting on the open server, on lane {joined_lane}, charges nothing"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn every_surface_counts_the_ledger_the_lease_admits_against() {
-        let db = crate::storage::migrated_test_db("admission-one-ledger.db").await;
-        open_server(&db, "s1", POOL).await;
-        open_server_on(&db, "s9", "idle").await;
-        let (s1, s2) = (format!("{POOL}#s1"), format!("{POOL}#s2"));
-        type Row<'a> = (
-            &'a str,
-            &'a str,
-            &'a str,
-            Option<&'a String>,
-            Option<u64>,
-            &'a str,
-        );
-        let rows: [Row; 7] = [
-            ("d1", "w", "process", Some(&s2), Some(300 * MIB), "starting"),
-            ("a1", "w", "process", Some(&s1), None, "active"),
-            ("a2", "w", "process", Some(&s1), None, "starting"),
-            ("b1", "w", "other", Some(&s1), None, "starting"),
-            ("c1", "w2", "process", Some(&s1), None, "starting"),
-            (
-                "d2",
-                "w2",
-                "process",
-                Some(&s2),
-                Some(300 * MIB),
-                "starting",
-            ),
-            ("e1", "w", "process", None, Some(450 * MIB), "starting"),
-        ];
-        for (now, (id, workspace, lane, key, bytes, state)) in (1..).zip(rows) {
-            let mut request = on(
-                claimed_request(id, false, now, 1, key.map(String::as_str), 1),
-                workspace,
-                lane,
-            );
-            request.resource_claim.estimated_memory_bytes = bytes;
-            enqueue_admission_request(&db, request).await.unwrap();
-            set_state(&db, id, state).await;
-        }
-
-        let host = host_in_flight_bytes(&db, 1024 * MIB).await.unwrap();
-        assert_eq!(
-            host,
-            (300 + 450) * MIB,
-            "the unopened server once, the dedicated spawn, nothing for the open one"
-        );
-        let occupancy = lane_occupancy(&db, "w").await.unwrap();
-        let lane = |name: &str| {
-            let lane = occupancy.iter().find(|lane| lane.lane == name).unwrap();
-            (
-                lane.active_units,
-                lane.in_flight_requests,
-                lane.in_flight_estimated_bytes,
-                lane.in_flight_unestimated,
-                lane.queued,
-            )
-        };
-        assert_eq!(lane("process"), (3, 3, (300 + 450) * MIB, 0, 0));
-        assert_eq!(
-            lane("other"),
-            (1, 1, 0, 0, 0),
-            "a claim starting on an open server adds no in-flight memory"
-        );
-        assert_eq!(
-            lane("idle"),
-            (1, 0, 0, 0, 0),
-            "an open server on a lane with no rows at all holds its unit"
-        );
-        assert!(
-            lane_occupancy(&db, CALL_ADMISSION_WORKSPACE)
-                .await
-                .unwrap()
-                .is_empty(),
-            "the call workspace never leases a shared server's lane"
-        );
-
-        enqueue_admission_request(&db, estimated("big", 100, Some(10_000 * MIB)))
-            .await
-            .unwrap();
-        match lease_within(&db, unbounded(), envelope(2_000, 1_000)).await {
-            LeaseDecision::Blocked {
-                shortfall:
-                    LaneShortfall::Memory {
-                        in_flight_bytes, ..
-                    },
-                ..
-            } => assert_eq!(
-                in_flight_bytes, host,
-                "the lease nets out what the surface reports"
-            ),
-            other => panic!("expected a memory hold, got {other:?}"),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_bare_pool_key_joins_free_only_where_the_pool_has_room() {
-        let db = crate::storage::migrated_test_db("admission-shared-room.db").await;
-        open_server(&db, "s1", POOL).await;
-        enqueue_admission_request(&db, request("busy", false, 1))
-            .await
-            .unwrap();
-        set_state(&db, "busy", "active").await;
-        enqueue_admission_request(&db, claimed_request("bare", false, 2, 1, Some(POOL), 1))
-            .await
-            .unwrap();
-        let (lane, full) = (("w", "process"), envelope(1_000, 1_000));
-        let interactive = MemoryPriority::Interactive;
-        assert!(units_blocked(
-            &lease_on(&db, lane, ceiling(2), full, interactive, None).await,
-            2
-        ));
-        let spawns = host_spawns(&db).await;
-        let room = pool_room();
-        assert_eq!(
-            leased_id(lease_on(&db, lane, ceiling(2), full, interactive, Some(&room)).await),
-            "bare"
-        );
-        assert_eq!(host_spawns(&db).await, spawns, "a join starts no process");
-
-        set_state(&db, "bare", "cancelled").await;
-        let pinned = format!("{POOL}#s1");
-        enqueue_admission_request(
-            &db,
-            claimed_request("pinned", false, 3, 1, Some(&pinned), 1),
-        )
-        .await
-        .unwrap();
-        assert_eq!(
-            leased_id(lease_on(&db, lane, ceiling(2), full, interactive, None).await),
-            "pinned"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_batch_lane_reserves_no_spawn_for_a_queued_join() {
-        let db = crate::storage::migrated_test_db("admission-batch-join.db").await;
-        open_server(&db, "s1", POOL).await;
-        let mut join = claimed_request("join", false, 1, 1, Some(POOL), 1);
-        join.resource_claim.estimated_memory_bytes = Some(2_000 * MIB);
-        enqueue_admission_request(&db, join).await.unwrap();
-        enqueue_admission_request(&db, batch_request("call", 2))
-            .await
-            .unwrap();
-        let memory = envelope(1_000 + 450 + 1_024, 1_000);
-        let batch = (BATCH, "process");
-        let (none, room) = (SharedServerRoom::default(), pool_room());
-        fn yields(room: &SharedServerRoom) -> MemoryPriority<'_> {
-            MemoryPriority::YieldsTo {
-                workspace: INTERACTIVE,
-                room,
-            }
-        }
-        assert!(matches!(
-            lease_on(&db, batch, unbounded(), memory, yields(&none), None).await,
-            LeaseDecision::Blocked {
-                shortfall: LaneShortfall::Memory { interactive_room_bytes, .. },
-                ..
-            } if interactive_room_bytes == 2_000 * MIB
-        ));
-        assert_eq!(
-            leased_id(lease_on(&db, batch, unbounded(), memory, yields(&room), None).await),
-            "call"
-        );
     }
 
     #[tokio::test]

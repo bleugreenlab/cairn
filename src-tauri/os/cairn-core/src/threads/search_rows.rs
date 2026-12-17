@@ -12,8 +12,8 @@ use cairn_db::turso::Value;
 use crate::resource_support::sql_rows::coerce_for_column;
 use crate::resource_support::sql_rows::load_shape;
 use crate::resource_support::sql_rows::pk_segment;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
-use cairn_core_base::threads::db_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
+use crate::resource_support::sql_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// Keys per `IN (...)` read of a table.
 const KEY_CHUNK: usize = 500;
@@ -22,7 +22,7 @@ const KEY_CHUNK: usize = 500;
 pub struct ThreadStoreRows;
 
 async fn store(thread_id: &str) -> DbResult<Option<std::sync::Arc<LocalDb>>> {
-    cairn_core_base::threads::store::open_existing(thread_id)
+    super::db_store::open_existing(thread_id)
         .await
         .map_err(DbError::Search)
 }

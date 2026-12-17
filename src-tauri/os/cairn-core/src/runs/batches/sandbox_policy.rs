@@ -4,8 +4,8 @@
 use crate::authorization::fence::descriptor_grant;
 use crate::models::Fence;
 use crate::orchestrator::Orchestrator;
+use crate::services::sandbox;
 use cairn_common::shell_words::command_for_classification;
-use cairn_core_base::services::sandbox;
 
 // The fence dial is the only gate on whether a fence profile exists: `allow`,
 // or a spawn with no agent run behind it, has none. What the dial does not
@@ -89,7 +89,7 @@ impl RunCheckout {
     /// project's live checkout. An execution home is neither, so a surface that
     /// runs in one must state its class instead of calling this.
     pub fn infer(cwd: &str) -> Self {
-        if cairn_core_base::jj::is_jj_dir(std::path::Path::new(cwd)) {
+        if crate::jj::is_jj_dir(std::path::Path::new(cwd)) {
             Self::AgentOwned
         } else {
             Self::ProjectLive
@@ -171,7 +171,7 @@ pub struct DeclaredChecks {
 impl DeclaredChecks {
     pub(crate) async fn load(orch: &Orchestrator, project_id: &str, cwd: &str) -> Self {
         let main_repo =
-            cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+            crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
                 .await
                 .ok()
                 .and_then(|(path, _key)| path);
@@ -466,12 +466,11 @@ async fn resolve_run_confinement_for(
             // in-tree project, the pinned store snapshot for a Workspace one. A
             // project whose source cannot be resolved has no shortcuts, so
             // stays fenced.
-            let main_repo = cairn_core_base::projects::crud::resolve_local_repo_path_and_key(
-                &orch.db, project_id,
-            )
-            .await
-            .ok()
-            .and_then(|(path, _key)| path);
+            let main_repo =
+                crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+                    .await
+                    .ok()
+                    .and_then(|(path, _key)| path);
             let checkout = main_repo
                 .as_deref()
                 .map(std::path::Path::new)

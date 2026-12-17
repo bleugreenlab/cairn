@@ -64,7 +64,7 @@ impl std::fmt::Display for DbBrowserError {
 /// The project id a URI's project segment names, or why it names none.
 async fn project_id_of(orch: &Orchestrator, project: &str) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
-    cairn_core_base::run_context::project_id_by_key(&db, project).await
+    crate::callback::run_context::project_id_by_key(&db, project).await
 }
 
 /// A thread URI's project must be the caller's: the browser is a pane of one
@@ -257,17 +257,16 @@ pub async fn write_db_rows(
         .await
         .map_err(DbBrowserError::Refused)?;
     let db = orch.db.for_project(&thread.project).await;
-    let owner_thread_id =
-        cairn_core_base::threads::address::thread_id_in_project(&db, project_id, &thread.home)
-            .await
-            .map_err(|error| DbBrowserError::Failed(error.to_string()))?
-            .ok_or_else(|| {
-                DbBrowserError::Refused(format!(
-                    "{first}: no thread `{}` in {}",
-                    thread.home.path(),
-                    thread.project
-                ))
-            })?;
+    let owner_thread_id = crate::threads::thread_id_in_project(&db, project_id, &thread.home)
+        .await
+        .map_err(|error| DbBrowserError::Failed(error.to_string()))?
+        .ok_or_else(|| {
+            DbBrowserError::Refused(format!(
+                "{first}: no thread `{}` in {}",
+                thread.home.path(),
+                thread.project
+            ))
+        })?;
 
     let origin = RowWriteOrigin {
         instrument: RowWriteInstrument::DbBrowser,

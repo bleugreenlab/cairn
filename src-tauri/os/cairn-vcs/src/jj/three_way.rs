@@ -1,3 +1,36 @@
+//! The advisory three-way content merge behind `cairn:~/rebase`.
+//!
+//! A conflict diagnostic stores three immutable commits and no patches, so both
+//! sides of the merge are recomputable on demand. This module goes one step
+//! further and computes the MERGE itself, line-wise and in this process, which
+//! answers two questions with one primitive:
+//!
+//! 1. What the merged file actually looks like — base, ours, and theirs
+//!    projected together, with everything non-overlapping already resolved.
+//! 2. Whether restoring a path WHOLE from the branch's committed tip (what
+//!    `resolution:"take-committed-tip"` does) would discard incoming work.
+//!
+//! The second is the load-bearing one. `jj restore --from <tip> -- <path>` is
+//! whole-file, so every incoming hunk in a conflicting file that lives OUTSIDE
+//! the conflicting region is discarded along with the region the agent resolved.
+//! The invariant that detects it is one line:
+//!
+//! > The whole-file restore of a path is lossless exactly when
+//! > `completion_candidate(base, ours, theirs) == ours`.
+//!
+//! Where both sides changed the same lines, the candidate takes `ours`, which
+//! reproduces the agent's own resolution. Where both sides only INSERTED lines
+//! at the same spot there was nothing to choose between, so the candidate takes
+//! the union of the two insertions. The merge's clean regions carry the incoming
+//! hunks. So a candidate that still equals the committed tip proves the tip
+//! already holds both sides; a candidate that differs names, precisely, the
+//! incoming work the restore would drop.
+//!
+//! Everything here is ADVISORY, and says so wherever it is rendered. The store's
+//! replay is judged by jj's own merge, never by this one. This exists so an
+//! agent can see the merge before requesting the replay, and so a replay that
+//! would silently throw work away is refused instead.
+
 use super::*;
 use futures::AsyncReadExt as _;
 use jj_lib::backend::{CommitId, FileId, TreeValue};
@@ -8,10 +41,23 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Instant;
 
+/// A cooperative deadline for the in-process merge work in this module.
+///
+/// A jj subprocess is bounded by its environment's operation budget, but the
+/// line merges and block counts here run in this process, where no subprocess
+/// kill reaches them. Deadline-aware entry points check this between files and
+/// between a merge's stages, so an expired budget stops the CPU work at the
+/// next stage boundary instead of carrying every remaining file to the end.
+/// One `diffy` diff or merge of one file is the indivisible unit.
+///
+/// Expiry is reported with the same phrase an exhausted subprocess budget
+/// uses, so [`is_jj_timeout_error`] and the reconcile failure classifier treat
+/// both alike: as a timeout, never as an answer about the file.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MergeDeadline(Option<Instant>);
 
 impl MergeDeadline {
+    /// No deadline: what the pure entry points run under.
     pub const NONE: Self = Self(None);
 
     pub fn at(deadline: Instant) -> Self {
@@ -24,23 +70,35 @@ impl MergeDeadline {
 
     pub fn check(&self, ctx: &str) -> Result<(), String> {
         if self.expired() {
-            // WHY: is_jj_timeout_error and the reconcile failure classifier match the phrase an
-            // exhausted subprocess budget uses, so both expiries classify as timeouts.
             return Err(format!("{ctx} timed out: operation budget exhausted"));
         }
         Ok(())
     }
 }
 
+/// The conflict-marker run length `diffy::merge` writes with its default
+/// options. Asserted by a unit test rather than assumed, because the collapse
+/// below recognizes regions by exactly this run and would silently pass a whole
+/// conflict through as content if diffy ever changed it.
 const MARKER_LEN: usize = 7;
 
+/// What a path's content is at one immutable revision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileContent {
+    /// Present, and valid UTF-8.
     Text(String),
+    /// Not present at that revision — this side added or deleted the path.
+    /// Established by asking jj which paths exist, never by pattern-matching an
+    /// error string, so a real failure stays a failure.
     Absent,
+    /// Present, but not valid UTF-8. A line-wise text merge cannot say anything
+    /// true about it, so it says nothing rather than mangling it.
     Binary,
 }
 
+/// Every file below one repo-relative directory at an immutable revision.
+/// This is the directory companion to [`paths_present_at`]: callers discovering
+/// branch-added migrations cannot name the files before asking the tree.
 pub fn paths_under_at(
     jj: &JjEnv,
     store: &Path,
@@ -69,6 +127,9 @@ pub fn paths_under_at(
 }
 
 impl FileContent {
+    /// The mergeable text for this side. An absent path merges as empty content,
+    /// which is what an add on the other side means; binary content has no text
+    /// answer at all.
     pub fn mergeable(&self) -> Option<&str> {
         match self {
             Self::Text(text) => Some(text),
@@ -78,6 +139,13 @@ impl FileContent {
     }
 }
 
+/// Which of `paths` exist at `rev`, in one call.
+///
+/// Presence is its own question, asked directly. Inferring it from a failed
+/// `jj file show` would mean reading jj's error prose, which conflates "this
+/// path was added on the other side" with "this commit was garbage-collected" —
+/// two answers that must never be confused in a resource whose whole point is
+/// not to substitute one fact for another.
 pub fn paths_present_at(
     jj: &JjEnv,
     store: &Path,
@@ -98,6 +166,12 @@ pub fn paths_present_at(
         .collect())
 }
 
+/// One path's content at one immutable revision. Read-only: nothing is
+/// materialized in any checkout and the store is not mutated.
+///
+/// `present` is the answer [`paths_present_at`] already gave for this revision,
+/// so a caller reading many paths pays one presence probe rather than one per
+/// file.
 pub fn file_at_revision(
     jj: &JjEnv,
     store: &Path,
@@ -108,7 +182,9 @@ pub fn file_at_revision(
     if !present.contains(path) {
         return Ok(FileContent::Absent);
     }
-    // WHY: `run` trims its output, which would rewrite the file's leading and trailing bytes.
+    // `run_bytes` rather than `run`: the trimming runner would eat leading and
+    // trailing whitespace, and a merge that silently rewrites the file's last
+    // byte is worse than no merge at all.
     let bytes = jj.run_bytes(
         store,
         &[
@@ -134,6 +210,8 @@ impl FileContent {
     }
 }
 
+/// One path's UTF-8 text at one revision, or `None` when the path does not
+/// exist there. A binary file is an error: every caller wants to read the text.
 pub fn text_at_revision(
     jj: &JjEnv,
     store: &Path,
@@ -148,6 +226,7 @@ pub fn text_at_revision(
     }
 }
 
+/// The three sides of one path's merge, read from immutable commits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeSides {
     pub base: FileContent,
@@ -155,9 +234,14 @@ pub struct MergeSides {
     pub theirs: FileContent,
 }
 
+/// A diff3-style merge of one file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MergePreview {
+    /// The two sides did not overlap: this is the whole merged file, ready to
+    /// commit as-is.
     Clean(String),
+    /// Overlapping regions remain, rendered with `<<<<<<< ours`,
+    /// `||||||| original`, `=======`, `>>>>>>> theirs` markers.
     Conflicted { text: String, regions: usize },
 }
 
@@ -177,6 +261,8 @@ impl MergePreview {
     }
 }
 
+/// The classic three-way projection: base, ours, and theirs merged line-wise,
+/// with overlapping regions left as diff3 markers.
 pub fn merge_preview(base: &str, ours: &str, theirs: &str) -> MergePreview {
     match diffy::merge(base, ours, theirs) {
         Ok(text) => MergePreview::Clean(text),
@@ -187,6 +273,11 @@ pub fn merge_preview(base: &str, ours: &str, theirs: &str) -> MergePreview {
     }
 }
 
+/// The same merge with every conflict region resolved the way a committed tip
+/// holding both sides would have it: the complete file the branch would need to
+/// commit for a whole-file restore to be lossless. See
+/// [`resolve_conflict_regions`] for how each region is resolved, and
+/// [`without_reinsertions`] for the incoming blocks it declines to add twice.
 pub fn completion_candidate(base: &str, ours: &str, theirs: &str) -> String {
     completion_candidate_within(base, ours, theirs, MergeDeadline::NONE)
         .expect("a merge without a deadline cannot expire")
@@ -206,6 +297,28 @@ fn completion_candidate_within(
     without_reinsertions(base, ours, theirs, merged, deadline)
 }
 
+/// The candidate minus every block it would add that the committed tip
+/// already carries somewhere else.
+///
+/// The line merge places an incoming insertion by position. A resolution that
+/// kept the incoming block but placed it elsewhere — below the branch's own
+/// additions, or on the other side of a reordered neighbour — reads to it as a
+/// tip that lacks the block, and the merge inserts a second copy: a duplicate
+/// function that does not compile, reported as incoming work the restore would
+/// drop.
+///
+/// A block the candidate adds counts as already held only on positive
+/// evidence, because reading it as held is the direction that loses work:
+///
+/// - with the blank lines at its edges set aside, it carries at least one line
+///   the base never had, so it is the incoming side's own content and not a
+///   lone `}` or blank line that any file holds;
+/// - the tip holds at least as many copies of the whole block as the incoming
+///   side does. A registration the incoming side made in two lists, of which
+///   the tip carries one, is still added to the other.
+///
+/// Only pure insertions are considered. A change that also removes lines from
+/// the tip is a modification, and is kept as the merge made it.
 fn without_reinsertions(
     base: &str,
     ours: &str,
@@ -216,7 +329,8 @@ fn without_reinsertions(
     if candidate == ours {
         return Ok(candidate);
     }
-    // WHY: a context longer than both inputs makes diffy emit one hunk spanning every line.
+    // As in `union_of_insertions`, a context at least as long as both inputs
+    // folds the diff into one hunk spanning every line of each side.
     let patch = diffy::DiffOptions::new()
         .set_context_len(ours.len() + candidate.len())
         .create_patch(ours, &candidate);
@@ -224,6 +338,9 @@ fn without_reinsertions(
     let ours_lines: Vec<&str> = ours.split_inclusive('\n').map(bare_line).collect();
     let theirs_lines: Vec<&str> = theirs.split_inclusive('\n').map(bare_line).collect();
     let already_held = |block: &[&str]| {
+        // Blank lines at a block's edges are separators, not content: the
+        // diff attaches one to whichever end its alignment chose, and the
+        // tip's copy sits beside different neighbours.
         let blank = |line: &&str| line.trim().is_empty();
         let start = block.iter().position(|line| !blank(line));
         let end = block.iter().rposition(|line| !blank(line));
@@ -246,6 +363,7 @@ fn without_reinsertions(
                 index += 1;
                 continue;
             }
+            // Each group's block count scans the whole tip and incoming side.
             deadline.check("three-way merge (reinsertion check)")?;
             let start = index;
             while index < lines.len() && !matches!(lines[index], diffy::Line::Context(_)) {
@@ -273,6 +391,7 @@ fn without_reinsertions(
     Ok(if dropped_any { out } else { candidate })
 }
 
+/// How many times `block` occurs in `lines` as a contiguous run.
 fn count_block(lines: &[&str], block: &[&str]) -> usize {
     if block.is_empty() || block.len() > lines.len() {
         return 0;
@@ -283,12 +402,19 @@ fn count_block(lines: &[&str], block: &[&str]) -> usize {
         .count()
 }
 
+/// How many consecutive significant lines one duplication probe spans: long
+/// enough that unrelated code rarely repeats one, short enough to catch a
+/// duplicated definition whose surroundings the branch edited.
 const DUPLICATION_WINDOW: usize = 4;
 
+/// A run of lines a merge holds more often than either of its sides.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DuplicatedBlock {
+    /// 1-based line in the merged text where the first such run begins.
     pub line: usize,
+    /// That line, trimmed.
     pub excerpt: String,
+    /// Copies of the run in the merge, the branch, and the incoming side.
     pub merged: usize,
     pub ours: usize,
     pub theirs: usize,
@@ -305,6 +431,19 @@ impl DuplicatedBlock {
     }
 }
 
+/// The first run of content the incoming side added since `fork` that
+/// `merged` carries more times than `ours` and `theirs` each do.
+///
+/// That is the signature of a three-way merge judged against a base older
+/// than content both sides already share: a branch that took the incoming
+/// side's content without its ancestry still merges against the old fork, so
+/// the line merge reads the shared block as new on the incoming side and,
+/// wherever the branch's copy sits beside different neighbours, inserts a
+/// second one. No faithful merge holds an incoming addition more often than
+/// both sides, so this needs no knowledge of the right base to be sure.
+///
+/// Lines are compared trimmed, and blank lines and lines of bare brackets and
+/// separators are set aside: they carry no identity and shift freely.
 pub fn duplicated_incoming_block(
     fork: &str,
     ours: &str,
@@ -367,12 +506,40 @@ fn window_counts<'a>(lines: &'a [&'a str]) -> std::collections::HashMap<&'a [&'a
     counts
 }
 
+/// Resolve every conflict region in a diff3-style merge, leaving a marker-free
+/// file.
+///
+/// A region where both sides changed the same original lines resolves to its
+/// `ours` side: there the agent's committed region IS their resolution, and
+/// taking it is what a whole-file restore of the committed tip does.
+///
+/// A region whose original section is EMPTY is different in kind. Both sides
+/// only inserted lines at the same spot, so there was no choice between them
+/// to make, and keeping `ours` alone would silently discard the incoming
+/// insertion — two independent declarations above the same line read as a
+/// "resolved" region whose incoming half vanished. Such a region resolves to the
+/// union of the two insertions; see [`union_of_insertions`].
+///
+/// A state machine rather than a marker scan, deliberately: content that merely
+/// LOOKS like an opening marker cannot open a region while one is already open,
+/// and each state accepts only the one marker that legitimately follows it. That
+/// keeps a file whose own text contains conflict scaffolding — a doc example, a
+/// test fixture — from being silently rewritten.
+///
+/// Load-bearing beyond legibility: [`completion_candidate`] is what the loss
+/// invariant compares against, so a region read wrongly turns a safe replay into
+/// a refusal, or a lossy one into a silent drop.
 fn resolve_conflict_regions(merged: &str) -> String {
     #[derive(Clone, Copy)]
     enum Region {
+        /// Outside any conflict: merged content, kept.
         Body,
+        /// Inside the `ours` side: buffered until the region closes.
         Ours,
+        /// Inside the `||||||| original` side: only whether it is empty
+        /// matters.
         Original,
+        /// Inside the `theirs` side: buffered until the region closes.
         Theirs,
     }
 
@@ -380,7 +547,13 @@ fn resolve_conflict_regions(merged: &str) -> String {
     let mut state = Region::Body;
     let mut ours = String::new();
     let mut theirs = String::new();
+    // Whether this region is a pure insertion on both sides: an original
+    // section was written and held nothing. The non-diff3 style writes no
+    // original section at all, and a region whose original is unknown is not
+    // read as one, which keeps that style's regions resolving to `ours`.
     let mut insertion_only = false;
+    // `split_inclusive` keeps each line's terminator, so a file with no trailing
+    // newline survives the round trip unchanged.
     for line in merged.split_inclusive('\n') {
         let bare = line.trim_end_matches(['\n', '\r']);
         match state {
@@ -399,6 +572,9 @@ fn resolve_conflict_regions(merged: &str) -> String {
                     state = Region::Original;
                     insertion_only = true;
                 } else if is_marker(bare, '=') {
+                    // Only reachable under the non-diff3 conflict style, which
+                    // has no original section. Accepted so the resolution does
+                    // not depend on which style produced its input.
                     state = Region::Theirs;
                 } else {
                     ours.push_str(line);
@@ -425,12 +601,25 @@ fn resolve_conflict_regions(merged: &str) -> String {
             }
         }
     }
+    // A region left open at end of input keeps what the branch wrote in it, as
+    // a malformed merge cannot be judged region by region.
     if !matches!(state, Region::Body) {
         out.push_str(&ours);
     }
     out
 }
 
+/// Both sides' insertions at one spot. When `ours` already carries every line
+/// `theirs` inserted, in order, it is the union and comes back unchanged, so a
+/// tip that took the incoming insertion beside its own is lossless. Otherwise
+/// the branch's lines come first and the incoming ones follow whole, the order
+/// git's `merge=union` uses.
+///
+/// Whole blocks rather than a line-diff interleave, deliberately: two inserted
+/// functions share their closing `}`, and an interleave would emit both
+/// openings above one brace. Appending can repeat a line both sides inserted
+/// when only part of the incoming insertion is present, which shows plainly
+/// in the diff that accompanies the candidate.
 fn union_of_insertions(ours: &str, theirs: &str) -> String {
     let mut wanted = theirs.split_inclusive('\n').map(bare_line).peekable();
     for line in ours.split_inclusive('\n').map(bare_line) {
@@ -451,6 +640,8 @@ fn bare_line(line: &str) -> &str {
     line.trim_end_matches(['\n', '\r'])
 }
 
+/// Whether a line is a conflict marker of the given kind: exactly [`MARKER_LEN`]
+/// of the marker character, then end-of-line or the space before a label.
 fn is_marker(line: &str, marker: char) -> bool {
     let mut chars = line.chars();
     for _ in 0..MARKER_LEN {
@@ -461,6 +652,7 @@ fn is_marker(line: &str, marker: char) -> bool {
     matches!(chars.next(), None | Some(' '))
 }
 
+/// One conflict region of a diff3-style merge, its three sides as bare lines.
 #[derive(Debug, Default)]
 struct ConflictRegion<'a> {
     ours: Vec<&'a str>,
@@ -468,6 +660,9 @@ struct ConflictRegion<'a> {
     theirs: Vec<&'a str>,
 }
 
+/// Every conflict region in a diff3-style merge, by the same state machine as
+/// [`resolve_conflict_regions`], so the two can never read a region
+/// differently.
 fn conflict_regions(merged: &str) -> Vec<ConflictRegion<'_>> {
     #[derive(Clone, Copy)]
     enum Region {
@@ -517,6 +712,14 @@ fn conflict_regions(merged: &str) -> Vec<ConflictRegion<'_>> {
     regions
 }
 
+/// Whether one region's `ours` side already carries its incoming side: every
+/// incoming line appears in `ours`, in order, and no line the incoming side
+/// removed from the region survives among `ours`' other lines.
+///
+/// A line `ours` shares with the removed set is read as not carried even when
+/// it is the branch's own unrelated line (a lone `}`, say). That errs toward
+/// "not resolved", which costs a commit, never toward "resolved", which would
+/// cost the incoming side.
 fn region_holds_incoming(region: &ConflictRegion<'_>) -> bool {
     let mut wanted = region.theirs.iter().peekable();
     let mut extra: Vec<&str> = Vec::new();
@@ -539,6 +742,18 @@ fn region_holds_incoming(region: &ConflictRegion<'_>) -> bool {
     !extra.iter().any(|line| removed.contains(line))
 }
 
+/// Whether `ours` already holds BOTH sides of this merge — the incoming change
+/// inside every conflicting region as well as everywhere else.
+///
+/// Stronger than [`RestoreVerdict::Lossless`] on purpose. The loss invariant
+/// takes `ours` at every conflict where both sides changed the same lines,
+/// because there the agent's committed region IS the resolution; that makes an
+/// untouched, one-sided file lossless too whenever the incoming change lives
+/// entirely inside such a conflict. This is the
+/// question for a file nobody has committed to since the conflict was
+/// recorded: is its content already a resolution (made before the conflict was
+/// recorded, where jj's line merge could not see it), or is it just the
+/// branch's own side?
 pub fn holds_incoming_side(sides: &MergeSides) -> bool {
     holds_incoming_side_within(sides, MergeDeadline::NONE)
         .expect("a merge without a deadline cannot expire")
@@ -565,6 +780,15 @@ fn holds_incoming_side_within(sides: &MergeSides, deadline: MergeDeadline) -> Re
     })
 }
 
+/// Which of `paths` already hold both sides of the `base_rev`/`theirs_rev`
+/// merge at `ours_rev`; see [`holds_incoming_side`]. A path whose sides cannot
+/// be read is not among them: absent evidence of a resolution is not one.
+///
+/// A timeout is different in kind and is an error, never an absent path. Under
+/// a budgeted environment ([`JjEnv::with_operation_budget`]) the in-process
+/// merge observes the same deadline cooperatively, and a read killed or
+/// refused for the budget says nothing about the file: reading it as "not
+/// resolved" would quietly hand the caller a different basis.
 pub fn paths_holding_incoming_side(
     jj: &JjEnv,
     store: &Path,
@@ -600,21 +824,45 @@ fn count_conflict_regions(merged: &str) -> usize {
         .count()
 }
 
+/// The incoming work a whole-file restore would discard, and the file that would
+/// keep it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DroppedWork {
+    /// The COMPLETE file that would make the restore lossless: the merge with
+    /// every conflict region resolved by [`resolve_conflict_regions`].
+    /// Marker-free, so it is directly committable.
     pub candidate: String,
+    /// Unified diff from the committed tip to that candidate — exactly the work
+    /// the restore drops, and nothing else.
     pub diff: String,
+    /// Lines that diff adds.
     pub added_lines: usize,
+    /// Hunks that diff carries.
     pub hunks: usize,
 }
 
+/// Whether restoring one path WHOLE from the branch's committed tip keeps
+/// everything both sides have.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestoreVerdict {
+    /// The committed tip already contains every incoming hunk in this path, so
+    /// the whole-file restore is exactly right.
     Lossless,
+    /// The restore would discard incoming work. Positive evidence, and the
+    /// evidence itself is the remedy: committing `candidate` makes the same path
+    /// lossless.
     Lossy(DroppedWork),
+    /// Not assessable line-wise. Carries the reason, written for the agent.
+    ///
+    /// This is never a refusal ground. Refusal is reserved for positive evidence
+    /// of loss, mirroring how a base-drift classification is only ever concluded
+    /// from positive evidence that the sides agree — an instrument that stops
+    /// work because it could not see is worse than one that names what it could
+    /// not see.
     NotAssessed(String),
 }
 
+/// Apply the loss invariant to one path's three sides.
 pub fn assess_whole_file_restore(sides: &MergeSides) -> RestoreVerdict {
     assess_whole_file_restore_within(sides, MergeDeadline::NONE)
         .expect("a merge without a deadline cannot expire")
@@ -656,12 +904,18 @@ fn assess_whole_file_restore_within(
     Ok(RestoreVerdict::Lossy(describe_drop(ours, &candidate)))
 }
 
-// WHY: diffy writes a newline before a marker when the side above lacks one, so a conflict at
-// end of file gains a byte the committed tip never had.
+/// diffy's marker writer inserts a newline before a marker when the side above
+/// it did not end with one, so a conflict that runs to end-of-file can come back
+/// carrying a trailing newline the committed tip does not have. That single byte
+/// is an artifact of the preview, not incoming work, so it is normalized away
+/// rather than reported as a dropped hunk.
 fn same_ignoring_one_trailing_newline(a: &str, b: &str) -> bool {
     a == b || a.strip_suffix('\n') == Some(b) || b.strip_suffix('\n') == Some(a)
 }
 
+/// A unified diff between two texts, without diffy's `--- original` /
+/// `+++ modified` headers: they name nothing real here, and whatever renders the
+/// diff states which two things it actually runs between.
 pub fn create_patch_body(from: &str, to: &str) -> String {
     diffy::create_patch(from, to)
         .to_string()
@@ -687,12 +941,33 @@ fn describe_drop(ours: &str, candidate: &str) -> DroppedWork {
     }
 }
 
+/// One path's assessment, ready to render or to refuse on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PathAssessment {
     pub path: String,
     pub verdict: RestoreVerdict,
 }
 
+/// Read the three sides of every named path.
+///
+/// Three full commit IDs are read in this process, through one store open (see
+/// [`read_sides_in_process`]); a store or a revision that cannot be read that
+/// way is read through jj, with one presence probe per side for the whole set
+/// and then one content read per side per present path. The two answer alike.
+///
+/// A path whose CONTENT cannot be read degrades to an `Err` for that path alone.
+/// This is an instrument on a read path; one unreadable file must not take the
+/// page down with it.
+///
+/// A failed PRESENCE probe is different in kind and is never degraded, because a
+/// probe answers for a whole revision at once. Substituting an empty set for a
+/// failed one would say "absent everywhere" — which is not missing evidence but
+/// manufactured evidence, and it manufactures it in the dangerous direction:
+/// merging against an empty base makes both sides look like whole-file additions,
+/// the whole file becomes one conflict region, collapsing it to `ours` reproduces
+/// `ours`, and a lossy restore is certified lossless on the strength of a store
+/// hiccup. `an_empty_base_would_falsely_certify_a_lossy_restore` holds that
+/// specific corruption, so the reason this is an error survives the next reader.
 pub fn read_sides_for_paths(
     jj: &JjEnv,
     store: &Path,
@@ -711,6 +986,8 @@ pub fn read_sides_for_paths(
     }
 }
 
+/// [`read_sides_for_paths`] through jj alone: the reader for a revision that is
+/// not a full commit ID, and the reference the in-process reader is held to.
 pub(super) fn read_sides_via_cli(
     jj: &JjEnv,
     store: &Path,
@@ -723,8 +1000,6 @@ pub(super) fn read_sides_via_cli(
         paths_present_at(jj, store, rev, paths)
             .map_err(|error| format!("could not list files at {rev}: {error}"))
     };
-    // WHY: reading a failed probe as an empty revision merges against an empty base, which
-    // certifies a lossy whole-file restore as lossless.
     let (base_present, ours_present, theirs_present) =
         match combine_presence(probe(base_rev), probe(ours_rev), probe(theirs_rev)) {
             Ok(present) => present,
@@ -751,6 +1026,17 @@ pub(super) fn read_sides_via_cli(
         .collect()
 }
 
+/// The commits `revs` name, opened through jj-lib for reads in this process.
+///
+/// One `jj` process per path per side is what made a many-path assessment
+/// unfinishable: tens of milliseconds each, times three sides, times every
+/// conflicting path, outlasts any assessment budget once a few hundred paths
+/// conflict. In process, one store open serves every read.
+///
+/// A commit read by its ID loads no operation, so this needs no operation pin
+/// and cannot settle a split operation log. `None` when any revision is not a
+/// full commit ID the store holds, or the store cannot be opened; the caller
+/// then asks jj, which resolves symbolic revisions and words the failure.
 fn commits_in_process(store: &Path, revs: &[&str]) -> Option<Vec<Commit>> {
     let ids = revs
         .iter()
@@ -767,6 +1053,15 @@ fn commits_in_process(store: &Path, revs: &[&str]) -> Option<Vec<Commit>> {
         .ok()
 }
 
+/// Every named path's three sides, read in this process from `commits` (the
+/// commits `revs` name, in the same order).
+///
+/// Answers what jj would for a regular file (its bytes), a missing path, and a
+/// directory named as a path (absent: `jj file list` names the files below a
+/// directory, never the directory). A recorded conflict, a symlink, a
+/// submodule, or a name jj-lib does not take as a repository path is asked of
+/// jj for that path and side alone, so whatever `jj file show` prints for it
+/// (conflict markers included) stays the answer.
 fn read_sides_in_process(
     jj: &JjEnv,
     store: &Path,
@@ -834,6 +1129,8 @@ async fn side_in_process(
     }
 }
 
+/// One file's bytes from the store, with `check` consulted between chunks so a
+/// spent budget stops a large read part way.
 pub(super) async fn read_file_bytes(
     store: &Arc<jj_lib::store::Store>,
     path: &RepoPath,
@@ -859,6 +1156,13 @@ pub(super) async fn read_file_bytes(
     }
 }
 
+/// Require all three per-revision presence probes to have answered.
+///
+/// Pure, and split out so the refusal can be proven without a store: a partial
+/// answer here is indistinguishable downstream from a real one, so this is the
+/// seam where it has to be caught. Every failure is reported, not just the
+/// first — when a store is unwell it is usually unwell for more than one read,
+/// and naming one of three sends the reader looking in the wrong place.
 #[allow(clippy::type_complexity)]
 fn combine_presence(
     base: Result<BTreeSet<String>, String>,
@@ -878,6 +1182,12 @@ fn combine_presence(
     }
 }
 
+/// Apply the loss invariant to every named path.
+///
+/// The single computation behind three surfaces: the summary's advance warning
+/// about clean hunks inside conflicting files, the resolution assessment, and
+/// the guard that refuses a lossy `take-committed-tip`. One answer, so those
+/// three can never disagree with each other.
 pub fn assess_paths(
     jj: &JjEnv,
     store: &Path,
@@ -886,6 +1196,9 @@ pub fn assess_paths(
     theirs_rev: &str,
     paths: &[String],
 ) -> Vec<PathAssessment> {
+    // An expired budget leaves the remaining paths NotAssessed, which is never
+    // a refusal or a certification; a deadline-aware caller checks expiry
+    // itself rather than reading the narrower answer as the real one.
     let deadline = jj.merge_deadline();
     read_sides_for_paths(jj, store, base_rev, ours_rev, theirs_rev, paths)
         .into_iter()
@@ -901,15 +1214,40 @@ pub fn assess_paths(
         .collect()
 }
 
+/// What carrying one path's committed resolution onto a newer destination
+/// produces.
+///
+/// A resolution is made against one incoming side and committed linearly, so it
+/// holds that side's content without that side in its ancestry. When the base
+/// has advanced again by replay time, restoring the committed file whole would
+/// overwrite everything the newer destination added to it. Carrying it instead
+/// merges the newer destination's changes in, three-way, with the side the
+/// resolution was made against as the base: the agent's resolution is what
+/// changed on one side, and the destination's further work on the other.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Carried {
+    /// The destination holds exactly what the resolution was made against, so
+    /// the committed file is already the complete answer and a whole-file
+    /// restore is exact. Also the only arm a binary path can reach.
     Unchanged,
+    /// The destination changed this path only where the resolution did not:
+    /// the committed resolution with those changes merged in.
     Merged(String),
+    /// The destination changed the region the resolution covers. Nobody has
+    /// resolved this pair of sides yet.
     Conflicted { text: String, regions: usize },
+    /// The committed side deletes this path, and the destination holds a
+    /// version of it the resolution was not made against. A deletion has no
+    /// lines to merge another change into, so whatever the destination added
+    /// since has nowhere to go. Data-free: naming the commits that made that
+    /// change needs the store, which the caller has.
     DeletionOutpaced,
+    /// Not judgeable line-wise. Carries the reason, written for the agent.
     Unjudged(String),
 }
 
+/// Carry one path's committed resolution from the side it was resolved against
+/// onto a newer destination. Pure; see [`Carried`] for the arms.
 pub fn carry_resolution(
     resolved_against: &FileContent,
     committed: &FileContent,
@@ -949,6 +1287,13 @@ pub fn carry_resolution(
     }
 }
 
+/// Carry every named path's resolution from `resolved_against` onto
+/// `destination`, reading the three sides from the store.
+///
+/// A binary path cannot be compared through [`FileContent`], so whether it
+/// changed between the two sides is asked of jj directly. Any path that probe
+/// mentions at all counts as changed: "unchanged" licenses a whole-file
+/// restore, so the doubtful direction is the one that refuses it.
 pub fn carry_paths(
     jj: &JjEnv,
     store: &Path,
@@ -992,6 +1337,12 @@ pub fn carry_paths(
         .collect()
 }
 
+/// Which of `paths` differ in content between two commits, by exact name.
+///
+/// The per-path evidence that a branch re-resolved a file: a commit that only
+/// touched other files leaves every one of these unchanged. A path renamed away
+/// is reported under its new name and so reads as unchanged here, which keeps
+/// the earlier resolution's claim rather than inventing a new one.
 pub fn paths_changed_between(
     jj: &JjEnv,
     store: &Path,
@@ -1022,6 +1373,7 @@ pub fn paths_changed_between(
         .collect())
 }
 
+/// Every path whose content differs between two commits, by name.
 pub fn paths_changed(
     jj: &JjEnv,
     store: &Path,
@@ -1052,6 +1404,14 @@ pub fn paths_changed(
         .collect())
 }
 
+/// Which of `commits` `head` already contains — each equal to `head` or one of
+/// its ancestors — in one jj call.
+///
+/// A commit the store does not hold is not contained: `present()` reads it as
+/// nothing rather than failing the whole question. Only hex commit ids are
+/// asked about; anything else is not contained, and a non-hex `head` contains
+/// nothing, so no caller's string is ever parsed as revset syntax. An
+/// abbreviated id is matched against the full id jj prints.
 pub fn commits_contained_in(
     jj: &JjEnv,
     store: &Path,
@@ -1094,12 +1454,21 @@ pub fn commits_contained_in(
         .collect())
 }
 
+/// One commit, as a refusal names it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingCommit {
+    /// The short commit id.
     pub id: String,
+    /// The first line of its description.
     pub subject: String,
 }
 
+/// The commits in `from..to` that change exactly `path`, newest first.
+///
+/// What a refusal names when the base edited a file the branch deletes: the
+/// commits whose change has to be carried into whatever replaced the file.
+/// `root-file:` matches the one path and nothing below or beside it, so a
+/// sibling sharing its prefix is never listed.
 pub fn commits_changing_path(
     jj: &JjEnv,
     store: &Path,
@@ -1107,6 +1476,8 @@ pub fn commits_changing_path(
     to: &str,
     path: &str,
 ) -> Result<Vec<IncomingCommit>, String> {
+    // `\x1f` is a jj string escape emitting the literal unit separator split
+    // on below, as in `conflicted_commits`.
     const TEMPLATE: &str = "commit_id.short() ++ \"\\x1f\" ++ description.first_line() ++ \"\\n\"";
     let quoted = path.replace('\\', "\\\\").replace('"', "\\\"");
     let revset = format!("{from}..{to} & files(root-file:\"{quoted}\")");
@@ -1136,8 +1507,8 @@ pub fn commits_changing_path(
         .collect())
 }
 
-// WHY: a substring match, so a rename's rendering mentions both its ends; a doubtful mention must
-// refuse the whole-file restore rather than license it.
+/// Which of `paths` a `from`..`to` summary diff mentions, by substring, so a
+/// rename's rendering still counts as a mention of both its ends.
 fn paths_mentioned_in_diff(
     jj: &JjEnv,
     store: &Path,
@@ -1189,6 +1560,7 @@ mod tests {
 
     #[test]
     fn a_destination_change_away_from_the_resolution_is_merged_in() {
+        // Resolved against A at the tail; the newer base added B at the top.
         let carried = carry_resolution(
             &text("head\nbody\nA\n"),
             &text("head\nbody\nA\nX\n"),
@@ -1202,6 +1574,7 @@ mod tests {
 
     #[test]
     fn a_destination_change_in_the_resolved_region_is_a_new_conflict() {
+        // Resolved A-then-X at the tail; the newer base appended B at the same spot.
         let carried = carry_resolution(
             &text("head\nA\n"),
             &text("head\nA\nX\n"),
@@ -1230,6 +1603,8 @@ mod tests {
             Carried::Unchanged,
             "a deletion made against the destination's own version lands"
         );
+        // Binary content carries no bytes to compare, so the pure function can
+        // never call it unchanged; `carry_paths` asks the store instead.
         assert!(matches!(
             carry_resolution(
                 &FileContent::Binary,
@@ -1248,6 +1623,10 @@ mod tests {
         }
     }
 
+    /// The collapse recognizes regions by an exact run of marker characters. If
+    /// diffy ever wrote a different length, every conflict region would sail
+    /// through as ordinary content and the invariant would call a lossy restore
+    /// lossless — the exact failure this whole module exists to prevent.
     #[test]
     fn the_marker_length_this_module_parses_is_the_one_diffy_writes() {
         let merged = diffy::merge("a\n", "x\n", "y\n").unwrap_err();
@@ -1258,6 +1637,10 @@ mod tests {
         assert!(merged.contains(&format!("{} original\n", "|".repeat(MARKER_LEN))));
     }
 
+    /// The CAIRN-3610 shape, and the test that would have caught the defect: a
+    /// small conflict at the top, and a large incoming block far below it that
+    /// the branch never touched. The whole-file restore keeps the branch's file
+    /// and the block simply vanishes.
     #[test]
     fn incoming_work_outside_the_conflict_is_named_as_dropped() {
         let base = "header\ncontested\nbody\nbody\nbody\n";
@@ -1293,6 +1676,8 @@ mod tests {
         assert_eq!(dropped.hunks, 1);
     }
 
+    /// Committing the candidate is the documented remedy, so it has to actually
+    /// work: the same assessment run against it must come back lossless.
     #[test]
     fn committing_the_candidate_makes_the_same_restore_lossless() {
         let base = "header\nbody\n";
@@ -1320,6 +1705,9 @@ mod tests {
         assert_eq!(resolve_conflict_regions(merged.text()), ours);
     }
 
+    /// A file whose own content contains conflict scaffolding — documentation,
+    /// or a test fixture — must not have that scaffolding read as a region
+    /// boundary and rewritten.
     #[test]
     fn marker_shaped_content_inside_a_side_is_preserved() {
         let scaffolding = format!("{} example\n", "<".repeat(MARKER_LEN));
@@ -1336,6 +1724,9 @@ mod tests {
         );
     }
 
+    /// diffy inserts a newline before a marker when the side above it lacks one,
+    /// so a conflict at end-of-file would otherwise report a one-byte "dropped
+    /// hunk" that is purely an artifact of the preview.
     #[test]
     fn a_conflict_at_end_of_file_without_a_trailing_newline_is_not_a_false_positive() {
         let verdict = assess_whole_file_restore(&sides("a\nb", "a\nours", "a\nours"));
@@ -1354,6 +1745,11 @@ mod tests {
         assert_eq!(resolve_conflict_regions(&merged), "head\nmine\n");
     }
 
+    /// Bug-sink #372 at its smallest: both sides insert a line above `A`. The
+    /// line merge conflicts, and keeping the branch's line alone is not a
+    /// resolution of that conflict but the loss of the incoming line. The
+    /// candidate carries both, the branch's first, and a tip carrying only its
+    /// own line is lossy with the incoming line named in the diff.
     #[test]
     fn a_same_spot_insertion_on_both_sides_is_never_resolved_as_ours_alone() {
         let (base, ours, theirs) = ("A\n", "X\nA\n", "Y\nA\n");
@@ -1379,6 +1775,11 @@ mod tests {
         );
     }
 
+    /// Specimen 5 (bug-sink #504), the false-positive direction: the
+    /// resolution kept the incoming test function but placed it below about
+    /// sixty lines of the branch's own, so the line merge reads it as missing
+    /// and inserts a second copy. The tip holds every line of both sides, so
+    /// nothing is missing and the candidate is the tip.
     #[test]
     fn an_incoming_block_the_tip_holds_at_another_offset_is_not_inserted_again() {
         let incoming_fn =
@@ -1401,6 +1802,9 @@ mod tests {
         );
     }
 
+    /// The guard on the offset-tolerant match: an incoming line the tip holds
+    /// ONCE, where the incoming side registered it in two lists, still lacks
+    /// its second copy.
     #[test]
     fn a_registration_the_tip_holds_in_one_list_of_two_is_still_missing_from_the_other() {
         let base = "lineage_a![\n    one!(),\n];\nlineage_b![\n    one!(),\n];\n";
@@ -1415,6 +1819,8 @@ mod tests {
         assert_eq!(dropped.added_lines, 1, "{}", dropped.diff);
     }
 
+    /// A block made only of lines the base already had is never read as held
+    /// elsewhere: a lone closing brace proves nothing about where it belongs.
     #[test]
     fn a_block_of_lines_the_base_already_had_is_never_read_as_held_elsewhere() {
         let base = "a\n}\nb\n";
@@ -1427,6 +1833,9 @@ mod tests {
         assert!(dropped.diff.contains("+}"), "{}", dropped.diff);
     }
 
+    /// The union keeps each inserted block whole, so two inserted items that
+    /// share a closing line stay two well-formed items, and a side that already
+    /// carries the other's insertion in order is the union as it stands.
     #[test]
     fn the_union_of_two_insertions_keeps_each_block_whole() {
         assert_eq!(
@@ -1435,6 +1844,8 @@ mod tests {
         );
     }
 
+    /// A branch that has not merged anything yet: the untouched tip is missing
+    /// every incoming hunk, and the invariant says so.
     #[test]
     fn an_unresolved_tip_is_lossy() {
         let RestoreVerdict::Lossy(dropped) =
@@ -1478,6 +1889,8 @@ mod tests {
         ));
     }
 
+    /// The seam that keeps the above from being reachable: a probe that did not
+    /// answer is an error, not an empty answer.
     #[test]
     fn a_failed_presence_probe_refuses_rather_than_reporting_an_empty_revision() {
         let ok = || Ok(BTreeSet::from(["a.rs".to_string()]));
@@ -1490,6 +1903,7 @@ mod tests {
         let error = base_failed.expect_err("a failed base probe cannot yield file state");
         assert!(error.contains("store unavailable"), "{error}");
 
+        // Every failure is named, not just the first.
         let two_failed = combine_presence(
             Err("base probe died".to_string()),
             ok(),
@@ -1505,6 +1919,8 @@ mod tests {
         assert_eq!(all_answered.0, BTreeSet::from(["a.rs".to_string()]));
     }
 
+    /// A genuinely absent path is still absent — the refusal above must not have
+    /// turned every add or delete into an error.
     #[test]
     fn an_empty_but_successful_probe_still_means_absent() {
         let empty: Result<BTreeSet<String>, String> = Ok(BTreeSet::new());
@@ -1513,6 +1929,9 @@ mod tests {
         assert!(combined.0.is_empty());
     }
 
+    /// The cairn/5222 shape: the branch committed the incoming registration
+    /// alongside its own before the conflict was recorded. jj's line merge still
+    /// conflicts at the shared insertion point, but the tip holds both sides.
     #[test]
     fn a_tip_that_already_carries_the_incoming_insertion_holds_both_sides() {
         let base = "head\ntail\n";
@@ -1528,6 +1947,10 @@ mod tests {
         assert!(holds_incoming_side(&sides(base, ours, theirs)));
     }
 
+    /// The branch's own side, untouched, where both sides appended at the same
+    /// spot. Keeping it whole would drop the incoming line, so it is LOSSY as
+    /// well as not a resolution: the guard refuses it on either count, whether
+    /// or not the branch has touched the file elsewhere.
     #[test]
     fn a_one_sided_tip_at_a_shared_insertion_point_is_lossy_and_does_not_hold_both_sides() {
         let one_sided = sides("head\n", "head\nX\n", "head\nA\n");
@@ -1538,6 +1961,8 @@ mod tests {
         assert!(!holds_incoming_side(&one_sided));
     }
 
+    /// A one-sided tip of a same-line REPLACEMENT is still lossless, since
+    /// there ours-wins is a resolution, and still not one that holds both sides.
     #[test]
     fn a_one_sided_tip_of_a_replacement_is_lossless_yet_does_not_hold_both_sides() {
         let one_sided = sides("head\nv1\n", "head\nX\n", "head\nA\n");
@@ -1548,6 +1973,8 @@ mod tests {
         assert!(!holds_incoming_side(&one_sided));
     }
 
+    /// An incoming deletion inside the region is part of the incoming side: a
+    /// tip that still carries the deleted line has not taken it.
     #[test]
     fn a_tip_keeping_a_line_the_incoming_side_deleted_does_not_hold_it() {
         let base = "a\nb\nc\n";
@@ -1556,6 +1983,8 @@ mod tests {
         assert!(holds_incoming_side(&sides(base, "a\nY\nc\n", theirs)));
     }
 
+    /// Outside the conflict, the loss invariant still decides: an incoming hunk
+    /// the tip lacks elsewhere in the file is not held.
     #[test]
     fn an_incoming_hunk_missing_outside_the_conflict_is_not_held() {
         let base = "head\nbody\n";
@@ -1571,6 +2000,7 @@ mod tests {
 
     #[test]
     fn an_expired_deadline_stops_the_in_process_merge_as_a_timeout() {
+        // A tip that holds both sides, so an unbounded run reaches every stage.
         let resolved = sides(
             "fn a() {}\n",
             "fn a() {}\nfn ours() {}\nfn theirs() {}\n",
@@ -1593,6 +2023,9 @@ mod tests {
         assert_eq!(holds_incoming_side_within(&resolved, later), Ok(true));
     }
 
+    /// The cairn/7558 shape: the branch already holds a definition the
+    /// incoming side added after the fork, next to its own edits, and a merge
+    /// judged against the fork carries it twice. A faithful merge does not.
     #[test]
     fn a_merge_that_repeats_an_incoming_block_the_branch_holds_is_named() {
         let added = "pub struct Platform {\n    pub name: String,\n    pub os: String,\n    pub arch: String,\n}\n";
@@ -1609,12 +2042,17 @@ mod tests {
         );
         assert_eq!(block.excerpt, "pub struct Platform {");
         assert_eq!(duplicated_incoming_block(fork, &ours, &theirs, &ours), None);
+        // Unrelated code both sides happen to share is not the incoming side's.
         assert_eq!(
             duplicated_incoming_block(&duplicated, &duplicated, &duplicated, &duplicated),
             None
         );
     }
 
+    /// A path both sides added: there is no base, so the whole file is one
+    /// insertion on each side. Keeping only the branch's file would drop the
+    /// incoming one, so that restore is lossy; a committed file that carries
+    /// the incoming content beside its own is lossless.
     #[test]
     fn a_path_added_on_both_sides_merges_against_an_empty_base() {
         let added = |ours: &str| MergeSides {

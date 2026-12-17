@@ -1,6 +1,7 @@
 use crate::{Census, ProcessIdentity, StartKey};
 use std::collections::BTreeMap;
 
+/// Only verified identities enter this set; an unreadable PID never creates one.
 pub(crate) struct Membership {
     leader: ProcessIdentity,
     verified: bool,
@@ -119,8 +120,8 @@ impl Membership {
                             .is_some_and(|leader| field(&leader.process) == Some(id))
                 };
                 let parent_attached = self.members.get(&p.parent_pid).is_some_and(|start| {
-                    // WHY: Toolhelp parents are pids, not handles; a parent created after
-                    // its child is a recycled pid.
+                    // Windows snapshots carry parent PIDs, not parent handles.
+                    // A parent newer than its alleged child is a recycled PID.
                     !cfg!(windows)
                         || (p.start >= *start
                             && census

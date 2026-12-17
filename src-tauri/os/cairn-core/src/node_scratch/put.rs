@@ -18,9 +18,8 @@ use cairn_common::executor_protocol::{
 };
 use cairn_db::turso::params;
 
-use super::{owner, report};
+use super::{merge, owner, report, store};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::node_scratch::{merge, store};
 
 /// A regular file's Git mode.
 const FILE_MODE: u32 = 0o100644;

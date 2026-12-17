@@ -105,7 +105,7 @@ use crate::execution::checks::{
 };
 use crate::fleet::PURPOSE_OWES_DEATH;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{
+use crate::storage::{
     check_lane_adoptions::{self, Claim, Waiter},
     LocalDb, RowExt,
 };
@@ -1439,7 +1439,7 @@ async fn adoption_tip(
     index: usize,
 ) -> Result<(Tip, CadenceLane), String> {
     let check = cadence_claim_check(claim, index)?;
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &claim.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &claim.project_id)
         .await
         .map_err(|e| e.to_string())?;
     let (repo_path, default_branch) = db
@@ -1485,9 +1485,9 @@ async fn adoption_tip(
                 check, claim.platform, claim.commit_sha
             )
         })?;
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let repository =
-        cairn_core_base::jj::coordinate_repository(&jj, &orch.config_dir, Path::new(&repo_path))?;
+        crate::jj::coordinate_repository(&jj, &orch.config_dir, Path::new(&repo_path))?;
     Ok((
         Tip {
             project_id: claim.project_id.clone(),
@@ -1644,7 +1644,7 @@ async fn record_adopted_batch(
     claim: &Claim,
     indices: &[usize],
 ) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &claim.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &claim.project_id)
         .await
         .map_err(|e| e.to_string())?;
     let mut cadence = Vec::new();
@@ -2113,7 +2113,7 @@ async fn run_pass(
     reason: Reason,
     scope: &LaneScope,
 ) -> Result<(), PassFailure> {
-    let source_db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let source_db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
     let context = crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -2133,7 +2133,7 @@ async fn run_pass(
                 sha: snapshot.sha().to_string(),
             });
     let repo_root = PathBuf::from(repo_path);
-    let repository = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo_root);
+    let repository = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
     let checkout_declares = if context.is_workspace() {
         match crate::config::project_settings::load_project_settings_strict(&context.source()) {
             Ok((settings, _)) => settings.checks.as_ref().is_some_and(|checks| {
@@ -2177,7 +2177,7 @@ async fn run_pass(
         }
         return Ok(());
     }
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     // Until the startup catch-up has observed origin, a fetch here would move
@@ -2367,9 +2367,9 @@ async fn refresh_default_branch(
     )
     .await
     .map_err(|error| format!("fetch failed: {error}"))?;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_root);
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo_root);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     let reservation = orch
@@ -2397,7 +2397,7 @@ async fn refresh_default_branch(
     )
     .await?;
     let jj = jj.preserving_import_bookmarks(preserved);
-    cairn_core_base::jj::ensure_store_initialized(&jj, &store, repo_root)
+    crate::jj::ensure_store_initialized(&jj, &store, repo_root)
         .map_err(|error| format!("store init failed: {error}"))?;
     // The reconcile imports (which may move any bookmark) and then moves the
     // default: admit its writer, and bracket the import for every other.
@@ -2412,7 +2412,7 @@ async fn refresh_default_branch(
         .await?;
     let (reconcile_store, reconcile_branch) = (store.clone(), default_branch.to_string());
     orch.bracket_store_mutation(guard, Some(&reservation), db, project_id, move || {
-        cairn_core_base::jj::reconcile_tracked_bookmark(&jj, &reconcile_store, &reconcile_branch)
+        crate::jj::reconcile_tracked_bookmark(&jj, &reconcile_store, &reconcile_branch)
             .map(|_| ())
             .map_err(|error| format!("bookmark reconcile failed: {error}"))
     })
@@ -2440,7 +2440,7 @@ enum LaneAttempt {
 }
 
 async fn run_lane(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, reason: Reason) {
-    let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, &tip.project_id).await
+    let db = match crate::execution::routing::owning_db_for_project(&orch.db, &tip.project_id).await
     {
         Ok(db) => db,
         Err(error) => {
@@ -2831,7 +2831,7 @@ async fn lane_standing_from(
             return now_unix_ms;
         }
     };
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let uncovered_since = landings_since(&jj, context.repository, &newest.commit, context.commit)
         .map(|landings| landings.into_iter().min())
         .unwrap_or_else(|error| {
@@ -2859,7 +2859,7 @@ async fn lane_standing_from(
 /// were written on a branch, often long before they landed, so counting
 /// them would stand a lane the moment such a merge lands.
 fn landings_since(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     repository: &Path,
     covered: &str,
     tip: &str,
@@ -3811,7 +3811,7 @@ async fn incident_note(
     use crate::execution::main_incidents_store as store;
 
     let names = |executor: &str| orch.fleet.executor_name_for_text(executor);
-    let result = match cairn_core_base::issues::authorship::installation_machine_authorship(
+    let result = match crate::issues::crud::installation_machine_authorship(
         orch.anon_device_manager.device_id(),
         orch.services.clock.now(),
     ) {
@@ -4280,7 +4280,7 @@ async fn tell_overdue_lane(
     };
     let landings = match &newest {
         Some(row) => {
-            let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+            let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
             match landings_since(&jj, context.repository, &row.commit, context.commit) {
                 Ok(landings) => landings,
                 Err(error) => return unreadable("landings since its newest row", error),
@@ -4404,7 +4404,7 @@ fn record_into_bout(
 /// A lane run that ended without reaching its report (it panicked) still owes
 /// its lane the loudest message.
 async fn announce_lane_death(orch: &Orchestrator, tip: &Tip, lane: &CadenceLane, cause: String) {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, &tip.project_id).await
+    let Ok(db) = crate::execution::routing::owning_db_for_project(&orch.db, &tip.project_id).await
     else {
         return;
     };
@@ -4434,7 +4434,8 @@ async fn announce_pass_failure(
     scope: &LaneScope,
     cause: &str,
 ) {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await else {
+    let Ok(db) = crate::execution::routing::owning_db_for_project(&orch.db, project_id).await
+    else {
         return;
     };
     let Ok(context) = crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -4501,7 +4502,7 @@ async fn deliver_bouts(orch: &Orchestrator, project_id: &str) {
     if tellings.is_empty() {
         return;
     }
-    let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await {
+    let db = match crate::execution::routing::owning_db_for_project(&orch.db, project_id).await {
         Ok(db) => db,
         Err(error) => {
             for telling in tellings {
@@ -4609,14 +4610,10 @@ fn unobserved_line(report: &CadenceReport<'_>, wake: Wake) -> String {
 }
 
 async fn notify_thread_id(db: &LocalDb, project_id: &str, thread: &str) -> Result<String, String> {
-    cairn_core_base::threads::address::thread_id_in_project(
-        db,
-        project_id,
-        &cairn_uri::ThreadHome::top(thread),
-    )
-    .await
-    .map_err(|error| format!("main cadence notify thread lookup failed: {error}"))?
-    .ok_or_else(|| format!("main cadence notify thread {thread:?} does not exist"))
+    crate::threads::thread_id_in_project(db, project_id, &cairn_uri::ThreadHome::top(thread))
+        .await
+        .map_err(|error| format!("main cadence notify thread lookup failed: {error}"))?
+        .ok_or_else(|| format!("main cadence notify thread {thread:?} does not exist"))
 }
 
 async fn try_deliver(
@@ -5540,7 +5537,7 @@ impl MainChain {
 
 fn main_chain(orch: &Orchestrator, repository: &Path, tip: &str) -> Result<MainChain, String> {
     first_parent_ancestry(
-        &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        &crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         repository,
         tip,
     )
@@ -5550,7 +5547,7 @@ fn main_chain(orch: &Orchestrator, repository: &Path, tip: &str) -> Result<MainC
 /// first. Read from main's tip it is the trees main has held; read from a
 /// branch's base on main it is the trees main held at or before that base.
 pub(crate) fn first_parent_ancestry(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     repository: &Path,
     tip: &str,
 ) -> Result<MainChain, String> {
@@ -6438,7 +6435,7 @@ pub(crate) async fn plain_passes_among(
     check: &str,
     observations: Vec<String>,
     tests: Vec<String>,
-) -> cairn_core_base::storage::DbResult<HashSet<(String, String)>> {
+) -> crate::storage::DbResult<HashSet<(String, String)>> {
     let (project_id, check) = (project_id.to_string(), check.to_string());
     db.read(move |conn| {
         Box::pin(async move {
@@ -7068,7 +7065,7 @@ async fn merge_bracket(
     base: &str,
     tip: &str,
 ) -> Bracket {
-    let jj = match cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir)
+    let jj = match crate::jj::environment(&orch.jj_binary_path, &orch.config_dir)
         .pin_immutable_read(repository, &[base, tip])
     {
         Ok(jj) => jj,
@@ -9685,12 +9682,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let db = Arc::new(cadence_db(&root).await);
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -9803,16 +9799,14 @@ mod tests {
 
     #[tokio::test]
     async fn cadence_adoption_live_confirmation_is_fenced_to_purpose_and_observation() {
-        let db = cairn_core_base::storage::migrated_test_db("cadence-live-confirmation").await;
+        let db = crate::storage::migrated_test_db("cadence-live-confirmation").await;
         let lane = linux_lane();
         let mut claim = adoption_claim("running");
         claim.consumer = "requested".into();
         let purpose =
             crate::fleet::purpose::PurposeKey::main_cadence("p", &lane.check, &lane.platform)
                 .to_string();
-        check_lane_adoptions::insert_grant(&db, &claim, &[])
-            .await
-            .unwrap();
+        check_lane_adoptions::insert(&db, &claim).await.unwrap();
         let exact = Waiter {
             request_id: claim.request_id.clone(),
             attempt_id: claim.attempt_id.clone(),
@@ -9967,8 +9961,7 @@ mod tests {
         use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage};
 
         let root = tempfile::tempdir().unwrap();
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("cadence-preload-failure").await);
+        let db = Arc::new(crate::storage::migrated_test_db("cadence-preload-failure").await);
         let claim = adoption_claim("awaiting_adoption");
         let waiter = Waiter {
             request_id: claim.request_id.clone(),
@@ -9992,12 +9985,11 @@ mod tests {
         .await
         .unwrap();
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -10187,7 +10179,7 @@ mod tests {
         use crate::execution::selection::{CheckPlan, CheckScope};
 
         let root = tempfile::tempdir().unwrap();
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("cadence-fleet-loss").await);
+        let db = Arc::new(crate::storage::migrated_test_db("cadence-fleet-loss").await);
         db.execute_script(
             "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
              VALUES('p','default','P','P','/fixture',1,1);",
@@ -10244,12 +10236,11 @@ mod tests {
             .await
             .unwrap();
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -10430,23 +10421,19 @@ mod tests {
     #[tokio::test]
     async fn cadence_adoption_loss_is_durable_and_cited_only_once() {
         let root = tempfile::tempdir().unwrap();
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("cadence-adoption-loss").await);
+        let db = Arc::new(crate::storage::migrated_test_db("cadence-adoption-loss").await);
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
         .build();
         let claim = adoption_claim("running");
-        check_lane_adoptions::insert_grant(&db, &claim, &[])
-            .await
-            .unwrap();
+        check_lane_adoptions::insert(&db, &claim).await.unwrap();
         let pending = Waiter {
             request_id: claim.request_id.clone(),
             attempt_id: claim.attempt_id.clone(),
@@ -10655,12 +10642,11 @@ mod tests {
     async fn reporting_orch(root: &tempfile::TempDir) -> (Arc<LocalDb>, Orchestrator) {
         let db = Arc::new(cadence_db(root).await);
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -10831,12 +10817,11 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let db = Arc::new(cadence_db(&root).await);
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -13151,16 +13136,13 @@ mod tests {
         .await
         .unwrap();
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
             Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new()
-                    .with_process(
-                        cairn_core_base::services::testing::RecordingProcessSpawner::new(),
-                    )
+                crate::services::testing::TestServicesBuilder::new()
+                    .with_process(crate::services::testing::RecordingProcessSpawner::new())
                     .build(),
             ),
             root.path().to_path_buf(),
@@ -14234,9 +14216,7 @@ mod tests {
         let (orch, db) = notifying_orchestrator(&root).await;
         let lane = linux_lane();
         let claim = adoption_claim("running");
-        check_lane_adoptions::insert_grant(&db, &claim, &[])
-            .await
-            .unwrap();
+        check_lane_adoptions::insert(&db, &claim).await.unwrap();
         try_lose_adoption(
             &orch,
             &claim,
@@ -14396,7 +14376,7 @@ mod pinned_check_read_tests {
     #[test]
     #[serial_test::serial(jj)]
     fn the_landing_clock_counts_main_advances_not_a_merged_branchs_old_commits() {
-        let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
+        let Some(bin) = crate::jj::tests::jj_bin() else {
             return;
         };
         const DAY: u64 = 86_400;
@@ -14404,7 +14384,7 @@ mod pinned_check_read_tests {
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
         let repo = project.path();
-        cairn_core_base::jj::tests::init_project(repo);
+        crate::jj::tests::init_project(repo);
         let commit = |args: &[&str], at: u64| {
             let stamp = format!("@{at} +0000");
             let out = cairn_platform::env::git()
@@ -14416,7 +14396,7 @@ mod pinned_check_read_tests {
                 .unwrap();
             assert!(out.status.success(), "git {args:?}: {out:?}");
         };
-        let head = || cairn_core_base::jj::tests::git_stdout(repo, &["rev-parse", "HEAD"]);
+        let head = || crate::jj::tests::git_stdout(repo, &["rev-parse", "HEAD"]);
         let covered = head();
         commit(&["checkout", "-q", "-b", "side"], base_at);
         std::fs::write(repo.join("side.rs"), "side\n").unwrap();
@@ -14439,8 +14419,8 @@ mod pinned_check_read_tests {
         );
         let tip = head();
 
-        let jj = cairn_core_base::jj::environment(&bin, home.path());
-        let store = cairn_core_base::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+        let jj = crate::jj::environment(&bin, home.path());
+        let store = crate::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
         assert_eq!(
             landings_since(&jj, &store, &covered, &tip).unwrap(),
             [
@@ -14459,16 +14439,15 @@ mod pinned_check_read_tests {
     #[test]
     #[serial_test::serial(jj)]
     fn immutable_main_ancestry_preserves_a_split_operation_log() {
-        let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
+        let Some(bin) = crate::jj::tests::jj_bin() else {
             return;
         };
         let home = tempfile::tempdir().unwrap();
         let project = tempfile::tempdir().unwrap();
-        cairn_core_base::jj::tests::init_project(project.path());
-        let jj = cairn_core_base::jj::environment(&bin, home.path());
-        let store =
-            cairn_core_base::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
-        let head = cairn_core_base::jj::bookmark_commit(&jj, &store, "main").unwrap();
+        crate::jj::tests::init_project(project.path());
+        let jj = crate::jj::environment(&bin, home.path());
+        let store = crate::jj::coordinate_repository(&jj, home.path(), project.path()).unwrap();
+        let head = crate::jj::bookmark_commit(&jj, &store, "main").unwrap();
         let before = first_parent_ancestry(&jj, &store, &head).unwrap();
         let cairn_vcs::SettledOperation::Single(operation) =
             cairn_vcs::settled_operation(&store).unwrap()

@@ -33,7 +33,7 @@ use crate::orchestrator::wakes::{
     FACT_KIND_MESSAGE, NOTICE_DELIVERY_HORIZON_SECS, SOURCE_KIND_INFERENCE_VERIFICATION,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// What a pass of an open generation's draft tells its agent to do next.
 pub(crate) const WRITE_PROFILE: &str = "Passed. Write `cairn:~/profile {}` as the only item of its write; Cairn renders it from this verification for the operator to confirm. Then end your turn.";
@@ -123,7 +123,7 @@ async fn deliver(orch: &Orchestrator, verification: &str) -> Result<(), String> 
     }
     let run = crate::orchestrator::inference_run::run_of_verification(&orch.db.local, &row).await?;
     let content = notice(&row, &generation, run);
-    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, &generation.job_id)
+    let owning = crate::execution::routing::owning_db_for_job(&orch.db, &generation.job_id)
         .await
         .map_err(|error| error.to_string())?;
     if queue(&owning, &generation.job_id, &row.id, &content).await? {

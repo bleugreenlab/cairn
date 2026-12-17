@@ -48,7 +48,7 @@ use super::embedder::{Corpus, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 use super::space::{Reconciled, ResourceProgress, SpaceKeeper, Trigger};
 use super::turns::{gate_wait, install_boundary};
 use super::{queries, vector};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Resources considered per step.
 const PAGE: usize = 64;
@@ -97,7 +97,7 @@ pub async fn artifact_embed_uri(
     output_name: Option<&str>,
     artifact_type: &str,
 ) -> DbResult<Option<String>> {
-    Ok(cairn_core_base::jobs::queries::home_uri_for_job(db, job_id)
+    Ok(crate::jobs::queries::home_uri_for_job(db, job_id)
         .await?
         .map(|home| artifact_embed_uri_at(&home, output_name, artifact_type)))
 }
@@ -371,9 +371,7 @@ impl Walk {
                     let home = match self.homes.get(&job_id) {
                         Some(home) => home.clone(),
                         None => {
-                            let home =
-                                cairn_core_base::jobs::queries::home_uri_for_job(db, &job_id)
-                                    .await?;
+                            let home = crate::jobs::queries::home_uri_for_job(db, &job_id).await?;
                             self.homes.insert(job_id.clone(), home.clone());
                             home
                         }
@@ -475,7 +473,7 @@ async fn approved_tenets(db: &LocalDb, since: Option<i64>) -> DbResult<Vec<Resou
             },
         )
         .await
-        .map_err(cairn_core_base::storage::DbError::Row)?;
+        .map_err(crate::storage::DbError::Row)?;
         tenets.extend(
             views
                 .into_iter()
@@ -538,8 +536,7 @@ async fn settle_page(
     issue_sender: Option<&super::worker::EmbedSender>,
 ) -> Result<Settled, PageFailure> {
     let db = keeper.db();
-    let storage =
-        |error: cairn_core_base::storage::DbError| PageFailure::Storage(error.to_string());
+    let storage = |error: crate::storage::DbError| PageFailure::Storage(error.to_string());
     let uris: Vec<String> = targets.iter().map(|target| target.uri.clone()).collect();
     let existing: HashMap<String, (String, i64, Option<String>)> = if uris.is_empty() {
         HashMap::new()
@@ -888,7 +885,7 @@ mod tests {
     /// A project with an addressable node, three described issues, a plan in
     /// two versions and an empty return.
     async fn corpus(name: &str) -> Arc<LocalDb> {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('project-1', 'default', 'Project', 'prj', '/tmp/prj', 1, 1);
@@ -1628,14 +1625,12 @@ mod tests {
         );
         keeper.reconcile(Trigger::Startup).await.unwrap();
         let index = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(
-                tempfile::tempdir().unwrap().keep(),
-            )
-            .unwrap(),
+            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+                .unwrap(),
         );
-        let dbs = Arc::new(cairn_core_base::db::DbState::new(db.clone(), index));
-        let emitter: Arc<dyn cairn_core_base::services::EventEmitter> =
-            Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
+        let dbs = Arc::new(crate::db::DbState::new(db.clone(), index));
+        let emitter: Arc<dyn crate::services::EventEmitter> =
+            Arc::new(crate::services::testing::CapturingEmitter::new());
         let (sender, rx) = EmbedSender::channel();
         spawn_embed_worker(rx, held.clone(), dbs, None, emitter);
         let target = ResourceTarget {

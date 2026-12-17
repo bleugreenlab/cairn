@@ -1,3 +1,19 @@
+//! CAIRN-3287: the tool-serving path is fenced on run ownership.
+//!
+//! An agent process outlives the runner that spawned it, and the runner's
+//! transcript reader does not: it is an in-process thread over the agent's
+//! stdout. In the specimen incident a successor runner served a predecessor's
+//! orphaned agent for 38 minutes — shell batches ran, files changed, and not one
+//! event was persisted. [`dispatch_tool`] therefore refuses a tool call whose run
+//! this runner process does not own.
+//!
+//! Every refusal test asserts the ABSENCE OF THE EFFECT, not just the presence of
+//! refusal text: a fence that refuses politely and then executes anyway would pass
+//! a text-only assertion while leaving the defect exactly where it was. The effect
+//! used here is an issue comment — a real mutation the `write` handler performs
+//! and a test can count — reached with no worktree, executor, or jj store, so the
+//! fence is exercised hermetically at the one choke point above every handler.
+
 use crate::common;
 
 use std::sync::{Arc, Mutex};
@@ -5,16 +21,19 @@ use std::sync::{Arc, Mutex};
 use cairn_core::internal::agent_process::process::RunHandle;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
 use cairn_mcp::dispatch::dispatch_tool;
 
-// WHY: fixture runs sit on either side of this in whole seconds, the granularity `runs` stores.
+/// Wall-clock stand-in for "this runner booted". Fixture runs are placed on
+/// either side of it in whole seconds, which is the granularity `runs` stores.
 const BOOT_AT: i64 = 1_000_000;
 
 const RUN_ID: &str = "run-fenced";
 const COMMENT: &str = "a comment only a served write could have made";
 
+/// One run whose ownership coordinates the caller chooses, plus the issue its
+/// tool call would comment on.
 async fn fixture(
     started_at: Option<i64>,
     created_at: i64,
@@ -74,6 +93,8 @@ async fn seed_run_as(
     .unwrap();
 }
 
+/// The tool call under test: a `write` that appends a comment to the fixture's
+/// issue. Dispatched, it leaves a row; fenced, it must leave nothing.
 fn commenting_write(run_id: &str) -> McpCallbackRequest {
     McpCallbackRequest {
         callback_id: None,
@@ -104,6 +125,7 @@ async fn comment_count(db: &LocalDb) -> i64 {
         .unwrap()
 }
 
+/// A `read` of an absolute file, as the agent's own `read` tool sends it.
 fn file_read(run_id: &str, path: &std::path::Path) -> McpCallbackRequest {
     McpCallbackRequest {
         callback_id: None,
@@ -132,6 +154,8 @@ fn register_process(orch: &Orchestrator, run_id: &str) {
         .register(run_id.to_string(), handle);
 }
 
+/// The incident, reduced: a run spawned before this runner booted asks for a
+/// mutation. It is refused AND the mutation does not happen.
 #[tokio::test]
 async fn a_run_spawned_before_boot_is_refused_and_changes_nothing() {
     let (_temp, db, orch) = fixture(Some(BOOT_AT - 45), BOOT_AT - 60, "live").await;
@@ -145,6 +169,8 @@ async fn a_run_spawned_before_boot_is_refused_and_changes_nothing() {
     );
 }
 
+/// Seconds are the stored granularity, so a run spawned during the boot second
+/// carries `started_at == boot_at`. It is ours.
 #[tokio::test]
 async fn a_run_spawned_during_the_boot_second_is_served() {
     let (_temp, db, orch) = fixture(Some(BOOT_AT), BOOT_AT, "live").await;
@@ -158,6 +184,8 @@ async fn a_run_spawned_during_the_boot_second_is_served() {
     );
 }
 
+/// A run still `starting` has no `started_at` yet; `created_at` decides, and it
+/// decides both ways.
 #[tokio::test]
 async fn a_null_started_at_falls_back_to_created_at() {
     let (_temp, db, orch) = fixture(None, BOOT_AT - 30, "starting").await;
@@ -173,6 +201,10 @@ async fn a_null_started_at_falls_back_to_created_at() {
     );
 }
 
+/// A run this runner spawned but has already finalized has nothing recording it
+/// either, so a process still calling tools for it is refused too. This is the
+/// defense-in-depth clause covering the window before startup reconciliation
+/// finishes — 15 seconds in the incident, with the callback already serving.
 #[tokio::test]
 async fn a_finalized_run_is_refused_even_though_it_postdates_boot() {
     for status in ["crashed", "exited"] {
@@ -182,6 +214,10 @@ async fn a_finalized_run_is_refused_even_though_it_postdates_boot() {
     }
 }
 
+/// A live process handle settles ownership on its own: the registry is in-memory
+/// and starts empty at boot, so a run it holds was spawned here. This is the
+/// clause that makes a false positive need two independent signals to be wrong at
+/// once — even a row that looks pre-boot is served while its process is ours.
 #[tokio::test]
 async fn a_registered_process_is_served_whatever_its_row_says() {
     let (_temp, db, orch) = fixture(Some(BOOT_AT - 45), BOOT_AT - 60, "live").await;
@@ -196,6 +232,9 @@ async fn a_registered_process_is_served_whatever_its_row_says() {
     );
 }
 
+/// Run rows are deleted only when their issue or thread is erased, so a routed
+/// database that answers with no row is a definite fact: the run was erased, or
+/// its id is stale or forged. Nothing records what such a caller does.
 #[tokio::test]
 async fn an_unknown_run_is_refused_as_erased() {
     let (_temp, db, orch) = fixture(Some(BOOT_AT + 1), BOOT_AT + 1, "live").await;
@@ -205,6 +244,9 @@ async fn an_unknown_run_is_refused_as_erased() {
     assert_eq!(comment_count(&db).await, 0);
 }
 
+/// The live process of an erased job. The registry entry proves this runner
+/// spawned it, but not that anything still records it: the process-map hit must
+/// not short-circuit past the missing row, for reads or for writes.
 #[tokio::test]
 async fn a_registered_run_whose_row_was_erased_is_refused_on_reads_and_writes() {
     let (temp, db, orch) = fixture(Some(BOOT_AT + 1), BOOT_AT + 1, "live").await;
@@ -212,6 +254,7 @@ async fn a_registered_run_whose_row_was_erased_is_refused_on_reads_and_writes() 
     let file = temp.path().join("erased-read.txt");
     std::fs::write(&file, "content an erased run must not see").unwrap();
 
+    // Served while its record exists, so the refusals below are the erasure's.
     let before = dispatch(&orch, &file_read(RUN_ID, &file)).await;
     assert!(
         before.contains("content an erased run must not see"),
@@ -236,6 +279,8 @@ async fn a_registered_run_whose_row_was_erased_is_refused_on_reads_and_writes() 
     );
 }
 
+/// A request with no run identity at all (a user-invoked `cairn read`, the
+/// desktop's own calls) is untouched by the fence.
 #[tokio::test]
 async fn a_request_without_a_run_id_is_not_fenced() {
     let (_temp, db, orch) = fixture(Some(BOOT_AT - 45), BOOT_AT - 60, "live").await;
@@ -251,14 +296,29 @@ async fn a_request_without_a_run_id_is_not_fenced() {
     );
 }
 
+/// The fence in its PRODUCTION configuration, where a wrong answer refuses every
+/// tool call of every live agent.
+///
+/// Everything above chooses `boot_at` to place a fixture run on one side of the
+/// line. These two build the orchestrator the way the runner's runtime does — no
+/// override, so `boot_at` is the real construction time — and stamp the run row
+/// the way `insert_run` and `transition_run_to_live` stamp it, with
+/// `chrono::Utc::now().timestamp()`. That pins both real inputs to the comparison
+/// (its units and its direction) rather than a fixture's chosen constants.
 mod production_defaults {
     use super::*;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use cairn_core::internal::db::DbState;
+    use cairn_core::internal::services::testing::TestServicesBuilder;
+    use cairn_core::internal::storage::SearchIndex;
 
-    // WHY: build the host before seeding the run, as production does; seeding first made migration
-    // time look like time before boot, and the run was refused for predating the host.
+    /// A host built the way the runner's runtime builds it: no `boot_at`
+    /// override, so ownership is judged against this call's wall clock.
+    ///
+    /// The order matters and mirrors production, where the orchestrator exists
+    /// before any run it will own: build the host FIRST, then let the caller
+    /// stamp its run. Seeding first made the fixture's own setup cost (running
+    /// every migration) look like elapsed time before boot, and the run was
+    /// correctly refused for predating a host that did not yet exist.
     async fn host_booted_now() -> (tempfile::TempDir, Arc<LocalDb>, Orchestrator) {
         let (temp, db) = common::migrated_db().await;
         let db = Arc::new(db);
@@ -273,6 +333,8 @@ mod production_defaults {
         (temp, db, orch)
     }
 
+    /// The happy path: a live host serving a run it just spawned. If this ever
+    /// fails, every agent on the machine is fenced out.
     #[tokio::test]
     async fn a_run_stamped_now_is_served_by_a_just_built_orchestrator() {
         let (_temp, db, orch) = host_booted_now().await;
@@ -288,6 +350,8 @@ mod production_defaults {
         );
     }
 
+    /// And the same production default still catches the incident's shape: a run
+    /// left behind by a host that existed long before this one.
     #[tokio::test]
     async fn a_run_stamped_long_ago_is_refused_by_a_just_built_orchestrator() {
         let (_temp, db, orch) = host_booted_now().await;

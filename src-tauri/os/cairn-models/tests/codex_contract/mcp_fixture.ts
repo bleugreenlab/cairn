@@ -1,4 +1,17 @@
 #!/usr/bin/env bun
+/**
+ * The codex-contract suite's MCP server: stdio, newline-delimited JSON-RPC.
+ *
+ * - `echo` answers its `text` argument back.
+ * - `hang` never answers, so a case can hold a tool call in flight.
+ *
+ * Given a path as its first argument, it appends one JSON line per event to
+ * that file: `start` and `exit` (stdin closed), every `tools/call` with its
+ * full params (`_meta` included), and every `notifications/cancelled`. Each
+ * line carries this process's pid, so a case can tell one shim from another.
+ * The `start` line is written before anything else, so a case that only asks
+ * whether the server ever ran can check that the file exists.
+ */
 import { appendFileSync } from "node:fs";
 
 const logPath = process.argv[2];
@@ -74,6 +87,7 @@ for await (const chunk of Bun.stdin.stream()) {
       try {
         answer(JSON.parse(line));
       } catch {
+        // Not JSON: nothing to answer.
       }
     }
     end = buffered.indexOf("\n");

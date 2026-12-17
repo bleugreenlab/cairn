@@ -8,8 +8,8 @@
 use std::time::Duration;
 
 use crate::security::broker::github::{app_authority, API_BASE};
-use cairn_core_base::services::{HttpClient, HttpResponse};
-use cairn_core_base::storage::LocalDb;
+use crate::services::{HttpClient, HttpResponse};
+use crate::storage::LocalDb;
 
 const COVERAGE_DEADLINE: Duration = Duration::from_secs(10);
 
@@ -166,7 +166,7 @@ mod tests {
         let db = LocalDb::open_migrated_for_test(temp.path().join("cairn.db"))
             .await
             .unwrap();
-        let http = cairn_core_base::services::testing::TestServicesBuilder::new().build();
+        let http = crate::services::testing::TestServicesBuilder::new().build();
         assert_eq!(
             repository_coverage(&db, http.http.as_ref(), "me/repo").await,
             Coverage::AppNotConnected

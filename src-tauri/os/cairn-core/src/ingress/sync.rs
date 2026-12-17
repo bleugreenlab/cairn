@@ -901,7 +901,7 @@ mod tests {
     }
 
     impl SealedFeed {
-        async fn new(db: &cairn_core_base::storage::LocalDb) -> Self {
+        async fn new(db: &crate::storage::LocalDb) -> Self {
             crate::ingress::upsert_endpoint(
                 db,
                 &crate::ingress::EndpointRecord {
@@ -1609,7 +1609,7 @@ mod tests {
         );
     }
 
-    async fn count(db: &cairn_core_base::storage::LocalDb, sql: &str) -> i64 {
+    async fn count(db: &crate::storage::LocalDb, sql: &str) -> i64 {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
     }
 

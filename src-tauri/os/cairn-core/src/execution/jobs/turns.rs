@@ -9,9 +9,9 @@ pub(super) struct TurnHead {
 #[cfg(test)]
 mod codex_goal_admission_tests {
     use super::*;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{migrated_test_db, SearchIndex};
+    use crate::db::DbState;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{migrated_test_db, SearchIndex};
     use cairn_session::backends::codex::runtime::GoalTurnFence;
 
     fn test_orchestrator(db: Arc<LocalDb>) -> Orchestrator {
@@ -440,7 +440,7 @@ mod codex_goal_admission_tests {
 }
 
 async fn claim_retry_turn_start_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     turn_id: &str,
     run_id: &str,
 ) -> DbResult<bool> {
@@ -485,7 +485,7 @@ pub(crate) fn claim_retry_turn_start(
         let turn_id = turn_id.to_string();
         let run_id = run_id.to_string();
         async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
             let claimed = db
@@ -541,7 +541,7 @@ fn start_prepared_turn(
         let launch_run_id = launch_run_id.to_string();
         let run_id = run_id.to_string();
         async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
             let reserved = db
@@ -585,7 +585,7 @@ fn start_prepared_turn(
 }
 
 async fn supersede_pending_retry_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     turn_id: &str,
 ) -> DbResult<bool> {
     let now = chrono::Utc::now().timestamp() as i32;
@@ -603,7 +603,7 @@ async fn supersede_pending_retry_conn(
 #[cfg(test)]
 mod capacity_retry_tests {
     use super::*;
-    use cairn_core_base::storage::migrated_test_db;
+    use crate::storage::migrated_test_db;
 
     async fn seed_job(db: &LocalDb) {
         for sql in [
@@ -983,7 +983,7 @@ mod capacity_retry_tests {
 }
 
 async fn claim_retry_successor_if_head_matches_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
     session_id: &str,
     expected_head_turn_id: &str,
@@ -1026,7 +1026,7 @@ async fn claim_retry_successor_if_head_matches_conn(
 }
 
 pub(crate) async fn consecutive_retry_turn_count_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     head_turn_id: &str,
 ) -> DbResult<u32> {
     let mut count = 0;
@@ -1229,7 +1229,7 @@ pub(crate) fn abandon_pending_retry_if_head_matches(
 }
 
 async fn next_turn_sequence_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     session_id: &str,
 ) -> DbResult<i32> {
     let mut rows = conn
@@ -1248,7 +1248,7 @@ async fn next_turn_sequence_conn(
 }
 
 async fn get_head_turn_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<TurnHead>> {
     let mut rows = conn
@@ -1292,7 +1292,7 @@ async fn get_head_turn_conn(
 /// wait's to create. Anything deciding whether it may mint a successor must ask
 /// this first (CAIRN-4721).
 async fn durable_wait_owns_turn_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
     turn_id: &str,
 ) -> DbResult<bool> {
@@ -1314,7 +1314,7 @@ async fn durable_wait_owns_turn_conn(
 }
 
 async fn create_turn_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     turn_id: &str,
     session_id: &str,
     job_id: &str,
@@ -1438,7 +1438,7 @@ pub(super) fn create_initial_turn(
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -1459,7 +1459,7 @@ pub(super) fn create_initial_turn(
 }
 
 pub(super) async fn create_successor_turn_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     turn_id: &str,
     session_id: &str,
     job_id: &str,
@@ -1510,7 +1510,7 @@ pub(crate) fn create_followup_turn(
         let session_id = session_id.to_string();
         let job_id = job_id.to_string();
         async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())?;
             let (turn_id, created) = db
@@ -1643,7 +1643,7 @@ pub(crate) enum CodexGoalTurnAdmission {
 /// it, or a notification replayed after the job settled. When the job runs
 /// again, its own admission starts the Cairn turn and reactivates the goal.
 async fn terminal_predecessor_fence_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
     predecessor_id: &str,
 ) -> DbResult<Option<cairn_session::backends::codex::runtime::GoalTurnFence>> {
@@ -2097,7 +2097,7 @@ pub fn start_turn(orch: &Orchestrator, turn_id: &str, run_id: &str) -> Result<()
         let turn_id = turn_id.to_string();
         let run_id = run_id.to_string();
         async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             let (session_id, job_id) = db
@@ -2176,7 +2176,7 @@ pub(super) fn transition_job_to_running(orch: &Orchestrator, job_id: &str) -> Re
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -2257,7 +2257,7 @@ pub(super) fn transition_job_to_running(orch: &Orchestrator, job_id: &str) -> Re
         let db = db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::jobs::queries::get_job(&db, &job_id)
+            crate::jobs::queries::get_job(&db, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }

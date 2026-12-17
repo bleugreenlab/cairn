@@ -1,3 +1,11 @@
+//! `write cairn://settings` patch over the workspace-global settings document.
+//!
+//! One patch payload carries any mix of sections; each present key routes to the
+//! existing cairn-core store the Settings UI uses. Out-of-worktree (`~/.cairn`),
+//! so a workspace settings write is gated by the worktree fence (raised in the
+//! change handler before this runs, exactly like a workspace `cairn://mcp`
+//! write). GitHub is read-only and OAuth account-add stays UI-only.
+
 use serde_json::Value;
 
 use cairn_common::authorization::AuthorityRequest;
@@ -13,6 +21,7 @@ use cairn_core::models::UpdateSettings;
 use cairn_uri::ResourceKind;
 use cairn_uri::{parse_uri, CairnResource};
 
+/// Scalar/app-pref + backend keys that route to `orch.update_settings`.
 pub(crate) const PREF_KEYS: &[&str] = &[
     "maxThinkingTokens",
     "mergeType",
@@ -45,8 +54,10 @@ pub(crate) const PREF_KEYS: &[&str] = &[
     "updates",
 ];
 
+/// Request metadata, not persisted preferences or authorization scopes.
 const CONTROL_KEYS: &[&str] = &["expectedRevision"];
 
+/// Section objects that route to dedicated stores.
 pub(crate) const SECTION_KEYS: &[&str] = &[
     "gitIdentities",
     "accounts",
@@ -56,11 +67,20 @@ pub(crate) const SECTION_KEYS: &[&str] = &[
     "servedApi",
 ];
 
+/// True when `item` is a `cairn://settings` patch.
 pub(crate) fn is_workspace_settings_mutation(item: &ChangeItem) -> bool {
     item.mode == ChangeMode::Patch
         && matches!(parse_uri(&item.target), Some(CairnResource::Settings))
 }
 
+/// The authority scopes a `cairn://settings` patch normalizes to — one per
+/// section the payload actually touches.
+///
+/// A patch is not one scope: writing `keybinds` and `backends` in the same call
+/// changes two different things, one of which is a capability and one of which
+/// is a preference. Naming them separately is what lets the operator approve
+/// exactly the section that matters instead of a whole undifferentiated
+/// "settings write".
 pub(crate) fn workspace_settings_authority(
     orch: &Orchestrator,
     item: &ChangeItem,
@@ -74,6 +94,10 @@ pub(crate) fn workspace_settings_authority(
     let Some(sections) = payload.as_object() else {
         return Vec::new();
     };
+    // A patch this surface will reject is not a boundary to approve. Checking
+    // first means a typo'd key, a malformed section or a stale revision is
+    // refused outright instead of raising an authority card the operator must
+    // answer before dispatch rejects the write anyway.
     if let Err(error) = validate_settings_keys(sections.keys().map(String::as_str))
         .and_then(|()| settings_patch_preflight(orch, payload))
     {
@@ -86,6 +110,10 @@ pub(crate) fn workspace_settings_authority(
         .collect()
 }
 
+/// The request one section of a patch normalizes to, naming the value written
+/// as its act. The gate and the pre-persist re-check both derive it here from
+/// the same payload, so a Once grant minted at the gate is spent only by this
+/// value.
 fn settings_section_request(
     section: &str,
     value: &Value,
@@ -97,8 +125,12 @@ fn settings_section_request(
     )
 }
 
+/// The refusal for a `models` patch in the numeric shape bands replaced.
+/// Reading such a value would convert it against its own mins, which is not
+/// what a writer naming levels means now that a band is a set.
 const RETIRED_LEVELS: &str = "`models` no longer takes numeric levels: a band pool is `{id, name?, band: true}`, ranked by its order in `pools` (highest first), and a ladder entry is `{model, band?, options?}` naming its band pool. Read the current value at cairn://models/ladder. See docs/backends.md#model-selection";
 
+/// The refusal for a key of the tier grid that `models` replaced.
 pub(crate) fn retired_settings_key(key: &str) -> Option<String> {
     matches!(key, "tierDefaults" | "tiers" | "backends").then(|| {
         format!(
@@ -109,6 +141,14 @@ pub(crate) fn retired_settings_key(key: &str) -> Option<String> {
     })
 }
 
+/// Reject out-of-scope settings keys before the authority gate raises a card for
+/// a write that cannot land anyway.
+///
+/// The accepted set is the contract's, not a second list: the write gate rejects
+/// undeclared keys for every resource, and this consults the same `MutationSpec`
+/// so the two cannot disagree. What it adds is a reason for the keys that are
+/// *recognizable but deliberately unwritable*, where "not in the accepted list"
+/// would be a weaker answer than saying why.
 fn validate_settings_keys<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(), String> {
     let spec = mutation_spec(ResourceKind::Settings, ChangeMode::Patch);
     for key in keys {
@@ -144,6 +184,11 @@ fn validate_settings_keys<'a>(keys: impl Iterator<Item = &'a str>) -> Result<(),
     Ok(())
 }
 
+/// Authorize every section a patch touches, immediately before it applies.
+///
+/// Sections that policy calls ordinary preferences resolve to `Direct` and cost
+/// nothing here — no grant query, no journal row — so a keybind change stays as
+/// cheap as it was.
 async fn authorize_settings_sections<'a>(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -157,6 +202,8 @@ async fn authorize_settings_sections<'a>(
         })
         .collect::<Result<Vec<_>, String>>()?;
 
+    // Skip actor resolution entirely when nothing here is a boundary, so an
+    // ordinary preference write never touches the authorization tables.
     if requests.iter().all(|authority| {
         matches!(
             cairn_core::authorization::policy::classify(&authority.scope, false),
@@ -273,6 +320,8 @@ fn parse_served_api(
     Ok(served)
 }
 
+/// What a `servedApi` write does to the listener, which follows the section
+/// at once unless the orch's `--served-api-listen` flag holds it.
 fn served_api_summary(
     served: &cairn_config::served_api::ServedApiSettings,
     flag: Option<&str>,
@@ -300,6 +349,11 @@ fn expected_revision(obj: &serde_json::Map<String, Value>) -> Result<Option<Stri
         .map_err(|error| format!("invalid expectedRevision: {error}"))
 }
 
+/// Whether a settings patch would land, checked without writing anything:
+/// every section parsed and validated, and the revision compared, as the
+/// write itself does them. Preparation asks it before any card and dispatch
+/// before any grant is consumed, so neither a malformed section nor a stale
+/// revision spends an approval.
 fn settings_patch_preflight(orch: &Orchestrator, payload: &Value) -> Result<(), String> {
     let obj = settings_object(payload)?;
     let expected_revision = expected_revision(obj)?;
@@ -317,7 +371,13 @@ pub(super) async fn apply_settings_patch(
     let obj = settings_object(payload)?;
     let expected_revision = expected_revision(obj)?;
 
-    // WHY: re-matched against live grants, consuming a once-grant; the gate decision may be stale.
+    // The final authorization check, immediately before anything persists. The
+    // write handler's gate decided whether to prompt; this decides whether THIS
+    // write may land, re-matching against live grants and atomically consuming a
+    // once-grant. Every section is checked, so a patch mixing a preference with
+    // a capability cannot smuggle the capability through on the preference's
+    // back. What could refuse the write is asked first, so a refusal never
+    // follows a consumed grant; the write checks it all again under the lock.
     if !dry_run {
         settings_patch_preflight(orch, payload)?;
         authorize_settings_sections(orch, request, obj.iter()).await?;
@@ -331,6 +391,9 @@ pub(super) async fn apply_settings_patch(
     result
 }
 
+/// Every section of a settings patch, checked and, unless `dry_run`, written,
+/// under the settings revision lock. The second value says whether a build
+/// service was enabled, which wants readying even when a later section fails.
 fn write_settings_sections(
     orch: &Orchestrator,
     obj: &serde_json::Map<String, Value>,
@@ -338,12 +401,15 @@ fn write_settings_sections(
     expected_revision: Option<&str>,
     dry_run: bool,
 ) -> (Result<String, String>, bool) {
-    // WHY: the revision check and every YAML section write share one lock; a separate preflight
-    // then an unconditional save would lose a concurrent whole-key write.
+    // Keep the revision check and every YAML section write inside one lock.
+    // Dedicated stores still retain their own persistence/rollback semantics.
     let mut needs_ready = false;
     let result = settings::with_settings_revision(&orch.config_dir, expected_revision, || {
         let mut summary: Vec<String> = Vec::new();
 
+        // Compare under the same lock that applies preferences, before any other
+        // store is touched. A separate preflight followed by an unconditional save
+        // would still allow a concurrent whole-key write to be lost.
         if let Some(models) = obj.get("models") {
             if cairn_config::allotment::holds_retired_levels(models) {
                 return Err(RETIRED_LEVELS.to_string());
@@ -351,6 +417,8 @@ fn write_settings_sections(
         }
         let has_preferences = PREF_KEYS.iter().any(|key| obj.contains_key(*key));
         if has_preferences {
+            // UpdateSettings ignores unknown keys, so the section objects pass through
+            // harmlessly; only the DTO fields are read.
             let update: UpdateSettings = serde_json::from_value(payload.clone())
                 .map_err(|error| format!("invalid settings preferences: {error}"))?;
             if !dry_run {
@@ -359,6 +427,7 @@ fn write_settings_sections(
             summary.push("app preferences".to_string());
         }
 
+        // --- Git identities ---
         if let Some(section) = obj.get("gitIdentities") {
             let mut count = 0;
             for item in array(section, "add")? {
@@ -398,6 +467,7 @@ fn write_settings_sections(
             summary.push(format!("git identities ({count} op(s))"));
         }
 
+        // --- Provider accounts (non-interactive auth only) ---
         if let Some(section) = obj.get("accounts") {
             let mut count = 0;
             for item in array(section, "add")? {
@@ -434,6 +504,7 @@ fn write_settings_sections(
             summary.push(format!("accounts ({count} op(s))"));
         }
 
+        // --- Keybinds ---
         if let Some(section) = obj.get("keybinds") {
             let mut count = 0;
             let mut candidate = orch.get_keybinds();
@@ -465,6 +536,7 @@ fn write_settings_sections(
             summary.push(format!("keybinds ({count} op(s))"));
         }
 
+        // --- Build services ---
         if let Some(section) = obj.get("buildServices") {
             let mut count = 0;
             for item in array(section, "upsert")? {
@@ -501,6 +573,7 @@ fn write_settings_sections(
             summary.push(format!("build services ({count} op(s))"));
         }
 
+        // --- Inference profile declarations (replaces the section) ---
         if let Some(section) = obj.get("inference") {
             let inference = parse_inference(section)?;
             let dropped_link = settings::load_inference(&orch.config_dir).retired_bginf_link;
@@ -527,6 +600,7 @@ fn write_settings_sections(
             });
         }
 
+        // --- Served API listener (replaces the section; the listener follows) ---
         if let Some(section) = obj.get("servedApi") {
             let served = parse_served_api(section)?;
             if !dry_run {
@@ -558,6 +632,11 @@ mod tests {
         validate_settings_keys(keys.iter().copied())
     }
 
+    /// The routing lists and the contract must name the same keys. The contract
+    /// decides what the write gate lets through; these lists decide where an
+    /// accepted key is then stored. A key in one but not the other is either a
+    /// key that gates in and routes nowhere, or a key that routes but can never
+    /// arrive — both are the silent-drop class this surface exists to prevent.
     #[test]
     fn routing_lists_and_contract_declare_the_same_keys() {
         let spec = mutation_spec(ResourceKind::Settings, ChangeMode::Patch)
@@ -656,6 +735,13 @@ mod tests {
 
     #[test]
     fn pref_keys_is_superset_of_uri_writable_update_settings_fields() {
+        // PREF_KEYS gates which keys a `cairn://settings` patch routes to
+        // `update_settings`. Every non-deprecated `UpdateSettings` field is meant
+        // to be URI-writable (docs/settings.md), so a field added to the DTO
+        // without a matching PREF_KEYS entry would be silently rejected as an
+        // "unknown settings key". Reflect the DTO's field names via serde and
+        // assert PREF_KEYS covers them, so that drift fails CI instead of
+        // shipping a dead key.
         const DEPRECATED: &[&str] = &["systemPrompt", "autoStartJobs"];
         let serialized = serde_json::to_value(UpdateSettings::default())
             .expect("UpdateSettings serializes to JSON");
@@ -764,6 +850,9 @@ mod tests {
         assert!(workspace_settings_authority(&orch, &item).is_empty());
     }
 
+    /// A patch the write would refuse, for a section it cannot parse or a
+    /// revision that has moved, is refused while the batch is prepared, so no
+    /// card is raised for it, and nothing is written.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_malformed_or_stale_settings_patch_is_refused_before_any_card() {
         let orch = crate::test_support::bare_orchestrator().await;
@@ -814,6 +903,7 @@ mod tests {
             mode,
             payload: None,
         };
+        // A read-shaped mode or a different target is not a settings write.
         assert!(!is_workspace_settings_mutation(&item(
             "cairn://settings",
             ChangeMode::Create

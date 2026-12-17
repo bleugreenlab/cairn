@@ -62,7 +62,7 @@ use cairn_workflow::queue::{selection, Place, QueueEntry};
 use serde::Serialize;
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
 /// Serializes every read-decide-write of the list on this runner. Held only
 /// while the list is read and rewritten, never while acting on a decision.
@@ -1234,9 +1234,6 @@ const STORED_ROWS_SQL: &str =
 /// from its jobs' stored activity. `$source` is the last conjunct, so a bound
 /// list can follow it. `CROSS JOIN` keeps the executions driving the issue
 /// lookup.
-///
-/// An execution the merge queue holds ([`merge_queue_held_sql!`]) is not
-/// read either: dropping its fact is what releases its seat.
 macro_rules! live_executions_sql {
     ($index:literal, $source:expr) => {
         concat!(
@@ -1253,37 +1250,11 @@ macro_rules! live_executions_sql {
             cairn_db::live_execution_sql!(),
             " AND NOT (",
             cairn_db::gated_unreleased_sql!(),
-            ") AND NOT (",
-            merge_queue_held_sql!(),
             ") AND ",
             $source
         )
     };
 }
-
-/// True when execution `e`'s issue is in the merge queue's hands (tenet
-/// 1547): it has an active entry (checked in, so nothing of the issue needs a
-/// seat until it lands or is escalated), or an open queue fix whose repair is
-/// another execution. The repair itself stays live. Expects an `executions`
-/// row aliased `e`.
-macro_rules! merge_queue_held_sql {
-    () => {
-        "EXISTS (SELECT 1 FROM merge_queue_entries held_entry
-                  WHERE held_entry.issue_id = e.issue_id
-                    AND held_entry.state IN ('queued', 'batched'))
-         OR EXISTS (SELECT 1 FROM merge_queue_fixes held_fix
-                     WHERE held_fix.issue_id = e.issue_id AND held_fix.state = 'open'
-                       AND held_fix.execution_id <> e.id)"
-    };
-}
-
-/// Whether execution `?2` of issue `?1` is held by the merge queue, the reason
-/// a seated execution's loss is recorded as `merge_queue_checked_in`.
-const MERGE_QUEUE_HELD_SQL: &str = concat!(
-    "SELECT 1 FROM executions e WHERE e.id = ?2 AND e.issue_id = ?1 AND (",
-    merge_queue_held_sql!(),
-    ")"
-);
 
 /// The facts read touches only executions that can matter to the list. The
 /// facts are consulted for a row the list already holds (to keep or drop it,
@@ -1518,9 +1489,7 @@ async fn record_queue_decision_conn(
             .next()
             .await?
             .ok_or_else(|| {
-                cairn_core_base::storage::DbError::internal(
-                    "queue decision did not return its sequence",
-                )
+                crate::storage::DbError::internal("queue decision did not return its sequence")
             })?
             .i64(0)?;
         drop(inserted);
@@ -1566,20 +1535,7 @@ async fn record_queue_decision_conn(
                 .item(&row.execution_id)
                 .and_then(QueueItem::in_line)
                 .map(|n| n as i64);
-            let held = if facts.contains_key(&row.execution_id) {
-                false
-            } else {
-                let mut found = conn
-                    .query(
-                        MERGE_QUEUE_HELD_SQL,
-                        params![row.issue_id.as_str(), row.execution_id.as_str()],
-                    )
-                    .await?;
-                found.next().await?.is_some()
-            };
-            let loss_cause = if held {
-                "merge_queue_checked_in"
-            } else if stamp.moved.as_deref() == Some(row.execution_id.as_str()) {
+            let loss_cause = if stamp.moved.as_deref() == Some(row.execution_id.as_str()) {
                 "self_demotion"
             } else if stamp.cause == SLICE_MOVE_TAKE_SEAT {
                 "own_seat_taken"
@@ -2220,21 +2176,14 @@ pub(in crate::execution) async fn placement_boundary(
 /// The prepared launch is persisted on the runner that owns the queue.
 pub(crate) async fn publish_prepared_admission(
     db: &LocalDb,
-    request: cairn_core_base::storage::NewAdmissionRequest,
-    launch: cairn_core_base::storage::PreparedOrdinaryLaunch,
-    network_wait: Option<cairn_core_base::storage::HostOfflineHold>,
-    route: Option<(&str, Option<&str>)>,
+    request: crate::storage::NewAdmissionRequest,
+    launch: crate::storage::PreparedOrdinaryLaunch,
+    network_wait: Option<crate::storage::HostOfflineHold>,
 ) -> DbResult<()> {
     let _queue = QUEUE_LOCK.lock().await;
-    cairn_core_base::storage::enqueue_prepared_ordinary_launch(
-        db,
-        request,
-        launch,
-        network_wait,
-        route,
-    )
-    .await
-    .map(|_| ())
+    crate::storage::enqueue_prepared_ordinary_launch(db, request, launch, network_wait)
+        .await
+        .map(|_| ())
 }
 
 /// Fence a displacement against the current queue membership and the seat
@@ -2297,7 +2246,7 @@ pub(crate) fn claim_under_queue<T: Send>(
     account_id: Option<&str>,
     claim: impl FnOnce() -> Result<T, String> + Send,
 ) -> Result<Option<T>, String> {
-    cairn_core_base::storage::run_db_blocking(|| async move {
+    crate::storage::run_db_blocking(|| async move {
         let (_queue, boundary) = displacement_boundary(orch, execution_id).await?;
         if boundary.is_some() {
             return Ok(None);
@@ -3119,7 +3068,7 @@ async fn apply_override_scoped(
             Box::pin(async move {
                 if let Some((execution, since)) = local_approval {
                     if let Some(block) = approval_lifecycle_block(conn, &execution, since).await? {
-                        return Err(cairn_core_base::storage::DbError::Row(format!("{block}.")));
+                        return Err(crate::storage::DbError::Row(format!("{block}.")));
                     }
                 }
                 let previous = stored_state_conn(conn).await?;

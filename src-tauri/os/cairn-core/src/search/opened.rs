@@ -35,7 +35,7 @@ pub async fn mark_opened_results(
         if is_home_relative_target(&uri) {
             if home.is_none() {
                 home = Some(
-                    cairn_core_base::run_context::deictic_home_uri(&orch.db, request)
+                    crate::callback::run_context::deictic_home_uri(&orch.db, request)
                         .await
                         .ok(),
                 );

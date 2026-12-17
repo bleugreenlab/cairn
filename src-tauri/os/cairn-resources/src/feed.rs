@@ -1,12 +1,34 @@
+//! `cairn:~/feed` — the posts new to one durable home since it began or last
+//! acknowledged.
+//!
+//! Two things are answered here and nowhere else: WHICH cursor a feed URI
+//! addresses, and what a read of it renders. How a position moves lives entirely
+//! in the storage layer, so nothing in this module can advance one.
+
 use super::common::NodeCoordinate;
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::ReadLimits;
-use cairn_core_base::storage::{
+use cairn_core::internal::storage::{
     FeedHome, FeedHomeKind, FeedPage, LocalDb, FEED_PAGE_DEFAULT, FEED_PAGE_MAX,
 };
 use cairn_uri::{build_home_feed_uri, NodeAddress};
 
+/// Resolve the durable home a feed coordinate addresses.
+///
+/// A thread SESSION resolves to the thread ROW, so the position survives session
+/// replacement, compaction, and rename — the name is only how a URI spells the
+/// home, never what the cursor is keyed by. Everything else resolves to its own
+/// job, which is what gives each sub-agent task a cursor distinct from its
+/// parent's and from its siblings'.
+///
+/// Fail-closed: an unresolvable home is an error, never a cursor keyed on a
+/// guess. Read-only throughout — acknowledging a feed must not bring a thread's
+/// session job into existence.
+/// `local` holds the posts and the cursors; `routed` holds the threads and jobs
+/// the coordinate is resolved against. For a workspace-local project they are
+/// the same handle, and for a team project they are not — which is exactly why
+/// each side is named rather than derived here.
 pub async fn resolve_feed_home(
     local: &LocalDb,
     routed: &LocalDb,
@@ -16,17 +38,18 @@ pub async fn resolve_feed_home(
     node_id: &str,
     task_name: Option<&str>,
 ) -> Result<FeedHome, String> {
-    // WHY: posts are workspace-private and never sync, so the scope id comes
-    // from the local database `create_post` stamped it from, not the routed one.
-    let project_id = cairn_core_base::run_context::project_id_by_key(local, project).await?;
+    // A post's scope is a `projects` row in the LOCAL database — posts are
+    // workspace-private and do not sync — so the id a feed filters on must come
+    // from the same database `create_post` stamped it from.
+    let project_id =
+        cairn_core::internal::callback::run_context::project_id_by_key(local, project).await?;
     let (kind, id) = match (NodeAddress::new(number, exec_seq, node_id), task_name) {
         (NodeAddress::Thread { home }, None) => {
             let name = home.path();
-            let thread_id =
-                cairn_core_base::threads::address::thread_id_by_home(routed, project, &home)
-                    .await
-                    .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?
-                    .ok_or_else(|| format!("Thread '{name}' not found in {project}"))?;
+            let thread_id = cairn_core::threads::thread_id_by_home(routed, project, &home)
+                .await
+                .map_err(|error| format!("Failed to resolve thread '{name}': {error}"))?
+                .ok_or_else(|| format!("Thread '{name}' not found in {project}"))?;
             (FeedHomeKind::Thread, thread_id)
         }
         _ => {
@@ -37,6 +60,8 @@ pub async fn resolve_feed_home(
             (FeedHomeKind::Job, job_id)
         }
     };
+    // The home's birth decides where a home with no cursor starts, so it is read
+    // from the same database the home itself was resolved against.
     let table = match kind {
         FeedHomeKind::Thread => "threads",
         FeedHomeKind::Job => "jobs",
@@ -46,7 +71,7 @@ pub async fn resolve_feed_home(
             format!("SELECT created_at FROM {table} WHERE id = ?1"),
             (id.clone(),),
             |row| {
-                use cairn_core_base::storage::RowExt;
+                use cairn_core::internal::storage::RowExt;
                 row.i64(0)
             },
         )
@@ -61,6 +86,8 @@ pub async fn resolve_feed_home(
     })
 }
 
+/// `limit` and `format` — the established keys, and the only ones. A feed needs
+/// no key of its own: a caller who could name a position could skip a post.
 fn options(params: &[QueryParam], limits: ReadLimits) -> Result<(Option<usize>, bool), String> {
     for param in params {
         if !matches!(param.key.as_str(), "limit" | "format") {
@@ -95,6 +122,9 @@ fn options(params: &[QueryParam], limits: ReadLimits) -> Result<(Option<usize>, 
     ))
 }
 
+/// The line under a feed page's title. "New" means posted since this home
+/// began or last acknowledged; `remaining` is how many more are queued after
+/// the `shown` ones.
 fn header(shown: usize, remaining: i64) -> String {
     const OPTIONAL: &str = "Reading is optional; all posts stay in cairn://posts.";
     match (shown, remaining) {
@@ -108,24 +138,36 @@ fn header(shown: usize, remaining: i64) -> String {
     }
 }
 
+/// The acknowledgement instruction, carrying the token this page was issued
+/// under. Written at the address that was read, so acknowledging is a copy.
 fn ack_instruction(uri: &str, token: &str) -> String {
     format!(
         "Acknowledge exactly these posts:\n\n```\nwrite({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{ack:\"{token}\"}}}}]}})\n```\n\nUntil that token is acknowledged, the next read returns these same posts under a fresh token.\n"
     )
 }
 
+/// The skip offered when more is queued than one page shows. `total` counts
+/// this page too, since a skip passes over it as well.
 fn skip_instruction(uri: &str, total: i64) -> String {
     format!(
         "\nOr skip all {total} to now; they stay searchable:\n\n```\nwrite({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{skipToNow:true}}}}]}})\n```\n"
     )
 }
 
-async fn render_markdown(db: &LocalDb, uri: &str, page: &FeedPage) -> String {
+/// A feed page renders its posts exactly as every other posts surface does, so
+/// it resolves the same rendering context first rather than printing stored ids.
+async fn render_markdown(
+    db: &LocalDb,
+    orch: Option<&Orchestrator>,
+    uri: &str,
+    page: &FeedPage,
+) -> String {
     let Some(token) = page.token.as_deref() else {
         return format!("# Feed\n\n`{uri}`\n\n{}\n", header(0, 0));
     };
     let context =
-        cairn_core::internal::resource_support::posts::PostContext::resolve(db, &page.posts).await;
+        cairn_core::internal::resource_support::posts::PostContext::resolve(db, orch, &page.posts)
+            .await;
     let skip = if page.remaining > 0 {
         skip_instruction(uri, page.posts.len() as i64 + page.remaining)
     } else {
@@ -192,6 +234,8 @@ pub(super) async fn read_home_feed(
         Ok(home) => home,
         Err(error) => return Err(error),
     };
+    // Fail closed: a page whose issuance did not commit is never rendered, so a
+    // token an agent can see always has a server record of what it showed.
     let page = match orch.db.local.issue_feed_page(&home, limit).await {
         Ok(page) => page,
         Err(error) => return Err(format!("Failed to read feed: {error}")),
@@ -200,7 +244,7 @@ pub(super) async fn read_home_feed(
     Ok(if json {
         render_json(&uri, &page)
     } else {
-        render_markdown(&orch.db.local, &uri, &page).await
+        render_markdown(&orch.db.local, Some(orch), &uri, &page).await
     })
 }
 
@@ -213,8 +257,10 @@ mod tests {
     };
     use cairn_core::models::CreatePost;
 
+    /// A project holding one thread, one issue node, and a sub-agent task under
+    /// that node — the three coordinates a feed can be addressed at.
     async fn fixture() -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db("feed-homes.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("feed-homes.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('p-feed', 'default', 'Feed', 'fed', '/tmp/feed', 1, 1);
@@ -263,6 +309,7 @@ mod tests {
         let appearance = AppearanceSnapshot::new(author.clone(), evidence, vec![], None).unwrap();
         db.create_post(CreatePost {
             project_id: project_id.map(str::to_string),
+            camp_id: None,
             title: Some("A post".to_string()),
             content: content.to_string(),
             author,
@@ -284,6 +331,9 @@ mod tests {
             .unwrap()
     }
 
+    /// A thread's cursor is keyed by its ROW, so replacing the session job and
+    /// renaming the thread both leave the reading position — and an outstanding
+    /// token — exactly where they were.
     #[tokio::test]
     async fn a_thread_s_cursor_survives_session_rotation_and_rename() {
         let db = fixture().await;
@@ -294,6 +344,8 @@ mod tests {
         assert_eq!(before.kind, FeedHomeKind::Thread);
         assert_eq!(before.id, "t-design");
 
+        // Read a page, then rotate the session out from under it without
+        // acknowledging: the token was issued to the thread, not the session.
         let page = db.issue_feed_page(&before, Some(10)).await.unwrap();
         let token = page.token.clone().unwrap();
         cairn_core::threads::ensure_thread_session(&db, "t-design")
@@ -308,13 +360,14 @@ mod tests {
         .await
         .unwrap();
 
+        // The renamed thread, reached at its new address, is the same home.
         let after = resolve_feed_home(&db, &db, "fed", 0, 0, "design", None)
             .await
             .unwrap();
         assert_eq!(after, before);
         assert_eq!(
             db.acknowledge_feed(&after, &token).await.unwrap(),
-            cairn_core_base::storage::FeedAck::Advanced { from: 0, to: 2 },
+            cairn_core::internal::storage::FeedAck::Advanced { from: 0, to: 2 },
             "a token outlives the session that read it"
         );
         assert!(db
@@ -325,6 +378,8 @@ mod tests {
             .is_empty());
     }
 
+    /// A node, a task beneath it, and a thread are three homes with three
+    /// cursors. Acknowledging one moves only that one.
     #[tokio::test]
     async fn a_node_its_task_and_a_thread_are_three_distinct_homes() {
         let db = fixture().await;
@@ -367,6 +422,8 @@ mod tests {
         }
     }
 
+    /// Every home resolves to the project it lives in, which is what makes the
+    /// scope filter mean anything: a post scoped elsewhere is never new to it.
     #[tokio::test]
     async fn a_home_carries_the_project_whose_posts_it_may_see() {
         let db = fixture().await;
@@ -390,6 +447,7 @@ mod tests {
         );
     }
 
+    /// An unresolvable home is an error, never a cursor keyed on a guess.
     #[tokio::test]
     async fn an_unresolvable_home_fails_closed() {
         let db = fixture().await;
@@ -406,6 +464,9 @@ mod tests {
         );
     }
 
+    /// The rendered page is what an agent acts on: the posts, how many more are
+    /// queued, one unambiguous acknowledgement carrying the token this read
+    /// issued, and the skip only while something is queued past the page.
     #[tokio::test]
     async fn the_rendered_page_carries_its_own_ack_token_and_offers_a_skip_only_when_queued() {
         let db = fixture().await;
@@ -422,7 +483,7 @@ mod tests {
         assert_eq!(json["acknowledged_through"], serde_json::json!(0));
         assert_eq!(json["posts"][0]["content"], serde_json::json!("first"));
 
-        let queued = render_markdown(&db, uri, &page).await;
+        let queued = render_markdown(&db, None, uri, &page).await;
         assert!(
             queued.contains("1 of 2 new posts, oldest first."),
             "{queued}"
@@ -432,7 +493,7 @@ mod tests {
         assert!(queued.contains("skipToNow:true"), "{queued}");
 
         let whole = db.issue_feed_page(&thread, Some(10)).await.unwrap();
-        let complete = render_markdown(&db, uri, &whole).await;
+        let complete = render_markdown(&db, None, uri, &whole).await;
         assert!(
             complete.contains("2 new posts, oldest first."),
             "{complete}"
@@ -443,7 +504,7 @@ mod tests {
             .await
             .unwrap();
         let empty = db.issue_feed_page(&thread, Some(10)).await.unwrap();
-        let nothing = render_markdown(&db, uri, &empty).await;
+        let nothing = render_markdown(&db, None, uri, &empty).await;
         assert!(
             nothing.contains("No new posts. All posts: cairn://posts."),
             "{nothing}"
@@ -474,6 +535,8 @@ mod tests {
         );
     }
 
+    /// A home starts at its birth: posts written before it existed are not new
+    /// to it, and the floor is read from the home row it resolved to.
     #[tokio::test]
     async fn a_resolved_home_starts_after_the_posts_written_before_it() {
         let db = fixture().await;
@@ -491,6 +554,8 @@ mod tests {
             .is_empty());
     }
 
+    /// `limit` and `format` are the whole query surface. A key that could name a
+    /// position is refused rather than ignored.
     #[test]
     fn the_feed_accepts_only_the_established_query_keys() {
         fn param(key: &str, value: &str) -> cairn_common::query::QueryParam {

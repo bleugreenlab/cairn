@@ -9,10 +9,10 @@ use cairn_core::execution::terminal_recovery_clock::{
     terminal_owner_recovery_window_elapsed,
 };
 use cairn_core::execution::terminal_slug::slugify;
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::fleet::SnapshotReceipt;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use cairn_core::internal::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_session::terminals::clear_unadvertised_exited_terminal_lease_bindings;
 pub use cairn_session::terminals::{mark_terminal_recovering, TerminalRecovery};
@@ -915,10 +915,10 @@ pub(crate) async fn reconcile_running_terminal_liveness(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::storage::SearchIndex;
+    use cairn_core::internal::storage::SearchIndex;
 
     async fn seeded_lease_db(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = cairn_core::internal::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO job_terminals
                  (id, session_id, command, status, created_at, slug,
@@ -933,8 +933,9 @@ mod tests {
     }
 
     async fn active_terminal_db() -> DbState {
-        let local =
-            Arc::new(cairn_core_base::storage::migrated_test_db("terminal-host-active.db").await);
+        let local = Arc::new(
+            cairn_core::internal::storage::migrated_test_db("terminal-host-active.db").await,
+        );
         local
             .execute_script(
                 "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
@@ -1155,7 +1156,8 @@ mod tests {
         use cairn_core::issues::status::SettlementOutcome;
         use cairn_core::transitions::Resolution;
         let root = tempfile::tempdir().unwrap();
-        let db = cairn_core_base::storage::migrated_test_db("resource-settlement-retry.db").await;
+        let db =
+            cairn_core::internal::storage::migrated_test_db("resource-settlement-retry.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -1178,16 +1180,16 @@ mod tests {
                BEGIN SELECT RAISE(ABORT,'retention unavailable'); END;"
         ).await.unwrap();
         let search = std::sync::Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
+            cairn_core::internal::storage::SearchIndex::open_or_create(root.path().join("search"))
                 .unwrap(),
         );
         let orch = Orchestrator::builder(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
+            std::sync::Arc::new(cairn_core::internal::db::DbState::new(
                 std::sync::Arc::new(db),
                 search,
             )),
             std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
             ),
             root.path().to_path_buf(),
             cairn_core::surface_testing::surface_ports(),
@@ -1267,7 +1269,7 @@ mod tests {
             .await
             .unwrap();
         cairn_core::execution::teardown::reconcile_resolved_resources(&orch).await;
-        let output = cairn_core_base::execution_outputs::load(&orch.db.local, "output")
+        let output = cairn_core::execution_outputs::load(&orch.db.local, "output")
             .await
             .unwrap()
             .unwrap();
@@ -1313,7 +1315,7 @@ mod tests {
             .unwrap()
             .contains("capture unavailable"));
         assert!(
-            cairn_core_base::execution_outputs::load(&orch.db.local, "output")
+            cairn_core::execution_outputs::load(&orch.db.local, "output")
                 .await
                 .unwrap()
                 .unwrap()
@@ -1352,7 +1354,7 @@ mod tests {
                 .as_deref(),
             Some("active")
         );
-        let capture = cairn_core_base::execution_outputs::load(&orch.db.local, "output")
+        let capture = cairn_core::execution_outputs::load(&orch.db.local, "output")
             .await
             .unwrap()
             .unwrap();
@@ -1366,7 +1368,7 @@ mod tests {
             .await
             .expect("capture finalization is idempotent");
         assert_eq!(
-            cairn_core_base::execution_outputs::load(&orch.db.local, "output")
+            cairn_core::execution_outputs::load(&orch.db.local, "output")
                 .await
                 .unwrap()
                 .unwrap()

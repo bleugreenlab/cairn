@@ -1,8 +1,10 @@
+//! Implements the engine's pull-request surface contract.
+
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::LocalDb;
 use cairn_core::merge_requests::port::{PrOpened, PrPort};
 use cairn_core::merge_requests::resolution::{MergePrecondition, PrResolutionAttribution};
 use cairn_core::models::{ActionRun, PrCache};
-use cairn_core_base::storage::LocalDb;
 use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 
@@ -18,8 +20,14 @@ pub use opening::resolve_artifact_pr_context;
 
 pub struct PrHost;
 
+/// Settle approved base merges whose outcome a crash or an unreachable
+/// provider left open: once now, then on a slow cadence. A merge still
+/// being driven in this process is left to its own call.
 pub fn spawn_approved_merge_reconcile(orch: &Orchestrator) {
     const RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(600);
+    // What waits on GitHub settles beside what waits on a landing: held
+    // create-pr versions, nodes told when GitHub answers, and `pr` nodes
+    // whose publication could not reach it.
     crate::actions::forge_wait::spawn_forge_settlement(orch.clone());
     let orch = orch.clone();
     cairn_common::task::spawn(async move {

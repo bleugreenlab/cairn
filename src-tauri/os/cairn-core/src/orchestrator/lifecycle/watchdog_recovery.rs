@@ -14,7 +14,7 @@ use crate::runs::watchdog_ledger::{
     WatchdogIdentity, WatchdogLeaseState, WatchdogLifecycleKind, WatchdogPhase,
     WatchdogRetryExpiry,
 };
-use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
+use crate::storage::{run_db_blocking, LocalDb, RowExt};
 
 use super::{kill_session_with_reason, TerminalPolicy, PROVIDER_SILENCE_RECOVERY_EXIT_REASON};
 
@@ -39,7 +39,7 @@ pub enum ProviderWatchdogRecovery {
 /// registered for one database and fires only for work acting on it.
 #[cfg(test)]
 pub(crate) mod test_hooks {
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
     use std::sync::{Arc, Mutex};
 
     #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -265,7 +265,7 @@ pub(super) fn finish_settled_recovery(
                     )
                     .await?;
                 if finished != 1 {
-                    return Err(cairn_core_base::storage::DbError::internal(
+                    return Err(crate::storage::DbError::internal(
                         "settled watchdog recovery lost its durable claim",
                     ));
                 }
@@ -1947,7 +1947,7 @@ fn owning_db_for_identity(
         let dbs = orch.db.clone();
         let run_id = identity.run_id.clone();
         move || async move {
-            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -2016,7 +2016,7 @@ pub async fn record_late_callback(
     tool: &str,
     id: &str,
     arrived_at: i64,
-) -> cairn_core_base::storage::DbResult<()> {
+) -> crate::storage::DbResult<()> {
     let args = (run_id.to_string(), tool.to_string(), id.to_string());
     let predicate = "kind IN ('tool_call_not_received', 'tool_call_near_bound')
         AND json_extract(detail_json, '$.run_id') = ?1
@@ -2068,7 +2068,7 @@ pub(super) fn detect_missing_callback(
         return Ok(());
     }
     let (db, candidate) = run_db_blocking(|| async {
-        let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
             .await
             .map_err(|error| error.to_string())?;
         let candidate = super::unanswered_calls::missing_callback(orch, &db, run_id, &turn_id, now)

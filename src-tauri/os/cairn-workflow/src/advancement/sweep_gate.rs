@@ -1,3 +1,65 @@
+//! One execution's sweeps, admitted one at a time with at most one waiting to
+//! run and every later caller joining the one that waits.
+//!
+//! Every turn end recomputes its whole execution, so a fan-out of sibling
+//! sessions ending together (or the teardown of their warm sessions) asks for
+//! as many sweeps of one execution as it has siblings. Run at once they write
+//! the same rows and conflict; run in turn they cost one full sweep each. Yet a
+//! sweep derives every job from facts, so one sweep that begins after a
+//! caller's facts committed answers that caller as well as its own.
+//!
+//! [`ExecutionSweeps`] admits callers per `(owning database, execution)`:
+//!
+//! - With nothing running, a caller runs.
+//! - With a sweep running, a coalescing caller joins the one coalescing sweep
+//!   waiting to run, wherever it sits in the queue, and returns once that
+//!   sweep has committed and been published. With none waiting, it queues
+//!   one.
+//! - A serialized caller (one with writes or parameters of its own) queues
+//!   its own sweep and is never joined.
+//! - Waiting sweeps run in arrival order.
+//!
+//! So at most one coalescing sweep per execution runs and one waits, however
+//! large the wave. A joiner waits for the sweep running when it arrived, the
+//! serialized sweeps that queued before its pending sweep, and that sweep:
+//! two sweep durations when no failure record, settlement or repair is
+//! waiting, and one more for each that is.
+//!
+//! Soundness: a joiner is covered only by a sweep that had not yet begun when
+//! the joiner arrived. A waiting sweep is promoted to running before its
+//! transaction begins, so its snapshot follows every fact its joiners
+//! committed before they arrived. Joining a sweep that is already running
+//! would not be sound: its snapshot may predate the joiner's facts.
+//!
+//! A coalescing sweep that fails or is cancelled leaves its execution owed:
+//! its joiners are told and re-enter, and [`ExecutionSweeps::owed_executions`]
+//! lists the execution for the repair loop, so a failed sweep that is an
+//! execution's last event is repaired rather than left stale until a restart.
+//! The debt is the arrival of the newest caller that relied on the failed
+//! sweep, on one clock shared by arrivals and sweep starts, and only a sweep
+//! that started after that arrival, and so read that caller's facts, clears
+//! it. Whichever order a sweep's commit and a later sweep's failure reach the
+//! debt in, the later failure survives.
+//!
+//! What bounds a joiner's wait: the sweeps ahead of it, each bounded by its
+//! write transaction's own bounds (the read bound and the write retry
+//! budget), and then its sweep's publication, which runs on the sweep owner's
+//! thread after the execution is released. Publication emits in-memory change
+//! events, reads the owning database once per issue the sweep resolved,
+//! writes a lifecycle message per announced job change and one outbox row to
+//! advance the DAG; parent resumes and the report drain are detached. So it
+//! too is bounded only by the database's bounds: nothing in it waits on a
+//! lock, a session or the network. A joiner never gives up and sweeps for
+//! itself, which would be the storm again; a wait past [`SLOW_WAIT`] is
+//! logged instead, on `cairn.resume_timing` as `execution_sweep_wait`, so a
+//! stalled sweep or publication is attributable to its execution.
+//!
+//! Also on `cairn.resume_timing`: `execution_sweep_owed` when an execution
+//! enters the owed set, `execution_sweep_repaired` (with how long it was
+//! owed) when it leaves, and `execution_sweep_gate` from the repair loop's
+//! pass whenever the gate saw activity: its running, queued and joined
+//! gauges, the runs and joins since the last such line, and the owed count.
+
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -6,15 +68,22 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+/// A wait at the gate longer than this is logged.
 pub const SLOW_WAIT: Duration = Duration::from_secs(5);
 
 fn timing_event(event: serde_json::Value) {
     log::info!(target: "cairn.resume_timing", "{event}");
 }
 
+/// How a caller takes its turn at an execution's sweep.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Admission {
+    /// A plain sweep: it may be answered by joining another caller's sweep
+    /// that has not yet begun.
     Coalesce,
+    /// A sweep with parameters or writes of its own in the transaction (a
+    /// failure record, a settle set, a quiet repair): it waits its turn and
+    /// always runs, and is never joined.
     Serialize,
 }
 
@@ -29,7 +98,11 @@ enum TicketState {
 struct Ticket {
     joinable: bool,
     state: watch::Sender<TicketState>,
+    /// The arrival of the newest caller relying on this sweep: its owner, or
+    /// the last caller to join it.
     newest_caller: AtomicU64,
+    /// When this sweep was admitted to run, before its transaction began;
+    /// zero while it waits.
     started: AtomicU64,
 }
 
@@ -46,23 +119,31 @@ impl Ticket {
 
 type SweepKey = (PathBuf, String);
 
+/// An owed execution's debt: the arrival of the newest caller a failed sweep
+/// left uncovered, and when the execution became owed.
 struct Debt {
     newest_caller: u64,
     since: Instant,
 }
 
+/// One execution's admissions. `waiting` is non-empty only while `running`
+/// is set: releasing a sweep promotes the next in the same step.
 #[derive(Default)]
 struct Slot {
     running: Option<Arc<Ticket>>,
     waiting: VecDeque<Arc<Ticket>>,
 }
 
+/// Admission of execution sweeps, one per orchestrator. See the module docs.
 #[derive(Default)]
 pub struct ExecutionSweeps {
+    /// Held only to change admission state, never across an await.
     slots: Mutex<HashMap<SweepKey, Slot>>,
     owed: Mutex<HashMap<SweepKey, Debt>>,
+    /// One clock for arrivals and sweep starts, ticked under the slots lock.
     clock: AtomicU64,
     counters: Counters,
+    /// Runs and joins as of the last `execution_sweep_gate` line.
     reported: Mutex<(usize, usize)>,
 }
 
@@ -78,12 +159,18 @@ struct Counters {
     joins: AtomicUsize,
 }
 
+/// What the gate has admitted over its life, across every execution.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SweepGateStats {
+    /// Sweeps admitted to run.
     pub runs: usize,
+    /// Callers that joined another caller's sweep.
     pub joins: usize,
+    /// Most sweeps running at once.
     pub peak_running: usize,
+    /// Most sweeps waiting to run at once.
     pub peak_queued: usize,
+    /// Most callers waiting on a joined sweep at once.
     pub peak_joined: usize,
 }
 
@@ -119,6 +206,16 @@ impl ExecutionSweeps {
         self.clock.fetch_add(1, Ordering::SeqCst) + 1
     }
 
+    /// Take a turn at `execution_id`'s sweep on the database at `db`.
+    ///
+    /// `Some(guard)` means run the sweep now; drop the guard if it fails, or
+    /// call [`SweepGuard::committed`] once it has. `None` means another
+    /// caller's sweep, begun after this call, has committed and been
+    /// published, so this caller's facts are already projected. Only
+    /// [`Admission::Coalesce`] can return `None`.
+    ///
+    /// Never call this from inside a write transaction: the sweep it waits
+    /// behind may need the slot that transaction holds.
     pub async fn enter(
         self: &Arc<Self>,
         db: &Path,
@@ -147,6 +244,8 @@ impl ExecutionSweeps {
                     return Some(guard);
                 }
                 Arrival::Queued(guard, mut promoted) => {
+                    // Promotion is the only change a waiting ticket sees, and
+                    // the guard outlives the sender it watches.
                     let _ = promoted
                         .wait_for(|state| *state != TicketState::Waiting)
                         .await;
@@ -167,6 +266,8 @@ impl ExecutionSweeps {
                         slow(waited_as);
                         return None;
                     }
+                    // The sweep this caller joined did not commit. Its owner
+                    // marked the execution owed; take a turn of our own.
                 }
             }
         }
@@ -185,8 +286,8 @@ impl ExecutionSweeps {
             self.counters.runs.fetch_add(1, Ordering::SeqCst);
             return Arrival::Run(self.guard(key, ticket, admission));
         }
-        // WHY: join only a waiting sweep; `release` promotes it before its transaction
-        // begins. A running sweep's snapshot may predate this caller's facts.
+        // At most one coalescing sweep waits: a coalescing caller joins it
+        // wherever serialized sweeps have queued around it.
         if joinable {
             if let Some(pending) = slot.waiting.iter().find(|ticket| ticket.joinable) {
                 pending.newest_caller.fetch_max(arrived, Ordering::SeqCst);
@@ -216,6 +317,8 @@ impl ExecutionSweeps {
         }
     }
 
+    /// Give up `ticket`'s place: promote the next sweep if it was running,
+    /// or leave the queue if it was still waiting.
     fn release(&self, key: &SweepKey, ticket: &Arc<Ticket>) {
         let mut slots = self.slots();
         let Some(slot) = slots.get_mut(key) else {
@@ -249,6 +352,10 @@ impl ExecutionSweeps {
         }
     }
 
+    /// Settle `ticket`'s part in its execution's debt. A coalescing sweep that
+    /// failed owes every caller that relied on it; one that committed clears
+    /// the debt only if it started after the newest caller the debt names,
+    /// so a later failure is never erased by an earlier sweep's commit.
     fn settle_debt(&self, key: &SweepKey, ticket: &Ticket, admission: Admission, committed: bool) {
         if admission != Admission::Coalesce {
             return;
@@ -289,6 +396,9 @@ impl ExecutionSweeps {
         }
     }
 
+    /// Log the gate's gauges, the runs and joins since the last such line, and
+    /// the owed count, as `execution_sweep_gate`, when anything moved or is
+    /// in flight. A fan-out then reads as many joins and two runs.
     pub fn report(&self) {
         let load = |counter: &AtomicUsize| counter.load(Ordering::SeqCst);
         let (running, queued, joined) = (
@@ -315,6 +425,8 @@ impl ExecutionSweeps {
         }));
     }
 
+    /// The executions whose last sweep failed or was cancelled. Listing them
+    /// clears nothing: only a covering commit does.
     pub fn owed_executions(&self) -> Vec<String> {
         let mut ids: Vec<String> = self
             .owed_set()
@@ -349,6 +461,10 @@ impl ExecutionSweeps {
     }
 }
 
+/// A caller's turn to run a sweep. Dropping it without
+/// [`SweepGuard::committed`] (an error, a panic, a cancelled future) frees the
+/// execution for the next sweep, tells any joiners the sweep did not commit,
+/// and, for a coalescing sweep, marks the execution owed.
 pub struct SweepGuard {
     sweeps: Arc<ExecutionSweeps>,
     key: SweepKey,
@@ -358,6 +474,10 @@ pub struct SweepGuard {
 }
 
 impl SweepGuard {
+    /// The sweep committed. Frees the execution for the next sweep now, so
+    /// that publishing, which may itself recompute this execution, never waits
+    /// on its own turn. Joiners are released by
+    /// [`SweepCompletion::published`] once the outcome is published.
     pub fn committed(mut self) -> SweepCompletion {
         self.committed = true;
         SweepCompletion {
@@ -378,12 +498,14 @@ impl Drop for SweepGuard {
     }
 }
 
+/// A committed sweep whose joiners wait on its publication.
 pub struct SweepCompletion {
     ticket: Arc<Ticket>,
     published: bool,
 }
 
 impl SweepCompletion {
+    /// The outcome is published: every joiner may now read it.
     pub fn published(mut self) {
         self.published = true;
         self.ticket.state.send_replace(TicketState::Committed);
@@ -392,12 +514,14 @@ impl SweepCompletion {
 
 impl Drop for SweepCompletion {
     fn drop(&mut self) {
+        // Publishing failed or panicked: the joiners take a turn of their own.
         if !self.published {
             self.ticket.state.send_replace(TicketState::NotCommitted);
         }
     }
 }
 
+/// Counts a caller waiting on a joined sweep for as long as it waits.
 struct JoinedCount<'a>(&'a Counters);
 
 impl<'a> JoinedCount<'a> {
@@ -443,6 +567,9 @@ mod tests {
         settle().await;
     }
 
+    /// Two callers run or wait to run; every later one joins the waiting
+    /// sweep, and returns only once that sweep has committed and published,
+    /// not when the sweep that was running at its arrival does.
     #[tokio::test]
     async fn a_third_caller_joins_the_waiting_sweep_and_returns_after_it_publishes() {
         let gate = gate();
@@ -481,6 +608,9 @@ mod tests {
         assert_eq!(gate.slot_count(), 0, "an idle execution keeps no slot");
     }
 
+    /// A waiting caller cancelled before its turn tells its joiners its sweep
+    /// did not commit; they re-enter, one of them runs, and the execution is
+    /// owed until a sweep commits.
     #[tokio::test]
     async fn joiners_of_a_cancelled_sweep_reenter_and_one_of_them_runs() {
         let gate = gate();
@@ -515,6 +645,8 @@ mod tests {
         assert!(!gate.is_owed(Path::new(DB), "exec"));
     }
 
+    /// A sweep that fails leaves its execution owed for the process sweep,
+    /// and a later committed sweep of it clears that.
     #[tokio::test]
     async fn a_failed_sweep_is_owed_until_one_commits() {
         let gate = gate();
@@ -544,6 +676,8 @@ mod tests {
         assert!(!gate.is_owed(Path::new(DB), "exec"));
     }
 
+    /// A serialized sweep waits its turn and always runs: it is never joined
+    /// and never joins, and its failure owes nothing.
     #[tokio::test]
     async fn a_serialized_sweep_never_joins_and_is_never_joined() {
         let gate = gate();
@@ -575,6 +709,9 @@ mod tests {
         assert_eq!(gate.slot_count(), 0);
     }
 
+    /// A runs; B's facts commit and B waits; A releases the execution and B
+    /// is promoted; B fails; only then does A, whose snapshot predates B's
+    /// facts, settle its commit. B's debt survives A's late commit.
     #[tokio::test]
     async fn an_earlier_commit_settling_after_a_later_failure_keeps_the_debt() {
         let gate = gate();
@@ -585,6 +722,7 @@ mod tests {
         let b = spawn_enter(&gate, Admission::Coalesce);
         settle().await;
 
+        // A's commit, split at the point the two threads can interleave.
         gate.release(&a.key, &a.ticket);
         let b = b.await.unwrap().expect("B is promoted");
         drop(b);
@@ -599,6 +737,8 @@ mod tests {
         assert!(gate.is_owed(Path::new(DB), "exec"));
     }
 
+    /// A runs; B's facts commit and B waits; B is cancelled before its turn;
+    /// then A commits. With no later caller, B's debt is all that remains.
     #[tokio::test]
     async fn a_waiting_sweep_cancelled_before_the_running_one_commits_stays_owed() {
         let gate = gate();
@@ -615,6 +755,10 @@ mod tests {
         assert_eq!(gate.owed_executions(), ["exec"]);
     }
 
+    /// Serialized and coalescing callers alternate. Every coalescing caller
+    /// joins the one pending coalescing sweep, so no more than one waits;
+    /// sweeps run in arrival order; and the joiners return as soon as their
+    /// sweep publishes, before the serialized sweep queued after it runs.
     #[tokio::test]
     async fn alternating_admissions_keep_one_coalescing_sweep_waiting() {
         let gate = gate();
@@ -650,6 +794,7 @@ mod tests {
         assert_eq!(gate.slot_count(), 0);
     }
 
+    /// Executions are admitted independently, and so are databases.
     #[tokio::test]
     async fn different_executions_do_not_wait_on_each_other() {
         let gate = gate();

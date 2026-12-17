@@ -1,3 +1,8 @@
+//! Windows process observations use query-only handles. Toolhelp ancestry is
+//! accepted only for a process created before the snapshot; the membership fold
+//! must additionally require the verified parent's creation time <= the child's.
+//! Without a caller-owned tree job, a child born and orphaned between ticks can
+//! escape discovery. Terminal sessions and console groups are not tree proofs.
 use crate::{
     census::{Census, CensusRow},
     identity::{KernelProcess, KernelRead, StartKey},
@@ -43,7 +48,8 @@ fn owned(handle: HANDLE) -> io::Result<OwnedHandle> {
 }
 
 fn open(pid: u32) -> Result<OwnedHandle, KernelRead> {
-    // WHY: pid 0 is Idle, for which OpenProcess also reports ERROR_INVALID_PARAMETER.
+    // PID zero is Idle, not a missing process. OpenProcess documents INVALID_PARAMETER
+    // for it as well as nonexistent PIDs.
     if pid == 0 {
         return Err(KernelRead::Unreadable);
     }
@@ -139,6 +145,7 @@ impl Snapshot {
         })
     }
 
+    /// False means the snapshot could not be read to its end.
     fn each(&self, mut visit: impl FnMut(&PROCESSENTRY32W)) -> bool {
         let mut entry: PROCESSENTRY32W = unsafe { zeroed() };
         entry.dwSize = size_of::<PROCESSENTRY32W>() as u32;
@@ -164,6 +171,7 @@ fn row(
         physical_footprint_bytes: None,
         cpu_ms: Some(observed.cpu_ms),
         uninterruptible: false,
+        // GetProcessIoCounters includes logical/cache/pipe I/O, not physical storage.
         storage_io_bytes: None,
         write_evidence: wants_storage
             .then(|| {
@@ -186,6 +194,7 @@ fn normalize(out: &mut Census) {
     out.unreadable.dedup();
 }
 
+/// Appends one machine snapshot. Callers clear reusable census buffers per tick.
 pub fn census(out: &mut Census) -> bool {
     let snapshot = match Snapshot::new() {
         Ok(snapshot) => snapshot,
@@ -213,6 +222,7 @@ pub fn census(out: &mut Census) -> bool {
                         out.wants_storage(pid),
                     ));
                 }
+                // A replacement PID must not inherit the old snapshot's ancestry.
                 _ => {
                     out.unreadable.push(pid);
                     out.unverified_parents
@@ -229,9 +239,12 @@ pub fn census(out: &mut Census) -> bool {
     });
     out.enumeration_incomplete |= !complete;
     normalize(out);
+    // Even a partially read snapshot provides evidence; never claim absent members
+    // departed when enumeration_incomplete is set.
     complete || !out.rows.is_empty() || !out.unreadable.is_empty()
 }
 
+/// A held handle fences both identity and metrics even if the process exits.
 pub fn read_kernel_state(pid: u32) -> KernelRead {
     let handle = match open(pid) {
         Ok(handle) => handle,
@@ -255,6 +268,8 @@ pub fn read_kernel_state(pid: u32) -> KernelRead {
     match parent {
         Some(parent) => KernelRead::Live(process(pid, parent, observed.start)),
         None if complete => {
+            // It can have exited while taking the snapshot; only the held handle
+            // can distinguish that from an unreadable observation.
             if times(&handle).is_some_and(|times| times.exited) {
                 KernelRead::Gone
             } else {
@@ -265,9 +280,13 @@ pub fn read_kernel_state(pid: u32) -> KernelRead {
     }
 }
 
+/// Windows has no Unix zombie state; a caller holding its exited child handle
+/// can still capture the creation token until it releases that handle.
 pub fn read_unreaped_child(pid: u32) -> Result<KernelProcess, String> {
     let handle = open(pid).map_err(|state| format!("cannot open process {pid}: {state:?}"))?;
     let observed = times(&handle).ok_or_else(|| format!("cannot read process {pid} times"))?;
+    // Parent metadata is not needed for identity capture. An exited child is no
+    // longer in Toolhelp, but its handle still supplies its original creation time.
     let mut parent = 0;
     if let Ok(snapshot) = Snapshot::new() {
         snapshot.each(|entry| {
@@ -279,6 +298,9 @@ pub fn read_unreaped_child(pid: u32) -> Result<KernelProcess, String> {
     Ok(process(pid, parent, observed.start))
 }
 
+/// Creation identity from one held query handle, including an exited child
+/// whose process object is retained by its parent. Token capture needs no
+/// Toolhelp parent metadata and must not enumerate the machine.
 pub fn read_start_token(pid: u32) -> Option<String> {
     let handle = open(pid).ok()?;
     Some(times(&handle)?.start.token())
@@ -294,6 +316,8 @@ pub fn process_rss_bytes(pid: u32) -> Option<u64> {
     }
 }
 
+/// Read-only capability for one caller-owned process-tree job. Never inferred
+/// from the supervisor's current job, and never used to assign or kill processes.
 #[derive(Debug)]
 pub struct TreeJob {
     handle: OwnedHandle,
@@ -301,10 +325,12 @@ pub struct TreeJob {
 }
 
 impl TreeJob {
-    #[allow(
-        clippy::missing_safety_doc,
-        reason = "the handle must be a live job handle for this call, scoped exclusively to the watched tree rather than a supervisor-wide job"
-    )]
+    /// Duplicates a live caller handle with query rights only.
+    ///
+    /// # Safety
+    /// The handle must be a valid job handle for the duration of this call.
+    /// The caller must guarantee this job is scoped exclusively to the watched
+    /// tree, not a supervisor-wide job containing unrelated watched processes.
     pub unsafe fn from_raw_handle(handle: RawHandle) -> io::Result<Self> {
         if handle.is_null() || handle == INVALID_HANDLE_VALUE {
             return Err(io::Error::new(
@@ -334,6 +360,8 @@ impl TreeJob {
         })
     }
 
+    /// Cumulative job CPU TIME (100 ns ticks) and process births/exits, including
+    /// members that began and ended between process censuses. No disk-I/O claim.
     pub fn accounting(&self) -> Option<(u64, u32, u32)> {
         let mut accounting: JOBOBJECT_BASIC_ACCOUNTING_INFORMATION = unsafe { zeroed() };
         // SAFETY: this capability holds a live, query-only job handle and the
@@ -356,6 +384,9 @@ impl TreeJob {
         Some((ticks, accounting.TotalProcesses, accounting.ActiveProcesses))
     }
 
+    /// Appends verified job rows to a dedicated tree census. The caller merges
+    /// these identities into this watch's membership, never every other watch.
+    /// Unknown candidate PIDs and enumeration gaps are incomplete evidence.
     pub fn census(&self, out: &mut Census) -> bool {
         let mut buffer = self
             .buffer
@@ -405,6 +436,9 @@ impl TreeJob {
             match times(&handle) {
                 Some(observed) if observed.exited => {}
                 Some(observed) => {
+                    // Job membership is proved on this held process handle.
+                    // Parent metadata comes from the one shared machine census,
+                    // not another machine snapshot for every scoped watch.
                     out.rows
                         .push(row(&handle, pid, 0, &observed, out.wants_storage(pid)));
                 }
@@ -416,7 +450,8 @@ impl TreeJob {
     }
 }
 
-// WHY: the id list is two DWORD counts, then ULONG_PTR ids; usize storage keeps them aligned.
+// The PID list starts with two DWORD counts, then ULONG_PTR entries. usize
+// storage gives the required alignment on both Windows architectures.
 fn query_job_pids(
     buffer: &mut Vec<usize>,
     initial_capacity: usize,
@@ -440,10 +475,10 @@ fn query_job_pids(
         let header = buffer.as_ptr().cast::<u32>();
         let assigned = unsafe { *header } as usize;
         let listed = unsafe { *header.add(1) } as usize;
+        // Never trust a count to form a slice outside the supplied buffer.
         if listed > capacity {
             return (pids, false);
         }
-        // SAFETY: listed <= capacity was checked above, so every id lies inside the buffer.
         let entries = unsafe {
             std::slice::from_raw_parts(buffer.as_ptr().cast::<u8>().add(8).cast::<usize>(), listed)
         };
@@ -533,7 +568,7 @@ mod tests {
                 }
                 line.clear();
             }
-            // WHY: libtest writes its final result to this pipe.
+            // Keep the pipe open for libtest's final result output.
             child.stdout = Some(stdout.into_inner());
             Self(child)
         }
@@ -631,8 +666,13 @@ mod tests {
         let mut child = Fixture::spawn();
         let parent = read_unreaped_child(std::process::id()).unwrap().identity();
         let child_identity = read_unreaped_child(child.0.id()).unwrap().identity();
-        // WHY: an unopenable bystander whose stale Toolhelp parent is this test makes the tree
-        // honestly incomplete, so the census keeps only this tree's evidence.
+        // The machine census reports any unopenable process with its stale,
+        // unverified Toolhelp parent ID. A bystander whose recorded parent is
+        // this test or its fixture (a reused PID, or a sibling test's fixture
+        // born after the snapshot) makes the tree honestly incomplete. Keep
+        // only this tree's native evidence so the completeness assertion
+        // speaks about its own members; the uncertainty rule is pinned by
+        // `unverified_child_of_a_member_marks_the_reading_incomplete`.
         let own = [parent.pid, child_identity.pid];
         let own_tree_census = move |out: &mut Census| {
             let read = census(out);

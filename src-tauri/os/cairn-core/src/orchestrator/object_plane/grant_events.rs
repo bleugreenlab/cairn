@@ -52,7 +52,7 @@ use cairn_common::object_grant::{
 use cairn_db::turso::Value;
 use tokio::sync::mpsc;
 
-use cairn_core_base::storage::{DbResult, LocalDb};
+use crate::storage::{DbResult, LocalDb};
 
 /// Rows the journal queue holds before reported rows drop and no grant can
 /// be issued.
@@ -196,8 +196,7 @@ impl Tally {
         };
         let samples: Vec<u64> = self.build_ms.iter().copied().collect();
         let percentile = |q: f64| {
-            (!samples.is_empty())
-                .then(|| cairn_core_base::storage::retention::quantile(&samples, q))
+            (!samples.is_empty()).then(|| crate::storage::retention::quantile(&samples, q))
         };
         ObjectMirrorCounters {
             issued: self.issued,
@@ -797,7 +796,7 @@ mod tests {
                  FROM object_grant_events ORDER BY id",
                 (),
                 |row| {
-                    use cairn_core_base::storage::RowExt;
+                    use crate::storage::RowExt;
                     Ok((
                         row.text(0)?,
                         row.opt_text(1)?,
@@ -848,7 +847,7 @@ mod tests {
                 "SELECT audience_json, scope_json, request_id, expires_at FROM object_grant_events",
                 (),
                 |row| {
-                    use cairn_core_base::storage::RowExt;
+                    use crate::storage::RowExt;
                     Ok((row.text(0)?, row.text(1)?, row.text(2)?, row.i64(3)?))
                 },
             )

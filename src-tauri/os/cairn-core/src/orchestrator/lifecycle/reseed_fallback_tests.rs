@@ -1,9 +1,9 @@
 #![cfg_attr(not(test), allow(unused_imports, dead_code))]
 use super::handle_session_crash;
+use crate::db::DbState;
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, SearchIndex};
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{LocalDb, SearchIndex};
 use std::sync::Arc;
 pub async fn test_db() -> LocalDb {
     let temp = tempfile::tempdir().unwrap();
@@ -113,7 +113,7 @@ pub async fn seed_crashed_fork(db: &LocalDb, marker: &str) {
 }
 /// The content of every seed stored on this job.
 pub async fn seed_contents(orch: &Orchestrator) -> Vec<String> {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     orch.db
         .local
         .query_all(
@@ -144,7 +144,7 @@ pub async fn reseed_notices(orch: &Orchestrator) -> Vec<serde_json::Value> {
                     .await?;
                 let mut found = Vec::new();
                 while let Some(row) = rows.next().await? {
-                    use cairn_core_base::storage::RowExt;
+                    use crate::storage::RowExt;
                     let data: serde_json::Value = serde_json::from_str(&row.text(0)?).unwrap();
                     if data["raw"]["reason"] == "session_unresolvable" {
                         found.push(data["raw"].clone());

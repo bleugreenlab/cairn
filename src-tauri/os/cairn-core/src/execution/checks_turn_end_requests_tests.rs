@@ -8,14 +8,14 @@
 //! and the wave's one attention delivery waits for every request.
 
 use super::*;
+use crate::db::DbState;
 use crate::fleet::{CellOutcome, CellRequest};
+use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{RowExt, SearchIndex};
 use cairn_common::executor_protocol::{
     CellExecutionMeta, ExecutorMessage, ProcessBatchItemOutcome,
 };
-use cairn_core_base::db::DbState;
-use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{RowExt, SearchIndex};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -155,7 +155,7 @@ async fn observations(db: &LocalDb) -> BTreeMap<String, i64> {
             while let Some(row) = rows.next().await? {
                 found.insert(row.text(0)?, row.i64(1)?);
             }
-            Ok::<_, cairn_core_base::storage::DbError>(found)
+            Ok::<_, crate::storage::DbError>(found)
         })
     })
     .await
@@ -205,10 +205,10 @@ async fn each_missed_suite_is_its_own_request_recorded_as_it_settles_and_deliver
 
     let config_dir = home.path().to_path_buf();
     {
-        let jj = cairn_core_base::jj::environment(&bin, &config_dir);
+        let jj = crate::jj::environment(&bin, &config_dir);
         let (config_dir, repo) = (config_dir.clone(), repo.clone());
         tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &repo)
+            crate::jj::coordinate_repository(&jj, &config_dir, &repo)
         })
         .await
         .unwrap()
@@ -498,7 +498,7 @@ async fn recorded_wave(
                 )
                 .await?;
             let row = rows.next().await?.expect("the attempt is recorded");
-            Ok::<_, cairn_core_base::storage::DbError>((
+            Ok::<_, crate::storage::DbError>((
                 row.opt_text(0)?,
                 row.opt_text(1)?
                     .map(|json| serde_json::from_str(&json).unwrap())

@@ -1,11 +1,42 @@
+//! The one place Cairn is patient with `packed-refs.lock`.
+//!
+//! Every runner-owned ref transaction against a project's shared Git repository
+//! contends for a single `packed-refs.lock`: `jj git import` when a job is
+//! prepared, `jj git export` when a logical head publishes, the `git update-ref`
+//! pair that publishes and retires a sealed check commit's reference, and the
+//! ref that names a straddled delta. gix waits about a second for that lock and
+//! then fails the whole operation, and each of those failures costs an agent
+//! something it cannot recover on its own: a cleanly applied patch rolled back,
+//! a computed verdict discarded, a job preparation killed outright.
+//!
+//! The remedy is one policy applied at every one of those sites. Wait out
+//! ordinary contention — a routine `git` writer holds the lock for milliseconds,
+//! and the only cost of waiting is latency. Then, and only when the lock has
+//! outlived the whole wait AND `lsof` proves that no live process holds it,
+//! remove it exactly once and try again.
+//!
+//! The proof matters more than the removal. Deleting a live writer's lock is
+//! how a ref store gets corrupted, so the proof and the identity-revalidated
+//! removal live in one place, [`cairn_common::lock_proof`], shared with every
+//! other caller that removes an abandoned Git lock. This module is the patience
+//! policy around that proof, and the one place every ref transaction routes
+//! through; it keeps no copy of the proof itself.
+
 use cairn_common::lock_proof::{self, LOCK_WAIT};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+/// Gap between attempts. gix's own internal wait is about a second, so a caller
+/// that is going to win the race usually does so within the first few attempts.
 const RETRY_DELAY: Duration = Duration::from_millis(250);
 
+// A fresh listing should settle a pack/prune race immediately. Do not spend
+// the full lock budget on a persistently disappearing loose reference.
 const VANISHED_REF_MAX_ATTEMPTS: u32 = 4;
 
+/// gix's loose-ref iterator names the file before opening it. pack-refs and
+/// fetch --prune can unlink it in between. Require the read context and its
+/// own NotFound cause together, not an unrelated missing file in the chain.
 fn vanished_ref_error(error: &str) -> bool {
     error.lines().any(|line| {
         let Some((_, read)) = line.split_once("ref file ") else {
@@ -24,15 +55,30 @@ fn ref_store_contention(error: &str) -> bool {
     packed_refs_lock_error(error) || vanished_ref_error(error)
 }
 
+/// How long into the wait the lock is first probed for abandonment. A routine
+/// writer holds `packed-refs.lock` for milliseconds, and a slow one holds it
+/// open, which `lsof` sees; a lock five seconds old that nobody holds open is
+/// already proven abandoned, and waiting out the rest of [`LOCK_WAIT`] before
+/// removing it only spends that time inside whatever store lock the caller
+/// holds.
 const STALE_PROBE_AFTER: Duration = Duration::from_secs(5);
 
+/// Where the contended `packed-refs.lock` lives, named the way each caller
+/// already knows its repository.
 #[derive(Clone, Copy)]
 pub enum PackedRefs<'a> {
+    /// A jj store or workspace directory. The lock belongs to the ordinary Git
+    /// checkout backing it, reached through the store's `git_target`.
     JjStore(&'a Path),
+    /// An ordinary Git working directory, or a linked worktree of one.
     Checkout(&'a Path),
 }
 
 impl PackedRefs<'_> {
+    /// The lock file this scope contends for, or `None` when the topology does
+    /// not resolve one — a store with no backing checkout, an unreadable
+    /// worktree pointer. An unresolvable scope is simply never healed, and the
+    /// caller's own error is what surfaces.
     fn lock_path(self) -> Option<PathBuf> {
         let checkout = match self {
             Self::JjStore(dir) => super::export::resolve_backing_checkout(dir)?,
@@ -42,6 +88,8 @@ impl PackedRefs<'_> {
     }
 }
 
+/// A [`PackedRefs`] that owns its directory, so the patience holding it can
+/// move onto the blocking pool for a recovery decision and come back.
 enum OwnedScope {
     JjStore(PathBuf),
     Checkout(PathBuf),
@@ -63,8 +111,14 @@ impl OwnedScope {
     }
 }
 
-// WHY: read rather than `git rev-parse`, because this runs while the ref store
-// is already contended.
+/// The directory holding `packed-refs` for `checkout`: its `.git` directory in
+/// the ordinary case, the shared common directory when `checkout` is a linked
+/// worktree (whose `.git` is a file pointing into `<common>/worktrees/<name>`),
+/// or the directory itself when it is a bare repository.
+///
+/// Resolved by reading rather than by spawning `git rev-parse`: this runs on the
+/// healing path, whose whole premise is that the repository's ref store is
+/// already contended.
 pub(crate) fn git_common_dir(checkout: &Path) -> Option<PathBuf> {
     let dot_git = checkout.join(".git");
     if dot_git.is_dir() {
@@ -78,8 +132,9 @@ pub(crate) fn git_common_dir(checkout: &Path) -> Option<PathBuf> {
         } else {
             checkout.join(target)
         };
-        // WHY: `packed-refs` is shared by every linked worktree, so its lock sits in
-        // the common directory, two levels above `<common>/worktrees/<name>`.
+        // A linked worktree's private directory is `<common>/worktrees/<name>`,
+        // and `packed-refs` is shared across every worktree, so the lock lives
+        // two levels up rather than beside HEAD.
         if target.parent().and_then(Path::file_name) == Some(std::ffi::OsStr::new("worktrees")) {
             return target.parent()?.parent().map(Path::to_path_buf);
         }
@@ -91,11 +146,23 @@ pub(crate) fn git_common_dir(checkout: &Path) -> Option<PathBuf> {
         .then(|| checkout.to_path_buf())
 }
 
+/// Whether an error lost the race for `packed-refs.lock`. Public to the crate
+/// because contention does not always arrive as an error: `jj git export`
+/// reports a refused ref on stderr and still exits 0, so its caller has to
+/// recognize the same phrasing in a "successful" run and hand it back as the
+/// failure it is.
 pub(crate) use cairn_common::lock_proof::packed_refs_lock_error;
 
+/// The leading words of the line a give-up appends to diagnose the lock as it
+/// stood when patience ran out. Stable on purpose: the reconcile classifier
+/// keys its `ref_lock_contention` and `ref_lock_stale` kinds on them.
 pub(crate) const CONTENTION_DIAGNOSIS: &str = "packed-refs lock: contention";
 pub(crate) const STALE_DIAGNOSIS: &str = "packed-refs lock: stale";
 
+/// One line saying what the lock looked like when patience gave up, so a
+/// reader can tell a busy ref store from an abandoned lock without gathering
+/// it by hand. `refusal` is why a proven-stale removal did not happen, when it
+/// was attempted and declined.
 fn give_up_diagnosis(scope: PackedRefs<'_>, refusal: Option<&str>) -> String {
     let waited = LOCK_WAIT.as_secs();
     let burst = |what: &str| {
@@ -132,6 +199,9 @@ fn give_up_diagnosis(scope: PackedRefs<'_>, refusal: Option<&str>) -> String {
     }
 }
 
+/// Remove a lock that has been proven abandoned, and say so in the log with the
+/// detail an operator would otherwise gather by hand: which lock, how long it
+/// was waited out, and that `lsof` found no holder.
 fn heal_stale_lock(
     scope: PackedRefs<'_>,
     ctx: &str,
@@ -158,11 +228,18 @@ fn heal_stale_lock(
 }
 
 thread_local! {
+    /// Contention this thread has waited out since [`take_packed_refs_waited`]
+    /// last read it.
     static WAITED: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
 }
 
-// WHY: per thread, read on the caller's thread after its phase; the async
-// variant is not counted because a task can resume on another thread.
+/// The `packed-refs.lock` contention this thread has spent inside
+/// [`with_packed_refs_patience`] since the last call, resetting it to zero.
+///
+/// Per thread because patience is blocking and runs where its caller runs: a
+/// caller that times a phase reads this on the same thread, after the phase's
+/// work, to attribute the wait to that phase. The async variant is not counted,
+/// because a task can resume on a different thread from the one it began on.
 pub fn take_packed_refs_waited() -> Duration {
     WAITED.with(|waited| waited.replace(Duration::ZERO))
 }
@@ -173,11 +250,16 @@ fn record_waited(contended: Duration) {
     }
 }
 
+/// What to do after an attempt failed on lock contention.
 enum Recovery {
+    /// Ordinary contention, still inside the wait: sleep, then try again.
     Wait(Duration),
+    /// A proven-stale lock was just removed: try again immediately.
     RetryNow,
 }
 
+/// The policy itself, held apart from how a caller sleeps so that the blocking
+/// and async wrappers share one decision procedure rather than two copies of it.
 struct Patience {
     scope: OwnedScope,
     ctx: String,
@@ -186,6 +268,7 @@ struct Patience {
     contention_ended: Option<Instant>,
     operation_deadline: Option<Instant>,
     healed: bool,
+    /// Whether the early abandonment probe has run.
     probed: bool,
 }
 
@@ -211,6 +294,8 @@ impl Patience {
         self.attempts += 1;
     }
 
+    /// Only confirmed lock failures and the waits following them are contention.
+    /// An unrelated failed attempt (including a killed command) is not lock time.
     fn contended(&self) -> Duration {
         self.contention_ended
             .map(|ended| ended.duration_since(self.started))
@@ -228,12 +313,18 @@ impl Patience {
         }
     }
 
+    /// Decide what a failed attempt earns. An error that is not lock contention
+    /// surfaces untouched, and so does a contention error the wait and a single
+    /// healing attempt could not clear — patience never converts a real failure
+    /// into a different one.
     fn recover(&mut self, error: String) -> Result<Recovery, String> {
         if !ref_store_contention(&error) {
             return Err(error);
         }
         self.contention_ended = Some(Instant::now());
         if vanished_ref_error(&error) {
+            // A vanished loose ref says nothing about lock abandonment. Never
+            // probe or remove a lock on the strength of this error.
             if self.attempts >= VANISHED_REF_MAX_ATTEMPTS || self.started.elapsed() >= LOCK_WAIT {
                 return Err(error);
             }
@@ -257,10 +348,15 @@ impl Patience {
                     self.ctx
                 ));
             }
-            // WHY: the stale-lock proof runs `lsof` without a timeout, so a deadline-bound
-            // caller only waits; unbudgeted maintenance owns abandonment proof and removal.
+            // The shared stale-lock proof invokes lsof without a timeout. A
+            // deadline-bound caller waits only; unbudgeted maintenance owns
+            // abandonment proof and removal, never a background lock holder.
             return Ok(Recovery::Wait(RETRY_DELAY.min(remaining)));
         }
+        // One early probe, held to the same proof as the final one: older than
+        // the probe bound and held open by no live process. A lock it cannot
+        // prove abandoned is simply waited on, and the final probe at the end
+        // of the wait still decides.
         if !self.probed && self.started.elapsed() >= STALE_PROBE_AFTER {
             self.probed = true;
             match heal_stale_lock(self.scope.borrowed(), &self.ctx, STALE_PROBE_AFTER) {
@@ -283,8 +379,9 @@ impl Patience {
             );
             return Ok(Recovery::Wait(RETRY_DELAY));
         }
-        // WHY: heal at most once per call; a second stale lock means a live writer is
-        // minting them, where removal must stop rather than escalate.
+        // Healing is attempted at most once per operation. A second stale lock
+        // inside the same call means a live writer is minting them, which is
+        // exactly the case where removal must stop rather than escalate.
         if self.healed {
             return Err(self.give_up(error, None));
         }
@@ -299,6 +396,9 @@ impl Patience {
         }
     }
 
+    /// The contention error, unchanged, plus one line diagnosing the lock as
+    /// it stands now: a live holder, a burst of writers, or a stale lock that
+    /// could not be removed.
     fn give_up(&self, error: String, refusal: Option<&str>) -> String {
         let diagnosis = give_up_diagnosis(self.scope.borrowed(), refusal);
         log::warn!(
@@ -311,8 +411,13 @@ impl Patience {
     }
 }
 
-// WHY: `op` is repeated, so every caller writes its ref idempotently or
-// verifies afterwards that it landed.
+/// Run `op`, waiting out `packed-refs.lock` contention and healing a lock proven
+/// abandoned. Blocking; for a caller already inside an async task, use
+/// [`with_packed_refs_patience_async`], which sleeps without holding a runtime
+/// worker.
+///
+/// `op` must be safe to repeat: every caller here either writes a ref
+/// idempotently or verifies afterwards that the ref landed.
 pub fn with_packed_refs_patience<T>(
     scope: PackedRefs<'_>,
     ctx: &str,
@@ -321,6 +426,8 @@ pub fn with_packed_refs_patience<T>(
     run_with_patience(Patience::new(scope, ctx), op)
 }
 
+/// Store work and its retry sleeps share the same deadline. Budgeted callers
+/// never start the unbounded external stale-lock proof.
 pub(crate) fn with_packed_refs_patience_for<T>(
     jj: &super::JjEnv,
     scope: PackedRefs<'_>,
@@ -354,6 +461,14 @@ fn run_with_patience<T>(
     result
 }
 
+/// [`with_packed_refs_patience`] for an async caller.
+///
+/// Each attempt of `op` (a `git` or `jj` subprocess) and each recovery
+/// decision (which may run `lsof` and remove a lock) runs on the blocking pool,
+/// one hop at a time, while the waits between attempts sleep on the runtime.
+/// A contended ref write therefore holds a blocking thread only while a process
+/// is actually running, never for the seconds of patience around it, and never
+/// stalls an async worker.
 pub async fn with_packed_refs_patience_async<T, F>(
     scope: PackedRefs<'_>,
     ctx: &str,
@@ -395,11 +510,22 @@ where
     }
 }
 
-// WHY: only for one `--ignore-working-copy` store command under the store lock;
-// a workspace command snapshots as its own operation, so a repeat differs.
-// WHY: a lost-lock rewrite normally fails before its transaction commits, but
-// if the operation head moved it did commit, so the store is restored to the
-// captured operation (exact under the store lock) before the command repeats.
+/// Run one repeatable `jj` rewrite against the shared store, patient with
+/// `packed-refs.lock`.
+///
+/// For a single `--ignore-working-copy` command against the store, run under
+/// the per-store lock, and nothing else. A workspace command snapshots its
+/// working copy as an operation of its own, so a repeat is not the same
+/// command; `jj git export` has its own leg with its own verification.
+///
+/// Repeating is safe because a rewrite that loses the lock fails inside its
+/// commit write, before the transaction commits (pinned by
+/// `a_rewrite_that_loses_the_packed_refs_lock_commits_no_operation`). The
+/// guard here does not trust that premise blindly: it compares the operation
+/// head after each lost attempt with the one captured before the first. If it
+/// moved, the attempt committed and then failed, so the store is restored to
+/// the captured operation — exact, because under the per-store lock every
+/// local-view operation since is this call's own — before the command repeats.
 pub(crate) fn run_store_rewrite(
     jj: &super::JjEnv,
     store: &Path,
@@ -417,8 +543,8 @@ pub(crate) fn run_store_rewrite(
             return Err(error);
         }
         let failure = defuse_lock_phrasing(&error);
-        // WHY: a killed process may already have committed; inspect and undo under the
-        // caller's store lock with the cleanup environment, never the spent deadline.
+        // A killed process may already have committed its transaction. Inspect
+        // and undo under the caller's store lock, never with the spent deadline.
         let now = super::operation_id(jj, store)
             .or_else(|read| {
                 if super::is_jj_timeout_error(&read) {
@@ -458,8 +584,8 @@ pub(crate) fn run_store_rewrite(
             )
         })?;
         if jj.operation_deadline.is_some() {
-            // WHY: cleanup consumed the operation's one undo allowance, so a committed and
-            // restored attempt never re-enters the forward retry loop.
+            // Cleanup consumed the operation's one undo allowance. Do not feed
+            // a committed-and-restored attempt back into the forward retry loop.
             return Err(format!(
                 "{ctx} timed out: operation budget exhausted after rewrite rollback: {failure}"
             ));
@@ -468,8 +594,9 @@ pub(crate) fn run_store_rewrite(
     })
 }
 
-// WHY: this text must never read as contention, or patience would repeat what
-// it refuses to repeat and the classifier would file it as routine.
+/// The refusal for a lost-lock attempt that cannot safely be repeated. Its
+/// text must never read as contention, or patience would repeat exactly what
+/// it refuses to repeat and the classifier would file it as routine.
 fn unrepeatable_rewrite(ctx: &str, why: &str) -> String {
     super::rollback_incomplete(&format!(
         "{ctx}: rewrite failed and was not repeated, because {why}."
@@ -485,11 +612,15 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Test-only fault injection: run `hook` the next time this thread reaches
+/// `step`. It is how a test takes the lock at an exact later stage of a
+/// rewrite sequence rather than only before the first command.
 #[cfg(test)]
 pub(crate) fn at_step(step: &'static str, hook: impl FnOnce() + 'static) {
     STEP_HOOKS.with(|hooks| hooks.borrow_mut().push((step, Box::new(hook))));
 }
 
+/// A named point in a store rewrite sequence. Does nothing outside tests.
 pub(crate) fn reached_step(step: &str) {
     #[cfg(test)]
     {
@@ -506,6 +637,9 @@ pub(crate) fn reached_step(step: &str) {
     let _ = step;
 }
 
+/// Quote an error inside [`unrepeatable_rewrite`] without carrying the lock
+/// phrasing [`packed_refs_lock_error`] keys on. The verbatim text goes to the
+/// log at the call site.
 fn defuse_lock_phrasing(error: &str) -> String {
     if ref_store_contention(error) {
         "it too encountered ref-store contention; the full error is in the log".to_string()
@@ -527,6 +661,9 @@ mod tests {
         ));
     }
 
+    /// Healing declines a lock it could not prove abandoned, and removes the
+    /// same lock once its holder goes away. The proof itself is pinned in
+    /// `cairn_common::lock_proof`; this pins that the healer defers to it.
     #[cfg(unix)]
     #[test]
     fn healing_declines_a_lock_a_live_process_holds_open() {
@@ -549,6 +686,8 @@ mod tests {
         assert!(!lock.exists(), "a proven-abandoned lock is removed");
     }
 
+    /// A checkout's lock lives in `.git`; a linked worktree shares the common
+    /// directory's one `packed-refs`, two levels above its private directory.
     #[test]
     fn a_linked_worktree_resolves_the_shared_common_directory() {
         let temp = TempDir::new().unwrap();
@@ -719,6 +858,8 @@ mod tests {
         "The lock for the packed-ref file could not be obtained".to_string()
     }
 
+    /// Five seconds into the wait, a lock that old with no live holder is
+    /// removed then, rather than after the full thirty.
     #[cfg(unix)]
     #[test]
     fn an_abandoned_lock_is_removed_at_the_early_probe() {
@@ -735,6 +876,8 @@ mod tests {
         assert!(!lock.exists(), "the proven-abandoned lock is gone");
     }
 
+    /// The early probe never removes a lock a live process holds open,
+    /// however old it looks; the caller keeps waiting.
     #[cfg(unix)]
     #[test]
     fn the_early_probe_never_removes_a_held_lock() {
@@ -757,6 +900,7 @@ mod tests {
         drop(held);
     }
 
+    /// A fresh lock is contention, not abandonment, even with no holder.
     #[cfg(unix)]
     #[test]
     fn the_early_probe_leaves_a_fresh_lock_alone() {
@@ -772,6 +916,9 @@ mod tests {
         assert!(lock.exists());
     }
 
+    /// A rewrite that committed and then could not be put back must stop, and
+    /// say so in words that neither patience nor the reconcile classifier read
+    /// as routine contention — even when the restore's own failure was a lock.
     #[test]
     fn an_unrepeatable_rewrite_never_reads_as_contention() {
         let restore = "jj op restore failed: The lock for the packed-ref file could not be \
@@ -801,6 +948,9 @@ mod tests {
         (temp, checkout, lock)
     }
 
+    /// The give-up line separates the three situations an operator must tell
+    /// apart: a burst of writers that left nothing behind, a live holder, and
+    /// an abandoned lock nothing removed.
     #[test]
     fn the_give_up_line_says_burst_holder_or_stale() {
         let (_temp, checkout, lock) = checkout_with_lock();

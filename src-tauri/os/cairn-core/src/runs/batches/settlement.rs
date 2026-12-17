@@ -11,6 +11,7 @@ use super::records::{
 };
 use super::types::{ItemOutcome, RunPayload};
 use super::{detached, held, pace};
+use crate::callback::run_context;
 use crate::callback::types::parse_payload;
 use crate::fleet::placement_default::with_default_suffix;
 use crate::fleet::{CellOutcome, CellRequest};
@@ -21,7 +22,6 @@ use crate::runs::publication::{
     SlotPublicationOutcome,
 };
 use cairn_common::read::run_failure_summary as failure_summary;
-use cairn_core_base::run_context;
 use cairn_platform::stack::off_frame;
 use cairn_vcs::PublicationIdentity;
 
@@ -794,7 +794,7 @@ async fn compile_footer(
     let Some(coordinates) = coordinates.filter(|_| bound_attempt == Some(attempt)) else {
         return String::new();
     };
-    let Ok(db) = cairn_core_base::routing::routing_db_for_id(&orch.db, &coordinates.project).await
+    let Ok(db) = crate::execution::routing::routing_db_for_id(&orch.db, &coordinates.project).await
     else {
         return String::new();
     };
@@ -1335,8 +1335,7 @@ pub async fn settle_run_batch(
     }
     for outcome in &mut outcomes {
         let mut body = outcome.take_anchored();
-        cairn_core_base::durable_content::images::promote_images(&orch.db, &s.request, &mut body)
-            .await;
+        crate::durable_content::images::promote_images(orch, &s.request, &mut body).await;
         outcome.put_anchored(body);
     }
     // Trailing, because the composer keeps an item's tail when it caps one.
@@ -1358,7 +1357,7 @@ pub async fn settle_run_batch(
     // A citation the cap elided, or one an omitted or refused item carried,
     // is restored beside its image so the transcript still shows the image.
     // Each is one short line outside the result cap, as the image it names is.
-    cairn_core_base::durable_content::images::cite_stored_images(&mut result);
+    crate::durable_content::images::cite_stored_images(&mut result);
     if let Some(label) = &s.revision_label {
         result.prepend(&format!("{}\n\n", ran_against_line(label, cell_origin)));
     }
@@ -1587,7 +1586,7 @@ pub async fn settle_run_batch(
                             let mut message = match rungs.published {
                                 Err(error) => format!(
                                     "⚠️ {}",
-                                    cairn_core_base::git::unpublished_commit_message(&head, &error)
+                                    crate::git::unpublished_commit_message(&head, &error)
                                 ),
                                 Ok(()) => commit_barrier::committed_changes_line(
                                     commit_barrier::CommittedChanges {
@@ -1637,7 +1636,7 @@ pub async fn settle_run_batch(
                             let mut message = match rungs.published {
                                 Err(error) => format!(
                                     "⚠️ {}",
-                                    cairn_core_base::git::unpublished_commit_message(&landed.head, &error)
+                                    crate::git::unpublished_commit_message(&landed.head, &error)
                                 ),
                                 Ok(()) => {
                                     let mut notes = Vec::new();
@@ -1805,10 +1804,7 @@ pub async fn settle_run_batch(
         }
     }
     // Separately typed ambient commands cannot publish a logical agent branch.
-    if s.run_context.is_none()
-        && s.commit_msg.is_some()
-        && !cairn_core_base::jj::is_jj_dir(checkout_path)
-    {
+    if s.run_context.is_none() && s.commit_msg.is_some() && !crate::jj::is_jj_dir(checkout_path) {
         let note = "Note: this checkout is not yours to commit to, so the commands ran but nothing was committed.";
         if !result.is_empty() {
             result.push_str("\n\n");
@@ -2069,7 +2065,7 @@ mod compile_footer_tests {
 
     #[tokio::test]
     async fn routed_compile_footer_survives_adoption_without_changing_the_result() {
-        let bin = cairn_core_base::jj::tests::jj_bin().expect("jj is a required test toolchain");
+        let bin = crate::jj::tests::jj_bin().expect("jj is a required test toolchain");
         let root = tempfile::tempdir().unwrap();
         const SOURCE: &str = "src-tauri/os/cairn-core/src/lib.rs";
         const OTHER_SOURCE: &str = "src-tauri/os/cairn-core/src/check_in_risk.rs";
@@ -2077,8 +2073,8 @@ mod compile_footer_tests {
         const BROKEN: &str = "mod check_in_risk;\npub fn answer() -> i32 { \"broken\" }\n";
         let repo = root.path().join("repo");
         std::fs::create_dir(&repo).unwrap();
-        cairn_core_base::jj::tests::init_project(&repo);
-        let git = |args: &[&str]| cairn_core_base::jj::tests::git_stdout(&repo, args);
+        crate::jj::tests::init_project(&repo);
+        let git = |args: &[&str]| crate::jj::tests::git_stdout(&repo, args);
         for (name, content) in [
             (
                 "src-tauri/Cargo.toml",
@@ -2124,9 +2120,9 @@ mod compile_footer_tests {
         let base = git(&["rev-parse", "HEAD"]).trim().to_owned();
         let before_break = git(&["rev-parse", "HEAD^"]).trim().to_owned();
         let (orch, db) = super::super::adopted::parked_cancel_testing::fixture(root.path()).await;
-        let jj = cairn_core_base::jj::environment(&bin, &orch.config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
-        cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        let jj = crate::jj::environment(&bin, &orch.config_dir);
+        let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
         db.execute(
             "UPDATE projects SET repo_path=?1,default_branch='main' WHERE id='p'",
             (repo.to_string_lossy().into_owned(),),
@@ -2315,7 +2311,7 @@ mod compile_footer_tests {
         git(&["add", SOURCE]);
         git(&["commit", "-m", "Repair the default branch"]);
         let repair = git(&["rev-parse", "HEAD"]).trim().to_owned();
-        cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
         for (base, head) in [(&base, &base), (&repair, &repair)] {
             let advisory = crate::execution::checks_base_compile::launch_advisory(
                 &orch, &db, "p", "main", base, head,

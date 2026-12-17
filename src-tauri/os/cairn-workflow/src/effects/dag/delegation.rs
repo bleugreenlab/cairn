@@ -1,5 +1,8 @@
 use super::*;
 
+/// Put the delegated agent's definition in the snapshot, once. A packet's own
+/// allotment rides on the node it materializes into, so the shared agent
+/// snapshot is never rewritten for one task.
 fn ensure_agent_snapshot(
     snapshot: &mut ExecutionSnapshot,
     agent_id: &str,
@@ -8,6 +11,8 @@ fn ensure_agent_snapshot(
     if let std::collections::hash_map::Entry::Vacant(entry) =
         snapshot.agents.entry(agent_id.to_string())
     {
+        // Loud: a missing agent fails materialization visibly rather than
+        // degrading to a placeholder.
         let file_agent = config_agents::get_agent(roots, entry.key())
             .map_err(|e| format!("Failed to load agent '{agent_id}': {e}"))?
             .ok_or_else(|| {
@@ -19,6 +24,9 @@ fn ensure_agent_snapshot(
 }
 
 fn schema_config_from_output_contract(contract: &DelegatedOutputContract) -> SchemaConfig {
+    // The contract's schema doubles as the artifact name/URI segment. Bake the
+    // resolved JSON Schema inline so the node is self-contained: a preset resolves
+    // to its embedded schema, a custom inline schema is used verbatim.
     let name = contract.artifact_name();
     let schema = match &contract.schema_type {
         crate::models::OutputSchema::Custom(value) => Some(value.clone()),
@@ -37,6 +45,23 @@ fn schema_config_from_output_contract(contract: &DelegatedOutputContract) -> Sch
     }
 }
 
+/// The agent node a delegated packet materializes into.
+///
+/// Its branch mode is [`BranchMode::Inherit`]: a delegated task continues the
+/// coordinate of the job that spawned it. For a branch-bearing parent that is
+/// the live logical head; for a deliberately branchless parent such as a thread,
+/// it is the live base ref without a branch invented for the child.
+///
+/// `reparent_delegated_jobs` records that lineage before activation, then
+/// `prepare_job` resolves the coordinate and persists the exact commit the child
+/// starts from. This preserves the CAIRN-3278 invariant — what you read is what
+/// you build — for builders with in-flight work while keeping read-only thread
+/// delegation on the project's base context.
+///
+/// This emitted [`BranchMode::None`] until CAIRN-3309. That discarded lineage
+/// entirely, so every delegated task ran against `main` even when its parent held
+/// unpushed commits. Inheritance is what distinguishes that bug from intentional
+/// branchless lineage.
 fn delegated_agent_node(agent_id: String, packet: &DelegatedWorkPacket) -> RecipeNode {
     RecipeNode {
         id: agent_id,
@@ -247,6 +272,7 @@ pub fn expand_delegated_packets(
     }
     link_packets(db, execution_id, links)?;
 
+    // One scoped jobs event per created delegated job (frontend dedupes).
     for job in &created_jobs {
         let _ = runtime
             .emitter
@@ -265,8 +291,10 @@ fn load_packets(db: &Arc<LocalDb>, execution_id: &str) -> Result<Vec<DelegatedWo
     })
 }
 
-// WHY: the snapshot and the packet status commit together: expansion skips an
-// existing agent node, so a crash between them leaves a pending packet with no job.
+/// Write the expanded recipe and mark its packets materialized in one
+/// transaction, so no crash leaves nodes whose packet is still pending (a
+/// later expansion would skip their existing agent node and never create its
+/// job) or a materialized packet without its nodes.
 fn persist_expansion(
     db: &Arc<LocalDb>,
     execution_id: &str,
@@ -303,6 +331,7 @@ fn persist_expansion(
     })
 }
 
+/// Name each materialized packet's child job.
 fn link_packets(
     db: &Arc<LocalDb>,
     execution_id: &str,
@@ -397,6 +426,23 @@ fn assign_delegated_job_metadata(
     run_advancement_db(async move { reparent_delegated_jobs(&db, ordered, packets).await })
 }
 
+/// Re-parent delegated jobs under their delegating node and assign each a
+/// parent-unique `uri_segment` (kept in lockstep with `node_name`). Extracted
+/// from `assign_delegated_job_metadata` so the disambiguation is unit-testable.
+///
+/// This establishes lineage before activation: `parent_job_id`, the parent's
+/// branch, and the addressing a child is reachable by. It is not where the
+/// child's start commit is decided. The `base_commit` copied here is the
+/// parent's archival row, carried forward for `pack_anchor` bookkeeping;
+/// `prepare_job` resolves the parent branch's live bookmark at activation and
+/// overwrites it with the commit the child actually starts from.
+///
+/// A branch-bearing parent contributes its logical branch. A deliberately
+/// branchless parent contributes its base ref instead, so read-only nodes such
+/// as threads can delegate without inventing a writable branch. Activation
+/// distinguishes that valid branchless lineage from a vanished parent branch.
+///
+/// `ordered_jobs` is `(job_id, recipe_node_id)` pre-sorted by packet order.
 pub async fn reparent_delegated_jobs(
     db: &LocalDb,
     ordered_jobs: Vec<(String, Option<String>)>,
@@ -437,6 +483,10 @@ pub async fn reparent_delegated_jobs(
                 let parent_base_commit = parent_row.opt_text(1)?;
                 let parent_base_branch = parent_row.opt_text(2)?;
 
+                // Reserve against existing siblings' uri_segment — the column the
+                // (parent_job_id, uri_segment) unique index actually guards — so a
+                // new batch whose titles collide with prior children disambiguates
+                // with a -N suffix instead of failing the constraint.
                 let mut sibling_rows = conn
                     .query(
                         "SELECT uri_segment
@@ -463,6 +513,12 @@ pub async fn reparent_delegated_jobs(
                     .or_default()
                     .insert(slug.clone());
 
+                // Keep node_name and uri_segment in lockstep so the addressable
+                // segment is the disambiguated, parent-unique slug. Carry the
+                // packet's parent_tool_use_id onto the job so the transcript can
+                // locate spawned children by the originating tool-use id
+                // (`list_child_jobs`). Without this the column stays NULL and the
+                // live task windows can never resolve.
                 conn.execute(
                     "UPDATE jobs
                          SET parent_job_id = ?1,

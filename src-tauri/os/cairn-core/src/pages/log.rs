@@ -3,7 +3,7 @@
 use cairn_db::turso::params;
 use serde_json::Value;
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Rows kept per page; older ones are pruned as each new one lands.
 pub(crate) const RETAINED_PER_PAGE: usize = 2_000;
@@ -244,7 +244,7 @@ pub async fn list(
                 page_uri,
                 verb.map(PageCallVerb::as_str),
                 outcome.map(PageCallOutcome::as_str),
-                cairn_core_base::storage::sql_limit(limit)
+                crate::storage::sql_limit(limit)
             ],
             |row| {
                 Ok(PageCallRow {

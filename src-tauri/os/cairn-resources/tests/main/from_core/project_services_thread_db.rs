@@ -1,3 +1,5 @@
+//! Moved from cairn-core `project_services/mod.rs` (`thread_db_tests`).
+
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::project_services::*;
@@ -26,6 +28,10 @@ async fn change(
         .map_err(|failure| failure.error)
 }
 
+/// A page's call to a service lands in the page's thread database, through
+/// the store's own ownership rule; another thread's database stays shut.
+/// Launching a dev instance starts a runtime outside the fence, so a run
+/// whose fence is `Deny`, as a service run's always is, gets no ticket.
 #[tokio::test]
 async fn a_run_under_a_deny_fence_gets_no_launch_ticket() {
     let (orch, _config) = attached_orchestrator().await;
@@ -66,7 +72,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         )
         .await
         .unwrap();
-        cairn_core_base::threads::store::use_test_path(
+        cairn_core::threads::db_store::use_test_path(
             &thread.id,
             config.path().join(format!("{name}.db")),
         );
@@ -142,6 +148,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     .await
     .unwrap_err();
 
+    // Once the call ends, its run writes nothing.
     orch.project_services.runs.remove(&run_id);
     assert!(change(
         &orch,
@@ -153,6 +160,8 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     .await
     .is_err());
 
+    // An agent acting in a thread (here one of its tasks) writes that
+    // thread's database and no other.
     let agent = register(delegated(
         protocol::CallerKind::Agent,
         "cairn://p/cairn/prep/task/scout",
@@ -177,6 +186,9 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     .await
     .is_err());
 
+    // A draft page (an issue node's) has no owning thread, an issue-node
+    // agent has none either, and the service's own standing run acts for
+    // no thread at all.
     for role in [
         delegated(protocol::CallerKind::Page, "cairn://p/cairn/12/1/builder"),
         delegated(protocol::CallerKind::Agent, "cairn://p/cairn/12/1/builder"),
@@ -195,6 +207,7 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
             .is_err(),
             "{role:?}"
         );
+        // Nor does it create a child under a thread it does not act for.
         let refused = change(
             &orch,
             &shut,
@@ -210,6 +223,8 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
         );
     }
 
+    // A child thread exists only by the operator's act, asked for by an agent
+    // run; even a service call the thread delegated cannot ask for one.
     let refused = change(
         &orch,
         &agent,
@@ -225,17 +240,18 @@ async fn a_service_call_writes_the_database_of_the_thread_it_acts_for() {
     );
 }
 
-// WHY: this needs cairn_exec, a dev-dependency cairn-core cannot expose through test-utils.
+// An executor-attached orchestrator, as fleet::service_placement's tests build one. It
+// needs `cairn_exec`, a dev-dependency core cannot expose through `test-utils`.
 mod attached {
     use cairn_common::executor_protocol::{
         DeclineReason, ExecutorMessage, OfferSummary, ResidencyRuntimeConfig,
     };
 
-    use cairn_core_base::db::DbState;
+    use cairn_core::internal::db::DbState;
 
     use cairn_core::internal::orchestrator::Orchestrator;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use cairn_core::internal::services::testing::TestServicesBuilder;
+    use cairn_core::internal::storage::{LocalDb, SearchIndex};
     use cairn_exec::blocking::offload;
     use cairn_exec::{ExecutorRuntime, Fleet as ExecutorPool};
 
@@ -250,6 +266,9 @@ mod attached {
         let (orch, config, _link) = attached_orchestrator_with_link().await;
         (orch, config)
     }
+    /// The same orchestrator, plus the connection generation its colocated link
+    /// attached at — the fence `disconnect_advertised_executor` matches on, and
+    /// therefore what a test needs to take the machine away.
     pub async fn attached_orchestrator_with_link() -> (Orchestrator, tempfile::TempDir, u64) {
         let config = tempfile::tempdir().unwrap();
         let db = LocalDb::open_migrated_for_test(config.path().join("cairn.turso.db"))
@@ -274,7 +293,9 @@ mod attached {
         let generation = Arc::new(AtomicU64::new(0));
         let (snapshot_fleet, snapshot_generation) = (fleet.clone(), generation.clone());
         let (event_fleet, event_generation) = (fleet.clone(), generation.clone());
-        // WHY: without the kernel lineage the binary establishes at startup, every cell's cleanup is unknown.
+        // The binary establishes its kernel lineage at startup, off the
+        // runtime; without it a process the kernel withholds makes every
+        // cell's cleanup unknown.
         let established =
             offload(move || ExecutorRuntime::new(home).with_established_occupancy_lineage()).await;
         let runtime = established
@@ -295,15 +316,21 @@ mod attached {
                     );
                 })
             })
-            // WHY: every placed service starts relayed, and an executor that serves no relay refuses it.
+            // Every placed service is started relayed, and an executor that
+            // serves no relay refuses it, as the executor binary always serves
+            // one. Nothing here calls back, so the address reaches nothing.
             .with_resident_relay(|_identity| cairn_exec::ResidentRelayLease {
                 callback_url: "http://127.0.0.1:9/resident/test/api/mcp".into(),
                 registration: Box::new(()),
             });
         let pool = ExecutorPool::new(runtime);
         let (sender, mut receiver) = mpsc::unbounded_channel();
+        // A service with no named machine requires bun, which every real
+        // executor advertises from its first frame.
         let attached = fleet.attach_executor_with_toolchains(sender, &["bun"]);
         generation.store(attached, Ordering::Release);
+        // The room its own admission leaves, as the executor binary announces
+        // it once the link opens: placement happens only against it.
         let room_fleet = fleet.clone();
         pool.spawn_room_publisher(move |seq, room| {
             room_fleet.handle_executor_message(
@@ -365,6 +392,10 @@ mod attached {
         });
         attached
     }
+    /// Answer an offer in the executor link handler's order: claim, then bind
+    /// the request identity. A refused claim has bound nothing, and a claim
+    /// whose identity is already live here gives its capacity back without
+    /// touching the binding, which belongs to whatever already holds it.
     pub fn answer_offer(
         pool: &ExecutorPool,
         entry_id: String,

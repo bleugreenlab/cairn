@@ -11,7 +11,7 @@ use tokio::task::JoinHandle;
 use super::{activity, github, ledger, refresh};
 use crate::github::cli::UpstreamRepo;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 const POLL_INTERVAL: Duration = Duration::from_secs(3 * 60);
 
@@ -161,7 +161,7 @@ async fn reference_sources(
         .await
         .map_err(|e| e.to_string())?;
     for issue in issues {
-        let issue_db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, &issue)
+        let issue_db = crate::issues::crud::owning_db_for_issue(&orch.db, &issue)
             .await
             .map_err(|e| e.to_string())?;
         let issue_uri = crate::orchestrator::attention::read_issue_for_attention(&issue_db, &issue)

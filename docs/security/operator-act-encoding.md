@@ -55,8 +55,6 @@ string fields are displayed.
 | `mac_key.forced_removal_cancel` | `key_id`, `key_label` |
 | `security_key.enroll` | `key_label` |
 | `security_key.revoke` | `key_id`, `key_label` |
-| `storage.backend.set` | `from`, `to` |
-| `storage.backup.reduce` | `from`, `to` |
 
 The `mac_key.*` acts are signed by a security key or by the Mac key itself;
 `mac_key.enroll` is signed only by a security key, since the key it enrolls
@@ -66,50 +64,6 @@ never vouches for managing security keys, and once a Mac key is active a
 device-owner check no longer can. A `security_key.revoke` `key_id` is the
 key's `security-key:sk_` registry reference. A Mac key signs the act's hash
 inside the [Mac key assertion](mac-key-assertion.md) message.
-
-### Storage settings acts
-
-`storage.backend.set` approves a change to `storage.backend`, and
-`storage.backup.reduce` approves a `storage.backup` edit that reduces recovery
-depth. Both commands have the `InForce` floor rule: the runner compares the
-saved settings in force with the proposed section, and only an edit that
-raises needs an act. Which edits raise is in
-[Settings](../settings.md#storage-settings-from-the-desktop). `from` and `to`
-are descriptors of the in-force and proposed section, and the summary repeats
-them verbatim.
-
-A descriptor is canonical, complete and injective. It is space-separated
-`key=value` pairs in a fixed key order. Every byte of a value outside RFC 3986
-unreserved characters (`A-Z a-z 0-9 - . _ ~`) is written `%XX` with uppercase
-hex, so no value contains a space, an `=`, or the ` -> ` that separates `from`
-from `to` in the summary. `%00` stands for an absent optional value; a real
-value never encodes to it, because a literal `%` is written `%25`.
-
-- Backend: `local`, or
-  `s3 endpoint=<origin> region=<r> bucket=<b> prefix=<p> pathStyle=<true|false> slot=<name> project=<id>`.
-  The endpoint is the normalized origin, which is what is compared. The local
-  cache budget is absent because changing it never raises.
-- Backup:
-  `enabled=<bool> interval=db:<secs>/jj:<secs> retention=<hourly>/<daily>/<weekly>/<minimum> minFree=<bytes>`,
-  with exact integers rather than display forms such as `1d` or `20GiB`. An
-  absent `storage.backup` is described by its defaults.
-- A saved `storage:` that does not parse is `unreadable sha256=<hex>`, the
-  digest of its exact value, so two unreadable files are two states. A save
-  from one appends what comes into force with it to `to`: `; backup <backup
-  descriptor>` or `; backend <backend descriptor>` when the result parses,
-  otherwise `; storage unreadable`. A `;` never occurs inside an encoded
-  value.
-- A descriptor longer than 1800 bytes is carried as
-  `digest sha256=<hex> bytes=<n>`, its SHA-256 and length. A proposed backend
-  is length-bounded so its own descriptor always fits; only an over-long
-  saved backend takes this form. When the slot changes, the backend
-summary appends each slot's label after its authoritative name; a label is
-display only and never encoded in a field.
-
-The runner reloads the in-force settings at submit and rebuilds the act from
-them, so a file that changed after the challenge was issued produces different
-bytes and the claim fails. The write itself is a compare-and-set against the
-same in-force settings.
 
 ## Display and verification
 
@@ -278,27 +232,3 @@ Hex bytes:
 ```
 
 SHA-256: `ed45500c862eb758912b63cf434b3c8055419ec5b16f29c9a4b2de21d3c7404e`
-
-### storage.backend.set
-
-Summary: Change where this installation stores its data: local -> s3 endpoint=https%3A%2F%2Fs3.example.com region=us-east-1 bucket=cairn prefix=%00 pathStyle=true slot=s3.cairn project=%00
-
-Hex bytes:
-
-```text
-636169726e2e6f70657261746f725f6163742e76310000010000001373746f726167652e6261636b656e642e736574000100000009696e7374616c6c2d3100000018617070726f76616c732e636169726e2e636f6d7075746572303030303030303030303030303030303030303030303030303030303030303000000000000003e8000000000001d8a8000000b34368616e6765207768657265207468697320696e7374616c6c6174696f6e2073746f7265732069747320646174613a206c6f63616c202d3e20733320656e64706f696e743d687474707325334125324625324673332e6578616d706c652e636f6d20726567696f6e3d75732d656173742d31206275636b65743d636169726e207072656669783d25303020706174685374796c653d7472756520736c6f743d73332e636169726e2070726f6a6563743d25303000020000000466726f6d01000000056c6f63616c00000002746f010000007a733320656e64706f696e743d687474707325334125324625324673332e6578616d706c652e636f6d20726567696f6e3d75732d656173742d31206275636b65743d636169726e207072656669783d25303020706174685374796c653d7472756520736c6f743d73332e636169726e2070726f6a6563743d253030
-```
-
-SHA-256: `2af8441af5d8354a4d4083056f7fda42161cb64859cfe7868b843b1467b6dfa1`
-
-### storage.backup.reduce
-
-Summary: Reduce backup recovery depth: enabled=true interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240 -> enabled=false interval=db:86400/jj:21600 retention=24/14/8/2 minFree=10737418240
-
-Hex bytes:
-
-```text
-636169726e2e6f70657261746f725f6163742e76310000010000001573746f726167652e6261636b75702e726564756365000100000009696e7374616c6c2d3100000018617070726f76616c732e636169726e2e636f6d7075746572303030303030303030303030303030303030303030303030303030303030303000000000000003e8000000000001d8a8000000c1526564756365206261636b7570207265636f766572792064657074683a20656e61626c65643d7472756520696e74657276616c3d64623a38363430302f6a6a3a323136303020726574656e74696f6e3d32342f31342f382f32206d696e467265653d3130373337343138323430202d3e20656e61626c65643d66616c736520696e74657276616c3d64623a38363430302f6a6a3a323136303020726574656e74696f6e3d32342f31342f382f32206d696e467265653d313037333734313832343000020000000466726f6d010000004f656e61626c65643d7472756520696e74657276616c3d64623a38363430302f6a6a3a323136303020726574656e74696f6e3d32342f31342f382f32206d696e467265653d313037333734313832343000000002746f0100000050656e61626c65643d66616c736520696e74657276616c3d64623a38363430302f6a6a3a323136303020726574656e74696f6e3d32342f31342f382f32206d696e467265653d3130373337343138323430
-```
-
-SHA-256: `9be9bd52e7e37b34a4c24dc817e3e1521cdc5f95ea34b80f7d6861e18b12a8e3`

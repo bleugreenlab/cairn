@@ -725,17 +725,14 @@ fn group_results(
 /// Search plays no part in this lifecycle, and building a tantivy index is
 /// the costliest part of an orchestrator fixture, so every schedule and every
 /// restart in one test process shares one.
-fn shared_search_index() -> Arc<cairn_core_base::storage::SearchIndex> {
-    static INDEX: std::sync::OnceLock<(
-        tempfile::TempDir,
-        Arc<cairn_core_base::storage::SearchIndex>,
-    )> = std::sync::OnceLock::new();
+fn shared_search_index() -> Arc<crate::storage::SearchIndex> {
+    static INDEX: std::sync::OnceLock<(tempfile::TempDir, Arc<crate::storage::SearchIndex>)> =
+        std::sync::OnceLock::new();
     INDEX
         .get_or_init(|| {
             let dir = tempfile::tempdir().expect("search index dir");
-            let index =
-                cairn_core_base::storage::SearchIndex::open_or_create(dir.path().join("search"))
-                    .expect("search index opens");
+            let index = crate::storage::SearchIndex::open_or_create(dir.path().join("search"))
+                .expect("search index opens");
             (dir, Arc::new(index))
         })
         .1
@@ -743,8 +740,8 @@ fn shared_search_index() -> Arc<cairn_core_base::storage::SearchIndex> {
 }
 
 fn build_orchestrator(db: Arc<LocalDb>, config_dir: &Path) -> Orchestrator {
-    let db_state = Arc::new(cairn_core_base::db::DbState::new(db, shared_search_index()));
-    let services = Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
+    let db_state = Arc::new(crate::db::DbState::new(db, shared_search_index()));
+    let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
     crate::orchestrator::OrchestratorBuilder::new(
         db_state,
         services,

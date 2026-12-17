@@ -82,7 +82,7 @@
 //! old rows.)
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 use super::watchdog_recovery::{
@@ -570,7 +570,7 @@ pub(crate) async fn render_stall_push_body(
     recipient_job_id: &str,
     node_uri: &str,
 ) -> Option<String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, recipient_job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, recipient_job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp();

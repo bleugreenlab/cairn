@@ -142,7 +142,7 @@ fn nullable_text(
 
 /// `every` as whole seconds, within a service schedule's bounds.
 pub fn parse_every(raw: &str) -> Result<i64, String> {
-    let ms = cairn_core_base::duration::parse_duration_ms(raw.trim()).map_err(|error| {
+    let ms = crate::duration::parse_duration_ms(raw.trim()).map_err(|error| {
         format!("invalid every \"{raw}\": {error}; write e.g. \"5m\" or \"1h\"")
     })?;
     let seconds = i64::try_from(ms / 1_000).map_err(|_| "every is too large".to_string())?;

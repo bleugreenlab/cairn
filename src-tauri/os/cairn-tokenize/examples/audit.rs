@@ -1,7 +1,14 @@
+//! Compare this port against a corpus of upstream ctok counts.
+//!
+//! Reads `{"text": ..., "v47": ..., "v5": ...}` rows on stdin, reports the exact
+//! agreement rate and mean absolute error per family, and prints the first
+//! disagreements so a drift can be read rather than only measured.
+
 use cairn_tokenize::{count, Family};
 use serde::Deserialize;
 use std::io::{self, BufRead};
 
+/// Enough to see the shape of a disagreement without burying it.
 const SHOWN: usize = 20;
 
 #[derive(Deserialize)]

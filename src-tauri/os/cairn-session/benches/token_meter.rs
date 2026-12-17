@@ -1,3 +1,18 @@
+//! What token counting costs on the read-budget path.
+//!
+//! ```sh
+//! cargo bench -p cairn-session --bench token_meter
+//! TOKS_BENCH_TOKENIZER=/path/to/tokenizer.json cargo bench -p cairn-session --bench token_meter
+//! ```
+//!
+//! Part one times each meter's `count` and `cut` (at about 60% of the body's
+//! tokens) on code, prose and CJK bodies from 4 KB to 1 MB; the cut column as
+//! a multiple of count isolates the cost of finding the prefix. Part two runs
+//! the renderer's real recompose paths, a single large file read and a batch
+//! that forces the byte-ceiling search, through a decorator that counts and
+//! times every meter call, and reports the share of each read spent metering.
+//! With `TOKS_BENCH_TOKENIZER` set, the toks meter over that file joins both.
+
 use std::hint::black_box;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -8,6 +23,8 @@ use cairn_common::token_meter::{Cut, TokenMeter};
 use cairn_db::storage::render::{assemble, render_segment_bounded, ReadBudget};
 use cairn_session::token_meters::{CLAUDE_TOKEN_METER, O200K_TOKEN_METER};
 
+/// The reads below compose as a Claude session's on a 1M window do, under its
+/// declared limit.
 const CONTEXT: ReadBudget = ReadBudget::Context {
     byte_ceiling: WINDOW_SHARE_MAX_DELIVERY_BYTES,
 };
@@ -28,6 +45,7 @@ impl TokenMeter for Toks {
     }
 }
 
+/// Counts and times every call it forwards.
 struct Metered<'a> {
     inner: &'a dyn TokenMeter,
     counts: AtomicU64,
@@ -120,6 +138,7 @@ fn iterations(bytes: usize) -> usize {
     }
 }
 
+/// One labelled read, run against whichever meter it is handed.
 type Read = (String, Box<dyn Fn(&dyn TokenMeter)>);
 
 fn segment(uri: &str, body: &str) -> ReadSegment {
@@ -149,6 +168,9 @@ fn main() {
     let sizes = [4 << 10, 45 << 10, 256 << 10, 1 << 20];
 
     println!("## count and cut (median ms)\n");
+    // `count` repeats one text, which toks' segment memo replays: the
+    // recompose loop's workload. `cold` prefixes each run with a fresh number,
+    // so no meter has seen the text before.
     println!("| meter | corpus | bytes | tokens | count | cold count | cut@60% | cut/count |");
     println!("|---|---|---|---|---|---|---|---|");
     for (name, meter) in &meters {
@@ -161,8 +183,6 @@ fn main() {
                     black_box(meter.count(black_box(&text)));
                 });
                 let mut run = 0u64;
-                // WHY: toks memoizes a repeated text's segments, so "cold" prefixes each run with a fresh number
-                // to time a count that misses the memo.
                 let cold = time(iterations(bytes), || {
                     run += 1;
                     let fresh = format!("{run} {text}");
@@ -184,6 +204,8 @@ fn main() {
     println!("|---|---|---|---|---|---|---|");
     for (name, meter) in &meters {
         let reads: Vec<Read> = vec![
+            // An agent's `read` composes even a single target through `assemble`,
+            // whose fair share measures the target before rendering it.
             ("1 MB file, read as a batch of one".into(), {
                 let text = body("code", 1 << 20);
                 Box::new(move |meter| {

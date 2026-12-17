@@ -1,3 +1,23 @@
+//! Fixtures `node_scratch_acceptance` shares between cairn-core's and
+//! cairn-resources' test binaries: two physically separate machines and an
+//! issue node on them. The acceptance tests themselves reach terminals and
+//! batches through `write`, so they live in cairn-resources' `tests/main`.
+//!
+//! Portable node scratch, end to end across physically separate machines
+//! (cairn/5253), one test per acceptance item of the issue, and a holder's
+//! machine as affinity rather than a lock (cairn/5784).
+//!
+//! Every machine here is a real, non-colocated `ExecutorRuntime` with its own
+//! home, reaching the runner only over an HTTP object channel. The object
+//! server is a thin HTTP shell around production: the reachable-pack builder
+//! for the repository, the object plane's own delta validation and staging, and
+//! cairn-core's own `scratch/*` router, so a test cannot pass against a second
+//! implementation of what the runner serves. Batches go through the
+//! agent-facing `run` tool, terminals through `write`.
+//!
+//! Like the other executor-cell suites these cannot run nested inside a Cairn
+//! worktree fence, and each records a declared skip there (skip-manifest.toml).
+
 #![allow(dead_code, unused_imports)]
 
 use crate::common;
@@ -15,19 +35,20 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Json, Router};
 use base64::Engine;
-use cairn_codec::transfer::{content_sha256, validate_pack_bytes};
 use cairn_common::executor_protocol::{DeltaUploadReceipt, ObjectTransferCoordinate};
 use cairn_core::internal::callback::types::McpCallbackRequest;
-use cairn_core::internal::orchestrator::object_plane::log_runner_fetch_outcome;
+use cairn_core::internal::db::DbState;
+use cairn_core::internal::orchestrator::object_plane::{
+    content_sha256, log_runner_fetch_outcome, validate_pack_bytes,
+};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::services::testing::TestServicesBuilder;
+use cairn_core::internal::services::{RealProcessSpawner, RealPtyFactory};
+use cairn_core::internal::storage::{LocalDb, SearchIndex};
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeSnapshot, RecipeTrigger, TriggerContext,
     TriggerType,
 };
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::services::{RealProcessSpawner, RealPtyFactory};
-use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_mcp::handlers::run::handle_run;
@@ -40,6 +61,7 @@ use tempfile::TempDir;
 pub(crate) const MACHINE_A: &str = "scratch-a";
 pub(crate) const MACHINE_B: &str = "scratch-b";
 pub(crate) const OWNER: &str = "cairn://p/nsc/1/1/builder";
+/// The run [`node`] seeds for [`OWNER`]'s job.
 pub(crate) const OWNER_RUN: &str = "r-1";
 pub(crate) const BRANCH: &str = "agent/NSC-1-builder-0";
 
@@ -51,6 +73,9 @@ pub(crate) struct ObjectServer {
     delta: DeltaGate,
 }
 
+/// The door a delta upload reaches the runner through. Open, it lets every
+/// upload straight on to the object plane; closed by a test, it holds the
+/// upload there, already sent and unanswered, until the test opens it.
 #[derive(Clone)]
 pub(crate) struct DeltaGate {
     open: Arc<tokio::sync::watch::Sender<bool>>,
@@ -73,10 +98,12 @@ impl DeltaGate {
         self.open.send_replace(true);
     }
 
+    /// The coordinate of the last upload that reached the door, if any did.
     pub(crate) fn arrived(&self) -> Option<ObjectTransferCoordinate> {
         self.arrived.borrow().clone()
     }
 
+    /// Wait for an upload to reach the door, and name it.
     pub(crate) async fn reached(&self) -> ObjectTransferCoordinate {
         let mut arrived = self.arrived.subscribe();
         let coordinate =
@@ -97,6 +124,7 @@ pub(crate) struct TwoMachines {
     pub repository: PathBuf,
     pub base: String,
     pub delta: DeltaGate,
+    /// Each machine's executor, held so both machines stay attached.
     pub _pools: Vec<cairn_exec::Fleet>,
 }
 
@@ -135,6 +163,7 @@ pub(crate) async fn two_machines_with(config: Option<&str>) -> TwoMachines {
     let base = init_repo(&repository, config);
     let db = Arc::new(db);
     let project_id = common::insert_project_with_repo(&db, "nsc", &repository).await;
+    // The fixture's setup commands run only for a trusted project.
     cairn_core::projects::library_trust::trust_for_test(&db, &project_id).await;
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let services = Arc::new(
@@ -197,6 +226,8 @@ pub(crate) async fn two_machines_with(config: Option<&str>) -> TwoMachines {
     }
 }
 
+// Attach establishes a link, not the first telemetry sample. Unselected
+// placement needs the measured CPU and memory, including on a newly added host.
 pub(crate) async fn wait_for_machine_readings(orch: &Orchestrator, machine: &str) {
     eventually(&format!("{machine} placement readings"), || {
         orch.fleet
@@ -282,6 +313,12 @@ pub(crate) fn authenticated(server: &ObjectServer, headers: &HeaderMap) -> bool 
         })
 }
 
+/// The runner's delta route in the order the real one runs it: the upload's
+/// credential and its request's grant, then the fleet's observation that the
+/// result is uploading, then the [`DeltaGate`], so a held upload is an
+/// authenticated, observed one in flight, then the content hash and the object
+/// plane's own validation and staging. (The body is already buffered when the
+/// gate holds it; the real route reads it after the observation too.)
 pub(crate) async fn upload_delta(
     State(server): State<ObjectServer>,
     headers: HeaderMap,
@@ -361,6 +398,8 @@ pub(crate) async fn upload_delta(
     }
 }
 
+// ── A node on two machines ─────────────────────────────────────────────────
+
 pub(crate) fn agent_snapshot() -> AgentSnapshot {
     AgentSnapshot {
         edited_keys: Default::default(),
@@ -373,6 +412,10 @@ pub(crate) fn agent_snapshot() -> AgentSnapshot {
         provider_account: None,
         model: None,
         skills: None,
+        // Unconfined, so these tests observe the scratch rather than OS policy:
+        // their commands hand marker files to the test through its own temp
+        // directory, which no fence grants. An absent fence is the default `ask`,
+        // which confines.
         fence: Some(Fence::Allow),
         sandbox: None,
         on_escape: None,
@@ -383,6 +426,8 @@ pub(crate) fn agent_snapshot() -> AgentSnapshot {
     }
 }
 
+/// An issue node (`cairn://p/nsc/1/1/builder`) with a live run, on a branch
+/// provisioned the way production provisions one.
 pub(crate) struct Node {
     pub(crate) machines: TwoMachines,
     pub(crate) cwd: String,
@@ -459,6 +504,7 @@ pub(crate) async fn node_with(config: Option<&str>) -> Node {
     }
 }
 
+/// A session, run (`r-<suffix>`) and turn for `job_id`.
 pub(crate) async fn seed_session(db: &LocalDb, suffix: &str, job_id: &str, project_id: &str) {
     db.execute_script(format!(
         "INSERT INTO sessions(id, job_id, status, created_at, updated_at)
@@ -478,6 +524,8 @@ impl Node {
         &self.machines.orch
     }
 
+    /// A sub-agent task of the builder: its own job, run, and session, sharing
+    /// the node's branch and therefore its scratch. Returns its run id.
     pub(crate) async fn add_task(&self, name: &str) -> String {
         let project = self.machines.project_id.as_str();
         self.machines
@@ -515,6 +563,7 @@ impl Node {
             .to_string()
     }
 
+    /// One shell item, on `machine` when one is named.
     pub(crate) async fn shell(&self, run_id: &str, machine: Option<&str>, command: &str) -> String {
         let mut payload = json!({ "commands": [{ "command": command }] });
         if let Some(machine) = machine {
@@ -544,6 +593,8 @@ impl Node {
         .unwrap();
     }
 
+    /// A terminal of the job behind `run_id`, whose node is `node_uri`, on
+    /// `machine` when one is named.
     pub(crate) async fn start_terminal_of(
         &self,
         run_id: &str,
@@ -576,6 +627,8 @@ impl Node {
             },
         )
         .await;
+        // A create that did not start fails here, by its own reply, rather than
+        // later as a holder that is missing or a file that never appears.
         assert!(
             reply.contains("Started terminal"),
             "the terminal did not start: {reply}"
@@ -583,11 +636,15 @@ impl Node {
         reply
     }
 
+    /// Attach the runner's own machine, named `local`, beside the node's two.
+    /// It is what a job with no route is guessed to found its home on.
     pub(crate) async fn attach_colocated(&self) {
         let orch = self.orch().clone();
         cairn_exec::blocking::offload(move || common::attach_test_executor(&orch)).await;
     }
 
+    /// The placement record of `job`'s fresh home acquisition: what the handler
+    /// actually asked for, read from the same record an operator reads.
     pub(crate) fn home_acquisition_of(
         &self,
         job: &str,
@@ -603,6 +660,9 @@ impl Node {
     }
 }
 
+/// Whether a file called `name` lies anywhere beneath `root`, symlinks not
+/// followed: how the test sees a mark a fenced command could leave only in its
+/// own scratch.
 pub(crate) fn holds_file_named(root: &Path, name: &str) -> bool {
     let Ok(entries) = std::fs::read_dir(root) else {
         return false;
@@ -616,8 +676,12 @@ pub(crate) fn holds_file_named(root: &Path, name: &str) -> bool {
     })
 }
 
-// WHY: no wall-clock bound: start time is the host's load, so callers race this against the
-// batch's own call, and nextest's slow-timeout records a batch that neither starts nor answers.
+/// Wait for `done`, which watches a real batch get far enough to leave a mark:
+/// admitted, its cell prepared, its command spawned. How long that takes is
+/// the host's load, not the code's behaviour, so there is no wall-clock bound
+/// here. Race it against the batch's own call, whose answer is how a batch that
+/// fails or settles without starting shows up; one that neither starts nor
+/// answers is nextest's slow-timeout to record.
 pub(crate) async fn until_started(what: &str, mut done: impl FnMut() -> bool) {
     let since = std::time::Instant::now();
     while !done() {
@@ -626,6 +690,7 @@ pub(crate) async fn until_started(what: &str, mut done: impl FnMut() -> bool) {
     eprintln!("{what} after {:?}", since.elapsed());
 }
 
+/// Wait for `done`, which watches effects a background teardown produces.
 pub(crate) async fn eventually(what: &str, mut done: impl FnMut() -> bool) {
     for _ in 0..200 {
         if done() {

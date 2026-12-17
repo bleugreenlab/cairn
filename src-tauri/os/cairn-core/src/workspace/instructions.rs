@@ -174,7 +174,7 @@ pub(crate) fn project_instructions_for_launch(
     run_id: &str,
 ) -> Option<String> {
     let short = &run_id[..run_id.len().min(8)];
-    match cairn_core_base::storage::run_db_blocking(|| read_project_instructions(orch, run_id)) {
+    match crate::storage::run_db_blocking(|| read_project_instructions(orch, run_id)) {
         Ok(Some(found)) => {
             log::info!(
                 "run {short}: project instructions AGENTS.md at {} ({}): {} bytes, about {} tokens",
@@ -290,7 +290,7 @@ mod tests {
     const LINKED_DOCTRINE: &str = "linked doctrine: the map AGENTS.md points at";
 
     async fn store_fixture(bin: &str) -> StoreFixture {
-        use cairn_core_base::jj::testing::{git, git_stdout, init_project};
+        use crate::jj::testing::{git, git_stdout, init_project};
         let root = tempfile::tempdir().unwrap();
         let repo = root.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
@@ -329,7 +329,7 @@ mod tests {
         // store, so the working tree disagreeing with every branch is harmless.
         std::fs::write(repo.join("AGENTS.md"), "host working tree, never read").unwrap();
 
-        let db = cairn_core_base::storage::migrated_test_db("project-instructions.db").await;
+        let db = crate::storage::migrated_test_db("project-instructions.db").await;
         let repo_path = repo.to_string_lossy();
         db.execute_script(format!(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -358,32 +358,26 @@ mod tests {
         let config_dir = root.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
         let search = std::sync::Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
         );
         let orch = crate::orchestrator::Orchestrator::builder(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
-                std::sync::Arc::new(db),
-                search,
-            )),
-            std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
-            ),
+            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
+            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             config_dir,
             crate::surface_testing::surface_ports(),
         )
         .fixture_compute_budgets()
         .jj_binary_path(bin.to_string())
         .build();
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
-        cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
         StoreFixture { _root: root, orch }
     }
 
     #[tokio::test(flavor = "multi_thread")]
     async fn project_instructions_are_read_from_the_store_at_the_runs_coordinate() {
-        let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        let Some(bin) = crate::jj::testing::jj_bin() else {
             return;
         };
         let fx = store_fixture(&bin).await;

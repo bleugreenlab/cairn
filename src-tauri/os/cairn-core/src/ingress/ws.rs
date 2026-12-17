@@ -416,7 +416,7 @@ mod tests {
     async fn seeded(
         temp: &std::path::Path,
         cursor: Option<&str>,
-    ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>, String) {
+    ) -> (Orchestrator, Arc<crate::storage::LocalDb>, String) {
         let (orch, db) = crate::routes::fixture::orchestrator(temp, &[]).await;
         crate::ingress::upsert_endpoint(
             &db,

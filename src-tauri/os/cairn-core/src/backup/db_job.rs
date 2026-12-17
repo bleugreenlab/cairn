@@ -38,7 +38,7 @@ use super::{
     backup_error, list_snapshots, remove_tree, BackupJob, JobContext, RestoreOptions,
     SnapshotSummary, Subject, DB_SUBJECT,
 };
-use cairn_core_base::storage::{db_set_paths, LocalDb, RowExt, TURSO_MIGRATIONS};
+use crate::storage::{db_set_paths, LocalDb, RowExt, TURSO_MIGRATIONS};
 
 /// How long the capture may hold its read.
 pub const CAPTURE_DEADLINE: Duration = Duration::from_secs(30);
@@ -176,7 +176,7 @@ async fn compact_and_verify(clone: PathBuf, out: PathBuf) -> Result<Compacted, S
         .checkpoint(
             3,
             Duration::from_millis(100),
-            cairn_core_base::storage::DrainBudget::fixed(Duration::from_millis(250)),
+            crate::storage::DrainBudget::fixed(Duration::from_millis(250)),
         )
         .await
         .map_err(|error| format!("fold the compacted copy: {error}"))?;

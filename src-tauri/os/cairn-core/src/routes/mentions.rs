@@ -5,7 +5,7 @@
 //! utterance alike. A reference is structural or it is nothing: there is no
 //! prose or keyword reading here.
 
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// Every structural reference in `text`, canonical and deduplicated, in the
 /// order first written.
@@ -51,7 +51,7 @@ pub(crate) async fn structural_mentions(db: &LocalDb, text: &str) -> Vec<String>
 }
 
 async fn thread_exists(db: &LocalDb, project: &str, home: &cairn_uri::ThreadHome) -> bool {
-    cairn_core_base::threads::address::thread_id_by_home(db, project, home)
+    crate::threads::thread_id_by_home(db, project, home)
         .await
         .ok()
         .flatten()
@@ -63,7 +63,7 @@ mod tests {
     use super::*;
 
     async fn db() -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db("structural-mentions.db").await;
+        let db = crate::storage::migrated_test_db("structural-mentions.db").await;
         db.execute_batch(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','Cairn','cairn','/tmp/cairn',1,1);

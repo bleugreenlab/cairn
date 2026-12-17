@@ -1,3 +1,5 @@
+//! Label resource mutation dispatch, relocated from dispatch.rs.
+
 use super::super::build_failure;
 use super::super::labels::{apply_label_create, apply_label_delete, apply_label_patch};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};

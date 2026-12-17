@@ -28,8 +28,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use crate::execution::check_placement::CheckPlacementOverride;
 use crate::orchestrator::Orchestrator;
+use crate::storage::{LocalDb, RowExt};
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
-use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::{ManualCheckError, ManualCheckProgressUpdate, ManualCheckRevision};
 pub use crate::execution::selection::RequestedSelection;
@@ -139,7 +139,7 @@ pub struct CheckRequestRow {
 }
 
 impl CheckRequestRow {
-    fn from_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Self> {
+    fn from_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<Self> {
         Ok(Self {
             id: row.text(0)?,
             project_id: row.text(1)?,
@@ -458,7 +458,7 @@ fn now_ms() -> i64 {
 
 /// The database a project's requests live in.
 pub async fn request_db(orch: &Orchestrator, project_id: &str) -> Result<Arc<LocalDb>, String> {
-    cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())
 }
@@ -470,9 +470,9 @@ fn is_open_state(state: &str) -> bool {
 }
 
 pub async fn rows_by_ids(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     ids: Vec<String>,
-) -> cairn_core_base::storage::DbResult<Vec<CheckRequestRow>> {
+) -> crate::storage::DbResult<Vec<CheckRequestRow>> {
     if ids.is_empty() {
         return Ok(Vec::new());
     }
@@ -961,7 +961,7 @@ pub(crate) async fn pending_carry(
     revision: &ManualCheckRevision,
 ) -> Option<String> {
     let owner = managed_owner(orch, subject_job_id, revision).await?;
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &owner)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &owner)
         .await
         .ok()?;
     carry_clause(orch, &db, &owner).await
@@ -984,7 +984,7 @@ async fn managed_owner(
                 branch,
                 owner_job_id: None,
             } => {
-                let db = cairn_core_base::routing::routing_db_for_id(&orch.db, &typed.project_id)
+                let db = crate::execution::routing::routing_db_for_id(&orch.db, &typed.project_id)
                     .await
                     .ok()?;
                 crate::orchestrator::base_advance::preparation::live_branch_owner(
@@ -1005,10 +1005,8 @@ async fn carry_clause(orch: &Orchestrator, db: &LocalDb, owner: &str) -> Option<
     let row = super::manual::load_manual_job_row(db, owner).await.ok()?;
     let branch = row.branch?;
     let base = row.integration_target;
-    let store = cairn_core_base::jj::project_store_dir(
-        &orch.config_dir,
-        std::path::Path::new(&row.repository_path),
-    );
+    let store =
+        crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&row.repository_path));
     let head = cairn_vcs::resolve_coordinate(&store, &branch).await.ok()?;
     let base_head = cairn_vcs::resolve_coordinate(&store, &base).await.ok()?;
     let behind =
@@ -1082,7 +1080,7 @@ pub(crate) async fn accepted_revision(
 /// Whether a job's own head is a branch it manages, by the same reading the
 /// driver's capture of [`ManualCheckRevision::OwnHead`] decides it with.
 async fn owns_managed_branch(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     Ok(super::manual::load_manual_job_row(&db, job_id)
@@ -1410,7 +1408,7 @@ enum Drive {
     /// Resolve the revision, submit, and record.
     Fresh(Option<ManualCheckRevision>),
     /// Re-bind to a lane an earlier runner granted.
-    Adopt(Box<cairn_core_base::storage::check_lane_adoptions::Claim>),
+    Adopt(Box<crate::storage::check_lane_adoptions::Claim>),
     /// Run a merge-queue lane at its candidate ([`merge_queue::drive`]).
     MergeQueue,
 }
@@ -1709,7 +1707,7 @@ async fn drive_adopted(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
     id: &str,
-    claim: cairn_core_base::storage::check_lane_adoptions::Claim,
+    claim: crate::storage::check_lane_adoptions::Claim,
 ) {
     let Some(row) = load_for_drive(&db, id).await else {
         return;
@@ -1736,7 +1734,7 @@ async fn drive_adopted(
             }
         }
         Err(error) => {
-            let settled = cairn_core_base::storage::check_lane_adoptions::lookup(
+            let settled = crate::storage::check_lane_adoptions::lookup(
                 &orch.db.local,
                 &claim.request_id,
                 &claim.attempt_id,
@@ -1813,7 +1811,7 @@ async fn withdraw_adopted(
 
 async fn deliver_adopted(
     orch: &Orchestrator,
-    claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
+    claim: &crate::storage::check_lane_adoptions::Claim,
     row: &CheckRequestRow,
     observation: &str,
 ) {
@@ -1838,10 +1836,7 @@ async fn deliver_adopted(
 }
 
 /// A lost lane's evidence, naming its machine and its last sign of life.
-fn lost_evidence(
-    claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
-    evidence: &str,
-) -> String {
+fn lost_evidence(claim: &crate::storage::check_lane_adoptions::Claim, evidence: &str) -> String {
     let last = if claim.updated_ms > 0 {
         claim.updated_ms
     } else {
@@ -2683,13 +2678,12 @@ async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: CheckRequestRow) {
         }
     }
     let claim = match &row.request_id {
-        Some(request_id) => cairn_core_base::storage::check_lane_adoptions::latest_for_request(
-            &orch.db.local,
-            request_id,
-        )
-        .await
-        .ok()
-        .flatten(),
+        Some(request_id) => {
+            crate::storage::check_lane_adoptions::latest_for_request(&orch.db.local, request_id)
+                .await
+                .ok()
+                .flatten()
+        }
         None => None,
     };
     match claim {
@@ -3149,7 +3143,7 @@ pub mod testing {
     }
 
     pub async fn row_fixture() -> (tempfile::TempDir, Orchestrator) {
-        let db = cairn_core_base::storage::migrated_test_db("check-request-rows.db").await;
+        let db = crate::storage::migrated_test_db("check-request-rows.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -3163,17 +3157,11 @@ pub mod testing {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let search = std::sync::Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
-                std::sync::Arc::new(db),
-                search,
-            )),
-            std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
-            ),
+            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
+            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )

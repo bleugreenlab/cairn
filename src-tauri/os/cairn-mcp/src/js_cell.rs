@@ -37,7 +37,7 @@ const BOOTSTRAP: &str = r#"
     }
     const noMutation = () => { throw new TypeError('This binding is only available in run({js}).'); };
     const namespace = Object.create(null);
-    for (const name of ['read', 'readMany', 'search', 'db', 'ask', 'write', 'run', 'waitFor']) {
+    for (const name of ['read', 'readMany', 'search', 'db', 'write', 'run', 'waitFor']) {
         const internal = '__cairn_' + name;
         const fn = globalThis[internal];
         Object.defineProperty(namespace, name, { value: fn ?? noMutation, enumerable: true });
@@ -107,13 +107,8 @@ pub(super) async fn prepare(
 const HOST_CALL_LIMIT: usize = 64;
 const HOST_IN_FLIGHT_LIMIT: usize = 8;
 const VALUE_BYTES: usize = 1024 * 1024;
-const READ_MANY_REPLY_BYTES: usize = 12 * VALUE_BYTES;
-const TOTAL_CROSSING_BYTES: usize = 16 * VALUE_BYTES;
+const TOTAL_CROSSING_BYTES: usize = 8 * VALUE_BYTES;
 const ARGUMENT_LIMIT: usize = 8;
-/// How long a cell that ends with host calls in flight waits for them to
-/// settle after it interrupts them, so an interrupted completion can still
-/// write its journal row.
-const END_DRAIN: Duration = Duration::from_secs(2);
 
 pub(super) struct Invocation {
     pub function: u32,
@@ -132,8 +127,6 @@ struct PendingCall {
     request: Invocation,
 }
 
-type Reply = (djs_embed::CallId, u32, HostReply);
-
 enum Event {
     Yield,
     Done(djs_embed::Data),
@@ -148,17 +141,21 @@ struct Driver {
 }
 
 impl Driver {
-    fn charge(&mut self, size: usize, value_limit: usize) -> Result<(), Error> {
-        if size > value_limit || size > TOTAL_CROSSING_BYTES.saturating_sub(self.crossings) {
+    fn charge(&mut self, size: usize) -> Result<(), Error> {
+        if size > VALUE_BYTES || size > TOTAL_CROSSING_BYTES.saturating_sub(self.crossings) {
             return Err(Error::Data("JavaScript host value budget exceeded".into()));
         }
         self.crossings += size;
         Ok(())
     }
 
-    fn step(&mut self, in_flight: usize, reply: Option<Reply>) -> Result<Event, Error> {
+    fn step(
+        &mut self,
+        in_flight: usize,
+        reply: Option<(djs_embed::CallId, HostReply)>,
+    ) -> Result<Event, Error> {
         use djs_embed::{Step, Value};
-        if let Some((id, function, reply)) = reply {
+        if let Some((id, reply)) = reply {
             match reply {
                 HostReply::Abort(error) => {
                     self.vm.abort();
@@ -169,18 +166,12 @@ impl Driver {
                     return Ok(Event::Done(djs_embed::Data::Undefined));
                 }
                 HostReply::Throw(reason) => {
-                    self.charge(reason.message.len(), VALUE_BYTES)?;
+                    self.charge(reason.message.len())?;
                     self.vm.resolve(id, Err(reason))?;
                 }
                 HostReply::Value(value) => {
                     let wire = value.to_wire();
-                    drop(value);
-                    let limit = if function == Binding::ReadMany as u32 {
-                        READ_MANY_REPLY_BYTES
-                    } else {
-                        VALUE_BYTES
-                    };
-                    self.charge(wire.len(), limit)?;
+                    self.charge(wire.len())?;
                     self.vm.resolve(id, Ok(Value::Wire(&wire)))?;
                 }
             }
@@ -189,7 +180,7 @@ impl Driver {
             Step::Yield => return Ok(Event::Yield),
             Step::Done => {
                 let wire = self.vm.result()?.to_wire()?;
-                self.charge(wire.len(), VALUE_BYTES)?;
+                self.charge(wire.len())?;
                 return Ok(Event::Done(djs_embed::Data::from_wire(&wire)?));
             }
             Step::HostCall(id) => (vec![id], true),
@@ -217,7 +208,7 @@ impl Driver {
             // materialize a host Data tree until the smaller crossing limit passes.
             for index in 0..call.len() {
                 let wire = self.vm.host_call(id)?.arg(index).to_wire()?;
-                self.charge(wire.len(), VALUE_BYTES)?;
+                self.charge(wire.len())?;
                 args.push(djs_embed::Data::from_wire(&wire)?);
             }
             if !sync && function == Binding::ReadMany as u32 {
@@ -272,17 +263,11 @@ async fn on_worker<T: Send + 'static>(
 
 /// Drive one instance. Host futures borrow the caller's authority and are never
 /// spawned or detached by the cell. Admitted durable effects belong to the host.
-///
-/// When the cell ends (a result, `exit()`, a throw, an abort or the deadline)
-/// with host calls still in flight, `on_end` runs once so the host can
-/// interrupt them, and they get [`END_DRAIN`] to settle before the rest are
-/// dropped.
 pub(super) async fn drive<F>(
     image: Image,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
     deadline: Instant,
     mut host: impl FnMut(Invocation) -> F,
-    on_end: impl FnOnce(),
 ) -> Result<djs_embed::Data, Error>
 where
     F: std::future::Future<Output = HostReply>,
@@ -305,56 +290,45 @@ where
     })
     .await?;
     let mut pending = FuturesUnordered::new();
-    let result: Result<djs_embed::Data, Error> = async {
-        let mut reply = None;
-        loop {
-            let count = pending.len();
-            let (next, event) = on_worker(deadline, Arc::clone(&permit), move || {
-                let event = driver.step(count, reply)?;
-                Ok((driver, event))
-            })
-            .await?;
-            driver = next;
-            match event {
-                Event::Done(result) => return Ok(result),
-                Event::Yield => {
-                    // Poll already admitted host work even if the script has VM work
-                    // left, but do not spend the rest of its budget on one reactor poll.
-                    reply = pending.next().now_or_never().flatten();
-                    tokio::task::yield_now().await;
+    let mut reply = None;
+    loop {
+        let count = pending.len();
+        let (next, event) = on_worker(deadline, Arc::clone(&permit), move || {
+            let event = driver.step(count, reply)?;
+            Ok((driver, event))
+        })
+        .await?;
+        driver = next;
+        match event {
+            Event::Done(result) => return Ok(result),
+            Event::Yield => {
+                // Poll already admitted host work even if the script has VM work
+                // left, but do not spend the rest of its budget on one reactor poll.
+                reply = pending.next().now_or_never().flatten();
+                tokio::task::yield_now().await;
+            }
+            Event::Sync(call) => {
+                // The VM cannot step past a synchronous call until that exact
+                // call is answered, even if an older async result is ready.
+                let value = tokio::time::timeout_at(deadline, host(call.request))
+                    .await
+                    .map_err(|_| Error::Deadline)?;
+                reply = Some((call.id, value));
+            }
+            Event::Invoke(calls) => {
+                for call in calls {
+                    let future = host(call.request);
+                    pending.push(async move { (call.id, future.await) });
                 }
-                Event::Sync(call) => {
-                    // The VM cannot step past a synchronous call until that exact
-                    // call is answered, even if an older async result is ready.
-                    let function = call.request.function;
-                    let value = tokio::time::timeout_at(deadline, host(call.request))
-                        .await
-                        .map_err(|_| Error::Deadline)?;
-                    reply = Some((call.id, function, value));
-                }
-                Event::Invoke(calls) => {
-                    for call in calls {
-                        let function = call.request.function;
-                        let future = host(call.request);
-                        pending.push(async move { (call.id, function, future.await) });
-                    }
-                    reply = tokio::time::timeout_at(deadline, pending.next())
-                        .await
-                        .map_err(|_| Error::Deadline)?;
-                    if reply.is_none() {
-                        return Err(Error::NeverSettles);
-                    }
+                reply = tokio::time::timeout_at(deadline, pending.next())
+                    .await
+                    .map_err(|_| Error::Deadline)?;
+                if reply.is_none() {
+                    return Err(Error::NeverSettles);
                 }
             }
         }
     }
-    .await;
-    if !pending.is_empty() {
-        on_end();
-        let _ = tokio::time::timeout(END_DRAIN, async { while pending.next().await.is_some() {} })
-            .await;
-    }
-    result
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -378,7 +352,6 @@ pub(super) enum Binding {
     Write,
     Run,
     WaitFor,
-    Ask,
 }
 
 impl Binding {
@@ -389,14 +362,11 @@ impl Binding {
         (Self::Store, "store"),
         (Self::Load, "load"),
     ];
-    /// A model call changes no repository or resource, so `ask` belongs with
-    /// the reads.
-    const READ: [(Self, &str); 5] = [
+    const READ: [(Self, &str); 4] = [
         (Self::Read, "__cairn_read"),
         (Self::ReadMany, "__cairn_readMany"),
         (Self::Search, "__cairn_search"),
         (Self::Db, "__cairn_db"),
-        (Self::Ask, "__cairn_ask"),
     ];
     const FULL: [(Self, &str); 3] = [
         (Self::Write, "__cairn_write"),
@@ -426,7 +396,6 @@ pub(super) async fn execute<F>(
     body: &str,
     profile: Profile,
     mut call: impl FnMut(Binding, Vec<djs_embed::Data>, Instant) -> F,
-    on_end: impl FnOnce(),
 ) -> cairn_common::js_call::CellEnvelope
 where
     F: std::future::Future<Output = Result<BindingResult, String>>,
@@ -450,60 +419,52 @@ where
     let result = match prepare(body, deadline, slots, functions).await {
         Err(error) => Err(error),
         Ok((image, permit)) => {
-            drive(
-                image,
-                permit,
-                deadline,
-                |request| {
-                    let binding = Binding::allowed(profile).find_map(|(binding, _)| {
-                        (binding as u32 == request.function).then_some(binding)
-                    });
-                    let mut args = Some(request.args);
-                    let external = match binding {
-                        Some(Binding::Text | Binding::Exit) | None => None,
-                        Some(binding) => {
-                            Some(call(binding, args.take().unwrap_or_default(), deadline))
+            drive(image, permit, deadline, |request| {
+                let binding = Binding::allowed(profile).find_map(|(binding, _)| {
+                    (binding as u32 == request.function).then_some(binding)
+                });
+                let mut args = Some(request.args);
+                let external = match binding {
+                    Some(Binding::Text | Binding::Exit) | None => None,
+                    Some(binding) => Some(call(binding, args.take().unwrap_or_default(), deadline)),
+                };
+                let output = &output;
+                async move {
+                    let value = match (binding, external) {
+                        (Some(Binding::Exit), _) => return HostReply::Exit,
+                        (Some(Binding::Text), _) => {
+                            let value = args
+                                .unwrap_or_default()
+                                .into_iter()
+                                .next()
+                                .unwrap_or_default();
+                            return emission_reply(
+                                output
+                                    .lock()
+                                    .unwrap_or_else(|error| error.into_inner())
+                                    .text(value),
+                            );
                         }
-                    };
-                    let output = &output;
-                    async move {
-                        let value = match (binding, external) {
-                            (Some(Binding::Exit), _) => return HostReply::Exit,
-                            (Some(Binding::Text), _) => {
-                                let value = args
-                                    .unwrap_or_default()
-                                    .into_iter()
-                                    .next()
-                                    .unwrap_or_default();
+                        (_, Some(future)) => match future.await {
+                            Ok(BindingResult::Data(data)) => Ok(data),
+                            Ok(BindingResult::Image(image)) => {
                                 return emission_reply(
                                     output
                                         .lock()
                                         .unwrap_or_else(|error| error.into_inner())
-                                        .text(value),
-                                );
+                                        .image(image),
+                                )
                             }
-                            (_, Some(future)) => match future.await {
-                                Ok(BindingResult::Data(data)) => Ok(data),
-                                Ok(BindingResult::Image(image)) => {
-                                    return emission_reply(
-                                        output
-                                            .lock()
-                                            .unwrap_or_else(|error| error.into_inner())
-                                            .image(image),
-                                    )
-                                }
-                                Err(error) => Err(error),
-                            },
-                            _ => Err("Unknown JavaScript host binding.".into()),
-                        };
-                        match value {
-                            Ok(data) => HostReply::Value(data),
-                            Err(error) => HostReply::Throw(djs_embed::Throw::error(error)),
-                        }
+                            Err(error) => Err(error),
+                        },
+                        _ => Err("Unknown JavaScript host binding.".into()),
+                    };
+                    match value {
+                        Ok(data) => HostReply::Value(data),
+                        Err(error) => HostReply::Throw(djs_embed::Throw::error(error)),
                     }
-                },
-                on_end,
-            )
+                }
+            })
             .await
         }
     };
@@ -678,14 +639,9 @@ mod tests {
         if (replaced) throw new Error('trusted text binding changed');
         function tail() {
         "#;
-        let result = execute(
-            source,
-            Profile::ReadOnly,
-            |_, _, _| async {
-                panic!("unexpected tool call");
-            },
-            || {},
-        )
+        let result = execute(source, Profile::ReadOnly, |_, _, _| async {
+            panic!("unexpected tool call");
+        })
         .await;
         assert!(!result.js_failed, "{}", result.text);
         assert_eq!(result.text, "42");
@@ -749,19 +705,13 @@ mod tests {
                 }
                 throw new Error("missing read-only refusal");
             }
-            if (globalThis.__cairn_ask !== undefined) throw new Error("unexpected host alias");
-            return [await cairn.ask("q"), "use run({js})"];
+            return "use run({js})";
             "#,
             Profile::ReadOnly,
-            |binding, _, _| async move {
-                assert_eq!(binding, Binding::Ask, "read-only mutation reached dispatch");
-                Ok(BindingResult::Data(Data::from("asked")))
-            },
-            || {},
+            |_, _, _| async { panic!("read-only mutation reached dispatch") },
         )
         .await;
-        assert!(!read.js_failed, "{}", read.text);
-        assert!(read.text.contains("asked"));
+        assert!(!read.js_failed);
         assert!(read.text.contains("run({js})"));
 
         let full = execute(
@@ -776,7 +726,6 @@ mod tests {
                     _ => panic!("unexpected binding"),
                 }
             },
-            || {},
         )
         .await;
         assert!(!full.js_failed, "{}", full.text);
@@ -790,7 +739,6 @@ mod tests {
             "text('prior'); try { text('x'.repeat(65536)); } catch {} return 'unreachable';",
             Profile::ReadOnly,
             |_, _, _| async { panic!("unexpected tool call") },
-            || {},
         )
         .await;
         assert!(result.js_failed);
@@ -850,11 +798,7 @@ mod tests {
                 panic!("expected a synchronous text call");
             };
             assert_eq!(call.request.args[0].as_f64(), Some(f64::from(i)));
-            reply = Some((
-                call.id,
-                call.request.function,
-                HostReply::Value(Data::Undefined),
-            ));
+            reply = Some((call.id, HostReply::Value(Data::Undefined)));
         }
         assert!(matches!(
             driver.step(HOST_IN_FLIGHT_LIMIT, reply).unwrap(),
@@ -881,7 +825,6 @@ mod tests {
             |_| -> std::future::Ready<HostReply> {
                 panic!("host call was admitted after exceeding the in-flight limit");
             },
-            || {},
         )
         .await;
         assert!(matches!(result, Err(Error::Usage(_))));
@@ -901,100 +844,26 @@ mod tests {
         let (release, wait) = tokio::sync::oneshot::channel();
         let mut release = Some(release);
         let mut wait = Some(wait);
-        let result = drive(
-            image,
-            permit,
-            deadline,
-            |call| {
-                assert_eq!(call.function, 3);
-                let n = call.args[0].as_f64().unwrap();
-                let (release, wait) = if n == 2.0 {
-                    (None, wait.take())
-                } else {
-                    (release.take(), None)
-                };
-                async move {
-                    if let Some(wait) = wait {
-                        wait.await.unwrap();
-                    }
-                    if let Some(release) = release {
-                        release.send(()).unwrap();
-                    }
-                    HostReply::Value(Data::Number(n))
+        let result = drive(image, permit, deadline, |call| {
+            assert_eq!(call.function, 3);
+            let n = call.args[0].as_f64().unwrap();
+            let (release, wait) = if n == 2.0 {
+                (None, wait.take())
+            } else {
+                (release.take(), None)
+            };
+            async move {
+                if let Some(wait) = wait {
+                    wait.await.unwrap();
                 }
-            },
-            || {},
-        )
+                if let Some(release) = release {
+                    release.send(()).unwrap();
+                }
+                HostReply::Value(Data::Number(n))
+            }
+        })
         .await;
         assert!(matches!(result, Ok(Data::Number(25.0))));
-    }
-
-    #[tokio::test]
-    async fn large_read_many_allowance_is_directional_and_shared() {
-        for source in [
-            "await other();",
-            "await readMany(['x'.repeat(1048577)]);",
-            "await Promise.all([readMany(['a']), readMany(['b']), readMany(['pending'])]);",
-        ] {
-            let concurrent = source.contains("Promise.all");
-            let deadline = Instant::now() + CELL_TIME;
-            let (image, permit) = prepare(
-                source,
-                deadline,
-                Arc::new(Semaphore::new(1)),
-                vec![
-                    HostFn::asynchronous(Binding::ReadMany as u32, "readMany"),
-                    HostFn::asynchronous(Binding::Read as u32, "other"),
-                ],
-            )
-            .await
-            .unwrap();
-            let barrier = Arc::new(tokio::sync::Barrier::new(3));
-            let (interrupt, interrupted) = tokio::sync::watch::channel(false);
-            let mut admitted = 0;
-            let settled = std::sync::atomic::AtomicBool::new(false);
-            let result = drive(
-                image,
-                permit,
-                deadline,
-                |call| {
-                    admitted += 1;
-                    let barrier = Arc::clone(&barrier);
-                    let mut interrupted = interrupted.clone();
-                    let settled = &settled;
-                    async move {
-                        let value = Data::String("x".repeat(9 * VALUE_BYTES));
-                        if concurrent {
-                            barrier.wait().await;
-                            if call.args[0].as_array().unwrap()[0].as_str() == Some("pending") {
-                                interrupted.changed().await.unwrap();
-                                settled.store(true, std::sync::atomic::Ordering::Relaxed);
-                            }
-                        }
-                        HostReply::Value(value)
-                    }
-                },
-                || interrupt.send(true).unwrap(),
-            )
-            .await;
-            assert!(
-                matches!(result, Err(Error::Data(ref message))
-                if message == "JavaScript host value budget exceeded"),
-                "{source}: {result:?}"
-            );
-            assert_eq!(
-                admitted,
-                if concurrent {
-                    3
-                } else {
-                    usize::from(source.contains("other"))
-                }
-            );
-            assert_eq!(
-                settled.load(std::sync::atomic::Ordering::Relaxed),
-                concurrent
-            );
-        }
     }
 
     #[tokio::test]
@@ -1008,68 +877,15 @@ mod tests {
         )
         .await
         .unwrap();
-        let result = drive(
-            image,
-            permit,
-            deadline,
-            |call| async move {
-                match call.function {
-                    1 => HostReply::Throw(djs_embed::Throw::error("denied")),
-                    2 => HostReply::Exit,
-                    _ => panic!("unexpected binding"),
-                }
-            },
-            || panic!("nothing was in flight"),
-        )
+        let result = drive(image, permit, deadline, |call| async move {
+            match call.function {
+                1 => HostReply::Throw(djs_embed::Throw::error("denied")),
+                2 => HostReply::Exit,
+                _ => panic!("unexpected binding"),
+            }
+        })
         .await;
         assert!(matches!(result, Ok(Data::Undefined)));
-    }
-
-    /// `exit()` with a host call in flight runs `on_end` once, and the call
-    /// it interrupts still settles inside the drain.
-    #[tokio::test]
-    async fn exit_interrupts_and_drains_in_flight_calls() {
-        let deadline = Instant::now() + CELL_TIME;
-        let (image, permit) = prepare(
-            "slow(); await fast(); stop();",
-            deadline,
-            Arc::new(Semaphore::new(1)),
-            vec![
-                HostFn::asynchronous(1, "slow"),
-                HostFn::asynchronous(2, "fast"),
-                HostFn::sync(3, "stop"),
-            ],
-        )
-        .await
-        .unwrap();
-        let (interrupt, interrupted) = tokio::sync::watch::channel(false);
-        let settled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let result = drive(
-            image,
-            permit,
-            deadline,
-            |call| {
-                let mut interrupted = interrupted.clone();
-                let settled = Arc::clone(&settled);
-                async move {
-                    match call.function {
-                        1 => {
-                            interrupted.wait_for(|fired| *fired).await.unwrap();
-                            settled.store(true, std::sync::atomic::Ordering::SeqCst);
-                            HostReply::Throw(djs_embed::Throw::error("interrupted"))
-                        }
-                        2 => HostReply::Value(Data::Undefined),
-                        _ => HostReply::Exit,
-                    }
-                }
-            },
-            move || {
-                interrupt.send(true).unwrap();
-            },
-        )
-        .await;
-        assert!(matches!(result, Ok(Data::Undefined)));
-        assert!(settled.load(std::sync::atomic::Ordering::SeqCst));
     }
 
     #[test]

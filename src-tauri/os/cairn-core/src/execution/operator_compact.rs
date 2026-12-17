@@ -28,7 +28,7 @@ use crate::orchestrator::lifecycle::{
     TerminalPolicy, TurnSettlement, OPERATOR_COMPACT_EXIT_REASON,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
+use crate::storage::{run_db_blocking, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::{Duration, Instant};
@@ -223,7 +223,7 @@ pub fn live_work_for_job(orch: &Orchestrator, job_id: &str) -> Result<LiveWork, 
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())?;
         LiveWork::for_job(&db, &job_id).await
@@ -305,7 +305,7 @@ pub enum CompactResult {
 pub fn compact_job(
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     consent: ColdCompact,
 ) -> Result<CompactResult, String> {
     let idle = |identity_override| {
@@ -353,7 +353,7 @@ pub fn compact_job(
     )?;
     let anchor = boundary_anchor(&db, job_id)?;
     let touched_jobs = live_jobs_bottom_up(&live.jobs);
-    let held_resume_json = cairn_core_base::storage::run_db_blocking(|| async {
+    let held_resume_json = crate::storage::run_db_blocking(|| async {
         crate::orchestrator::wakes::active_supply_hold(&db, job_id)
             .await
             .map(|hold| hold.and_then(|hold| hold.resume_json))
@@ -426,7 +426,7 @@ fn owning_db(orch: &Orchestrator, job_id: &str) -> Result<Arc<LocalDb>, String> 
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())
     })
@@ -828,7 +828,7 @@ mod tests {
     use super::*;
 
     async fn seeded(file: &str, script: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(file).await;
+        let db = crate::storage::migrated_test_db(file).await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('ws', 'W', 1, 1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -861,18 +861,15 @@ mod tests {
         ).await;
         let root = tempfile::tempdir().unwrap();
         let db = Arc::new(db);
-        let state = Arc::new(cairn_core_base::db::DbState::new(
+        let state = Arc::new(crate::db::DbState::new(
             db.clone(),
             Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(
-                    root.path().join("search.db"),
-                )
-                .unwrap(),
+                crate::storage::SearchIndex::open_or_create(root.path().join("search.db")).unwrap(),
             ),
         ));
         let orch = Orchestrator::builder(
             state,
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -967,18 +964,15 @@ mod tests {
         .await;
         let root = tempfile::tempdir().unwrap();
         let db = Arc::new(db);
-        let state = Arc::new(cairn_core_base::db::DbState::new(
+        let state = Arc::new(crate::db::DbState::new(
             db.clone(),
             Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(
-                    root.path().join("search.db"),
-                )
-                .unwrap(),
+                crate::storage::SearchIndex::open_or_create(root.path().join("search.db")).unwrap(),
             ),
         ));
         let orch = Orchestrator::builder(
             state,
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -1074,18 +1068,15 @@ mod tests {
                VALUES ('queue-card','r1','job','queue-tool','write','{\"kind\":\"authority_request\",\"queue_move_ask\":true}','pending',1);",
         ).await);
         let root = tempfile::tempdir().unwrap();
-        let state = Arc::new(cairn_core_base::db::DbState::new(
+        let state = Arc::new(crate::db::DbState::new(
             db.clone(),
             Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(
-                    root.path().join("search.db"),
-                )
-                .unwrap(),
+                crate::storage::SearchIndex::open_or_create(root.path().join("search.db")).unwrap(),
             ),
         ));
         let orch = Orchestrator::builder(
             state,
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )

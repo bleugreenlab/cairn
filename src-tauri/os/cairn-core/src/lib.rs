@@ -21,11 +21,15 @@ compile_error!(
 pub mod action_configs;
 pub mod action_runs;
 pub mod address_read;
+pub mod archival;
 pub mod artifacts;
+pub mod attachments;
 pub mod authorization;
 pub mod backup;
-pub mod browser_lifecycle;
+pub mod browser_network;
+pub mod browsers;
 pub mod buckets;
+pub mod camps;
 pub mod channels;
 pub mod companion_projection;
 pub mod config_disables;
@@ -33,8 +37,10 @@ pub mod db_browser;
 pub mod issues;
 pub mod jobs;
 pub mod judgment;
+pub mod labels;
 pub mod merge_requests;
 pub mod messages;
+pub mod navigation;
 pub mod notifications;
 pub mod object_storage;
 pub mod operator;
@@ -43,10 +49,8 @@ pub mod pages;
 pub mod posts;
 pub mod pressure;
 pub mod previews;
-pub mod project_notice;
 pub mod projects;
 pub mod publications;
-pub mod storage_settings;
 // The detached rebuild consumer and its kernel trust checks are macOS-only;
 // Unix builds keep the reader available for fixture tests, never dispatch it.
 #[cfg(any(target_os = "macos", all(test, target_os = "linux")))]
@@ -58,8 +62,7 @@ pub mod search;
 pub mod sessions;
 pub mod standing_grants;
 pub use cairn_symbols::symbols;
-#[cfg(test)]
-mod execution_output_tests;
+pub mod execution_outputs;
 pub mod tenets;
 pub mod threads;
 pub mod todos;
@@ -92,16 +95,22 @@ mod stack_headroom;
 pub mod error;
 pub use error::CairnError;
 
+pub mod account;
 pub mod agents;
+pub mod api;
 pub mod approvals_client;
 pub mod config;
 pub mod credentials;
+pub mod diff;
 pub mod docs;
 pub mod github;
+pub mod identity;
 pub mod ingress;
 // `models` and `db_records` descend into cairn-db (with the storage engine);
 // re-exported here at their original crate paths so `crate::models` and
-// `crate::db_records` consumers compile unchanged.
+// `crate::db_records` consumers compile unchanged. `storage` keeps a thin core
+// facade (src/storage/mod.rs) that globs cairn-db's storage and hosts the
+// core-only team-sync loop.
 pub use cairn_db::models;
 pub mod output_schemas;
 pub mod references;
@@ -110,6 +119,8 @@ pub mod routes;
 pub mod runtime_admission;
 pub mod skills;
 pub mod system_prompt;
+mod text_edits;
+pub(crate) mod text_template;
 pub mod transcripts;
 pub mod upstream_contributions;
 
@@ -119,18 +130,21 @@ mod backends;
 mod build_center;
 mod callback;
 mod clock;
+mod db;
 mod dev_instances;
 mod durable_content;
+mod duration;
 pub(crate) mod fleet;
 mod gateway;
 mod repeat_report;
 mod row_writes;
-pub mod startup;
 pub use cairn_db::db_records;
 mod effects;
 mod embeddings;
 mod env;
 pub mod execution;
+mod git;
+mod jj;
 mod library;
 mod markdown_frontmatter;
 mod node_scratch;
@@ -141,6 +155,8 @@ mod project_services;
 pub(crate) mod resource_notices;
 mod resource_support;
 mod resume_timing;
+mod services;
+mod storage;
 mod surface_ports;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod surface_testing;

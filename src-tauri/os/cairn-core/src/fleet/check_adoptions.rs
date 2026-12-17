@@ -2,7 +2,7 @@
 //! A terminal durable decision precedes cancellation or acknowledgement.
 use super::*;
 use crate::execution::cache::ObservationWriteError;
-use cairn_core_base::storage::{check_lane_adoptions as store, LocalDb};
+use crate::storage::{check_lane_adoptions as store, LocalDb};
 
 /// How long a retained remote check result waits before retrying a durable
 /// write the store did not commit for a transient reason. The result stays
@@ -1742,7 +1742,7 @@ pub(super) async fn preload(state: &Arc<Mutex<CheckAdoptions>>, db: &Arc<LocalDb
             let consumers = store::waiters(db, &claim.request_id, &claim.attempt_id).await?;
             loaded.push((claim, consumers));
         }
-        Ok::<_, cairn_core_base::storage::DbError>(loaded)
+        Ok::<_, crate::storage::DbError>(loaded)
     }
     .await;
     match loaded {
@@ -1843,13 +1843,12 @@ mod tests {
 
     #[tokio::test]
     async fn restart_adoptions_load_without_pruning_terminal_claims() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("fleet-preload-no-prune").await);
+        let db = Arc::new(crate::storage::migrated_test_db("fleet-preload-no-prune").await);
         let live = claim("main_cadence", "running");
         let mut old = claim("main_cadence", "cancelled");
         old.attempt_id = "old-terminal-attempt".into();
-        store::insert_grant(&db, &live, &[]).await.unwrap();
-        store::insert_grant(&db, &old, &[]).await.unwrap();
+        store::insert(&db, &live).await.unwrap();
+        store::insert(&db, &old).await.unwrap();
 
         let fleet = Fleet::default();
         let writes = db.write_transaction_count();
@@ -1875,7 +1874,7 @@ mod tests {
         Arc<LocalDb>,
         mpsc::UnboundedReceiver<ExecutorMessage>,
     ) {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("fleet-check-adoption").await);
+        let db = Arc::new(crate::storage::migrated_test_db("fleet-check-adoption").await);
         let consumers: Vec<_> = claim
             .check_names
             .iter()
@@ -2673,7 +2672,7 @@ mod tests {
     async fn direct_guard_abort_before_grant_does_not_resurrect_cancelled_consumer() {
         let source = claim("requested", "running");
         let key = identity(&source);
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("direct-check-guard").await);
+        let db = Arc::new(crate::storage::migrated_test_db("direct-check-guard").await);
         let fleet = Fleet::default();
         fleet.check_adoptions.lock().unwrap().db = Some(db.clone());
         let _remote = fleet.attach_unreported_machine_for_test(&source.executor_id);
@@ -3030,7 +3029,7 @@ mod tests {
     #[tokio::test]
     async fn fleet_loss_requires_durable_cadence_interruption_before_release_and_retries_original_evidence(
     ) {
-        use cairn_core_base::storage::RowExt;
+        use crate::storage::RowExt;
         for cause in ["omitted", "removed", "overlap"] {
             let mut source = claim("main_cadence", "running");
             source.updated_ms = 17;
@@ -3152,8 +3151,8 @@ mod tests {
     }
 
     async fn sole_manual_abandonment(result_first: bool, reject_settlement: bool, late_join: bool) {
+        use crate::storage::SearchIndex;
         use cairn_common::executor_protocol::{ProcessBatchExecution, ProcessBatchItem};
-        use cairn_core_base::storage::SearchIndex;
         use std::sync::atomic::AtomicUsize;
         let home = tempfile::tempdir().unwrap();
         let db = Arc::new(
@@ -3163,8 +3162,8 @@ mod tests {
         );
         let search = Arc::new(SearchIndex::open_or_create(home.path().join("search")).unwrap());
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -3285,7 +3284,7 @@ mod tests {
                     (request, attempt),
                     (probe_key.0.as_str(), probe_key.1.as_str())
                 );
-                cairn_core_base::storage::run_db_blocking(|| async {
+                crate::storage::run_db_blocking(|| async {
                     let claim = store::lookup(&probe_db, request, attempt)
                         .await
                         .map_err(|e| e.to_string())?

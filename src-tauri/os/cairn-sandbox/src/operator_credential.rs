@@ -1,14 +1,87 @@
+//! The operator credential boundary, enforced at the process seam.
+//!
+//! A Cairn home holds two shared secrets of the same shape and opposite
+//! audiences (see `cairn_common::auth`). `operator_auth_secret` authenticates the
+//! person at the desktop answering an authority prompt, so a process that can
+//! read it can approve its own escalation. `mcp_auth_secret` is the runner's
+//! machine credential, which speaks for no run: a run holding it could act
+//! outside the run its own credential binds it to. An agent and the desktop run
+//! as the same OS user, so file modes cannot tell them apart, and a refusal in
+//! the `read` and `write` verb handlers does nothing about a shell that opens the
+//! file itself.
+//!
+//! This module draws the boundary where shells actually run. On macOS, every
+//! agent shell Cairn spawns — run batches, terminals, REPLs, workflow runtimes —
+//! carries the rules below whatever its fence says: they are appended last to
+//! every fenced profile, so no writable or readable grant can reopen them, and a
+//! spawn the fence leaves unconfined gets them as its whole profile
+//! ([`Confinement::CredentialFloor`]). Branch code Cairn runs as its own
+//! verification carries them on any machine that holds a credential
+//! ([`Confinement::for_branch_code`]). They are not a containment decision, so
+//! nothing grants past them.
+//!
+//! The same non-relaxable macOS floor refuses every write beneath a Cairn
+//! home's `rebuilds/`: staged code/specs authorize an offline privileged act,
+//! and its journals/responses are authority evidence. Reads remain allowed.
+//! Linux and Windows have no detached rebuild consumer and no rebuild floor.
+//! Branch code on macOS carries this floor even before credentials or rebuild
+//! state exist, so it cannot preplant staged authority.
+//!
+//! Not yet covered: a dev-instance runtime, which runs the branch's code as a
+//! Cairn install that must create, read, and confine with its own credential.
+//! Until it runs under a separate boundary of its own, agent-authored
+//! dev-runtime code can read operator credentials on its machine.
+//!
+//! The rules cover every Cairn home on the machine: each `.cairn*` directory
+//! directly in the OS user's home (`~/.cairn`, `~/.cairn-dev`, every
+//! `~/.cairn-dev-<key>` dev-instance home, an executor's own home), plus any home
+//! the spawning process knows about outside that family, such as its own
+//! `CAIRN_HOME` override. Within those homes:
+//!
+//! - each credential file refuses data reads and every write, which also refuses
+//!   hard-linking it, cloning it, and renaming it away;
+//! - the home directory itself refuses unlink, so it cannot be renamed out of the
+//!   pattern that names it. Creating a new home, and everything else inside an
+//!   existing one, stays allowed.
+//!
+//! One exception, for `mcp_auth_secret` alone: a dev-instance home's
+//! (`~/.cairn-dev-<key>`) stays readable to every install but that instance's
+//! own. The agent that launched an instance drives it from outside (its frontend
+//! runtime, its desktop window, a profile of it), and that secret reaches only
+//! run-less reads of a database the same agent can already read as a file.
+//!
+//! Seatbelt evaluates a rule against the resolved real path, so a relative path,
+//! `..`, a symlinked file or directory, a case variant, the
+//! `/System/Volumes/Data` firmlink, and a `/.vol/<device>/<inode>` path all reach
+//! the same rule. A file of either name anywhere else is untouched, which is why
+//! the rules name homes rather than the file name alone: the tests that exercise
+//! the credential store create them in temp directories, and they must keep
+//! working inside an agent's own `cargo test`.
+//!
+//! Linux landlock can only allowlist, so it cannot refuse one file inside a
+//! readable tree, and Windows has no sandbox primitive here. Neither platform
+//! enforces this boundary. That is reported rather than assumed: the containment
+//! edge `OperatorCredentialRead` is measured on every executor by an attempted
+//! read through the same wrapping a spawn gets (see
+//! [`crate::containment::probe_operator_credential_read`]).
+
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
-use cairn_common::auth::{CREDENTIAL_FILES, HOME_FAMILY_PREFIX};
 use cairn_common::auth::{MCP_SECRET_FILE, OPERATOR_SECRET_FILE, SECRET_STORE_FILE};
+// The files in a Cairn home this boundary keeps from every agent process, and
+// the prefix naming every home directly in the OS user's home.
+use cairn_common::auth::{CREDENTIAL_FILES, HOME_FAMILY_PREFIX};
 
 use crate::SandboxPolicy;
 
+/// The name a branch-keyed dev-instance home begins with.
 const DEV_INSTANCE_HOME_PREFIX: &str = ".cairn-dev-";
 
-// WHY: Seatbelt regexes have no lookahead, so the dev-instance exclusion is spelled out.
+/// Seatbelt regex for a home-family member that is not a dev-instance home:
+/// every name [`HOME_FAMILY_PREFIX`] starts except those
+/// [`DEV_INSTANCE_HOME_PREFIX`] starts, spelled out because the regex has no
+/// lookahead. `base` is already regex-escaped.
 #[cfg(any(test, target_os = "macos"))]
 fn machine_secret_family_regex(base: &str) -> String {
     let file = regex_literal(MCP_SECRET_FILE);
@@ -17,6 +90,10 @@ fn machine_secret_family_regex(base: &str) -> String {
     )
 }
 
+/// What an agent is told when the operator credential boundary refuses it.
+///
+/// Says plainly that no version of this succeeds, so it does not read as a
+/// transient failure, a file permission, or a fence crossing worth asking about.
 pub const OPERATOR_CREDENTIAL_REFUSAL: &str = concat!(
     "Denied by the operator credential boundary. A Cairn home's `operator_auth_secret` ",
     "(in ~/.cairn, a dev-instance home such as ~/.cairn-dev-<branch>, or any other Cairn home) ",
@@ -29,14 +106,24 @@ pub const OPERATOR_CREDENTIAL_REFUSAL: &str = concat!(
     "gave it, and authority requests are answered by the operator in the desktop app."
 );
 
+/// Where operator credentials live on this machine, as the boundary sees them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperatorCredentialFloor {
+    /// The OS user's home, resolved. Every `.cairn*` directory directly inside
+    /// it is a Cairn home.
     os_home: Option<PathBuf>,
+    /// Cairn homes outside that family, resolved. Each gets its own rules.
     homes: Vec<PathBuf>,
+    /// Every home this process was told about, family member or not, resolved.
+    /// Checked directly for a credential, so knowing a home never depends on
+    /// being able to list the directory it sits in.
     named: Vec<PathBuf>,
 }
 
 impl OperatorCredentialFloor {
+    /// Every Cairn home this process can name: the `.cairn*` family under the
+    /// OS user's home, the real location of any family member that resolves
+    /// elsewhere, and this process's own home wherever an override put it.
     pub fn for_this_machine() -> Self {
         Self::discovered(
             cairn_common::paths::os_home_dir(),
@@ -44,6 +131,21 @@ impl OperatorCredentialFloor {
         )
     }
 
+    /// [`Self::new`], plus the real location of every family member that is a
+    /// symlink or otherwise resolves outside the family.
+    ///
+    /// Seatbelt judges a path by where it resolves, so a home at
+    /// `~/.cairn-dev-peer -> /Volumes/data/peer-home` is read through
+    /// `/Volumes/data/peer-home/operator_auth_secret`, which the family pattern
+    /// does not name. Such a home is covered by its target instead. The rules
+    /// also refuse creating a symlink at a family name, so no agent can plant
+    /// one for a home that does not exist yet.
+    ///
+    /// What this cannot see is a peer install whose `CAIRN_HOME` was set by
+    /// hand to a directory outside the family and that no `.cairn*` entry
+    /// points at. Cairn's own tooling never creates one (`dev:instance` homes
+    /// are `~/.cairn-dev-<key>`, executors keep theirs in the family), and an
+    /// install covers its own home in every spawn it makes.
     pub fn discovered(os_home: Option<PathBuf>, homes: impl IntoIterator<Item = PathBuf>) -> Self {
         let mut floor = Self::new(os_home, homes);
         for target in floor.relocated_family_homes() {
@@ -52,10 +154,14 @@ impl OperatorCredentialFloor {
         floor
     }
 
+    /// The OS user's home, resolved, when one is known.
     pub(crate) fn os_home(&self) -> Option<&Path> {
         self.os_home.as_deref()
     }
 
+    /// Every home this process can name, family member or not. An unlistable
+    /// family contributes nothing here; a caller that must not miss a member
+    /// also matches the family by name.
     pub(crate) fn every_home(&self) -> Vec<PathBuf> {
         let mut homes = self.family_members().unwrap_or_default();
         homes.extend(self.homes.iter().cloned());
@@ -63,6 +169,8 @@ impl OperatorCredentialFloor {
         homes
     }
 
+    /// The family's members, or the error that kept this process from listing
+    /// them. An unlistable home is not an empty one.
     fn family_members(&self) -> std::io::Result<Vec<PathBuf>> {
         let Some(os_home) = &self.os_home else {
             return Ok(Vec::new());
@@ -75,6 +183,8 @@ impl OperatorCredentialFloor {
     }
 
     fn relocated_family_homes(&self) -> Vec<PathBuf> {
+        // An unlistable home hides relocated members, but the family pattern
+        // still covers every lexical member, so the rules are not weakened.
         self.family_members()
             .unwrap_or_default()
             .into_iter()
@@ -85,10 +195,17 @@ impl OperatorCredentialFloor {
             .collect()
     }
 
+    /// Whether this process could list the home family, which is what makes
+    /// [`Self::holds_a_credential`] and the relocated-home rules an answer
+    /// rather than a fail-closed assumption.
     pub(crate) fn family_is_listable(&self) -> bool {
         self.family_members().is_ok()
     }
 
+    /// Every Cairn home this floor covers that exists or is named: the
+    /// family's members, their relocated targets, and every home this process
+    /// was told about. `Err` when the family cannot be listed, since a caller
+    /// asking "is this path clear of every home" must not hear yes then.
     pub fn known_homes(&self) -> std::io::Result<Vec<PathBuf>> {
         let mut homes: Vec<PathBuf> = self
             .family_members()?
@@ -103,10 +220,22 @@ impl OperatorCredentialFloor {
         Ok(homes)
     }
 
+    /// Whether any covered home holds an operator credential right now, or
+    /// this process cannot tell.
+    ///
+    /// A machine with none has nothing for the boundary to protect, which is
+    /// what lets work that must start its own sandbox run without one there
+    /// (see [`Confinement::for_branch_code`]). Every home this process was
+    /// told about is checked on its own, whether or not its name is in the
+    /// family; and a family this process cannot list counts as holding one,
+    /// because an unanswered question must not open the boundary.
     pub fn holds_a_credential(&self) -> bool {
         self.held_credentials().trips_the_floor()
     }
 
+    /// Which credential files, in which homes, make [`Self::holds_a_credential`]
+    /// true: the evidence behind that answer, so whoever has to act on it is
+    /// told which file to look at rather than only that one exists.
     pub fn held_credentials(&self) -> HeldCredentials {
         let mut held = HeldCredentials::default();
         for home in &self.named {
@@ -123,6 +252,16 @@ impl OperatorCredentialFloor {
         held
     }
 
+    /// The operator credential a denied command was refused, judged from the
+    /// paths its output names rather than from any one tool's wording.
+    ///
+    /// Every line carrying a permission-denial signature is split into the
+    /// tokens a tool could have named a path with (`cat: PATH: Operation not
+    /// permitted`, Python's `...: 'PATH'`, quoted and backticked forms); each
+    /// is resolved against `cwd` and through symlinks, so an innocently named
+    /// alias, relative or absolute, is judged by what it reaches. Only a path
+    /// that resolves to a covered credential counts: a denied file that merely
+    /// shares the name, outside every Cairn home, is an ordinary denial.
     pub fn credential_named_by_denial(&self, output: &str, cwd: Option<&Path>) -> Option<PathBuf> {
         output
             .lines()
@@ -144,6 +283,8 @@ impl OperatorCredentialFloor {
         homes.into_iter().fold(floor, Self::with_home)
     }
 
+    /// Add a Cairn home. One the `.cairn*` family already covers adds no rule,
+    /// but it is still remembered as a home this process knows about.
     pub fn with_home(mut self, home: impl AsRef<Path>) -> Self {
         let home = resolve(home.as_ref());
         if !self.named.iter().any(|known| same_path(known, &home)) {
@@ -155,6 +296,13 @@ impl OperatorCredentialFloor {
         self
     }
 
+    /// Whether `path` names a credential this boundary covers.
+    ///
+    /// The path is resolved first, best effort, so a symlink, `..`, or `/var`
+    /// alias is judged by what it reaches; on a case-insensitive platform the
+    /// comparison is too. This is the same set the kernel rules describe, which
+    /// is what lets the `read` and `write` verbs refuse exactly what a shell
+    /// would be refused.
     pub fn names_credential(&self, path: &Path) -> bool {
         [resolve(path), lexically_normalize(path)]
             .iter()
@@ -173,6 +321,7 @@ impl OperatorCredentialFloor {
             || (same_name(name, MCP_SECRET_FILE) && !self.is_another_installs_dev_home(dir))
     }
 
+    /// Whether `dir` is a dev-instance home this process does not itself run in.
     fn is_another_installs_dev_home(&self, dir: &Path) -> bool {
         self.in_home_family(dir)
             && dir
@@ -190,6 +339,8 @@ impl OperatorCredentialFloor {
         same_path(parent, os_home) && name_has_prefix(name, HOME_FAMILY_PREFIX)
     }
 
+    /// Whether a path reaches privileged rebuild state. Reads are ordinary;
+    /// writes would forge the staged act or its evidence and are non-grantable.
     pub fn names_rebuild_state(&self, path: &Path) -> bool {
         [resolve(path), lexically_normalize(path)]
             .iter()
@@ -215,15 +366,26 @@ impl OperatorCredentialFloor {
             })
     }
 
+    /// Final write-only rules for privileged rebuild state, including absent
+    /// roots and existing roots relocated through a symlink. Home unlink rules
+    /// below keep their ancestors from being renamed out of this boundary.
+    ///
+    /// A family member whose root resolves to `<os_home>/.cairn…/rebuilds`
+    /// itself adds nothing: the family regex denies every write beneath it
+    /// (unlinking the root included), [`Self::sbpl_rules`] refuses unlinking
+    /// the member, and the OS home's ancestors are refused here whatever the
+    /// family holds. Leaving such members out keeps the profile from naming
+    /// whichever ordinary `.cairn*` directories exist at the moment it is
+    /// built, so two builds on one machine agree unless a home actually moves.
     #[cfg(any(test, target_os = "macos"))]
     fn rebuild_sbpl_rules(&self) -> String {
         let mut roots = Vec::new();
-        // WHY: renaming an ancestor of a home or rebuild root would carry it out of the rule that
-        // names it.
         let mut ancestors = Vec::new();
         if let Some(os_home) = &self.os_home {
             let base = regex_literal(&os_home.to_string_lossy());
             roots.push(format!(r#"(regex #"^{base}/\.cairn[^/]*/rebuilds(/|$)")"#));
+            // Renaming the OS home or an ancestor would carry every family
+            // root out from under the regex above.
             ancestors.extend(
                 os_home
                     .ancestors()
@@ -236,6 +398,8 @@ impl OperatorCredentialFloor {
             if self.family_regex_covers_rebuild_root(&root) {
                 continue;
             }
+            // A pre-existing symlink can relocate this root outside its home.
+            // Refuse renaming any ancestor of that target out of the rule.
             ancestors.extend(
                 root.ancestors()
                     .filter(|path| path.parent().is_some())
@@ -262,8 +426,9 @@ impl OperatorCredentialFloor {
         }
     }
 
-    // WHY: Seatbelt regexes are case-sensitive, so a case variant of a family root keeps its own
-    // literal rule.
+    /// Whether `root` is exactly a path the family's rebuild regex matches:
+    /// byte for byte `<os_home>/.cairn<name>/rebuilds`. Seatbelt regexes are
+    /// case-sensitive, so a case variant is not covered and keeps its own rule.
     #[cfg(any(test, target_os = "macos"))]
     fn family_regex_covers_rebuild_root(&self, root: &Path) -> bool {
         let (Some(os_home), Some(member)) = (self.os_home.as_deref(), root.parent()) else {
@@ -278,7 +443,12 @@ impl OperatorCredentialFloor {
                 .is_some_and(|name| name.starts_with(HOME_FAMILY_PREFIX))
     }
 
-    // WHY: Seatbelt applies the last matching rule, so these rules must follow every allow.
+    /// The Seatbelt rules that enforce this boundary, or an empty string when
+    /// there is no home to protect.
+    ///
+    /// Emitted after every allow in a profile: Seatbelt applies the last
+    /// matching rule, so placing these last is what keeps a worktree, a scratch
+    /// grant, or a session-approved crossing from reopening a credential.
     #[cfg(any(test, target_os = "macos"))]
     pub(crate) fn sbpl_rules(&self) -> String {
         let mut credentials = Vec::new();
@@ -293,6 +463,7 @@ impl OperatorCredentialFloor {
                 "(regex #\"{}\")",
                 machine_secret_family_regex(&base)
             ));
+            // A dev instance's own agents are refused its machine secret too.
             credentials.extend(
                 self.named
                     .iter()
@@ -304,11 +475,13 @@ impl OperatorCredentialFloor {
                     })
                     .map(|home| literal_rule(&home.join(MCP_SECRET_FILE))),
             );
+            // Every home's sealed store, dev instances' included, like the
+            // operator credential.
             let store = regex_literal(SECRET_STORE_FILE);
             credentials.push(format!("(regex #\"^{base}/{family}[^/]*/{store}$\")"));
             home_nodes.push(format!("(regex #\"^{base}/{family}[^/]*$\")"));
-            // WHY: a symlink planted at a family name would relocate a future home past every rule
-            // above.
+            // A symlink planted at a family name would relocate a future home
+            // outside every rule above before its install ever wrote a credential.
             planted_links = format!(
                 "(deny file-write-create (require-all (regex #\"^{base}/{family}[^/]*$\") (vnode-type SYMLINK)))\n"
             );
@@ -319,6 +492,8 @@ impl OperatorCredentialFloor {
                     .iter()
                     .map(|file| literal_rule(&home.join(file))),
             );
+            // An explicit home can sit under directories this process may
+            // rename, so the home and each ancestor refuse unlink as well.
             home_nodes.extend(
                 home.ancestors()
                     .filter(|dir| dir.parent().is_some())
@@ -338,9 +513,15 @@ impl OperatorCredentialFloor {
     }
 }
 
+/// The credential files an [`OperatorCredentialFloor`] found, and whether it
+/// could look everywhere it covers. Paths only: nothing here reads a secret.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct HeldCredentials {
+    /// Each credential file present, as `(home, file name)`, homes resolved
+    /// and in the order they were checked.
     files: Vec<(PathBuf, &'static str)>,
+    /// The OS home whose `.cairn*` family could not be listed. The floor reads
+    /// that as holding a credential.
     unlistable_family: Option<PathBuf>,
 }
 
@@ -358,10 +539,14 @@ impl HeldCredentials {
         }
     }
 
+    /// Whether this puts the machine under the floor.
     pub fn trips_the_floor(&self) -> bool {
         !self.files.is_empty() || self.unlistable_family.is_some()
     }
 
+    /// What tripped the floor, as a clause naming each file with its home
+    /// (`this machine holds the machine secret mcp_auth_secret in
+    /// /Users/dev/.cairn`), or `None` when nothing did.
     pub fn describe(&self) -> Option<String> {
         let mut parts = Vec::new();
         let mut homes: Vec<&Path> = Vec::new();
@@ -405,34 +590,58 @@ fn credential_label(file: &str) -> &'static str {
     }
 }
 
+/// A macOS Seatbelt profile a spawn runs inside (see [`Confinement::macos_profile`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MacosProfile {
+    /// Whether the profile carries the operator credential floor's rules, so
+    /// Cairn cannot run this spawn without a profile on this machine.
     pub carries_credential_floor: bool,
 }
 
-#[allow(
-    clippy::large_enum_variant,
-    reason = "a spawn builds one and consumes it, so boxing the policy buys nothing"
-)]
+/// How Cairn wraps a process it spawns.
+///
+/// Every spawn seam states which of these it is, so the boundary in this module
+/// is a decision each seam makes once rather than a property of whichever
+/// branch of a policy match it happened to take.
+// A spawn builds one and consumes it, so boxing the policy would buy nothing.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum Confinement {
+    /// Cairn's own process: a runner, a dev-instance runtime, a service, or a
+    /// declared check that must be able to start its own sandbox. Nothing is
+    /// applied. A Cairn install owns an operator credential and confines its
+    /// own agents, and macOS cannot apply a sandbox inside another one.
     Unconfined,
+    /// Agent work the fence leaves unconfined: the operator credential boundary
+    /// alone, whatever the fence dial says.
     CredentialFloor,
+    /// Agent work under the fence. The boundary rides inside the profile.
     Fenced(SandboxPolicy),
 }
 
 impl Confinement {
+    /// The confinement for agent work: the fence's policy when it has one, and
+    /// the credential floor when it does not.
     pub fn for_agent(policy: Option<SandboxPolicy>) -> Self {
         policy.map_or(Self::CredentialFloor, Self::Fenced)
     }
 
+    /// The confinement for agent-authored code Cairn runs as its own
+    /// verification: the check cadences and a project-declared check.
+    ///
+    /// The command is the project's, but the tests, build scripts, and package
+    /// scripts it runs are the branch's. On macOS they carry the boundary
+    /// whenever a home is known, even without credentials or existing rebuild
+    /// state: otherwise branch code could preplant privileged rebuild inputs.
+    /// Linux/Windows have no rebuild consumer or rebuild floor; the credential
+    /// presence decision there remains unchanged.
     pub fn for_branch_code() -> Self {
         Self::for_branch_code_on(&OperatorCredentialFloor::for_this_machine())
     }
 
     pub fn for_branch_code_on(floor: &OperatorCredentialFloor) -> Self {
-        // WHY: on macOS branch code carries the floor before any credential or rebuild state
-        // exists, so it cannot preplant rebuild inputs.
+        // A branch must not preplant rebuild specs or evidence, even before
+        // any credential or rebuild directory exists on this machine.
         if floor.holds_a_credential()
             || (cfg!(target_os = "macos") && (floor.os_home.is_some() || !floor.named.is_empty()))
         {
@@ -456,6 +665,11 @@ impl Confinement {
         }
     }
 
+    /// The roots this spawn can write that the executor's storage guard must
+    /// watch: the fence's writable set, or, for a spawn no fence confines, the
+    /// host temp roots ([`crate::host_temp_roots`]). An unfenced spawn can
+    /// write anywhere its account can; host temp is the shared volume its
+    /// tools reach without being told to.
     pub fn storage_roots(&self) -> Vec<PathBuf> {
         match self {
             Self::Fenced(policy) => policy.writable_paths(),
@@ -463,14 +677,25 @@ impl Confinement {
         }
     }
 
+    /// Whether the fence confines this spawn, which is what `CAIRN_SANDBOXED`
+    /// records for tooling that must not start long-lived daemons inside it.
     pub fn is_fenced(&self) -> bool {
         matches!(self, Self::Fenced(_))
     }
 
+    /// Whether this spawn is agent work, and so carries the credential boundary.
     pub fn carries_credential_floor(&self) -> bool {
         !matches!(self, Self::Unconfined)
     }
 
+    /// The macOS Seatbelt profile [`Self::wrap_argv`] puts this spawn inside,
+    /// if it puts it inside one. Any profile is what refuses a spawn every
+    /// setuid executable; whether it carries the credential floor is what
+    /// decides whether Cairn could ever run the spawn without one.
+    ///
+    /// Both answers come from this machine's homes, just as the wrap's do: the
+    /// floor alone applies a profile only where it has rules, and a fenced
+    /// profile carries the floor's rules only where there are any.
     pub fn macos_profile(&self) -> Option<MacosProfile> {
         #[cfg(target_os = "macos")]
         {
@@ -495,6 +720,10 @@ impl Confinement {
         }
     }
 
+    /// Rewrite `(program, args)` to apply this confinement.
+    /// The Seatbelt profile this confinement wraps a spawn in, or `None` when
+    /// it applies none. Read back from [`Self::wrap_argv`], so it is the
+    /// profile a spawn actually gets rather than a second derivation of it.
     pub fn seatbelt_profile(&self) -> Option<String> {
         let (program, mut args) = self.wrap_argv("/usr/bin/true", &[]);
         if program != "/usr/bin/sandbox-exec" || args.first().map(String::as_str) != Some("-p") {
@@ -511,6 +740,8 @@ impl Confinement {
         }
     }
 
+    /// Install the in-process half of this confinement (Linux landlock). An
+    /// `Err` refuses the spawn with its reason ([`crate::install_pre_exec`]).
     pub fn install_pre_exec(&self, command: &mut std::process::Command) -> std::io::Result<()> {
         match self {
             Self::Fenced(policy) => crate::install_pre_exec(command, policy),
@@ -519,6 +750,11 @@ impl Confinement {
     }
 }
 
+/// Rewrite argv to run under the operator credential boundary alone.
+///
+/// Unchanged where the platform cannot enforce the boundary, and where there is
+/// no home to protect: a profile with nothing in it would only cost the spawn
+/// its ability to start a sandbox of its own.
 fn credential_floor_wrap_argv(program: &str, args: &[String]) -> (String, Vec<String>) {
     #[cfg(target_os = "macos")]
     {
@@ -534,6 +770,13 @@ fn credential_floor_wrap_argv(program: &str, args: &[String]) -> (String, Vec<St
     (program.to_string(), args.to_vec())
 }
 
+/// The operator credential a kernel denial refused, if it refused one.
+///
+/// `logged` is whatever the platform recovered (the macOS unified log's path,
+/// when it found one); the command's own output is classified as well, so a
+/// missed log lookup, a read made by a child process, or a symlinked spelling
+/// is still named as this boundary rather than surfacing as a generic
+/// permission error or an approvable crossing.
 pub fn credential_denial(
     output: &str,
     cwd: Option<&Path>,
@@ -561,6 +804,12 @@ fn credential_denial_on(
     floor.credential_named_by_denial(output, cwd)
 }
 
+/// A denial on a spawn that carries only the boundary, which can only be the
+/// boundary refusing it.
+///
+/// Recognized from the attempted path the output names. The floor-only profile
+/// carries no [`crate::ViolationTag`], so the violation log has nothing to
+/// select this spawn's denials by.
 pub fn detect_credential_floor_denial(output: &str, cwd: Option<&Path>) -> Option<PathBuf> {
     if !crate::has_denial_signature(output) {
         return None;
@@ -568,6 +817,7 @@ pub fn detect_credential_floor_denial(output: &str, cwd: Option<&Path>) -> Optio
     credential_denial(output, cwd, None)
 }
 
+/// The substrings of one output line a tool could have named a path with.
 pub(crate) fn path_tokens(line: &str) -> Vec<&str> {
     let mut tokens = Vec::new();
     for quote in ['\'', '"', '`'] {
@@ -577,6 +827,14 @@ pub(crate) fn path_tokens(line: &str) -> Vec<&str> {
             tokens.push(inside);
         }
     }
+    // `TOOL: PATH: ERROR` and `PATH: ERROR` are the unquoted shapes. The
+    // trailing segment is the error's prose and the leading one of three or
+    // more is the tool's name, so neither is a path position; a bare word
+    // there (`cat`, `Error`) must not be resolved, or an unrelated symlink of
+    // that name in the working directory would be mistaken for what the tool
+    // was refused. A middle segment without spaces is a path even with no
+    // slash (`cat: notes.txt: ...` names a relative alias); inside a segment
+    // with spaces (`open PATH`), only a word with a slash is one.
     let segments: Vec<&str> = line.split(": ").collect();
     let Some(last) = segments.len().checked_sub(1) else {
         return tokens;
@@ -603,6 +861,7 @@ fn literal_rule(path: &Path) -> String {
     )
 }
 
+/// Escape a string so an SBPL `#"..."` regex matches it literally.
 #[cfg(any(test, target_os = "macos"))]
 fn regex_literal(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
@@ -659,6 +918,7 @@ fn same_path(left: &Path, right: &Path) -> bool {
     }
 }
 
+/// Resolve `..` and `.` without touching the filesystem.
 fn lexically_normalize(path: &Path) -> PathBuf {
     let mut out = PathBuf::new();
     for component in path.components() {
@@ -673,6 +933,11 @@ fn lexically_normalize(path: &Path) -> PathBuf {
     out
 }
 
+/// Canonicalize as much of `path` as exists and keep the rest verbatim.
+///
+/// A home that does not exist yet still has to produce the path the kernel will
+/// report once it does, which on macOS means resolving `/var` to `/private/var`
+/// through whichever ancestor already exists.
 fn resolve(path: &Path) -> PathBuf {
     if let Ok(resolved) = path.canonicalize() {
         return resolved;
@@ -760,6 +1025,8 @@ mod tests {
         for name in ["settings.yaml", "operator_auth_secret.bak"] {
             assert!(!floor.names_credential(&home.join(name)), "{name}");
         }
+        // A file of the same name outside any Cairn home is a fixture, not a
+        // credential: the credential store's own tests create one in a temp dir.
         for elsewhere in [
             os_home
                 .path()
@@ -817,6 +1084,9 @@ mod tests {
         }
     }
 
+    /// The agent that launched a dev instance drives it from outside, so that
+    /// instance's machine secret stays readable to it. The instance's own agents
+    /// are still refused it, and nobody reads its operator credential.
     #[test]
     fn only_a_dev_instance_s_own_agents_are_refused_its_machine_secret() {
         let os_home = tempfile::tempdir().unwrap();
@@ -831,6 +1101,9 @@ mod tests {
         assert!(own.sbpl_rules().contains(&format!("{}\"", MCP_SECRET_FILE)));
     }
 
+    /// The Seatbelt regex has no lookahead, so the family it refuses is spelled
+    /// out. This pins that it is the family minus dev-instance homes, using the
+    /// same syntax in a regex engine that can run here.
     #[test]
     fn the_machine_secret_regex_is_the_family_minus_dev_instance_homes() {
         let pattern = regex::Regex::new(&machine_secret_family_regex("/Users/x")).unwrap();
@@ -887,6 +1160,9 @@ mod tests {
         );
     }
 
+    /// Probes and dev instances create and remove ordinary `.cairn*` homes
+    /// while profiles are being built; the profile must not depend on them,
+    /// or a check lane's measured outer profile drifts from the one it gets.
     #[test]
     fn an_ordinary_family_member_adds_nothing_to_the_rules() {
         let os_home = tempfile::tempdir().unwrap();
@@ -909,6 +1185,8 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn a_family_home_that_lives_elsewhere_is_covered_at_its_real_location() {
+        // `~/.cairn-dev-peer -> /Volumes/data/peer-home`: a read of the target
+        // never spells the family name, so the target itself must be covered.
         let os_home = tempfile::tempdir().unwrap();
         let elsewhere = tempfile::tempdir().unwrap();
         let peer_home = elsewhere.path().join("peer-home");
@@ -967,6 +1245,7 @@ mod tests {
         let named = |output: &str, cwd: Option<&Path>| {
             floor.credential_named_by_denial(output, cwd).is_some()
         };
+        // Conventional tool stderr, with no kernel-log evidence at all.
         assert!(named(
             &format!("cat: {}: Operation not permitted", secret.display()),
             None
@@ -978,6 +1257,7 @@ mod tests {
             ),
             None
         ));
+        // A child process's read, buried in a build's output.
         assert!(named(
             &format!(
                 "running build script\nError: open {}: operation not permitted\nexit 1",
@@ -986,7 +1266,10 @@ mod tests {
             None
         ));
 
+        // Not the boundary: an ordinary denial, or the name with no denial.
         assert!(!named("cat: /etc/master.passwd: Permission denied", None));
+        // A denied file that merely shares the name, outside every Cairn
+        // home, is an ordinary denial: it stays an approvable crossing.
         let fixture = os_home.path().join("fixture").join(OPERATOR_SECRET_FILE);
         std::fs::create_dir_all(fixture.parent().unwrap()).unwrap();
         std::fs::write(&fixture, b"fixture").unwrap();
@@ -997,6 +1280,9 @@ mod tests {
         assert!(!named(&format!("read {} ok", secret.display()), None));
     }
 
+    /// A relative alias in ordinary `cat` stderr, with no kernel-log path: the
+    /// fenced executor path's exact call, given a command-scoped denial, must
+    /// still name the boundary rather than hand the runner a crossing.
     #[cfg(unix)]
     #[test]
     fn a_relative_alias_with_no_log_evidence_is_the_boundary() {
@@ -1030,6 +1316,9 @@ mod tests {
         )
         .is_none());
 
+        // The tool's name and the error's prose are not path positions: an
+        // unrelated symlink named `cat` (or `Operation`) beside an ordinary
+        // denied file must not turn that denial into the boundary's refusal.
         for decoy in ["cat", "Permission", "Error"] {
             std::os::unix::fs::symlink(home.join(OPERATOR_SECRET_FILE), work.join(decoy)).unwrap();
         }
@@ -1049,9 +1338,13 @@ mod tests {
                 "{ordinary}"
             );
         }
+        // The alias itself is still found among the decoys.
         assert!(credential_denial_on(&floor, output, Some(&work), None).is_some());
     }
 
+    /// A home this process can search but not list: knowing a home must not
+    /// depend on enumerating the directory it sits in, and an unanswered
+    /// question must not open the boundary.
     #[cfg(unix)]
     #[test]
     fn a_searchable_but_unlistable_home_still_holds_a_credential() {
@@ -1075,6 +1368,8 @@ mod tests {
             Confinement::CredentialFloor
         ));
         if !listable {
+            // Root can list anything; elsewhere the listing failure itself
+            // must fail closed even with no home named.
             assert!(unknown_holds, "an unlistable home fails closed");
         }
     }

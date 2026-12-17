@@ -6,7 +6,7 @@ use cairn_uri::{parse_uri, ResourceKind};
 use super::*;
 use crate::models::SearchFilters;
 use crate::search::resource::Names;
-use cairn_core_base::storage::SearchIndex;
+use crate::storage::SearchIndex;
 
 fn skill(root: &Path, id: &str, body: &str) {
     let dir = root.join("skills").join(id);
@@ -147,7 +147,7 @@ async fn each_search_sees_one_scopes_definitions() {
             }])
         }
     }
-    let db = cairn_core_base::storage::migrated_test_db("search-library-scopes.db").await;
+    let db = crate::storage::migrated_test_db("search-library-scopes.db").await;
     db.execute_script(
         "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1);
          INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)

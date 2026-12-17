@@ -30,7 +30,7 @@
 //! every process sweep.
 
 mod budget;
-pub(crate) mod census;
+mod census;
 mod release;
 
 use std::collections::VecDeque;
@@ -49,8 +49,8 @@ use crate::orchestrator::lifecycle::{
     retire_unowned_idle, run_sessions, NotRetired, RetireGrounds,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::pipe_floor::{self as store, PipeFloorEngagementOpen, Reclamation};
-use cairn_core_base::storage::run_db_blocking;
+use crate::storage::pipe_floor::{self as store, PipeFloorEngagementOpen, Reclamation};
+use crate::storage::run_db_blocking;
 
 /// How long the census may take before it reports itself partial.
 const CENSUS_DEADLINE: Duration = Duration::from_secs(3);
@@ -453,7 +453,7 @@ fn runner_build_id() -> String {
 fn store_write<F, Fut>(what: &str, write: F)
 where
     F: FnOnce() -> Fut + Send,
-    Fut: std::future::Future<Output = cairn_core_base::storage::DbResult<()>>,
+    Fut: std::future::Future<Output = crate::storage::DbResult<()>>,
 {
     if let Err(error) =
         run_db_blocking(move || async move { write().await.map_err(|error| error.to_string()) })
@@ -576,7 +576,7 @@ fn take_census(orch: &Orchestrator) -> Result<(Attribution, AdmissionCounts), St
 }
 
 /// The descriptor census attributed to `registered`.
-pub(crate) fn attribute_now(
+fn attribute_now(
     orch: &Orchestrator,
     registered: &[crate::agent_process::process::RegisteredProcess],
 ) -> Attribution {

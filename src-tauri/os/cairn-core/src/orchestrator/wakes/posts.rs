@@ -4,10 +4,15 @@
 //! `posts` or `post_comments` row is written, and minting is all this module
 //! does on the write path. Who a row reaches is the log worker's decision, by
 //! the rules every source shares: the registry names the fields that address
-//! recipients (`post_created.mentions`, `post_commented.postAuthor` and
-//! `.mentions`), a Posts watch is an ordinary `{fact: post_created}`
+//! recipients (`post_created.camp` and `.mentions`, `post_commented.postAuthor`,
+//! `.camp` and `.mentions`), a Posts watch is an ordinary `{fact: post_created}`
 //! consumer, and jurisdiction, the actor's own home, one wake per recipient
 //! per row, and coalescing are the index lane's.
+//!
+//! A camp post stores its camp's canonical URI as `camp`, and a comment on one
+//! stores its post's camp the same way, so the lane reaches the camp's
+//! members (woken for a camp, told passively for base camp) just as it does
+//! a camp notice.
 //!
 //! **A row stores addresses, never recipients.** An author is stored as the
 //! home URI its principal names and a mention as the canonical URI the text
@@ -20,10 +25,10 @@
 //! so does a route reading `post_created.text`, which the lane hydrates from
 //! the same renderer.
 //!
-//! **`addressed` says whether the post named anyone.** It is true when its
-//! `mentions` include a home (a node, task or thread URI, or a qualified
-//! `project/thread`). A project's `/all` address is a citation in a post: a
-//! post never reaches the whole project. An issue URI does not count:
+//! **`addressed` says whether the post named anyone.** It is true when the
+//! post goes to a camp, or its `mentions` include a home (a node, task or
+//! thread URI, or a qualified `project/thread`) or a camp, whose members the
+//! lane reaches as it does a camp post. An issue URI does not count:
 //! the issue's watchers get their own wake, but such a post named no thread.
 //! Post, diff, chat and file URIs are citations. The test reads the URI's
 //! shape and resolves no job, so delivery still resolves late.
@@ -42,7 +47,7 @@ use crate::resource_support::posts::render_post;
 use crate::resource_support::posts::PostContext;
 use crate::resource_support::posts::PostForm;
 use crate::routes::{Mint, RouteFact};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// The fact source a new post is minted on.
 pub const POST_CREATED: &str = "post_created";
@@ -106,11 +111,8 @@ async fn mint_post_fact(
                 source: fact.source.to_string(),
                 identity: fact.record_ref.clone(),
                 fields: fact.fields,
-                origin: cairn_core_base::issues::authorship::IssueAuthorship::new(
-                    fact.author,
-                    fact.appearance,
-                )
-                .ok(),
+                origin: crate::issues::crud::IssueAuthorship::new(fact.author, fact.appearance)
+                    .ok(),
                 summary: Some(fact.summary),
                 route_provenance: None,
             },
@@ -147,12 +149,18 @@ pub async fn mint_post_created(
         text.push_str(title);
     }
     let mentions = crate::routes::structural_mentions(db, &text).await;
-    let names_a_home = mentions.iter().any(|mention| {
-        cairn_uri::parse_uri(mention).is_some_and(|resource| super::names_home(&resource))
+    let names_an_audience = mentions.iter().any(|mention| {
+        cairn_uri::parse_uri(mention).is_some_and(|resource| {
+            super::names_home(&resource) || matches!(resource, CairnResource::ProjectCamp { .. })
+        })
     });
+    let camp = crate::posts::post_camp_uri(orch, post).await;
     let mut fields = BTreeMap::from([
         ("postUri".to_string(), Value::String(uri.clone())),
-        ("addressed".to_string(), Value::Bool(names_a_home)),
+        (
+            "addressed".to_string(),
+            Value::Bool(camp.is_some() || names_an_audience),
+        ),
         (
             "scope".to_string(),
             Value::String(match (&post.project_id, &key) {
@@ -226,6 +234,9 @@ pub async fn mint_post_created(
     if let Some(title) = &post.title {
         fields.insert("title".into(), Value::String(title.clone()));
     }
+    if let Some(camp) = camp {
+        fields.insert("camp".into(), Value::String(camp));
+    }
     mint_post_fact(
         orch,
         PostFact {
@@ -276,6 +287,9 @@ pub async fn mint_post_commented(
     if let Some(author) = principal_home(&post.author) {
         fields.insert("postAuthor".into(), Value::String(author));
     }
+    if let Some(camp) = crate::posts::post_camp_uri(orch, post).await {
+        fields.insert("camp".into(), Value::String(camp));
+    }
     mint_post_fact(
         orch,
         PostFact {
@@ -319,7 +333,8 @@ pub(crate) async fn render_post_wake(db: &LocalDb, record_ref: &str) -> Option<S
         _ => return None,
     };
     let post = db.get_post(post_id).await.ok()??;
-    let context = PostContext::resolve(db, std::slice::from_ref(&post)).await;
+    // The wake form names no scope, so no camp needs resolving.
+    let context = PostContext::resolve(db, None, std::slice::from_ref(&post)).await;
     match comment_id {
         None => Some(render_post(&post, &context, PostForm::Wake)),
         Some(comment_id) => {

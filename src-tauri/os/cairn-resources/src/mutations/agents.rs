@@ -1,3 +1,11 @@
+//! Agent resource mutations (create / patch / delete via `write`).
+//!
+//! File-backed via `config::agents`. Structured payloads mirror the agent
+//! markdown frontmatter (name, description, prompt, tools, tier, ...). Every
+//! write is validated by rendering the agent markdown and re-parsing it through
+//! `parse_agent_markdown` — the exact loader path — so malformed agents are
+//! rejected rather than written.
+
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use std::path::PathBuf;
 
@@ -52,6 +60,7 @@ fn parse_enum<T: serde::de::DeserializeOwned>(
     }
 }
 
+/// Apply present payload fields onto an agent. Used by both create and patch.
 pub(super) fn apply_fields(
     agent: &mut FileAgent,
     payload: &serde_json::Value,
@@ -90,6 +99,7 @@ pub(super) fn apply_fields(
     Ok(())
 }
 
+/// Render the agent to markdown and re-parse it to validate loader parity.
 fn validate_roundtrip(agent: &FileAgent) -> Result<(), String> {
     let markdown = agent_to_markdown(AgentExportData {
         id: &agent.id,
@@ -115,6 +125,8 @@ fn agent_file_exists(roots: &LibraryRoots, id: &str, layer: &Origin) -> bool {
         .is_some_and(|dir| dir.join(format!("{id}.md")).exists())
 }
 
+/// The agent a write addresses: the project's own, in force or not, for an
+/// explicit project, else whatever the name resolves to.
 fn addressed_agent(
     roots: &LibraryRoots,
     agent_id: &str,

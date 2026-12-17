@@ -1,3 +1,5 @@
+//! Moved from cairn-core `orchestrator/usage_refresh.rs` (`tests`).
+
 use cairn_core::internal::orchestrator::usage_refresh::testing::*;
 use cairn_core::internal::orchestrator::usage_refresh::*;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -18,6 +20,8 @@ async fn page(orch: &Orchestrator, uri: &str) -> String {
     cairn_resources::testing::read_cairn_resource(orch, &request, uri).await
 }
 
+/// A refresh persists what it measured, so the account page and the usage
+/// page agree with each other, and with a restarted orchestrator.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refresh_persists_health_every_surface_reads() {
     let root = tempfile::tempdir().unwrap().keep();
@@ -34,6 +38,11 @@ async fn a_refresh_persists_health_every_surface_reads() {
     assert_eq!(health_windows(&orch, &id).len(), 1);
 }
 
+/// A terms hold survives an automatic measurement, because the usage
+/// endpoint can answer for an account whose completions are refused. An
+/// explicit refresh lifts it so the next launch re-probes the account; a
+/// credits hold waits for Mark available. Either way the accounts page
+/// says what stands in the way and what to do.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_explicit_refresh_admits_a_terms_reprobe_and_nothing_else() {
     use cairn_core::credentials::AccountHoldKind;

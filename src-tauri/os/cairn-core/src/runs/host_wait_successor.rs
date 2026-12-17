@@ -22,8 +22,8 @@ use crate::agent_process::process::{GoalPauseOwner, ProcessTurnOwner};
 use crate::execution::jobs::GoalReactivation;
 use crate::models::{TurnEndReason, TurnStartReason, TurnState};
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_common::ids;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Which host wait an answer resolves.
@@ -168,7 +168,7 @@ pub struct SuccessorTurnUpdate {
 
 pub(crate) async fn emit_successor_turn_events(
     db: &LocalDb,
-    emitter: &dyn cairn_core_base::services::EventEmitter,
+    emitter: &dyn crate::services::EventEmitter,
     update: &SuccessorTurnUpdate,
 ) {
     if update.inserted {
@@ -355,7 +355,7 @@ pub(crate) async fn start_inline_host_wait_successor(
         )?;
         if result.0.is_some() && result.1.is_err() {
             // The lock is released before projection may notify or launch work.
-            let job_id = cairn_core_base::storage::run_db_blocking(|| async {
+            let job_id = crate::storage::run_db_blocking(|| async {
                 blocking_db
                     .query_opt(
                         "SELECT job_id FROM runs WHERE id = ?1",
@@ -392,7 +392,7 @@ fn start_inline_host_wait_successor_locked(
     owner: Option<&ProcessTurnOwner>,
     kind: HostWaitKind,
 ) -> Result<(Option<SuccessorTurnUpdate>, Result<(), String>), String> {
-    let job_id = cairn_core_base::storage::run_db_blocking(|| async {
+    let job_id = crate::storage::run_db_blocking(|| async {
         db.query_opt(
             "SELECT job_id FROM runs WHERE id = ?1",
             params![run_id],
@@ -437,7 +437,7 @@ fn start_inline_host_wait_successor_locked(
             )),
         ));
     }
-    let update = match cairn_core_base::storage::run_db_blocking(|| async {
+    let update = match crate::storage::run_db_blocking(|| async {
         start_host_wait_successor(db, run_id, predecessor_turn_id, kind)
             .await
             .map_err(|error| error.to_string())
@@ -462,7 +462,7 @@ fn start_inline_host_wait_successor_locked(
         return Ok((Some(update), Ok(())));
     }
     if update.started {
-        cairn_core_base::storage::run_db_blocking(|| async {
+        crate::storage::run_db_blocking(|| async {
             let (end_reason, turn_id, run_id) = (
                 kind.end_reason().to_string(),
                 update.turn_id.clone(),
@@ -509,7 +509,7 @@ fn start_inline_host_wait_successor_locked(
 /// Whether `turn_id` is a host-wait successor that has not started: the turn a
 /// slow-path resume continues its job in.
 fn is_pending_host_wait_successor(db: &LocalDb, turn_id: &str) -> Result<bool, String> {
-    let start_reason = cairn_core_base::storage::run_db_blocking(|| async {
+    let start_reason = crate::storage::run_db_blocking(|| async {
         db.query_opt(
             "SELECT start_reason FROM turns WHERE id = ?1 AND state = 'pending'",
             params![turn_id],
@@ -537,7 +537,7 @@ fn cancel_inline_pending_successor(
     if orch.claimed_launch_run(job_id).is_some() {
         return Ok(None);
     }
-    cairn_core_base::storage::run_db_blocking(|| async {
+    crate::storage::run_db_blocking(|| async {
         let turn_id = db.query_opt(
             "SELECT id FROM turns WHERE predecessor_id = ?1 AND start_reason = ?2 AND state = 'pending' \
              AND NOT EXISTS (SELECT 1 FROM runs WHERE job_id = ?3 AND status = 'starting')",
@@ -832,7 +832,7 @@ fn settle_undriven_successor_locked(
     if orch.claimed_launch_run(job_id).is_some() {
         return Ok(false);
     }
-    cairn_core_base::storage::run_db_blocking(|| async {
+    crate::storage::run_db_blocking(|| async {
         let Some((TurnState::Pending, _)) = load_successor_turn(owning_db, turn_id)
             .await
             .map_err(|error| error.to_string())?

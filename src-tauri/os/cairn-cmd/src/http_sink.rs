@@ -1,3 +1,5 @@
+//! The stdio server's route to the host: each tool call is POSTed to the
+//! runner's `/api/mcp` callback with the machine's MCP secret.
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,6 +11,8 @@ use cairn_mcp_server::{CairnMcpServer, CallbackOutcome, CallbackSink, Caller};
 
 use cairn_common::callback_contract::{socket_timeout, stated_answer_bound_ms};
 
+/// The server one `cairn-cmd` process speaks through: a fixed run identity
+/// from its environment, with every call forwarded over the HTTP callback.
 pub(crate) fn fixed_server(
     callback_url: String,
     cwd: String,
@@ -28,6 +32,9 @@ pub(crate) fn fixed_server(
     )
 }
 
+/// The server one `cairn-cmd` process speaks through when it was named a
+/// lineage callback socket: every call goes to that socket's `/api/mcp` with no
+/// credential, since the server identifies this process by its lineage.
 #[cfg(unix)]
 pub(crate) fn fixed_server_on_socket(
     socket: std::path::PathBuf,
@@ -47,9 +54,13 @@ pub(crate) fn fixed_server_on_socket(
     )
 }
 
+/// The request URL on a callback socket. The authority is never resolved; the
+/// socket alone decides where the request goes.
 #[cfg(unix)]
 const SOCKET_CALLBACK_URL: &str = "http://localhost/api/mcp";
 
+/// The lineage callback socket this process was named, if any. On Windows
+/// there is none.
 pub(crate) fn callback_socket() -> Option<std::path::PathBuf> {
     #[cfg(unix)]
     {
@@ -65,9 +76,14 @@ pub(crate) fn callback_socket() -> Option<std::path::PathBuf> {
 
 struct HttpCallbackSink {
     callback_url: String,
+    /// Where calls go, as diagnostics name it: the URL, or the socket's path.
     label: String,
+    /// The lineage callback socket every request is sent over, instead of
+    /// resolving `callback_url`'s host.
     socket: Option<std::path::PathBuf>,
+    /// Shared secret (base64-encoded string from env var, sent directly as bearer token)
     mcp_secret: Option<String>,
+    /// Replaces the contract socket bound in tests that need a short one.
     #[cfg(test)]
     timeout_override: Option<Duration>,
 }
@@ -90,7 +106,9 @@ fn failed(result: String, kind: CallbackFailureKind, elapsed: Duration) -> Callb
     }
 }
 
-// WHY: reqwest's Display is the same "error sending request" for every class, so the class comes from the source chain.
+/// The class of a send failure, judged from the error and its whole source
+/// chain. reqwest's own `Display` for every one of these is the same
+/// "error sending request for url (...)", so the class must come from here.
 fn send_failure_kind(error: &reqwest::Error) -> CallbackFailureKind {
     if error.is_connect() {
         return CallbackFailureKind::Connect;
@@ -124,6 +142,8 @@ fn send_failure_kind(error: &reqwest::Error) -> CallbackFailureKind {
     CallbackFailureKind::Request
 }
 
+/// The whole source chain of an error, innermost last, each distinct message
+/// once (hyper and reqwest often repeat their child's text).
 fn source_chain(error: &reqwest::Error) -> String {
     let mut parts: Vec<String> = Vec::new();
     let mut source = std::error::Error::source(error);
@@ -141,6 +161,8 @@ fn source_chain(error: &reqwest::Error) -> String {
     }
 }
 
+/// A send failure as text an agent and a log can both classify:
+/// `Error calling Tauri: <class>: <cause chain> [after <elapsed>; <reqwest>]`.
 fn send_failure(error: &reqwest::Error, elapsed: Duration) -> (CallbackFailureKind, String) {
     let kind = send_failure_kind(error);
     let text = format!(
@@ -181,6 +203,8 @@ impl CallbackSink for HttpCallbackSink {
                     );
                 }
             };
+            // State the bound this socket was sized from, so the host answers
+            // inside it (the socket itself adds the relay and hop margins).
             let mut request = request.clone();
             request.answer_bound_ms = stated_answer_bound_ms(&request);
             let request = &request;
@@ -196,8 +220,11 @@ impl CallbackSink for HttpCallbackSink {
                     let status = resp.status();
                     let http_ok = status.is_success();
                     match resp.text().await {
-                        // WHY: a proxy's or the body limit's answer (413) is no CallbackResponse; a 401 the runner
-                        // writes is one, and its sentence is the only account of why.
+                        // A non-2xx callback is reported by its status and request
+                        // size, since a proxy's or the body limit's answer (HTTP 413)
+                        // is no `CallbackResponse`. A refusal the runner itself
+                        // writes (a 401 naming what a credential may do) is one, and
+                        // its sentence is the only account of why, so it is kept.
                         Ok(text) if !http_ok => {
                             tracing::error!(
                                 "MCP callback returned HTTP {} for tool {}: {}",
@@ -290,11 +317,14 @@ mod tests {
         }
     }
 
+    /// A process named a callback socket reaches it, and presents nothing: the
+    /// request on the wire carries no `Authorization` header, even with a
+    /// credential in this process's environment.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_socket_call_carries_no_credential_and_is_answered() {
         use tokio::io::AsyncWriteExt;
-        // WHY: macOS caps a socket path at 104 bytes.
+        // Short, since macOS caps a socket path at 104 bytes.
         let dir = std::path::PathBuf::from(format!("/tmp/cs-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
@@ -349,6 +379,7 @@ mod tests {
         }
     }
 
+    /// A port nothing listens on: bind, read the port, and close.
     async fn refused_url() -> String {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -356,6 +387,8 @@ mod tests {
         format!("http://{addr}/api/mcp")
     }
 
+    /// A server that accepts one connection, reads a little of the request,
+    /// and then does whatever `respond` does with the socket.
     async fn serving<F>(respond: F) -> String
     where
         F: FnOnce(
@@ -383,6 +416,8 @@ mod tests {
         outcome.failure.expect("a failure").kind
     }
 
+    /// A refusal answered at 200 is still a refusal: its class rides on the
+    /// outcome beside the sentence, and an answer with none carries none.
     #[tokio::test]
     async fn a_refusal_answered_at_200_carries_its_class() {
         use tokio::io::AsyncWriteExt;
@@ -499,6 +534,8 @@ mod tests {
         .await;
         let renderings = [&refused, &dropped, &silent].map(|o| o.result.clone());
         for (text, class) in renderings.iter().zip(["connect", "reset", "timeout"]) {
+            // The operator-stop override may replace a connect failure's text
+            // on a machine with a stop marker; the class still holds.
             if class == "connect" && !text.starts_with("Error calling Tauri:") {
                 continue;
             }
@@ -546,7 +583,8 @@ mod tests {
         let url = serving(|mut stream| {
             Box::pin(async move {
                 use tokio::io::AsyncWriteExt;
-                // WHY: closing with request bytes unread resets the connection before the answer arrives.
+                // Closing with request bytes still unread resets the
+                // connection, which the client may see before the answer.
                 let mut seen = Vec::new();
                 let mut buf = [0u8; 4096];
                 while !seen.ends_with(b"}") {

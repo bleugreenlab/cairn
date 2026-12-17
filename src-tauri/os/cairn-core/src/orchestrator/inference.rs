@@ -26,7 +26,7 @@ use cairn_inference::{
 use serde::Serialize;
 
 use super::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 const MODELS: &str = "inference_models";
 const PROFILES: &str = "inference_profiles";
@@ -210,11 +210,11 @@ pub(crate) async fn save_rows(
 /// Persist validated inventory changes in the caller's private transaction,
 /// so domain authority can advance atomically with the records it authorizes.
 pub(crate) async fn save_rows_in(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     changes: Vec<RowChange>,
     at: i64,
     generation: Option<&str>,
-) -> cairn_core_base::storage::DbResult<()> {
+) -> crate::storage::DbResult<()> {
     for change in changes {
         if change.table == PROFILES {
             if change.body.is_some() {
@@ -231,7 +231,7 @@ pub(crate) async fn save_rows_in(
                 let owner = rows.next().await?.map(|row| row.text(0)).transpose()?;
                 drop(rows);
                 if let Some(owner) = owner.filter(|owner| generation != Some(owner.as_str())) {
-                    return Err(cairn_core_base::storage::DbError::Row(format!(
+                    return Err(crate::storage::DbError::Row(format!(
                         "profile ID {} is reserved by generation {owner}, even after deletion; choose a fresh profile ID such as {}-new",
                         change.id, change.id
                     )));
@@ -747,7 +747,7 @@ machines:
     }
 
     async fn seeded(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         save_rows(&db, diff_rows(&Inventory::default(), &mirrored()), 1)
             .await
             .unwrap();
@@ -772,7 +772,7 @@ machines:
 
     #[tokio::test]
     async fn inventory_rows_roll_back_with_their_domain_transaction() {
-        let db = cairn_core_base::storage::migrated_test_db("inventory-domain-rollback").await;
+        let db = crate::storage::migrated_test_db("inventory-domain-rollback").await;
         let held = INVENTORY.lock().await;
         let current = load_inventory(&db).await.unwrap();
         let (changes, _) = prepare_inventory_write(
@@ -784,12 +784,12 @@ machines:
         .await
         .unwrap();
         assert!(!changes.is_empty());
-        let result: cairn_core_base::storage::DbResult<()> = db
+        let result: crate::storage::DbResult<()> = db
             .write(move |conn| {
                 let changes = changes.clone();
                 Box::pin(async move {
                     save_rows_in(conn, changes, 1, None).await?;
-                    Err(cairn_core_base::storage::DbError::Row(
+                    Err(crate::storage::DbError::Row(
                         "domain binding refused".into(),
                     ))
                 })
@@ -877,7 +877,7 @@ machines:
 
     #[tokio::test]
     async fn a_stored_profile_that_still_names_aliases_loads_without_them() {
-        let db = cairn_core_base::storage::migrated_test_db("inference-aliases").await;
+        let db = crate::storage::migrated_test_db("inference-aliases").await;
         db.execute(
             "INSERT INTO inference_profiles (id, source, body_json, created_at, updated_at)
              VALUES ('r', 'cairn', ?1, 0, 0)",

@@ -29,10 +29,10 @@ use cairn_db::turso::params;
 use serde_json::{json, Value};
 
 use super::{emit_changed, insert_conn, AnswerSource, NewTenet, TenetOrigin, TenetStatus, Verdict};
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::EventEmitter;
-use cairn_core_base::storage::{LocalDb, RowExt};
-use cairn_core_base::threads::store::LegacyRulingRow;
+use crate::db::DbState;
+use crate::services::EventEmitter;
+use crate::storage::{LocalDb, RowExt};
+use crate::threads::db_store::{self, LegacyRulingRow};
 
 /// What one boot's import did.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -214,12 +214,12 @@ async fn import_project(
     // Threads this run reconciles, with the store each one's guard is keyed by.
     let mut reconciled: Vec<(String, PathBuf)> = Vec::new();
     for thread in &threads {
-        if !cairn_core_base::threads::store::is_valid_thread_id(&thread.id) {
+        if !db_store::is_valid_thread_id(&thread.id) {
             tracing::warn!(thread = %thread.id, "ruling import skipped a thread with an invalid id");
             continue;
         }
-        let path = cairn_core_base::threads::store::store_path(&thread.id);
-        let store = match cairn_core_base::threads::store::inspect_legacy(&path).await {
+        let path = db_store::store_path(&thread.id);
+        let store = match db_store::inspect_legacy(&path).await {
             Ok(store) => store,
             Err(error) => {
                 let message = format!(
@@ -233,7 +233,7 @@ async fn import_project(
         };
         let table_gone = store.as_ref().is_none_or(|store| !store.rulings_table);
         if ledger.contains(&thread.id) && table_gone {
-            cairn_core_base::threads::store::mark_rulings_imported(&path);
+            db_store::mark_rulings_imported(&path);
             continue;
         }
 
@@ -281,7 +281,7 @@ async fn import_project(
     match outcome {
         Ok((inserted, slug_collisions)) => {
             for (_, path) in &reconciled {
-                cairn_core_base::threads::store::mark_rulings_imported(path);
+                db_store::mark_rulings_imported(path);
             }
             if inserted > 0 {
                 emit_changed(emitter, project_id, "insert");

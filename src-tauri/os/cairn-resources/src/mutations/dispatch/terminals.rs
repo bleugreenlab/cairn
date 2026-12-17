@@ -1,3 +1,5 @@
+//! Terminal resource mutation dispatch, relocated from dispatch.rs.
+
 use super::super::{build_failure, payload_bool, payload_str, payload_trimmed_non_empty_str};
 use super::append_payload;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -81,6 +83,10 @@ pub(super) async fn dispatch(
                 ),
                 None => None,
             };
+            // A job's terminal created without a machine of its own goes where
+            // the job's placement default names, and persists that selector on
+            // its row so recovery places it by the same rule. A project
+            // terminal belongs to no job and has no default.
             let job_default = match (own_selector.as_ref(), resource) {
                 (
                     None,

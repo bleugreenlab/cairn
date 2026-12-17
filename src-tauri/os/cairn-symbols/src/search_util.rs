@@ -1,5 +1,14 @@
+//! Small, dependency-light path/glob/format helpers shared by structural and
+//! logical project search, and re-exported into cairn-core so every renderer
+//! formats and filters identically.
+
 use std::path::{Path, PathBuf};
 
+/// Whether `full_path` resolves into any of `dirs` (i.e. equals or is nested
+/// under one). Resolves by canonicalizing, or falling back to the nearest
+/// existing ancestor, so a not-yet-existing path is judged by where it would
+/// live. Used both for the read denylist (gate reads of credential stores/keys)
+/// and the write writable-extra set (temp/toolchain writes are in-sandbox).
 pub fn path_within_any(full_path: &Path, dirs: &[PathBuf]) -> bool {
     if dirs.is_empty() {
         return false;
@@ -21,8 +30,10 @@ pub fn path_within_any(full_path: &Path, dirs: &[PathBuf]) -> bool {
     })
 }
 
+/// Compile a single glob pattern into a matcher. `literal_separator(false)` lets
+/// `*` cross path separators, matching the walk semantics both the ripgrep grep
+/// handler and the warm index rely on.
 pub fn build_glob_matcher(pattern: &str) -> Result<globset::GlobSet, String> {
-    // WHY: literal_separator(false) lets * cross /, matching the ripgrep grep handler and the warm index.
     let glob = globset::GlobBuilder::new(pattern)
         .literal_separator(false)
         .build()
@@ -33,19 +44,42 @@ pub fn build_glob_matcher(pattern: &str) -> Result<globset::GlobSet, String> {
         .map_err(|e| format!("Failed to build glob matcher: {}", e))
 }
 
+/// One line of grep output, independent of which engine produced it.
+///
+/// Both engines emit these and [`render_grep_lines`] turns them into bytes, so
+/// warm/cold parity is structural rather than two renderers agreeing by
+/// inspection. It also makes results mergeable: an engine that can only cover
+/// part of a query hands back the lines it proved and the caller appends its
+/// own before rendering once.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrepLine {
+    /// Path relative to the search root. Empty for a materialized in-memory
+    /// body (a rendered resource, web markdown, artifact, or transcript), which
+    /// has no file dimension and so carries no path prefix.
     pub path: String,
     pub line_number: u64,
+    /// A matched line (`:` separator) rather than a context line (`-`).
     pub is_match: bool,
     pub text: String,
 }
 
+/// Put collected grep lines in render order and collapse duplicate coordinates:
+/// ordered by path, then line number, with a match kept over a context line at
+/// the same coordinate (a line that is both a match and another match's context
+/// renders as the match).
+///
+/// [`render_grep_lines`] applies this itself, and it is idempotent. It is public
+/// because a caller that windows lines BEFORE rendering — a `head_limit` that
+/// caps matches — has to select over the same order and the same deduplication
+/// the reader will see, and that ordering needs one definition rather than two
+/// that agree by inspection.
 pub fn order_grep_lines(lines: &mut Vec<GrepLine>) {
     lines.sort_by(|left, right| {
         left.path
             .cmp(&right.path)
             .then_with(|| left.line_number.cmp(&right.line_number))
+            // Matches sort ahead of context at the same coordinate so the
+            // dedupe below keeps the match.
             .then_with(|| right.is_match.cmp(&left.is_match))
     });
     lines.dedup_by(|later, earlier| {
@@ -53,6 +87,28 @@ pub fn order_grep_lines(lines: &mut Vec<GrepLine>) {
     });
 }
 
+/// Render collected grep lines into the output contract for `output_mode`.
+/// This is the single definition of ripgrep parity:
+///
+/// - each `(path, line_number)` coordinate appears exactly once, and a line
+///   that is both a match and some other match's context renders as the match.
+///   Overlapping context windows therefore cannot double-print;
+/// - lines are ordered by path, then line number, so merged results from more
+///   than one source come out correctly ordered by construction;
+/// - a body with a path dimension is laid out the way ripgrep's `--heading`
+///   renders: each path appears once as a heading above its file's rows, every
+///   row beneath it is `N:text` (match) / `N-text` (context), and a blank line
+///   opens each new file group. A path-less body (a materialized in-memory
+///   read) has no heading and renders bare rows;
+/// - `--` separates context groups within a file across a line-number gap when
+///   context was requested; a file boundary is marked by the blank line and the
+///   next heading instead, so a gap and a file change never look alike;
+/// - `files_with_matches` projects to unique matching paths and `count` to
+///   `path:count`.
+///
+/// `native_output` renders the way piped ripgrep does instead — every row
+/// carrying its own path prefix, context as `path-N-text` — because that body
+/// is handed back as ripgrep's own output to a translated shell search.
 pub fn render_grep_lines(
     lines: Vec<GrepLine>,
     output_mode: &str,
@@ -70,6 +126,14 @@ pub fn render_grep_lines(
     .0
 }
 
+/// [`render_grep_lines`], together with where each result unit ends in the
+/// rendered body: entry `i` is the number of body lines up to and including
+/// unit `i`'s row. A unit is a matched line in `content` mode (its context
+/// and the separators around it are not units) and a file row in the
+/// `files_with_matches` and `count` modes, the same units a `head_limit`
+/// window counts. A reader that keeps only a prefix of the body recounts the
+/// units it kept from these ends, so a continuation can resume at the first
+/// unit it did not deliver.
 pub fn render_grep_rows(
     mut lines: Vec<GrepLine>,
     output_mode: &str,
@@ -103,6 +167,7 @@ pub fn render_grep_rows(
             counts
                 .into_iter()
                 .map(|(path, count)| {
+                    // An in-memory body has no path: its count is the answer.
                     let row = if path.is_empty() {
                         count.to_string()
                     } else {
@@ -112,8 +177,14 @@ pub fn render_grep_rows(
                 })
                 .unzip()
         }
+        // "content" and any already-validated mode fall here.
         _ => {
-            // WHY: native_output is returned as piped ripgrep's own output to a translated shell search, so it keeps per-row path prefixes.
+            // The path is a heading over its file's rows rather than a prefix
+            // on each one: with context requested a long path was repeated on
+            // every line of every window, and after its first appearance in a
+            // group it carries no information. `native_output` is the one
+            // caller that must stay byte-identical to piped ripgrep, so it
+            // keeps the per-row prefix.
             let heading_style = !native_output;
             let mut rendered: Vec<String> = Vec::with_capacity(lines.len() + 2);
             let mut units: Vec<bool> = Vec::with_capacity(lines.len() + 2);
@@ -121,6 +192,8 @@ pub fn render_grep_rows(
             for line in &lines {
                 let headed = heading_style && !line.path.is_empty();
                 if headed && previous.is_none_or(|(path, _)| path != line.path) {
+                    // A blank line before every heading but the first keeps a
+                    // heading from reading as a row of the group above it.
                     if !rendered.is_empty() {
                         rendered.push(String::new());
                         units.push(false);
@@ -150,6 +223,8 @@ pub fn render_grep_rows(
         }
     };
 
+    // Ends are counted in physical lines, so a row whose text carries a
+    // newline still lands its unit where a line-boundary cut would see it.
     let mut ends = Vec::new();
     let mut lines_so_far = 0;
     for (row, unit) in rows.iter().zip(units) {
@@ -161,6 +236,13 @@ pub fn render_grep_rows(
     (rows.join("\n"), ends)
 }
 
+/// Format one grep content row. An empty `relative` label drops the path prefix
+/// entirely, yielding `N:text` / `N-text` — the form every row takes under a
+/// heading, and the form a path-less in-memory body takes throughout. A
+/// non-empty label prefixes the row (`path:N:text` / `path:N-text`), which is
+/// what `native_output` needs; `native_output` further swaps the context form
+/// for ripgrep's own `path-N-text`. Every form collapses to bare `text` when
+/// line numbers are off.
 fn format_grep_line(
     relative: &str,
     line_number: Option<u64>,
@@ -200,6 +282,8 @@ mod tests {
 
     #[test]
     fn overlapping_context_windows_emit_each_line_once() {
+        // Two matches three lines apart with -C2: their windows share lines 4
+        // and 5. Rendering each window independently prints those twice.
         let lines = vec![
             line("a.rs", 1, false, "one"),
             line("a.rs", 2, false, "two"),
@@ -220,6 +304,8 @@ mod tests {
 
     #[test]
     fn a_match_inside_another_matchs_context_renders_as_a_match() {
+        // Line 2 is both a match and line 1's after-context. rg prints it once,
+        // with the `:` match separator.
         let lines = vec![
             line("a.rs", 1, true, "MATCH one"),
             line("a.rs", 2, false, "MATCH two"),
@@ -237,13 +323,17 @@ mod tests {
         let lines = vec![
             line("a.rs", 5, true, "first"),
             line("a.rs", 6, false, "adjacent"),
+            // Gap: 6 -> 20 is a `--` separator WITHIN the file.
             line("a.rs", 20, true, "second"),
+            // A file boundary is the blank line and the next heading instead.
             line("b.rs", 1, true, "third"),
         ];
         assert_eq!(
             render_grep_lines(lines.clone(), "content", true, false, true),
             "a.rs\n5:first\n6-adjacent\n--\n20:second\n\nb.rs\n1:third"
         );
+        // Without a context request there are no groups to separate, but the
+        // file grouping (and so the heading) is unchanged.
         assert_eq!(
             render_grep_lines(lines, "content", true, false, false),
             "a.rs\n5:first\n6-adjacent\n20:second\n\nb.rs\n1:third"
@@ -252,6 +342,9 @@ mod tests {
 
     #[test]
     fn native_output_keeps_ripgrep_path_prefixes_and_separators() {
+        // A translated shell search hands this body back as ripgrep's own, so
+        // it stays in piped-rg form: no headings, a path on every row, and `--`
+        // at the file boundary.
         let lines = vec![
             line("src/a.txt", 3, false, "before"),
             line("src/a.txt", 4, true, "match"),
@@ -259,8 +352,7 @@ mod tests {
         ];
         assert_eq!(
             render_grep_lines(lines.clone(), "content", true, true, true),
-            "src/a.txt-3-before\nsrc/a.txt:4:match\n--\nsrc/b.txt:1:other",
-            "a translated shell search returns this body as piped ripgrep's own output"
+            "src/a.txt-3-before\nsrc/a.txt:4:match\n--\nsrc/b.txt:1:other"
         );
         let lines = vec![
             line("src/a.txt", 3, false, "before"),
@@ -322,9 +414,13 @@ mod tests {
         std::fs::write(&public, "y").unwrap();
 
         let dirs = vec![secrets.clone()];
+        // A file inside a listed subtree matches.
         assert!(path_within_any(&secrets.join("creds"), &dirs));
+        // A file outside any listed subtree does not.
         assert!(!path_within_any(&public, &dirs));
+        // A not-yet-existing file under a listed dir still matches (via ancestor).
         assert!(path_within_any(&secrets.join("new/deep"), &dirs));
+        // An empty list never matches.
         assert!(!path_within_any(&public, &[]));
     }
 }

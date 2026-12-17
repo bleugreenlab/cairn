@@ -1,3 +1,21 @@
+//! A [`BlobBackend`] over a local directory.
+//!
+//! A key is a relative path beneath the root, one directory per `/` segment.
+//! Keys that could leave the root or alias another key are refused: empty or
+//! dot segments, a leading or trailing `/`, backslashes, control characters,
+//! and a segment the platform would not read as one plain path component.
+//! The root is created by the first write; until then every key is absent.
+//!
+//! A write streams into a file under `<root>/.staging/`, is fsynced, renamed
+//! over its key and its directory fsynced, so a key holds either its old
+//! bytes or the whole new object, and a failed write leaves nothing behind.
+//! `.staging` is never a key's first segment and never listed. A key and a
+//! key beneath it (`a` and `a/b`) cannot both exist: the second write fails.
+//!
+//! Content keys keep the S3 transport's contract: a write under
+//! `blobs/sha256/<ab>/<hash>` whose bytes do not hash to the key is refused
+//! with [`StorageError::Integrity`], and a stream of one is verified at EOF.
+//! An I/O failure is [`StorageError::Offline`]: the medium is unavailable.
 use crate::backend::*;
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
@@ -20,6 +38,8 @@ fn io(error: std::io::Error) -> StorageError {
     StorageError::Offline
 }
 
+/// Whether an error means the path names no object (it, or a directory on
+/// its way, is missing or is a file).
 fn absent(error: &std::io::Error) -> bool {
     matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory)
 }
@@ -32,8 +52,8 @@ async fn sync_dir(dir: &Path) -> Result<(), StorageError> {
         .sync_all()
         .await
         .map_err(io)?;
-    // WHY: Windows cannot open a directory as a file, and its renames are
-    // durable once they return.
+    // Windows cannot open a directory as a file; its renames are durable
+    // once they return.
     #[cfg(not(unix))]
     let _ = dir;
     Ok(())
@@ -74,6 +94,8 @@ impl FileBackend {
         }
         let mut path = self.root.clone();
         for segment in key.split('/') {
+            // One plain component, so no drive prefix, root or separator
+            // the platform reads into the segment escapes the root.
             let mut components = Path::new(segment).components();
             match (components.next(), components.next()) {
                 (Some(Component::Normal(name)), None) if name == segment => path.push(name),
@@ -83,6 +105,7 @@ impl FileBackend {
         Ok(path)
     }
 
+    /// The open file at `path`, or `None` when nothing is stored there.
     async fn open(path: &Path) -> Result<Option<(tokio::fs::File, u64)>, StorageError> {
         let file = match tokio::fs::File::open(path).await {
             Ok(file) => file,
@@ -156,10 +179,10 @@ impl FileBackend {
 
     async fn rename(temp: &Path, dst: &Path) -> Result<(), StorageError> {
         let parent = dst.parent().expect("a key path lies beneath the root");
+        // A concurrent delete can prune the new parent before the rename.
         let mut attempts = 0;
         loop {
             tokio::fs::create_dir_all(parent).await.map_err(io)?;
-            // WHY: a concurrent delete can prune the new parent before the rename.
             match tokio::fs::rename(temp, dst).await {
                 Ok(()) => break,
                 Err(error) if error.kind() == ErrorKind::NotFound && attempts < 2 => {
@@ -171,6 +194,7 @@ impl FileBackend {
         sync_dir(parent).await
     }
 
+    /// Removes the now-empty directories between `path` and the root.
     async fn prune(&self, path: &Path) {
         let mut dir = path.parent();
         while let Some(current) = dir.filter(|d| *d != self.root && d.starts_with(&self.root)) {
@@ -182,6 +206,8 @@ impl FileBackend {
     }
 }
 
+/// Every stored key under `dir` that could start with `prefix`, with its
+/// length and modification time.
 fn walk(dir: &Path, key: &str, prefix: &str, out: &mut Vec<ListEntry>) -> Result<(), StorageError> {
     let entries = match std::fs::read_dir(dir) {
         Ok(entries) => entries,
@@ -310,6 +336,8 @@ impl BlobBackend for FileBackend {
         Ok(())
     }
 
+    /// Copies through a staged file, never a rename: the source stays, and a
+    /// content-key destination is re-verified as a put would be.
     async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {
         self.path(dst_key)?;
         let Some((file, length)) = Self::open(&self.path(src_key)?).await? else {

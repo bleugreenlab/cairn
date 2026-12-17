@@ -10,7 +10,7 @@ use cairn_common::wire_vocabulary::CellPriority;
 use crate::fleet::placement::{classify_residency_failure, PlacementRefusal};
 use crate::fleet::{HomePrices, HostedWork};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// How long a job's execution environment outlives an owner that stopped
 /// answering. Job teardown releases the residency deterministically, so this
@@ -121,7 +121,7 @@ pub async fn job_residence(db: &LocalDb, job_id: &str) -> Result<JobResidence, S
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    cairn_core_base::storage::DbError::Row(format!("No job found for id {job_id}"))
+                    crate::storage::DbError::Row(format!("No job found for id {job_id}"))
                 })?;
                 Ok((
                     row.text(0)?,
@@ -376,9 +376,9 @@ pub async fn resolve_logical_commit(
     let repository_path = repository_path.to_path_buf();
     let branch = branch.to_string();
     tokio::task::spawn_blocking(move || {
-        let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&config_dir, &repository_path);
-        cairn_core_base::jj::bookmark_commit(&jj, &store, &branch).ok_or_else(|| {
+        let jj = crate::jj::environment(&jj_binary_path, &config_dir);
+        let store = crate::jj::project_store_dir(&config_dir, &repository_path);
+        crate::jj::bookmark_commit(&jj, &store, &branch).ok_or_else(|| {
             format!("logical branch `{branch}` does not resolve to a committed head")
         })
     })
@@ -1170,18 +1170,18 @@ pub(crate) async fn job_live_processes(
 #[cfg(any(test, feature = "test-utils"))]
 pub mod resident_callback_testing {
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use cairn_common::executor_protocol::{
         ExecutorAdvertisement, ExecutorCapabilities, ExecutorIdentity, ResidentProcessCwdRoot,
         ResidentProcessIoMode, ResidentProcessSpec,
     };
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
     use std::sync::Arc;
 
     pub async fn orchestrator() -> Orchestrator {
-        let db = cairn_core_base::storage::migrated_test_db("resident-callback.db").await;
+        let db = crate::storage::migrated_test_db("resident-callback.db").await;
         let root = tempfile::tempdir().unwrap().keep();
         let config_dir = root.join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
@@ -1488,7 +1488,7 @@ mod resident_callback_tests {
     #[tokio::test]
     async fn only_a_thread_owned_jobs_home_is_priced_toward_its_natural_machines() {
         let orch = orchestrator().await;
-        let db = cairn_core_base::storage::migrated_test_db("home-prices-by-owner.db").await;
+        let db = crate::storage::migrated_test_db("home-prices-by-owner.db").await;
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p','default','P','prj','/tmp/p',1,1);

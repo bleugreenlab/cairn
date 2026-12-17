@@ -19,6 +19,9 @@ fn timeline(events: &str, comments: Option<&str>) -> Timeline {
     }
 }
 
+/// A pull request reads as its header, its description verbatim and its
+/// commits, with none of the page's chrome. The counts are printed for the
+/// PR description (`--nocapture`).
 #[test]
 fn a_pull_request_reads_as_its_description_and_commits() {
     let pull: Pull = fixture(PULL_5777);
@@ -45,6 +48,9 @@ fn a_pull_request_reads_as_its_description_and_commits() {
     assert!(text.lines().count() <= body.lines().count() + 25);
 }
 
+/// Reviews read with their state and their inline comments by file and line;
+/// the timeline's bookkeeping (labels, subscriptions, review requests) does
+/// not appear.
 #[test]
 fn a_reviewed_pull_request_carries_reviews_and_inline_comments() {
     let pull: Pull = fixture(include_str!("testdata/pull_15310.json"));
@@ -65,6 +71,7 @@ fn a_reviewed_pull_request_carries_reviews_and_inline_comments() {
     assert!(text.contains(&place), "{place}: {text}");
     let first_line = first.body.lines().next().unwrap().trim();
     assert!(text.contains(first_line), "{first_line}: {text}");
+    // Every inline comment whose review is in the timeline is shown.
     let events: Vec<Event> = fixture(events);
     let reviews: Vec<u64> = events.iter().filter_map(|e| e.id).collect();
     let shown = inline
@@ -83,6 +90,7 @@ fn a_reviewed_pull_request_carries_reviews_and_inline_comments() {
     }
 }
 
+/// A listing is a table with one row per hit, telling merged from closed.
 #[test]
 fn a_listing_reads_as_a_table() {
     let result: SearchResult = fixture(include_str!("testdata/search_bleugreen_omlx.json"));
@@ -131,6 +139,7 @@ fn a_listing_reads_as_a_table() {
     assert!(!text.contains("Next page"), "{text}");
 }
 
+/// A release reads as its notes verbatim and its assets, capped.
 #[test]
 fn a_release_reads_as_its_notes_and_assets() {
     let release: render::Release = fixture(include_str!("testdata/release_tag.json"));
@@ -159,6 +168,7 @@ fn a_release_reads_as_its_notes_and_assets() {
     assert!(text.contains("Older releases: https://github.com/openai/codex/releases?page=2"));
 }
 
+/// One canned answer: status, extra headers, body.
 struct Answer {
     status: u16,
     headers: Vec<(String, String)>,
@@ -173,6 +183,8 @@ fn ok(body: impl Into<String>) -> Answer {
     }
 }
 
+/// A listener that answers one connection per canned answer, in order, and
+/// returns each request's head.
 async fn serve(
     answers: impl FnOnce(&str) -> Vec<Answer>,
 ) -> (String, tokio::task::JoinHandle<Vec<String>>) {
@@ -218,6 +230,8 @@ fn pull_address() -> Address {
     Address::parse("https://github.com/jundot/omlx/pull/5777").unwrap()
 }
 
+/// A pull request read asks for the pull request and its timeline, follows
+/// the timeline's next page, and never sends a credential.
 #[tokio::test]
 async fn a_pull_request_read_follows_the_timeline_pages_without_a_credential() {
     let events: Vec<serde_json::Value> = fixture(TIMELINE_5777);
@@ -261,6 +275,9 @@ async fn a_pull_request_read_follows_the_timeline_pages_without_a_credential() {
     }
 }
 
+/// A private or missing repository is a failure naming the address and the
+/// `gh` command a run request can use; a spent budget is a fallback naming
+/// when it resets.
 #[tokio::test]
 async fn not_found_and_rate_limited_answers_say_what_to_do() {
     let (base, server) = serve(|_| {
@@ -326,6 +343,8 @@ async fn not_found_and_rate_limited_answers_say_what_to_do() {
     );
 }
 
+/// The suggested command is run in the operator's shell, so a tag or query
+/// from the URL reaches it as literal words, never as syntax or a flag.
 #[test]
 fn private_repository_guidance_quotes_what_came_from_the_url() {
     let tag =
@@ -352,6 +371,8 @@ fn private_repository_guidance_quotes_what_came_from_the_url() {
     assert_eq!(shell_word(""), "''");
 }
 
+/// A search 422 is private-repository guidance only when GitHub says the
+/// repository cannot be searched; any other 422 falls back to the page.
 #[tokio::test]
 async fn only_a_visibility_422_ends_a_search_read() {
     let address = Address::parse("https://github.com/jundot/omlx/pulls?q=is:pr&page=11").unwrap();
@@ -382,6 +403,8 @@ async fn only_a_visibility_422_ends_a_search_read() {
     );
 }
 
+/// Inline review comments cut by the page cap say so and name where they
+/// continue, separately from the timeline.
 #[tokio::test]
 async fn capped_inline_comments_name_their_continuation() {
     let comments: Vec<serde_json::Value> =

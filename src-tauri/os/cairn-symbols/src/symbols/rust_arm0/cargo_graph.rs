@@ -1,37 +1,65 @@
+//! Pure Cargo workspace layout and dependency graph parser.
+//!
+//! Operates exclusively on injected `(path, Cargo.toml)` pairs — zero filesystem
+//! or git I/O — so callers can feed snapshots directly from a git object store.
+
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+/// One Cargo crate discovered in a workspace snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrateInfo {
+    /// Normalized Rust identifier form (`-` replaced with `_`).
     pub name: String,
+    /// Original `[package].name` from `Cargo.toml`.
     pub raw_name: String,
+    /// Optional `[lib].name` normalized (`-` -> `_`) when it differs from `name`.
     pub lib_name: Option<String>,
+    /// Repo-relative directory containing `Cargo.toml` (`""` for workspace root).
     pub root_dir: String,
+    /// Repo-relative path to `Cargo.toml`.
     pub manifest_path: String,
+    /// Normalized names of `[dependencies]` and `[build-dependencies]` (including
+    /// `[target.*]` equivalents and renamed `package = ...` aliases).
     pub deps: BTreeSet<String>,
+    /// Normalized names of `[dev-dependencies]` (including `[target.*]` equivalents).
     pub dev_deps: BTreeSet<String>,
+    /// Declared `[features]` keys.
     pub features: BTreeSet<String>,
 }
 
+/// Parsed Cargo workspace crate graph and `[workspace.lints]` metadata.
 #[derive(Debug, Clone, Default)]
 pub struct WorkspaceLayout {
+    /// Normalized crate name -> `CrateInfo`. Also indexed under `[lib].name` when
+    /// distinct, via [`Self::crate_by_import_name`].
     pub crates: BTreeMap<String, CrateInfo>,
+    /// Alias map from normalized `[lib].name` -> primary normalized package name.
     pub lib_aliases: BTreeMap<String, String>,
+    /// Sorted longest `root_dir` first for [`Self::crate_for_path`].
     ordered_roots: Vec<(String, String)>,
+    /// Direct reverse dependencies: crate -> set of crates that depend on it
+    /// (via `deps | dev_deps`), always including itself.
     pub reverse_deps: BTreeMap<String, BTreeSet<String>>,
+    /// Transitive reverse dependencies: crate -> set of crates that directly or
+    /// transitively depend on it (via `deps | dev_deps`), always including itself.
     pub transitive_reverse_deps: BTreeMap<String, BTreeSet<String>>,
+    /// Canonical JSON rendering of `[workspace.lints]` across workspace manifests.
     pub workspace_lints_text: String,
 }
 
+/// Normalize a Cargo crate name into its Rust identifier form (`-` -> `_`).
 pub fn normalize_crate_name(name: &str) -> String {
     name.trim().replace('-', "_")
 }
 
 impl WorkspaceLayout {
+    /// Parse a Cargo workspace layout from `(manifest_path, cargo_toml_text)` pairs.
     pub fn from_manifests<'a>(manifests: impl IntoIterator<Item = (&'a str, &'a str)>) -> Self {
         let mut crates: BTreeMap<String, CrateInfo> = BTreeMap::new();
         let mut lib_aliases: BTreeMap<String, String> = BTreeMap::new();
         let mut workspace_lint_parts: Vec<String> = Vec::new();
 
+        // Collect and sort manifests by path for deterministic output.
         let mut sorted: Vec<(&str, &str)> = manifests.into_iter().collect();
         sorted.sort_by_key(|(p, _)| *p);
 
@@ -108,12 +136,15 @@ impl WorkspaceLayout {
             );
         }
 
+        // Build ordered roots (longest root_dir first; empty root_dir matches last).
         let mut ordered_roots: Vec<(String, String)> = crates
             .values()
             .map(|c| (c.root_dir.clone(), c.name.clone()))
             .collect();
         ordered_roots.sort_by(|a, b| b.0.len().cmp(&a.0.len()).then_with(|| a.0.cmp(&b.0)));
 
+        // Direct reverse_deps: every crate includes itself, plus any crate listing it
+        // (or its [lib].name alias) in deps or dev_deps.
         let mut reverse_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for cname in crates.keys() {
             let mut set = BTreeSet::new();
@@ -135,6 +166,7 @@ impl WorkspaceLayout {
             }
         }
 
+        // Transitive reverse_deps via BFS over direct reverse_deps.
         let mut transitive_reverse_deps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
         for start in crates.keys() {
             let mut visited = BTreeSet::new();
@@ -163,6 +195,7 @@ impl WorkspaceLayout {
         }
     }
 
+    /// Resolve the owning crate for a repo-relative file path (longest `root_dir` first).
     pub fn crate_for_path(&self, path: &str) -> Option<&CrateInfo> {
         for (root_dir, cname) in &self.ordered_roots {
             if root_dir.is_empty()
@@ -177,6 +210,7 @@ impl WorkspaceLayout {
         None
     }
 
+    /// Look up a workspace crate by its import name (package name or `[lib].name`).
     pub fn crate_by_import_name(&self, import_name: &str) -> Option<&CrateInfo> {
         let norm = normalize_crate_name(import_name);
         if let Some(info) = self.crates.get(&norm) {
@@ -187,10 +221,12 @@ impl WorkspaceLayout {
             .and_then(|canonical| self.crates.get(canonical))
     }
 
+    /// Whether `import_name` matches any workspace crate (by package name or `[lib].name`).
     pub fn is_workspace_crate(&self, import_name: &str) -> bool {
         self.crate_by_import_name(import_name).is_some()
     }
 
+    /// Source root directory for a crate (`"{root_dir}/src"` or `"src"`).
     pub fn crate_src_dir(cinfo: &CrateInfo) -> String {
         if cinfo.root_dir.is_empty() {
             "src".to_string()
@@ -199,7 +235,9 @@ impl WorkspaceLayout {
         }
     }
 
+    /// Canonical short hash of `workspace_lints_text` for KV-prefix cache keying.
     pub fn workspace_lints_hash_short(&self) -> String {
+        // Stable FNV-1a 64-bit hex (zero extra dependencies, deterministic across platforms).
         let mut hash: u64 = 0xcbf29ce484222325;
         for b in self.workspace_lints_text.as_bytes() {
             hash ^= u64::from(*b);

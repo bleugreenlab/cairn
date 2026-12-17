@@ -2,15 +2,15 @@
 use super::attention::AttentionEvent;
 use super::attention_push::{Boundary, Wake};
 use super::Orchestrator;
+use crate::storage::LocalDb;
+#[cfg(test)]
+use crate::storage::RowExt;
 #[cfg(test)]
 use cairn_attention::delivery::create_catchup_push;
 #[cfg(test)]
 use cairn_attention::delivery::{
     catchup_operator_digest, CATCHUP_DIGEST_CHARS, CATCHUP_DIGEST_MESSAGES,
 };
-use cairn_core_base::storage::LocalDb;
-#[cfg(test)]
-use cairn_core_base::storage::RowExt;
 #[cfg(test)]
 use cairn_db::turso::params;
 use std::sync::Arc;
@@ -115,7 +115,7 @@ pub(crate) async fn publish_queue_summary(
                 )
                 .await?;
             if let Some(row) = latest.next().await? {
-                use cairn_core_base::storage::RowExt;
+                use crate::storage::RowExt;
                 if let Ok(previous) = serde_json::from_str::<
                     cairn_attention::push::QueuePlacementSummary,
                 >(&row.text(0)?)
@@ -180,7 +180,7 @@ pub(crate) async fn publish_queue_summary(
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
     use cairn_db::turso::params;
 
     pub const CHILD_URI: &str = "cairn://p/proj/2";
@@ -195,7 +195,7 @@ pub mod testing {
     }
 
     pub async fn migrated_db() -> LocalDb {
-        cairn_core_base::storage::migrated_test_db("attention-delivery.db").await
+        crate::storage::migrated_test_db("attention-delivery.db").await
     }
 
     /// Parent issue + watcher job, child issue-1 with a child job + run, and a
@@ -251,10 +251,10 @@ pub mod testing {
     }
 
     pub fn test_orchestrator(db: LocalDb) -> Orchestrator {
+        use crate::db::DbState;
         use crate::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
         use std::sync::Arc;
         let temp = tempfile::tempdir().unwrap();
         let root = temp.keep();
@@ -278,7 +278,7 @@ pub mod testing {
 mod tests {
     pub use super::testing::*;
     use super::*;
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
     #[tokio::test]
     async fn placement_summary_retries_after_restart_and_only_a_carrying_receipt_acknowledges() {
         use cairn_attention::push::{self, QueuePlacementSummary};
@@ -431,6 +431,7 @@ mod tests {
         .unwrap();
         db.create_post(crate::models::CreatePost {
             project_id: None,
+            camp_id: None,
             title: Some(title.to_string()),
             content: content.to_string(),
             appearance: AppearanceSnapshot::new(author.clone(), evidence, vec![], None).unwrap(),
@@ -998,13 +999,9 @@ mod tests {
         let orch = test_orchestrator(db);
 
         resolve_child(&orch, 100, 100).await;
-        crate::issues::crud::unresolve(
-            &orch.db.local,
-            &cairn_core_base::services::RealClock,
-            "issue-1",
-        )
-        .await
-        .unwrap();
+        crate::issues::crud::unresolve(&orch.db.local, &crate::services::RealClock, "issue-1")
+            .await
+            .unwrap();
         resolve_child(&orch, 100, 100).await;
 
         let pushes = resolved_pushes(&orch, "watcher").await;
@@ -1037,13 +1034,9 @@ mod tests {
         assert_eq!(resolved_pushes(&orch, "watcher").await.len(), 1);
         deliver_pending(&orch, "watcher").await;
 
-        crate::issues::crud::unresolve(
-            &orch.db.local,
-            &cairn_core_base::services::RealClock,
-            "issue-1",
-        )
-        .await
-        .unwrap();
+        crate::issues::crud::unresolve(&orch.db.local, &crate::services::RealClock, "issue-1")
+            .await
+            .unwrap();
         // Byte-identical instant to the resolution already delivered.
         resolve_child(&orch, 100, 100).await;
 
@@ -1080,13 +1073,9 @@ mod tests {
             "a resolution notice delivers while the child is still resolved"
         );
 
-        crate::issues::crud::unresolve(
-            &orch.db.local,
-            &cairn_core_base::services::RealClock,
-            "issue-1",
-        )
-        .await
-        .unwrap();
+        crate::issues::crud::unresolve(&orch.db.local, &crate::services::RealClock, "issue-1")
+            .await
+            .unwrap();
 
         assert!(
             list_pending_live(&orch.db.local, "watcher")
@@ -1330,7 +1319,7 @@ mod tests {
                     params![format!("ev-{turn_id}"), turn_id.as_str(), seq],
                 )
                 .await?;
-                Ok::<(), cairn_core_base::storage::DbError>(())
+                Ok::<(), crate::storage::DbError>(())
             })
         })
         .await
@@ -1372,7 +1361,7 @@ mod tests {
                 .await?;
                 crate::orchestrator::attention_push::advance_read_cursors_conn(conn, &push_ids)
                     .await?;
-                Ok::<(), cairn_core_base::storage::DbError>(())
+                Ok::<(), crate::storage::DbError>(())
             })
         })
         .await
@@ -1546,7 +1535,7 @@ mod tests {
                         std::slice::from_ref(&id),
                     )
                     .await?;
-                    Err::<(), cairn_core_base::storage::DbError>(cairn_core_base::storage::DbError::Row(
+                    Err::<(), crate::storage::DbError>(crate::storage::DbError::Row(
                         "forced rollback".into(),
                     ))
                 })
@@ -1652,7 +1641,7 @@ mod tests {
                     params![id.as_str(), seq, timestamp, data.as_str()],
                 )
                 .await?;
-                Ok::<(), cairn_core_base::storage::DbError>(())
+                Ok::<(), crate::storage::DbError>(())
             })
         })
         .await
@@ -1707,7 +1696,7 @@ mod tests {
                     ],
                 )
                 .await?;
-                Ok::<(), cairn_core_base::storage::DbError>(())
+                Ok::<(), crate::storage::DbError>(())
             })
         })
         .await
@@ -2208,7 +2197,7 @@ mod tests {
                     ],
                 )
                 .await?;
-                Ok::<(), cairn_core_base::storage::DbError>(())
+                Ok::<(), crate::storage::DbError>(())
             })
         })
         .await

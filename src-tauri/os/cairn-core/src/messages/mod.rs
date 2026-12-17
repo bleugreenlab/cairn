@@ -6,6 +6,7 @@
 
 pub mod client_inbox;
 pub mod cut_turn;
+pub mod db;
 pub mod delivery;
 pub mod pending;
 pub mod queued;

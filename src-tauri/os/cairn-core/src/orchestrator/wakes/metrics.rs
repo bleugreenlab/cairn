@@ -35,7 +35,7 @@ use crate::callback::types::McpCallbackRequest;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::sql_values::TypedRows;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 pub use payload::{AlertSpec, Definition, ItemPatch, SourceSpec};
 
 /// The outer bound on one evaluation, past the read's own 60 s cut: a read
@@ -171,7 +171,7 @@ async fn project_id(
     project_key: &str,
 ) -> Result<(Arc<LocalDb>, String), String> {
     let db = orch.db.for_project(project_key).await;
-    let id = cairn_core_base::run_context::project_id_by_key(&db, project_key).await?;
+    let id = crate::callback::run_context::project_id_by_key(&db, project_key).await?;
     Ok((db, id))
 }
 
@@ -229,7 +229,7 @@ async fn resolve_thread(
             ))
         }
     };
-    let id = cairn_core_base::threads::address::thread_id_in_project(db, project_id, &home)
+    let id = crate::threads::thread_id_in_project(db, project_id, &home)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("{uri} names no thread"))?;

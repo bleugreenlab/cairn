@@ -4,7 +4,7 @@
 //! run on. Only Cairn's own home, `~/.cairn/codex`, is pruned; the user's
 //! `~/.codex` is never opened.
 
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_models::session::codex::retention::{RetentionReport, RetentionStop};
 use std::time::Duration;
@@ -113,7 +113,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_is_as_active_as_its_session_and_runs_and_a_live_run_is_now() {
-        let db = cairn_core_base::storage::migrated_test_db("codex-retention-activity").await;
+        let db = crate::storage::migrated_test_db("codex-retention-activity").await;
         let now = 1_800_000_000;
         session(&db, "s-closed", "thread-closed", 100, Some(200)).await;
         session(&db, "s-ran", "thread-ran", 100, None).await;

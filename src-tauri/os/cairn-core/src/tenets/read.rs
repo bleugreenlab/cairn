@@ -14,7 +14,7 @@ use super::policy::{release_label, TenetRelease};
 use super::{
     tenet_uri, AnswerSource, TenetOrigin, TenetRow, TenetStatus, Verdict, TABLE, TENET_GATE_FACT,
 };
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 const COLUMNS: &str = "t.id, t.project_id, t.number, t.proposing_thread_id, t.slug, t.statement,
     t.status, t.verdict, t.comment, t.answered_by_json, t.answer_source, t.answered_at,
@@ -696,7 +696,7 @@ pub async fn get(db: &LocalDb, project_id: &str, number: i64) -> Result<Option<T
 
 /// Decode the addressed rows without constructing their evidence or gate views.
 pub async fn rows_by_ids(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     ids: Vec<String>,
 ) -> DbResult<Vec<TenetRow>> {
     if ids.is_empty() {

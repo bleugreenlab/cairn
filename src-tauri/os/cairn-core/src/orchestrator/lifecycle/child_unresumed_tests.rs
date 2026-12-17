@@ -12,7 +12,7 @@ use std::collections::HashSet;
 
 use super::child_stall::stalled_children;
 use super::child_unresumed::*;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 const BOOT_AT: i64 = 2_000_000;
 const BEFORE_BOOT: i64 = BOOT_AT - 3_600;
@@ -24,7 +24,7 @@ const CHILD_NODE: &str = "cairn://p/proj/2/1/builder";
 const CHILD_KEY: &str = "child-unresumed:cairn://p/proj/2/1/builder";
 
 async fn migrated_db() -> LocalDb {
-    cairn_core_base::storage::migrated_test_db("child-unresumed.db").await
+    crate::storage::migrated_test_db("child-unresumed.db").await
 }
 
 /// A parent issue with one live coordinator, and a child issue with one node

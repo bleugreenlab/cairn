@@ -234,9 +234,9 @@ struct Fixture {
 impl Fixture {
     /// The managed store re-imports the checkout, as a branch advance does.
     fn import(&self) {
-        let jj = cairn_core_base::jj::environment(&self.orch.jj_binary_path, &self.orch.config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&self.orch.config_dir, &self.repo);
-        cairn_core_base::jj::ensure_project_store(&jj, &store, &self.repo).unwrap();
+        let jj = crate::jj::environment(&self.orch.jj_binary_path, &self.orch.config_dir);
+        let store = crate::jj::project_store_dir(&self.orch.config_dir, &self.repo);
+        crate::jj::ensure_project_store(&jj, &store, &self.repo).unwrap();
     }
 
     async fn rows_of(&self, job: &str) -> Vec<CheckRequestRow> {
@@ -253,7 +253,7 @@ impl Fixture {
 }
 
 async fn fixture(bin: &str) -> Fixture {
-    use cairn_core_base::jj::testing::{git, init_project};
+    use crate::jj::testing::{git, init_project};
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let repo = project.path().to_path_buf();
@@ -303,12 +303,11 @@ async fn fixture(bin: &str) -> Fixture {
         )
         .await
         .unwrap();
-    let search = Arc::new(
-        cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
-    );
+    let search =
+        Arc::new(crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap());
     let orch = Orchestrator::builder(
-        Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+        Arc::new(crate::db::DbState::new(local.clone(), search)),
+        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
         config_dir,
         crate::surface_testing::surface_ports(),
     )
@@ -339,7 +338,7 @@ async fn fixture(bin: &str) -> Fixture {
 /// arms nothing.
 #[tokio::test]
 async fn a_pr_artifact_write_arms_one_handoff_wave_and_a_replay_arms_none() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let f = fixture(&bin).await;
@@ -521,10 +520,10 @@ async fn disposition(local: &LocalDb, filed: &FiledRequest) -> String {
 #[test]
 #[serial_test::serial(jj)]
 fn a_carried_head_runs_its_changed_write_lane_and_reuses_the_unchanged_one() {
+    use crate::jj::testing::git;
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core_base::jj::testing::git;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     crate::stack_headroom::within_budget("carried head lanes", move || async move {

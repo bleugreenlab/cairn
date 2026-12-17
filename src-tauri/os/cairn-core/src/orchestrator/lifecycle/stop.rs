@@ -4,7 +4,7 @@
 use crate::agent_process::process::{GoalPause, GoalPauseOwner, PauseIntent, ProcessTurnOwner};
 use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, DbResult, RowExt};
+use crate::storage::{run_db_blocking, DbResult, RowExt};
 use std::collections::HashMap;
 use std::sync::Mutex;
 use tokio::sync::broadcast;
@@ -33,7 +33,7 @@ const DISPLACEABLE_TURN_SQL: &str = "t.state='running'
 /// caller is the queue's act, after every settle; a job already holding its
 /// displacement is not selected again, so a repeat costs one read.
 pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
     let jobs = db
@@ -98,7 +98,7 @@ pub async fn displace_execution(orch: &Orchestrator, execution_id: &str) -> Resu
 /// Schedule the boundary yield after the tool response. The transcript
 /// records the queue notice only if the fenced yield actually commits.
 pub(crate) async fn displace_at_tool_boundary(orch: &Orchestrator, run_id: &str, job_id: &str) {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
         return;
     };
     let Ok(Some((execution_id, hold_id, seat_epoch))) = db
@@ -202,7 +202,7 @@ fn park_queue_boundary_for_hold(
                 .capture_turn_owner_for_identity(&identity)
         });
     let (yielded, notice) = run_db_blocking(|| async {
-        let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
             .await
             .map_err(|error| error.to_string())?;
         let Some((turn_id, execution_id, hold_id, seat_epoch)) = db.query_opt(
@@ -409,7 +409,7 @@ fn cancel_owned_waits_for_run(orch: &Orchestrator, run_id: &str, stop: ExternalS
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
             crate::runs::durable_suspend::cancel_run_waits_for_stop(&db, &run_id, cause).await
@@ -449,7 +449,7 @@ pub(crate) fn settle_live_turn(
         let dbs = orch.db.clone();
         let turn_id = turn_id.to_string();
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_turn(&dbs, &turn_id)
+            let db = crate::execution::routing::owning_db_for_turn(&dbs, &turn_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.query_opt_text("SELECT job_id FROM turns WHERE id=?1", (turn_id,))
@@ -553,7 +553,7 @@ fn running_terminals_for_job(orch: &Orchestrator, job_id: &str) -> Vec<(String, 
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -948,7 +948,7 @@ fn child_run_ids_for_run(orch: &Orchestrator, run_id: &str) -> Vec<String> {
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+        let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -967,7 +967,7 @@ fn child_run_ids_for_run(orch: &Orchestrator, run_id: &str) -> Vec<String> {
 }
 
 pub(crate) async fn find_descendant_job_ids(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Vec<String>> {
     let mut all_descendants = Vec::new();
@@ -1001,7 +1001,7 @@ pub(crate) async fn find_descendant_job_ids(
 }
 
 async fn get_running_runs_for_jobs(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_ids: &[String],
 ) -> DbResult<Vec<String>> {
     let mut run_ids = Vec::new();
@@ -1033,7 +1033,7 @@ pub fn live_run_id_for_job(orch: &Orchestrator, job_id: &str) -> Option<String> 
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     let (head_run, live_runs) = run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -1147,7 +1147,7 @@ fn is_workflow_child_run(orch: &Orchestrator, run_id: &str) -> bool {
     let dbs = orch.db.clone();
     let run_id = run_id.to_string();
     let parent_agent_config_id = run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+        let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -1320,7 +1320,7 @@ pub fn stop_job(orch: &Orchestrator, job_id: &str) -> Result<(), String> {
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())?;
             Ok((
@@ -1385,7 +1385,7 @@ pub fn stop_job_for_resolution_preserving_run(
         let job_id = job_id.to_string();
         let response_run_id = response_run_id.map(str::to_string);
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
+            let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             revoke_for_resolution(
@@ -1470,7 +1470,7 @@ pub(crate) struct RevokedRun {
 /// warm process costs nothing per job beyond the set statements.
 pub(crate) async fn revoke_for_resolution(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     roots: &[String],
     mode: RevokeRoots,
     resolution: crate::transitions::Resolution,
@@ -2020,7 +2020,7 @@ fn descendant_running_run_ids_for_job(orch: &Orchestrator, job_id: &str) -> Vec<
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -2042,7 +2042,7 @@ fn job_exists(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())?;
         db.query_opt_text("SELECT id FROM jobs WHERE id = ?1", (job_id,))
@@ -2056,7 +2056,7 @@ fn cancel_provider_holds(orch: &Orchestrator, job_id: &str) -> Result<(), String
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())?;
         crate::orchestrator::wakes::cancel_provider_limit_holds_for_job(&db, &job_id).await
@@ -2085,7 +2085,7 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
     let orch = orch.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         let process_state = orch.process_state.clone();
@@ -2169,9 +2169,9 @@ pub(crate) fn cancel_open_input_and_live_turns_for_job(
 /// Turns a stop cancelled: their blocking questions stop waiting on the
 /// operator.
 async fn cancelled_turns_written(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     turn_ids: &[String],
-) -> cairn_core_base::storage::DbResult<()> {
+) -> crate::storage::DbResult<()> {
     use cairn_db::stored_status::notifications as stored;
     for turn_id in turn_ids {
         let _ = stored::turn_state_written(conn, turn_id, stored::FailureOwner::Operator).await?;
@@ -2258,10 +2258,10 @@ fn replacement_head_matches(
         let dbs = orch.db.clone();
         let (run_id, expected) = (run_id.to_string(), expected_turn_id.to_string());
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
-            let head = cairn_core_base::jobs::queries::get_head_turn_for_job(&db, &job_id)
+            let head = crate::jobs::queries::get_head_turn_for_job(&db, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             Ok(head.is_some_and(|head| {
@@ -2646,7 +2646,7 @@ pub(crate) fn finalize_job_terminals(orch: &Orchestrator, job_id: &str) -> usize
     running_terminals_for_job(orch, job_id)
         .into_iter()
         .filter(|(_terminal_id, session_id)| {
-            match cairn_core_base::storage::run_db_blocking(|| {
+            match crate::storage::run_db_blocking(|| {
                 orch.callbacks().stop_terminal_by_session(orch, session_id)
             }) {
                 Ok(_) => true,
@@ -2863,7 +2863,7 @@ fn kill_session_with_reason_inner(
             let dbs = orch.db.clone();
             let run_id = run_id.to_string();
             move || async move {
-                let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+                let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                     .await
                     .map_err(|error| error.to_string())?;
                 db.write(|conn| {
@@ -3057,9 +3057,8 @@ mod replacement_stop_tests {
 
     #[tokio::test]
     async fn changed_head_rejects_before_stopping_descendants() {
-        let db =
-            cairn_core_base::storage::migrated_test_db("replacement-stale-stop-descendants").await;
-        cairn_core_base::storage::history_pack::testing::seed_fixture_execution(
+        let db = crate::storage::migrated_test_db("replacement-stale-stop-descendants").await;
+        crate::storage::history_pack::testing::seed_fixture_execution(
             &db,
             "replacement-stale-stop",
         )

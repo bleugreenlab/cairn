@@ -1,3 +1,13 @@
+//! Fitting window drain: segmenting each account's readings into window
+//! instances, sampling them at hour boundaries against the hourly spend,
+//! non-negative least squares, the instance bootstrap, the support rule,
+//! account scales, the holdout and the stability refits. Pure: [`fit`] reads
+//! [`DrainInputs`] and nothing else.
+//!
+//! Every fit of one window shares one set of bootstrap draws, so a family's
+//! interval, the pooled terms and each account's scale are percentiles of
+//! the same resamples.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use super::{
@@ -7,18 +17,33 @@ use super::{
     WindowFit, ROUNDING_VARIANCE, Z90,
 };
 
+/// Bootstrap resamples per fit.
 pub const BOOTSTRAP_DRAWS: usize = 300;
+/// The bootstrap's seed, so a refit of the same data serves the same
+/// intervals.
 pub const BOOTSTRAP_SEED: u64 = 0x6270;
+/// Instances a family must spend in, and a window must hold, before its
+/// coefficient can be measured or an account scale served.
 pub const MIN_MEASURED_INSTANCES: usize = 3;
+/// The widest relative half-width a measured coefficient may have.
 pub const MAX_RELATIVE_HALF_WIDTH: f64 = 0.5;
+/// A sample is kept when a reading landed this close before its hour.
 pub const FRESH_READING_SECS: i64 = 20 * 60;
+/// The span an account's recent mix is taken over.
 pub const RECENT_MIX_SECS: i64 = 7 * 24 * HOUR;
+/// A drop in used percent larger than this starts a new instance.
 pub const RESET_DROP_PCT: f64 = 1.0;
 
 const HOUR: i64 = 3600;
 const WEEK: i64 = 7 * 24 * HOUR;
-const EPOCH_THURSDAY_TO_MONDAY_SECS: i64 = 4 * 24 * HOUR;
+/// 1970-01-01 was a Thursday; calendar weeks start on Monday.
+const MONDAY_OFFSET: i64 = 4 * 24 * HOUR;
 
+// ---------------------------------------------------------------------------
+// Arithmetic
+// ---------------------------------------------------------------------------
+
+/// SplitMix64: a small, seedable generator for the bootstrap.
 pub(crate) struct SplitMix(pub u64);
 
 impl SplitMix {
@@ -30,6 +55,7 @@ impl SplitMix {
         z ^ (z >> 31)
     }
 
+    /// Uniform on `[0, 1)`.
     #[cfg(test)]
     pub(crate) fn unit(&mut self) -> f64 {
         (self.next_u64() >> 11) as f64 / (1u64 << 53) as f64
@@ -40,6 +66,8 @@ impl SplitMix {
     }
 }
 
+/// Solve the `m`×`m` system `a x = b` by Gaussian elimination with partial
+/// pivoting, or `None` when it is singular.
 fn solve(a: &[f64], b: &[f64], m: usize) -> Option<Vec<f64>> {
     let mut a = a.to_vec();
     let mut b = b.to_vec();
@@ -93,6 +121,9 @@ fn sub_system(g: &[f64], b: &[f64], m: usize, set: &[usize]) -> (Vec<f64>, Vec<f
     (gs, bs)
 }
 
+/// Lawson-Hanson non-negative least squares on the normal equations:
+/// minimize `k'Gk - 2b'k` subject to `k ≥ 0`. A column collinear with the
+/// ones already in the solution is left at zero.
 pub(crate) fn nnls(g: &[f64], b: &[f64], m: usize) -> Vec<f64> {
     let mut x = vec![0.0; m];
     let mut passive = vec![false; m];
@@ -151,6 +182,7 @@ pub(crate) fn nnls(g: &[f64], b: &[f64], m: usize) -> Vec<f64> {
     x
 }
 
+/// The `p`th percentile of `values` (sorted in place), interpolated.
 fn percentile(values: &mut [f64], p: f64) -> f64 {
     values.sort_by(f64::total_cmp);
     if values.is_empty() {
@@ -171,6 +203,11 @@ fn interval(value: f64, draws: impl Iterator<Item = f64>) -> Estimate {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Window instances
+// ---------------------------------------------------------------------------
+
+/// One window instance of one account: the readings between two resets.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Instance {
     pub provider: String,
@@ -179,9 +216,12 @@ pub struct Instance {
     pub window_name: String,
     pub scope_target: Option<String>,
     pub plan: String,
+    /// `(captured_at, used_pct)`, oldest first.
     pub readings: Vec<(i64, f64)>,
     pub resets_at: Option<i64>,
     pub duration_mins: Option<i64>,
+    /// The window has reset since: a later instance follows, or its reset
+    /// time has passed.
     pub complete: bool,
 }
 
@@ -195,11 +235,12 @@ impl Instance {
     }
 }
 
-// WHY: providers jitter the printed reset time by a second between readings.
+/// The reset time to the nearest hour: providers jitter it by a second.
 fn reset_hour(resets_at: Option<i64>) -> Option<i64> {
     resets_at.map(|at| (at + HOUR / 2).div_euclid(HOUR))
 }
 
+/// Each `(account, window id)` series, oldest reading first.
 fn series(readings: &[Reading]) -> BTreeMap<(&str, &str), Vec<&Reading>> {
     let mut series: BTreeMap<(&str, &str), Vec<&Reading>> = BTreeMap::new();
     for reading in readings {
@@ -214,6 +255,9 @@ fn series(readings: &[Reading]) -> BTreeMap<(&str, &str), Vec<&Reading>> {
     series
 }
 
+/// Split one series where the reset time (to the hour) moves or the used
+/// share drops by more than [`RESET_DROP_PCT`]. A series without reset times
+/// splits on drops alone.
 fn split<'a>(readings: &[&'a Reading]) -> Vec<Vec<&'a Reading>> {
     let mut segments: Vec<Vec<&Reading>> = Vec::new();
     let mut current: Vec<&Reading> = Vec::new();
@@ -236,6 +280,7 @@ fn split<'a>(readings: &[&'a Reading]) -> Vec<Vec<&'a Reading>> {
     segments
 }
 
+/// The index of the plan span `account` held at `at`.
 fn span_at(plans: &[PlanSpan], account: &str, at: i64) -> Option<usize> {
     plans
         .iter()
@@ -249,6 +294,9 @@ fn span_at(plans: &[PlanSpan], account: &str, at: i64) -> Option<usize> {
         .next_back()
 }
 
+/// Every window instance that can be fitted, and how many were left out by
+/// reason: one that straddles a plan change, or ran on no recorded or no
+/// priced plan.
 pub fn segment(inputs: &DrainInputs) -> (Vec<Instance>, BTreeMap<String, usize>) {
     let mut instances = Vec::new();
     let mut skipped: BTreeMap<String, usize> = BTreeMap::new();
@@ -313,6 +361,13 @@ fn index_spend(spend: &[Spend]) -> SpendIndex<'_> {
     index
 }
 
+/// An instance sampled at each hour boundary from its first reading to its
+/// last: the newest reading at or before the hour, beside the spend per
+/// family from the start of the first reading's hour to that hour. A sample
+/// is kept when a reading landed within [`FRESH_READING_SECS`] before it, or
+/// nothing was spent since the reading it carries forward (readings are
+/// written only on change, so an unchanged window is one with no new
+/// reading). Nothing is extrapolated past the last reading.
 pub fn samples(
     instance: &Instance,
     spend: &HashMap<&str, BTreeMap<i64, Vec<&Spend>>>,
@@ -345,8 +400,6 @@ pub fn samples(
         }
         let (at, used_pct) = instance.readings[reading];
         let fresh = hour - at <= FRESH_READING_SECS;
-        // WHY: the usage store writes a reading only when its value changes, so a
-        // reading with no spend since it is still current.
         let quiet = || {
             hours
                 .range(at.div_euclid(HOUR) * HOUR..hour)
@@ -364,11 +417,18 @@ pub fn samples(
     out
 }
 
+// ---------------------------------------------------------------------------
+// The design: per-instance normal equations
+// ---------------------------------------------------------------------------
+
 struct Row {
     y: f64,
     x: Vec<f64>,
 }
 
+/// One instance's samples, with its within-instance demeaned normal
+/// equations. Demeaning inside each instance is what the free intercept
+/// `a_i` does, so a fit never estimates it.
 struct InstanceDesign {
     account: String,
     started_at: i64,
@@ -378,10 +438,14 @@ struct InstanceDesign {
     gram: Vec<f64>,
     b: Vec<f64>,
     yy: f64,
+    /// Each family's spend over the instance, in families order.
     mix: Vec<Mix>,
     out_of_scope_usd: f64,
 }
 
+/// The columns of every row: each admitted family's list dollars, then the
+/// out-of-scope dollars, then the dominant family's four components in
+/// millions of tokens.
 struct Design {
     width: usize,
     families: Vec<String>,
@@ -499,6 +563,9 @@ impl Design {
         }
     }
 
+    /// The normal equations of `terms` (each a set of columns summed into one
+    /// regressor) over the instances weighted by `weights`, with the summed
+    /// `y'y`, row count and instance count.
     fn system(&self, weights: &[f64], terms: &[Vec<usize>]) -> (Vec<f64>, Vec<f64>, f64, f64, f64) {
         let p = terms.len();
         let w = self.width;
@@ -530,6 +597,7 @@ impl Design {
         (g, b, yy, rows, count)
     }
 
+    /// Instances among `weights` in which `family` spent anything.
     fn instances_with(&self, weights: &[f64], family: usize) -> usize {
         self.instances
             .iter()
@@ -538,6 +606,8 @@ impl Design {
             .count()
     }
 
+    /// Bootstrap draws over the instances `weights` selects: each draw picks
+    /// that many instances with replacement. None with too few instances.
     fn draws(&self, weights: &[f64], seed: u64) -> Vec<Vec<f64>> {
         let members: Vec<usize> = (0..self.instances.len())
             .filter(|&i| weights[i] > 0.0)
@@ -558,6 +628,7 @@ impl Design {
     }
 }
 
+/// One fit of a set of terms, with its draws and intervals.
 struct TermFit {
     k: Vec<f64>,
     draws: Vec<Vec<f64>>,
@@ -603,6 +674,8 @@ fn fit_terms(
             kind: IntervalKind::Bootstrap,
         };
     }
+    // Too few instances to resample: a per-sample standard error from the
+    // active terms' normal equations.
     let sigma = residual_sd(&g, &b, yy, rows, count, &k);
     let active: Vec<usize> = (0..p).filter(|&i| k[i] > 0.0).collect();
     let (ga, _) = sub_system(&g, &b, p, &active);
@@ -643,8 +716,11 @@ fn supported(estimate: &Estimate, instances: usize) -> bool {
         && estimate.relative_half_width() <= MAX_RELATIVE_HALF_WIDTH
 }
 
+/// The served per-family rates of one set of instances, after the support
+/// rule.
 struct Served {
     rates: Vec<(Estimate, Support)>,
+    /// Each family's coefficient per draw.
     draws: Vec<Vec<f64>>,
     point: Vec<f64>,
     all: Estimate,
@@ -800,6 +876,7 @@ fn serve(design: &Design, weights: &[f64], draws: &[Vec<f64>]) -> Served {
 }
 
 impl Design {
+    /// `k'b` and `k'Gk` of one instance over the family columns.
     fn scale_terms(&self, instance: &InstanceDesign, k: &[f64]) -> (f64, f64) {
         let w = self.width;
         let families = self.families.len();
@@ -814,6 +891,7 @@ impl Design {
         (zy, zz)
     }
 
+    /// One account's scale against the rates `k`, over `weights`.
     fn account_scale(&self, account: &str, weights: &[f64], k: &[f64]) -> Option<f64> {
         let (mut zy, mut zz) = (0.0, 0.0);
         for (instance, weight) in self.instances.iter().zip(weights) {
@@ -826,6 +904,8 @@ impl Design {
         (zz > 0.0).then(|| zy / zz)
     }
 
+    /// Predict an instance's used percent at each of its samples from its
+    /// first: the first reading plus the drain of what was spent since.
     fn predict(&self, instance: &InstanceDesign, k: &[f64], scale: f64) -> Vec<(f64, f64)> {
         let first = &instance.rows[0];
         instance
@@ -841,8 +921,9 @@ impl Design {
     }
 }
 
+/// The calendar week (Monday 00:00 UTC) `at` falls in.
 fn week_start(at: i64) -> i64 {
-    (at - EPOCH_THURSDAY_TO_MONDAY_SECS).div_euclid(WEEK) * WEEK + EPOCH_THURSDAY_TO_MONDAY_SECS
+    (at - MONDAY_OFFSET).div_euclid(WEEK) * WEEK + MONDAY_OFFSET
 }
 
 fn default_duration(window_name: &str) -> i64 {
@@ -954,6 +1035,8 @@ fn fit_window(group: &[(&Instance, Vec<DrainSample>)], seed: u64) -> WindowFit {
     }
 }
 
+/// Hold out each account's latest complete instance, fit the rest with the
+/// same rules, and predict the held-out instances from their tokens.
 fn validate(design: &Design, seed: u64) -> Option<Validation> {
     let mut holdout: BTreeMap<&str, usize> = BTreeMap::new();
     for (index, instance) in design.instances.iter().enumerate() {
@@ -1015,6 +1098,9 @@ fn validate(design: &Design, seed: u64) -> Option<Validation> {
     })
 }
 
+/// A free fit of the dominant family's four components beside the other
+/// families' dollars, against what its list-dollar rate implies per million
+/// tokens of each component.
 fn component_check(
     design: &Design,
     weights: &[f64],
@@ -1060,6 +1146,8 @@ fn component_check(
     })
 }
 
+/// Each measured family's coefficient refitted on one calendar week's
+/// instances at a time, the other families pooled as one term.
 fn stability(design: &Design, served: &Served) -> Vec<WeekFit> {
     let measured: Vec<usize> = (0..design.families.len())
         .filter(|&f| served.rates[f].1 == Support::Measured)
@@ -1108,6 +1196,9 @@ fn stability(design: &Design, served: &Served) -> Vec<WeekFit> {
         .collect()
 }
 
+/// Each series' latest reading, with its burn over the last 24 hours of the
+/// instance it is in. `readings` must reach back over each series' current
+/// instance and the day before its latest reading.
 pub fn current_windows(readings: &[Reading]) -> Vec<CurrentWindow> {
     let mut out = Vec::new();
     for readings in series(readings).values() {
@@ -1138,6 +1229,7 @@ pub fn current_windows(readings: &[Reading]) -> Vec<CurrentWindow> {
     out
 }
 
+/// The plan each account holds at `now`, or its latest when none is open.
 fn plans_now(plans: &[PlanSpan], now: i64) -> Vec<AccountPlan> {
     let accounts: BTreeSet<&str> = plans.iter().map(|span| span.account.as_str()).collect();
     accounts
@@ -1182,8 +1274,10 @@ fn mixes(inputs: &DrainInputs) -> Vec<AccountMix> {
         .collect()
 }
 
+/// One (provider, plan, window kind).
 type GroupKey<'a> = (&'a str, &'a str, &'a str);
 
+/// Fit every (provider, plan, window kind) the inputs hold an instance of.
 pub fn fit(inputs: &DrainInputs) -> DrainFit {
     let (instances, skipped) = segment(inputs);
     let spend = index_spend(&inputs.spend);
@@ -1237,6 +1331,7 @@ pub fn fit(inputs: &DrainInputs) -> DrainFit {
     }
 }
 
+/// The components of [`Components`] as list dollars at `rates`.
 pub fn priced(tokens: Components, rates: &super::Rates) -> Mix {
     Mix {
         tokens,

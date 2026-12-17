@@ -1,3 +1,5 @@
+//! jj subprocess driver (`JjEnv`), repo/file probes, per-project store
+//! store initialization and bounded command execution.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -6,17 +8,29 @@ use std::time::{Duration, Instant};
 
 use crate::PublicationIdentity;
 
+/// Fallback identity used when no per-call author is supplied. Per-commit author
+/// is injected via `--config user.{name,email}=…` on each seal. Shared with the
+/// embedded publication path so the CLI-driven and in-process jj drivers can
+/// never fall back to different identities.
 const JJ_DEFAULT_USER_NAME: &str = crate::MANAGED_IDENTITY_NAME;
 const JJ_DEFAULT_USER_EMAIL: &str = crate::MANAGED_IDENTITY_EMAIL;
+/// Total subprocess budget for one automatic reconcile phase under the store lock.
 pub const BACKGROUND_RECONCILE_BUDGET: Duration = Duration::from_secs(10);
-// WHY: measured: an `op restore` plus export takes 0.5 to 2 s each on a stalled disk; what still
-// does not fit is fenced, not abandoned.
+/// Rollback has its own allowance: an expired forward budget cannot prevent undo.
+/// It covers the bounded reap of a killed writer, the operation restore, the
+/// export, and their verification, all against one deadline. Twenty seconds
+/// sits well above an `op restore` plus export on a stalled disk (observed at
+/// 0.5 to 2 s each), and what still does not fit is fenced, not abandoned.
 pub const RECONCILE_CLEANUP_BUDGET: Duration = Duration::from_secs(20);
 
+/// Do not start another forward subprocess with only a scheduling sliver left.
+/// Cleanup is deliberately exempt so this guard cannot prevent rollback.
 pub const JJ_FORWARD_SUBPROCESS_MINIMUM: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 thread_local! {
+    /// `jj` commands built on this thread, for tests that pin which phases may
+    /// spawn the CLI at all. Per thread, so parallel tests never share a count.
     pub(crate) static COMMANDS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -31,16 +45,26 @@ struct OperationPhase {
 
 pub(crate) const JJ_DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// The remote a fork's upstream is reached through. Read-only: no general
+/// import brings its refs into the store (see `import_holding_tracking_refs`),
+/// and only [`crate::jj::import_remote_bookmark`] imports one of its branches.
 pub const READ_ONLY_REMOTE: &str = cairn_common::upstream_base::UPSTREAM_REMOTE;
 
-// WHY: an empty matcher is a jj config syntax error that fails every command, so this names only
-// the empty bookmark name, which no ref can carry.
+/// Passed to the two `jj` commands that import every ref the checkout holds
+/// (`jj git init` of a store and the general `jj git import`), outranking any
+/// repository or user config. A tracked `main@upstream` would merge upstream's
+/// tip into the store's own `main`; the in-process import drops the same
+/// remote's matcher (`prepare_git_import_preserving_bookmarks`). jj 0.42 no
+/// longer reads `git.auto-local-bookmark`.
+/// The matcher names only the empty bookmark name, which no ref can carry; an
+/// empty expression is a config syntax error that would fail every command.
 pub(crate) const UPSTREAM_NEVER_AUTO_TRACKS: &str =
     "remotes.upstream.auto-track-bookmarks='exact:\"\"'";
 pub(crate) use cairn_platform::process::{
     bounded_command_output, NETWORK_TIMEOUT as JJ_NETWORK_TIMEOUT,
 };
 
+/// Drives a bundled, non-interactive `jj` binary.
 #[derive(Clone)]
 pub struct JjEnv {
     pub(super) operation_deadline: Option<Instant>,
@@ -48,6 +72,8 @@ pub struct JjEnv {
     cleanup_deadline: Arc<OnceLock<Instant>>,
     is_cleanup: bool,
     operation_phases: Option<Arc<Mutex<Vec<OperationPhase>>>>,
+    /// What this budgeted transaction has done that its rollback must know:
+    /// shared by every clone, fresh for each [`JjEnv::with_operation_budget`].
     ledger: Arc<Mutex<super::recovery::OperationLedger>>,
     preserved_import_bookmarks: std::collections::BTreeSet<String>,
     bin: String,
@@ -63,6 +89,7 @@ fn jj_subprocess_lock() -> &'static Mutex<()> {
 }
 
 impl JjEnv {
+    /// Let an injected replay clock govern admission without losing recovery state.
     #[cfg(any(test, feature = "test-utils"))]
     pub(super) fn with_injected_operation_budget(&self) -> Self {
         let mut scoped = self.clone();
@@ -81,12 +108,19 @@ impl JjEnv {
         scoped
     }
 
+    /// Preserve recovery-fenced bookmark names through every nested import.
+    /// Callers hold the store lock from fence admission through the mutation.
     pub fn preserving_import_bookmarks(&self, names: Vec<String>) -> Self {
         let mut scoped = self.clone();
         scoped.preserved_import_bookmarks.extend(names);
         scoped
     }
 
+    /// Clone this environment with a deadline shared by every subsequent command.
+    ///
+    /// Create it after acquiring the store lock. Cloning the returned environment
+    /// preserves the absolute monotonic deadline; commands do not renew it.
+    /// The original environment remains unbudgeted (or retains its old deadline).
     pub fn with_operation_budget(&self, budget: Duration) -> Self {
         let mut scoped = self.clone();
         scoped.operation_deadline = Some(Instant::now() + budget);
@@ -98,18 +132,40 @@ impl JjEnv {
         scoped
     }
 
-    // WHY: a mutating command at a fixed operation forks the operation log, so a pinned environment
-    // is for reads only.
+    /// Clone this environment with every command loaded at `operation`.
+    ///
+    /// jj merges divergent operation heads, and writes the merge as a new
+    /// operation, whenever a command loads the repository at its head; a read
+    /// loaded at a fixed operation sees exactly that view and writes nothing.
+    /// An assessment that reads pinned commits outside the store lock runs
+    /// through this, so it cannot settle the store behind the writer's back.
+    ///
+    /// Read-only use only: a mutating command at a fixed operation forks the
+    /// operation log (`forked_op_rebase_diverges_but_reconcile_converges`). A
+    /// caller that passes its own `--at-op` must not also pin.
     pub fn at_operation(&self, operation: &str) -> Self {
         let mut pinned = self.clone();
         pinned.pinned_operation = Some(Arc::from(operation));
         pinned
     }
 
+    /// The operation every command of this environment loads at, if pinned.
     pub fn pinned_operation(&self) -> Option<&str> {
         self.pinned_operation.as_deref()
     }
 
+    /// Pin every command to the store's one settled operation, for a read that
+    /// resolves symbolic names: bookmarks, and revsets built over them.
+    ///
+    /// The operation comes from [`crate::settled_operation`], which reads jj's
+    /// operation heads in process, so finding it settles nothing. A publication
+    /// in flight, or a stale head left behind by an interrupted one, is not a
+    /// split: the query waits it out or answers from the descendant. A split log is
+    /// refused rather than pinned to one side: each side holds a different
+    /// bookmark view, and either would describe a view the store may never
+    /// take. Capture once per pass and reuse the returned environment, so every
+    /// answer in the pass comes from the same view. Read-only use only; see
+    /// [`Self::at_operation`].
     pub fn pin_settled_read(&self, store: &Path) -> Result<Self, String> {
         match crate::settled_operation(store)? {
             crate::SettledOperation::Single(operation) => Ok(self.at_operation(&operation)),
@@ -121,15 +177,27 @@ impl JjEnv {
         }
     }
 
+    /// Pin every command to an operation whose index holds every commit in
+    /// `commits`, for a read addressed only by immutable commit IDs.
+    ///
+    /// Immutable IDs alone do not make a CLI read safe: `jj file show -r <id>`
+    /// still loads the repository at its head and so merges a split log. This
+    /// pins instead, and because such a read needs no bookmark view, a split
+    /// log is no reason to refuse it (see [`crate::operation_indexing`]).
+    /// Read-only use only; see [`Self::at_operation`].
     pub fn pin_immutable_read(&self, store: &Path, commits: &[&str]) -> Result<Self, String> {
         crate::operation_indexing(store, commits).map(|operation| self.at_operation(&operation))
     }
 
+    /// The operation deadline as the cooperative check in-process merge work
+    /// observes; [`super::MergeDeadline::NONE`] on an unbudgeted environment.
     pub fn merge_deadline(&self) -> super::MergeDeadline {
         self.operation_deadline
             .map_or(super::MergeDeadline::NONE, super::MergeDeadline::at)
     }
 
+    /// Whether this environment runs one budgeted transaction, whose rollback
+    /// is verified and whose unverified rollback leaves recovery coordinates.
     pub fn is_budgeted(&self) -> bool {
         self.operation_deadline.is_some()
     }
@@ -140,15 +208,22 @@ impl JjEnv {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
+    /// Drain what this transaction's rollbacks could not verify, including a
+    /// timed-out writer no rollback was attempted for. The caller persists it
+    /// before releasing the store lock; an empty answer means every rollback
+    /// in this transaction was verified (or none ran).
     pub fn take_recoveries(&self) -> Vec<super::recovery::RecoveryCoordinates> {
         self.ledger().take_recoveries()
     }
 
+    /// Expire this transaction's cleanup allowance now, as if it had been
+    /// spent: the real command boundary then refuses to spawn.
     #[cfg(test)]
     pub(crate) fn expire_cleanup_for_test(&self) {
         let _ = self.cleanup_deadline.set(Instant::now());
     }
 
+    /// Record a killed writer as not proven gone, as the bounded reap does.
     #[cfg(test)]
     pub(crate) fn inject_survivor_for_test(
         &self,
@@ -157,10 +232,19 @@ impl JjEnv {
         self.ledger().survivors.push(survivor);
     }
 
+    /// Whether a writer this transaction killed was not proven gone. While so,
+    /// nothing else is spawned against the store through this environment.
     pub fn writer_may_survive(&self) -> bool {
         !self.ledger().survivors.is_empty()
     }
 
+    /// Start a distinct transaction after a conflict was successfully rolled back.
+    /// The caller must prove rollback and export completed, not merely started;
+    /// this environment cannot establish that store-level fact. Never use this
+    /// after a failed or timed-out transaction or an incomplete rollback.
+    ///
+    /// The successor shares the original absolute forward deadline and trace,
+    /// but owns a new cleanup scope. Old transaction clones remain barred.
     pub fn next_transaction_after_restored_conflict(&self) -> Result<Self, String> {
         if self.is_cleanup {
             return Err(
@@ -181,6 +265,8 @@ impl JjEnv {
         if self.cleanup_deadline.get().is_none() {
             return Err("a successor transaction requires a prior conflict rollback".to_string());
         }
+        // A rollback this transaction could not verify, or a writer it could
+        // not prove gone, is a recovery fence, never a restored conflict.
         {
             let ledger = self.ledger();
             if !ledger.survivors.is_empty() || !ledger.recoveries.is_empty() {
@@ -196,6 +282,9 @@ impl JjEnv {
         Ok(successor)
     }
 
+    /// Completed subprocess phases for this operation, including rejected admission
+    /// and cleanup. Clones share the trace; a new operation budget starts a new one.
+    /// Unbudgeted environments do not accumulate an unbounded lifetime trace.
     pub fn operation_phase_summary(&self) -> String {
         let Some(phases) = &self.operation_phases else {
             return "no subprocess phases recorded".to_string();
@@ -229,7 +318,8 @@ impl JjEnv {
     pub(super) fn check_operation_budget(&self, ctx: &str) -> Result<(), String> {
         if let Some(deadline) = self.operation_deadline {
             let remaining = deadline.saturating_duration_since(Instant::now());
-            // WHY: classification must agree with subprocess admission, or a rewrite stays
+            // Outer transaction checks must agree with subprocess admission:
+            // classification cannot fail at the minimum and leave a rewrite
             // committed merely because the absolute deadline has not passed.
             if !self.is_cleanup && remaining < JJ_FORWARD_SUBPROCESS_MINIMUM {
                 return Err(format!(
@@ -245,6 +335,10 @@ impl JjEnv {
         Ok(())
     }
 
+    /// Clone with the operation's separate cleanup allowance. The first cleanup
+    /// starts one shared deadline and ends forward execution on every existing
+    /// clone; repeated or nested cleanup never renews it.
+    /// Keep the store lock held through kill/reap, inspection, and rollback.
     pub fn cleanup_env(&self) -> Self {
         let mut cleanup = self.clone();
         if self.operation_deadline.is_some() {
@@ -307,8 +401,10 @@ impl JjEnv {
                     .output()
                     .map_err(|error| format!("{ctx}: {error}"))?
             } else if self.is_budgeted() {
-                // WHY: the reap spends the cleanup allowance started at the kill: proving the
-                // writer gone is the first step of the undo, not an unbounded extra phase.
+                // A budgeted transaction's timeout starts its cleanup at the
+                // kill, and the reap spends that same allowance: proving the
+                // writer gone is the first step of the undo, not an extra
+                // unbounded phase.
                 let cleanup_deadline = Arc::clone(&self.cleanup_deadline);
                 let reap_by =
                     || *cleanup_deadline.get_or_init(|| Instant::now() + RECONCILE_CLEANUP_BUDGET);
@@ -352,6 +448,7 @@ impl JjEnv {
         result
     }
 
+    /// Set the host's policy for repairing a checkout detached by an export.
     pub fn with_checkout_repair_policy(
         mut self,
         policy: crate::checkout::CheckoutRepairPolicy,
@@ -360,6 +457,11 @@ impl JjEnv {
         self
     }
 
+    /// Build an environment around an already-resolved binary.
+    ///
+    /// Callers that snapshot an executable must not consult `CAIRN_JJ_BIN` or
+    /// PATH again: doing so would discard the snapshot and reopen the race this
+    /// constructor is meant to close.
     pub fn with_binary(bin: impl Into<String>, config_dir: &Path) -> Self {
         Self {
             bin: bin.into(),
@@ -376,6 +478,8 @@ impl JjEnv {
         }
     }
 
+    /// Resolve the jj binary and the managed config path. Binary precedence:
+    /// `CAIRN_JJ_BIN` (test/override) → the bundled sidecar path → PATH `jj`.
     pub fn resolve(bundled_bin: &str, config_dir: &Path) -> Self {
         let bin = std::env::var("CAIRN_JJ_BIN")
             .ok()
@@ -405,6 +509,8 @@ impl JjEnv {
         type BinaryKey = (String, u64, std::time::SystemTime);
         static VERIFIED_BINARIES: OnceLock<Mutex<HashMap<BinaryKey, String>>> = OnceLock::new();
         let verified = VERIFIED_BINARIES.get_or_init(Default::default);
+        // Only a successful metadata probe can identify a reusable verification.
+        // Missing paths and failed executions must remain eligible for retry.
         let key = std::fs::metadata(bundled_bin).ok().and_then(|metadata| {
             metadata
                 .modified()
@@ -446,6 +552,7 @@ impl JjEnv {
         }
     }
 
+    /// Write the managed jj config once if absent (never clobbers user edits).
     fn ensure_config(&self) {
         if self.config_path.exists() {
             return;
@@ -464,6 +571,7 @@ impl JjEnv {
         }
     }
 
+    /// A `jj` command rooted at `cwd`, wired for non-interactive use.
     fn cmd(&self, cwd: &Path) -> Command {
         #[cfg(test)]
         COMMANDS_BUILT.with(|built| built.set(built.get() + 1));
@@ -481,6 +589,13 @@ impl JjEnv {
         c
     }
 
+    /// The env a bare `jj` shell command needs to behave like a managed
+    /// [`JjEnv::cmd`] invocation: the Cairn-managed config path and a
+    /// non-interactive editor. Exactly the env `cmd` injects, so a bare `jj` run
+    /// through the run tool is byte-identical to managed jj (same managed
+    /// fallback identity, same non-interactive editor) instead of writing
+    /// unpushable empty-committer commits. Ensures the managed config file exists
+    /// first, mirroring `cmd`, so `JJ_CONFIG` never points at a missing file.
     pub fn shell_env(&self) -> Vec<(String, String)> {
         self.ensure_config();
         vec![
@@ -495,10 +610,17 @@ impl JjEnv {
         ]
     }
 
+    /// The resolved real jj binary path (bundled sidecar, `CAIRN_JJ_BIN`
+    /// override, or PATH `jj`). Exposed so the agent-shell env can point the
+    /// intercept shim's `CAIRN_JJ_BIN` at the same binary managed jj runs.
     pub fn binary_path(&self) -> &str {
         &self.bin
     }
 
+    /// Per-call author override as repeated global `--config user.{name,email}=…`
+    /// args (placed before the subcommand). jj fixes a commit's author when its
+    /// working-copy commit is created, so passing this on every seal keeps a
+    /// workspace's sealed commits authored consistently.
     pub(crate) fn author_args(author: Option<&PublicationIdentity>) -> Vec<String> {
         match author {
             Some(a) => vec![
@@ -511,6 +633,11 @@ impl JjEnv {
         }
     }
 
+    /// Run a jj command, returning raw stdout bytes or a contextual error.
+    ///
+    /// The untrimmed form, exposed for `jj file show`: file content's leading
+    /// and trailing bytes are part of the file, and a merge that quietly rewrote
+    /// them would be worse than no merge at all.
     pub(crate) fn run_bytes(
         &self,
         cwd: &Path,
@@ -542,12 +669,22 @@ impl JjEnv {
         Ok(out.stdout)
     }
 
+    /// Run a jj command, returning trimmed stdout or a contextual error.
     pub fn run(&self, cwd: &Path, args: &[&str], ctx: &str) -> Result<String, String> {
         let out = self.run_bytes(cwd, args, ctx)?;
         Ok(String::from_utf8_lossy(&out).trim().to_string())
     }
 
-    // WHY: `jj git export` reports a refused ref only on stderr and exits 0.
+    /// Run a jj command, returning trimmed stdout AND trimmed stderr on success.
+    ///
+    /// Every other runner drops stderr on a zero exit, which is correct for the
+    /// commands whose failures are exit codes. `jj git export` is not one of
+    /// them: when a `refs/heads/*` ref moved outside jj, the export refuses that
+    /// ref, reports it as `Warning: Failed to export some bookmarks: …` on
+    /// stderr, and **exits 0**. The bookmark advances, the git ref does not, and
+    /// nothing downstream can tell. Verified against jj 0.42. The export
+    /// verifier reads that stderr so a silent freeze becomes a named,
+    /// diagnosable event instead of a stale push.
     pub(crate) fn run_capturing_stderr(
         &self,
         cwd: &Path,
@@ -582,10 +719,14 @@ impl JjEnv {
     }
 }
 
+/// Whether `dir` is a jj repo/workspace root (carries a `.jj`). The ground-truth
+/// signal the commit barrier dispatches on.
 pub fn is_jj_dir(dir: &Path) -> bool {
     dir.join(".jj").is_dir()
 }
 
+/// Read a file's bytes from `rev` without consulting or snapshotting the working
+/// copy. `path` is a repo-relative path (or fileset expression understood by jj).
 pub fn file_show(jj: &JjEnv, cwd: &Path, rev: &str, path: &str) -> Result<Vec<u8>, String> {
     jj.run_bytes(
         cwd,
@@ -594,6 +735,7 @@ pub fn file_show(jj: &JjEnv, cwd: &Path, rev: &str, path: &str) -> Result<Vec<u8
     )
 }
 
+/// List repo-relative files visible at `rev`, optionally scoped to `path`.
 pub fn file_list(jj: &JjEnv, cwd: &Path, rev: &str, path: &str) -> Result<Vec<String>, String> {
     let mut args = vec!["file", "list", "-r", rev, "--ignore-working-copy"];
     if !path.is_empty() {
@@ -608,6 +750,9 @@ pub fn file_list(jj: &JjEnv, cwd: &Path, rev: &str, path: &str) -> Result<Vec<St
         .collect())
 }
 
+/// The shared jj store directory for a project, under the Cairn home. One store
+/// per project repo, named from the repo basename plus a short hash of its
+/// absolute path so distinct repos that share a basename never collide.
 pub fn project_store_dir(config_dir: &Path, repo_path: &Path) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let base = repo_path
@@ -621,6 +766,9 @@ pub fn project_store_dir(config_dir: &Path, repo_path: &Path) -> PathBuf {
         .join(format!("{base}-{:016x}", hasher.finish()))
 }
 
+/// The repository every coordinate resolves against: the Cairn-managed store,
+/// created on first use. There is no second answer — the user's checkout is
+/// never a jj repo, so falling back to it only produces a raw jj error.
 pub fn coordinate_repository(
     jj: &JjEnv,
     config_dir: &Path,
@@ -631,6 +779,9 @@ pub fn coordinate_repository(
     Ok(store_dir)
 }
 
+/// Create the shared per-project jj store if absent: a Cairn-managed jj repo
+/// whose git backend is the project's existing `.git`. The user's checkout is
+/// never touched and sealed commits land in the project's object database.
 pub fn ensure_project_store(
     jj: &JjEnv,
     store_dir: &Path,
@@ -638,14 +789,20 @@ pub fn ensure_project_store(
 ) -> Result<(), String> {
     let existed = is_jj_dir(store_dir);
     ensure_store_initialized(jj, store_dir, project_repo)?;
-    // WHY: `jj git init` imports on creation; an existing store must import again so a base ref
-    // advanced in the backing repository resolves.
+    // `jj git init` already imports on creation. Existing stores must sync again
+    // so a base ref advanced in the backing Git repo resolves for the next job.
     if existed {
         import_git(jj, store_dir)?;
     }
     Ok(())
 }
 
+/// Create the shared per-project jj store if absent, WITHOUT importing.
+///
+/// Split out of [`ensure_project_store`] so a caller that owns its own import —
+/// [`crate::jj::reconcile_tracked_bookmark`], which must import at a precise
+/// point between a fetch and a bookmark comparison — can guarantee the store
+/// exists without paying for a redundant import first.
 pub fn ensure_store_initialized(
     jj: &JjEnv,
     store_dir: &Path,
@@ -670,9 +827,10 @@ pub fn ensure_store_initialized(
             ],
             "jj git init --git-repo",
         )?;
-        // WHY: `jj git init` imports every ref the checkout holds, the operator's upstream fetches
-        // included, and cannot leave a remote out; the upstream poll's per-pass settle repairs a
-        // failed forget.
+        // `jj git init` imports every ref the checkout holds, the operator's
+        // own fetches of a fork's upstream included, and cannot leave a remote
+        // out; none of them is the store's until the upstream poll imports one.
+        // A failure here is repaired by the poll's per-pass settle.
         #[cfg(any(test, feature = "test-utils"))]
         if FAIL_NEXT_INIT_FORGET.with(|fail| fail.replace(false)) {
             return Err("injected forget failure after jj git init".to_string());
@@ -682,6 +840,43 @@ pub fn ensure_store_initialized(
     Ok(())
 }
 
+/// Import the backing git repo's refs and commits into the shared store, so a
+/// base ref that advanced since the store was created resolves.
+///
+/// `--ignore-working-copy` for the same reason every other store operation
+/// passes it: nothing here reads the store default workspace's `@`, and a store
+/// whose default workspace went stale (the ordinary consequence of the
+/// `--ignore-working-copy` writes everywhere else) would otherwise fail this
+/// import outright — which is how a stale default workspace came to kill every
+/// new child spawn. This was the ONLY jj invocation against the store that
+/// omitted the flag.
+///
+/// Patient with `packed-refs.lock`, through the shared wrapper every runner-owned
+/// ref transaction uses. This is job preparation, so losing the race for the
+/// lock here kills the whole execution being prepared; the import itself is
+/// idempotent, so repeating it costs nothing but time.
+///
+/// # No observation of origin walks a branch backwards
+///
+/// jj treats a tracked remote's move as authoritative and carries it onto the
+/// local bookmark, so a fetch that received an advertisement lagging one of
+/// this store's own pushes would move the branch backwards and hide the commits
+/// it had moved past. That fetch may be Cairn's or the operator's: the backing
+/// repository is the project checkout, and anyone's `git fetch` there writes
+/// the same refs, at any moment, without the store lock.
+///
+/// So the import holds every tracked `<branch>@origin` to the value this store
+/// last recorded for it, wherever origin's ref has moved to a strict ancestor of
+/// that value. It does so twice: before importing, by restoring the git ref,
+/// and after, by judging what the import actually recorded, because a fetch can
+/// write the ref between the two. A regression found after the import is
+/// restored and imported again, which also brings back any commit the first
+/// import hid. Sideways and forward moves pass through untouched; integrating a
+/// foreign rewrite is `converge_managed_branch_after_remote_rewrite`'s job.
+///
+/// Branches declared origin-authoritative (see
+/// [`import_git_with_remote_authority`]) are exempt: origin is the sole
+/// authority there, so a rewind of one is observed, not held off.
 pub fn import_git(jj: &JjEnv, store_dir: &Path) -> Result<(), String> {
     super::packed_refs::with_packed_refs_patience_for(
         jj,
@@ -691,6 +886,18 @@ pub fn import_git(jj: &JjEnv, store_dir: &Path) -> Result<(), String> {
     )
 }
 
+/// [`import_git`] for a branch whose authority is origin: `branch`'s tracking
+/// ref is imported wherever it now points, backwards included.
+///
+/// It also DECLARES `branch` origin-authoritative in the store, and every later
+/// import, [`import_git`] included, honours that declaration. Without it, any
+/// ordinary import that ran between a fetch of a legitimate rewind and this
+/// branch's reconcile (job provisioning, say) would restore the old value and
+/// erase the rewind before its reconcile ever saw it.
+///
+/// The exemption is named by the caller, never inferred, for the same reason
+/// `reconcile_tracked_bookmark` must be handed a remote-authoritative branch:
+/// moving a branch backwards is only correct where origin is the sole authority.
 pub fn import_git_with_remote_authority(
     jj: &JjEnv,
     store_dir: &Path,
@@ -705,6 +912,9 @@ pub fn import_git_with_remote_authority(
     )
 }
 
+/// Where a store records the branches origin is the sole authority for. Inside
+/// `.jj`, beside jj's own state, because it is a fact about this store and
+/// nothing in Cairn snapshots that directory.
 fn origin_authority_file(store_dir: &Path) -> PathBuf {
     store_dir
         .join(".jj")
@@ -792,6 +1002,8 @@ pub(crate) fn during_next_native_import(
     *NATIVE_IMPORT_HOOK.lock().unwrap() = Some((Box::new(before), Box::new(after)));
 }
 
+/// Only this deadline-bound caller can publish. The worker owns immutable
+/// candidate creation, never operation heads, even after the receiver goes away.
 pub(super) fn publish_scoped_import_candidate(
     jj: &JjEnv,
     store: &Path,
@@ -885,7 +1097,11 @@ pub(super) fn publish_scoped_import_candidate(
 
 #[cfg(any(test, feature = "test-utils"))]
 thread_local! {
+    /// Make the next general import on this thread fail right after `jj git
+    /// import` published.
     pub static FAIL_NEXT_RESTORE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Make the next store creation on this thread fail right after `jj git
+    /// init`, before it forgets the read-only remote's bookmarks.
     pub static FAIL_NEXT_INIT_FORGET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
@@ -920,10 +1136,18 @@ fn import_holding_tracking_refs(
             jj.check_operation_budget("scoped git import")?;
             return publish_scoped_import_candidate(jj, store_dir, config, source, deadline);
         }
-        // WHY: `jj git import` cannot leave a remote out, and the operator's `git fetch upstream`
-        // writes `refs/remotes/upstream/*` at any moment, so the read-only remote is snapshotted
-        // and restored around the import. The keep-record is cleared only after a successful
-        // restore, so the next general import completes a failed one against it.
+        // `jj git import` cannot leave a remote out, and the backing checkout
+        // is the operator's: their own `git fetch upstream` writes
+        // `refs/remotes/upstream/*` there at any moment. So the read-only
+        // remote's state is taken before the import and put back after it,
+        // inside this same import, and the pin stops the import from tracking
+        // anything of it meanwhile.
+        //
+        // Which bookmarks it may keep is recorded on disk first, and cleared
+        // only once the restore succeeded: a restore that fails after the
+        // import was published is completed by the next general import,
+        // against that record, never against a snapshot that already holds
+        // what the failed one let in.
         let upstream = super::export::snapshot_remote(store_dir, READ_ONLY_REMOTE)?;
         let allowed = super::export::pending_remote_names(store_dir, READ_ONLY_REMOTE)
             .unwrap_or_else(|| upstream.names());
@@ -965,6 +1189,8 @@ fn import_holding_tracking_refs(
         })
         .collect::<Vec<_>>();
 
+    // Before: restore what the git refs say now, so the common case never
+    // hides anything in the first place.
     let observed = origin_tracking_refs(jj, &checkout)?;
     for (branch, recorded) in &recorded {
         if let Some(observed) = observed.get(branch) {
@@ -986,8 +1212,10 @@ fn import_holding_tracking_refs(
     }
     import()?;
 
-    // WHY: a fetch can write a ref between the check above and jj reading it. Re-importing a
-    // restored ref is a forward move to jj, which brings back the commits the first import hid.
+    // After: judge what jj actually recorded, since a fetch can write a ref
+    // between the check above and jj reading it. Re-importing a restored ref is
+    // a forward move to jj, which carries the bookmark forward again and makes
+    // the commits the first import hid visible again.
     for _ in 0..3 {
         let imported = recorded_origin_tracking_targets(jj, store_dir)?
             .into_iter()
@@ -1022,6 +1250,14 @@ fn import_holding_tracking_refs(
     )
 }
 
+/// Put `refs/remotes/origin/<branch>` back from `regressed` to `recorded`.
+///
+/// The recorded value is jj's `<branch>@origin`: what this store last pushed
+/// there or last imported from there. A ref that is a strict ancestor of it is
+/// origin claiming to have gone backwards past something this store already saw
+/// it accept. The restore is a compare-and-swap against the regressed value, so
+/// a concurrent writer is never overwritten; losing that race fails the import
+/// rather than importing a ref nobody has checked.
 fn restore_tracking_ref(
     jj: &JjEnv,
     checkout: &Path,
@@ -1053,6 +1289,7 @@ fn restore_tracking_ref(
     Ok(())
 }
 
+/// Every tracked `<branch>@origin` the store has recorded, with its target.
 fn recorded_origin_tracking_targets(
     jj: &JjEnv,
     store_dir: &Path,
@@ -1079,6 +1316,7 @@ fn recorded_origin_tracking_targets(
         .collect())
 }
 
+/// `refs/remotes/origin/*` in the backing repository, keyed by branch name.
 fn origin_tracking_refs(
     jj: &JjEnv,
     checkout: &Path,
@@ -1126,10 +1364,28 @@ pub(crate) fn git_is_ancestor(
     .is_ok_and(|output| output.status.success())
 }
 
+/// Where a fetch of origin's copy of a store-owned branch waits until the store
+/// has judged it. Under `refs/cairn/`, which compaction already treats as a pin,
+/// so the observed commit's objects survive the judgement. Its lifecycle is one
+/// fetch-and-judge: [`crate::jj::fast_forward_branch_from_origin`] deletes it
+/// whatever it answers, and a fetch that finds no such branch on origin deletes
+/// any leftover. An observation is never a cache.
 pub fn origin_observation_ref(branch: &str) -> String {
     format!("refs/cairn/origin-observed/{branch}")
 }
 
+/// Fetch origin's `branch` into [`origin_observation_ref`] and answer the commit
+/// it names, or `Ok(None)` when origin has no such branch.
+///
+/// Never into `refs/remotes/origin/<branch>`. For a branch the store owns, that
+/// tracking ref is what every import reads, and an import merges any move of it
+/// into the local bookmark: a copy origin diverged from would turn the branch
+/// into a conflicted name on the next import anyone ran. Parked here, nothing
+/// imports it until [`crate::jj::fast_forward_branch_from_origin`] has decided
+/// that it is a pure fast-forward.
+///
+/// Network I/O with no jj involvement, so callers run it outside the store lock
+/// and inside the repository's fetch lock.
 pub fn fetch_origin_observation(store_dir: &Path, branch: &str) -> Result<Option<String>, String> {
     let checkout = super::export::resolve_backing_checkout(store_dir).ok_or_else(|| {
         format!(
@@ -1139,8 +1395,9 @@ pub fn fetch_origin_observation(store_dir: &Path, branch: &str) -> Result<Option
     })?;
     let observation = origin_observation_ref(branch);
     let refspec = format!("+refs/heads/{branch}:{observation}");
-    // WHY: without an empty `--refmap` git also makes its opportunistic update of
-    // `refs/remotes/origin/<branch>`, the exact write this fetch avoids.
+    // An empty `--refmap` matters as much as the refspec: without it git also
+    // makes its "opportunistic" update of `refs/remotes/origin/<branch>` from
+    // the configured fetch mapping, which is precisely the write this avoids.
     let output = bounded_command_output(
         cairn_platform::env::git()
             .args(["fetch", "--no-tags", "--refmap=", "origin", &refspec])
@@ -1176,10 +1433,24 @@ pub fn fetch_origin_observation(store_dir: &Path, branch: &str) -> Result<Option
     Ok(Some(commit))
 }
 
+/// Where an upstream contribution's fork tip waits between the `adopt` act's
+/// fetch and the import of the round's own agent bookmark. Keyed by the
+/// `upstream_contributions` row, never by the PR's head branch: the foreign
+/// branch name never becomes a ref of the store's, not even under
+/// `refs/cairn/`. Under `refs/cairn/`, which compaction treats as a pin, so
+/// the fetched objects survive until the import takes them.
 pub fn contribution_observation_ref(contribution_id: &str) -> String {
     format!("refs/cairn/contribution-observed/{contribution_id}")
 }
 
+/// Fetch origin's `head_branch` (the PR's head branch on the fork) into
+/// [`contribution_observation_ref`] and answer the commit it names, or
+/// `Ok(None)` when origin has no such branch.
+///
+/// The same shape as [`fetch_origin_observation`], for a branch the store does
+/// NOT own: no `refs/remotes/origin/<branch>`, no `<branch>@origin`, no jj
+/// operation, no tags. Network I/O, so callers run it outside the store lock
+/// and inside the repository's fetch lock.
 pub fn fetch_contribution_observation(
     store_dir: &Path,
     contribution_id: &str,
@@ -1226,6 +1497,10 @@ pub fn fetch_contribution_observation(
     Ok(Some(commit))
 }
 
+/// The one refspec [`fetch_contribution_observation`] fetches. The `+` forces
+/// only the private observation ref, which each adoption overwrites; nothing
+/// pushed ever carries it. A branch name that could address anything but one
+/// branch is refused.
 pub fn contribution_fetch_refspec(
     contribution_id: &str,
     head_branch: &str,
@@ -1249,6 +1524,7 @@ pub fn contribution_fetch_refspec(
     ))
 }
 
+/// Delete [`contribution_observation_ref`]; deleting an absent ref is success.
 pub fn delete_contribution_observation(
     store_dir: &Path,
     contribution_id: &str,
@@ -1286,10 +1562,36 @@ fn delete_observation_ref(checkout: &Path, observation: &str) {
         .output();
 }
 
+/// How long a fetch that outlived its deadline may take to prove its process
+/// group is gone before the call returns anyway.
 const FETCH_REAP_GRACE: Duration = Duration::from_secs(5);
 
-// WHY: one named branch and never `--prune`: an advertisement lagging one of the store's own pushes
-// would delete or conflict a branch on the next import.
+/// Fetch `branch` of a remote other than origin into its plain Git
+/// remote-tracking ref, `refs/remotes/<remote>/<branch>`, and answer the commit
+/// it names, or `Ok(None)` when the remote has no such branch. A leftover
+/// tracking ref is then left alone: the backing checkout is the operator's, and
+/// the store forgets the bookmark on its own side
+/// ([`crate::jj::forget_remote_bookmarks`]).
+///
+/// Git only: no jj operation is recorded, so callers run it outside the store
+/// lock, inside the repository's fetch lock, and then import the ref under the
+/// store lock with [`crate::jj::import_remote_bookmark`]. `jj git fetch` would
+/// be an operation-log mutation and so would need the store lock across network
+/// I/O.
+///
+/// The child is killed and reaped at `timeout`, so a hung remote never holds the
+/// fetch lock past it.
+///
+/// Refuses origin. Origin's copy of a branch the store owns must never be
+/// written to its tracking ref directly, because every import reads that ref
+/// and merges any move of it into the local bookmark; origin is fetched by
+/// [`fetch_origin_observation`] instead.
+///
+/// Only the named branch, and never `--prune`: a prune deletes every tracking
+/// ref the advertisement leaves out, and an advertisement lagging one of this
+/// store's own pushes would then delete or conflict that branch on the next
+/// import. Tracking refs of finished branches are retired by the ref-store
+/// maintenance instead (`retire_remote_tracking_refs`; cairn/5235).
 pub fn fetch_remote_branch(
     store_dir: &Path,
     remote: &str,
@@ -1318,8 +1620,8 @@ pub fn fetch_remote_branch(
         return Err(format!("refusing to fetch invalid ref `{tracking}`"));
     }
     let refspec = format!("+refs/heads/{branch}:{tracking}");
-    // WHY: an empty `--refmap` stops git's opportunistic update of the remote's configured fetch
-    // mapping.
+    // An empty `--refmap` keeps git to exactly this refspec, with no
+    // "opportunistic" update of the remote's configured fetch mapping.
     let output = cairn_platform::process::bounded_command_output_reaped(
         cairn_platform::env::git()
             .args(["fetch", "--no-tags", "--refmap=", remote, &refspec])
@@ -1355,8 +1657,13 @@ pub fn fetch_remote_branch(
     Ok(Some(commit))
 }
 
-// WHY: jj reads positional paths as fileset expressions, so an unquoted `(app)` parses as a
-// grouping operator.
+/// Wrap a repo-relative path as a jj fileset string literal so paths containing
+/// fileset metacharacters — `(` `)` `|` `&` `~` `:`, whitespace, etc. (e.g. a
+/// Next.js `(app)` route-group directory) — are matched literally instead of
+/// being parsed as a fileset expression. jj positional path arguments to
+/// `commit`/`squash`/`file untrack` are fileset expressions, not literal paths,
+/// so an unquoted `(app)` is read as a grouping operator and the parse fails.
+/// jj double-quoted strings use backslash escaping, so `\` and `"` are escaped.
 pub(crate) fn quote_fileset(path: &str) -> String {
     let escaped = path.replace('\\', "\\\\").replace('"', "\\\"");
     format!("\"{escaped}\"")
@@ -1391,9 +1698,15 @@ mod tests {
             pinned_operation: None,
         };
 
-        // WHY: measured: at 500ms a loaded machine fired the deadline before `exit 0` in 2 of 5
-        // runs, so the error was the timeout rather than the pipe-shutdown bound this test covers.
-        // Three seconds stays far below the script's 30s sleep.
+        // The bound must outlast the script's own startup,
+        // not merely be short: at 500ms a loaded machine loses the race, the
+        // deadline fires before `exit 0` runs, and the SIGKILL to the process
+        // group reaps the backgrounded sleep as well — so the pipes close, the
+        // reader joins cleanly, and the error is the TIMEOUT rather than the
+        // pipe-shutdown bound this test exists to cover. Observed failing 2 of 5
+        // runs. Three seconds is still far below the script's 30s sleep, so the
+        // assertion is exactly as sharp; the elapsed bound covers that timeout
+        // plus the 2s reader join with room for a loaded machine.
         let started = Instant::now();
         jj.run_bytes_with_timeout(home.path(), &[], "leaky jj", Duration::from_secs(3))
             .unwrap_err();
@@ -1470,8 +1783,8 @@ mod tests {
             assert_eq!(JjEnv::resolve_bundled_or_path(bin), bin);
             assert_eq!(std::fs::read_to_string(&calls).unwrap(), "x");
 
-            // WHY: a different length invalidates the positive entry without relying on filesystem
-            // timestamp resolution.
+            // A different length invalidates the positive entry without relying
+            // on filesystem timestamp resolution.
             write_script(12);
             assert_eq!(JjEnv::resolve_bundled_or_path(bin), "jj");
             assert_eq!(JjEnv::resolve_bundled_or_path(bin), "jj");
@@ -1580,8 +1893,8 @@ mod cleanup_transition_tests {
 
     #[test]
     fn operation_budget_cleanup_stops_forward_retries_on_existing_clones() {
-        // WHY: the login-shell PATH is probed once per process; that cold probe must not consume
-        // the cleanup window under test.
+        // Command construction resolves the login-shell PATH once per process;
+        // that cold probe must not consume the cleanup window under test.
         let _ = cairn_platform::env::get_user_path();
         let temp = tempfile::tempdir().unwrap();
         let original = JjEnv::with_binary("unused-jj", temp.path());

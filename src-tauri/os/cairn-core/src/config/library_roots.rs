@@ -17,7 +17,7 @@ use std::path::Path;
 use cairn_config::library::{LibraryRoots, ProjectLayer};
 
 use super::project_source_context::ProjectSourceContext;
-use cairn_core_base::storage::{run_db_blocking, LocalDb};
+use crate::storage::{run_db_blocking, LocalDb};
 
 /// The project layer `ctx` selects.
 pub fn project_layer(ctx: &ProjectSourceContext) -> ProjectLayer {
@@ -73,9 +73,7 @@ pub fn contextual_packages(
 /// Refuse a direct file write to `path` when it lies inside a committed store
 /// view under the Cairn home `config_dir`, whatever project it belongs to.
 pub fn refuse_store_view_path(config_dir: &Path, path: &Path) -> Result<(), String> {
-    if path.starts_with(cairn_core_base::project_config_store::views_root(
-        config_dir,
-    )) {
+    if path.starts_with(super::project_config_store::views_root(config_dir)) {
         return Err(format!(
             "{} is part of a committed project config store view, which this save cannot write directly. Edit the definition through a library write, which records an attributed store commit. Nothing was changed.",
             path.display()

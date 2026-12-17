@@ -20,20 +20,20 @@
 use std::path::Path;
 use std::time::Duration;
 
+use crate::config::project_config_store::{
+    concurrent_change_refusal, ProjectConfigStore, StoreEffect, WorkspaceSnapshot,
+};
 use crate::config::project_settings::{
     load_project_settings_strict, prepare_project_settings, rebase_project_settings,
     PreparedProjectSettings, ProjectConfigError, ProjectSettingsFile, SettingsRebaseError,
 };
 use cairn_config::project_source::ProjectConfigSource;
-use cairn_core_base::project_config_store::{
-    concurrent_change_refusal, ProjectConfigStore, StoreEffect, WorkspaceSnapshot,
-};
 
 const SETTINGS_FILE: &str = "config.yaml";
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::orchestrator::{JjStoreGuard, Orchestrator, StoreLockClass};
+use crate::storage::LocalDb;
 use cairn_common::identity::PrincipalRef;
-use cairn_core_base::storage::LocalDb;
 
 /// How the config file's `defaultBranch` follows a default change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -78,7 +78,7 @@ async fn store_witness<'a>(
     held: Option<&'a JjStoreGuard>,
     timeout: Duration,
 ) -> Result<StoreWitness<'a>, String> {
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
     if let Some(guard) = held.filter(|guard| guard.covers(&store)) {
         return Ok(StoreWitness::Lent(guard));
     }
@@ -178,7 +178,7 @@ async fn write_project_settings_within<T>(
             change.branch.to_string(),
         );
         let record = async move {
-            let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &id)
+            let db = crate::execution::routing::owning_db_for_project(&orch.db, &id)
                 .await
                 .map_err(|error| error.to_string())?;
             let witness = store_witness(&orch, &repo, None, timeout).await?;
@@ -328,7 +328,7 @@ pub async fn write_workspace_settings_document<T>(
     let prepared = prepare()?;
     let (output, published) = publish_settings(orch, context, principal, prepared)?;
     if let Some(witness) = witness {
-        let stored = cairn_core_base::projects::crud::get_db(db, &context.project_id)
+        let stored = crate::projects::crud::get_db(db, &context.project_id)
             .await
             .map_err(|error| error.to_string())?
             .ok_or("project no longer exists")?
@@ -352,10 +352,10 @@ mod tests;
 pub mod testing {
     use super::*;
     use crate::config::project_settings::load_project_settings_read_only;
-    use cairn_core_base::db::DbState;
+    use crate::db::DbState;
 
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -367,11 +367,11 @@ pub mod testing {
 
     impl Fixture {
         pub fn store(&self) -> PathBuf {
-            cairn_core_base::jj::project_store_dir(&self.orch.config_dir, &self.repo)
+            crate::jj::project_store_dir(&self.orch.config_dir, &self.repo)
         }
 
         pub async fn stored_default(&self) -> Option<String> {
-            cairn_core_base::projects::crud::get_db(&self.orch.db.local, "p")
+            crate::projects::crud::get_db(&self.orch.db.local, "p")
                 .await
                 .unwrap()
                 .unwrap()
@@ -419,10 +419,9 @@ pub mod testing {
         }
         let config_dir = root.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let db =
-            cairn_core_base::storage::LocalDb::open_migrated_for_test(root.path().join("cairn.db"))
-                .await
-                .unwrap();
+        let db = crate::storage::LocalDb::open_migrated_for_test(root.path().join("cairn.db"))
+            .await
+            .unwrap();
         let repo_path = repo.to_string_lossy().into_owned();
         db.execute(
             "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w', 'W', 1, 1)",

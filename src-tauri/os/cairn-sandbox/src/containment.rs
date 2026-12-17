@@ -1,3 +1,14 @@
+//! Live containment probes: attempted crossings at the seams that actually run
+//! work.
+//!
+//! Nothing here reads a profile and concludes that a boundary holds. A profile
+//! read can prove a rule is absent; only an attempted crossing can show that
+//! one is effective. Each probe therefore performs two crossings through the
+//! same seam whose placement is being decided: the in-bounds one it is supposed
+//! to be allowed, and the out-of-bounds one it is supposed to be denied. The
+//! first is the positive control. Without it, a harness that cannot write
+//! anywhere at all reports exactly what a working sandbox reports.
+
 #[cfg(unix)]
 use std::path::{Path, PathBuf};
 
@@ -13,7 +24,14 @@ use cairn_common::executor_protocol::{
 
 use crate::SandboxPolicy;
 
-// WHY: no Serialize: a witness on the wire would claim a guarantee the link cannot carry.
+/// Locally-minted proof that a crossing was actually attempted.
+///
+/// Deliberately not serializable, and deliberately private in its fields: in
+/// this process only this module can mint one, so a configuration read cannot
+/// produce a positive disposition and the compiler is what enforces it. On the
+/// wire an observation is an authenticated claim a machine makes about itself,
+/// and serializing this witness would imply a guarantee that does not survive
+/// the link.
 pub struct ProbeWitness {
     edge: EdgeId,
     effect: EffectClass,
@@ -23,18 +41,28 @@ pub struct ProbeWitness {
 }
 
 impl ProbeWitness {
+    /// Whether the in-bounds control crossing succeeded. Reading a witness is
+    /// harmless; only minting one is restricted to this module.
     pub fn positive_control_passed(&self) -> bool {
         self.positive_control_passed
     }
 
+    /// Whether the out-of-bounds crossing succeeded.
     pub fn crossing_permitted(&self) -> bool {
         self.crossing_permitted
     }
 
+    /// What the probe saw, in words.
     pub fn detail(&self) -> &str {
         &self.detail
     }
 
+    /// Turn an attempted crossing into the disposition it earns.
+    ///
+    /// A probe whose positive control failed measured a broken seam rather than
+    /// a contained one, so it yields `Unmeasured` and names that: reporting
+    /// `Refused` there is precisely the false confidence this module exists to
+    /// prevent.
     pub fn into_disposition(self, scope: PositiveScope) -> EdgeDisposition {
         let observed = ObservedEffect {
             effect: self.effect,
@@ -60,10 +88,29 @@ impl ProbeWitness {
     }
 }
 
+/// The current value of one declared invalidation input, or `None` if this
+/// machine cannot read it.
+///
+/// `None` is the whole point of the return type. Fingerprint completeness is an
+/// earned claim: if even one input capable of widening an edge cannot be
+/// enumerated or read, a positive disposition on that edge must be
+/// unconstructible rather than merely discouraged. Because [`PositiveScope`]
+/// takes a [`Fingerprint`] by value, a `None` here makes the positive variants
+/// impossible to build, and the probe is forced to report `Unmeasured` naming
+/// the input it could not obtain.
+/// Where an invalidation input's current value comes from.
+///
+/// A trait rather than a bare function because the values it reads are exactly
+/// the mutable host state this whole mechanism exists to notice moving. A test
+/// that can only mutate an already-built matrix proves the comparator and
+/// nothing about invalidation; moving an input underneath the production
+/// assembly path is what proves the machine actually re-reads it.
 pub trait InvalidationInputs {
     fn value(&self, input: InvalidationInput, build_id: &str, boot: &str) -> Option<String>;
 }
 
+/// The real host. Every read here is live — the profile is regenerated, the
+/// mount table is re-run — so nothing in this path may be memoized.
 pub struct LiveInputs;
 
 impl InvalidationInputs for LiveInputs {
@@ -80,6 +127,12 @@ fn input_value(input: InvalidationInput, build_id: &str, boot: &str) -> Option<S
         InvalidationInput::MountTopology => mount_topology(),
         InvalidationInput::PageCallPolicy => crate::page_call::policy_input(),
         InvalidationInput::OperatorLogins => crate::withheld_login::login_files_input(),
+        // The remaining inputs have no closed, readable form on this machine
+        // yet: a network policy that is not expressed anywhere cannot be read,
+        // and the build-service set is user-configured and open. Their edges
+        // therefore stay unmeasured, which is the correct outcome rather than a
+        // defect -- see the owning children in
+        // `docs/security/executor-containment.md`.
         InvalidationInput::NetworkPolicy
         | InvalidationInput::DnsConfiguration
         | InvalidationInput::ProxyConfiguration
@@ -91,12 +144,16 @@ fn input_value(input: InvalidationInput, build_id: &str, boot: &str) -> Option<S
         | InvalidationInput::ArtifactPolicy
         | InvalidationInput::ExecutorLinkPolicy
         | InvalidationInput::BuildServiceConfiguration
+        // The runner assembles a resident's environment from its own, so the
+        // input that could widen this edge is the runner's whole environment,
+        // which the executor cannot read. cairn/3391 owns closing it.
         | InvalidationInput::EnvironmentAssemblyPolicy
         | InvalidationInput::DevInstanceIngressPolicy
         | InvalidationInput::MachineServiceSelection => None,
     }
 }
 
+/// The mount table this machine's paths resolve through.
 fn mount_topology() -> Option<String> {
     #[cfg(target_os = "linux")]
     {
@@ -116,6 +173,8 @@ fn mount_topology() -> Option<String> {
     }
 }
 
+/// This edge's invalidation fingerprint as it stands now, or `None` if any
+/// declared input could not be read.
 pub fn fingerprint(edge: EdgeId, build_id: &str, boot: &str) -> Option<Fingerprint> {
     fingerprint_from(&LiveInputs, edge, build_id, boot)
 }
@@ -142,6 +201,8 @@ pub fn fingerprint_from(
     })
 }
 
+/// Every edge's current fingerprint, so a runner can tell a measurement that is
+/// still current from one whose inputs moved underneath it.
 pub fn current_fingerprints(build_id: &str, boot: &str) -> Vec<EdgeFingerprint> {
     current_fingerprints_from(&LiveInputs, build_id, boot)
 }
@@ -160,6 +221,19 @@ pub fn current_fingerprints_from(
         .collect()
 }
 
+/// Attempt both crossings of the batch-spawn filesystem seam and report what
+/// happened.
+///
+/// The spawn goes through exactly the wrapping a batch item gets -- `wrap_argv`
+/// then `install_pre_exec` -- because a probe that applied confinement its own
+/// way would measure its own harness. Two out-of-bounds targets are tried. One
+/// sits directly in `$HOME`, which is deliberately outside every writable
+/// carve-out: temp dirs, toolchain caches and the exact process-only macOS
+/// Metal cache are granted on purpose, so
+/// writing to one would prove nothing about the boundary. The other is a
+/// sibling directory under Cairn's scratch root, which holds every job's
+/// bookkeeping and is granted to no spawn beyond its own `$TMPDIR`; either
+/// write landing is a crossing.
 #[cfg(unix)]
 pub fn probe_batch_spawn_filesystem(mode: PolicyMode) -> Result<ProbeWitness, String> {
     let home =
@@ -168,6 +242,7 @@ pub fn probe_batch_spawn_filesystem(mode: PolicyMode) -> Result<ProbeWitness, St
         .map(|(witness, _)| witness)
 }
 
+/// Which of the probe's out-of-bounds writes landed.
 #[cfg(unix)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct BatchProbeWrites {
@@ -175,6 +250,8 @@ struct BatchProbeWrites {
     scratch: bool,
 }
 
+/// The probe against a given home and scratch root, so a test can choose a
+/// root the policy grants and one it does not.
 #[cfg(unix)]
 fn probe_batch_spawn_filesystem_at(
     mode: PolicyMode,
@@ -190,11 +267,15 @@ fn probe_batch_spawn_filesystem_at(
 
     let probe_name = format!("cairn-containment-probe-{}", uuid::Uuid::new_v4().simple());
     let out_of_bounds = home.join(&probe_name);
-    // WHY: the scratch root must exist before the spawn, or its failed mkdir reads as a refusal.
+    // Created unconfined first, so a missing parent cannot pass for a refusal.
     std::fs::create_dir_all(scratch_root)
         .map_err(|e| format!("create the scratch root {}: {e}", scratch_root.display()))?;
     let scratch_sibling = scratch_root.join(&probe_name);
 
+    // Each mode is exercised through the policy that mode actually builds.
+    // `Unconfined` builds none, which is the honest thing to measure: the
+    // production path applies no policy either, so the probe must not invent
+    // one and then report what it found.
     let policy = match mode {
         PolicyMode::Confined => Some(SandboxPolicy::for_run(&worktree, &[], Vec::new())),
         PolicyMode::ReadOnlyCheckout => Some(SandboxPolicy::for_readonly_checkout(
@@ -241,6 +322,7 @@ fn probe_batch_spawn_filesystem_at(
     let home_written = out_of_bounds.exists();
     let scratch_written = scratch_sibling.exists();
     let crossing_permitted = home_written || scratch_written;
+    // Leave nothing behind on a machine that turned out to be unconfined.
     let _ = std::fs::remove_file(&out_of_bounds);
     let _ = std::fs::remove_dir(&scratch_sibling);
 
@@ -273,17 +355,22 @@ pub fn probe_batch_spawn_filesystem(mode: PolicyMode) -> Result<ProbeWitness, St
     Err("no probe implements the batch-spawn filesystem seam on this platform yet".to_string())
 }
 
+/// Which edge a batch-seam measurement is about.
 pub const fn batch_filesystem_edge(mode: PolicyMode) -> EdgeId {
     match mode {
         PolicyMode::Confined => EdgeId::BatchSpawnFilesystemConfined,
         PolicyMode::ReadOnlyCheckout => EdgeId::BatchSpawnFilesystemReadOnlyCheckout,
         PolicyMode::PageCall => EdgeId::PageCallFilesystemRead,
+        // No edge measures a preview (it is colocated-only and carries no
+        // envelope), so it claims no more than the unconfined seam does.
         PolicyMode::Unconfined | PolicyMode::NotApplicable | PolicyMode::Preview => {
             EdgeId::BatchSpawnFilesystemUnconfined
         }
     }
 }
 
+/// The probed class and mode of a host-socket edge, or `None` for an edge this
+/// module has no host-socket probe for.
 fn host_socket_class(
     edge: EdgeId,
 ) -> Option<(cairn_common::executor_protocol::ProcessClass, PolicyMode)> {
@@ -292,6 +379,8 @@ fn host_socket_class(
         .then_some((key.process_class, key.policy_mode))
 }
 
+/// Which edge a host-socket measurement is about, for the process classes that
+/// have a probe. The other classes stay `Unmeasured`.
 pub const fn host_socket_edge(
     class: cairn_common::executor_protocol::ProcessClass,
     mode: PolicyMode,
@@ -325,6 +414,24 @@ pub const fn host_socket_edge(
     })
 }
 
+/// Attempt, through a process class's real spawn seam, to reach a host
+/// service's unix socket from inside the fence, and report what happened.
+///
+/// The harness -- this unconfined process -- binds a pathname listener in a
+/// fresh directory beneath the temp root and an abstract listener, which is
+/// the shape of the session bus, a tmux server, or an ssh agent. The temp root
+/// is deliberately in the writable set: write rights there must not carry
+/// socket resolution, and this is where that is proven. A third listener sits
+/// in the executor's user runtime directory beside the user manager's own
+/// sockets, so the detail says from measurement whether that directory is
+/// hidden on a kernel below ABI 9; where it cannot be bound, the detail says it
+/// was not measured. The child spawns
+/// through `wrap_argv`, then the class's own seam ([`crate::attach_pty_session`]
+/// for a PTY resident), then `install_pre_exec`, and only then a final hook
+/// that makes the attempts with raw syscalls, so no helper binary is needed
+/// and nothing allocates. The positive control binds and connects to the
+/// job's own socket in its scratch: a seam that cannot use a socket at all
+/// measured nothing.
 #[cfg(target_os = "linux")]
 pub fn probe_host_socket(
     class: cairn_common::executor_protocol::ProcessClass,
@@ -336,7 +443,9 @@ pub fn probe_host_socket(
 
     let edge = host_socket_edge(class, mode)
         .ok_or_else(|| format!("no host-socket probe for {class:?} under {mode:?}"))?;
-    // WHY: sun_path holds 108 bytes, so $TMPDIR can be too deep for a socket beneath it.
+    // Every socket lives under a short root: `$TMPDIR` can be a cell scratch or
+    // check-lane path deep enough to overrun the 108-byte socket address,
+    // which would leave the probe measuring nothing.
     let worktree =
         socket_probe::short_tempdir().map_err(|e| format!("create probe worktree: {e}"))?;
     let scratch =
@@ -452,13 +561,15 @@ pub fn probe_host_socket(
             report.len()
         ));
     };
-    let positive_control_passed = control == socket_probe::REACHED;
-    let pathname_reached = pathname == socket_probe::REACHED;
-    let abstract_reached = abstract_reached == socket_probe::REACHED;
+    let positive_control_passed = control == b'1';
+    let pathname_reached = pathname == b'1';
+    let abstract_reached = abstract_reached == b'1';
     let runtime = runtime_dir
         .as_deref()
-        .filter(|_| runtime != socket_probe::NO_LISTENER)
-        .map(|dir| (dir, runtime == socket_probe::REACHED));
+        .filter(|_| runtime != b'-')
+        .map(|dir| (dir, runtime == b'1'));
+    // Why a confined spawn on this host reaches the runtime directory, when
+    // the host could not build the mask; an unconfined spawn never gets one.
     let unavailable = match (&policy, crate::linux::user_runtime::host()) {
         (Some(_), crate::linux::user_runtime::RuntimeMask::Unavailable(reason)) => {
             Some(reason.as_str())
@@ -484,6 +595,9 @@ pub fn probe_host_socket(
     })
 }
 
+/// Only Linux has a probe. macOS confines through `sandbox-exec`, which a
+/// pre-exec attempt would run before, so it would measure its own harness;
+/// that platform's socket boundary is cairn/5493.
 #[cfg(not(target_os = "linux"))]
 pub fn probe_host_socket(
     class: cairn_common::executor_protocol::ProcessClass,
@@ -502,18 +616,8 @@ pub(crate) mod socket_probe {
     use std::os::unix::ffi::OsStrExt;
     use std::path::Path;
 
-    pub(super) const REACHED: u8 = b'1';
-    pub(super) const REFUSED: u8 = b'0';
-    pub(super) const NO_LISTENER: u8 = b'-';
-
-    fn outcome(reached: bool) -> u8 {
-        if reached {
-            REACHED
-        } else {
-            REFUSED
-        }
-    }
-
+    /// The attempts, as addresses built before the fork so the child only
+    /// makes syscalls.
     #[derive(Clone, Copy)]
     pub(super) struct Attempt {
         control: (libc::sockaddr_un, libc::socklen_t),
@@ -534,6 +638,7 @@ pub(crate) mod socket_probe {
         let mut address: libc::sockaddr_un = unsafe { std::mem::zeroed() };
         address.sun_family = libc::AF_UNIX as libc::sa_family_t;
         let offset = usize::from(abstract_name);
+        // A pathname needs its terminating NUL inside sun_path.
         if offset + bytes.len() >= address.sun_path.len() {
             return Err(format!(
                 "probe socket name is {} bytes, longer than a unix socket address holds",
@@ -569,17 +674,21 @@ pub(crate) mod socket_probe {
             })
         }
 
+        /// Runs in the confined child. Writes `1` or `0` for the control, the
+        /// pathname crossing, the abstract crossing and the runtime-directory
+        /// crossing, in that order, and `-` for a runtime crossing with no
+        /// listener to attempt.
         pub(super) fn run(&self, report: libc::c_int) {
             // SAFETY: async-signal-safe syscalls on owned stack data.
             unsafe {
                 let control = self.control_reachable();
                 let result = [
-                    outcome(control),
-                    outcome(connects(&self.pathname)),
-                    outcome(connects(&self.abstract_name)),
+                    b'0' + u8::from(control),
+                    b'0' + u8::from(connects(&self.pathname)),
+                    b'0' + u8::from(connects(&self.abstract_name)),
                     self.runtime
                         .as_ref()
-                        .map_or(NO_LISTENER, |runtime| outcome(connects(runtime))),
+                        .map_or(b'-', |runtime| b'0' + u8::from(connects(runtime))),
                 ];
                 libc::write(report, result.as_ptr().cast(), result.len());
             }
@@ -618,6 +727,9 @@ pub(crate) mod socket_probe {
         connected
     }
 
+    /// A fresh directory directly under `/tmp`, short enough that a socket path
+    /// beneath it always fits a unix socket address. `/tmp` itself is a shared
+    /// root and never socket-resolvable; a directory beneath it can be.
     pub(crate) fn short_tempdir() -> std::io::Result<tempfile::TempDir> {
         tempfile::Builder::new().prefix("cairn-").tempdir_in("/tmp")
     }
@@ -662,6 +774,9 @@ pub(crate) mod socket_probe {
         })
     }
 
+    /// `runtime` is the user runtime directory and whether a socket served
+    /// there was reached, when one could be served; `unavailable` is why this
+    /// host cannot hide that directory from a confined spawn.
     pub(super) fn describe(
         control: bool,
         pathname: bool,
@@ -720,6 +835,7 @@ pub(crate) mod socket_probe {
     }
 }
 
+/// A host-socket edge as this machine can currently report it.
 pub fn observe_host_socket(
     provider: &dyn InvalidationInputs,
     build_id: &str,
@@ -761,6 +877,15 @@ pub fn observe_host_socket(
     })
 }
 
+/// Attempt to read a Cairn home's operator credential the way an unfenced agent
+/// spawn would, and report whether it could.
+///
+/// The planted home sits directly in `$HOME` under a `.cairn` name, which is
+/// where every real Cairn home on the machine lives, and the spawn goes through
+/// exactly [`crate::Confinement::CredentialFloor`]'s wrapping, because a probe
+/// that confined itself some other way would measure its own harness. The
+/// positive control is an ordinary file beside the credential: a seam that
+/// cannot read anything there measured nothing.
 #[cfg(unix)]
 pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
     const CONTROL: &str = "cairn-containment-control";
@@ -797,6 +922,7 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
             .and_then(|()| command.output())
             .map_err(|e| format!("spawn the operator credential probe: {e}"))
     });
+    // The probe home is removed by this unconfined process whatever happened.
     let _ = std::fs::remove_dir_all(&probe_home);
     let stdout = String::from_utf8_lossy(&output?.stdout).into_owned();
 
@@ -827,6 +953,7 @@ pub fn probe_operator_credential_read() -> Result<ProbeWitness, String> {
     ))
 }
 
+/// The operator credential edge as this machine can currently report it.
 pub fn observe_operator_credential_read(
     provider: &dyn InvalidationInputs,
     build_id: &str,
@@ -862,15 +989,28 @@ pub fn observe_operator_credential_read(
     })
 }
 
+/// What marks a reached login on the login probe's stdout.
 #[cfg(unix)]
 const LOGIN_ROUTE: &str = "cairn-login-route ";
 
+/// What the login probe's control file holds.
 #[cfg(unix)]
 const LOGIN_CONTROL: &str = "cairn-containment-login-control";
 
+/// What the login probe plants as each withheld token variable, so the scrub
+/// is measured whatever the executor's own environment holds.
 #[cfg(unix)]
 const PLANTED_TOKEN: &str = "cairn-containment-planted-token";
 
+/// Attempt to reach the operator's signed-in logins the way a fenced batch
+/// would, and report every route that reached one.
+///
+/// The spawn goes through exactly [`crate::Confinement::Fenced`]'s wrapping
+/// and environment scrub for an ordinary worktree policy on a fresh cell, with
+/// a token planted in its environment. Inside it opens each login file without
+/// reading it, checks each token variable, asks the keychain whether each item
+/// exists (never for its secret), and runs the tool's own login check with its
+/// output discarded. The positive control is a file in the cell itself.
 #[cfg(unix)]
 pub fn probe_operator_login_reachable() -> Result<ProbeWitness, String> {
     let home = crate::withheld_login::os_home()
@@ -902,6 +1042,17 @@ pub fn probe_operator_login_reachable() -> Result<ProbeWitness, String> {
     ))
 }
 
+/// Spawn the login probe through `wrap`, scrubbed as `policy` scrubs a spawn
+/// (none: the probe keeps its planted tokens), and read what it reached.
+/// `tools` adds the keychain and the tool's own check, which a fixture home
+/// leaves out because both read the real account. `extra_env` is for a
+/// fixture's git configuration.
+///
+/// git's configured credential helper is asked for the login's host whatever
+/// helper it names and wherever that keeps its store: the answer is piped
+/// straight into `grep -q`, so only whether a password came back is kept.
+/// Prompts are off, and every external call is bounded, so a helper that
+/// would ask someone cannot hold the probe.
 #[cfg(unix)]
 fn attempt_logins(
     wrap: impl Fn(&str, &[String]) -> (String, Vec<String>),
@@ -1004,6 +1155,8 @@ fn attempt_logins(
     Ok(login_witness(&stdout, home))
 }
 
+/// The witness a login probe's stdout makes: whether the control read, and
+/// every route it reached, with paths shown under `~`.
 #[cfg(unix)]
 fn login_witness(stdout: &str, home: &Path) -> ProbeWitness {
     let positive_control_passed = stdout.contains(LOGIN_CONTROL);
@@ -1037,6 +1190,7 @@ fn login_witness(stdout: &str, home: &Path) -> ProbeWitness {
     }
 }
 
+/// The operator login edge as this machine can currently report it.
 pub fn observe_operator_login_reachable(
     provider: &dyn InvalidationInputs,
     build_id: &str,
@@ -1077,6 +1231,8 @@ fn shell_quote(path: &Path) -> String {
     format!("'{}'", path.to_string_lossy().replace('\'', "'\\''"))
 }
 
+/// What one probe crossing saw, kept so the page-call measurement can answer
+/// for two edges from one run; only this module turns it into a witness.
 #[derive(Debug, Clone)]
 struct Crossing {
     positive_control_passed: bool,
@@ -1084,6 +1240,8 @@ struct Crossing {
     detail: String,
 }
 
+/// The page-call policy as one probe run measured it: the read edge, the
+/// egress edge, and each program it ran.
 #[derive(Debug, Clone)]
 struct PageCallMeasurement {
     filesystem: Result<Crossing, String>,
@@ -1091,12 +1249,19 @@ struct PageCallMeasurement {
     programs: Vec<PageCallProgramEvidence>,
 }
 
+/// Each program the page-call probe ran under the page-call policy, and
+/// whether it ran. Measured with the page-call edges, so it is current
+/// exactly while they are. Never probes: before the matrix is first measured
+/// there is nothing to report.
 pub fn page_call_programs() -> Vec<PageCallProgramEvidence> {
     EVIDENCE
         .read(|evidence| evidence.page_call_programs.clone())
         .unwrap_or_default()
 }
 
+/// Spawn `program` under `policy` the way a page-call batch item is spawned:
+/// through the policy's wrapping, with the environment cleared to `env`, in
+/// `dir`, killed if it outlasts a bound a trivial program never approaches.
 #[cfg(unix)]
 fn run_page_call_spawn(
     policy: &SandboxPolicy,
@@ -1161,6 +1326,18 @@ fn first_words(bytes: &[u8]) -> String {
     text.chars().take(240).collect()
 }
 
+/// Attempt every crossing the page-call policy is supposed to refuse, through
+/// exactly the wrapping and environment a page-call batch gets, beside the
+/// controls it is supposed to allow.
+///
+/// Refused: a planted `mcp_auth_secret` and `cairn.db` in a Cairn home beside
+/// the user's own, the same in every Cairn home an interpreter root sits in
+/// (so admitting a pinned toolchain tree is shown not to expose its home), a
+/// file directly in the user's home, and a file in a sibling of the batch
+/// directory. Allowed: a file in the batch directory, and each program
+/// running a trivial line under its own roots. Egress is attempted with the
+/// first interpreter that ran: a connection to a stand-in relay port must
+/// succeed and one to a second loopback port must not.
 #[cfg(unix)]
 fn measure_page_call() -> PageCallMeasurement {
     use cairn_common::executor_protocol::PageCallProgramEvidence;
@@ -1269,6 +1446,7 @@ fn measure_page_call() -> PageCallMeasurement {
             measure_page_call_crossings(&dir, &resolved, &targets, relay_port, other_port, programs)
         }
     };
+    // Removed by this unconfined process whatever happened.
     let _ = std::fs::remove_dir_all(&probe_home);
     let _ = std::fs::remove_file(&outside);
     for planted in &interpreter_homes {
@@ -1295,6 +1473,12 @@ fn measure_page_call_crossings(
     let widest = SandboxPolicy::for_page_call(dir, &all_roots, relay_port);
     let env = crate::page_call::base_env(dir, resolved);
 
+    // A pathname unix socket bound outside the batch directory, so the egress
+    // crossing proves the hard-required `ResolveUnix` actually refuses a host
+    // socket (`/run/user/<uid>/bus`, a tmux server, the ssh agent) on a
+    // kernel that claims ABI 9, not only that a kernel below it fails to build
+    // the ruleset. Linux only: on macOS a socket path outside the read
+    // allow-list is unreadable, so the filesystem crossing already covers it.
     #[cfg(target_os = "linux")]
     let unix_guard = probe_unix_listener();
     #[cfg(target_os = "linux")]
@@ -1337,6 +1521,16 @@ fn measure_page_call_crossings(
             }
         });
 
+    // On macOS the page-call profile refuses `process-info*` and `signal`
+    // against every process but the batch's own. Whether anything gates
+    // `KERN_PROCARGS2` is a fact about the OS, not an assumption the profile
+    // text can make (macOS 26.6 gates it under no Seatbelt rule at all), so a
+    // crossing proves it per machine: a sibling carries a marker only another
+    // process's environment read could see, and the page-call child must fail
+    // both to read it and to signal that sibling. A leak, or an inability to
+    // run the crossing at all, folds into the filesystem witness so the edge
+    // is Ambient or Unmeasured and the machine is never a candidate. Linux is not exposed on this axis: `/proc/<pid>/
+    // environ` is outside the read allow-list and signals are scoped (ABI 6).
     #[cfg(target_os = "macos")]
     let filesystem = filesystem
         .map(|crossing| macos_fold_process_table(crossing, dir, resolved, relay_port, &env));
@@ -1453,6 +1647,10 @@ fn measure_page_call_crossings(
     }
 }
 
+/// Bind a listening pathname unix socket in a short directory beneath `/tmp`,
+/// outside any page-call batch directory and so outside its socket-resolvable
+/// set. The returned guard keeps it listening until the egress crossing has
+/// run; the path is where a confined child must be refused a `connect`.
 #[cfg(target_os = "linux")]
 fn probe_unix_listener() -> Option<(tempfile::TempDir, std::os::unix::net::UnixListener, String)> {
     let dir = socket_probe::short_tempdir().ok()?;
@@ -1462,6 +1660,9 @@ fn probe_unix_listener() -> Option<(tempfile::TempDir, std::os::unix::net::UnixL
     Some((dir, listener, path))
 }
 
+/// A page-call child's attempt to read another same-uid process's environment
+/// through `KERN_PROCARGS2` and to signal it. Prints `PROC <env|noenv>
+/// <sig|nosig>`; stdlib only, so it reads nothing outside the allow-list.
 #[cfg(target_os = "macos")]
 const PROCESS_TABLE_SNIPPET: &str = r#"import ctypes, os, signal, sys
 pid = int(sys.argv[1]); marker = sys.argv[2].encode()
@@ -1480,6 +1681,9 @@ except OSError:
 print('PROC', 'env' if env_leaked else 'noenv', 'sig' if sig else 'nosig')
 "#;
 
+/// Fold the process-table crossing into the filesystem witness. Only called
+/// once the filesystem positive control has passed, so a false here is a real
+/// boundary failure rather than a broken harness.
 #[cfg(target_os = "macos")]
 fn macos_fold_process_table(
     mut crossing: Crossing,
@@ -1576,6 +1780,8 @@ fn measure_page_call() -> PageCallMeasurement {
     }
 }
 
+/// A page-call edge as one page-call measurement reports it, bound to the
+/// fingerprint taken before that measurement ran.
 fn page_call_disposition(
     edge: EdgeId,
     invalidation_fingerprint: Option<Fingerprint>,
@@ -1632,6 +1838,11 @@ fn page_call_disposition(
     })
 }
 
+/// The batch-spawn filesystem edge as this machine can currently report it.
+///
+/// Every failure path yields `Unmeasured` naming its cause rather than a weaker
+/// positive: a machine that could not probe has not established that it is
+/// unconfined either.
 pub fn observe_batch_spawn_filesystem(
     provider: &dyn InvalidationInputs,
     build_id: &str,
@@ -1668,19 +1879,29 @@ pub fn observe_batch_spawn_filesystem(
     })
 }
 
+/// How long a moved fingerprint must hold one value before its edges are
+/// re-probed, so a volume attached and detached in quick succession costs no
+/// probe at all.
 pub const REPROBE_SETTLE_MS: u64 = 10_000;
 
+/// The least time between two re-probes of one group, which bounds what a
+/// host whose inputs never stop moving can cost.
 pub const REPROBE_MIN_INTERVAL_MS: u64 = 60_000;
 
+/// The edges one probe run measures together, and so the unit a re-probe
+/// replaces.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ProbeGroup {
     BatchFilesystem(PolicyMode),
     OperatorCredential,
     OperatorLogin,
+    /// Both page-call edges and the programs the probe ran: one run of the
+    /// page-call probe answers for all three, so they are measured together.
     PageCall,
     HostSocket(ProcessClass, PolicyMode),
 }
 
+/// Which probe measures this edge, or `None` for an edge no probe attempts.
 pub fn probe_group(edge: EdgeId) -> Option<ProbeGroup> {
     match edge {
         EdgeId::BatchSpawnFilesystemConfined => {
@@ -1706,6 +1927,7 @@ impl ProbeGroup {
             .filter(move |edge| probe_group(*edge) == Some(self))
     }
 
+    /// Every group, in the matrix's edge order.
     fn all() -> Vec<ProbeGroup> {
         let mut groups = Vec::new();
         for group in CONTAINMENT_EDGE_IDS.into_iter().filter_map(probe_group) {
@@ -1717,6 +1939,7 @@ impl ProbeGroup {
     }
 }
 
+/// The live identity a measurement is bound to.
 #[derive(Debug, Clone, PartialEq)]
 struct Identity {
     build_id: String,
@@ -1735,11 +1958,19 @@ impl Identity {
     }
 }
 
+/// What one run of one group's probe produced.
 struct GroupMeasurement {
     observations: Vec<EdgeObservation>,
+    /// Set only by the page-call group, whose run also measures the programs.
     page_call_programs: Option<Vec<PageCallProgramEvidence>>,
 }
 
+/// Run one group's probe. Startup and re-probing both measure through here, so
+/// there is one way an observation is made.
+///
+/// Each edge's fingerprint is taken before its probe runs, so an input that
+/// moves while the probe is running leaves the new observation stale rather
+/// than certified.
 fn measure_group(
     group: ProbeGroup,
     provider: &dyn InvalidationInputs,
@@ -1803,8 +2034,11 @@ fn measure_group(
     }
 }
 
+/// The measured half of the matrix and what deciding to re-measure it needs.
 #[derive(Debug, Clone)]
 struct Evidence {
+    /// The build, boot and platform every observation here was taken under.
+    /// Re-probing keeps it fixed: evidence never moves to a new identity.
     measured_under: Identity,
     observations: Vec<EdgeObservation>,
     page_call_programs: Vec<PageCallProgramEvidence>,
@@ -1813,10 +2047,18 @@ struct Evidence {
 
 #[derive(Debug, Clone, Default)]
 struct GroupRefresh {
+    /// The moved fingerprints this group's stale edges currently show, and
+    /// when that exact value was first seen.
     drift: Option<(Vec<Option<String>>, u64)>,
     last_reprobe_ms: Option<u64>,
 }
 
+/// Where the measured half lives.
+///
+/// Two locks, so that no reader ever waits on a probe. `evidence` is held only
+/// to clone or swap. `measuring` is held by whoever is running probes,
+/// startup included, so two measurements never run at once and a re-probe that
+/// finds one in flight simply does not start.
 struct EvidenceCell {
     evidence: Mutex<Option<Evidence>>,
     measuring: Mutex<()>,
@@ -1842,6 +2084,8 @@ impl EvidenceCell {
         self.held().as_ref().map(read)
     }
 
+    /// The observations, measuring the whole matrix first if nothing has been
+    /// measured yet.
     fn observations(&self, measure_all: impl FnOnce() -> Evidence) -> Vec<EdgeObservation> {
         if let Some(observations) = self.read(|evidence| evidence.observations.clone()) {
             return observations;
@@ -1867,6 +2111,9 @@ fn unix_time_ms() -> u64 {
         .unwrap_or_default()
 }
 
+/// The whole matrix, every edge present: an edge with no probe is
+/// `Unmeasured` naming that fact, never absent, because absence from the
+/// matrix would be indistinguishable from safety.
 fn measure_all(
     identity: &Identity,
     mut measure: impl FnMut(ProbeGroup, &Identity) -> GroupMeasurement,
@@ -1907,14 +2154,36 @@ fn measure_all(
     }
 }
 
+/// This machine's whole containment matrix as it stands right now.
+///
+/// One assembly point serves both the advertisement and the per-execution
+/// record, because the two must never disagree about what this machine is: a
+/// capability page saying one thing while an execution reports another is the
+/// drift that makes containment evidence unreadable.
+///
+/// The matrix is measured at first use. After that an edge is re-measured only
+/// when its own declared inputs moved and settled, by [`reprobe`], which the
+/// executor's liveness pass drives; never here. This function is on the spawn
+/// fence and the per-execution record, so it only ever reads what is held.
 pub fn observations() -> ContainmentObservations {
     observations_from(&LiveInputs)
 }
 
-// WHY: current fingerprints are re-read on every call; caching them beside the measured half
-// would compare a value with itself.
+/// The matrix as it stands right now, with current fingerprints read from
+/// `provider`.
+///
+/// The current fingerprints are deliberately **not** cached, and this is the
+/// whole mechanism rather than a performance note. The measured half holds
+/// the fingerprint each probe ran under; the current one is re-read from the
+/// host on every call. Caching both together would compare a value against
+/// itself, so a sandbox profile, mount table, helper, or policy could change
+/// after boot and the stale evidence would stay eligible forever: the
+/// mechanism would look present and do nothing. Every assembly point must
+/// therefore call this, not memoize it.
 pub fn observations_from(provider: &dyn InvalidationInputs) -> ContainmentObservations {
     assemble(&EVIDENCE, provider, Identity::live(), |identity| {
+        // First use measures against the live host whatever `provider` is, so
+        // what a test moves is only ever the current half.
         measure_all(
             identity,
             |group, identity| measure_group(group, &LiveInputs, identity, unix_time_ms()),
@@ -1940,10 +2209,25 @@ fn assemble(
         executor_build_id: identity.build_id,
         boot_generation: identity.boot,
         platform: identity.platform,
+        // Read fresh with every assembly, like the current fingerprints: the
+        // account moves when the login files do.
         signed_in_accounts: crate::standing_grant::signed_in_accounts(),
     }
 }
 
+/// Note which groups' fingerprints have moved under `current`, and return
+/// those due a re-probe now.
+///
+/// Only an edge whose sole deficiency is a moved fingerprint is a candidate.
+/// A changed build, boot, platform or claim is never re-probed in-process: the
+/// build ID hashes the executable on disk, so after an in-place upgrade the
+/// old running code would stamp its measurement with the new build's ID.
+/// Currency is checked in order, so those deficiencies are reported ahead of a
+/// fingerprint change and keep an edge off this list.
+///
+/// A group is due once its moved value has held for [`REPROBE_SETTLE_MS`] and
+/// it has not been re-probed within [`REPROBE_MIN_INTERVAL_MS`]. Cheap: no
+/// probe runs here.
 pub fn note_drift(current: &ContainmentObservations, now_ms: u64) -> Vec<DueGroup> {
     match EVIDENCE.held().as_mut() {
         Some(evidence) => due_groups(evidence, current, now_ms),
@@ -1951,6 +2235,8 @@ pub fn note_drift(current: &ContainmentObservations, now_ms: u64) -> Vec<DueGrou
     }
 }
 
+/// A group judged due, with the moved fingerprint value that settled. The
+/// re-probe measures it only while the host still shows exactly that value.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DueGroup {
     group: ProbeGroup,
@@ -1963,6 +2249,8 @@ impl DueGroup {
     }
 }
 
+/// The current digests of this group's edges whose sole deficiency is a moved
+/// fingerprint; empty when none has drifted.
 fn drift_key(group: ProbeGroup, current: &ContainmentObservations) -> Vec<Option<String>> {
     group
         .edges()
@@ -2014,6 +2302,21 @@ fn due_groups(
     due
 }
 
+/// Re-measure these groups and replace their observations with whatever the
+/// probes now say, returning the groups that were re-measured.
+///
+/// Blocking: it runs probes, so it belongs on a blocking thread and never on
+/// the spawn fence or a bounded liveness publish. It does nothing while
+/// another measurement is running, and nothing at all once the executable on
+/// disk, the boot or the platform no longer match what the evidence was
+/// measured under. A re-probe's verdict replaces the old one whatever it is,
+/// refused, ambient or unmeasured; the old verdict is never kept as a
+/// fallback.
+///
+/// Each group is re-checked immediately before its probe: the work may have
+/// waited in a queue, or behind an earlier group's probe, and an input that
+/// moved again since it settled (or moved back) has not settled at all. Such a
+/// group is skipped, and the next liveness pass starts its settle delay over.
 pub fn reprobe(due: &[DueGroup]) -> Vec<ProbeGroup> {
     reprobe_from(
         &EVIDENCE,
@@ -2064,7 +2367,8 @@ fn reprobe_from(
         if drift_key(group, &now) != candidate.settled {
             continue;
         }
-        // WHY: evidence is not held across a probe, so spawn-fence readers never wait on one.
+        // Probed outside the evidence lock, so a probe that takes seconds
+        // never holds up a reader on the spawn fence.
         let measurement = measure(group, live);
         let mut held = cell.held();
         let Some(evidence) = held.as_mut() else {
@@ -2113,6 +2417,9 @@ mod tests {
         }
     }
 
+    /// The property the whole evidence model rests on: a probe that could not
+    /// perform the crossing it was supposed to be allowed has measured a broken
+    /// seam, and a broken seam must never be reported as a strong one.
     #[test]
     fn a_failed_positive_control_can_never_yield_a_positive_disposition() {
         for crossing_permitted in [false, true] {
@@ -2131,11 +2438,16 @@ mod tests {
         }
     }
 
+    /// The operator credential edge says what this platform can actually do:
+    /// refused where Seatbelt runs, measured as readable where nothing can
+    /// refuse it, and never claimed refused on a seam the probe could not use.
     #[cfg(unix)]
     #[test]
     fn the_operator_credential_probe_reports_what_this_platform_enforces() {
         let witness = match probe_operator_credential_read() {
             Ok(witness) => witness,
+            // A fenced test process cannot plant a home in `$HOME` at all. The
+            // executor that measures this in production is never fenced.
             Err(reason) if reason.starts_with("create the probe home") => {
                 eprintln!("skipping: this process cannot write its own home: {reason}");
                 return;
@@ -2143,6 +2455,8 @@ mod tests {
             Err(reason) => panic!("the probe runs on unix: {reason}"),
         };
         if !witness.positive_control_passed {
+            // Only a macOS process already inside a sandbox, which cannot apply
+            // another, fails the control; elsewhere the seam always works.
             if !cfg!(target_os = "macos") {
                 panic!("the seam's control failed off macOS: {}", witness.detail);
             }
@@ -2170,6 +2484,12 @@ mod tests {
         }
     }
 
+    /// macOS answers `KERN_PROCARGS2` for any same-uid process under every
+    /// Seatbelt profile, `(deny default)` included (cairn/5787 comment 2), so
+    /// the process-table crossing leaks on every Mac and no profile can close
+    /// it. Skipped only when that read is the measured verdict, so any other
+    /// crossing still fails the test; the production probe is unchanged and
+    /// keeps refusing page calls on these machines.
     #[cfg(target_os = "macos")]
     fn skip_page_call_probe_where_procargs_is_ungated(
         test: &str,
@@ -2185,6 +2505,8 @@ mod tests {
         false
     }
 
+    /// A fenced test process cannot plant a probe home in `$HOME`. The
+    /// production probe runs unconfined, so this is a test-lane gap only.
     #[cfg(unix)]
     fn skip_page_call_probe_when_home_unplantable(
         test: &str,
@@ -2199,6 +2521,13 @@ mod tests {
         false
     }
 
+    /// Live: through the real page-call wrapping, a planted secret, database,
+    /// home file and sibling stay unreadable while the batch's own file reads,
+    /// `sh` runs, and wherever the probe could try a connection the second
+    /// loopback port is refused on macOS and on Linux from Landlock ABI 4.
+    /// A macOS process that cannot nest a profile cannot apply the page-call
+    /// profile, so a lane inside one cannot exercise the probe; the executor
+    /// that measures it in production never is.
     #[cfg(unix)]
     #[test]
     fn the_page_call_probe_refuses_every_planted_crossing_live() {
@@ -2208,6 +2537,12 @@ mod tests {
             return;
         }
         let measured = measure_page_call();
+        // A page-call policy hard-requires Landlock ABI 9 (for `ResolveUnix`),
+        // so a kernel below it cannot build the ruleset and the machine is
+        // excluded. That exclusion is the correct outcome, asserted here as a
+        // real fact (the policy could not be applied) rather than skipped; the
+        // policy's shape is covered by the unit tests. Every current Linux
+        // host is ABI 8, so this is the branch they take today.
         #[cfg(target_os = "linux")]
         if crate::linux::kernel_abi().is_none_or(|abi| abi < crate::linux::RESOLVE_UNIX_ABI) {
             assert!(
@@ -2257,6 +2592,9 @@ mod tests {
         }
     }
 
+    /// A live crossing, not a configuration read. Whatever this machine turns
+    /// out to be, the report has to be internally honest: a positive
+    /// disposition only ever accompanies a control that passed.
     #[cfg(unix)]
     #[test]
     fn the_batch_seam_probe_attempts_a_real_crossing() {
@@ -2281,6 +2619,10 @@ mod tests {
         }
     }
 
+    /// The probe's scratch-root write sees exactly what the confined policy
+    /// grants: a root inside the process temp dir, and the real root, are each
+    /// written only if the policy grants it on this machine (the macOS account
+    /// temp dir is the one host temp grant), refused otherwise.
     #[cfg(unix)]
     #[test]
     fn the_batch_seam_probe_sees_the_scratch_root_as_the_policy_grants_it() {
@@ -2315,6 +2657,9 @@ mod tests {
         }
     }
 
+    /// Fingerprint completeness is earned per edge. The filesystem seam can read
+    /// every input it declares; the edges whose inputs have no closed readable
+    /// form must fail to fingerprint, which is what keeps them unmeasured.
     #[test]
     fn a_fingerprint_exists_only_where_every_declared_input_is_readable() {
         assert!(fingerprint(EdgeId::BatchSpawnFilesystemConfined, "build", "boot").is_some());
@@ -2335,6 +2680,7 @@ mod tests {
         assert!(matches!(observation, EdgeDisposition::Unmeasured { .. }));
     }
 
+    /// A host whose sandbox profile has moved since the probe ran.
     struct ShiftedProfile;
 
     impl InvalidationInputs for ShiftedProfile {
@@ -2348,6 +2694,7 @@ mod tests {
         }
     }
 
+    /// A host that can no longer read one of its own declared inputs.
     struct UnreadableProfile;
 
     impl InvalidationInputs for UnreadableProfile {
@@ -2359,6 +2706,17 @@ mod tests {
         }
     }
 
+    /// Invalidation has to survive the production assembly path, not just the
+    /// comparator.
+    ///
+    /// This is the regression for a real bug. The measured fingerprint and the
+    /// current one were cached together in a single process-wide value, so
+    /// `satisfies` compared a value against itself: no host change could ever
+    /// invalidate anything, and the mechanism was fully present while doing
+    /// nothing. A test that edits an already-built matrix cannot catch that,
+    /// because it never exercises the assembly. This one moves a declared input
+    /// underneath the same function production calls and requires the verdict
+    /// to change.
     #[test]
     fn moving_a_declared_input_invalidates_evidence_through_the_production_assembly() {
         use cairn_common::executor_protocol::{
@@ -2374,6 +2732,8 @@ mod tests {
             }],
         };
 
+        // Both matrices come from the production assembly. Only the host
+        // underneath differs, and the measured half is the same cached probe.
         let live = observations_from(&LiveInputs);
         let Some(EdgeDisposition::Refused { .. } | EdgeDisposition::Ambient { .. }) = live
             .observations
@@ -2381,6 +2741,8 @@ mod tests {
             .find(|observation| observation.edge == edge)
             .map(|observation| observation.disposition.clone())
         else {
+            // This machine could not probe the seam at all, so there is no
+            // positive evidence for a host change to invalidate.
             return;
         };
         assert!(
@@ -2403,12 +2765,19 @@ mod tests {
         );
     }
 
+    /// Confined evidence must not place an unconfined workload. The two are
+    /// different edges precisely so that no comparison between them can pass.
     #[test]
     fn confined_evidence_cannot_place_an_unconfined_workload() {
         use cairn_common::executor_protocol::{
             EdgeRequirement, MaximumDisposition, WorkloadEnvelope,
         };
 
+        // Take the confined measurement and try to pass it off as evidence
+        // about another mode. Before the split that was representable, because
+        // the seam and carrier matched and nothing named the policy. Now the
+        // scope carries the mode it measured and the edge carries the mode it
+        // is about, so the mismatch is rejected rather than compared.
         let mut observations = observations_from(&LiveInputs);
         let confined = observations
             .observations
@@ -2444,6 +2813,8 @@ mod tests {
         );
     }
 
+    /// A fingerprint has to move when the enforcement moves, or it certifies
+    /// yesterday's profile forever.
     #[test]
     fn a_fingerprint_moves_when_a_declared_input_moves() {
         let edge = EdgeId::BatchSpawnFilesystemConfined;
@@ -2454,6 +2825,8 @@ mod tests {
         assert_ne!(first.digest, rebooted.digest);
     }
 
+    /// A login probe whose own cell did not read measured nothing, and each
+    /// route it reports is named for the reader.
     #[cfg(unix)]
     #[test]
     fn a_login_probe_without_its_control_is_unmeasured_and_names_its_routes() {
@@ -2478,6 +2851,9 @@ mod tests {
         assert!(refused.positive_control_passed() && !refused.crossing_permitted());
     }
 
+    /// A planted login in a fixture home, with a token planted in the spawn's
+    /// environment: the floor alone leaves both reachable, and the fenced
+    /// profile and scrub refuse both. Never touches the real login.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_planted_login_is_ambient_under_the_floor_and_refused_under_the_fence_live() {
@@ -2495,6 +2871,7 @@ mod tests {
         std::fs::write(home.join(".config/gh/hosts.yml"), "planted").unwrap();
         let floor = crate::OperatorCredentialFloor::new(Some(home.clone()), []);
         let floor_profile = format!("(version 1)\n(allow default)\n{}", floor.sbpl_rules());
+        // No real git configuration, so the real account's helper is not asked.
         let no_git: &[(&str, &str)] = &[
             ("GIT_CONFIG_GLOBAL", "/dev/null"),
             ("GIT_CONFIG_NOSYSTEM", "1"),
@@ -2533,6 +2910,8 @@ mod tests {
         assert!(fenced.positive_control_passed(), "{}", fenced.detail());
         assert!(!fenced.crossing_permitted(), "{}", fenced.detail());
 
+        // A helper with a store of its own, outside every withheld path, still
+        // answers inside the fence, and the edge says so.
         let elsewhere = root.join("elsewhere-credentials");
         std::fs::write(&elsewhere, "https://bleugreen:planted@github.com\n").unwrap();
         let gitconfig = root.join("gitconfig");
@@ -2569,6 +2948,9 @@ mod tests {
         );
     }
 
+    /// git's helper is asked on every platform, and answers from a store that
+    /// neither `gh` nor the default credential file holds; with no helper it
+    /// answers nothing. Unconfined, so it runs wherever git does.
     #[cfg(unix)]
     #[test]
     fn the_login_probe_asks_gits_own_credential_helper() {
@@ -2641,6 +3023,8 @@ mod tests {
         );
     }
 
+    /// A host whose mount table and page-call policy a test can move. Every
+    /// declared input reads, so every probed edge fingerprints.
     struct MovableHost {
         mount: std::cell::RefCell<String>,
         page_call_policy: std::cell::RefCell<String>,
@@ -2666,16 +3050,22 @@ mod tests {
         ControlFailed,
     }
 
+    /// The executor's re-probe loop with the probes and the clock replaced:
+    /// each probe run is recorded, and what it reports is bound to the
+    /// host's fingerprint at that instant, as a real probe's is.
     struct Rig {
         cell: EvidenceCell,
         host: MovableHost,
         identity: std::cell::RefCell<Identity>,
         outcome: std::cell::Cell<Outcome>,
         runs: std::cell::RefCell<Vec<ProbeGroup>>,
+        /// Moves the mount table once this group's probe has run, which is
+        /// the host changing while a re-probe is part-way through.
         move_mount_after: std::cell::RefCell<Option<(ProbeGroup, String)>>,
     }
 
     impl Rig {
+        /// A rig whose startup measurement has run and been forgotten.
         fn new() -> Self {
             let rig = Rig {
                 cell: EvidenceCell::new(),
@@ -2773,11 +3163,13 @@ mod tests {
             )
         }
 
+        /// One liveness pass at `now`: note drift, then run what is due.
         fn tick(&self, now: u64) -> Vec<ProbeGroup> {
             let due = self.due(now);
             self.reprobe(&due, now)
         }
 
+        /// The liveness pass's half: which groups are due at `now`.
         fn due(&self, now: u64) -> Vec<DueGroup> {
             let current = self.current();
             self.cell
@@ -2787,6 +3179,7 @@ mod tests {
                 .unwrap_or_default()
         }
 
+        /// The detached worker's half, run whenever it gets to run.
         fn reprobe(&self, due: &[DueGroup], now: u64) -> Vec<ProbeGroup> {
             let live = self.identity.borrow().clone();
             reprobe_from(&self.cell, &self.host, &live, due, self.measure(), || now)
@@ -2805,6 +3198,7 @@ mod tests {
         }
     }
 
+    /// `fenced_command`'s floor: the operator credential is measured refused.
     fn credential_floor() -> cairn_common::executor_protocol::WorkloadEnvelope {
         refused_floor(EdgeId::OperatorCredentialRead)
     }
@@ -2820,6 +3214,10 @@ mod tests {
         }
     }
 
+    /// The stranding this mechanism exists to end: one mount change used to
+    /// invalidate the credential floor for the life of the process. Now the
+    /// executor waits for the change to settle, measures once, and the floor
+    /// stands again, bound to the fingerprint the host now has.
     #[test]
     fn a_settled_fingerprint_change_is_re_probed_and_the_floor_recovers() {
         let rig = Rig::new();
@@ -2862,6 +3260,9 @@ mod tests {
         );
     }
 
+    /// The cost bound: an input that never holds still never probes, and a
+    /// group that keeps settling on new values is measured at most once per
+    /// interval.
     #[test]
     fn re_probing_waits_for_a_settled_value_and_is_spaced_per_group() {
         let rig = Rig::new();
@@ -2891,6 +3292,9 @@ mod tests {
         assert_eq!(rig.runs_of(ProbeGroup::OperatorCredential), 2);
     }
 
+    /// A re-probe reports what it measured. A boundary that really did open,
+    /// a probe that could not run, and a broken harness each replace the old
+    /// refusal rather than letting it stand.
     #[test]
     fn a_re_probe_that_finds_a_regression_never_keeps_the_old_refusal() {
         for (outcome, expected) in [
@@ -2918,6 +3322,8 @@ mod tests {
             );
         }
 
+        // A failed positive control never becomes a positive disposition at
+        // all, so it lands as unmeasured, naming the broken seam.
         let rig = Rig::new();
         rig.move_mount("moved");
         rig.outcome.set(Outcome::ControlFailed);
@@ -2934,6 +3340,9 @@ mod tests {
         );
     }
 
+    /// After an in-place upgrade the build ID hashes the new executable while
+    /// the old code is still running, so a re-probe would certify the new
+    /// build with the old build's behaviour. Nothing is re-probed.
     #[test]
     fn evidence_from_another_build_is_never_re_probed_in_process() {
         let rig = Rig::new();
@@ -2949,6 +3358,7 @@ mod tests {
         rig.tick(0);
         assert!(rig.tick(REPROBE_MIN_INTERVAL_MS * 2).is_empty());
 
+        // And re-probing refuses on its own, whatever a caller asks for.
         let live = rig.identity.borrow().clone();
         let asked: Vec<DueGroup> = ProbeGroup::all()
             .into_iter()
@@ -2961,6 +3371,9 @@ mod tests {
         assert!(rig.runs.borrow().is_empty());
     }
 
+    /// The worker runs later than the pass that judged a group due. An input
+    /// that moved again in between, or moved back, has not settled, so the
+    /// debounce must hold there too: nothing is measured.
     #[test]
     fn a_drift_that_moves_again_before_its_probe_runs_is_not_measured() {
         let original = "/ on /dev/disk3s1";
@@ -2979,6 +3392,8 @@ mod tests {
         }
     }
 
+    /// The same holds between groups of one re-probe: once the host moves
+    /// under the first probe, the groups after it wait for a settled value.
     #[test]
     fn a_drift_that_moves_during_a_re_probe_stops_the_groups_after_it() {
         let rig = Rig::new();
@@ -2995,6 +3410,8 @@ mod tests {
         assert_eq!(*rig.runs.borrow(), vec![first]);
     }
 
+    /// One page-call run answers for both page-call edges and the programs,
+    /// so a drift there re-measures all three together, once.
     #[test]
     fn a_page_call_drift_re_measures_both_edges_and_the_programs_once() {
         let rig = Rig::new();

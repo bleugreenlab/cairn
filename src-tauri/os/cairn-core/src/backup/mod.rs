@@ -53,8 +53,8 @@ use tokio::sync::watch;
 
 use crate::orchestrator::Orchestrator;
 use crate::security::broker::slot::storage_use::{StorageCause, StorageUse};
+use crate::storage::LocalDb;
 use cairn_common::authorization::StorageUsePurpose;
-use cairn_core_base::storage::LocalDb;
 
 /// The stream type, under the name callers outside the crate use.
 pub use cairn_db::storage::backups::BackupStream as BackupStreamName;
@@ -75,7 +75,7 @@ pub const STATE_DIR: &str = "backup-state";
 
 /// Whether the environment lets backups run.
 pub fn kill_switch_allows() -> bool {
-    cairn_core_base::archival::switch_enabled(std::env::var(KILL_SWITCH_ENV).ok().as_deref())
+    crate::archival::switch_enabled(std::env::var(KILL_SWITCH_ENV).ok().as_deref())
 }
 
 /// The sentence a refused manual pass carries when the switch is off.
@@ -156,7 +156,7 @@ impl JobContext {
         purpose: StorageUsePurpose,
         cause: StorageCause,
     ) -> Result<Option<Self>, String> {
-        let settings = in_force(orch)?;
+        let settings = cairn_config::storage::load_storage_settings(&orch.config_dir)?;
         if !settings.backup_active() {
             return Ok(None);
         }
@@ -240,7 +240,7 @@ impl JobContext {
         cancel: watch::Receiver<bool>,
     ) -> Result<Self, String> {
         let db = orch.db.local.clone();
-        let (bucket, prefix) = cairn_core_base::object_storage::s3_bucket_prefix(settings)?
+        let (bucket, prefix) = crate::object_storage::s3_bucket_prefix(settings)?
             .unwrap_or_else(|| (String::new(), String::new()));
         let archive = match &settings.backend {
             StorageBackendSettings::S3 { .. } => ArchiveLocation {
@@ -345,19 +345,6 @@ pub trait BackupJob: Send + Sync {
         publish_as: &Path,
         options: &RestoreOptions,
     ) -> Result<String, String>;
-}
-
-/// The storage settings backups run under: the backend this process booted
-/// with, which the archive uses until a restart, and the backup section read
-/// fresh, so schedule and retention edits apply on the next tick. A saved
-/// backend change never sends backups to a bucket the archive is not using.
-pub(crate) fn in_force(orch: &Orchestrator) -> Result<StorageSettings, String> {
-    let booted = orch.db.booted_storage().clone()?;
-    let saved = cairn_config::storage::load_storage_settings(&orch.config_dir)?;
-    Ok(StorageSettings {
-        backend: booted.backend,
-        backup: saved.backup,
-    })
 }
 
 /// The stream a name spells: `db`, `jj` or `secrets`.

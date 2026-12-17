@@ -4,10 +4,10 @@
 //! thread. Reads clone published evidence and never perform kernel work.
 
 use crate::agent_process::process::{AgentProcessState, RunnerMemoryObserver};
+use crate::services::EventEmitter;
 use cairn_common::executor_protocol::MACHINE_SAMPLE_INTERVAL_MS;
 use cairn_common::process_identity::ProcessAnchor;
 use cairn_common::wire_vocabulary::{Measurement, MeasurementGap};
-use cairn_core_base::services::EventEmitter;
 use cairn_procmem::{
     BatchObserver, ProcessTreeSampler, SamplingStatus, TickBatch, TickClocks, WatchId,
 };
@@ -259,7 +259,7 @@ fn unix_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::agent_process::process::RunHandle;
-    use cairn_core_base::services::testing::CapturingEmitter;
+    use crate::services::testing::CapturingEmitter;
     use cairn_procmem::{Census, CensusRow, KernelProcess, StartKey};
     use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 

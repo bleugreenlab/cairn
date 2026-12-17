@@ -1,9 +1,13 @@
+//! The Codex app-server's thread parameters and output-schema normalization.
+
 use cairn_domain::Model;
 use serde_json::Value;
 
 use crate::interface::rewind::CodexHistoryMode;
 use crate::interface::session::{ApprovalMode, CodexNativeTools, CodexToolScope};
 
+/// Codex's `approvalPolicy` for an approval mode. Cairn's verb handlers make
+/// the user-facing fence decision; this only stops Codex asking on its own.
 pub fn codex_approval_policy(approval: ApprovalMode) -> &'static str {
     match approval {
         ApprovalMode::Allow => "never",
@@ -13,15 +17,17 @@ pub fn codex_approval_policy(approval: ApprovalMode) -> &'static str {
 
 pub fn codex_sandbox_mode(approval: ApprovalMode) -> &'static str {
     match approval {
+        // Ask/deny agents get Codex's workspace-write sandbox; Cairn's verb
+        // handlers provide the user-facing fence decision.
         ApprovalMode::Ask | ApprovalMode::Deny => "workspace-write",
         ApprovalMode::Allow => "danger-full-access",
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "distinct primitive Codex thread knobs; a params struct would add indirection without clarity"
-)]
+// Codex thread-start takes more parameters than clippy's default threshold;
+// they are distinct primitive knobs, so a params struct would add indirection
+// without improving clarity.
+#[allow(clippy::too_many_arguments)]
 pub fn build_thread_start_params(
     cwd: &str,
     approval_policy: &str,
@@ -45,6 +51,13 @@ pub fn build_thread_start_params(
     });
     let mut config = super::home::project_config_overrides(cwd);
     if tool_free {
+        // No rollout persisted, no shell or environment, nothing writable, and
+        // every tool Codex would offer without one switched off for this
+        // thread only: each MCP server the process was started with
+        // (verified against Codex 0.153.3: the thread never starts it), hosted
+        // web search, the plan tool, and the ask-the-user tool. The one-shot
+        // reader still fails closed on any item that is not a message, for
+        // tools a later Codex adds.
         params["ephemeral"] = serde_json::json!(true);
         params["environments"] = serde_json::json!([]);
         params["sandbox"] = serde_json::json!("read-only");
@@ -63,6 +76,10 @@ pub fn build_thread_start_params(
             "tools.experimental_request_user_input.enabled".to_string(),
             serde_json::json!(false),
         );
+        // The home Cairn renders turns Codex's image tool off for every
+        // thread; an image worker turns it back on for itself alone
+        // (measured on codex-cli 0.162.1: a thread with this line is offered
+        // `image_gen.imagegen`, a plain one on the same server is not).
         if native_tools == CodexNativeTools::ImageGeneration {
             config.insert(
                 "features.image_generation".to_string(),
@@ -70,6 +87,9 @@ pub fn build_thread_start_params(
             );
         }
     } else {
+        // Only a paginated thread can be reverted. The pinned server already
+        // defaults to it, but the mode is asked for rather than assumed, and
+        // what the thread reports is what a rewind checkpoint records.
         params["historyMode"] = serde_json::json!(CodexHistoryMode::PAGINATED);
     }
     insert_effort_override(&mut config, reasoning_effort);
@@ -88,6 +108,8 @@ pub fn build_thread_start_params(
     params
 }
 
+/// `thread/revert`: drop `before_turn_id` and every later turn from the
+/// thread's history, keeping the thread itself.
 pub fn build_thread_revert_params(thread_id: &str, before_turn_id: &str) -> Value {
     serde_json::json!({
         "threadId": thread_id,
@@ -95,6 +117,11 @@ pub fn build_thread_revert_params(thread_id: &str, before_turn_id: &str) -> Valu
     })
 }
 
+/// The thread methods (`thread/start`, `resume`, `fork`) have no effort
+/// field; Codex takes a thread's effort only as a `config` override of
+/// `model_reasoning_effort`. A key the protocol lacks is silently dropped,
+/// which is how a top-level `reasoningEffort` went unapplied from March to
+/// October 2026. Without an override the model's catalog default applies.
 fn insert_effort_override(
     config: &mut serde_json::Map<String, Value>,
     reasoning_effort: Option<&str>,
@@ -107,6 +134,24 @@ fn insert_effort_override(
     }
 }
 
+/// The per-thread `config` a [`CodexToolScope::CairnOnly`] thread opens with,
+/// on top of Cairn's Codex home.
+///
+/// What each line removes, measured on the pinned Codex by the codex-contract
+/// case `cairn_only_thread_offers_only_cairn`:
+///
+/// - `features.view_image`: Codex's `view_image` reads an image file from the
+///   machine. It is stable and on by default, and the home leaves it on.
+/// - `web_search`: hosted web search, reaching the network outside Cairn's
+///   gate.
+/// - `features.shell_tool`, `features.unified_exec`: the native shell, which
+///   the home already turns off. Restated so this scope does not rest on the
+///   home's `[features]` alone.
+///
+/// `apply_patch` has no thread switch: Codex offers it exactly when the turn's
+/// model declares an `apply_patch_tool_type`, so only the model catalog the
+/// home hardens removes it, for every thread of every Cairn Codex process
+/// (`super::home`).
 pub fn cairn_only_thread_config() -> serde_json::Map<String, Value> {
     serde_json::Map::from_iter([
         ("features.shell_tool".to_string(), serde_json::json!(false)),
@@ -119,6 +164,9 @@ pub fn cairn_only_thread_config() -> serde_json::Map<String, Value> {
     ])
 }
 
+/// `params` (a `thread/start`, `thread/resume` or `thread/fork`) opened in
+/// `scope`. Codex applies a thread's `config` on each of the three, so a
+/// resumed or forked thread is held to the scope its start was.
 pub fn scoped_thread_params(mut params: Value, scope: CodexToolScope) -> Value {
     if scope == CodexToolScope::CairnOnly {
         let config = params
@@ -133,10 +181,7 @@ pub fn scoped_thread_params(mut params: Value, scope: CodexToolScope) -> Value {
     params
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "distinct primitive Codex thread knobs; a params struct would add indirection without clarity"
-)]
+#[allow(clippy::too_many_arguments)]
 pub fn build_thread_resume_params(
     thread_id: &str,
     cwd: &str,
@@ -172,10 +217,7 @@ pub fn build_thread_resume_params(
     params
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "distinct primitive Codex thread knobs; a params struct would add indirection without clarity"
-)]
+#[allow(clippy::too_many_arguments)]
 pub fn build_thread_fork_params(
     thread_id: &str,
     cwd: &str,
@@ -393,6 +435,8 @@ fn is_null_schema(schema: &serde_json::Value) -> bool {
 mod tests {
     use super::*;
 
+    /// A tool-free thread persists nothing, reaches no environment, can write
+    /// nothing, and has the process-level `cairn` server off for itself.
     #[test]
     fn a_tool_free_thread_start_carries_the_tool_free_params() {
         let params = build_thread_start_params(
@@ -419,6 +463,7 @@ mod tests {
             })
         );
 
+        // Every server the process carries is switched off, under its name.
         let several = build_thread_start_params(
             "/tmp/scratch",
             "on-request",
@@ -437,6 +482,8 @@ mod tests {
         assert!(several["config"].get("mcp_servers.cairn.enabled").is_none());
     }
 
+    /// An image worker is the tool-free thread plus exactly one line: its own
+    /// image tool switched back on.
     #[test]
     fn an_image_worker_thread_adds_only_its_image_tool() {
         let plain = build_thread_start_params(
@@ -471,6 +518,12 @@ mod tests {
         assert!(plain["config"].get("features.image_generation").is_none());
     }
 
+    /// Why a prompt edit does not need a fresh thread on Codex (CAIRN-4618).
+    ///
+    /// `thread/resume` carries the instruction stack in the request itself, and
+    /// it is assembled fresh on every start. Whatever the thread was created
+    /// with, resuming it applies the current prompt — so an edited agent prompt
+    /// reaches a live Codex thread without replacing it.
     #[test]
     fn a_resumed_thread_carries_current_instructions() {
         let resumed = build_thread_resume_params(
@@ -487,6 +540,8 @@ mod tests {
 
         assert_eq!(resumed["threadId"], "thread-1");
 
+        // The same instructions a brand-new thread would be started with, so
+        // neither path can carry an edit the other misses.
         let started = build_thread_start_params(
             "/tmp/worktree",
             "on-request",
@@ -546,6 +601,8 @@ mod tests {
         assert!(params.get("developerInstructions").is_none());
     }
 
+    /// A Cairn-only thread carries every disabling key on start, resume and
+    /// fork, beside the keys it already had; an ordinary one carries none.
     #[test]
     fn a_cairn_only_thread_carries_the_disabling_keys_on_every_open() {
         let start = build_thread_start_params(
@@ -589,6 +646,7 @@ mod tests {
             assert_eq!(scoped["config"]["features.unified_exec"], false);
             assert_eq!(scoped["config"]["features.view_image"], false);
             assert_eq!(scoped["config"]["web_search"], "disabled");
+            // Nothing the ordinary open carried is lost.
             for (key, value) in ordinary["config"].as_object().unwrap() {
                 assert_eq!(&scoped["config"][key], value, "{key}");
             }
@@ -600,6 +658,7 @@ mod tests {
                 assert!(ordinary["config"].get(key).is_none(), "{key}");
             }
         }
+        // A params object with no config yet gains one.
         let bare = scoped_thread_params(serde_json::json!({}), CodexToolScope::CairnOnly);
         assert_eq!(bare["config"], Value::Object(cairn_only_thread_config()));
     }
@@ -615,6 +674,8 @@ mod tests {
         keys
     }
 
+    /// `thread/resume` has neither a reasoning-effort field nor `serviceName`
+    /// in Codex 0.163.0's `ThreadResumeParams`.
     #[test]
     fn thread_resume_sends_only_protocol_keys_with_effort_in_config() {
         let params = build_thread_resume_params(
@@ -649,6 +710,8 @@ mod tests {
         });
     }
 
+    /// `thread/fork` is resume's keys plus `deferGoalContinuation`, which
+    /// 0.163.0 declares only in its experimental schema.
     #[test]
     fn thread_fork_sends_only_protocol_keys_with_effort_in_config() {
         let params = build_thread_fork_params(
@@ -684,6 +747,8 @@ mod tests {
         });
     }
 
+    /// With no configured effort the thread keeps the catalog default,
+    /// while project distrust is still sent on every open.
     #[test]
     fn no_configured_effort_sends_no_effort_override() {
         let resumed = build_thread_resume_params(

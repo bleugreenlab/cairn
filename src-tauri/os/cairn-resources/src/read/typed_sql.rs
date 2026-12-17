@@ -1,3 +1,10 @@
+//! Read-only SQL as typed rows for code, such as a JS cell's `db(sql)`.
+//!
+//! It reaches the same databases a `?sql=` read reaches, by the same target
+//! resolution, read-only policy, time bound and row limits; it only skips the
+//! rendering. Its statement arrives as a value rather than in a query string,
+//! so it is never URL-decoded.
+
 use cairn_common::query::QueryParam;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -6,7 +13,7 @@ use cairn_core::internal::resource_support::sql_values::{
     maintenance_interruption, maintenance_retry_note, read_sql_rows_window, TypedSqlError,
     TypedSqlErrorKind, TypedSqlRead, TypedSqlRows,
 };
-use cairn_core_base::storage::DbError;
+use cairn_core::internal::storage::DbError;
 use cairn_uri::CairnResource;
 
 const DATABASE_TARGETS: &str =
@@ -189,6 +196,7 @@ mod tests {
         assert_eq!(all.window.max_bytes, TYPED_SQL_MAX_BYTES);
         assert_eq!(all.rows.len(), 3);
 
+        // "alpha" and "bravo" are 10 bytes; "charlie" would make 17.
         query.max_bytes = Some(12);
         let cut = read_typed_sql(&orch, &request(), &query).await.unwrap();
         assert_eq!(cut.rows.len(), 2);
@@ -240,6 +248,7 @@ mod tests {
         let dev = refusal("cairn://dev/db", "SELECT 1").await;
         assert!(dev.message.contains("cairn://dev/db"), "{dev}");
 
+        // Percent escapes are literal SQL text, never decoded.
         let literal = read_typed_sql(&orch, &request(), &read("cairn://db", "SELECT '%41'"))
             .await
             .unwrap();

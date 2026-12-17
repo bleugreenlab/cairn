@@ -1,21 +1,38 @@
+//! What a fetched HTML page is: the content itself, a client-rendered shell
+//! whose content only a browser would produce, or a bot check standing in
+//! front of the content.
+//!
+//! The verdict is read from the parsed document before anything is stripped,
+//! so a shell's scripts, mount node and `<noscript>` notice are still there to
+//! be seen. It decides whether a static fetch is worth rendering; it never
+//! changes the conversion itself.
+
 use std::fmt;
 
 use dom_smoothie::dom_query::{Document, Selection};
 
-use crate::extract::text_len;
-
-// WHY: measured client-rendered shells carried at most 19 characters of text and the shortest real page 236; stay between them.
+/// A page with at least one script and less visible text than this is a shell
+/// whatever else it holds: nothing a reader came for fits in it. Measured
+/// (12-02): client-rendered pages (crates.io, bsky.app, hn.algolia.com,
+/// app.netlify.com, excalidraw.com) carried 0 to 19 characters; the shortest
+/// page that held its content (medium.com's front page) carried 236.
 pub const SHELL_MAX_CHARS: usize = 200;
 
-// WHY: the shortest server-rendered page measured around a mount node (npmjs.com) carried 1,823 characters; stay below it.
+/// The most visible text a page with an empty framework mount node, or a
+/// `<noscript>` asking for JavaScript, may carry and still be a shell. Above
+/// it the server rendered real content around the mount point: the shortest
+/// such page measured (12-02) was npmjs.com's, 1,823 characters around `#app`.
 pub const NOSCRIPT_MAX_CHARS: usize = 1_000;
 
+/// A bot-check marker only counts on a page this short, so an article that
+/// mentions Cloudflare or quotes its interstitial is not taken for one.
 const CHALLENGE_MAX_CHARS: usize = 2_000;
 
-const DATADOME_HOST: &str = "captcha-delivery.com";
-
+/// Elements whose text is not shown to a reader.
 const HIDDEN: &str = "script, style, noscript, template";
 
+/// The mount points single-page frameworks render into, with the name an
+/// output line gives each.
 const MOUNTS: [(&str, &str); 7] = [
     ("#root", "#root"),
     ("#app", "#app"),
@@ -26,17 +43,25 @@ const MOUNTS: [(&str, &str); 7] = [
     (".ember-application", "ember-application"),
 ];
 
+/// What a fetched page is, as far as reading it goes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PageKind {
+    /// The page carries its content (and every body that is not HTML).
     Content,
+    /// A client-rendered shell: the content arrives only once scripts run.
     Shell(ShellReason),
+    /// A bot check from the named vendor in place of the page.
     Challenge(&'static str),
 }
 
+/// Why a page was taken for a client-rendered shell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ShellReason {
+    /// Scripts and almost no visible text.
     NoText { chars: usize },
+    /// Scripts and an empty framework mount node.
     EmptyMount(&'static str),
+    /// Scripts and a `<noscript>` notice asking for JavaScript.
     Noscript,
 }
 
@@ -50,12 +75,17 @@ impl fmt::Display for ShellReason {
     }
 }
 
+/// What an HTML page is, judged on the document as served or rendered, with
+/// its scripts and `<noscript>` still in place: some bot checks show their
+/// hand only there.
 pub fn page_kind(html: &str) -> PageKind {
     let document = Document::from(html);
     let title = crate::extract::document_title(&document);
     classify(&document, title.as_deref())
 }
 
+/// Classify a parsed page. Bot checks are recognised first, since a challenge
+/// page is also short and script-driven.
 pub(crate) fn classify(document: &Document, title: Option<&str>) -> PageKind {
     let visible = visible_chars(document);
     if let Some(vendor) = challenge(document, title, visible) {
@@ -87,23 +117,28 @@ pub(crate) fn classify(document: &Document, title: Option<&str>) -> PageKind {
     PageKind::Content
 }
 
+/// The vendor whose bot check this page is, if it is one.
 fn challenge(document: &Document, title: Option<&str>, visible: usize) -> Option<&'static str> {
     if visible >= CHALLENGE_MAX_CHARS {
         return None;
     }
-    let text_with_noscript = document.select("html").text();
+    // The whole text, `<noscript>` included: Cloudflare's "Enable JavaScript
+    // and cookies" notice lives there.
+    let text = document.select("html").text();
     let cloudflare = matches!(
         title,
         Some("Just a moment...") | Some("Attention Required! | Cloudflare")
     ) || document
         .select("#challenge-form, [id^='cf-chl'], [class*='cf-chl']")
         .exists()
-        || text_with_noscript.contains("Enable JavaScript and cookies to continue")
-        || text_with_noscript.contains("Checking your browser");
+        || text.contains("Enable JavaScript and cookies to continue")
+        || text.contains("Checking your browser");
     if cloudflare {
         return Some("cloudflare");
     }
-    if text_with_noscript.contains(DATADOME_HOST)
+    // DataDome loads its captcha from this host, by iframe or by an inline
+    // script naming it (nytimes.com answers 403 with the latter).
+    if text.contains("captcha-delivery.com")
         || document
             .select("iframe[src*='captcha-delivery.com'], script[src*='captcha-delivery.com']")
             .exists()
@@ -113,12 +148,14 @@ fn challenge(document: &Document, title: Option<&str>, visible: usize) -> Option
     if document.select("#px-captcha").exists() {
         return Some("perimeterx");
     }
-    if text_with_noscript.contains("Access Denied") && text_with_noscript.contains("Reference #") {
+    if text.contains("Access Denied") && text.contains("Reference #") {
         return Some("akamai");
     }
     None
 }
 
+/// The length of the body's visible text: everything but scripts, styles,
+/// `<noscript>` and templates.
 fn visible_chars(document: &Document) -> usize {
     visible_chars_of(&document.select("body"))
 }
@@ -131,4 +168,9 @@ fn visible_chars_of(selection: &Selection<'_>) -> usize {
         .map(|node| text_len(&node.text()))
         .sum();
     text_len(&selection.text()).saturating_sub(hidden)
+}
+
+/// Text length with whitespace runs collapsed, matching extraction's measure.
+fn text_len(text: &str) -> usize {
+    text.split_whitespace().map(|word| word.len() + 1).sum()
 }

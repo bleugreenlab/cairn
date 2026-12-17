@@ -123,8 +123,8 @@ impl Orchestrator {
             return;
         };
         let report = crate::web_providers::migrate_workspace(
-            &cairn_core_base::services::RealGitClient,
-            &cairn_core_base::services::RealFileSystem,
+            &crate::services::RealGitClient,
+            &crate::services::RealFileSystem,
             &self.config_dir,
             &resource_dir,
         );
@@ -147,8 +147,8 @@ impl Orchestrator {
     /// did not carry over exactly. Idempotent.
     pub fn migrate_desktop_automation(&self) -> Result<(), String> {
         let Some(notes) = crate::workspace::bundle::migrate_desktop_automation(
-            &cairn_core_base::services::RealGitClient,
-            &cairn_core_base::services::RealFileSystem,
+            &crate::services::RealGitClient,
+            &crate::services::RealFileSystem,
             &self.config_dir,
         )?
         else {
@@ -237,7 +237,7 @@ impl Orchestrator {
     ) -> Vec<crate::config::project_source_context::ProjectSourceContext> {
         let db = self.db.local.clone();
         let projects = cairn_db::storage::run_db_blocking(move || async move {
-            cairn_core_base::projects::crud::list_db(&db)
+            crate::projects::crud::list_db(&db)
                 .await
                 .map_err(|error| error.to_string())
         })

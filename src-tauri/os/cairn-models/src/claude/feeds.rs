@@ -1,3 +1,38 @@
+//! Keeping live Claude sessions on their account's current credential.
+//!
+//! A managed Claude session runs on an access token alone; the host's refresh
+//! authority (subscription mechanics, behind [`Subscriptions`]) is the only
+//! spender of the account's refresh token. When it publishes a new generation,
+//! every live session on that account has to be handed the new token, or it
+//! runs on until its own token expires and a request is refused.
+//!
+//! The rule is keyed to the store, not to who renewed: a session is pushed
+//! whenever the account's current generation is newer than the one it was
+//! last pushed. Reconciling runs when a credential is published in this
+//! process (a launch, a sweep, a 401, a usage probe), on every sweep (which
+//! also catches a rotation another process sharing the store published), and
+//! after a 401. The CLI acknowledges each push; a 401 that arrives anyway is
+//! answered with the current (or a renewed) token while the CLI waits for it.
+//!
+//! [`ClaudeCredentialFeeds`] is that rule, for Cairn's runtime and for any
+//! host built on the facet alike. It holds no subscription mechanics: it reads
+//! the store, and asks [`Subscriptions`] for every renewal. What a host owes
+//! it, once launch has handed a session its first credential (which lasts at
+//! least the launch floor, and which the CLI never renews itself):
+//!
+//! 1. [`ClaudeCredentialFeeds::migrate_homes`] once at start, before sessions
+//!    launch.
+//! 2. [`ClaudeCredentialFeeds::register`] each interactive session at launch,
+//!    with the generation its launch credential carried, and hold the
+//!    [`FeedRegistration`] for as long as the session lives. Dropping it
+//!    deregisters the session.
+//! 3. [`ClaudeCredentialFeeds::observe`] every [`SessionEvent`] the session
+//!    emits, off any async executor: a rejection blocks on a renewal.
+//! 4. [`ClaudeCredentialFeeds::published`] from
+//!    [`ModelHost::credentials_published`].
+//! 5. [`ClaudeCredentialFeeds::sweep`] every [`SWEEP_INTERVAL`], on a thread
+//!    that may block.
+
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -9,6 +44,8 @@ use crate::interface::session::{SecretEnv, SharedControl, NO_SESSION_CONTROL};
 use crate::session::events::SessionEvent;
 use crate::subscription::{ModelHost, Subscriptions};
 
+/// How often a host sweeps. A sweep renews nothing until an account nears
+/// expiry, so most are a store read and nothing else.
 pub const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
 fn now_ms() -> i64 {
@@ -19,6 +56,13 @@ fn short(id: &str) -> &str {
     &id[..id.len().min(8)]
 }
 
+/// Which rotation of its account's credential a live session holds.
+///
+/// A session launched on a managed subscription runs on an access token its
+/// host rotates underneath it; each rotation is pushed in over the session's
+/// control. `pushed` is the newest generation sent, `acknowledged` the newest
+/// the session confirmed, and a session is behind while either trails the
+/// store's current generation.
 #[derive(Debug)]
 pub struct CredentialFeed {
     pushed: AtomicU64,
@@ -26,6 +70,7 @@ pub struct CredentialFeed {
 }
 
 impl CredentialFeed {
+    /// A session launched on `generation`.
     pub fn launched_on(generation: u64) -> Self {
         Self {
             pushed: AtomicU64::new(generation),
@@ -51,6 +96,7 @@ impl CredentialFeed {
     }
 }
 
+/// One live session fed an account's credential, and how to reach it.
 struct FedSession {
     session_id: String,
     account_id: String,
@@ -59,6 +105,14 @@ struct FedSession {
 }
 
 impl FedSession {
+    /// Hand the session `generation` of its credential, unless it has already
+    /// been pushed that generation or a newer one. Answers whether anything
+    /// was sent.
+    ///
+    /// The check, the send and the record all happen under the session's
+    /// control lock, so concurrent reconcilers (a sweep, a publish, a 401)
+    /// push each generation to a session once, and a send that failed claims
+    /// nothing.
     fn push(&self, env: &SecretEnv, generation: u64) -> Result<bool, String> {
         let mut control = self.control.lock().map_err(|e| e.to_string())?;
         if self.feed.pushed() >= generation {
@@ -81,6 +135,8 @@ impl FedSession {
                 credential.generation,
                 short(&self.session_id)
             ),
+            // A session whose pipe is gone is exiting; the next launch is fed
+            // the current credential.
             Err(error) => log::info!(
                 "Claude account {}: run {} did not take credential generation {}: {error}",
                 self.account_id,
@@ -94,15 +150,26 @@ impl FedSession {
 struct Inner {
     store: CredentialStoreHandle,
     sessions: Mutex<HashMap<String, Arc<FedSession>>>,
+    /// One sweep's renewal at a time: a renewal can wait on a provider round
+    /// trip and a lease, and must never pile up behind the sweep interval.
     renewal_in_flight: AtomicBool,
 }
 
+/// Every live Claude session a host feeds, and the rule that keeps each on
+/// its account's current credential. See the module documentation for what
+/// a host owes it.
+///
+/// Clones share one registry. It holds a clone of the host's store and never
+/// the host itself; the operations that may renew take the host and its
+/// [`Subscriptions`] per call.
 #[derive(Clone)]
 pub struct ClaudeCredentialFeeds {
     inner: Arc<Inner>,
 }
 
 impl ClaudeCredentialFeeds {
+    /// A coordinator reading `store`, the same store the host's
+    /// [`ModelHost::store`] answers with.
     pub fn new(store: CredentialStoreHandle) -> Self {
         Self {
             inner: Arc::new(Inner {
@@ -113,6 +180,13 @@ impl ClaudeCredentialFeeds {
         }
     }
 
+    /// Feed a live session on `account_id`, launched on `launched_generation`,
+    /// through `control`. Only an interactive session can take a pushed
+    /// credential; a one-shot runs out its turn on the one it launched with,
+    /// so it is not registered.
+    ///
+    /// The session is fed until the returned registration drops. Registering
+    /// an id again replaces the earlier entry.
     pub fn register(
         &self,
         session_id: impl Into<String>,
@@ -135,6 +209,15 @@ impl ClaudeCredentialFeeds {
         }
     }
 
+    /// Act on one of `session_id`'s events: the two credential events are
+    /// answered, every other event is ignored, so a host can hand over
+    /// everything its reader sees.
+    ///
+    /// Blocks on a rejection until the session has been answered, which can
+    /// mean waiting on a renewal's provider round trip. Never call this on an
+    /// async executor's thread; use a thread of its own or a blocking pool.
+    /// The CLI is waiting for the token meanwhile, and a Claude stream's lines
+    /// are buffered by [`crate::session::events::EventReader`]'s own thread.
     pub fn observe(
         &self,
         host: &dyn ModelHost,
@@ -151,6 +234,8 @@ impl ClaudeCredentialFeeds {
         }
     }
 
+    /// Every fed session, optionally only those on `account_id`. Taken under
+    /// the registry lock and released before anything is pushed.
     fn fed(&self, account_id: Option<&str>) -> Vec<Arc<FedSession>> {
         let Ok(sessions) = self.inner.sessions.lock() else {
             return Vec::new();
@@ -166,12 +251,15 @@ impl ClaudeCredentialFeeds {
         self.inner.sessions.lock().ok()?.get(session_id).cloned()
     }
 
+    /// The account's credential as it stands on disk.
     fn durable_claude_oauth(&self, account_id: &str) -> Option<ClaudeOAuth> {
         let store = self.inner.store.durable()?;
         let account = store.accounts.iter().find(|a| a.id == account_id)?;
         stored_claude_oauth(account)?.ok()
     }
 
+    /// Push the current credential to every fed session (on `account_id`, or
+    /// on any account) that has not been pushed it yet.
     pub fn reconcile(&self, account_id: Option<&str>) {
         let fed = self.fed(account_id);
         if fed.is_empty() {
@@ -194,6 +282,9 @@ impl ClaudeCredentialFeeds {
         }
     }
 
+    /// A fed session was refused with a 401. Answer it with the credential
+    /// it should hold now, and bring every other session on the account
+    /// along. Blocking.
     pub fn rejected(
         &self,
         host: &dyn ModelHost,
@@ -206,6 +297,8 @@ impl ClaudeCredentialFeeds {
         let held = session.feed.acknowledged();
         if let Some(current) = self.durable_claude_oauth(&session.account_id) {
             if current.generation() > held {
+                // The production answer to whether a refresh revokes the
+                // previous access token at once.
                 log::info!(
                     "Claude account {}: run {} was refused on superseded generation {held}, {} ms after generation {} was published",
                     session.account_id,
@@ -231,6 +324,7 @@ impl ClaudeCredentialFeeds {
         }
     }
 
+    /// A fed session confirmed it now holds `generation`.
     pub fn acknowledged(&self, session_id: &str, generation: u64) {
         if let Some(session) = self.session(session_id) {
             session.feed.record_ack(generation);
@@ -242,10 +336,15 @@ impl ClaudeCredentialFeeds {
         }
     }
 
+    /// Renew managed Claude credentials close to expiry, then bring every
+    /// fed session up to date. Blocking; skipped while a previous sweep's
+    /// renewal is still in flight.
     pub fn sweep(&self, host: &dyn ModelHost, subscriptions: &dyn Subscriptions) {
         if self.inner.renewal_in_flight.swap(true, Ordering::AcqRel) {
             return;
         }
+        // Cleared however the renewal ends, a panic included, so one bad
+        // sweep never stops every later one.
         struct Clear<'a>(&'a AtomicBool);
         impl Drop for Clear<'_> {
             fn drop(&mut self) {
@@ -260,6 +359,8 @@ impl ClaudeCredentialFeeds {
         self.reconcile(None);
     }
 
+    /// A credential was published in this process: push it wherever it is
+    /// behind, off the publishing thread. Never blocks.
     pub fn published(&self) {
         if self.fed(None).is_empty() {
             return;
@@ -268,6 +369,8 @@ impl ClaudeCredentialFeeds {
         std::thread::spawn(move || feeds.reconcile(None));
     }
 
+    /// Take over every managed Claude home signed in before the host held
+    /// its tokens. Once, at startup, before sessions launch on them.
     pub fn migrate_homes(&self, host: &dyn ModelHost, subscriptions: &dyn Subscriptions) {
         let migrated = subscriptions.migrate_claude_homes(host);
         if !migrated.is_empty() {
@@ -280,12 +383,15 @@ impl ClaudeCredentialFeeds {
     }
 }
 
+/// A session's place in [`ClaudeCredentialFeeds`]. Dropping it stops the
+/// session being fed.
 pub struct FeedRegistration {
     feeds: Weak<Inner>,
     session: Arc<FedSession>,
 }
 
 impl FeedRegistration {
+    /// Which generation the session was pushed, and which it confirmed.
     pub fn feed(&self) -> &CredentialFeed {
         &self.session.feed
     }
@@ -302,6 +408,9 @@ impl std::fmt::Debug for FeedRegistration {
 }
 
 impl Drop for FeedRegistration {
+    /// Removes the entry only while it is still this registration's, so a
+    /// displaced registration dropped after its id was registered again
+    /// never removes its successor.
     fn drop(&mut self) {
         let Some(inner) = self.feeds.upgrade() else {
             return;
@@ -337,6 +446,7 @@ mod tests {
     const OTHER: &str = "acc_other";
     const HOUR_MS: i64 = 60 * 60 * 1000;
 
+    /// Every `(generation, token)` pushed into one fake session.
     type Pushes = Arc<Mutex<Vec<(u64, String)>>>;
 
     struct RecordingControl(Pushes);
@@ -365,6 +475,7 @@ mod tests {
             Ok(())
         }
         fn update_credential(&mut self, env: &SecretEnv, generation: u64) -> Result<(), String> {
+            // Only the token travels into a live session.
             assert_eq!(
                 env.names().collect::<Vec<_>>(),
                 vec![crate::claude::tokens::OAUTH_TOKEN_ENV]
@@ -383,6 +494,8 @@ mod tests {
         }
     }
 
+    /// The least a host is: a store, and the coordinator told of every
+    /// publish.
     struct Host {
         store: CredentialStoreHandle,
         feeds: ClaudeCredentialFeeds,
@@ -442,6 +555,7 @@ mod tests {
         }
     }
 
+    /// A host with two managed Claude accounts, both on generation 1.
     fn host() -> Host {
         let root = tempfile::tempdir().unwrap();
         let store = CredentialStoreHandle::new(root.path().to_path_buf(), None);
@@ -488,6 +602,7 @@ mod tests {
         }
     }
 
+    /// A live session on `account_id`, launched on generation 1.
     fn live(host: &Host, session_id: &str, account_id: &str) -> (Pushes, FeedRegistration) {
         let pushes = Pushes::default();
         let control: Box<dyn SessionControl> = Box::new(RecordingControl(pushes.clone()));
@@ -523,6 +638,7 @@ mod tests {
         let host = host();
         let (pushes, registration) = live(&host, "run-live", ACCOUNT);
 
+        // A second launch on the account renews below the launch floor.
         let launched = rotating(&[])
             .claude_session_credential(&host, ACCOUNT)
             .unwrap();
@@ -550,6 +666,7 @@ mod tests {
         let (other, other_registration) = live(&host, "run-c", OTHER);
 
         host.feeds.sweep(&host, &subscriptions);
+        // The publish also reconciles from its own thread; let it run out.
         std::thread::sleep(Duration::from_millis(200));
 
         assert_eq!(pushed(&first), vec![(2, "at-2".to_string())]);
@@ -557,6 +674,8 @@ mod tests {
         assert!(pushed(&other).is_empty());
         assert_eq!(other_registration.feed().pushed(), 1);
 
+        // The next renewal is pushed once too, and the one before is not
+        // repeated.
         host.feeds.sweep(&host, &subscriptions);
         std::thread::sleep(Duration::from_millis(200));
         assert_eq!(
@@ -582,6 +701,8 @@ mod tests {
     fn a_401_on_a_superseded_generation_is_answered_without_renewing() {
         let host = host();
         let (pushes, registration) = live(&host, "run-behind", ACCOUNT);
+        // Rotated elsewhere (another process sharing the store) without a
+        // push reaching this one: no publish happened here.
         host.store
             .update(|store| {
                 let account = store.accounts.iter_mut().find(|a| a.id == ACCOUNT).unwrap();

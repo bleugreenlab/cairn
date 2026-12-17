@@ -1,7 +1,34 @@
+//! The one recipient resolver.
+//!
+//! Every way a fact can owe a recipient a delivery is derived here, in one
+//! function, so the fact index, issue pushes and subscription broadcasts can
+//! never disagree about who hears a fact or how loudly:
+//!
+//! 1. the parent/coordinator edge of an issue-sourced fact
+//!    ([`super::child::gate_owner_for_child_conn`]);
+//! 2. persisted subscriptions on the fact's source, filtered by each row's
+//!    fact kinds;
+//! 3. camps: every thread member of a camp the fact addresses, passively for
+//!    base camp and at the watcher level for a camp;
+//! 4. standing triggers and direct addressees, which the host resolves (they
+//!    are application concepts) and offers here.
+//!
+//! Candidates merge by [`StableRecipient`]: a thread, never one of its
+//! sessions, or a non-session job. Each keeps the **maximum** level any reason
+//! reaches it at and **every** reason, so a passive base camp line never
+//! lowers a wake and a mute removes only its own subscription's reason. The session that
+//! receives a delivery is resolved at delivery, never here.
+//!
+//! Exclusions (the fact's own actors, the producing node, the subject issue's
+//! own jobs) and jurisdiction are applied here too, on every call. An archived
+//! camp contributes nothing, which every retry re-checks because every retry
+//! resolves again.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_db::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
+use cairn_domain::{Camp, CampSubject};
 use serde::{Deserialize, Serialize};
 
 use crate::push::Wake;
@@ -10,9 +37,12 @@ use super::child::{gate_owner_for_child_conn, GateOwner};
 use super::matching::{best_matching_subscription, subscription_accepts_fact};
 use super::types::*;
 
+/// Who a fact is owed to, independent of which session is current.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum StableRecipient {
+    /// A thread (`threads.id`): delivered to its newest session at delivery.
     Thread(String),
+    /// A job that is not a thread session: a coordinator, a sub-agent task.
     Job(String),
 }
 
@@ -30,6 +60,7 @@ impl StableRecipient {
         }
     }
 
+    /// `thread:<id>` or `job:<id>`, the form a coalesced wake stores.
     pub fn key(&self) -> String {
         format!("{}:{}", self.kind(), self.id())
     }
@@ -48,35 +79,41 @@ impl StableRecipient {
     }
 }
 
+/// Why a recipient is owed a fact.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Reason {
-    Parent {
-        issue: String,
-    },
+    /// The node or thread coordinating the fact's issue.
+    Parent { issue: String },
+    /// A persisted subscription on the fact's source. A muted one still
+    /// reaches its recipient, passively.
     Subscription {
         id: String,
         #[serde(default)]
         muted: bool,
     },
-    Project,
-    Trigger {
-        consumer: String,
-    },
-    Addressed {
-        field: String,
-    },
-    Backfilled {
-        clause: String,
-    },
+    /// A member of a camp the fact addresses. The level is the camp's kind:
+    /// passive for base camp, the watcher level for a camp.
+    Camp { camp: String },
+    /// A thread standing trigger; `consumer` is its clause ref.
+    Trigger { consumer: String },
+    /// The fact names the recipient's home in one of its addressee fields.
+    Addressed { field: String },
+    /// A wake that was pending when receipts were introduced.
+    Backfilled { clause: String },
 }
 
 impl Reason {
+    /// Whether jurisdiction (the recipient's project against the fact's) may
+    /// strike this reason. A parent edge, an explicit subscription and a
+    /// trigger each name their subject deliberately, and a trigger applies its
+    /// own `project` test before it is offered.
     fn is_jurisdictional(&self) -> bool {
-        matches!(self, Self::Project | Self::Addressed { .. })
+        matches!(self, Self::Camp { .. } | Self::Addressed { .. })
     }
 }
 
+/// One reason and the level it reaches its recipient at.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reached {
     #[serde(flatten)]
@@ -84,6 +121,7 @@ pub struct Reached {
     pub level: Wake,
 }
 
+/// One recipient a fact is owed to, at the maximum level of its reasons.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Candidate {
     pub recipient: StableRecipient,
@@ -110,12 +148,15 @@ impl Candidate {
             .unwrap_or(Wake::Passive);
     }
 
+    /// Whether every reason is a muted subscription: the recipient said it
+    /// only wants this source passively, and nothing else asked for more.
     pub fn only_muted(&self) -> bool {
         self.reasons
             .iter()
             .all(|reached| matches!(reached.reason, Reason::Subscription { muted: true, .. }))
     }
 
+    /// The subscription rows this candidate was reached through.
     pub fn subscription_ids(&self) -> impl Iterator<Item = &str> {
         self.reasons
             .iter()
@@ -126,6 +167,7 @@ impl Candidate {
     }
 }
 
+/// Candidates keyed by stable recipient: the one merge rule.
 #[derive(Clone, Debug, Default)]
 pub struct Audience(BTreeMap<StableRecipient, Candidate>);
 
@@ -164,6 +206,7 @@ impl Audience {
     }
 }
 
+/// A persisted subscription source the fact is on.
 #[derive(Clone, Debug)]
 pub struct SourceRef {
     pub kind: String,
@@ -179,34 +222,60 @@ impl SourceRef {
     }
 }
 
+/// Who a fact must not reach.
 #[derive(Clone, Debug, Default)]
 pub struct Exclusions {
+    /// Jobs whose own write the fact is, and the producing node: each excludes
+    /// its stable recipient, so a thread is not told its own writing on a
+    /// session it has since rotated to.
     pub jobs: Vec<String>,
+    /// Stable recipients excluded outright (an actor home already resolved).
     pub recipients: Vec<StableRecipient>,
+    /// Exclude jobs that sit on the fact's own issue: a node is not told about
+    /// its own issue's facts.
     pub subject_issue_jobs: bool,
+    /// Apply jurisdiction: a jurisdictional reason reaches a recipient only
+    /// when the fact is project-less or in the recipient's own project.
     pub jurisdiction: bool,
 }
 
+/// Everything the resolver needs to know about one fact.
 #[derive(Clone, Debug)]
 pub struct FactAudience {
+    /// The fact's project, for jurisdiction.
     pub project_id: Option<String>,
+    /// The subscription source the fact is on. An `issue` source also brings
+    /// the issue's parent edge.
     pub source: Option<SourceRef>,
     pub fact_kind: String,
-    pub project: Option<String>,
+    /// Camps (by id, in the database being resolved against) the fact
+    /// addresses directly.
+    pub camps: Vec<String>,
+    /// The level of an explicit subscription and of a camp member. A base
+    /// camp member is always passive.
     pub watcher_level: Wake,
+    /// The level of the parent/coordinator edge.
     pub parent_level: Wake,
+    /// Triggers and direct addressees, resolved by the host.
     pub offered: Vec<(StableRecipient, Reason, Wake)>,
     pub exclude: Exclusions,
+    /// Jobs whose stable recipient takes the fact passively because something
+    /// that already woke it carries the same news: the fact rides along with
+    /// that wake, or with the next one, and never starts a turn of its own.
+    /// Mapped to stable recipients as [`Exclusions::jobs`] is, so a thread
+    /// reached on a session it has since rotated from is still matched.
     pub ride_along_jobs: Vec<String>,
 }
 
 impl FactAudience {
+    /// An audience with no source, camps or offers yet, at `watcher_level`
+    /// for explicit watchers and `parent_level` for the coordinator.
     pub fn new(fact_kind: &str, watcher_level: Wake, parent_level: Wake) -> Self {
         Self {
             project_id: None,
             source: None,
             fact_kind: fact_kind.to_string(),
-            project: None,
+            camps: Vec::new(),
             watcher_level,
             parent_level,
             offered: Vec::new(),
@@ -216,6 +285,7 @@ impl FactAudience {
     }
 }
 
+/// Resolve every recipient `audience` owes, against `db`.
 pub async fn resolve_recipients(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     db: &LocalDb,
@@ -235,6 +305,7 @@ pub async fn resolve_recipients(
     .map_err(|error| format!("Failed to resolve a fact's recipients: {error}"))
 }
 
+/// [`resolve_recipients`] inside the caller's transaction.
 pub async fn resolve_recipients_conn(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     conn: &TrackedConnection,
@@ -257,6 +328,12 @@ pub async fn resolve_recipients_conn(
             }
         }
         if let Some((issue_uri, issue_id)) = issue {
+            // A coordinator's own row that speaks to this fact governs it: a
+            // mute or an unsubscribe cannot be widened back by the derived
+            // parent watch, and a narrow row leaves the facts it does not name
+            // to the watch. The derived watch carries the default child fact vocabulary, so a
+            // fact outside it (an external message reply) still needs an
+            // explicit subscription.
             let parent_watches = super::matching::subscription_accepts_fact(
                 &derived_child_subscription("", &issue_uri),
                 &audience.fact_kind,
@@ -276,17 +353,8 @@ pub async fn resolve_recipients_conn(
             subject_issue_id = Some(issue_id);
         }
     }
-    if let Some(project_id) = &audience.project {
-        for thread_id in
-            cairn_db::storage::project_threads::open_top_level_threads_conn(conn, project_id)
-                .await?
-        {
-            found.offer(
-                StableRecipient::Thread(thread_id),
-                Reason::Project,
-                Wake::Passive,
-            );
-        }
+    for camp_id in &audience.camps {
+        camp_census_conn(conn, camp_id, audience.watcher_level, &mut found).await?;
     }
     for (recipient, reason, level) in &audience.offered {
         found.offer(recipient.clone(), reason.clone(), *level);
@@ -372,8 +440,14 @@ pub(super) async fn resolve_request_settlement_recipients(
     .map_err(|error| format!("Failed to resolve request settlement recipients: {error}"))
 }
 
-// WHY: a refusing row must still count, or the derived parent watch re-adds
-// the recipient.
+/// The persisted subscriptions on `source` that admit the fact's kind, grouped
+/// by stable recipient. Each recipient's best matching ordinary row decides
+/// its offer; each pending phrase is also a reason to deliver a terminal exit.
+/// A recipient whose matching row
+/// refuses still appears, because a row that speaks to this fact is what
+/// keeps the derived parent watch from re-adding it; a row that does not
+/// admit the fact kind says nothing about this fact, so the parent watch
+/// still applies to it.
 async fn subscriptions_conn(
     conn: &TrackedConnection,
     source: &SourceRef,
@@ -434,6 +508,8 @@ async fn subscriptions_conn(
             let (phrases, ordinary): (Vec<_>, Vec<_>) = subscriptions
                 .into_iter()
                 .partition(|sub| sub.match_phrase.is_some());
+            // Every assigned watch is a reason to deliver the settlement once.
+            // Ordinary broadcasts still take only the best matching row.
             let matching_rows: Vec<_> = if request_settlement_key.is_some() {
                 ordinary
                     .into_iter()
@@ -477,6 +553,8 @@ async fn subscriptions_conn(
         .collect())
 }
 
+/// The stable recipient of an issue's gate owner, resolved without side
+/// effects: a thread owner is the thread, never a session minted here.
 async fn parent_recipient_conn(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     conn: &TrackedConnection,
@@ -491,6 +569,51 @@ async fn parent_recipient_conn(
     )
 }
 
+/// Offer every thread member of an active camp. An archived camp offers
+/// nothing, and the operator, who is never a delivery recipient, is skipped:
+/// a camp the operator is in shows an unread count instead.
+async fn camp_census_conn(
+    conn: &TrackedConnection,
+    camp_id: &str,
+    watcher_level: Wake,
+    found: &mut Audience,
+) -> DbResult<()> {
+    let Some(camp) = cairn_db::storage::camps::camp_by_id_conn(conn, camp_id).await? else {
+        return Ok(());
+    };
+    if camp.is_archived() {
+        return Ok(());
+    }
+    for member in cairn_db::storage::camps::camp_members_conn(conn, &camp).await? {
+        let CampSubject::Thread { thread_id } = &member.subject else {
+            continue;
+        };
+        let (reason, level) = camp_reason(&camp, watcher_level);
+        found.offer(StableRecipient::Thread(thread_id.clone()), reason, level);
+    }
+    Ok(())
+}
+
+/// A camp member's reason and level: base camp is always passive, and a camp
+/// reaches its members at the watcher level.
+fn camp_reason(camp: &Camp, watcher_level: Wake) -> (Reason, Wake) {
+    let level = if camp.is_base() {
+        Wake::Passive
+    } else {
+        watcher_level
+    };
+    (
+        Reason::Camp {
+            camp: camp.id.clone(),
+        },
+        level,
+    )
+}
+
+/// Re-check a queued receipt's camp reasons against the camp as it stands at
+/// delivery: an archived camp, or a member that has left it (or closed),
+/// withdraws the reason, and the level is never raised above what was stored.
+/// Every other reason stands as stored.
 pub async fn revalidate_reasons_conn(
     conn: &TrackedConnection,
     recipient: &StableRecipient,
@@ -498,26 +621,39 @@ pub async fn revalidate_reasons_conn(
 ) -> DbResult<Vec<Reached>> {
     let mut kept = Vec::with_capacity(reasons.len());
     for reached in reasons {
-        if reached.reason != Reason::Project {
-            kept.push(reached);
-            continue;
-        }
+        let camp_id = match &reached.reason {
+            Reason::Camp { camp } => camp.clone(),
+            _ => {
+                kept.push(reached);
+                continue;
+            }
+        };
         let StableRecipient::Thread(thread_id) = recipient else {
             continue;
         };
-        if !cairn_db::storage::project_threads::is_open_top_level_thread_conn(conn, thread_id)
-            .await?
-        {
+        let Some(camp) = cairn_db::storage::camps::camp_by_id_conn(conn, &camp_id).await? else {
+            continue;
+        };
+        if camp.is_archived() {
             continue;
         }
+        let member = CampSubject::Thread {
+            thread_id: thread_id.clone(),
+        };
+        if !cairn_db::storage::camps::is_camp_member_conn(conn, &camp, &member).await? {
+            continue;
+        }
+        let (reason, level) = camp_reason(&camp, reached.level);
         kept.push(Reached {
-            reason: Reason::Project,
-            level: Wake::Passive,
+            reason,
+            level: level.min(reached.level),
         });
     }
     Ok(kept)
 }
 
+/// The stable recipient a job is: its thread when it is that thread's
+/// session, the job itself otherwise (and for a job that no longer exists).
 pub async fn stable_recipient_for_job_conn(
     conn: &TrackedConnection,
     job_id: &str,
@@ -530,6 +666,7 @@ pub async fn stable_recipient_for_job_conn(
     )
 }
 
+/// [`stable_recipient_for_job_conn`] as its own read.
 pub async fn stable_recipient_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -543,6 +680,14 @@ pub async fn stable_recipient_for_job(
     .map_err(|error| error.to_string())
 }
 
+/// The job a delivery to `recipient` lands on now, or why there is none.
+///
+/// A thread resolves to its newest session, and, when it has none and
+/// `establish` is set, to a session established in this transaction (the
+/// same launch path a direct message takes); a passive line never creates a
+/// session to ride along with. A closed thread is not deliverable, and
+/// closure never resurrects it. A job resolves to itself unless it is gone or
+/// its execution has been superseded.
 pub async fn deliverable_job_conn(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     conn: &TrackedConnection,
@@ -582,11 +727,16 @@ pub async fn deliverable_job_conn(
     }
 }
 
+/// Why a recipient has no job a delivery can land on now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Undeliverable {
+    /// The thread is closed; it may reopen.
     ThreadClosed,
+    /// A passive line has no session to ride along with; one may start.
     NoSessionToRideAlong,
+    /// The job no longer exists.
     JobGone,
+    /// The job's execution was superseded; it never becomes canonical again.
     Superseded,
 }
 
@@ -600,11 +750,14 @@ impl Undeliverable {
         }
     }
 
+    /// Whether the refusal can lift, so a receipt that waits out a
+    /// reversible refusal may be held rather than dropped.
     pub fn is_reversible(self) -> bool {
         matches!(self, Self::ThreadClosed | Self::NoSessionToRideAlong)
     }
 }
 
+/// The newest session job of a thread, if it has one.
 pub async fn thread_session_conn(
     conn: &TrackedConnection,
     thread_id: &str,
@@ -638,6 +791,8 @@ async fn job_issue_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<Opti
     }
 }
 
+/// The project a recipient belongs to: a thread's own project, or a job's
+/// issue project falling back to the job's.
 async fn recipient_project_conn(
     conn: &TrackedConnection,
     recipient: &StableRecipient,
@@ -701,6 +856,9 @@ mod tests {
 
     const CHILD: &str = "cairn://p/proj/2";
 
+    /// A coordinator on the parent issue, a child issue, camp `work` with
+    /// members `lead`, `waker` and the operator, and base camp, whose members
+    /// are the open threads `lead`, `waker` and `quiet` (`gone` is closed).
     async fn fixture() -> LocalDb {
         let db = cairn_db::storage::migrated_test_db("recipients.db").await;
         db.execute_script(
@@ -710,6 +868,8 @@ mod tests {
              INSERT INTO jobs(id,project_id,issue_id,status,current_session_id,started_at,created_at,updated_at) VALUES('coord','p','i1','running','s',1,1,1);
              INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at) VALUES('lead','p','lead','active','none',1,1),('waker','p','waker','active','none',1,1),('quiet','p','quiet','active','none',1,1),('gone','p','gone','closed','none',1,1);
              INSERT INTO jobs(id,project_id,thread_id,uri_segment,status,created_at,updated_at) VALUES('lead-session','p','lead','thread','idle',1,1),('waker-session','p','waker','thread','idle',1,1),('quiet-session','p','quiet','thread','idle',1,1);
+             INSERT INTO camps(id,project_id,slug,title,kind,status,created_at,updated_at) VALUES('c1','p','work','Work','camp','active',1,1),('b','p','base','Base camp','base','active',1,1);
+             INSERT INTO wake_subscriptions(id,source_kind,camp_id,subject_key,subject_json,created_at,updated_at) VALUES('cl','camp','c1','lead','{}',1,1),('cw','camp','c1','waker','{}',1,1),('co','camp','c1','operator','{}',1,1),('cg','camp','c1','gone','{}',1,1);
              INSERT INTO issues(id,project_id,number,title,status,progress,attention,parent_issue_id,created_at,updated_at) VALUES('i2','p',2,'Child','active','active','none','i1',2,2);",
         )
         .await
@@ -736,41 +896,53 @@ mod tests {
         StableRecipient::Thread(id.into())
     }
 
-    fn addressing_the_project() -> FactAudience {
+    fn addressing(camp: &str) -> FactAudience {
         let mut audience = audience("question");
-        audience.project = Some("p".into());
+        audience.camps.push(camp.into());
         audience
     }
 
     #[tokio::test]
-    async fn a_project_notice_reaches_every_open_top_level_thread_passively() {
+    async fn a_camp_wakes_its_members_and_base_camp_reaches_every_open_thread_passively() {
         let db = fixture().await;
+        let coord = (StableRecipient::Job("coord".into()), Wake::Wake);
         assert_eq!(
-            resolve(&db, &addressing_the_project()).await,
+            resolve(&db, &addressing("c1")).await,
+            vec![
+                (thread("lead"), Wake::Wake),
+                (thread("waker"), Wake::Wake),
+                coord.clone(),
+            ],
+            "the operator and a closed thread receive nothing"
+        );
+        assert_eq!(
+            resolve(&db, &addressing("b")).await,
             vec![
                 (thread("lead"), Wake::Passive),
                 (thread("quiet"), Wake::Passive),
                 (thread("waker"), Wake::Passive),
-                (StableRecipient::Job("coord".into()), Wake::Wake),
-            ],
-            "a closed thread hears nothing, and no thread is woken"
+                coord.clone(),
+            ]
         );
-        let mut from_lead = addressing_the_project();
-        from_lead.exclude.jobs.push("lead-session".into());
-        assert!(
-            !resolve(&db, &from_lead)
-                .await
-                .iter()
-                .any(|(recipient, _)| *recipient == thread("lead")),
-            "the sender is not told its own notice"
+
+        db.execute(
+            "UPDATE camps SET status='archived', archived_at=2 WHERE id='c1'",
+            (),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve(&db, &addressing("c1")).await,
+            vec![coord],
+            "an archived camp reaches no one; the parent edge still delivers"
         );
     }
 
     #[tokio::test]
-    async fn a_queued_project_reason_is_withdrawn_once_its_thread_closes() {
+    async fn a_queued_camp_reason_is_withdrawn_once_its_member_or_camp_is_gone() {
         let db = fixture().await;
-        let reached = || Reached {
-            reason: Reason::Project,
+        let reached = |camp: &str| Reached {
+            reason: Reason::Camp { camp: camp.into() },
             level: Wake::Wake,
         };
         let revalidate = |recipient: &'static str, reasons: Vec<Reached>| {
@@ -786,44 +958,57 @@ mod tests {
                 .unwrap()
             }
         };
+        let kept = revalidate("waker", vec![reached("c1"), reached("b")]).await;
         assert_eq!(
-            revalidate("waker", vec![reached()]).await,
-            vec![Reached {
-                reason: Reason::Project,
-                level: Wake::Passive
-            }],
-            "a project reason is never delivered above passive"
+            kept.iter().map(|r| r.level).collect::<Vec<_>>(),
+            vec![Wake::Wake, Wake::Passive],
+            "base camp re-levels to passive at delivery"
         );
-        db.execute("UPDATE threads SET status='closed' WHERE id='waker'", ())
-            .await
-            .unwrap();
-        assert!(revalidate("waker", vec![reached()]).await.is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_child_thread_hears_no_project_notice_but_keeps_what_it_asked_for() {
-        let db = fixture().await;
-        db.execute_script(
-            "INSERT INTO threads(id,project_id,name,status,attention,parent_thread_id,created_at,updated_at) VALUES('kid','p','kid','active','none','lead',2,2);
-             INSERT INTO jobs(id,project_id,thread_id,uri_segment,status,created_at,updated_at) VALUES('kid-session','p','kid','thread','idle',2,2);",
+        assert!(revalidate("quiet", vec![reached("c1")]).await.is_empty());
+        db.execute(
+            "UPDATE camps SET status='archived', archived_at=2 WHERE id='c1'",
+            (),
         )
         .await
         .unwrap();
-        let census = resolve(&db, &addressing_the_project()).await;
+        assert!(revalidate("waker", vec![reached("c1")]).await.is_empty());
+    }
+
+    /// A child thread is not in base camp: the census offers it nothing for a
+    /// base-camp fact, and a queued base-camp reason is withdrawn at delivery
+    /// while its explicit reason stands. A named camp it joined still reaches
+    /// it at the camp's level.
+    #[tokio::test]
+    async fn a_child_thread_hears_no_base_camp_notice_but_keeps_what_it_asked_for() {
+        let db = fixture().await;
+        db.execute_script(
+            "INSERT INTO threads(id,project_id,name,status,attention,parent_thread_id,created_at,updated_at) VALUES('kid','p','kid','active','none','lead',2,2);
+             INSERT INTO jobs(id,project_id,thread_id,uri_segment,status,created_at,updated_at) VALUES('kid-session','p','kid','thread','idle',2,2);
+             INSERT INTO wake_subscriptions(id,source_kind,camp_id,subject_key,subject_json,created_at,updated_at) VALUES('ck','camp','c1','kid','{}',2,2);",
+        )
+        .await
+        .unwrap();
+        let census = resolve(&db, &addressing("b")).await;
         assert!(
             census
                 .iter()
                 .all(|(recipient, _)| *recipient != thread("kid")),
-            "a project notice never reaches a child: {census:?}"
+            "a base-camp fact never reaches a child: {census:?}"
         );
         assert!(
             census.contains(&(thread("lead"), Wake::Passive)),
             "its parent still hears it"
         );
+        assert!(
+            resolve(&db, &addressing("c1"))
+                .await
+                .contains(&(thread("kid"), Wake::Wake)),
+            "a named camp the child joined still wakes it"
+        );
 
         let queued = vec![
             Reached {
-                reason: Reason::Project,
+                reason: Reason::Camp { camp: "b".into() },
                 level: Wake::Passive,
             },
             Reached {
@@ -848,18 +1033,20 @@ mod tests {
                 },
                 level: Wake::Wake,
             }],
-            "only the implicit project reason is withdrawn"
+            "only the implicit base-camp reason is withdrawn"
         );
     }
 
+    /// A receipt queued before cairn/7002, rewritten by its migration, keeps
+    /// the role field it was stored with; it still reads as a camp reason.
     #[test]
-    fn a_migrated_project_reason_reads_with_its_leftover_camp() {
-        let stored = r#"[{"kind":"project","camp":"cb","level":"passive"}]"#;
+    fn a_migrated_camp_reason_reads_with_its_leftover_role() {
+        let stored = r#"[{"kind":"camp","camp":"cb","role":"watch","level":"passive"}]"#;
         let reasons: Vec<Reached> = serde_json::from_str(stored).unwrap();
         assert_eq!(
             reasons,
             vec![Reached {
-                reason: Reason::Project,
+                reason: Reason::Camp { camp: "cb".into() },
                 level: Wake::Passive,
             }]
         );
@@ -868,13 +1055,14 @@ mod tests {
     #[tokio::test]
     async fn one_recipient_keeps_the_loudest_level_and_every_reason() {
         let db = fixture().await;
+        // A base camp member is also addressed directly, and mutes the issue.
         db.execute_script(
             "INSERT INTO wake_subscriptions(id,job_id,source_kind,source_ref,state,created_by,created_at,updated_at)
                VALUES('mute','quiet-session','issue','cairn://p/proj/2','muted','agent',1,1);",
         )
         .await
         .unwrap();
-        let mut audience = addressing_the_project();
+        let mut audience = addressing("b");
         audience.offered.push((
             thread("quiet"),
             Reason::Addressed {
@@ -891,7 +1079,7 @@ mod tests {
         assert_eq!(
             quiet.level,
             Wake::Wake,
-            "a passive project line or a mute never lowers a wake"
+            "a passive camp line or a mute never lowers a wake"
         );
         let reasons: Vec<_> = quiet
             .reasons
@@ -908,7 +1096,7 @@ mod tests {
                     },
                     Wake::Passive
                 ),
-                (Reason::Project, Wake::Passive),
+                (Reason::Camp { camp: "b".into() }, Wake::Passive),
                 (
                     Reason::Addressed {
                         field: "mentions".into()
@@ -967,19 +1155,19 @@ mod tests {
     async fn a_retried_push_delivers_nothing_and_a_recurrence_delivers_again() {
         let db = fixture().await;
         let mut audience = audience("resolved");
-        audience.project = Some("p".into());
+        audience.camps.push("c1".into());
         let first = push_to_audience(Arc::new(Host), &db, &audience, &push("resolved#a"))
             .await
             .unwrap();
-        assert_eq!(first.len(), 4);
+        assert_eq!(first.len(), 3);
         assert!(first.iter().all(|delivery| delivery.fresh));
-        assert_eq!(pushes(&db).await, 4);
+        assert_eq!(pushes(&db).await, 3);
 
         let retry = push_to_audience(Arc::new(Host), &db, &audience, &push("resolved#a"))
             .await
             .unwrap();
         assert!(retry.iter().all(|delivery| !delivery.fresh));
-        assert_eq!(pushes(&db).await, 4, "the same fact is never pushed twice");
+        assert_eq!(pushes(&db).await, 3, "the same fact is never pushed twice");
 
         let again = push_to_audience(Arc::new(Host), &db, &audience, &push("resolved#b"))
             .await

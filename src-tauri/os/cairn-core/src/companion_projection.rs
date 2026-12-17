@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 pub const MAX_ISSUES: usize = 20;
 pub const MAX_EXECUTIONS: usize = 40;
@@ -183,7 +183,7 @@ fn executions_sql() -> String {
 }
 
 fn nodes_sql() -> String {
-    use cairn_core_base::jobs::queries::JOB_PENDING_PERMISSION_SQL;
+    use crate::jobs::queries::JOB_PENDING_PERMISSION_SQL;
     format!("{ACTIVE_GRAPH_CTES} SELECT j.id,j.execution_id,j.name,j.status,
           CASE WHEN EXISTS(SELECT 1 FROM prompts p WHERE p.turn_id=j.current_turn_id AND p.response IS NULL AND p.withdrawn_at IS NULL)
                  OR {JOB_PENDING_PERMISSION_SQL} THEN 'awaitinginput'

@@ -16,6 +16,9 @@ fn named(node: &str, task: &str) -> LabelContext {
     }
 }
 
+/// The chip labels the frontend showed before it adopted the Rust grammar,
+/// plus branches it never reached. The frontend now renders every label
+/// through `label` in the wasm module, so this holds them at their source.
 #[test]
 fn the_frontend_labels_are_reproduced() {
     let plain = LabelContext::default();
@@ -24,6 +27,7 @@ fn the_frontend_labels_are_reproduced() {
     let batches = "cairn://p/CAIRN/42/1/builder";
     let task_batches = "cairn://p/CAIRN/42/1/builder/task/review";
     let cases: Vec<(String, LabelContext, &str)> = vec![
+        // Stored images, in every scope and both address forms.
         (
             "cairn://p/cairn/ui/images/1".into(),
             plain.clone(),
@@ -55,6 +59,7 @@ fn the_frontend_labels_are_reproduced() {
             plain.clone(),
             "cairn / image 7",
         ),
+        // Threads: the thread, then its last path segment.
         (
             "cairn://p/CAIRN/general".into(),
             plain.clone(),
@@ -80,6 +85,7 @@ fn the_frontend_labels_are_reproduced() {
             plain.clone(),
             "cairn/general / questions",
         ),
+        // Project-level.
         ("cairn://p/CAIRN".into(), plain.clone(), "cairn"),
         ("cairn://p/CAIRN/messages".into(), plain.clone(), "cairn"),
         ("cairn://p/CAIRN/home".into(), plain.clone(), "cairn / home"),
@@ -118,7 +124,37 @@ fn the_frontend_labels_are_reproduced() {
             plain.clone(),
             "cairn / dev",
         ),
-        ("cairn://p/CAIRN/all".into(), plain.clone(), "cairn / all"),
+        (
+            "cairn://p/CAIRN/camps".into(),
+            plain.clone(),
+            "cairn / camps",
+        ),
+        (
+            "cairn://p/CAIRN/camps/base".into(),
+            plain.clone(),
+            "cairn / base camp",
+        ),
+        (
+            "cairn://p/CAIRN/camps/rebuild".into(),
+            plain.clone(),
+            "cairn / camp rebuild",
+        ),
+        (
+            "cairn://p/CAIRN/camps/rebuild/members".into(),
+            plain.clone(),
+            "cairn / camp rebuild / members",
+        ),
+        (
+            "cairn://p/CAIRN/camps/rebuild/posts".into(),
+            plain.clone(),
+            "cairn / rebuild camp posts",
+        ),
+        (
+            "cairn://p/CAIRN/camps/base/posts".into(),
+            plain.clone(),
+            "cairn / base camp posts",
+        ),
+        // Workspace-level.
         ("cairn://posts".into(), plain.clone(), "Posts"),
         ("cairn://posts/25".into(), plain.clone(), "Post 25"),
         ("cairn://requests".into(), plain.clone(), "Requests"),
@@ -127,6 +163,7 @@ fn the_frontend_labels_are_reproduced() {
             plain.clone(),
             "Request request_1-abc",
         ),
+        // Issues.
         ("cairn://p/CAIRN/123".into(), plain.clone(), "cairn/123"),
         (
             "cairn://p/CAIRN/123/messages".into(),
@@ -138,6 +175,7 @@ fn the_frontend_labels_are_reproduced() {
             plain.clone(),
             "cairn/123",
         ),
+        // Nodes: the raw segment unless the caller names it.
         (
             "cairn://p/CAIRN/42/1/builder".into(),
             plain.clone(),
@@ -188,6 +226,7 @@ fn the_frontend_labels_are_reproduced() {
             plain.clone(),
             "cairn/42 / builder / smoke",
         ),
+        // Tasks.
         (
             "cairn://p/CAIRN/42/1/builder-node/task/explore-2/chat".into(),
             named("Builder", "Explore"),
@@ -208,6 +247,7 @@ fn the_frontend_labels_are_reproduced() {
             plain.clone(),
             "cairn/42 / builder / review / artifact",
         ),
+        // Batches, in both scopes, with and without display names.
         (
             format!("{batches}/batches"),
             plain.clone(),

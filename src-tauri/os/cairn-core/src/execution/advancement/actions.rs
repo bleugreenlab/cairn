@@ -91,7 +91,7 @@ async fn hand_over_claimed_jobs(orch: &Orchestrator, jobs: Vec<Job>, cause: &str
         return;
     };
     for job in jobs {
-        let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job.id)
+        let db = crate::execution::routing::owning_db_for_job(&orch.db, &job.id)
             .await
             .unwrap_or_else(|_| orch.db.local.clone());
         crate::execution::jobs::mark_job_start_failed(

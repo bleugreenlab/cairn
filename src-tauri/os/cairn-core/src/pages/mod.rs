@@ -55,12 +55,12 @@ pub(crate) mod tests;
 pub mod testing {
 
     use super::*;
-    use cairn_core_base::db::DbState;
+    use crate::db::DbState;
 
     use crate::models::CreateThread;
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
-    use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+    use crate::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use crate::storage::{LocalDb, RowExt, SearchIndex};
     use serde_json::{json, Value};
 
     use std::sync::Arc;

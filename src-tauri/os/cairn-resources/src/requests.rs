@@ -1,3 +1,4 @@
+//! Rendering operator requests and the facts their actors report.
 use cairn_common::query::QueryParam;
 use cairn_common::requests::{FencedCommandReport, OperatorRequest, RequestFilter, RequestKind};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -9,6 +10,7 @@ const COLLECTION_HEADING: &str =
 
 fn quoted_json(value: &impl serde::Serialize) -> String {
     let text = serde_json::to_string_pretty(value).expect("request records serialize");
+    // The fence must exceed every run in untrusted strings, including reports.
     let longest = text
         .split(|character| character != '`')
         .map(str::len)
@@ -19,6 +21,7 @@ fn quoted_json(value: &impl serde::Serialize) -> String {
     format!("> {fence}json\n{quoted}> {fence}\n")
 }
 
+/// A model's page when it names no `limit`, and the largest it may name.
 const DEFAULT_LIMIT: usize = 25;
 const MAX_LIMIT: i64 = 199;
 
@@ -68,6 +71,7 @@ fn parse_filter(params: &[QueryParam], limits: ReadLimits) -> Result<RequestFilt
     Ok(filter)
 }
 
+/// A run request's act and its latest report as text, ahead of the record.
 fn render_run_request(
     request: &OperatorRequest,
     refusal_reference: Option<&str>,
@@ -155,6 +159,8 @@ fn fenced_output(output: &str) -> String {
     format!("{fence}text\n{output}{separator}{fence}\n")
 }
 
+/// A run request's accepted attempt that has not settled, if it has one:
+/// the attempt whose command the page reports on, claimed or not yet.
 fn active_run_attempt(
     request: &OperatorRequest,
 ) -> Option<&cairn_common::requests::RequestAttempt> {
@@ -168,6 +174,9 @@ fn active_run_attempt(
     })
 }
 
+/// What this process can say now about a run request's unsettled attempt:
+/// where its command stands (`None` before its consumer has claimed it) and
+/// what it has printed so far (`Fleet::operator_act_output`).
 struct ActLive {
     execution: Option<serde_json::Value>,
     output: Option<String>,
@@ -193,10 +202,18 @@ impl ActLive {
 const OUTPUT_SO_FAR: &str =
     "Output so far (the command is still running; the full output is stored when it ends):";
 
+/// How many of the latest output lines the request page shows while the
+/// command runs; `section=output` has the rest.
 const PAGE_OUTPUT_LINES: usize = 20;
 
+/// The output of a run request, alone, so the read's own line window pages
+/// it: what its unsettled attempt has printed so far, or else its latest
+/// report's stored output. A newer attempt in flight is never answered with
+/// an older one's report.
 fn render_run_output(request: &OperatorRequest, live: Option<&ActLive>) -> String {
     if let Some(live) = live {
+        // The standing decides the sentence; relayed output is shown beside
+        // it as evidence, and called running output only while it runs.
         let lead = match live.state() {
             None | Some("waiting" | "preparing") => {
                 return "The command has not started, so it has printed nothing yet.".into()
@@ -237,6 +254,9 @@ fn render_run_output(request: &OperatorRequest, live: Option<&ActLive>) -> Strin
     }
 }
 
+/// Output belongs to the command. Deduplicate exact copies, never interpret
+/// or shorten its contents. The text projection references numbered blocks;
+/// the JSON projection keeps the stored reports untouched.
 fn reference_outputs(
     report: &mut serde_json::Value,
     top_output: Option<&str>,
@@ -369,6 +389,8 @@ fn single_line(text: &str, limit: usize) -> String {
         .collect()
 }
 
+/// What the runner observes stalling an acting rebuild request's build, read
+/// from the rebuild ledger: the request itself has no progress of its own.
 async fn rebuild_stall(orch: &Orchestrator, request: &OperatorRequest) -> Option<String> {
     if request.kind != RequestKind::Rebuild {
         return None;
@@ -385,6 +407,7 @@ async fn rebuild_stall(orch: &Orchestrator, request: &OperatorRequest) -> Option
         .map(|stall| stall.reason)
 }
 
+/// The list row's account of a run request's unsettled command.
 fn act_summary(orch: &Orchestrator, request: &OperatorRequest) -> Option<String> {
     orch.fleet
         .operator_act_state(&active_run_attempt(request)?.id)?
@@ -561,6 +584,7 @@ pub(super) async fn list_page(
         DEFAULT_LIMIT,
         None,
     );
+    // One lookahead row says whether a page has more after it.
     let probe = limit.and_then(|limit| limit.checked_add(1));
     let mut requests = operator_requests::list(orch, filter, probe).await?;
     let more = limit.is_some_and(|limit| requests.len() > limit);
@@ -719,6 +743,9 @@ pub(super) async fn read_request(
     Ok(with_legacy_line(&resolved, &received, &request.uri, body))
 }
 
+/// The request page's account of its unsettled command: where it stands, in
+/// the fleet's own words (`Fleet::operator_act_standing`), and the latest
+/// lines it has printed while it runs.
 fn render_execution(execution: &serde_json::Value, output: Option<&str>) -> String {
     let value = |key| {
         execution
@@ -861,6 +888,8 @@ mod tests {
             stalled.contains("| stalled: the rebuild has been in free-space |"),
             "{stalled}"
         );
+        // An acting run request's row says where its command stands, not
+        // whose turn it is.
         let waiting = render_summary(
             &request,
             61,
@@ -878,7 +907,7 @@ mod tests {
     #[tokio::test]
     async fn stored_collection_and_member_read_keep_filters_and_raw_facts() {
         use cairn_db::storage::requests::{file_request, refresh_facts, NormalizedRequest};
-        let db = cairn_core_base::storage::migrated_test_db("compact-requests.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("compact-requests.db").await;
         let orch = crate::test_support::test_orchestrator(db);
         let fixture = profile_request();
         let profile = "(version 1)\n(deny file-write* (subpath \"/private/profile-canary\"))\n";
@@ -1087,6 +1116,8 @@ mod tests {
         );
     }
 
+    /// A done run request reads as its command and result in text, with the
+    /// record after them, and its output section is the output alone.
     #[test]
     fn a_done_run_request_reads_as_its_command_and_output() {
         let act = cairn_common::requests::FencedCommandAct {
@@ -1144,6 +1175,9 @@ mod tests {
         );
     }
 
+    /// While an attempt is unsettled its output section answers from what
+    /// the machine has relayed, never from an earlier attempt's report, and
+    /// says plainly when nothing has started or printed.
     #[test]
     fn an_unsettled_attempt_reads_its_live_output_and_never_an_older_report() {
         let request = profile_request();
@@ -1169,6 +1203,7 @@ mod tests {
                 "The command has not started, so it has printed nothing yet."
             );
         }
+        // Past running, a relayed tail is evidence, never "still running".
         for state in ["completed", "gone", "awaiting_executor_account"] {
             let text = render_run_output(&request, Some(&live(state, Some("tail\n"))));
             assert!(!text.starts_with(OUTPUT_SO_FAR), "{state}: {text}");
@@ -1184,6 +1219,8 @@ mod tests {
             "{claimed}"
         );
 
+        // Accepted but not yet claimed: the selector finds it, so an older
+        // attempt's report never answers.
         let mut pending = request.attempts[0].clone();
         pending.id = "accepted-unclaimed".into();
         pending.claim_id = None;
@@ -1206,6 +1243,8 @@ mod tests {
             "The command has not started, so it has printed nothing yet."
         );
 
+        // Reopened by a not-run attempt: that attempt answers, not the
+        // earlier one's output.
         let reopened = operator_requests::wait::testing::with_attempt(
             request,
             "second",
@@ -1218,6 +1257,8 @@ mod tests {
         );
     }
 
+    /// A request Cairn ran twice reads as both attempts, the refused one
+    /// first, and its output section is the run that counts.
     #[test]
     fn a_rerun_request_reads_as_both_attempts_and_pages_the_second() {
         let act = cairn_common::requests::FencedCommandAct {

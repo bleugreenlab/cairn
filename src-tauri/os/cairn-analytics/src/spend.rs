@@ -1,3 +1,11 @@
+//! Spend by thread: the Analytics cost total, attributed through the parent
+//! edges ([`crate::attribution`]) and folded into a tree of threads, their
+//! issues, and the issues' children.
+//!
+//! The roots reconcile with the Cost card ([`crate::cost_timeseries`]) because
+//! both price the same `token_rollup` rows by the same rule before summing
+//! them at different grains.
+
 use std::collections::{HashMap, HashSet};
 
 use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
@@ -10,8 +18,13 @@ use super::attribution::{
 use super::queries::{self, JobCostComponentRow};
 use super::types::{Bucket, ModelSpend, Scope, SpendByThread, SpendNode, SpendNodeKind, TimeRange};
 
+/// Longest `parent_job_id` / `parent_issue_id` chain the graph loader follows,
+/// matching the attribution walk's own cap.
 const MAX_LOAD_DEPTH: usize = 64;
 
+/// Price each job's share using the same row-level rule as the card. The query
+/// has already separated unmetered usage before summing by job. Groups without
+/// any billable-token row are still dropped, as the card's token-side join does.
 pub(crate) fn price_job_rows(rows: Vec<JobCostComponentRow>) -> Vec<(JobCostComponentRow, f64)> {
     let key =
         |row: &JobCostComponentRow| (row.bucket_start, row.model.clone(), row.backend.clone());
@@ -34,6 +47,8 @@ pub(crate) fn price_job_rows(rows: Vec<JobCostComponentRow>) -> Vec<(JobCostComp
         .collect()
 }
 
+/// Spend for `scope` and `range`, attributed to threads. Pass the page's
+/// `bucket` to preserve the card's inclusion of cost-only settlements.
 pub async fn spend_by_thread(
     db: &LocalDb,
     scope: &Scope,
@@ -74,6 +89,7 @@ pub async fn spend_by_thread(
     Ok(tree.finish(&graph, &keys))
 }
 
+/// Run `select` (ending in `... IN`) over `ids` in bound chunks.
 async fn by_ids<T>(
     db: &LocalDb,
     select: &str,
@@ -92,6 +108,9 @@ where
     Ok(out)
 }
 
+/// Load the jobs named in the rows plus their spawner chains, which of them ran
+/// a workflow, the issues they sit on plus those issues' parents, and every
+/// thread either names.
 async fn load_graph(db: &LocalDb, job_ids: HashSet<String>) -> DbResult<ParentGraph> {
     let mut graph = ParentGraph::default();
 
@@ -119,6 +138,7 @@ async fn load_graph(db: &LocalDb, job_ids: HashSet<String>) -> DbResult<ParentGr
         .await?;
         let mut next: HashSet<String> = HashSet::new();
         for (id, placement) in rows {
+            // Only a job with no placement of its own walks to its spawner.
             if placement.issue_id.is_none() && placement.thread_id.is_none() {
                 next.extend(placement.parent_job_id.clone());
             }
@@ -217,6 +237,7 @@ async fn load_graph(db: &LocalDb, job_ids: HashSet<String>) -> DbResult<ParentGr
     Ok(graph)
 }
 
+/// Cost, tokens, and the per-model split of some set of rows.
 #[derive(Debug, Default, Clone)]
 struct Totals {
     cost: f64,
@@ -267,6 +288,7 @@ impl Totals {
     }
 }
 
+/// A thread or issue while folding: its direct spend and its child issues.
 #[derive(Debug, Default)]
 struct Branch {
     own: Totals,
@@ -278,6 +300,7 @@ struct Tree {
     threads: HashMap<String, Branch>,
     unparented: Branch,
     other: HashMap<OtherKind, Totals>,
+    /// Every project a thread or issue in the tree belongs to.
     projects: HashSet<String>,
 }
 
@@ -385,6 +408,7 @@ impl Tree {
     }
 }
 
+/// The identity half of a [`SpendNode`].
 struct Head {
     id: String,
     kind: SpendNodeKind,
@@ -410,6 +434,8 @@ impl Head {
 struct Ctx<'a> {
     graph: &'a ParentGraph,
     keys: &'a HashMap<String, String>,
+    /// Qualify thread labels with their project key, because thread names
+    /// such as `general` repeat across projects.
     qualify: bool,
 }
 
@@ -438,6 +464,8 @@ impl Ctx<'_> {
         }
     }
 
+    /// A thread, issue, or the unparented root: its child issues, plus its
+    /// direct spend as an `own` child when it also has children.
     fn branch_node(&self, head: Head, branch: Branch) -> SpendNode {
         let mut children: Vec<SpendNode> = branch
             .children
@@ -486,6 +514,7 @@ fn leaf(head: Head, totals: &Totals) -> SpendNode {
     }
 }
 
+/// A node whose totals are `base` plus the sum of `children`.
 fn parent(head: Head, mut base: Totals, children: Vec<SpendNode>) -> SpendNode {
     for child in &children {
         base.absorb(child);

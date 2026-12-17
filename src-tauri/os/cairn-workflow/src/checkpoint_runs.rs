@@ -1,3 +1,20 @@
+//! Durable history of programmatic command-checkpoint runs and the pure
+//! helpers that drive the checkpoint <-> agent auto-fix loop.
+//!
+//! A standalone checkpoint node runs a command in a disposable executor cell at
+//! the upstream agent's logical head. On failure the job blocks; instead of being
+//! a dead end (resolvable only by the override-to-pass Confirm), the failure wakes
+//! the upstream agent with the captured output. When the agent publishes a fix and
+//! goes idle, the re-arm pass in `reduce_dag` re-runs the checkpoint at the new
+//! logical head.
+//!
+//! The `checkpoint_runs` table is the source of truth for that loop: the row
+//! count is the attempt number (a hard cap bounds flapping), the latest row's
+//! logical-head commit gates re-arming (only re-run when the agent actually published
+//! something new), and the latest row's output is what the wake message shows.
+//! It lives here rather than on the seeded checkpoint artifact because re-arming
+//! deletes that artifact (so the projection falls back through to Pending).
+
 use cairn_common::ids;
 
 use crate::advancement::run_advancement_db;
@@ -6,10 +23,17 @@ use crate::runtime::{WorkflowOwner, WorkflowRuntime};
 use crate::storage::RowExt;
 use cairn_db::turso::params;
 
+/// Hard cap on automatic checkpoint re-run iterations per job. A flapping
+/// backstop: once this many command runs have been recorded for a checkpoint
+/// job, the auto-loop stops waking the upstream agent and the gate stays Blocked
+/// for manual resolution (Confirm override or the manual Re-run button).
 pub const CHECKPOINT_MAX_ATTEMPTS: i64 = 5;
 
+/// Max bytes of stdout/stderr retained per run (tail). Keeps the wake message
+/// and stored history bounded while preserving the actionable end of the output.
 const OUTPUT_TAIL_BYTES: usize = 8 * 1024;
 
+/// A recorded checkpoint command run.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointRunRow {
@@ -23,6 +47,8 @@ pub struct CheckpointRunRow {
     ran_at: i64,
 }
 
+/// Keep the last `max_bytes` of `s`, on a char boundary, prefixing an ellipsis
+/// marker when truncation occurred.
 fn tail(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {
         return s.to_string();
@@ -34,6 +60,9 @@ fn tail(s: &str, max_bytes: usize) -> String {
     format!("…(truncated)\n{}", &s[start..])
 }
 
+/// Record one checkpoint command run. Returns the 1-based attempt number for
+/// this job (existing row count + 1). Both passes and failures are recorded so
+/// the attempt count reflects every command execution.
 pub fn record_checkpoint_run(
     runtime: &WorkflowRuntime,
     job_id: &str,
@@ -101,6 +130,7 @@ pub fn record_checkpoint_run(
     })
 }
 
+/// Number of recorded runs (= attempts) for a checkpoint job.
 pub fn checkpoint_attempt_count(runtime: &WorkflowRuntime, job_id: &str) -> Result<i64, String> {
     let db = runtime.database(WorkflowOwner::Job(job_id))?;
     let job_id = job_id.to_string();
@@ -127,6 +157,7 @@ pub fn checkpoint_attempt_count(runtime: &WorkflowRuntime, job_id: &str) -> Resu
     })
 }
 
+/// The most recent recorded run for a checkpoint job, if any.
 pub fn latest_checkpoint_run(
     runtime: &WorkflowRuntime,
     job_id: &str,
@@ -170,6 +201,8 @@ pub fn latest_checkpoint_run(
     })
 }
 
+/// Delete all recorded runs for a checkpoint job. Used by the manual Re-run
+/// button to start a fresh attempt cycle (resets the cap).
 pub fn reset_checkpoint_runs(runtime: &WorkflowRuntime, job_id: &str) -> Result<(), String> {
     let db = runtime.database(WorkflowOwner::Job(job_id))?;
     let job_id = job_id.to_string();
@@ -190,6 +223,13 @@ pub fn reset_checkpoint_runs(runtime: &WorkflowRuntime, job_id: &str) -> Result<
     })
 }
 
+/// Whether a Blocked checkpoint job is eligible for an automatic re-run.
+///
+/// Re-run only when the upstream agent committed new work since the last run
+/// (`head_sha != last_run_sha`); if the agent idled without committing, stay
+/// Blocked. The upstream must not currently be running (let its turn finish),
+/// and the attempt cap must not be exhausted. Missing SHAs (can't determine
+/// progress) are treated as not eligible.
 pub fn is_rearm_eligible(
     head_sha: Option<&str>,
     last_run_sha: Option<&str>,
@@ -206,6 +246,10 @@ pub fn is_rearm_eligible(
     }
 }
 
+/// Build the system message that wakes the upstream agent after a failed command
+/// checkpoint. States the checkpoint name and command, the exit code, the output
+/// tail, and that the checkpoint re-runs automatically once the agent commits a
+/// fix and goes idle.
 pub fn build_checkpoint_failure_message(
     node_name: &str,
     command: &str,
@@ -252,6 +296,7 @@ mod tests {
 
     #[test]
     fn not_eligible_when_sha_unchanged() {
+        // Agent idled without committing -> no progress -> stay Blocked.
         assert!(!is_rearm_eligible(
             Some("samesha"),
             Some("samesha"),

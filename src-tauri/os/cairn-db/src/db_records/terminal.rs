@@ -1,3 +1,5 @@
+//! Job terminal models for database records (renamed from Node Terminal)
+
 #[derive(Debug)]
 pub struct DbJobTerminal {
     pub id: String,

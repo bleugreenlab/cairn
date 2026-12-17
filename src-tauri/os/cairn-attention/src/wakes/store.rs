@@ -35,6 +35,9 @@ pub async fn rebuild_derived_thread_subscriptions_conn(
     triggers: &[std::collections::BTreeMap<String, serde_json::Value>],
 ) -> DbResult<()> {
     let scopes = compile_derived_thread_scopes(triggers).map_err(crate::storage::DbError::Row)?;
+    // A rebuild re-derives the same scopes far more often than it changes
+    // them, so a state the node set on a derived row (a mute, an opt-out)
+    // carries over to the row that re-derives its scope.
     let mut kept_states = std::collections::HashMap::new();
     {
         let mut rows = conn
@@ -58,6 +61,11 @@ pub async fn rebuild_derived_thread_subscriptions_conn(
         let id = format!("{DERIVED_THREAD_ID_PREFIX}{}", uuid::Uuid::new_v4());
         let fact_kinds_json = serde_json::to_string(&scope.fact_kinds)
             .map_err(|error| crate::storage::DbError::Row(error.to_string()))?;
+        // A scope the node already holds as a row of its own (an explicit or
+        // migrated Posts watch is exactly `{fact: post_created}`) is governed
+        // by that row, mute and opt-out included, as an explicit issue row
+        // governs the derived parent watch. Inserting a second would also
+        // violate the unique scope index.
         let held = {
             let mut rows = conn
                 .query(
@@ -86,8 +94,11 @@ pub async fn rebuild_derived_thread_subscriptions_conn(
             ))
             .cloned()
             .unwrap_or_else(|| "active".to_string());
-        // WHY: the team-synced table constrains created_by to agent/user/system,
-        // so the reserved id prefix, not created_by, marks a derived row.
+        // Persisted provenance cannot use created_by=derived: the shipped,
+        // team-synced table constrains that field to agent/user/system and cannot
+        // be destructively rebuilt without breaking sync triggers. The reserved
+        // ID namespace is therefore the durable ownership marker; system
+        // preserves default-row matching precedence.
         conn.execute(
             "INSERT INTO wake_subscriptions
              (id, job_id, source_kind, source_ref, fact_kinds_json, state,
@@ -110,12 +121,19 @@ pub async fn rebuild_derived_thread_subscriptions_conn(
 
 pub const DERIVED_THREAD_ID_PREFIX: &str = "derived:thread:";
 
+/// Check that a thread definition's standing triggers compile to wake rows.
+/// Field vocabulary is the fact registry's to judge, and the definition
+/// validates against it before this runs.
 pub fn validate_derived_thread_triggers(
     triggers: &[std::collections::BTreeMap<String, serde_json::Value>],
 ) -> Result<(), String> {
     compile_derived_thread_scopes(triggers).map(|_| ())
 }
 
+/// The issue a clause watches for resolution, when the clause is exactly that
+/// watch: attention on one canonical issue, at every terminal status. That
+/// shape keeps its issue-sourced `resolved` row, the same subscription an
+/// agent's explicit issue watch holds, with its push semantics.
 fn issue_resolution_watch(
     clause: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Option<String> {
@@ -143,14 +161,18 @@ fn issue_resolution_watch(
             .collect(),
         _ => return None,
     };
-    const TERMINAL_STATUSES: [&str; 4] = ["closed", "done", "failed", "merged"];
-    const TERMINAL_STATUSES_WITHOUT_DONE: [&str; 3] = ["closed", "failed", "merged"];
+    // Every terminal status, spelled with or without `done`: a definition
+    // written before `done` existed still means the whole set.
     let statuses: std::collections::BTreeSet<_> = statuses.into_iter().collect();
-    (statuses == std::collections::BTreeSet::from(TERMINAL_STATUSES)
-        || statuses == std::collections::BTreeSet::from(TERMINAL_STATUSES_WITHOUT_DONE))
+    (statuses == std::collections::BTreeSet::from(["closed", "failed", "merged"])
+        || statuses == std::collections::BTreeSet::from(["closed", "done", "failed", "merged"]))
     .then(|| cairn_uri::canonicalize_uri_identity(issue))
 }
 
+/// The reference a `fact` subscription is stored and delivered under: the
+/// clause's canonical JSON, keys sorted. One canonicalization, so two
+/// spellings of one clause are one row, and the fact log worker's wake names
+/// exactly the row it matched.
 pub fn fact_clause_ref(
     clause: &std::collections::BTreeMap<String, serde_json::Value>,
 ) -> Result<String, String> {
@@ -192,6 +214,7 @@ fn compile_derived_thread_scopes(
             });
             continue;
         }
+        // Every other clause is a standing trigger over the fact log.
         scopes.push(DerivedThreadScope {
             source_kind: SOURCE_KIND_FACT,
             source_ref: fact_clause_ref(clause)?,
@@ -398,6 +421,9 @@ pub async fn subscribe(
     subscribe_scope(db, job_id, &scope, created_by).await
 }
 
+/// Subscribe a one-shot wake: the subscription is consumed (deleted) the first
+/// time a matching wake routes to it. Used for terminal-exit subscriptions,
+/// which fire exactly once.
 pub async fn subscribe_one_shot(
     db: &LocalDb,
     job_id: &str,
@@ -411,6 +437,12 @@ pub async fn subscribe_one_shot(
     subscribe_scope_inner(db, job_id, &scope, created_by, true).await
 }
 
+/// Subscribe a one-shot phrase watcher on a terminal's output. Persists a
+/// `process` source keyed on the canonical terminal URI, carrying both the
+/// `terminal_output` and `terminal_exit` fact kinds: it fires when the phrase
+/// appears (routed by the live read loop) OR when the terminal exits first, so a
+/// build that dies before printing the phrase still wakes the waiting agent
+/// instead of stranding it. Each distinct phrase is its own one-shot.
 pub async fn subscribe_terminal_output_one_shot(
     db: &LocalDb,
     job_id: &str,
@@ -438,6 +470,14 @@ pub async fn subscribe_terminal_output_one_shot(
     .await
 }
 
+/// Load the active one-shot output-phrase watchers persisted for a terminal's
+/// canonical URI, returned as `(subscription_id, job_id, phrase)` tuples. A
+/// (re)starting PTY session calls this to re-attach the in-memory watchers its
+/// read loop scans, so an output subscription is durable across sessions:
+/// it survives the worktree-fence approval respawn (which tears down the
+/// original session) and a subscribe made while no session was live is honored
+/// by the next session. The `wake_subscriptions` row is the source of truth;
+/// the in-memory watcher list is only a per-session cache.
 pub async fn list_terminal_output_watchers(
     db: &LocalDb,
     terminal_uri: &str,
@@ -469,6 +509,13 @@ pub async fn list_terminal_output_watchers(
     .map_err(|error| format!("Failed to list terminal output watchers: {error}"))
 }
 
+/// Like `list_terminal_output_watchers` but resolved by the owning job and the
+/// terminal's slug rather than the full canonical URI. The interactive terminal
+/// reader knows `job_id` + `slug` (not the canonical node URI) and uses this to
+/// hydrate its watcher registry at session start. Subscriptions are always
+/// created in the caller's own job scope, so `job_id` plus the trailing
+/// `/terminal/<slug>` segment uniquely identify the terminal. Returns
+/// `(subscription_id, job_id, phrase, terminal_uri)` tuples.
 pub async fn list_terminal_output_watchers_for_job_terminal(
     db: &LocalDb,
     job_id: &str,
@@ -504,6 +551,12 @@ pub async fn list_terminal_output_watchers_for_job_terminal(
     .map_err(|error| format!("Failed to list terminal output watchers: {error}"))
 }
 
+/// Whether any job holds an active subscription on this exact source.
+///
+/// A gate, not a router: it exists so an edge that must BUILD an expensive
+/// payload before it can route (the checks-settlement snapshot reads the
+/// repository) can find out first that nobody is listening. Every node's every
+/// turn end passes through that edge, and almost none of them are watched.
 pub async fn any_active_subscriber(
     db: &LocalDb,
     source_kind: &str,
@@ -606,8 +659,18 @@ pub async fn unmute_matching(
     .await
 }
 
-// WHY: a derived watch has no row to flip; without the tombstone row the
-// parent-edge derivation re-adds the subscription on the next read.
+/// Unsubscribe a job from a source.
+///
+/// Flips every matching row to `unsubscribed`, and when a scoped source matched
+/// nothing it *records* the opt-out as a row instead of reporting a silent no-op.
+/// That tombstone is what makes opting out of a **derived** watch possible: a
+/// coordinator's child-attention watch is derived from the parent edge and has no
+/// row to flip, so without a recorded refusal the derivation would keep
+/// re-adding it (CAIRN-3293). An unscoped unsubscribe (`ref` omitted, meaning
+/// "every row of this kind") stays a pure state flip — there is no single source
+/// to tombstone. Neither does a `condition` source: only an explicit subscription
+/// (the `checks` alias) ever watches one and nothing derives it, so a tombstone
+/// would refuse nothing and an unsubscribe that matched no row reports zero.
 pub async fn unsubscribe_matching(
     db: &LocalDb,
     job_id: &str,
@@ -653,6 +716,7 @@ pub async fn unsubscribe_matching(
     Ok(1)
 }
 
+/// Delete the selected phrase watchers without leaving opt-out tombstones.
 pub async fn delete_terminal_output_watchers(
     db: &LocalDb,
     job_id: &str,
@@ -675,6 +739,10 @@ pub async fn delete_terminal_output_watchers(
     .map_err(|error| format!("Failed to remove terminal output watchers: {error}"))
 }
 
+/// Remove the one-shot subscriptions that `created_by` placed on one source
+/// for one job, and none the job made for itself. Returns how many it removed.
+/// The inverse of a [`subscribe_one_shot`] a system component made on a job's
+/// behalf, for when that component takes the delivery back.
 pub async fn release_one_shot_created_by(
     db: &LocalDb,
     job_id: &str,
@@ -899,6 +967,14 @@ async fn upsert_subscription(
     .map_err(|error| format!("Failed to upsert wake subscription: {error}"))
 }
 
+// ── Delivery receipts ──
+//
+// One row per (fact, stable recipient), in the database where its delivery
+// settles. See `0423_delivery_receipts.sql` for the column contract and
+// `docs/wakes.md` for the settlement protocol.
+
+/// Receipt states. Only `queued` may change level or reasons; `delivering`
+/// is bound to the message its settlement writes; the other three are final.
 pub mod receipt_state {
     pub const QUEUED: &str = "queued";
     pub const DELIVERING: &str = "delivering";
@@ -907,6 +983,7 @@ pub mod receipt_state {
     pub const DROPPED: &str = "dropped";
 }
 
+/// One delivery receipt.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Receipt {
     pub id: String,
@@ -924,6 +1001,8 @@ pub struct Receipt {
     pub last_refusal: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// The structured facts of a fact with no row of its own to render from
+    /// (a one-shot subscription's firing); `None` for a logged fact or a push.
     pub fact_json: Option<String>,
 }
 
@@ -966,19 +1045,30 @@ fn receipt_now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
 }
 
+/// A receipt to write for one resolved candidate.
 #[derive(Clone, Debug)]
 pub struct NewReceipt<'a> {
     pub fact_key: &'a str,
     pub candidate: &'a super::recipients::Candidate,
     pub project_id: Option<&'a str>,
+    /// The logged row this fact is, or the row it is delivered beside: a
+    /// recipient's receipts sharing a row go in one message.
     pub fact_row_id: Option<i64>,
+    /// See [`Receipt::fact_json`].
     pub fact_json: Option<&'a str>,
 }
 
+/// What writing a receipt found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ReceiptWrite {
+    /// No receipt existed; this one is new and queued.
     Inserted(Receipt),
+    /// A queued receipt existed; its level and reasons now include this
+    /// derivation's.
     Raised(Receipt),
+    /// The receipt was already consumed (delivered, withdrawn, dropped) or is
+    /// bound to a settlement: a second derivation or a re-mint never delivers
+    /// twice, and a consumed receipt is never re-opened.
     Consumed(Receipt),
 }
 
@@ -989,6 +1079,7 @@ impl ReceiptWrite {
         }
     }
 
+    /// Whether the receipt is still owed.
     pub fn is_owed(&self) -> bool {
         !matches!(self, Self::Consumed(_))
     }
@@ -1014,6 +1105,9 @@ pub async fn receipt_conn(
     }
 }
 
+/// Write the receipt `new` owes, or fold its reasons into the queued one that
+/// already exists: `level = max(level, new)`, reasons unioned. A receipt past
+/// `queued` is left exactly as it is.
 pub async fn upsert_receipt_conn(
     conn: &crate::storage::TrackedConnection,
     new: &NewReceipt<'_>,
@@ -1096,6 +1190,13 @@ pub async fn upsert_receipt_conn(
     }))
 }
 
+/// Write the receipt a logged fact owes one recipient and fold the fact's row
+/// into that recipient's pending wake, in one transaction: a receipt never
+/// exists without the wake that carries it. A row is folded only when its
+/// receipt is new, so indexing a row again (a restart mid-index) neither
+/// duplicates the receipt nor counts the row twice; a receipt that gained a
+/// louder reason raises its pending wake. Returns the receipt's write and the
+/// wake that carries it.
 pub async fn queue_fact_receipt(
     db: &LocalDb,
     new: &NewReceipt<'_>,
@@ -1130,6 +1231,15 @@ pub async fn queue_fact_receipt(
     .await
 }
 
+/// [`queue_fact_receipt`] inside the caller's transaction, so a producer can
+/// commit the receipt with the state change that owes it (a one-shot
+/// subscription spent as its firing is written).
+///
+/// A new receipt that shares its row with a receipt the recipient already has
+/// queued joins that receipt's pending wake rather than `matched`'s, so both
+/// go in one message at their maximum level whichever was written first.
+/// `not_before_ms` keeps the carrying wake from coming due before then: the
+/// drain's pacing for a burst of turn-launching deliveries.
 pub async fn queue_receipt_conn(
     conn: &crate::storage::TrackedConnection,
     new: &NewReceipt<'_>,
@@ -1176,6 +1286,8 @@ pub async fn queue_receipt_conn(
     Ok((write, wake_id))
 }
 
+/// The pending wake carrying another queued receipt of the same recipient for
+/// the same row, if there is one.
 async fn pending_sibling_wake_conn(
     conn: &crate::storage::TrackedConnection,
     receipt: &Receipt,
@@ -1203,13 +1315,22 @@ async fn pending_sibling_wake_conn(
     }
 }
 
+/// Whether a queued receipt was already carried by a message that told its
+/// recipient about the same row at least as loudly.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Coverage {
+    /// Nothing delivered covers it; it is owed.
     Owed,
+    /// A delivered receipt for the same row and recipient, at a level at
+    /// least this one's: delivering again would repeat that message.
     Covered(Box<Receipt>),
+    /// Such a receipt is mid-settlement; ask again once it settles.
     InFlight,
 }
 
+/// Judge `receipt` against the recipient's other receipts for its row. A
+/// louder receipt is never covered by a quieter one: a thread that read a
+/// camp line passively is still woken by the wake it subscribed to.
 pub async fn receipt_coverage(db: &LocalDb, receipt: &Receipt) -> DbResult<Coverage> {
     let Some(row_id) = receipt.fact_row_id else {
         return Ok(Coverage::Owed);
@@ -1248,6 +1369,7 @@ pub async fn receipt_coverage(db: &LocalDb, receipt: &Receipt) -> DbResult<Cover
     })
 }
 
+/// Bind a receipt to the coalesced wake that will carry it.
 pub async fn attach_receipt_to_wake_conn(
     conn: &crate::storage::TrackedConnection,
     receipt_id: &str,
@@ -1261,6 +1383,7 @@ pub async fn attach_receipt_to_wake_conn(
     Ok(())
 }
 
+/// The receipts a wake still owes or is settling, oldest first.
 pub async fn receipts_for_wake(db: &LocalDb, wake_id: i64) -> DbResult<Vec<Receipt>> {
     db.query_all(
         format!(
@@ -1274,6 +1397,7 @@ pub async fn receipts_for_wake(db: &LocalDb, wake_id: i64) -> DbResult<Vec<Recei
     .await
 }
 
+/// Rewrite a queued receipt's reasons after re-validation at delivery.
 pub async fn relevel_receipt(
     db: &LocalDb,
     receipt_id: &str,
@@ -1296,6 +1420,7 @@ pub async fn relevel_receipt(
     Ok(())
 }
 
+/// [`close_receipts`] inside the caller's transaction.
 pub async fn close_receipts_conn(
     conn: &crate::storage::TrackedConnection,
     receipt_ids: &[String],
@@ -1314,6 +1439,8 @@ pub async fn close_receipts_conn(
     Ok(())
 }
 
+/// Settle receipts that will never deliver: `withdrawn` (every reason is gone)
+/// or `dropped` (the recipient is closed, fenced or gone). Final.
 pub async fn close_receipts(
     db: &LocalDb,
     receipt_ids: &[String],
@@ -1332,6 +1459,8 @@ pub async fn close_receipts(
     Ok(())
 }
 
+/// Record why a queued receipt was not delivered on this attempt, leaving it
+/// queued: what `/wakes` shows for a receipt held past its bound.
 pub async fn note_receipt_refusal(db: &LocalDb, receipt_ids: &[String], why: &str) -> DbResult<()> {
     let now = receipt_now_ms();
     for id in receipt_ids {
@@ -1345,6 +1474,9 @@ pub async fn note_receipt_refusal(db: &LocalDb, receipt_ids: &[String], why: &st
     Ok(())
 }
 
+/// Mark receipts `delivering`, bound to the message id their settlement will
+/// write. Written before the settlement transaction; a retry of a bound
+/// receipt re-settles exactly that message.
 pub async fn bind_receipts(db: &LocalDb, receipt_ids: &[String], message_id: &str) -> DbResult<()> {
     let ids = receipt_ids.to_vec();
     let message_id = message_id.to_string();
@@ -1367,6 +1499,9 @@ pub async fn bind_receipts(db: &LocalDb, receipt_ids: &[String], message_id: &st
     .await
 }
 
+/// Settle a queued receipt that `by`'s message already carried: delivered to
+/// whatever `by` was delivered to, in that message, noting which receipt
+/// covered it. Nothing is invented for a value `by` does not hold.
 pub async fn settle_covered_receipt(db: &LocalDb, receipt_id: &str, by: &Receipt) -> DbResult<()> {
     let now = receipt_now_ms();
     db.execute(
@@ -1386,6 +1521,9 @@ pub async fn settle_covered_receipt(db: &LocalDb, receipt_id: &str, by: &Receipt
     Ok(())
 }
 
+/// Return receipts a settlement bound but whose delivery was refused (nothing
+/// was written) to `queued`, so a receipt that waits out the refusal is owed
+/// again rather than bound to a message that will never exist.
 pub async fn unbind_receipts(db: &LocalDb, receipt_ids: &[String]) -> DbResult<()> {
     let now = receipt_now_ms();
     for id in receipt_ids {
@@ -1399,6 +1537,8 @@ pub async fn unbind_receipts(db: &LocalDb, receipt_ids: &[String]) -> DbResult<(
     Ok(())
 }
 
+/// The receipts job `job_id` settled with push `push_id`: the delivery record
+/// a push carries with it when it moves to another recipient.
 pub async fn receipts_for_job_push_conn(
     conn: &crate::storage::TrackedConnection,
     job_id: &str,
@@ -1420,6 +1560,7 @@ pub async fn receipts_for_job_push_conn(
     Ok(receipts)
 }
 
+/// Mark receipts `delivered` inside the settlement's own transaction.
 pub async fn settle_receipts_conn(
     conn: &crate::storage::TrackedConnection,
     receipt_ids: &[String],
@@ -1448,8 +1589,7 @@ pub async fn settle_receipts_conn(
             .starts_with("request_settled:")
             .then(|| row.text(1))
             .transpose()?;
-        // WHY: the statement must be drained before this connection writes the
-        // ledger row.
+        // Finish the UPDATE before inserting the ledger row on this connection.
         while rows.next().await?.is_some() {}
         drop(rows);
         if let Some(reasons) = reasons {
@@ -1467,6 +1607,8 @@ pub async fn settle_receipts_conn(
     Ok(())
 }
 
+/// [`settle_receipts_conn`] as its own transaction, for a settlement whose
+/// message committed in another database.
 pub async fn settle_receipts(
     db: &LocalDb,
     receipt_ids: &[String],
@@ -1489,6 +1631,9 @@ pub async fn settle_receipts(
     .await
 }
 
+/// The message id one delivery attempt writes: UUIDv5 over the recipient and
+/// the sorted fact keys it carries. A retry of the same set writes the same
+/// message, so it lands once however often the settlement is re-driven.
 pub fn delivery_message_id(
     recipient: &super::recipients::StableRecipient,
     fact_keys: &[&str],
@@ -1501,8 +1646,13 @@ pub fn delivery_message_id(
     uuid::Uuid::new_v5(&NAMESPACE, name.as_bytes()).to_string()
 }
 
+/// How long a receipt may stay queued before its recipient's `/wakes` lists
+/// it as held.
 pub const RECEIPT_OVERDUE_MS: i64 = 10 * 60_000;
 
+/// Queued receipts of `recipient` older than `older_than_ms`, or that a drain
+/// attempt already refused: what is held, shown on the recipient's `/wakes`
+/// so nothing waits invisibly.
 pub async fn overdue_receipts(
     db: &LocalDb,
     recipient: &super::recipients::StableRecipient,
@@ -1525,6 +1675,9 @@ pub async fn overdue_receipts(
     .await
 }
 
+/// `recipient`'s receipts under `key_prefix` dropped since `since_ms`, newest
+/// first: what a recipient was owed and will now never receive, kept visible
+/// on its `/wakes` for a while after the drop.
 pub async fn dropped_receipts(
     db: &LocalDb,
     recipient: &super::recipients::StableRecipient,

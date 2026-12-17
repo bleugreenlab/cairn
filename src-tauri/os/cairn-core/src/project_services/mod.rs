@@ -4,7 +4,7 @@
 //! one like a page (`cairn://p/<project>/<thread>/services/<name>`). The design
 //! is in `docs/services.md`.
 //!
-//! Named `project_services` because `cairn_core_base::services` is the dependency
+//! Named `project_services` because `crate::services` is the dependency
 //! injection module.
 
 pub mod authority;
@@ -118,12 +118,12 @@ pub(crate) const MACHINE_SERVICE_REFUSAL: &str =
 /// owning thread, so its notices are recorded in its log and status only.
 pub(crate) async fn notify_owner(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     owner: &ServiceOwner,
     dedupe_key: &str,
     content: &str,
 ) -> Result<(), String> {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     let Some(thread_id) = owner.thread_id() else {
         return Ok(());
     };
@@ -224,11 +224,11 @@ pub(crate) async fn note_refusal(
     tool: &str,
     refusal: &str,
 ) {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, &run.project_id).await
+    let Ok(db) = crate::execution::routing::owning_db_for_project(&orch.db, &run.project_id).await
     else {
         return;
     };
-    let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
+    let policy = crate::security::redaction_policy(&orch.config_dir);
     let role = match &run.role {
         authority::ServiceRunRole::Standing => serde_json::json!({"role": "standing"}),
         authority::ServiceRunRole::Delegated {
@@ -264,11 +264,11 @@ pub(crate) async fn note_refusal(
 /// Record a tool target a call invoked (an MCP tool or a skill script) in the
 /// service's log: every one the owner scope admits is a row naming it.
 pub(crate) async fn note_target(orch: &Orchestrator, run: &authority::ServiceRun, target: &str) {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, &run.project_id).await
+    let Ok(db) = crate::execution::routing::owning_db_for_project(&orch.db, &run.project_id).await
     else {
         return;
     };
-    let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
+    let policy = crate::security::redaction_policy(&orch.config_dir);
     let acting_for = match &run.role {
         authority::ServiceRunRole::Delegated { acting_for, .. } => acting_for.as_str(),
         authority::ServiceRunRole::Standing => "",
@@ -289,7 +289,7 @@ pub(crate) async fn note_target(orch: &Orchestrator, run: &authority::ServiceRun
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
 
     /// Project `p`, key `cairn`, in the migrated default workspace.
     pub async fn seed_project(db: &LocalDb) {
@@ -355,7 +355,7 @@ mod tests {
             .is_none());
 
         // And the run authenticates as the service's own Agent principal.
-        let agent = cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, &run)
+        let agent = crate::callback::run_context::authenticated_agent_for_run(&orch.db, &run)
             .await
             .unwrap();
         assert_eq!(agent.home, "cairn://p/cairn/services/echo");

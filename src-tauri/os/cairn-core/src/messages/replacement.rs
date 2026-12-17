@@ -42,7 +42,7 @@ use serde::Serialize;
 use crate::execution::jobs::replacement::ReplacementContinuation;
 use crate::models::{Event, Session};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
+use crate::storage::{run_db_blocking, LocalDb, RowExt};
 
 /// The message the operator may edit now, with its full editable source.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -100,7 +100,7 @@ fn owning_db(orch: &Orchestrator, job_id: &str) -> Result<Arc<LocalDb>, String> 
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|error| error.to_string())
     })
@@ -572,7 +572,7 @@ fn head_turn(db: &Arc<LocalDb>, job_id: &str) -> Result<Option<crate::models::Tu
     let db = db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        cairn_core_base::jobs::queries::get_head_turn_for_job(&db, &job_id)
+        crate::jobs::queries::get_head_turn_for_job(&db, &job_id)
             .await
             .map_err(|error| error.to_string())
     })
@@ -1178,13 +1178,10 @@ pub fn is_launch_bookkeeping_type(event_type: &str) -> bool {
 }
 
 fn completely_reconstructed(
-    reconstruction: &std::collections::HashMap<
-        String,
-        cairn_core_base::storage::events::Reconstruction,
-    >,
+    reconstruction: &std::collections::HashMap<String, crate::storage::events::Reconstruction>,
     event: &Event,
 ) -> bool {
-    use cairn_core_base::storage::events::Reconstruction;
+    use crate::storage::events::Reconstruction;
     matches!(
         reconstruction.get(&event.id),
         Some(Reconstruction::Stored | Reconstruction::Restored | Reconstruction::RestoredLegacy)
@@ -1408,15 +1405,15 @@ fn hold_claude(
 #[cfg(test)]
 mod boundary_tests {
     use super::*;
+    use crate::storage::events::Reconstruction;
     use crate::transcripts::history::{load_job_history_reporting, HistoryMode, LoadedJobHistory};
-    use cairn_core_base::storage::events::Reconstruction;
     use cairn_models::interface::rewind::CodexHistoryMode;
 
     /// Two exchanges in one provider conversation `S`, each in its own run as
     /// a resumed launch writes them: the system prompt and the CLI's init ahead
     /// of the operator's input. `u2` is the replaced delivery.
     async fn opening_fixture(name: &str) -> Arc<LocalDb> {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);

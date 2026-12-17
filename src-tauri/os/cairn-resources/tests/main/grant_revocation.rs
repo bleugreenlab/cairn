@@ -1,3 +1,9 @@
+//! `cairn://grants/<id> {revoke:true}` revokes only a grant the caller holds.
+//!
+//! The holder rule itself is unit-tested beside it
+//! (`authorization::revoke`); these drive the real write path, so the caller is
+//! whoever the runner resolves the request to, exactly as an agent's write is.
+
 use crate::common;
 
 use std::sync::Arc;
@@ -8,10 +14,11 @@ use cairn_common::authorization::{
 };
 use cairn_core::internal::authorization::{self, normalize, GrantIssue, WORKSPACE_ID};
 use cairn_core::internal::orchestrator::served_api::clients;
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
 use serde_json::json;
 
+/// Two live runs in one project, each in its own job and session.
 async fn two_runs(db: &LocalDb) {
     let project_id = common::create_project(db, "tgr").await;
     db.write(|conn| {
@@ -62,6 +69,7 @@ async fn two_runs(db: &LocalDb) {
     .unwrap();
 }
 
+/// A grant minted the way an operator's answer mints one, to `run`.
 async fn grant_to(db: &LocalDb, run: &str, lifetime: AuthorityLifetimeKind) -> AuthorityGrant {
     authorization::issue_grant(
         db,
@@ -164,6 +172,8 @@ async fn a_run_revokes_its_own_once_turn_and_session_grants() {
     }
 }
 
+/// Who revoked a grant is the caller the runner resolved, so a payload that
+/// tries to name one is refused rather than recorded.
 #[tokio::test]
 async fn a_payload_naming_the_revoker_is_refused() {
     let (temp, db) = common::migrated_db().await;
@@ -194,6 +204,8 @@ async fn another_runs_grant_is_refused_naming_whose_it_is() {
     assert!(!revoked(&db, &grant).await, "nothing was revoked");
 }
 
+/// A standing grant with no principal is workspace-wide: the run that asked
+/// for it does not hold it, and neither does a caller with no run.
 #[tokio::test]
 async fn an_unbound_standing_grant_is_refused_to_a_run_and_to_a_runless_caller() {
     let (temp, db) = common::migrated_db().await;
@@ -208,6 +220,8 @@ async fn an_unbound_standing_grant_is_refused_to_a_run_and_to_a_runless_caller()
     assert!(!revoked(&db, &grant).await, "nothing was revoked");
 }
 
+/// The operator's door revokes anything, re-reads the grant first, and records
+/// the label it was handed rather than one the request carried.
 #[tokio::test]
 async fn the_operator_revokes_any_grant_once() {
     let (_temp, db) = common::migrated_db().await;
@@ -241,6 +255,7 @@ async fn the_operator_revokes_any_grant_once() {
     );
 }
 
+/// A served-API client with a standing remote grant bound to it.
 async fn client_with_remote_use(
     db: &LocalDb,
 ) -> (
@@ -281,6 +296,10 @@ async fn patch_client(
     .await
 }
 
+/// Revoking a served-API client strips the grants it holds, so it is the
+/// operator's alone, and no write to `cairn://models/clients` can prove it
+/// comes from the operator: an agent run and a run-less caller are both
+/// refused and sent to the operator's page, and nothing is revoked.
 #[tokio::test]
 async fn no_caller_revokes_a_served_api_client_through_the_resource() {
     let (temp, db) = common::migrated_db().await;
@@ -297,6 +316,9 @@ async fn no_caller_revokes_a_served_api_client_through_the_resource() {
     assert!(!revoked(&db, &grant).await, "its grant is still active");
 }
 
+/// Withdrawing a client's remote use revokes grants the client holds, so it
+/// follows the holder rule: neither an agent run nor a run-less caller holds
+/// them, and both are told whose they are and where the operator revokes them.
 #[tokio::test]
 async fn withdrawing_a_clients_remote_use_follows_the_holder_rule() {
     let (temp, db) = common::migrated_db().await;

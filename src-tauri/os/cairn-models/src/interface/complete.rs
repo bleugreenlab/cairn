@@ -1,3 +1,14 @@
+//! The facet's one door for HTTP model calls: a completion over one of the
+//! three turn families (Chat, Messages, Responses), one of the two decision
+//! wires (OpenAI's Decisions, System One), or one of the two embedding wires
+//! (OpenAI `embeddings`, Cairn's gateway `/embed`).
+//!
+//! The seam sits at the request body on purpose. Bodies already differ per
+//! provider (OpenRouter's routing object, Ollama's host, custom sampling), and
+//! each adapter keeps building its own; what passes through here is the POST
+//! itself. That is where a proxy, payload capture, or routing hooks in, and
+//! where a test installs a recorder, without any adapter knowing.
+
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -20,19 +31,29 @@ use crate::wire::systemone::segments::SegmentReply;
 use crate::wire::systemone::wire::SystemOneResponse;
 pub use crate::wire::CompletionError;
 
+/// Which protocol family a completion speaks, and the deployment it goes to.
 #[derive(Debug, Clone, Copy)]
 pub enum CompletionWire<'a> {
     Chat(&'a Endpoint),
     Messages(&'a MessagesEndpoint),
     Responses(&'a ResponsesEndpoint),
+    /// Typed questions answered with probabilities over OpenAI's Decisions
+    /// API; never streamed.
     Decisions(&'a DecisionsEndpoint),
+    /// Named questions answered with probabilities over System One; never
+    /// streamed.
     SystemOne(&'a DecisionsEndpoint),
+    /// One System One state segment built and cached at the `segments`
+    /// sibling of this decision endpoint; never streamed.
     Segments(&'a DecisionsEndpoint),
+    /// Texts in, vectors out, over OpenAI's `embeddings`; never streamed.
     Embeddings(&'a EmbeddingsEndpoint),
+    /// Texts in, vectors out, over Cairn's gateway `/embed`; never streamed.
     GatewayEmbed(&'a GatewayEmbedEndpoint),
 }
 
 impl CompletionWire<'_> {
+    /// The backend key transcript rows and usage are attributed to.
     pub fn backend_key(&self) -> &str {
         match self {
             Self::Chat(endpoint) => &endpoint.backend_key,
@@ -59,6 +80,8 @@ impl CompletionWire<'_> {
         }
     }
 
+    /// What withdraws this route's endpoint, when Cairn can (one of its own
+    /// deployments), and the provider's name for the error that says so.
     pub fn withdrawal(&self) -> Option<(&crate::wire::withdrawal::Withdrawal, &str)> {
         match self {
             Self::Chat(endpoint) => endpoint
@@ -79,6 +102,9 @@ impl CompletionWire<'_> {
         }
     }
 
+    /// The catalog's name for the protocol this route speaks. This is where a
+    /// launch's route meets the wire an offer declares: compare through it,
+    /// never by family string.
     pub fn wire(&self) -> Wire {
         match self {
             Self::Chat(_) => Wire::OpenAiChatCompletions,
@@ -92,14 +118,16 @@ impl CompletionWire<'_> {
     }
 }
 
+/// How the reply comes back.
 pub enum Delivery<'a> {
+    /// Streamed: each delta reaches `sink` as it arrives, and `cancel` stops
+    /// the read at the next line boundary.
     Stream {
         sink: &'a mut dyn StreamSink,
         cancel: &'a Arc<AtomicBool>,
     },
-    Whole {
-        timeout: Duration,
-    },
+    /// One non-streamed POST, for tool-free one-shot completions.
+    Whole { timeout: Duration },
 }
 
 pub struct CompletionCall<'a> {
@@ -131,6 +159,7 @@ impl<'a> CompletionCall<'a> {
     }
 }
 
+/// The provider's reply, in the family the call spoke.
 #[derive(Debug)]
 pub enum CompletionReply {
     Chat(ChatResponse),
@@ -138,6 +167,7 @@ pub enum CompletionReply {
     Responses(ResponsesResponse),
     Decisions(DecisionsResponse),
     SystemOne(SystemOneResponse),
+    /// A built System One segment.
     Segment(SegmentReply),
     Embeddings(EmbeddingsResponse),
     GatewayEmbed(GatewayEmbedResponse),
@@ -215,10 +245,17 @@ impl CompletionReply {
     }
 }
 
+/// Makes HTTP model calls. The only implementation that reaches a provider is
+/// [`crate::complete::HttpComplete`].
+///
+/// A streamed call fails with [`CompletionError::Stream`], whose text is the
+/// transport's own message unchanged, so what reaches a transcript is exactly
+/// what the provider path reported.
 pub trait Complete: Send + Sync {
     fn complete(&self, call: CompletionCall<'_>) -> Result<CompletionReply, CompletionError>;
 }
 
+/// Maximum plain reasoning returned with a completion, in UTF-8 bytes.
 pub const MAX_REASONING_BYTES: usize = 16 * 1024;
 
 fn bounded_reasoning<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<String> {
@@ -232,6 +269,8 @@ fn bounded_reasoning<'a>(parts: impl IntoIterator<Item = &'a str>) -> Option<Str
     (!text.is_empty()).then_some(text)
 }
 
+/// Plain reasoning from the first chat choice, never encrypted data or signatures.
+/// Structured details take precedence over the duplicate plain-string form.
 pub fn chat_reasoning_text(response: &ChatResponse) -> Option<String> {
     let message = &response.choices.first()?.message;
     if let Some(details) = message.reasoning_details.as_ref().and_then(Value::as_array) {
@@ -251,6 +290,7 @@ pub fn chat_reasoning_text(response: &ChatResponse) -> Option<String> {
     bounded_reasoning(message.reasoning.as_ref().map(|reasoning| reasoning.text()))
 }
 
+/// Visible thinking blocks only; redacted thinking and signatures stay opaque.
 pub fn messages_reasoning_text(response: &MessagesResponse) -> Option<String> {
     use crate::wire::anthropic_messages::wire::ContentBlock;
     bounded_reasoning(response.content.iter().filter_map(|block| match block {
@@ -259,6 +299,7 @@ pub fn messages_reasoning_text(response: &MessagesResponse) -> Option<String> {
     }))
 }
 
+/// Visible reasoning summaries only, never encrypted continuation state.
 pub fn responses_reasoning_text(response: &ResponsesResponse) -> Option<String> {
     use crate::wire::openai_responses::wire::ResponsesItem;
     bounded_reasoning(

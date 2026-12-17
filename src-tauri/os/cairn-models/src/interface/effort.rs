@@ -1,9 +1,26 @@
+//! Reasoning effort as a position on each model's own scale, and the lab that
+//! trained a model.
+//!
+//! A requirement names effort as a number `x` in 0..1, never as a level name,
+//! because the same word means different things on different models. Each
+//! provider turns `x` into one of its own levels for one model
+//! ([`CatalogProvider::effort`]), and [`CatalogProvider::position`] is the
+//! inverse that puts a hand-chosen level back on the same 0..1 scale. Both
+//! read one ordered list, [`CatalogProvider::effort_scale`], so they cannot
+//! disagree.
+//!
+//! With `n` levels, `x` lands on level `min(n - 1, floor(x * n))`, and level
+//! `i` sits at `(i + 0.5) / n`, the middle of its slice. So the round trip
+//! `effort(position(level)) == level` holds for every level, and the whole of
+//! 0..1 is covered with no gaps.
+
 use cairn_domain::RuntimeExtras;
 use cairn_models_types::catalog::{openrouter_maker, DiscoveredModel};
 use serde::Serialize;
 
 use super::CatalogProvider;
 
+/// One model's reasoning levels on one provider, lowest first.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EffortScale {
@@ -11,6 +28,7 @@ pub struct EffortScale {
 }
 
 impl EffortScale {
+    /// The level `x` lands on. `x` outside 0..1 is clamped, and NaN reads as 0.
     pub fn at(&self, x: f64) -> &str {
         let n = self.levels.len();
         let x = if x.is_nan() { 0.0 } else { x.clamp(0.0, 1.0) };
@@ -18,17 +36,23 @@ impl EffortScale {
         &self.levels[index]
     }
 
+    /// Where `level` sits on 0..1, or `None` when it is not on this scale.
     pub fn position(&self, level: &str) -> Option<f64> {
         let index = self.levels.iter().position(|known| known == level)?;
         Some((index as f64 + 0.5) / self.levels.len() as f64)
     }
 }
 
+/// Effort words in the order every discovery source Cairn reads lists them
+/// (Codex's model listing, OpenRouter's `supported_efforts`, models.dev's
+/// `reasoning_options`). Used only to restore that order within one model's
+/// own list when a source returns it shuffled; a list containing any other
+/// word keeps the order discovery gave it.
 const DISCOVERY_ORDER: &[&str] = &[
     "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra",
 ];
 
-fn restore_discovery_order(mut levels: Vec<String>) -> Vec<String> {
+fn ordered(mut levels: Vec<String>) -> Vec<String> {
     let mut seen = Vec::new();
     levels.retain(|level| {
         let fresh = !seen.contains(level);
@@ -43,6 +67,14 @@ fn restore_discovery_order(mut levels: Vec<String>) -> Vec<String> {
 }
 
 impl CatalogProvider {
+    /// `model`'s ordered effort levels here, or `None` when it takes no effort.
+    ///
+    /// A provider that lists levels per model ([`EffortVocabulary::per_model`])
+    /// answers with a discovered model's own list, and with its static levels
+    /// only for a model discovery has not reported. A mode the provider
+    /// declares is never on the scale.
+    ///
+    /// [`EffortVocabulary::per_model`]: cairn_models_types::catalog::EffortVocabulary::per_model
     pub fn effort_scale(&self, model: &str) -> Option<EffortScale> {
         let vocabulary = self.descriptor.effort;
         let levels: Vec<String> = match self.discovered(model) {
@@ -53,13 +85,16 @@ impl CatalogProvider {
                 .collect(),
             _ => vocabulary.levels.iter().map(ToString::to_string).collect(),
         };
-        let levels: Vec<String> = restore_discovery_order(levels)
+        let levels: Vec<String> = ordered(levels)
             .into_iter()
             .filter(|level| !vocabulary.modes.contains(&level.as_str()))
             .collect();
         (!levels.is_empty()).then_some(EffortScale { levels })
     }
 
+    /// The launch options that run `model` at effort `x` (0..1), or `None` for
+    /// a model that takes no effort. The bag is the same one a launch reads
+    /// everywhere else.
     pub fn effort(&self, model: &str, x: f64) -> Option<RuntimeExtras> {
         let scale = self.effort_scale(model)?;
         Some(RuntimeExtras {
@@ -68,14 +103,23 @@ impl CatalogProvider {
         })
     }
 
+    /// Where `level` sits on `model`'s 0..1 scale here, or `None` when it is
+    /// not one of that model's levels (a mode such as Claude's `max`, or a
+    /// word another model uses).
     pub fn position(&self, model: &str, level: &str) -> Option<f64> {
         self.effort_scale(model)?.position(level)
     }
 
+    /// What discovery says `model` costs here, when it priced it.
     pub fn pricing(&self, model: &str) -> Option<&cairn_models_types::catalog::ModelPricing> {
         self.discovered(model)?.pricing.as_ref()
     }
 
+    /// The lab that trained `model`, which is not the route: Claude through
+    /// OpenRouter is Anthropic's. Discovery's answer first, then the
+    /// provider's single maker, then (on OpenRouter) the id's prefix. `None`
+    /// when nothing can tell, which a constraint between makers treats as
+    /// unproven rather than as different.
     pub fn maker(&self, model: &str) -> Option<String> {
         self.discovered(model)
             .and_then(|discovered: &DiscoveredModel| discovered.maker.clone())
@@ -83,6 +127,11 @@ impl CatalogProvider {
             .or_else(|| (self.descriptor.key == "openrouter").then(|| openrouter_maker(model))?)
     }
 
+    /// The provider-independent model `model` here is, when Cairn can tell
+    /// without guessing ([`cairn_models_types::identity::for_offer`]). A
+    /// model discovery never listed resolves on its native id alone. Claude's
+    /// moving aliases can additionally resolve through a fresh session
+    /// observation, never by assuming which release an alias means.
     pub fn canonical(&self, model: &str) -> Option<String> {
         let slug = self
             .discovered(model)
@@ -143,6 +192,8 @@ mod tests {
         }
     }
 
+    /// One fixture per backend kind, each with the models whose scales the
+    /// property test walks.
     fn fixtures() -> Vec<(CatalogProvider, Vec<&'static str>)> {
         vec![
             (
@@ -194,6 +245,7 @@ mod tests {
         ]
     }
 
+    /// The shared contract every provider's effort function meets.
     #[test]
     fn every_providers_effort_is_monotonic_total_mode_free_and_inverts() {
         for (provider, models) in fixtures() {
@@ -280,6 +332,7 @@ mod tests {
             codex.effort_scale("gpt-5.6-luna").unwrap().levels,
             ["low", "medium", "high"]
         );
+        // A model discovery has not listed takes the provider's static scale.
         assert_eq!(
             codex.effort_scale("gpt-undiscovered").unwrap().levels,
             ["low", "medium", "high", "xhigh"]
@@ -293,6 +346,7 @@ mod tests {
                 .as_deref(),
             Some("max")
         );
+        // A shuffled discovery list is restored to its own order.
         let (openrouter, _) = fixtures().remove(2);
         assert_eq!(
             openrouter
@@ -311,6 +365,7 @@ mod tests {
         );
         assert_eq!(openrouter.effort_scale("meta-llama/llama-4"), None);
         assert_eq!(openrouter.effort("meta-llama/llama-4", 0.5), None);
+        // OpenRouter has no static scale for a model it has not listed.
         assert_eq!(openrouter.effort_scale("x-ai/grok-9"), None);
         let custom = provider("lab-box", vec![discovered("qwen3", &[], None)]);
         assert_eq!(custom.effort_scale("qwen3"), None);

@@ -1,3 +1,5 @@
+//! The transport that reaches real speech providers.
+
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
@@ -12,10 +14,16 @@ use crate::speech_wire::openai_speech::{
     build_body, post_clip, ClipStream, SpeechBody, StreamFormat,
 };
 
+/// Bounds the TCP connect and WebSocket handshake.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a clip may go without a byte before it is abandoned.
 const CLIP_STALL: Duration = Duration::from_secs(30);
+/// The longest silence ElevenLabs allows before closing, asked for by default
+/// because a commander may think before speaking.
 const ELEVENLABS_INACTIVITY_SECONDS: u16 = 180;
 
+/// Speech over the providers' own protocols: ElevenLabs' WebSocket for native
+/// streams, `audio/speech` for clips.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct HttpSpeech;
 

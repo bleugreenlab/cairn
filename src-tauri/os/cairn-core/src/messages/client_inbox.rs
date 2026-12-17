@@ -17,10 +17,10 @@ use std::time::Duration;
 use serde_json::json;
 use tokio::sync::broadcast;
 
+use crate::messages::db::{query_client_inbox, InboxSide};
 use crate::models::Message;
 use crate::orchestrator::served_api::clients;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::messages::{query_client_inbox, InboxSide};
 
 /// Messages a model-facing read lists when it names no limit; a read from
 /// code lists every message.

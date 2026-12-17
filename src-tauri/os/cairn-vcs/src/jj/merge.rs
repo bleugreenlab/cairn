@@ -1,6 +1,8 @@
+//! Store-side merge folds, rebases, squashes, and branch-preparation outcomes.
 use super::*;
 use std::path::Path;
 
+/// A branch advancement that failed without a conflict diagnostic.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReconcileFailure {
     pub branch: String,
@@ -9,22 +11,46 @@ pub struct ReconcileFailure {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct ReconcileReport {
+    /// Sibling bookmarks that rebased with no conflict.
     pub rebased_clean: Vec<String>,
+    /// Sibling bookmarks whose rebase recorded a conflict.
     pub conflicted: Vec<String>,
+    /// Exact per-branch failures from graph movement, flatten recovery, or publication.
     pub failed: Vec<ReconcileFailure>,
+    /// The full three-way conflict diagnostic per branch in `conflicted`,
+    /// captured INSIDE the rebase before it was rolled back. That capture is the
+    /// only window in which any of it exists: afterwards the branch is clean
+    /// again, so there is nothing left to enumerate and a later probe would
+    /// report none.
     pub conflict_diagnostics: std::collections::HashMap<String, ConflictDiagnostic>,
+    /// Branches in merge catch-up mode that were brought current by one merge
+    /// commit. Each is also in `rebased_clean`, so every downstream consumer
+    /// treats it as a clean catch-up; this carries what the merge brought in.
     pub merged_clean: std::collections::HashMap<String, MergedCatchUp>,
+    /// Branches in merge catch-up mode whose merge was refused untouched (an
+    /// ambiguous merge base). Each is also in `failed`.
     pub merge_refused: std::collections::HashMap<String, String>,
 }
 
+/// One clean merge catch-up: the merge commit and the base range it brought in.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergedCatchUp {
     pub merge: String,
     pub old_base: String,
     pub new_base: String,
+    /// Whether a committed resolution was carried into the merge, which
+    /// changes the branch's own patch where a plain clean merge does not.
     pub resolved: bool,
 }
 
+/// The refusal an agent receives when its branch cannot be rebased onto an
+/// advanced base.
+///
+/// Written for the world Cairn actually runs: agents hold detached git
+/// worktrees, not jj workspaces, so there are no conflict markers to resolve and
+/// no seal to re-take. The rebase was rolled back, so the branch is untouched —
+/// which is the fact that makes this actionable: the agent merges the new base
+/// into their own branch with ordinary writes and commits the result.
 pub fn base_conflict_refusal(target_branch: &str, source_branch: &str, paths: &[String]) -> String {
     let files = if paths.is_empty() {
         String::new()
@@ -40,6 +66,14 @@ pub fn base_conflict_refusal(target_branch: &str, source_branch: &str, paths: &[
     )
 }
 
+/// The refusal for a branch whose TIP is clean but whose own history carries a
+/// conflict-flagged commit.
+///
+/// Folding it would carry that commit onto the target as ordinary history, after
+/// which jj refuses to push the target at all — the wedge this arc has hit
+/// repeatedly. The branch itself is intact and its tip tree is fine; what it
+/// needs is to be rebuilt on clean content, which for most paths is the guarded
+/// flatten and for a commit-preserving fold is the agent's own re-commit.
 pub fn conflicted_ancestry_refusal(
     target_branch: &str,
     source_branch: &str,
@@ -62,6 +96,28 @@ pub fn conflicted_ancestry_refusal(
     )
 }
 
+/// Fold a child's real commit into the integration bookmark over the shared
+/// store — the local "merge" of a child PR. `jj bookmark set` is forward-only (it
+/// refuses a backwards/sideways move), so the child must already sit on the
+/// current integration tip; callers establish that by rebasing the source onto
+/// the current tip before folding (`store_merge_child`, `rebase_then_fold_into`).
+/// A refusal here means that rebase did not run or did not take — surface it
+/// loudly rather than silently regressing the tip.
+/// `--ignore-working-copy` because the fold is driven from the store, not a
+/// workspace (Gotcha A: the store's default `@` may be stale after a prior
+/// `--ignore-working-copy` rebase).
+///
+/// A backwards/sideways refusal is mapped to a safe, actionable message: jj's
+/// raw stderr hints `--allow-backwards`, which would move the bookmark BACKWARD
+/// and clobber the commits that advanced it. That hint must never reach an
+/// agent, so it is never echoed. For a fold whose target advances out of band
+/// (the project default branch), callers use `rebase_then_fold_into`, which
+/// rebases first so this path is never reached.
+///
+/// This is the one primitive every store fold moves a target through, so it is
+/// where the landing parse gate lives: a fold whose tree would leave a file
+/// unparseable that parses on the target is refused before the bookmark moves
+/// (see [`landing_parse_refusal`]).
 pub fn merge_into_bookmark(
     jj: &JjEnv,
     store: &Path,
@@ -74,6 +130,11 @@ pub fn merge_into_bookmark(
     fold_into_bookmark(jj, store, integration_branch, child_branch)
 }
 
+/// [`merge_into_bookmark`] for a tree that was already judged off the store
+/// lock: the parse gate (and the landing's identifier invariants) ran against
+/// a prospective commit with tree `expected_tree`, so under the lock the fold
+/// only proves it is folding that very tree and moves the bookmark. A tree that
+/// differs is refused unmoved, and the caller judges again.
 pub fn fold_validated_into_bookmark(
     jj: &JjEnv,
     store: &Path,
@@ -113,8 +174,11 @@ fn fold_into_bookmark(
         ],
         "jj bookmark set (merge fold)",
     ) {
-        // WHY: jj's refusal suggests `--allow-backwards`, which would move the target backward over
-        // the commits that advanced it, so that stderr is never echoed.
+        // Sanitize jj's raw backwards/sideways refusal: its stderr hints
+        // `--allow-backwards`, which would move the bookmark BACKWARD and clobber
+        // the commits that advanced it. Map it to a message that names the real
+        // cause (the source is not a descendant of the target) and the safe
+        // remedy (rebase first), and NEVER echo the dangerous hint.
         let lowered = e.to_lowercase();
         if lowered.contains("backwards") || lowered.contains("sideways") {
             return Err(format!(
@@ -123,8 +187,16 @@ fn fold_into_bookmark(
         }
         return Err(e);
     }
-    // WHY: children provisioned off the target resolve their base through the git ref, and a
-    // refused export exits 0, so the export is verified rather than trusted.
+    // Export the advanced bookmark to the backing git repo so the project's
+    // `refs/heads/<integration>` tracks the fold (as `seal` does after a sealed
+    // commit). Without this the store bookmark is advanced but the project git
+    // ref lags, and a later child provisioned off the integration branch
+    // resolves its base via that stale ref (`execution/jobs/worktrees.rs`) and
+    // would start from the pre-merge tip — breaking the store-owns-merge
+    // invariant. Load-bearing, so it fails the fold rather than silently leaving
+    // a stale ref — which requires VERIFYING the ref, because a refused export
+    // exits 0 and would otherwise satisfy that contract while leaving exactly the
+    // stale ref it promises never to leave.
     export_bookmark_advance(
         jj,
         store,
@@ -134,6 +206,18 @@ fn fold_into_bookmark(
     )
 }
 
+/// Merge a source bookmark into a target whose tip may have advanced out of band
+/// (the project default branch). Unlike `merge_into_bookmark`'s forward-only fold
+/// — which requires the source to contain the integration tip — the
+/// default branch advances OUTSIDE the fold chain (another PR merged, or an
+/// external push), so the source is first rebased onto the current target tip,
+/// using detached preparation to validate and heal the candidate before
+/// installing it, then the target fast-forwards to it.
+/// A recorded conflict returns a safe, actionable error and NEVER the
+/// `--allow-backwards` hint (which would move the default branch backward and
+/// clobber it). `dest` is the resolved live target tip (`<target>@origin` for a
+/// remote project after a fetch, else the local bookmark). Idempotent when the
+/// source already sits on `dest` (the rebase is a `jj rebase` no-op).
 pub fn rebase_then_fold_into(
     jj: &JjEnv,
     store: &Path,
@@ -141,6 +225,10 @@ pub fn rebase_then_fold_into(
     source_branch: &str,
     dest: &str,
 ) -> Result<(), String> {
+    // This method folds the source's real commits onto the target, so the whole
+    // rebased range has to be conflict-free — a clean tip over a conflict-flagged
+    // ancestor would land that ancestor on the target as ordinary history, and
+    // the target then cannot be pushed at all.
     match rebase_branch_onto(jj, store, source_branch, dest)? {
         RebaseOutcome::Rebased => {}
         RebaseOutcome::Conflicted { diagnostic } => {
@@ -158,9 +246,12 @@ pub fn rebase_then_fold_into(
             ));
         }
     }
+    // The source is now a descendant of `dest` (and thus of the local target
+    // bookmark, which `dest` advanced from), so this FF can never go backwards.
     merge_into_bookmark(jj, store, target_branch, source_branch)
 }
 
+/// The exact branch-only squash that was accepted and exported.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SquashReport {
     pub squashed_commit: String,
@@ -217,6 +308,11 @@ impl From<super::AdvanceInstallError> for SquashError {
     }
 }
 
+/// Squash only this branch onto the exact base, retaining its complete tree.
+/// The caller holds the canonical store writer guard and validates the declared
+/// target. No descendant, workspace, rider or unrelated bookmark is rewritten.
+/// The same detached candidate installer performs the fresh source/base CAS and
+/// verified export; a refused export restores only this exact accepted source.
 pub fn squash_branch_onto(
     jj: &JjEnv,
     store: &Path,
@@ -233,8 +329,8 @@ pub fn squash_branch_onto(
         return Err(SquashError::TimedOut);
     }
     let bounded = jj.with_operation_budget(remaining);
-    // WHY: base_rev may be an immutable commit rather than a bookmark; never manufacture a
-    // bookmark from it, because the core guards the actual target independently.
+    // base_rev may be an immutable T, not a declared bookmark. Do not manufacture
+    // a bookmark from a SHA: the core independently guards the actual target.
     let snapshot = super::advance::capture_replay(store, branch, base_rev, false)
         .map_err(SquashError::Repository)?;
     if !snapshot
@@ -269,8 +365,16 @@ pub fn squash_branch_onto(
     })
 }
 
-// WHY: origin only; tracking a fork's `upstream` would merge its tip into the store's bookmark
-// of the same name.
+/// Idempotently mark a remote bookmark as jj-tracked so a local push of it is
+/// accepted. jj refuses to push a local bookmark whose `@origin` counterpart is
+/// untracked ("Non-tracking remote bookmark … exists"), which happens when
+/// origin's ref was imported rather than pushed by this store's jj. A no-op when
+/// already tracked; errors when there is no such remote bookmark, e.g. a
+/// no-remote project. Tracking merges the remote target into the local bookmark,
+/// so callers track only a remote the local bookmark equals or descends from.
+///
+/// Origin only, by construction: a fork's `upstream` must never be tracked, or
+/// its tip would merge into the store's own bookmark of the same name.
 pub fn track_bookmark(jj: &JjEnv, store: &Path, branch: &str) -> Result<(), String> {
     jj.run(
         store,
@@ -286,8 +390,19 @@ pub fn track_bookmark(jj: &JjEnv, store: &Path, branch: &str) -> Result<(), Stri
     .map(|_| ())
 }
 
-// WHY: jj's default immutable_heads() includes untracked_remote_bookmarks(), so an untracked
-// copy of a managed branch makes its commits immutable as well as unpushable.
+/// Track `branch@origin` when it is untracked AND carries this branch's own
+/// history: the local bookmark equals it or descends from it. Returns whether it
+/// tracked anything.
+///
+/// An untracked remote copy of a managed branch is the residue of an import
+/// (a stale-push recovery's fetch, or a ref another clone pushed). It is doubly
+/// harmful: jj refuses to push over it, and jj's default `immutable_heads()`
+/// includes `untracked_remote_bookmarks()`, so every commit it reaches becomes
+/// immutable and a base-advance rebase of the branch is refused. When the lineage
+/// matches, tracking is exactly the state a push of our own would have recorded.
+/// A remote whose history is not an ancestor of the local branch is left
+/// untracked: tracking it would fold a foreign target into the local bookmark.
+/// The caller holds the per-store lock. Origin only, like [`track_bookmark`].
 pub fn track_own_remote_of_same_lineage(
     jj: &JjEnv,
     store: &Path,
@@ -311,17 +426,53 @@ pub fn track_own_remote_of_same_lineage(
     Ok(true)
 }
 
+/// Which of two very different situations a rolled-back rebase actually found.
+///
+/// Both arrive as "jj recorded a conflict", and until they were told apart every
+/// agent that hit either was given the same advice — which is why two builders
+/// (CAIRN-3327, CAIRN-3328) each burned a round doing content work on a branch
+/// whose content was already finished.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ConflictCondition {
+    /// The two sides genuinely disagree about content. There is real merging to
+    /// do, and it is the agent's to do with ordinary file writes.
+    ///
+    /// The default, deliberately: drift is only ever concluded from positive
+    /// evidence that the sides agree, so every degraded or unreadable case falls
+    /// toward asking for a human read rather than claiming work is already done.
     #[default]
     ContentConflict,
+    /// Every conflicting path is byte-identical between the branch and the
+    /// destination: the disagreement is about ANCESTRY, not content. The agent's
+    /// work may well be complete, and no amount of editing will clear it — agent
+    /// slots are plain git worktrees whose refs are downstream exports of the
+    /// runner's private jj store, so no agent-side operation can move a branch's
+    /// ancestry. The remedy is store-side.
     BaseDrift,
+    /// jj merged the two sides without recording a conflict, and the result
+    /// does not parse: a file both sides changed parsed on each of them and not
+    /// in the merge. Line merges cannot see syntax, so two appends to one list
+    /// can merge "cleanly" into a list closed twice. The remedy is the content
+    /// one, guided by the parser's first error rather than by markers.
     Unparseable,
+    /// The content is resolved and the rebase landed, but the ancestry heal
+    /// that clears the conflict flags from the branch's own history could not
+    /// keep the clean tip's tree, so its guard refused it (see
+    /// [`super::HealRefusal`]). Nothing in the agent's checkout can change
+    /// this; editing files is never the remedy.
     HealRefused,
+    /// jj merged the two sides without recording a conflict, and the result
+    /// holds a block the incoming side added more often than either side does.
+    /// The merge was judged against a fork older than content the branch
+    /// already shares with the incoming side (a content merge committed
+    /// without the incoming side as a parent), and no later version of the
+    /// file on the incoming side merged without the repeat. See
+    /// [`super::duplicated_incoming_block`].
     Duplicated,
 }
 
 impl ConflictCondition {
+    /// The stable wire/storage name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::ContentConflict => "content_conflict",
@@ -332,6 +483,8 @@ impl ConflictCondition {
         }
     }
 
+    /// The condition a stored name means. A name this build does not know
+    /// reads as a content conflict, the condition whose remedy is always safe.
     pub fn from_stored(name: &str) -> Self {
         match name {
             "base_drift" => Self::BaseDrift,
@@ -343,13 +496,24 @@ impl ConflictCondition {
     }
 }
 
+/// How an incoming file relates to the branch that could not absorb it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum IncomingClassification {
+    /// jj recorded a conflict on this path. The agent must merge it by hand.
     Conflicting,
+    /// The incoming change touches this path and the branch does not conflict on
+    /// it, so a later retry absorbs it untouched.
+    ///
+    /// This is the classification the whole diagnostic exists for. A merged PR
+    /// is one coordinated change across many files; reporting only the
+    /// conflicting subset lets an agent resolve the named file, stop compiling,
+    /// and have no idea why. Naming these makes it obvious the tree is
+    /// mid-change and which siblings travel with the conflict.
     CleanOnRetry,
 }
 
 impl IncomingClassification {
+    /// The stable wire/storage name.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Conflicting => "conflicting",
@@ -358,33 +522,73 @@ impl IncomingClassification {
     }
 }
 
+/// One file the incoming change touches, with the status it carries and how it
+/// lands on the branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IncomingFile {
     pub path: String,
+    /// jj's own name-status word for `base..theirs` (`M`, `A`, `D`, `R`, …), or
+    /// `"C"` for a path jj reported as conflicting that the inventory did not
+    /// otherwise name.
     pub status: String,
     pub classification: IncomingClassification,
 }
 
+/// The complete, immutable three-way coordinates of a conflict, captured INSIDE
+/// the rebase that produced it.
+///
+/// That capture window is the only one there is. The rebase is rolled back
+/// before it returns, so afterwards the branch is clean again and every one of
+/// these facts is unrecoverable by probing — which is exactly how conflict
+/// reporting came to hand agents a clean tree and a filename.
+///
+/// The commit ids are immutable objects, so a reader can recompute either side
+/// of the merge later without storing a single patch.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ConflictDiagnostic {
+    /// Merge base of `ours` and `theirs` — the fork point the branch left.
     pub base: Option<String>,
+    /// The branch tip before the rebase: the agent's own content.
     pub ours: Option<String>,
+    /// The pinned destination the rebase targeted: the incoming content.
     pub theirs: Option<String>,
+    /// The conflict-flagged tip that briefly existed, before rollback. Recorded
+    /// for forensics; it is never exported and may be garbage-collected.
     pub conflicted_tip: Option<String>,
+    /// Content conflict, or ancestry drift.
     pub condition: ConflictCondition,
+    /// The incoming change's COMPLETE file set, each classified.
     pub incoming: Vec<IncomingFile>,
+    /// Set when jj recorded NO conflict but the rebased tip's tree root carried
+    /// jj conflict scaffolding, so the verified export refused it. Then
+    /// `conflicted_tip` is that refused commit and the conflicting paths are the
+    /// files both sides changed, since jj named none.
     pub scaffolding: Option<ScaffoldingRefusal>,
+    /// Set when jj recorded NO conflict but a content check refused the merged
+    /// tree at paths both sides changed: it does not parse there
+    /// ([`ConflictCondition::Unparseable`]) or repeats an incoming block
+    /// ([`ConflictCondition::Duplicated`]). Then `conflicted_tip` is that
+    /// refused commit and the conflicting paths are exactly the refused files.
     pub validation: Option<ValidationRefusal>,
+    /// Set when the condition is [`ConflictCondition::HealRefused`]: the guard
+    /// that refused and the trees it compared. Then `conflicted_tip` is the
+    /// healed tip the guard refused, when the heal produced one.
     pub heal_refusal: Option<super::HealRefusal>,
 }
 
+/// A rebased tip refused at export because its tree root carried jj conflict
+/// scaffolding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScaffoldingRefusal {
+    /// The commit the bookmark would have been exported to.
     pub commit: String,
+    /// The scaffolding entries at its tree root, e.g. `JJ-CONFLICT-README`.
     pub entries: Vec<String>,
 }
 
 impl ConflictDiagnostic {
+    /// A diagnostic carrying only the conflicting paths, for the paths that
+    /// cannot reach a real rebase (a synthesized refusal, or a legacy caller).
     pub fn from_paths(paths: Vec<String>) -> Self {
         Self {
             incoming: paths
@@ -399,6 +603,9 @@ impl ConflictDiagnostic {
         }
     }
 
+    /// A diagnostic for a refused heal that knows only the refusal: `ours` is
+    /// the pre-heal tip and no incoming change is enumerated. A caller holding
+    /// the replay's coordinates fills in the rest.
     pub fn heal_refused(refusal: super::HealRefusal) -> Self {
         Self {
             ours: Some(refusal.pre_heal_tip.clone()),
@@ -409,10 +616,13 @@ impl ConflictDiagnostic {
         }
     }
 
+    /// The paths jj recorded as conflicting.
     pub fn conflicting_paths(&self) -> Vec<String> {
         self.filter_paths(IncomingClassification::Conflicting)
     }
 
+    /// The paths the incoming change carries that this branch does NOT conflict
+    /// on — the siblings that arrive on the next retry.
     pub fn clean_on_retry_paths(&self) -> Vec<String> {
         self.filter_paths(IncomingClassification::CleanOnRetry)
     }
@@ -425,9 +635,12 @@ impl ConflictDiagnostic {
             .collect()
     }
 
+    /// A stable identity for this exact conflict, so a delivery can be
+    /// deduplicated against a repeat of the SAME base advance while a genuinely
+    /// new one still gets through. Built from the three coordinates that define
+    /// the merge; the conflicted tip is deliberately excluded, because it is a
+    /// fresh object on every attempt at the same merge.
     pub fn fingerprint(&self) -> String {
-        // WHY: the conflicted tip is a fresh object on every attempt at the same merge, so it is
-        // not part of the conflict's identity.
         let field = |value: &Option<String>| value.clone().unwrap_or_else(|| "?".to_string());
         format!(
             "{}:{}:{}",
@@ -438,12 +651,28 @@ impl ConflictDiagnostic {
     }
 }
 
+/// What a rebase did to a branch. Callers MUST branch on this rather than
+/// re-probing [`branch_has_conflict`] afterwards: a conflicting rebase is undone
+/// before this returns, so a post-hoc probe reports a clean branch and would read
+/// a refusal as a success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RebaseOutcome {
+    /// Nothing in `dest..branch` carries a recorded conflict. The bookmark moved
+    /// and the backing git ref was exported and verified onto it.
     Rebased,
+    /// The rebase recorded a conflict on the tip, so it was ROLLED BACK: the
+    /// branch sits on exactly the commit it held before, and nothing
+    /// conflict-flagged was ever exported.
+    ///
+    /// The diagnostic carries everything the rollback is about to make
+    /// unobservable: the immutable three-way coordinates, the incoming change's
+    /// whole file set, and which condition this is.
     Conflicted { diagnostic: Box<ConflictDiagnostic> },
 }
 
+/// Replay and heal a branch through the canonical detached engine, then install
+/// and verify its export under the caller-held canonical writer lock. Conflicts
+/// never publish a live bookmark or an intermediate conflict-flagged history.
 pub fn rebase_branch_onto(
     jj: &JjEnv,
     store: &Path,
@@ -453,19 +682,35 @@ pub fn rebase_branch_onto(
     rebase_branch_onto_with_resolution(jj, store, branch, dest, None)
 }
 
+/// What a committed resolution puts at one path of the rebased tip.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CarriedContent {
+    /// The pre-rebase tip's file, whole. Exact only when the destination still
+    /// holds what the resolution was made against.
     FromTip,
+    /// This content: the resolution carried onto the destination.
     Text(String),
 }
 
+/// An explicitly requested replay's committed resolution, already carried onto
+/// the destination it will land on.
+///
+/// Built only by the durable conflict-session replay. An automatic rebase
+/// passes none and keeps the fail-closed rollback.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolutionCarry {
+    /// The tip the carry was computed from. A branch found anywhere else is
+    /// refused before the graph moves: content computed from one tip, laid over
+    /// another, is exactly the silent overwrite this exists to prevent.
     pub expected_pre_tip: String,
+    /// Each carried path and what lands there. A session path absent from this
+    /// list is deliberately left to jj's own merge, so a conflict there rolls
+    /// the replay back.
     pub paths: Vec<(String, CarriedContent)>,
 }
 
 impl ResolutionCarry {
+    /// Every path restored whole from the expected tip.
     pub fn from_tip(expected_pre_tip: &str, paths: &[String]) -> Self {
         Self {
             expected_pre_tip: expected_pre_tip.to_string(),
@@ -477,6 +722,14 @@ impl ResolutionCarry {
     }
 }
 
+/// Undo a rebase that landed in the store but whose follow-through failed, and
+/// say truthfully which of the two outcomes the store is now in.
+///
+/// Only a proven rollback earns "unchanged": the store back at `pre_op` AND
+/// the backing git ref verified back with it. Anything less is written as
+/// [`rollback_incomplete`], which the reconcile classifier ranks above every
+/// other cause — a lost lock nested inside it included — so the branch is
+/// reported as needing repair rather than quietly retried.
 pub(crate) fn roll_back_rebase(
     jj: &JjEnv,
     store: &Path,
@@ -507,6 +760,11 @@ pub(crate) fn roll_back_rebase(
     }
 }
 
+/// Rebase a branch while honoring an explicitly identified committed resolution.
+///
+/// `resolution` is supplied only by the explicit durable conflict-session
+/// replay operation. A normal automatic rebase passes none and retains the
+/// fail-closed rollback behavior.
 pub(crate) fn rebase_branch_onto_with_resolution(
     jj: &JjEnv,
     store: &Path,
@@ -514,8 +772,8 @@ pub(crate) fn rebase_branch_onto_with_resolution(
     dest: &str,
     resolution: Option<&ResolutionCarry>,
 ) -> Result<RebaseOutcome, String> {
-    // WHY: the detached engine never tracks or repairs live names, so this locked repair runs
-    // before capture.
+    // Remote-tracking repair is a deliberate locked mutation, before capture.
+    // The detached engine itself never tracks, imports or repairs live names.
     if let Err(error) = track_own_remote_of_same_lineage(jj, store, branch) {
         log::warn!("jj replay: could not inspect or track own remote for {branch}: {error}");
     }
@@ -554,6 +812,14 @@ pub(crate) fn rebase_branch_onto_with_resolution(
     Ok(RebaseOutcome::Rebased)
 }
 
+/// One side of a recorded conflict, recomputed from immutable commits.
+///
+/// A conflict diagnostic stores coordinates, not patches, precisely so this can
+/// be asked later and answered from the objects themselves. When an object is
+/// gone — garbage-collected, or never local on this machine — that is reported as
+/// an error. It is never quietly answered from the current tree, which describes
+/// a different range and would read as an authoritative answer to the question
+/// actually asked.
 pub fn merge_side_patch(
     jj: &JjEnv,
     store: &Path,
@@ -587,12 +853,20 @@ pub fn merge_side_patch(
     jj.run(store, &args, "jj diff --git (conflict merge side)")
 }
 
+/// What a clean rebase changed on a branch's tip, and which of those files the
+/// branch had itself modified against its old base.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RebaseSideSelection {
+    /// Name-status of `pre_tip..post_tip` as `(status, path)`.
     pub changed: Vec<(String, String)>,
+    /// Paths in `changed` that the branch had ALSO modified against its old base.
+    /// Both sides edited these, and the rebase produced a result for each without
+    /// recording a conflict — so a side was chosen and nothing said so.
     pub overlapping: Vec<String>,
 }
 
+/// Name-status of a store-side diff as `(status, path)` pairs. Advisory: any jj
+/// error yields an empty list rather than failing the rebase that produced it.
 pub fn diff_name_status(jj: &JjEnv, store: &Path, from: &str, to: &str) -> Vec<(String, String)> {
     jj.run(
         store,
@@ -616,6 +890,14 @@ pub fn diff_name_status(jj: &JjEnv, store: &Path, from: &str, to: &str) -> Vec<(
     .collect()
 }
 
+/// Compute what a completed rebase of `branch` from `pre_tip` to `post_tip` onto
+/// `dest` changed, and where that intersects the branch's own edits.
+///
+/// The branch's own footprint is measured against its OLD base — the fork point
+/// of `pre_tip` and `dest`, i.e. `heads(::pre_tip & ::dest)` — so the intersection
+/// names exactly the files both sides touched. An unresolvable fork point yields
+/// an empty `overlapping` rather than a failure: this is an instrument, and it
+/// must never be able to fail a reconcile.
 pub(crate) fn rebase_side_selection(
     jj: &JjEnv,
     store: &Path,
@@ -663,6 +945,10 @@ pub(crate) fn rebase_side_selection(
     }
 }
 
+/// Emit the side-selection record: the whole file-level name-status at info, and
+/// the both-sides-edited subset at warn. A base advance can legitimately change
+/// hundreds of files on a branch tip, so the info line is capped; the warn line
+/// is the one that matters and is never truncated.
 fn log_rebase_side_selection(
     branch: &str,
     dest: &str,

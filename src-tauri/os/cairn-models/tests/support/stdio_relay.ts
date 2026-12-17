@@ -1,16 +1,36 @@
+/**
+ * The line-relay core the contract suites' gate negatives share.
+ *
+ * Runs the REAL binary as a child and relays its stdio line by line, each
+ * direction through a rewrite the suite's break script supplies, so exactly
+ * one surface can be broken while everything else passes through untouched.
+ * Descriptors above 2 the relay inherited (a credential Cairn hands the CLI
+ * on fd 3) are passed straight to the child.
+ */
 import { fstatSync } from "node:fs";
 
 export type Rewrite = (line: string) => string[];
 
 export interface RelayOptions {
+  /** Relay the child's stderr line by line too; otherwise it is inherited. */
   stderr?: boolean;
+  /** Descriptors to pass through to the child, when the relay holds them. */
   passFds?: number[];
 }
 
 export interface Relay {
+  /** Write a line to the client (the relay's stdout). */
   toClient(line: string): void;
+  /** Write a line to the child's stdin. */
   toChild(line: string): void;
+  /** Write a line to the client's stderr. */
   toClientStderr(line: string): void;
+  /**
+   * Relay until the child closes its output, then exit with its code.
+   * `stdout` sees each child stdout line, `stdin` each client line, `stderr`
+   * each child stderr line (with `stderr: true`); each answers the lines to
+   * pass on. Absent means pass through.
+   */
   run(rewrites: { stdout?: Rewrite; stdin?: Rewrite; stderr?: Rewrite }): Promise<never>;
 }
 

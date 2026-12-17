@@ -151,6 +151,9 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::Posts
         | ResourceKind::ProjectPosts
         | ResourceKind::ProjectTenets
+        | ResourceKind::ProjectCamps
+        | ResourceKind::ProjectCampMembers
+        | ResourceKind::ProjectCampPosts
         | ResourceKind::ProjectHome
         | ResourceKind::ProjectCheckResults
         | ResourceKind::ProjectImages
@@ -210,7 +213,8 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         | ResourceKind::ProjectActions => NotIndexed(LISTING),
 
         // Live machine state.
-        ResourceKind::ProjectQueue
+        ResourceKind::ProjectCamp
+        | ResourceKind::ProjectQueue
         | ResourceKind::ProjectMap
         | ResourceKind::ProjectCheckRequest
         | ResourceKind::ProjectPreviews
@@ -281,9 +285,6 @@ pub fn coverage(kind: ResourceKind) -> Coverage {
         ResourceKind::ProjectHeadlines => {
             NotIndexed("Headlines are thread-database rows, indexed as `thread_row`.")
         }
-        ResourceKind::ProjectAll => NotIndexed(
-            "Write-only: each notice sent here is one event-log fact, read under the project's events.",
-        ),
         ResourceKind::ThreadDbSchema => {
             NotIndexed("A schema, not authored text; the rows are indexed as `thread_row`.")
         }

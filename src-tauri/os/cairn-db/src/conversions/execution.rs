@@ -1,5 +1,7 @@
+//! Database record conversion into domain values.
 use cairn_domain::*;
 
+/// Convert DbExecution to Execution
 impl TryFrom<crate::db_records::DbExecution> for Execution {
     type Error = String;
 
@@ -9,6 +11,7 @@ impl TryFrom<crate::db_records::DbExecution> for Execution {
             .parse()
             .map_err(|e: String| format!("Invalid execution status: {}", e))?;
 
+        // Reconstruct Initiator from nullable columns (all-or-nothing).
         let initiator = match (db.initiator_sub, db.initiator_org_id) {
             (Some(sub), Some(org_id)) => Some(Initiator { sub, org_id }),
             _ => None,
@@ -90,6 +93,7 @@ mod tests {
 
     #[test]
     fn try_from_db_execution_sub_without_org_id_is_none() {
+        // Only sub present, org_id missing → None (all-or-nothing)
         let db = DbExecution {
             initiator_sub: Some("user-123".to_string()),
             initiator_org_id: None,
@@ -118,6 +122,7 @@ mod tests {
 
     #[test]
     fn try_from_db_execution_empty_org_id_is_valid_initiator() {
+        // Empty string org_id (personal account) is valid — it's Some(""), not None
         let db = DbExecution {
             initiator_sub: Some("user-123".to_string()),
             initiator_org_id: Some("".to_string()),

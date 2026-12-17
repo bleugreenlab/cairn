@@ -131,7 +131,7 @@ pub fn send_example(uri: &str) -> String {
 /// refuses a caller without the desktop operator credential. An agent can
 /// therefore never grant itself a conversation.
 pub async fn set_agent_text(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     conversation: &str,
     target: &str,
     granted: bool,

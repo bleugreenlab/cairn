@@ -155,10 +155,10 @@ impl Orchestrator {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_db::storage::usage_readings::list_usage_readings;
     use cairn_models::types::usage::ProviderUsageWindow;
     use std::sync::Arc;

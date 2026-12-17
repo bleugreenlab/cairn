@@ -30,7 +30,7 @@ use cairn_db::turso::Value;
 use super::embedder::VectorKey;
 use super::turns::ScoredTurn;
 use super::vector;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Rows per chunk. A chunk of 2,048-wide rows is 8 MiB, the most one refresh
 /// copies.

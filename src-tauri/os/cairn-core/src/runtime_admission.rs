@@ -1,11 +1,11 @@
 //! Local provider-admission snapshot projection and cache.
 
-pub use cairn_core_base::storage::RuntimeResourceCapacity;
+pub use crate::storage::RuntimeResourceCapacity;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::Duration;
 
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 pub const PROVIDER_ADMISSION_PROJECTION: &str = "provider_admission";
 pub(crate) const PROVIDER_ADMISSION_KEY: &str = "runner";
@@ -24,11 +24,11 @@ pub struct ProviderAdmissionAuthority {
 }
 
 fn project_retained_warm_state(
-    state: Option<cairn_core_base::storage::RuntimeAdmissionState>,
+    state: Option<crate::storage::RuntimeAdmissionState>,
     warm: bool,
-) -> Option<cairn_core_base::storage::RuntimeAdmissionState> {
-    if warm && state == Some(cairn_core_base::storage::RuntimeAdmissionState::Active) {
-        Some(cairn_core_base::storage::RuntimeAdmissionState::RetainedWarm)
+) -> Option<crate::storage::RuntimeAdmissionState> {
+    if warm && state == Some(crate::storage::RuntimeAdmissionState::Active) {
+        Some(crate::storage::RuntimeAdmissionState::RetainedWarm)
     } else {
         state
     }
@@ -40,7 +40,7 @@ pub struct ProviderAdmissionSnapshot {
     pub captured_at_unix_ms: i64,
     pub revision: String,
     pub authorities: Vec<ProviderAdmissionAuthority>,
-    pub records: Vec<cairn_core_base::storage::ProviderAdmissionRecord>,
+    pub records: Vec<crate::storage::ProviderAdmissionRecord>,
     #[serde(default)]
     pub local_runner_id: Option<String>,
 }
@@ -89,14 +89,14 @@ impl EncodedProviderAdmissionSnapshot {
 pub async fn provider_admission_snapshot(
     db: &LocalDb,
     now_ms: i64,
-    private_budgets: &[cairn_core_base::storage::LaneBudget],
-) -> cairn_core_base::storage::DbResult<ProviderAdmissionSnapshot> {
-    let local = cairn_core_base::storage::provider_admission_records(db, private_budgets).await?;
+    private_budgets: &[crate::storage::LaneBudget],
+) -> crate::storage::DbResult<ProviderAdmissionSnapshot> {
+    let local = crate::storage::provider_admission_records(db, private_budgets).await?;
     Ok(compose_provider_admission_snapshot(local, now_ms))
 }
 
 fn compose_provider_admission_snapshot(
-    local: Vec<cairn_core_base::storage::ProviderAdmissionRecord>,
+    local: Vec<crate::storage::ProviderAdmissionRecord>,
     now_ms: i64,
 ) -> ProviderAdmissionSnapshot {
     let mut groups = std::collections::BTreeMap::<String, Vec<_>>::new();
@@ -121,9 +121,9 @@ fn compose_provider_admission_snapshot(
             !matches!(
                 record.state,
                 Some(
-                    cairn_core_base::storage::RuntimeAdmissionState::Released
-                        | cairn_core_base::storage::RuntimeAdmissionState::Cancelled
-                        | cairn_core_base::storage::RuntimeAdmissionState::Failed
+                    crate::storage::RuntimeAdmissionState::Released
+                        | crate::storage::RuntimeAdmissionState::Cancelled
+                        | crate::storage::RuntimeAdmissionState::Failed
                 )
             )
         }));
@@ -133,7 +133,7 @@ fn compose_provider_admission_snapshot(
             &a.authority_key,
             &a.workspace_id,
             &a.resource_lane,
-            a.state != Some(cairn_core_base::storage::RuntimeAdmissionState::Queued),
+            a.state != Some(crate::storage::RuntimeAdmissionState::Queued),
             a.lane_order,
             &a.request_id,
         )
@@ -141,7 +141,7 @@ fn compose_provider_admission_snapshot(
                 &b.authority_key,
                 &b.workspace_id,
                 &b.resource_lane,
-                b.state != Some(cairn_core_base::storage::RuntimeAdmissionState::Queued),
+                b.state != Some(crate::storage::RuntimeAdmissionState::Queued),
                 b.lane_order,
                 &b.request_id,
             ))
@@ -166,13 +166,13 @@ pub async fn published_provider_admission(
 /// Rebuild the authority snapshot and hydrate only unresolved immutable owners.
 /// The same path serves cold publication and subsequent cache refreshes.
 async fn rebuild_provider_admission_snapshot(
-    dbs: &cairn_core_base::db::DbState,
+    dbs: &crate::db::DbState,
     now_ms: i64,
-    private_budgets: &[cairn_core_base::storage::LaneBudget],
+    private_budgets: &[crate::storage::LaneBudget],
     previous: Option<&ProviderAdmissionSnapshot>,
     owner_query: &mut (impl FnMut() + Send),
-) -> cairn_core_base::storage::DbResult<ProviderAdmissionSnapshot> {
-    use cairn_core_base::storage::RowExt;
+) -> crate::storage::DbResult<ProviderAdmissionSnapshot> {
+    use crate::storage::RowExt;
     use std::collections::HashMap;
 
     let mut snapshot = provider_admission_snapshot(&dbs.local, now_ms, private_budgets).await?;
@@ -271,12 +271,12 @@ async fn rebuild_provider_admission_snapshot(
 }
 
 pub(crate) fn provider_admission_cache(
-    dbs: &Arc<cairn_core_base::db::DbState>,
+    dbs: &Arc<crate::db::DbState>,
     ledger: &Arc<crate::execution::jobs::PrivateLaneLedger>,
     process_state: &Arc<crate::agent_process::process::AgentProcessState>,
     config_dir: std::path::PathBuf,
     boot_at: i64,
-    emitter: Arc<dyn cairn_core_base::services::EventEmitter>,
+    emitter: Arc<dyn crate::services::EventEmitter>,
 ) -> Arc<ProviderAdmissionCache> {
     use crate::orchestrator::generation_cache::{rebuild_with, STATUS_ROLLUP_FLOOR};
     let slot = Arc::new(std::sync::OnceLock::<std::sync::Weak<ProviderAdmissionCache>>::new());
@@ -326,7 +326,7 @@ pub(crate) fn provider_admission_cache(
                 .await
                 .map_err(|e| e.to_string())?;
                 let calls: std::collections::HashMap<_, _> =
-                    cairn_core_base::storage::list_unsettled_call_admissions(&dbs.local)
+                    crate::storage::list_unsettled_call_admissions(&dbs.local)
                         .await
                         .map_err(|e| e.to_string())?
                         .into_iter()
@@ -356,17 +356,18 @@ pub(crate) fn provider_admission_cache(
                     if matches!(
                         record.state,
                         Some(
-                            cairn_core_base::storage::RuntimeAdmissionState::Leased
-                                | cairn_core_base::storage::RuntimeAdmissionState::Starting
-                                | cairn_core_base::storage::RuntimeAdmissionState::Active
+                            crate::storage::RuntimeAdmissionState::Leased
+                                | crate::storage::RuntimeAdmissionState::Starting
+                                | crate::storage::RuntimeAdmissionState::Active
                         )
                     ) {
-                        record.runtime_host = runner_id.clone().map(|id| {
-                            cairn_core_base::storage::RuntimeHostIdentity {
-                                kind: cairn_core_base::storage::PreparedRuntimeHostKind::Runner,
-                                id,
-                            }
-                        });
+                        record.runtime_host =
+                            runner_id
+                                .clone()
+                                .map(|id| crate::storage::RuntimeHostIdentity {
+                                    kind: crate::storage::PreparedRuntimeHostKind::Runner,
+                                    id,
+                                });
                     }
                     let warm = record
                         .owner
@@ -381,9 +382,9 @@ pub(crate) fn provider_admission_cache(
                     matches!(
                         record.state,
                         Some(
-                            cairn_core_base::storage::RuntimeAdmissionState::Queued
-                                | cairn_core_base::storage::RuntimeAdmissionState::Active
-                                | cairn_core_base::storage::RuntimeAdmissionState::RetainedWarm
+                            crate::storage::RuntimeAdmissionState::Queued
+                                | crate::storage::RuntimeAdmissionState::Active
+                                | crate::storage::RuntimeAdmissionState::RetainedWarm
                         )
                     )
                 }) {
@@ -417,13 +418,13 @@ mod tests {
     use super::*;
     use serde_json::Value;
 
-    fn projection() -> cairn_core_base::storage::ProviderAdmissionRecord {
-        cairn_core_base::storage::ProviderAdmissionRecord {
+    fn projection() -> crate::storage::ProviderAdmissionRecord {
+        crate::storage::ProviderAdmissionRecord {
             authority_key: "private:private-runtime".into(),
             workspace_id: "private-runtime".into(),
             resource_lane: "codex".into(),
             request_id: "req".into(),
-            owner: cairn_core_base::storage::ProviderAdmissionOwner {
+            owner: crate::storage::ProviderAdmissionOwner {
                 job_id: Some("job".into()),
                 run_id: Some("run".into()),
                 ..Default::default()
@@ -431,13 +432,11 @@ mod tests {
             enqueue_sequence: Some(99),
             enqueued_at_unix_ms: Some(1),
             lane_order: Some(99),
-            state: Some(cairn_core_base::storage::RuntimeAdmissionState::Queued),
-            reason: Some(
-                cairn_core_base::storage::RuntimeAdmissionReason::WaitingForRuntimeCapacity,
-            ),
+            state: Some(crate::storage::RuntimeAdmissionState::Queued),
+            reason: Some(crate::storage::RuntimeAdmissionReason::WaitingForRuntimeCapacity),
             position: Some(99),
             behind_count: Some(98),
-            runtime_class: cairn_core_base::storage::PreparedRuntimeClass::DedicatedProcess,
+            runtime_class: crate::storage::PreparedRuntimeClass::DedicatedProcess,
             effective_claim: Some(
                 serde_json::from_value(
                     serde_json::json!({"residentProcessUnits":9,"logicalStreamUnits":9}),
@@ -449,7 +448,7 @@ mod tests {
                 logical_stream_units: 9,
             }),
             runtime_host: None,
-            host_constraint: Some(cairn_core_base::storage::PreparedRuntimeHostRequirement::None),
+            host_constraint: Some(crate::storage::PreparedRuntimeHostRequirement::None),
             session_id: Some("session".into()),
             model: Some("gpt-5.6-sol".into()),
             account_id: Some("account".into()),
@@ -483,7 +482,7 @@ mod tests {
         assert_eq!(first.snapshot.revision, equal.snapshot.revision);
         let decoded: ProviderAdmissionSnapshot = serde_json::from_str(first.json().get()).unwrap();
         assert_eq!(decoded, *first.snapshot);
-        later.records[0].state = Some(cairn_core_base::storage::RuntimeAdmissionState::Active);
+        later.records[0].state = Some(crate::storage::RuntimeAdmissionState::Active);
         let changed = EncodedProviderAdmissionSnapshot::encode(later).unwrap();
         assert!(changed != first);
         assert_ne!(changed.snapshot.revision, first.snapshot.revision);
@@ -491,8 +490,8 @@ mod tests {
 
     #[tokio::test]
     async fn provider_encoding_excludes_host_budget_telemetry_but_tracks_capacity_and_reasons() {
-        use cairn_core_base::storage::{HostMemoryEnvelope, LaneBudget, LaneShortfall};
-        let db = cairn_core_base::storage::migrated_test_db("provider-budget-envelope.db").await;
+        use crate::storage::{HostMemoryEnvelope, LaneBudget, LaneShortfall};
+        let db = crate::storage::migrated_test_db("provider-budget-envelope.db").await;
         db.execute_script(
             r#"INSERT INTO runtime_admission_requests(request_id,workspace_key,resource_lane,launch_key,claim_json,enqueue_seq,state,created_at,updated_at)
                VALUES('request','private-runtime','codex','call:one','{"residentProcessUnits":1,"logicalStreamUnits":1}',1,'queued',1,1);
@@ -556,7 +555,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             recovering.snapshot.records[0].reason,
-            Some(cairn_core_base::storage::RuntimeAdmissionReason::WaitingForStartupRecovery)
+            Some(crate::storage::RuntimeAdmissionReason::WaitingForStartupRecovery)
         );
         assert_ne!(
             refreshed.snapshot.revision, recovering.snapshot.revision,
@@ -572,10 +571,9 @@ mod tests {
 
     #[tokio::test]
     async fn thread_owner_labels_are_enriched_once_and_renames_do_not_republish() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::storage::SearchIndex;
-        let local =
-            Arc::new(cairn_core_base::storage::migrated_test_db("provider-thread-owners.db").await);
+        use crate::db::DbState;
+        use crate::storage::SearchIndex;
+        let local = Arc::new(crate::storage::migrated_test_db("provider-thread-owners.db").await);
         let index_dir = tempfile::tempdir().unwrap();
         let dbs = DbState::new(
             local.clone(),

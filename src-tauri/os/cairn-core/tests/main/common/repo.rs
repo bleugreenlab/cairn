@@ -5,8 +5,8 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use cairn_common::skip_ledger::record_skip;
-use cairn_core_base::jj;
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::jj;
+use cairn_core::internal::storage::LocalDb;
 use tempfile::{tempdir, TempDir};
 
 pub async fn migrated_db() -> (TempDir, LocalDb) {

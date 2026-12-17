@@ -1,5 +1,32 @@
+//! Handing a spawned process a secret on an inherited file descriptor.
+//!
+//! A process's launch environment and argument vector are readable by every
+//! process of the same user (`KERN_PROCARGS2` on macOS, `/proc/<pid>/environ`
+//! on Linux), for as long as the process lives. A secret placed there is
+//! everyone's. An [`InheritedSecret`] goes instead into a pipe: the whole value
+//! is written and the write end closed before the child exists, and the child
+//! finds the read end at [`InheritedSecret::child_fd`], reads the value, then
+//! end-of-stream. Whatever later inherits that descriptor from the child reads
+//! only end-of-stream.
+//!
+//! Both ends of the pipe are close-on-exec in this process from the moment it
+//! is created, so a spawn on another thread can never inherit them. Only the
+//! child gets a copy, and only because the spawn's own file actions
+//! `dup2` the read end onto `child_fd`, which clears close-on-exec in the child
+//! alone.
+//!
+//! The spawn is a direct `posix_spawn` rather than std's `Command`: std has no
+//! stable way to map a descriptor into a child, and a `pre_exec` closure would
+//! push the spawn onto `fork()`, which in a long-lived process stalls every
+//! allocating thread (see `docs/environment.md`, "Spawning without fork"). The
+//! program, arguments, environment, and working directory are still composed by
+//! `build_command`, so this path launches exactly what the std path would.
+
 use std::fmt;
 
+/// A secret a spawned process reads once from an inherited file descriptor.
+///
+/// `Debug` names the descriptor and never the value.
 #[derive(Clone, PartialEq, Eq)]
 pub struct InheritedSecret {
     child_fd: i32,
@@ -7,10 +34,12 @@ pub struct InheritedSecret {
 }
 
 impl InheritedSecret {
-    // WHY: the secret is written in full before the child exists, so it must fit
-    // a pipe buffer, which is at least a page on every supported platform.
+    /// The largest secret delivered. The value is written into the pipe in full
+    /// before the child exists, so it must fit a pipe's buffer, which on every
+    /// supported platform holds at least a page.
     pub const MAX_LEN: usize = 4096;
 
+    /// `bytes`, to be found by the child on descriptor `child_fd`.
     pub fn new(child_fd: i32, bytes: impl Into<Vec<u8>>) -> Self {
         Self {
             child_fd,
@@ -18,14 +47,18 @@ impl InheritedSecret {
         }
     }
 
+    /// The descriptor number the child reads the secret from.
     pub fn child_fd(&self) -> i32 {
         self.child_fd
     }
 
+    /// Whether this secret is `value`. For tests that prove a launch carries
+    /// the secret it should, without exposing it.
     pub fn is(&self, value: &[u8]) -> bool {
         self.bytes == value
     }
 
+    /// Why this secret cannot be delivered, if it cannot.
     fn refusal(&self) -> Option<String> {
         if self.child_fd <= 2 {
             Some(format!(
@@ -55,6 +88,8 @@ impl fmt::Debug for InheritedSecret {
 #[cfg(unix)]
 pub(super) use unix::spawn;
 
+/// No descriptor delivery exists here, so a spawn that asks for one is refused
+/// rather than handed the secret some other way.
 #[cfg(not(unix))]
 pub(super) fn spawn(
     _config: &super::process::SpawnConfig,
@@ -80,6 +115,9 @@ mod unix {
     use super::InheritedSecret;
     use crate::services::process::{build_command, ChildProcess, SpawnConfig};
 
+    /// Spawn `config` with `secret` on its descriptor, as
+    /// `RealProcessSpawner::spawn` would spawn it otherwise: in its own
+    /// process group, with the stdio it asks to capture piped.
     pub(in crate::services) fn spawn(
         config: &SpawnConfig,
         secret: &InheritedSecret,
@@ -87,8 +125,8 @@ mod unix {
         if let Some(refusal) = secret.refusal() {
             return Err(refusal);
         }
-        // WHY: Linux confinement is a `pre_exec` hook, which a direct
-        // `posix_spawn` cannot run.
+        // A confined spawn on Linux is confined by a `pre_exec` hook, which a
+        // direct `posix_spawn` cannot run, and no confined spawn needs one.
         if !matches!(config.confinement, Confinement::Unconfined) {
             return Err("an inherited secret is delivered only to an unconfined spawn".to_string());
         }
@@ -112,8 +150,9 @@ mod unix {
             .transpose()?;
 
         let io = |error: std::io::Error| format!("Failed to spawn process: {error}");
-        // WHY: child descriptors sit above every `dup2` target, so no `dup2`
-        // overwrites a source that a later one reads.
+        // Every descriptor handed to the child is moved clear of the numbers
+        // the file actions write to, so no `dup2` can overwrite a source a
+        // later one still reads.
         let floor = secret.child_fd + 1;
         let secret_fd = {
             let (reader, mut writer) = std::io::pipe().map_err(io)?;
@@ -193,6 +232,7 @@ mod unix {
         })
         .map_err(io)?;
         crate::services::process::apply_spawn_priority(pid as u32, config);
+        // The child holds its copies now; this process keeps only its own ends.
         drop(secret_fd);
         let [stdin, stdout, stderr] = stdio.map(|entry| entry.map(|(_, parent)| parent));
         Ok(Box::new(SpawnedChild {
@@ -204,6 +244,7 @@ mod unix {
         }))
     }
 
+    /// This process's end of one of the child's stdio pipes.
     enum Parent {
         Reader(PipeReader),
         Writer(PipeWriter),
@@ -230,6 +271,8 @@ mod unix {
             .map_err(|_| "Failed to spawn process: an argument holds a NUL byte".to_string())
     }
 
+    /// The environment `command` would give its child: this process's own,
+    /// with the command's overlay applied and its removals taken out.
     fn child_environment(command: &std::process::Command) -> Result<Vec<CString>, String> {
         let mut env: std::collections::BTreeMap<OsString, OsString> = std::env::vars_os().collect();
         for (name, value) in command.get_envs() {
@@ -248,6 +291,7 @@ mod unix {
             .collect()
     }
 
+    /// `fd`, renumbered to at least `floor` if it is below, still close-on-exec.
     fn above(fd: OwnedFd, floor: RawFd) -> std::io::Result<OwnedFd> {
         if fd.as_raw_fd() >= floor {
             return Ok(fd);
@@ -265,8 +309,8 @@ mod unix {
     #[cfg(not(target_vendor = "apple"))]
     use libc::posix_spawn_file_actions_addchdir_np as addchdir_np;
 
-    // WHY: the locked libc binds this only on Linux, and macOS has had it since
-    // 10.15, the deployment target.
+    // The libc crate Cairn locks binds this only on Linux; macOS has had it
+    // since 10.15, Cairn's deployment target.
     #[cfg(target_vendor = "apple")]
     extern "C" {
         #[link_name = "posix_spawn_file_actions_addchdir_np"]
@@ -317,8 +361,9 @@ mod unix {
         }
     }
 
-    // WHY: mirrors std's `posix_spawn` with its own group, and resets SIGPIPE to
-    // default because this process ignores it.
+    /// The attributes std's own `posix_spawn` gives a spawn in its own process
+    /// group: that group, and `SIGPIPE` back at its default, since this
+    /// process ignores it.
     struct Attributes(Box<MaybeUninit<libc::posix_spawnattr_t>>);
 
     impl Attributes {
@@ -359,8 +404,12 @@ mod unix {
         }
     }
 
+    /// A child started by [`spawn`], driven as `RealChildProcess` drives a std
+    /// child.
     struct SpawnedChild {
         pid: libc::pid_t,
+        /// Set once the child has been reaped, after which its pid may belong
+        /// to some other process and is never signalled.
         status: Option<ExitStatus>,
         stdin: Option<PipeWriter>,
         stdout: Option<PipeReader>,
@@ -414,7 +463,6 @@ mod unix {
         }
 
         fn kill(&mut self) -> std::io::Result<()> {
-            // WHY: a reaped child's pid may already belong to another process.
             if self.try_wait()?.is_some() {
                 return Ok(());
             }
@@ -454,6 +502,9 @@ mod tests {
         }
     }
 
+    /// Run `script` under `/bin/sh` with the secret on descriptor 3 and
+    /// answer its stdout. Callers assert on the output without printing it,
+    /// since it may hold the secret.
     fn run_with_secret(script: &str, config: SpawnConfig) -> String {
         let config = config
             .args(["-c", script])
@@ -482,6 +533,9 @@ mod tests {
         );
     }
 
+    /// The secret spawn launches what the std path would: the same overlay
+    /// and removals, the working directory, captured stdio both ways, and a
+    /// process group of its own.
     #[test]
     fn the_secret_spawn_keeps_the_rest_of_the_spawn_config() {
         let dir = tempfile::tempdir().unwrap();
@@ -499,6 +553,7 @@ mod tests {
             .inherited_secret(InheritedSecret::new(3, SECRET));
         let mut child = RealProcessSpawner.spawn(config).unwrap();
         let pid = child.id() as libc::pid_t;
+        // The child is blocked reading stdin, so it is still there to ask.
         // SAFETY: `getpgid` only reads.
         assert_eq!(
             unsafe { libc::getpgid(pid) },
@@ -529,6 +584,9 @@ mod tests {
         assert_eq!(err, "err\n", "stderr is captured apart from stdout");
     }
 
+    /// What the child passes on reads end-of-stream, never the secret: the
+    /// pipe's write end was closed before the child existed, so once the child
+    /// has read the value nothing is left in it.
     #[test]
     fn a_grandchild_holding_the_descriptor_reads_nothing() {
         let out = run_with_secret(
@@ -541,6 +599,9 @@ mod tests {
         );
     }
 
+    /// The pipe is close-on-exec in this process from the moment it exists, so
+    /// processes spawned on other threads while secrets are in flight never
+    /// hold it. Each sibling reads whatever its descriptor 3 is, if anything.
     #[test]
     fn a_sibling_spawned_concurrently_never_holds_the_secret() {
         let secrets = std::thread::spawn(|| {

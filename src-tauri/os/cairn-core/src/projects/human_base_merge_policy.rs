@@ -14,7 +14,7 @@ use cairn_db::turso::params;
 use serde::Serialize;
 
 use crate::approvals_client::{ApprovalsClient, EnrollmentState};
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// What the operator asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -174,7 +174,7 @@ pub async fn set_policy(
                     (project.as_str(),),
                 )
                 .await?;
-            let prior = cairn_core_base::storage::next_text(&mut rows, 0)
+            let prior = crate::storage::next_text(&mut rows, 0)
                 .await?
                 .unwrap_or_default();
             drop(rows);
@@ -211,14 +211,14 @@ pub async fn set_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::api::{ApiConfig, RunnerCredential};
+    use crate::services::testing::MockHttpClient;
+    use crate::services::HttpResponse;
+    use crate::storage::RowExt;
     use cairn_common::identity::{
         Address, AppearanceEvidence, AppearanceTransport, CredentialRef, VerificationMethod,
         VerificationRecord, VerificationStatus, VerificationStrength,
     };
-    use cairn_core_base::api::{ApiConfig, RunnerCredential};
-    use cairn_core_base::services::testing::MockHttpClient;
-    use cairn_core_base::services::HttpResponse;
-    use cairn_core_base::storage::RowExt;
 
     async fn db() -> LocalDb {
         let dir = tempfile::tempdir().unwrap();

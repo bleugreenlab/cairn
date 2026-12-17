@@ -9,7 +9,7 @@ use cairn_workflow::effects::dag::delegation::{
 mod tests {
     use super::*;
     use crate::models::{DelegatedOwnershipScope, DelegatedSessionStrategy, DelegationOrigin};
-    use cairn_core_base::storage::{DbError, LocalDb};
+    use crate::storage::{DbError, LocalDb};
 
     async fn test_db() -> LocalDb {
         let temp = tempfile::tempdir().unwrap();
@@ -206,8 +206,8 @@ mod tests {
     use crate::execution::dag::recipe_node_to_db;
     use crate::execution::jobs::{select_job_coordinate, CoordinateRequest, ParentCoordinate};
     use crate::execution::step_behavior::{resolve_node_behavior, StepBehavior};
-    use cairn_core_base::jj::tests::{git_stdout, init_project, jj_bin};
-    use cairn_core_base::jj::{create_bookmark_at, ensure_project_store, JjEnv};
+    use crate::jj::tests::{git_stdout, init_project, jj_bin};
+    use crate::jj::{create_bookmark_at, ensure_project_store, JjEnv};
     use tempfile::TempDir;
 
     /// The behavior a delegated packet's node resolves to, taken through the
@@ -247,7 +247,7 @@ mod tests {
         init_project(project.path());
         let main_tip = git_stdout(project.path(), &["rev-parse", "HEAD"]);
 
-        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let jj = crate::jj::environment(&bin, home.path());
         let store = home.path().join("jj-stores").join("proj");
         ensure_project_store(&jj, &store, project.path()).unwrap();
         jj.run(

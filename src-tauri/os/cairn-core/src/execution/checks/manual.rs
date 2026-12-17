@@ -233,7 +233,7 @@ pub(super) async fn load_manual_job_row(
                 )
                 .await?;
             let row = rows.next().await?.ok_or_else(|| {
-                cairn_core_base::storage::DbError::Row(format!(
+                crate::storage::DbError::Row(format!(
                     "job {job_id} has no resolvable check coordinate"
                 ))
             })?;
@@ -448,8 +448,8 @@ pub(super) async fn manual_check_store(
     let config_dir = orch.config_dir.clone();
     let project_repo = project_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
-        cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+        let jj = crate::jj::environment(&jj_binary_path, &config_dir);
+        crate::jj::coordinate_repository(&jj, &config_dir, &project_repo)
     })
     .await
     .map_err(|error| format!("manual check coordinate repository task failed: {error}"))?
@@ -467,7 +467,7 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     request_number: Option<u64>,
     selection: RequestedSelection,
 ) -> Result<CheckContractSnapshot, ManualCheckError> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let row = load_manual_job_row(&db, job_id).await?;
@@ -556,7 +556,7 @@ pub(crate) async fn classify_manual_check_revision(
         capture_revision, resolve_typed_revision, CapturePurpose, RevisionAuthority,
         RevisionCaptureError, RevisionScope,
     };
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let row = load_manual_job_row(&db, job_id).await?;
@@ -714,12 +714,12 @@ pub(crate) async fn resolve_check_contract_at_revision(
         |name| orch.fleet.executor_os_named(name),
     )?;
     let jj = immutable_read_jj(
-        &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        &crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         &repository,
         &[&commit],
     )?;
-    let tree_hash = cairn_core_base::jj::logical_tree_hash(&jj, &repository, &commit)?;
-    let entries = cairn_core_base::jj::tree_entries(&jj, &repository, &commit);
+    let tree_hash = crate::jj::logical_tree_hash(&jj, &repository, &commit)?;
+    let entries = crate::jj::tree_entries(&jj, &repository, &commit);
     let entries = if workspace_policy.is_some() {
         Some(entries.map_err(|error| {
             format!("could not validate sealed Workspace runner support at {commit}: {error}")
@@ -930,7 +930,7 @@ pub(crate) fn immutable_read_jj(
     repository: &Path,
     commits: &[&str],
 ) -> Result<JjEnv, String> {
-    if !cairn_core_base::jj::is_jj_dir(repository) {
+    if !crate::jj::is_jj_dir(repository) {
         return Ok(jj.clone());
     }
     jj.pin_immutable_read(repository, commits).map_err(|error| {
@@ -962,13 +962,13 @@ pub(super) async fn resolve_base_relative_change(
     baseline_store: Option<(Arc<LocalDb>, String)>,
     governing: crate::execution::lint_baseline::BaselineGoverning,
 ) -> Result<BaseRelativeChange, String> {
-    let jj = cairn_core_base::jj::environment(jj_binary_path, config_dir);
+    let jj = crate::jj::environment(jj_binary_path, config_dir);
     let repository = {
         let jj = jj.clone();
         let config_dir = config_dir.to_path_buf();
         let project_repo = project_repository.to_path_buf();
         tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+            crate::jj::coordinate_repository(&jj, &config_dir, &project_repo)
         })
         .await
         .map_err(|error| format!("coordinate repository task failed: {error}"))??
@@ -1109,7 +1109,7 @@ pub async fn manual_check_cache_context(
     run_id: &str,
     check_name: &str,
 ) -> Result<ManualCheckCacheContext, String> {
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id = job_of_run(&db, run_id).await?;
@@ -1674,7 +1674,7 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     let (seat, judged_seat) = seat.resolve(orch, &contract.context.commit_sha).await;
     let answer_from_record = check_request.is_some_and(|request| request.answer_from_record);
     let check_request = check_request.map(|request| request.id);
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &contract.context.job_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id = contract.context.job_id.clone();
@@ -1874,7 +1874,7 @@ fn recorded_outcome(
     row: &cairn_db::turso::Row,
     suite: &str,
     platform: Option<String>,
-) -> cairn_core_base::storage::DbResult<(
+) -> crate::storage::DbResult<(
     CheckOutcome,
     String,
     String,
@@ -2087,7 +2087,7 @@ pub(crate) struct AdoptedAttempt {
 pub(crate) async fn execute_adopted_check_item(
     orch: &Orchestrator,
     db: Arc<LocalDb>,
-    claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
+    claim: &crate::storage::check_lane_adoptions::Claim,
     item_index: usize,
 ) -> Result<ManualConfiguredCheckResult, String> {
     let value = claim.recording_plans.get(item_index).ok_or_else(|| {
@@ -2163,14 +2163,11 @@ pub(crate) async fn execute_adopted_check_item(
     // Binding can end because the fleet settled loss, not because a command
     // produced a verdict. Decide that before entering the shared recorder.
     let executed = orch.fleet.bind_adopted(identity.clone(), &executor).await;
-    let current = cairn_core_base::storage::check_lane_adoptions::lookup(
-        &orch.db.local,
-        &identity.0,
-        &identity.1,
-    )
-    .await
-    .map_err(|error| error.to_string())?
-    .ok_or("the adopted physical grant no longer has a durable claim")?;
+    let current =
+        crate::storage::check_lane_adoptions::lookup(&orch.db.local, &identity.0, &identity.1)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("the adopted physical grant no longer has a durable claim")?;
     if matches!(current.state.as_str(), "lost" | "cancelled")
         || orch.fleet.check_claim(&identity).is_none()
     {
@@ -2253,14 +2250,11 @@ pub(crate) async fn execute_adopted_check_item(
     }
     // A refusal the recorder met settled the claim `lost`; the request answers
     // that loss rather than a verdict whose recording was refused.
-    if let Some(lost) = cairn_core_base::storage::check_lane_adoptions::lookup(
-        &orch.db.local,
-        &identity.0,
-        &identity.1,
-    )
-    .await
-    .map_err(|error| error.to_string())?
-    .filter(|claim| claim.state == "lost")
+    if let Some(lost) =
+        crate::storage::check_lane_adoptions::lookup(&orch.db.local, &identity.0, &identity.1)
+            .await
+            .map_err(|error| error.to_string())?
+            .filter(|claim| claim.state == "lost")
     {
         return Err(lost
             .evidence
@@ -2281,7 +2275,7 @@ pub(crate) async fn execute_adopted_check_item(
 /// complete recording contract for every item, and no recorded reason it
 /// cannot be adopted.
 pub(crate) fn recordable_without_adopter(
-    claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
+    claim: &crate::storage::check_lane_adoptions::Claim,
 ) -> bool {
     claim.recording_plans.len() == claim.check_names.len()
         && !claim.recording_plans.iter().any(serde_json::Value::is_null)
@@ -2301,7 +2295,7 @@ pub(crate) fn recordable_without_adopter(
 /// recorded settles the claim `lost` naming why, which also releases it.
 pub(crate) async fn record_unowned_adoption(
     orch: &Orchestrator,
-    claim: cairn_core_base::storage::check_lane_adoptions::Claim,
+    claim: crate::storage::check_lane_adoptions::Claim,
 ) {
     let identity = (claim.request_id.clone(), claim.attempt_id.clone());
     let db = match super::requests::request_db(orch, &claim.project_id).await {
@@ -2480,7 +2474,7 @@ pub(super) async fn contract_submission(
         producer: producer.identity.clone(),
         project_id: context.project_id.clone(),
         repository: contract.repository_path.clone(),
-        store_dir: cairn_core_base::jj::project_store_dir(
+        store_dir: crate::jj::project_store_dir(
             &orch.config_dir,
             Path::new(&contract.repository_path),
         ),
@@ -2667,7 +2661,7 @@ pub(crate) async fn execute_check_contract(
                     .not_recorded
                     .as_deref()
                     .unwrap_or("the check recorder returned no durable observation");
-                cairn_core_base::storage::check_lane_adoptions::transition(
+                crate::storage::check_lane_adoptions::transition(
                     &orch.db.local,
                     &identity.0,
                     &identity.1,
@@ -2801,13 +2795,13 @@ pub(crate) async fn recover_manual_check_result(
               WHERE h.project_id=?1 AND h.id=?2",
             cairn_db::turso::params![project, handle],
         ).await?;
-        let row = rows.next().await?.ok_or_else(|| cairn_core_base::storage::DbError::internal(
+        let row = rows.next().await?.ok_or_else(|| crate::storage::DbError::internal(
             "manual check request has no attached recorded observation",
         ))?;
         let context: ManualCheckRecoveryContext = serde_json::from_str(&row.text(4)?)
-            .map_err(|error| cairn_core_base::storage::DbError::internal(format!("invalid manual check recovery context: {error}")))?;
+            .map_err(|error| crate::storage::DbError::internal(format!("invalid manual check recovery context: {error}")))?;
         let parsed = row.opt_text(14)?.map(|json| serde_json::from_str::<ParsedCheckResult>(&json))
-            .transpose().map_err(|error| cairn_core_base::storage::DbError::internal(format!("invalid recorded check result: {error}")))?;
+            .transpose().map_err(|error| crate::storage::DbError::internal(format!("invalid recorded check result: {error}")))?;
         let executor_id = row.opt_text(17)?;
         let environment_fingerprint = row.text(8)?;
         let not_recorded = executor_id.as_deref()
@@ -2905,7 +2899,7 @@ impl CheckContractSnapshot {
             ),
             repository_path: orch.config_dir.to_string_lossy().into_owned(),
             change: BaseRelativeChange {
-                jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+                jj: crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
                 repository: orch.config_dir.clone(),
                 base: "tip".into(),
                 head: "tip".into(),

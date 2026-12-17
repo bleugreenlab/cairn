@@ -1,7 +1,7 @@
 //! Replay prospective filing sources on the main cadence's existing repair edges.
 use super::*;
 use crate::execution::main_incidents_store::{self as store, IncidentSource, SourceDraft};
-use cairn_core_base::storage::DbResult;
+use crate::storage::DbResult;
 
 pub(super) async fn capture(
     db: &LocalDb,
@@ -331,8 +331,8 @@ async fn prepare(
         let config = orch.config_dir.clone();
         let root = PathBuf::from(repo_path);
         tokio::task::spawn_blocking(move || {
-            let jj = cairn_core_base::jj::environment(&jj_bin, &config);
-            cairn_core_base::jj::coordinate_repository(&jj, &config, &root)
+            let jj = crate::jj::environment(&jj_bin, &config);
+            crate::jj::coordinate_repository(&jj, &config, &root)
         })
         .await
         .map_err(|e| e.to_string())?
@@ -397,9 +397,9 @@ async fn prepare(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::db::DbState;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use cairn_db::turso::params;
 
     fn git(repo: &Path, args: &[&str]) -> String {
@@ -790,8 +790,8 @@ mod tests {
         let (_temp, db, orch, repo) = fixture().await;
         let initial = git(&repo, &["rev-parse", "HEAD"]);
         let initial_tree = git(&repo, &["rev-parse", "HEAD^{tree}"]);
+        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
         use cairn_common::identity::PrincipalRef;
-        use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
         std::fs::create_dir_all(&orch.config_dir).unwrap();
         let principal = PrincipalRef::Machine {
             device_id: "replay-test".into(),

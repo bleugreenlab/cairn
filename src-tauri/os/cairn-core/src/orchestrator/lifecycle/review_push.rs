@@ -7,7 +7,7 @@ pub(super) use crate::execution::review_verdicts::REPLAY_PREDECESSOR_SQL;
 
 use crate::execution::review_verdicts::replay_invariant_head;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, DbError, RowExt};
+use crate::storage::{run_db_blocking, DbError, RowExt};
 
 use super::common::*;
 
@@ -29,7 +29,7 @@ fn issue_for_attention_by_job(
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         let ctx = crate::orchestrator::attention::read_issue_for_attention(&db, &issue_id).await?;
@@ -44,7 +44,7 @@ pub(crate) async fn record_bounded_rearm_lookup_failure(
     job_id: &str,
     diagnostic: &str,
 ) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let owner = job_id.to_string();
@@ -87,7 +87,7 @@ pub(crate) async fn record_bounded_rearm_lookup_failure(
                 ),
             )
             .await?;
-            Ok::<_, cairn_core_base::storage::DbError>(())
+            Ok::<_, crate::storage::DbError>(())
         })
     })
     .await
@@ -139,7 +139,7 @@ pub(super) fn emit_for_turn_end(orch: &Orchestrator, job_id: &str) {
     let ctx_for_fact = ctx.clone();
     let job_id_owned = job_id.to_string();
     let idle = run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id_owned)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id_owned)
             .await
             .map_err(|e| e.to_string())?;
         Ok::<_, String>(
@@ -181,7 +181,7 @@ fn job_ships_a_pr(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {
@@ -560,7 +560,7 @@ pub(crate) fn spawn_checks_settled_edge(orch: &Orchestrator, job_id: &str) {
 /// child liveness. They deliberately do not participate in this gate: a slow or
 /// stranded advisory suite must not suppress the coordinator's durable wake.
 pub async fn evaluate_review_readiness(orch: &Orchestrator, issue_id: &str) {
-    let db = match cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id).await {
+    let db = match crate::issues::crud::owning_db_for_issue(&orch.db, issue_id).await {
         Ok(db) => db,
         Err(e) => {
             log::warn!("review readiness: issue db resolve failed: {e}");
@@ -665,14 +665,8 @@ const REVIEW_ARTIFACTS: &str = "artifacts a INDEXED BY idx_artifacts_job_review"
 /// issue-scoped (no branch given): the pr-action node writes no reviewable
 /// artifact, so the artifact/worktree ordering excludes it. `None` when the issue
 /// has no reviewable output at all.
-///
-/// A job parked on its own resume gate ranks first: the issue reads settled
-/// only because that job stopped for its gate owner, and its waiting version
-/// is the review owed, whatever another settled job holds. The issue has one
-/// review key, so a second parked gate is announced once the first is
-/// answered.
 pub(crate) async fn resolve_producing_job_for_issue(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     issue_id: &str,
 ) -> Result<Option<String>, String> {
     let issue_id = issue_id.to_string();
@@ -711,16 +705,13 @@ pub(super) fn resolve_producing_job_sql() -> String {
               )
             )
           ORDER BY
-            CASE WHEN {parked} THEN 0
-                 WHEN EXISTS (
-                   SELECT 1 FROM {REVIEW_ARTIFACTS}
-                    WHERE a.job_id = j.id
-                      AND {REVIEWABLE_ARTIFACT_PREDICATE}
-                 ) THEN 1
-                 ELSE 2 END,
+            CASE WHEN EXISTS (
+              SELECT 1 FROM {REVIEW_ARTIFACTS}
+               WHERE a.job_id = j.id
+                 AND {REVIEWABLE_ARTIFACT_PREDICATE}
+            ) THEN 0 ELSE 1 END,
             j.created_at DESC
-          LIMIT 1",
-        parked = cairn_db::parked_on_resume_gate_sql!(),
+          LIMIT 1"
     )
 }
 
@@ -888,7 +879,7 @@ fn short_job(job_id: &str) -> &str {
 /// process that owned it is gone, or it settled while the runner was stopping
 /// with lanes the stop cancelled.
 async fn wave_interrupted_by_restart(orch: &Orchestrator, job_id: &str) -> bool {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
         return false;
     };
     matches!(
@@ -971,7 +962,7 @@ pub(super) async fn release_head_suppression_on_fact_change(
     job_id: &str,
     check_name: &str,
 ) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     db.execute(
@@ -1037,7 +1028,7 @@ pub(super) async fn bounded_rearm_candidate(
 }
 
 pub(super) async fn bounded_rearm_candidates(
-    dbs: &cairn_core_base::db::DbState,
+    dbs: &crate::db::DbState,
 ) -> Result<Vec<BoundedRearmCandidate>, String> {
     let mut candidates = Vec::new();
     for db in dbs.all_dbs().await {
@@ -1157,7 +1148,7 @@ pub(super) const BOUNDED_REARM_CANDIDATES_SQL: &str = concat!(
 );
 
 async fn bounded_rearm_candidates_in_db(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
 ) -> Result<Vec<BoundedRearmCandidate>, String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -1223,7 +1214,7 @@ pub(super) async fn bounded_candidate_is_due(
     orch: &Orchestrator,
     candidate: &BoundedRearmCandidate,
 ) -> Result<bool, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &candidate.job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &candidate.job_id)
         .await
         .map_err(|error| error.to_string())?;
     let Some(coords) =
@@ -1238,8 +1229,8 @@ pub(super) async fn bounded_candidate_is_due(
         &coords.project_id,
     )
     .await?;
-    let store_dir = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo_root);
-    let logical_repository = if cairn_core_base::jj::is_jj_dir(&store_dir) {
+    let store_dir = crate::jj::project_store_dir(&orch.config_dir, &repo_root);
+    let logical_repository = if crate::jj::is_jj_dir(&store_dir) {
         store_dir
     } else {
         repo_root.clone()
@@ -1255,12 +1246,12 @@ pub(super) async fn bounded_candidate_is_due(
                 return Ok(false);
             }
         };
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let current_tree = {
         let logical_repository = logical_repository.clone();
         let sealed_commit = sealed_commit.clone();
         tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::logical_tree_hash(&jj, &logical_repository, &sealed_commit)
+            crate::jj::logical_tree_hash(&jj, &logical_repository, &sealed_commit)
         })
         .await
         .map_err(|error| format!("capacity re-arm tree-hash task failed: {error}"))?
@@ -1392,7 +1383,7 @@ pub(super) async fn bounded_candidate_is_due(
                 )
                 .await?
                 .is_some();
-                Ok::<_, cairn_core_base::storage::DbError>((failure, held))
+                Ok::<_, crate::storage::DbError>((failure, held))
             })
         })
         .await
@@ -1456,13 +1447,8 @@ pub(super) fn capacity_relief_is_due(
 /// Excluding it would make restart the one moment archived-but-reviewable work
 /// became permanently invisible to its watcher. This is recovery, not live
 /// coverage: archival has no evaluation edge of its own (CAIRN-3349).
-///
-/// A job parked on its own resume gate counts as well, though it reads
-/// `running`: it has stopped and waits on its gate owner
-/// ([`cairn_db::parked_on_resume_gate_sql!`]), and the review that tells the
-/// owner is lost with the restart like any other.
 async fn rearm_candidate_jobs(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
 ) -> Result<Vec<(String, String)>, String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -1511,17 +1497,8 @@ pub(super) fn rearm_candidate_jobs_sql() -> String {
                   )
                 )
               )
-              OR (
-                {parked}
-                AND EXISTS (
-                  SELECT 1 FROM {REVIEW_ARTIFACTS}
-                   WHERE a.job_id = j.id
-                     AND {REVIEWABLE_ARTIFACT_PREDICATE}
-                )
-              )
             )",
         resolved = cairn_db::resolved_issue_statuses_sql!(),
-        parked = cairn_db::parked_on_resume_gate_sql!(),
         restart_interrupted =
             crate::execution::checks_turn_end::attempt_interrupted_by_restart_sql("a"),
     )
@@ -1568,7 +1545,7 @@ pub async fn create_review_push_for_pr_open(
 /// DB-only and async: the node-idle edge runs it inside `run_db_blocking`; the
 /// PR-open webhook edge awaits it directly.
 async fn create_review_push_rows(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     producing_job_id: &str,
     issue_id: &str,
     ctx: &crate::orchestrator::attention::IssueAttentionContext,
@@ -1677,7 +1654,7 @@ async fn create_review_push_rows(
 }
 
 async fn operator_only_review_gate(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     issue_id: &str,
 ) -> Result<bool, String> {
     let issue_id = issue_id.to_string();
@@ -1713,7 +1690,7 @@ const SAME_PRINCIPAL: &str = "SELECT ?1 UNION SELECT j2.id FROM jobs j1
 /// nothing, so the review still does. A producer that changes its PR without
 /// messaging in that turn wakes its reviewers as before.
 async fn messaged_in_the_changing_turn(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     producing_job_id: &str,
     key: &str,
 ) -> Result<Vec<String>, String> {
@@ -1781,7 +1758,7 @@ async fn messaged_in_the_changing_turn(
 /// is every job of its thread. A version with no recorded writer is not the
 /// writer's own.
 async fn changes_since_last_review_are_all_own(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
     output_name: Option<&str>,
     writer: &str,
@@ -1907,25 +1884,16 @@ pub(crate) struct ReviewableRef {
 ///   [`open_pr_review_arm`]).
 /// - Arm 2 (create-pr artifact or unconfirmed output artifact): the artifact URI
 ///   and an `artifact:{version}:{updated_at}` fingerprint.
-///
-/// Arm 0 comes before both, and before a submission gate: a version the job's
-/// resume gate is parked on ([`parked_gate_ref`]). The job has stopped for its
-/// gate owner, so that version is what the owner must review. Once the gate is
-/// answered the arms below apply again.
 async fn reviewable_ref_and_fingerprint(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     project_key: &str,
     number: i32,
     issue_id: &str,
     job_id: &str,
 ) -> Result<Option<ReviewableRef>, String> {
-    if let Some(parked) = parked_gate_ref(db, project_key, number, job_id).await? {
-        return Ok(Some(parked));
-    }
     // A submission-gated job is reviewable only at a head Cairn observed
     // published, and its fingerprint names that submission, so commits,
-    // turns and PR refreshes between submissions announce nothing. A version
-    // parked at its resume gate is the one exception, taken above.
+    // turns and PR refreshes between submissions announce nothing.
     if cairn_db::storage::pr_submissions::job_is_gated(db, job_id)
         .await
         .map_err(|e| e.to_string())?
@@ -1956,7 +1924,7 @@ async fn reviewable_ref_and_fingerprint(
 /// the first one. A submission Cairn carried onto a new base announces under
 /// the submission it was carried from, so a carry is not a new review.
 async fn submitted_review_ref(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     project_key: &str,
     number: i32,
     issue_id: &str,
@@ -1995,7 +1963,7 @@ async fn submitted_review_ref(
 /// The submission a review announces for `current`: itself, or the first
 /// submission of the chain of base carries that produced it.
 pub(crate) async fn announced_submission(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     current: cairn_db::storage::pr_submissions::Submission,
 ) -> Result<cairn_db::storage::pr_submissions::Submission, String> {
     let mut announced = current;
@@ -2024,10 +1992,7 @@ pub(crate) async fn announced_submission(
 
 /// The producing builder's branch (`jobs.branch`), or `None` when unset (a
 /// plan-only node has no worktree branch, in which case arm 1 never applies).
-async fn job_branch(
-    db: &cairn_core_base::storage::LocalDb,
-    job_id: &str,
-) -> Result<Option<String>, String> {
+async fn job_branch(db: &crate::storage::LocalDb, job_id: &str) -> Result<Option<String>, String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
         let job_id = job_id.clone();
@@ -2063,7 +2028,7 @@ async fn job_branch(
 /// falls back to the diffstat (`pr:{mr}:{additions}:{deletions}`) when no head
 /// SHA has been recorded yet. `None` when no open PR exists on that branch.
 async fn open_pr_review_arm(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     project_key: &str,
     number: i32,
     issue_id: &str,
@@ -2176,35 +2141,10 @@ async fn open_pr_review_arm(
 /// is already confirmed because the PR lifecycle auto-confirms that artifact
 /// before every deployment shape has observed the PR-open edge.
 pub(crate) async fn review_artifact_ref(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     project_key: &str,
     number: i32,
     job_id: &str,
-) -> Result<Option<ReviewableRef>, String> {
-    artifact_ref(db, project_key, number, job_id, review_artifact_ref_sql()).await
-}
-
-/// Arm 0 of the reviewable predicate: the version `job_id`'s resume gate is
-/// parked on, when it is the reviewable head of its chain, under the same
-/// `artifact:{version}:{updated_at}` fingerprint arm 2 gives it. `None` when
-/// no gate is parked.
-async fn parked_gate_ref(
-    db: &cairn_core_base::storage::LocalDb,
-    project_key: &str,
-    number: i32,
-    job_id: &str,
-) -> Result<Option<ReviewableRef>, String> {
-    artifact_ref(db, project_key, number, job_id, parked_gate_ref_sql()).await
-}
-
-/// The artifact `sql` selects for `job_id` (`?1`), in
-/// [`review_artifact_ref_select`]'s columns, resolved to its node-artifact URI.
-async fn artifact_ref(
-    db: &cairn_core_base::storage::LocalDb,
-    project_key: &str,
-    number: i32,
-    job_id: &str,
-    sql: String,
 ) -> Result<Option<ReviewableRef>, String> {
     let job_id = job_id.to_string();
     #[allow(clippy::type_complexity)]
@@ -2219,9 +2159,11 @@ async fn artifact_ref(
         bool,
     )> = db
         .read(|conn| {
-            let (job_id, sql) = (job_id.clone(), sql.clone());
+            let job_id = job_id.clone();
             Box::pin(async move {
-                let mut rows = conn.query(&sql, (job_id.as_str(),)).await?;
+                let mut rows = conn
+                    .query(&review_artifact_ref_sql(), (job_id.as_str(),))
+                    .await?;
                 match rows.next().await? {
                     Some(row) => Ok::<_, DbError>(Some((
                         row.i64(0)?,
@@ -2285,7 +2227,7 @@ async fn artifact_ref(
 /// `create-pr` artifact, under the same [`REVIEWABLE_ARTIFACT_PREDICATE`] that
 /// decides what is reviewable.
 pub(crate) async fn job_has_handed_off(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
 ) -> Result<bool, String> {
     db.query_opt(handed_off_sql(), (job_id.to_string(),), |_| Ok(()))
@@ -2311,44 +2253,15 @@ pub(super) fn handed_off_sql() -> String {
 /// only the rows that pass the predicate (a job's chain heads) fetch their row.
 pub(super) fn review_artifact_ref_sql() -> String {
     format!(
-        "{select}
-          WHERE a.job_id = ?1
-            AND {REVIEWABLE_ARTIFACT_PREDICATE}
-          ORDER BY a.version DESC
-          LIMIT 1",
-        select = review_artifact_ref_select(),
-    )
-}
-
-/// [`parked_gate_ref`]'s statement; `?1` is the job id. [`review_artifact_ref_sql`]
-/// narrowed to the version a pending resume-gate wait of the job names.
-pub(super) fn parked_gate_ref_sql() -> String {
-    format!(
-        "{select}
-          WHERE a.job_id = ?1
-            AND {REVIEWABLE_ARTIFACT_PREDICATE}
-            AND EXISTS (
-              SELECT 1 FROM agent_waits w
-               WHERE w.job_id = a.job_id AND {pending_gate}
-                 AND json_extract(w.condition_json, '$.output_name') = a.output_name
-                 AND json_extract(w.condition_json, '$.version') = a.version
-            )
-          ORDER BY a.version DESC
-          LIMIT 1",
-        select = review_artifact_ref_select(),
-        pending_gate = cairn_db::pending_artifact_gate_sql!(),
-    )
-}
-
-/// The columns [`artifact_ref`] reads, over a job's artifacts and the joins
-/// that place its node.
-fn review_artifact_ref_select() -> String {
-    format!(
         "SELECT e.seq, j.uri_segment, parent.uri_segment, a.output_name, a.version, a.updated_at,
                 a.written_by_job_id, (a.artifact_type != 'create-pr' AND a.confirmed = 0)
            FROM {REVIEW_ARTIFACTS}
            JOIN jobs j ON a.job_id = j.id
            JOIN executions e ON j.execution_id = e.id
-           LEFT JOIN jobs parent ON j.parent_job_id = parent.id"
+           LEFT JOIN jobs parent ON j.parent_job_id = parent.id
+          WHERE a.job_id = ?1
+            AND {REVIEWABLE_ARTIFACT_PREDICATE}
+          ORDER BY a.version DESC
+          LIMIT 1"
     )
 }

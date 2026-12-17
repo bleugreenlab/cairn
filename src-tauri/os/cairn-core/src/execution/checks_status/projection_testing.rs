@@ -1,15 +1,15 @@
 //! Fixtures that construct and observe real check projections.
 
 use super::*;
+use crate::db::DbState;
 use crate::execution::cache::{
     record_fresh_check_observation, FreshCheckObservationWrite, SealedCheckCoordinate,
 };
 use crate::execution::checks::check_input_hashes;
+use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
 use crate::orchestrator::TurnEndSlot;
-use cairn_core_base::db::DbState;
-use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::SearchIndex;
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::SearchIndex;
 
 pub(super) const TOOLS: &str = "rustc=fixture;bun=fixture";
 
@@ -196,12 +196,12 @@ impl Fixture {
 
 pub(super) fn captured_keys(
     f: &Fixture,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     head: &str,
     base: &str,
 ) -> OwnedHeadVerdictKeys {
-    let entries = cairn_core_base::jj::tree_entries(jj, store, head).unwrap();
+    let entries = crate::jj::tree_entries(jj, store, head).unwrap();
     let blobs = TreeBlobs {
         jj,
         repository: store,
@@ -354,8 +354,8 @@ pub async fn landed_wave() -> Option<LandedWaveFixture> {
     .unwrap();
 
     f.tools = cairn_checkenv::expected_toolchain_identity_in(&repo);
-    let jj = cairn_core_base::jj::environment(&bin, &f.orch.config_dir);
-    let store = cairn_core_base::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
+    let jj = crate::jj::environment(&bin, &f.orch.config_dir);
+    let store = crate::jj::coordinate_repository(&jj, &f.orch.config_dir, &repo).unwrap();
     let judged = captured_keys(&f, &jj, &store, &head, &base);
     let plan = Arc::new(WavePlan {
         changed_paths: None,
@@ -403,7 +403,7 @@ pub async fn landed_wave() -> Option<LandedWaveFixture> {
     git(&repo, &["rebase", "-q", "main"]);
     let landed = git_stdout(&repo, &["rev-parse", "HEAD"]);
     git(&repo, &["update-ref", "refs/heads/main", &landed]);
-    cairn_core_base::jj::import_git(&jj, &store).unwrap();
+    crate::jj::import_git(&jj, &store).unwrap();
     assert_ne!(landed, head);
     assert_eq!(
         cairn_vcs::resolve_coordinate(&store, "review-branch")

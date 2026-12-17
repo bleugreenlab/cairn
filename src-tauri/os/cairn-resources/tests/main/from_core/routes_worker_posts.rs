@@ -1,3 +1,5 @@
+//! Moved from cairn-core `routes/worker_posts_tests.rs`.
+
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::PostComment;
 use cairn_core::routes::worker::fixture::*;
@@ -23,6 +25,8 @@ async fn read(orch: &Orchestrator, uri: &str) -> String {
     cairn_resources::testing::read_cairn_resource(orch, &request, uri).await
 }
 
+/// Acceptance 2. Only structural references are mentions, and a qualified
+/// thread name reaches the session the thread holds when the row is indexed.
 #[tokio::test]
 async fn bare_names_wake_no_one_and_a_qualified_thread_reaches_its_current_session() {
     let temp = tempfile::tempdir().unwrap();
@@ -48,6 +52,7 @@ async fn bare_names_wake_no_one_and_a_qualified_thread_reaches_its_current_sessi
         None,
     )
     .await;
+    // The thread rotates to a new session after the mint, before delivery.
     db.execute_batch(
         "UPDATE jobs SET status = 'complete' WHERE id = 'watcher';
          INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('watcher-b','t','p','running','thread',5,5);
@@ -77,6 +82,9 @@ async fn bare_names_wake_no_one_and_a_qualified_thread_reaches_its_current_sessi
     assert!(events_received(&db, "watcher-run").await.is_empty());
 }
 
+/// Acceptance 4. A comment addresses its post's author and whoever it names,
+/// never the Posts watchers; and a `mentions` trigger hears another thread's
+/// post citing the post, in the same vocabulary.
 #[tokio::test]
 async fn a_comment_reaches_the_author_and_its_mentions_and_triggers_hear_citations() {
     let temp = tempfile::tempdir().unwrap();
@@ -112,6 +120,8 @@ async fn a_comment_reaches_the_author_and_its_mentions_and_triggers_hear_citatio
         .to_string(),
     )
     .await;
+    // The citing thread holds the same citation trigger: its own post must
+    // not wake it (the row's actor is its author).
     standing_triggers(
         &db,
         "watcher",
@@ -174,6 +184,7 @@ async fn a_comment_reaches_the_author_and_its_mentions_and_triggers_hear_citatio
         vec![job("reader", None)]
     );
 
+    // The events view explains a mention wake as the row's own address.
     let explained = read(
         &orch,
         &format!(
@@ -195,6 +206,9 @@ async fn a_comment_reaches_the_author_and_its_mentions_and_triggers_hear_citatio
     assert!(member.contains("addressed via postAuthor"), "{member}");
 }
 
+/// Acceptance 7. The home feed reads `posts` and its own cursor, so posts
+/// written through the log path read, re-lead, and acknowledge exactly as
+/// before.
 #[tokio::test]
 async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
     let temp = tempfile::tempdir().unwrap();
@@ -211,7 +225,7 @@ async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
             .await
             .unwrap();
     let first = db.issue_feed_page(&home, Some(2)).await.unwrap();
-    let shown = |page: &cairn_core_base::storage::FeedPage| {
+    let shown = |page: &cairn_core::internal::storage::FeedPage| {
         page.posts.iter().map(|p| p.id).collect::<Vec<_>>()
     };
     assert_eq!(shown(&first), ids[..2]);
@@ -227,7 +241,7 @@ async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
         db.acknowledge_feed(&home, again.token.as_deref().unwrap())
             .await
             .unwrap(),
-        cairn_core_base::storage::FeedAck::Advanced {
+        cairn_core::internal::storage::FeedAck::Advanced {
             from: 0,
             to: ids[1]
         }
@@ -238,6 +252,7 @@ async fn the_home_feed_reads_and_acknowledges_posts_written_through_the_log() {
     );
 }
 
+/// A comment has a canonical address of its own, which reads under its post.
 #[tokio::test]
 async fn a_comment_reads_at_its_own_uri_under_its_post() {
     let temp = tempfile::tempdir().unwrap();

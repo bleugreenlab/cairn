@@ -1,3 +1,16 @@
+//! Fetching and caching the tokenizer files Cairn pins
+//! (`types::tokenizers`), verified at every step.
+//!
+//! Files are fetched from Hugging Face at the pin's exact revision, each body
+//! capped at its pinned size and hashed as it streams, then renamed into
+//! `<root>/<digest>/<path>` so a reader never sees a partial file. Whatever
+//! the cache holds is hashed again immediately before it is handed on: for a
+//! single-file pin the bytes returned are the bytes hashed, so nothing can
+//! change between verifying and parsing; for a directory pin (Kimi), the
+//! verified buffers are written into a private [`Snapshot`] holding exactly
+//! the pin's files, which is what the caller loads. Nothing here ever executes
+//! a fetched file; Kimi's `.py` files are read by toks as text.
+
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -7,12 +20,24 @@ use sha2::{Digest, Sha256};
 
 use crate::types::tokenizers::{PinnedFile, TokenizerPin};
 
+/// A pinned tokenizer, verified and ready for toks.
 #[derive(Debug)]
 pub enum PinnedSource {
+    /// A single `tokenizer.json`'s bytes, hashed as returned.
     Bytes(Vec<u8>),
+    /// A private directory holding exactly the pin's files (a tiktoken model).
     Dir(Snapshot),
 }
 
+/// A private copy of a directory pin, holding the verified bytes of exactly
+/// its files and nothing else, removed when dropped. Keep it alive until
+/// toks has finished loading from [`Snapshot::path`].
+///
+/// toks' directory loader chooses which file to parse by what the directory
+/// contains (a `tokenizer.json` wins over `tiktoken.model`), so loading from
+/// the cache directory itself would let any extra file there be parsed in
+/// place of the verified ones. The snapshot is created owner-only and written
+/// from the very buffers that were hashed.
 #[derive(Debug)]
 pub struct Snapshot {
     dir: tempfile::TempDir,
@@ -26,16 +51,21 @@ impl Snapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreError {
+    /// The download failed; worth retrying later.
     Fetch(String),
+    /// Bytes that are not the pinned bytes, downloaded or cached. Upstream
+    /// serving something else at a pinned revision is not transient.
     Mismatch {
         path: String,
         expected: String,
         actual: String,
     },
+    /// The cache directory could not be read or written.
     Io(String),
 }
 
 impl StoreError {
+    /// Whether a later attempt could succeed without a new pin.
     pub fn is_retryable(&self) -> bool {
         !matches!(self, StoreError::Mismatch { .. })
     }
@@ -68,6 +98,8 @@ pub struct TokenizerStore {
 }
 
 impl TokenizerStore {
+    /// A store caching under `root` (conventionally
+    /// `<cairn home>/models/tokenizers`) and fetching from Hugging Face.
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self::with_base_url(root, HUGGING_FACE)
     }
@@ -79,6 +111,7 @@ impl TokenizerStore {
         }
     }
 
+    /// The pin's files, fetched if absent or wrong, and verified.
     pub fn ensure(&self, pin: &TokenizerPin) -> Result<PinnedSource, StoreError> {
         let dir = self.root.join(pin.digest);
         for file in pin.files {
@@ -121,6 +154,8 @@ impl TokenizerStore {
             .send()
             .and_then(reqwest::blocking::Response::error_for_status)
             .map_err(|error| StoreError::Fetch(format!("{url}: {error}")))?;
+        // One byte past the pinned size is enough to know the body is wrong
+        // without reading an unbounded one.
         let mut bytes = Vec::with_capacity(file.size as usize);
         response
             .take(file.size + 1)
@@ -179,6 +214,7 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
 
+    /// Serves `body` for every request and counts the requests.
     fn serve(body: Vec<u8>) -> (String, Arc<AtomicUsize>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
@@ -293,6 +329,7 @@ mod tests {
 
     #[test]
     fn a_directory_pin_returns_its_verified_directory() {
+        // Every request gets the same body, so both files carry it.
         let body = b"same".to_vec();
         let pin = pin_for(&[("tiktoken.model", &body), ("tokenizer_config.json", &body)]);
         let (url, hits) = serve(body.clone());
@@ -317,6 +354,7 @@ mod tests {
             "a snapshot is removed once dropped"
         );
 
+        // A cached file altered after caching is refetched before any snapshot.
         let cached = root.path().join(pin.digest);
         fs::write(cached.join("tokenizer_config.json"), b"evil").unwrap();
         let PinnedSource::Dir(snapshot) = store.ensure(&pin).unwrap() else {
@@ -332,6 +370,9 @@ mod tests {
         );
     }
 
+    /// toks' directory loader parses a `tokenizer.json` in preference to
+    /// `tiktoken.model`, so a foreign file planted beside a verified Kimi pin
+    /// must never be in the directory toks is given.
     #[test]
     fn files_beside_a_directory_pin_never_reach_its_snapshot() {
         let body = b"same".to_vec();

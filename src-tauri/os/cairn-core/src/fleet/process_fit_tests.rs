@@ -340,7 +340,7 @@ async fn evidence_on_ub(
 /// that borrowed number, and the sentence names where it came from.
 #[tokio::test]
 async fn an_aarch64_peak_refuses_a_cold_x86_identity_on_the_small_machine() {
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-fit-borrowed.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("process-fit-borrowed.db").await);
     let id = workspace_compile("workspace-compile:6a649d48");
     let unnamed = CellExecutionMeta {
         peak_process: None,
@@ -502,7 +502,7 @@ fn a_proved_heavy_prior_refuses_only_a_killing_kernel_that_cannot_fit_it() {
 /// machine fits it.
 #[tokio::test]
 async fn the_class_prior_defers_the_small_machine() {
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-fit-prior.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("process-fit-prior.db").await);
     resource_profiles::observe_suite(
         db.clone(),
         Some("cairn/rust-tests"),
@@ -550,8 +550,7 @@ async fn the_class_prior_defers_the_small_machine() {
 /// suite's own 29.7 GiB, with the same numbers, still refuses.
 #[tokio::test]
 async fn a_class_suites_peak_defers_an_unmeasured_command() {
-    let db =
-        Arc::new(cairn_core_base::storage::migrated_test_db("process-fit-class-suite.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("process-fit-class-suite.db").await);
     let class = CellCommandClass::CargoTest;
     let bbs = linux("bbs-device:bbs", "x86_64");
     let windows = resource_profiles::ProfileContext {
@@ -623,7 +622,7 @@ async fn a_class_suites_peak_defers_an_unmeasured_command() {
 /// on its size measured here.
 #[tokio::test]
 async fn a_suite_killed_here_at_its_measured_size_is_refused_on_the_next_request() {
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-fit-killed.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("process-fit-killed.db").await);
     for at in [1, 2] {
         let mut kill = resource_profiles::oom_killed_for_test(KILLED_RUSTC, Some(UB_TOTAL), 0, at);
         if let Some(cairn_common::executor_protocol::CommandStop::OomKilled {

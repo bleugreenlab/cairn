@@ -9,6 +9,7 @@ use super::types::{
 use cairn_common::executor_protocol::{CrossingAccess, CrossingRerun};
 use cairn_common::shell_words::command_for_classification;
 use cairn_core::config::mcp_servers::McpServerConfigExt;
+use cairn_core::internal::callback::run_context::RunContext;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 #[cfg(test)]
 use cairn_core::internal::execution::cache::missed_cache_checkpoints;
@@ -18,11 +19,10 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::settlement::append_withheld_login;
 #[cfg(test)]
 use cairn_core::internal::runs::batches::settlement::profile_refused_commands;
-use cairn_core::models::Fence;
-use cairn_core_base::run_context::RunContext;
-use cairn_core_base::services::{sandbox, SpawnConfig};
+use cairn_core::internal::services::{sandbox, SpawnConfig};
 #[cfg(test)]
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
+use cairn_core::models::Fence;
 use cairn_uri::CairnResource;
 use std::io::{BufRead, BufReader};
 use std::sync::{Arc, Mutex};
@@ -345,11 +345,14 @@ pub(crate) async fn run_one(
                     .await
                     .ok()
             } else if let Some(context) = run_context {
-                cairn_core_base::run_context::project_path(&orch.db.local, &context.project_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map(std::path::PathBuf::from)
+                cairn_core::internal::callback::run_context::project_path(
+                    &orch.db.local,
+                    &context.project_id,
+                )
+                .await
+                .ok()
+                .flatten()
+                .map(std::path::PathBuf::from)
             } else {
                 None
             };
@@ -523,7 +526,7 @@ pub(crate) async fn run_one(
         // no run context to adjudicate and nothing the user can grant — changes
         // can only be published through an executor cell. This replaces the raw EPERM
         // chat would otherwise surface.
-        if !cairn_core_base::jj::is_jj_dir(std::path::Path::new(cwd)) {
+        if !cairn_core::internal::jj::is_jj_dir(std::path::Path::new(cwd)) {
             let _ = denial;
             return ItemOutcome::failed(header, READ_ONLY_CHECKOUT_DENIAL);
         }
@@ -1142,7 +1145,8 @@ async fn suspend_mcp_call(
     let Some(ctx) = run_context else {
         return ItemOutcome::failed(header, "MCP continuation requires an active run");
     };
-    let Ok((_, db)) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await
+    let Ok((_, db)) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await
     else {
         return ItemOutcome::failed(header, "MCP continuation database is unavailable");
     };
@@ -1240,7 +1244,7 @@ fn continuation_state(
 
 /// The pending durable row of the batch `request_id`, when it has one.
 async fn batch_row(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     request_id: Option<&str>,
 ) -> Option<cairn_core::internal::runs::durable_suspend::Record> {
     let request_id = request_id?;
@@ -1255,7 +1259,7 @@ async fn batch_row(
 /// Take the call over from its batch's durable row `outer`.
 async fn take_over_batch_call(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     outer: &cairn_core::internal::runs::durable_suspend::Record,
     state: cairn_core::internal::runs::mcp_continuation::McpContinuationState,
 ) -> Result<(), String> {
@@ -1278,7 +1282,7 @@ async fn suspend_fresh(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     ctx: &RunContext,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     state: cairn_core::internal::runs::mcp_continuation::McpContinuationState,
 ) -> Result<(), String> {
     use cairn_core::internal::runs::durable_suspend::{self, Condition, Record};
@@ -1572,9 +1576,8 @@ pub(crate) async fn build_agent_spawn_config(
     // `GIT_CEILING_DIRECTORIES` ceiling so a bare `git` fails loudly instead of
     // resolving up to the `~/.cairn` HOME repo. Empty (no-op) for a non-worktree
     // (live-checkout) cwd, so that path is untouched.
-    for (k, v) in cairn_core_base::git::worktree_vcs::worktree_shell_vcs_env(
-        &orch.config_dir,
-        &orch.jj_binary_path,
+    for (k, v) in cairn_core::internal::git::worktree_vcs::worktree_shell_vcs_env(
+        orch,
         std::path::Path::new(cwd),
     ) {
         spawn_config = spawn_config.env(&k, &v);
@@ -1784,7 +1787,7 @@ async fn execute_process(
     // A `KillOnDrop` guard ties process lifetime to this future, so an abandoned
     // request (client disconnect, MCP cancel, handler abort) reaps the whole
     // process group on drop. It is disarmed before every normal return below.
-    let guard = cairn_core_base::services::KillOnDrop::new(child.clone());
+    let guard = cairn_core::internal::services::KillOnDrop::new(child.clone());
     let deadline = std::time::Instant::now() + Duration::from_millis(timeout_ms as u64);
     let mut timed_out = false;
     let mut exit_code = None;
@@ -2071,7 +2074,7 @@ fn captured(buffer: &Arc<Mutex<String>>) -> String {
 /// Everything one host pipe's output has to reach.
 struct HostPipeSinks {
     content: Arc<Mutex<String>>,
-    emitter: Arc<dyn cairn_core_base::services::EventEmitter>,
+    emitter: Arc<dyn cairn_core::internal::services::EventEmitter>,
     run_id: Option<String>,
     tool_use_id: String,
 }
@@ -2215,9 +2218,9 @@ mod tests {
     /// An orchestrator whose process spawner really spawns, so a host item's
     /// output is the shell's own.
     async fn real_spawn_orchestrator() -> Orchestrator {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use cairn_core::internal::db::DbState;
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::SearchIndex;
 
         cairn_common::scratch::testing::pin_private_root();
         let root = tempfile::tempdir().unwrap().keep();
@@ -2226,7 +2229,7 @@ mod tests {
             .unwrap();
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
         let services = TestServicesBuilder::new()
-            .with_process(cairn_core_base::services::RealProcessSpawner)
+            .with_process(cairn_core::internal::services::RealProcessSpawner)
             .build();
         Orchestrator::builder(
             Arc::new(DbState::new(Arc::new(db), search)),

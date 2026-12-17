@@ -9,7 +9,7 @@ use crate::agent_process::gc::{test_hooks, SpawnRoom, WarmProcessGC};
 use crate::agent_process::memory::{StubMemoryProbe, SystemMemory};
 use crate::agent_process::process::{ProcessAdmissionClaim, RunHandle};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{migrated_test_db, TEST_PROJECT_SQL};
+use crate::storage::{migrated_test_db, TEST_PROJECT_SQL};
 use cairn_session::agent_process::gc::{
     memory_reserve, DEFAULT_SPAWN_RSS, DEFAULT_UNMEASURED_RSS, GIB, MIB,
 };
@@ -94,7 +94,7 @@ fn before_stop(
 
 fn exec(orch: &Orchestrator, sql: String) {
     let db = orch.db.local.clone();
-    cairn_core_base::storage::run_db_blocking(move || async move {
+    crate::storage::run_db_blocking(move || async move {
         db.execute_batch(&sql)
             .await
             .map_err(|error| error.to_string())
@@ -161,7 +161,7 @@ async fn observe(orch: &Orchestrator, name: &str) -> Observed {
             "SELECT status, exit_reason FROM runs WHERE id = 'r' || ?1",
             (name.to_string(),),
             |row| {
-                use cairn_core_base::storage::RowExt;
+                use crate::storage::RowExt;
                 Ok((row.text(0)?, row.opt_text(1)?))
             },
         )
@@ -173,7 +173,7 @@ async fn observe(orch: &Orchestrator, name: &str) -> Observed {
             "SELECT state FROM turns WHERE job_id = 'j' || ?1 ORDER BY sequence",
             (name.to_string(),),
             |row| {
-                use cairn_core_base::storage::RowExt;
+                use crate::storage::RowExt;
                 row.text(0)
             },
         )
@@ -525,7 +525,7 @@ struct LockWitness {
 }
 
 #[cfg(unix)]
-impl cairn_core_base::services::ChildProcess for LockWitness {
+impl crate::services::ChildProcess for LockWitness {
     fn id(&self) -> u32 {
         i32::MAX as u32
     }
@@ -573,7 +573,7 @@ async fn a_resolution_run_is_stopped_under_its_launch_lock() {
     };
     let mut handle = RunHandle::new(
         Arc::new(Mutex::new(Some(
-            Box::new(child) as Box<dyn cairn_core_base::services::ChildProcess>
+            Box::new(child) as Box<dyn crate::services::ChildProcess>
         ))),
         Arc::new(Mutex::new(None)),
         Some("sa".into()),

@@ -39,7 +39,7 @@ use cairn_db::turso::params;
 use super::bind::{self, BindPlan};
 use crate::orchestrator::landing::transaction::RequestLandingError;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// How many times a repair seals again after a landing moved the tip first.
 const MAX_REPAIR_ATTEMPTS: usize = 3;
@@ -101,7 +101,7 @@ pub async fn check(
     repo_path: &Path,
     branch: &str,
 ) {
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
     let Ok(tip) = cairn_vcs::resolve_coordinate(&store, branch).await else {
         return;
     };
@@ -131,8 +131,8 @@ pub async fn repair(
         plan,
         why,
     };
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
     let config = match crate::config::project_source_context::ProjectSourceContext::load_in(
         db,
         &orch.config_dir,
@@ -149,7 +149,7 @@ pub async fn repair(
             )
         }
     };
-    let rules_at = |jj: &cairn_core_base::jj::JjEnv, store: &Path, rev: &str| {
+    let rules_at = |jj: &crate::jj::JjEnv, store: &Path, rev: &str| {
         super::identifier_rules(&super::landing_settings_at(
             &config.source(),
             jj,
@@ -171,8 +171,8 @@ pub async fn repair(
     let mut moved = String::new();
     for _ in 0..MAX_REPAIR_ATTEMPTS {
         let attempt_id = format!("{ATTEMPT_PREFIX}{}", uuid::Uuid::new_v4());
-        let request_branch = cairn_core_base::jj::request_branch(&attempt_id);
-        let trailer = cairn_core_base::jj::request_attempt_trailer(&attempt_id);
+        let request_branch = crate::jj::request_branch(&attempt_id);
+        let trailer = crate::jj::request_attempt_trailer(&attempt_id);
         let sealed = crate::orchestrator::landing::request_branch::seal_request_edits(
             orch,
             project_id,
@@ -338,7 +338,7 @@ async fn report(
             ),
         ),
     };
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
     let merged = merged_issue(orch, db, project_id, &store, branch, tip, provisional).await;
     if let Repair::Landed { commit, plan, .. } = outcome {
         crate::orchestrator::landing::record::insert_allocations(
@@ -455,7 +455,7 @@ async fn merged_issue(
     if merged.is_empty() {
         return None;
     }
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let candidates = merged
         .iter()
         .map(|(commit, _)| format!("present({commit})"))

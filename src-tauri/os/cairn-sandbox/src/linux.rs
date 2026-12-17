@@ -1,3 +1,46 @@
+//! Linux sandbox: a landlock ruleset installed in a `pre_exec` hook.
+//!
+//! landlock is allowlist-only (no deny rules), so each boundary is expressed by
+//! *handling* an access right and granting it only beneath named paths;
+//! everything else loses that right at the kernel. Two boundaries ride in the
+//! one ruleset:
+//!
+//! - **Writes.** The write rights are granted beneath the writable set (the
+//!   worktree, temp and toolchain dirs, session grants). Reads stay
+//!   unrestricted so the toolchain (cargo/npm/git/compilers) works.
+//! - **Host sockets.** `LANDLOCK_ACCESS_FS_RESOLVE_UNIX` (ABI 9) refuses
+//!   `connect(2)` — and `sendmsg(2)` with an explicit address — to a pathname
+//!   unix socket whose server was created outside the caller's Landlock domain,
+//!   unless the right is granted beneath the socket's real location.
+//!   `LANDLOCK_SCOPE_ABSTRACT_UNIX_SOCKET` (ABI 6) does the same for abstract
+//!   sockets, with no exceptions. Together they close the session bus, the
+//!   systemd and gpg/ssh agents, X11/Wayland, and every same-uid tmux server a
+//!   batch did not start itself. A server the job started inside its own fence
+//!   stays reachable: within one spawn by domain membership, and across the
+//!   job's spawns (which are sibling domains) through the socket-resolvable
+//!   set, which is only the cell's scratch and a writable worktree.
+//!
+//! The write floor is a hard requirement (ABI 2); everything above it is best
+//! effort, so an older kernel still runs fenced work with what it can enforce
+//! and [`enforcement_description`] says exactly what that is. Below ABI 9 the
+//! socket boundary does not exist, and the containment probe measures it as
+//! `Ambient` rather than letting the write fence imply it. There, on a host
+//! that can build an unprivileged user namespace, [`user_runtime`] hides the
+//! user manager's runtime directory from every fenced spawn instead.
+//!
+//! A page-call policy ([`SandboxPolicy::for_page_call`]) narrows two more
+//! axes in the same ruleset. Its read scope is an allowlist, so the ruleset
+//! also handles the read rights and grants them only beneath the allowlist
+//! and the writable set. Its network scope is the relay port, so from ABI 4
+//! the ruleset handles TCP connect and bind and grants connect to that port
+//! alone; below ABI 4 it cannot, and the containment probe measures egress
+//! as ambient there. UDP is never confined by Landlock.
+//!
+//! Not enforced on Linux: the sensitive-read denylist of a broad-read policy
+//! (landlock would require allowlisting every readable root minus the
+//! denylist), and signal scoping (`LANDLOCK_SCOPE_SIGNAL`), which would stop a
+//! batch signalling its own job's processes from earlier batches and terminals.
+
 pub(crate) mod user_runtime;
 
 use super::{NetworkScope, ReadScope, SandboxPolicy};
@@ -10,29 +53,51 @@ use landlock::{
     RulesetCreatedAttr, Scope, ABI,
 };
 
+/// The first ABI that can confine TCP connect and bind.
 pub(crate) const NET_TCP_ABI: i32 = 4;
 
-// WHY: ABI 1 cannot grant REFER, so a cross-directory rename or link fails with EXDEV.
+/// The ABI every fenced spawn requires. ABI 1 cannot grant REFER, so it
+/// rejects cross-directory rename/link with EXDEV and breaks package managers
+/// that stage files in a temp directory before moving them into the checkout.
 const FLOOR_ABI: ABI = ABI::V2;
 
+/// The newest ABI whose rights this build asks for when the kernel offers them.
 const TARGET_ABI: ABI = ABI::V9;
 
+/// The first ABI that can refuse a pathname unix socket.
 pub(crate) const RESOLVE_UNIX_ABI: i32 = 9;
 
+/// The first ABI that can scope abstract unix sockets to the domain.
 pub(crate) const ABSTRACT_SCOPE_ABI: i32 = 6;
 
+/// Every right the ruleset handles. Handling a right is what takes it away
+/// from everything not granted it.
 fn handled_rights() -> BitFlags<AccessFs> {
     AccessFs::from_write(TARGET_ABI)
 }
 
+/// What the writable set is granted: every handled right except
+/// `ResolveUnix`.
+///
+/// This exclusion is load-bearing. The writable set contains `/tmp`, `/dev`,
+/// toolchain caches and job scratch directories, and granting the full write set beneath
+/// them would re-open `/tmp/tmux-<uid>`, `/tmp/ssh-*`, `/dev/log` and every
+/// other job's sockets -- exactly the crossings the socket boundary closes.
 fn writable_grant() -> BitFlags<AccessFs> {
     handled_rights() & !AccessFs::ResolveUnix
 }
 
+/// What the socket-resolvable set is granted: `ResolveUnix` alone.
 fn resolvable_grant() -> BitFlags<AccessFs> {
     AccessFs::ResolveUnix.into()
 }
 
+/// The running kernel's Landlock ABI, or `None` when Landlock is not
+/// implemented or not enabled.
+///
+/// Read from the kernel rather than from this crate's constants: the same
+/// ruleset is a different guarantee on a different kernel, and the socket
+/// boundary in particular exists only from ABI 9.
 pub(crate) fn kernel_abi() -> Option<i32> {
     const LANDLOCK_CREATE_RULESET_VERSION: libc::c_uint = 1;
     // SAFETY: with a null attribute pointer, zero size and the VERSION flag the
@@ -63,6 +128,9 @@ fn abi_from_kernel(version: i32) -> ABI {
     }
 }
 
+/// The rights and scopes a ruleset built here actually enforces on a kernel at
+/// `version`: the handled rights the kernel knows, and the abstract-socket
+/// scope from ABI 6.
 fn effective_on(version: Option<i32>) -> (BitFlags<AccessFs>, bool) {
     let abi = abi_from_kernel(version.unwrap_or(0));
     (
@@ -71,6 +139,15 @@ fn effective_on(version: Option<i32>) -> (BitFlags<AccessFs>, bool) {
     )
 }
 
+/// The landlock ruleset this build installs on this kernel, as text that moves
+/// whenever the enforcement does.
+///
+/// The kernel's ABI is part of it because the same paths under a different
+/// ABI are a different guarantee: ABI 2 grants REFER where ABI 1 does not, and
+/// only ABI 9 refuses a pathname socket. A measurement taken on one kernel is
+/// therefore not a measurement of the other. The ABI is read from the running
+/// kernel, and the rights are derived from it rather than observed; the probe
+/// is what observes them.
 pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
     let version = kernel_abi();
     let (rights, abstract_scoped) = effective_on(version);
@@ -118,6 +195,8 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
         is_available(),
         writable.join(","),
         resolvable.join(","),
+        // Landlock cannot withhold one path under a home it leaves readable,
+        // so a withheld login loses only its environment here.
         policy
             .withheld_logins
             .iter()
@@ -128,6 +207,10 @@ pub(crate) fn enforcement_description(policy: &SandboxPolicy) -> String {
     )
 }
 
+/// Probe whether the running kernel supports the write floor (ABI ≥ 2).
+///
+/// Creates (but does not enforce) a ruleset; the `landlock_create_ruleset`
+/// syscall fails on kernels without landlock or with it disabled.
 pub fn is_available() -> bool {
     Ruleset::default()
         .set_compatibility(CompatLevel::HardRequirement)
@@ -136,6 +219,8 @@ pub fn is_available() -> bool {
         .is_ok()
 }
 
+/// Why this kernel cannot apply the write floor, read once per process: a
+/// kernel's Landlock support is fixed at boot. See [`crate::fence_unavailable`].
 pub(crate) fn fence_unavailable() -> Option<String> {
     static REASON: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     REASON
@@ -143,15 +228,37 @@ pub(crate) fn fence_unavailable() -> Option<String> {
         .clone()
 }
 
+/// Install a `pre_exec` hook that confines the child's writes to the policy's
+/// writable set and its unix-socket connections to its own domain plus the
+/// socket-resolvable set. Fail-closed: if the write floor cannot be applied,
+/// the spawn fails rather than running unconfined.
+///
+/// What can be known before the fork is refused here, with its reason: a
+/// kernel without the write floor, and a policy Landlock cannot express. A
+/// failure inside the hook reaches the parent only as an errno, so the hook
+/// is the backstop for what only the child can discover.
+///
+/// For a read-only-checkout policy the live checkout is absent from
+/// [`SandboxPolicy::writable_paths`] and from
+/// [`SandboxPolicy::socket_resolvable_paths`], so both boundaries exclude it
+/// without a Linux-specific branch.
+///
+/// Below ABI 9, on a host whose [`user_runtime::host`] measured the mask as
+/// buildable, the hook first hides the user runtime directory; a spawn whose
+/// mask fails is refused like one whose write floor fails.
 pub fn install_pre_exec(cmd: &mut std::process::Command, policy: &SandboxPolicy) -> io::Result<()> {
     install_pre_exec_given(cmd, policy, fence_unavailable())
 }
 
+/// [`install_pre_exec`] on a host whose ability to fence is `unavailable`.
 fn install_pre_exec_given(
     cmd: &mut std::process::Command,
     policy: &SandboxPolicy,
     unavailable: Option<String>,
 ) -> io::Result<()> {
+    // Keep clients such as libsystemd-linked tmux from discovering the host
+    // user manager. On its own this is not isolation: an explicit address
+    // still reaches a socket the runtime mask or Landlock does not cover.
     cmd.env_remove("DBUS_SESSION_BUS_ADDRESS");
     cmd.env_remove("XDG_RUNTIME_DIR");
     if let Some(reason) = unavailable {
@@ -162,6 +269,9 @@ fn install_pre_exec_given(
         _ => None,
     };
     let (writable, resolvable) = rule_paths(policy);
+    // Landlock allow-lists, so it cannot withhold a subtree inside a readable
+    // tree, and a preview's reads are its boundary. Refuse the spawn rather
+    // than run branch code with the operator's home readable.
     if matches!(policy.reach.reads, ReadScope::Withholding { .. })
         || matches!(policy.reach.network, NetworkScope::Loopback { .. })
     {
@@ -196,8 +306,12 @@ fn install_pre_exec_given(
     Ok(())
 }
 
+/// The two rule sets a policy installs, never merged: the writable set (which
+/// gets every handled right but `ResolveUnix`) and the socket-resolvable set
+/// (which gets `ResolveUnix` alone).
 fn rule_paths(policy: &SandboxPolicy) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let mut writable = policy.writable_paths();
+    // /dev is I/O plumbing (tty, null, fd) and must stay writable.
     writable.push(PathBuf::from("/dev"));
     (writable, policy.socket_resolvable_paths())
 }
@@ -208,6 +322,18 @@ fn restrict(
     readable: Option<&[PathBuf]>,
     relay: Option<u16>,
 ) -> io::Result<()> {
+    // An ordinary fence makes only the write floor (ABI 2) a hard requirement
+    // and takes everything above it (TRUNCATE, IOCTL_DEV, RESOLVE_UNIX, the
+    // abstract-socket scope, TCP) best effort, so an older kernel drops what
+    // it cannot enforce rather than refusing to run fenced work.
+    //
+    // A page-call policy (a read allow-list) makes the whole target ABI a hard
+    // requirement instead. Its reads, its pathname-socket confinement
+    // (`RESOLVE_UNIX`, ABI 9) and its TCP confinement (ABI 4) are the boundary,
+    // not best-effort hardening: a kernel that cannot enforce one of them must
+    // refuse the spawn, because the containment probe measures the edge as
+    // refused and placement would otherwise admit a machine where a page
+    // batch reaches `/run/user/<uid>/bus`, a tmux server, or the ssh agent.
     let handled = match readable {
         None => handled_rights(),
         Some(_) => AccessFs::from_all(TARGET_ABI),
@@ -243,6 +369,10 @@ fn restrict(
             .map_err(to_io)?
     };
 
+    // A missing path yields no fd and is skipped: nothing can be written or
+    // bound there anyway. On a kernel without RESOLVE_UNIX the resolvable
+    // rules carry no right it knows, and best effort drops them.
+    // With reads handled, the writable set must also keep its reads.
     let write_grant = match readable {
         None => writable_grant(),
         Some(_) => handled & !AccessFs::ResolveUnix,
@@ -270,7 +400,10 @@ fn restrict(
     Ok(())
 }
 
-// WHY: pre_exec returns only an errno, and std maps an error without one to EINVAL.
+/// A ruleset failure as the hook's error. Only an errno crosses back to the
+/// parent (std substitutes EINVAL for an error without one), so the
+/// syscall's own errno is kept where the failure carries it: ENOSYS or
+/// EOPNOTSUPP says what happened, EINVAL says nothing.
 fn to_io<E: std::error::Error + 'static>(e: E) -> io::Error {
     let mut cause: Option<&(dyn std::error::Error + 'static)> = Some(&e);
     while let Some(error) = cause {
@@ -312,6 +445,9 @@ mod tests {
         }
     }
 
+    /// On a kernel with no Landlock the fenced spawn is refused before the
+    /// fork, with words naming Landlock, rather than failing in the hook and
+    /// reaching the caller as `Invalid argument (os error 22)`.
     #[test]
     fn a_kernel_without_landlock_refuses_the_spawn_naming_landlock() {
         let policy = SandboxPolicy::for_run(Path::new("/work/wt"), &[], Vec::new());
@@ -343,6 +479,10 @@ mod tests {
         );
     }
 
+    /// Live, through the same `install_pre_exec` a batch gets: the granted
+    /// directory takes a `mkdir` and its sibling under the root refuses one.
+    /// Not skipped without Landlock: the fence fails closed there, and so does
+    /// this.
     #[test]
     fn a_granted_tmpdir_is_writable_live_and_its_sibling_is_refused() {
         let wt = tempfile::tempdir().unwrap();
@@ -384,6 +524,9 @@ mod tests {
         );
     }
 
+    /// Live, through the same `install_pre_exec` a batch gets and the default
+    /// policy a batch is built from: the spawn's own `$TMPDIR` takes a write
+    /// and no host temp root does, this process's own temp directory included.
     #[test]
     fn a_default_policy_writes_its_tmpdir_and_no_host_temp_live() {
         let wt = tempfile::tempdir().unwrap();
@@ -420,6 +563,11 @@ mod tests {
         }
     }
 
+    /// Live, through the same `install_pre_exec` a batch gets: an approved
+    /// crossing reruns under the denied attempt's policy plus the one path, so
+    /// the refused write to A lands and a write to B beside it is still
+    /// refused. Linux recovers no denied path on its own, so the path here is
+    /// the test's; what is under test is that the grant is exactly one rule.
     #[test]
     fn an_approved_write_crossing_opens_that_path_and_nothing_beside_it_live() {
         let wt = tempfile::tempdir().unwrap();

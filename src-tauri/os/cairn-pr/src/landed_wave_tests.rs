@@ -1,5 +1,14 @@
 use cairn_core::internal::execution::checks_status::projection_testing::landed_wave;
 
+/// The order cairn/6681 resolved in. A review wave is submitted at the
+/// judged head; one lane passes and one is still running; the target
+/// advances; the merge lands and moves the node's branch onto the commit it
+/// landed, which the target already contains; only then does the resolution
+/// record its lanes and, through the issue's cascade, cancel the wave.
+///
+/// Read from the branch, that record measured an empty change against the
+/// landed tree: every lane without a verdict at that tree, the passed one
+/// included, read "not applicable". It is read at the judged head instead.
 #[tokio::test]
 async fn a_resolution_records_its_lanes_at_the_judged_head_after_the_landing_moved_the_branch() {
     let Some(fixture) = landed_wave().await else {

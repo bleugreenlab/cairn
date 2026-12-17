@@ -1,9 +1,25 @@
+//! What the filing receipt adds to a filing's reply, measured at the write
+//! boundary: issue appends through [`dispatch_resource_change`] inside the
+//! filing batch scope the write handler opens, one filing per batch and five
+//! per batch. For each filing it times the whole append and reads the
+//! receipt's own end-to-end time from `issue_filing_lookups.elapsed_ms` (the
+//! receipt runs after the issue exists, so the rest is the reply without it).
+//!
+//! ```text
+//! CAIRN_FILING_BENCH_CASES=bench/search-ranking/filing-cases.json \
+//!   cargo test -p cairn-resources --lib filing_receipt_bench -- --ignored --nocapture
+//! ```
+//!
+//! The corpus is the cases' titles and descriptions filed as issues of one
+//! project, `CAIRN_FILING_BENCH_COPIES` times over (default 10); the filings
+//! are the duplicate cases' titles, so most receipts search, match and show.
+
 use super::issue_mutation_tests::{change_item, seed_running_node, seeded_orch};
 use super::*;
+use cairn_core::internal::services::RealClock;
+use cairn_core::internal::storage::RowExt;
 use cairn_core::issues::crud as issue_crud;
 use cairn_core::models::CreateIssue;
-use cairn_core_base::services::RealClock;
-use cairn_core_base::storage::RowExt;
 use std::time::{Duration, Instant};
 
 fn percentiles(name: &str, mut ms: Vec<f64>) {
@@ -62,8 +78,7 @@ async fn filing_receipt_bench() {
         .await
         .unwrap()
         .unwrap();
-    let author =
-        cairn_core_base::issues::authorship::installation_machine_authorship("bench", 1).unwrap();
+    let author = issue_crud::installation_machine_authorship("bench", 1).unwrap();
     for copy in 0..copies {
         for case in &cases {
             issue_crud::create(
@@ -84,6 +99,7 @@ async fn filing_receipt_bench() {
     }
     let index = orch.db.search_index();
     let indexed = index.rebuild(&orch.db.local).await.unwrap();
+    // The index's reader sees a commit a moment after it lands.
     let probe = cases
         .iter()
         .find_map(|case| case["title"].as_str())
@@ -109,6 +125,7 @@ async fn filing_receipt_bench() {
     }
     println!("indexed {indexed} documents; a corpus title finds {visible}");
     assert!(visible > 0, "the corpus is not searchable");
+    // Filings are a later second than the corpus, as live ones are.
     tokio::time::sleep(Duration::from_millis(1100)).await;
     let titles: Vec<String> = cases
         .iter()
@@ -132,6 +149,7 @@ async fn filing_receipt_bench() {
                 .unwrap();
         }
     };
+    // Warm the index and the database as a running app's are.
     cairn_core::execution::placement::filing::scope(file("warm-up filing".into())).await;
 
     let (mut total, mut receipt, mut without, mut shown) = (vec![], vec![], vec![], 0);

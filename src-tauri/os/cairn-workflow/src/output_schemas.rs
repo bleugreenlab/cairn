@@ -1,5 +1,11 @@
+//! Output schema resolution and management.
+//!
+//! Preset schemas are loaded from a configurable directory.
+//! Custom schemas are passed directly as JSON.
+
 use std::path::Path;
 
+/// Branch-bound verdict contract for a recipe's terminal artifact.
 pub const REVIEW_VERDICT_PRESET: &str = "review-verdict";
 
 fn embedded_preset_schema(schema_name: &str) -> Option<&'static str> {
@@ -16,13 +22,17 @@ fn embedded_preset_schema(schema_name: &str) -> Option<&'static str> {
             "../../../resources/schemas/implementation.json"
         )),
         "return" => Some(include_str!("../../../resources/schemas/return.json")),
+        // Embedded but deliberately NOT a preset: see `page_is_a_shape_not_an_output_contract`.
         "page" => Some(include_str!("../../../resources/schemas/page.json")),
         _ => None,
     }
 }
 
-// WHY: the frontend imports `preset-schema-names.json` (`schemaTree.ts`), and
-// the test below holds that file equal to this list.
+/// Preset schema names offered for standalone output contracts.
+///
+/// `preset-schema-names.json` at the crate root publishes this list to the
+/// frontend, which offers it as the run dialog's preset choices; a test below
+/// holds the two equal.
 pub const PRESET_SCHEMAS: &[&str] = &[
     "document",
     "plan",
@@ -33,10 +43,16 @@ pub const PRESET_SCHEMAS: &[&str] = &[
     "return",
 ];
 
+/// Check if a schema name is a preset
 pub fn is_preset_schema(name: &str) -> bool {
     PRESET_SCHEMAS.contains(&name)
 }
 
+/// Load a preset schema from a schema directory.
+///
+/// `schema_dir` is host-specific:
+/// - Tauri: `resource_dir/resources/schemas`
+/// - cairn-server: a configured path or embedded
 fn load_preset_schema(schema_dir: &Path, schema_name: &str) -> Result<serde_json::Value, String> {
     let schema_path = schema_dir.join(format!("{}.json", schema_name));
 
@@ -54,6 +70,10 @@ fn load_preset_schema(schema_dir: &Path, schema_name: &str) -> Result<serde_json
         .map_err(|e| format!("Failed to parse schema JSON from {:?}: {}", schema_path, e))
 }
 
+/// Parse a preset straight from the embedded registry, bypassing the host's
+/// schema directory. Callers that need a preset's shape as a value (rather than
+/// to validate against it) read it here so there is one definition of each
+/// preset's fields in the codebase.
 pub fn load_embedded_preset_schema(schema_name: &str) -> Result<serde_json::Value, String> {
     let content = embedded_preset_schema(schema_name)
         .ok_or_else(|| format!("Embedded preset schema '{}' is not available", schema_name))?;
@@ -61,11 +81,17 @@ pub fn load_embedded_preset_schema(schema_name: &str) -> Result<serde_json::Valu
         .map_err(|e| format!("Failed to parse embedded schema '{}': {}", schema_name, e))
 }
 
+/// Resolve an output schema to its JSON Schema value.
+/// - For preset names (e.g., "plan"), loads from the schema directory
+/// - For custom schemas (already a JSON object), returns as-is
 pub fn resolve_output_schema(
     schema_dir: Option<&Path>,
     output_schema: &crate::models::OutputSchema,
 ) -> Result<serde_json::Value, String> {
     match output_schema {
+        // A verdict is meaningful only as a recipe's terminal output. It is not
+        // a standalone run or delegation choice, and its schema cannot be
+        // replaced by a host's schema-directory override.
         crate::models::OutputSchema::Preset(name) if name == REVIEW_VERDICT_PRESET => {
             load_embedded_preset_schema(name)
         }
@@ -91,6 +117,12 @@ pub fn resolve_output_schema(
 mod tests {
     use super::*;
 
+    /// A page is written only through the page store (`cairn-core` `pages`),
+    /// which layers the rules a JSON Schema cannot state on top of this shape,
+    /// and the generic artifact path refuses the `page` type. Offered as an
+    /// output contract, it would be one no node could ever satisfy, so it is
+    /// embedded for the store's validation and kept off the preset list the run
+    /// dialog offers.
     #[test]
     fn page_is_a_shape_not_an_output_contract() {
         load_embedded_preset_schema("page").expect("the page shape is embedded");
@@ -103,6 +135,8 @@ mod tests {
 
     #[test]
     fn every_listed_preset_resolves_from_the_embedded_registry() {
+        // A standalone choice with no embedded schema could resolve on one
+        // host but fail on another at write time.
         for name in PRESET_SCHEMAS {
             let schema = resolve_output_schema(
                 None,
@@ -119,6 +153,9 @@ mod tests {
 
     #[test]
     fn the_published_preset_names_are_exactly_the_list() {
+        // The frontend imports this file rather than reading Rust source, so a
+        // crate move, a visibility change, or a reformat cannot desynchronise the
+        // two sides; only the list itself can, and this is where that is caught.
         let published: Vec<String> =
             serde_json::from_str(include_str!("../preset-schema-names.json"))
                 .expect("preset-schema-names.json is a JSON array of strings");

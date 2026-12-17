@@ -1,3 +1,11 @@
+//! Which subscription plans were held, and when: `subscription_periods`.
+//!
+//! The credential lifecycle reports what each subscription account holds now
+//! ([`reconcile_periods`]); this keeps one open period per held account,
+//! closing it when the account goes or its plan changes. Effective cost reads
+//! the periods back ([`plan_periods`]) and prices each month with the shipped
+//! price table ([`month_subscriptions`]).
+
 use std::collections::{HashMap, HashSet};
 
 use cairn_db::storage::{DbResult, LocalDb, RowExt};
@@ -5,16 +13,21 @@ use cairn_db::turso::params;
 use cairn_models_types::subscription::{plan_price, SubscriptionProvider};
 use serde::{Deserialize, Serialize};
 
+/// What one subscription account holds now, as the credential store says.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldSubscription {
     pub account_id: String,
     pub account_label: String,
+    /// The backend the subscription serves.
     pub provider: String,
+    /// The priced plan in effect; `None` when the plan has no price.
     pub plan_key: Option<String>,
     pub plan_label: String,
+    /// When the account was added, where its first period starts.
     pub created_at: i64,
 }
 
+/// One stretch of one account on one plan.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlanPeriod {
     pub account_id: String,
@@ -43,6 +56,13 @@ impl OpenPeriod {
     }
 }
 
+/// Bring the periods in line with what is held at `now`: close the open
+/// period of every account no longer held, close and reopen the period of
+/// every account whose plan changed, and open one for every held account
+/// without one. An account with no period at all starts at its `created_at`,
+/// which is how existing accounts are backfilled; one that had periods before
+/// starts at `now`. A renamed account's open period takes the new name.
+/// Answers whether anything changed.
 pub async fn reconcile_periods(
     db: &LocalDb,
     held: &[HeldSubscription],
@@ -143,6 +163,9 @@ pub async fn reconcile_periods(
     .await
 }
 
+/// Every period, oldest first. Periods that start in the same second (a plan
+/// chosen the moment its account was added) order closed before open, so the
+/// plan an account went on to hold reads last.
 pub async fn plan_periods(db: &LocalDb) -> DbResult<Vec<PlanPeriod>> {
     db.query_all(
         "SELECT account_id, account_label, provider, plan_key, plan_label, started_at, ended_at \
@@ -164,6 +187,7 @@ pub async fn plan_periods(db: &LocalDb) -> DbResult<Vec<PlanPeriod>> {
     .await
 }
 
+/// How many accounts held one priced plan in a month.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanCount {
@@ -171,27 +195,40 @@ pub struct PlanCount {
     pub count: u32,
 }
 
+/// An account whose plan in a month has no price, so it is left out of
+/// what the month paid.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnpricedAccount {
     pub account_id: String,
+    /// The account's name.
     pub label: String,
+    /// What its plan is called (`Go`, `Enterprise`).
     pub plan: String,
 }
 
+/// What one backend's subscriptions cost in one month.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct MonthSubscriptions {
+    /// The summed monthly list price of the priced plans held; `None` when
+    /// no account held a priced plan that month.
     pub(crate) paid: Option<f64>,
     pub(crate) plans: Vec<PlanCount>,
     pub(crate) unpriced: Vec<UnpricedAccount>,
 }
 
 impl MonthSubscriptions {
+    /// Whether any subscription account served the backend that month.
     pub(crate) fn any(&self) -> bool {
         self.paid.is_some() || !self.unpriced.is_empty()
     }
 }
 
+/// `backend`'s subscriptions in the month `[month_start, month_end)`.
+///
+/// Subscriptions bill by the month, so any overlap counts the whole month.
+/// An account counts once, at the plan it last held that month: a plan
+/// toggled from Pro 200 to Pro 500 is a correction, not a second purchase.
 pub(crate) fn month_subscriptions(
     periods: &[PlanPeriod],
     backend: &str,

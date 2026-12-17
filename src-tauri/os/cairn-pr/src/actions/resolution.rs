@@ -1,4 +1,8 @@
+//! PR-node resolution: the merge / close lifecycle (`resolve_pr_node`), the
+//! `merge_requests` status transitions, and downstream execution advancement.
+
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::issues::status::SettlementReport;
 #[cfg(test)]
 use cairn_core::merge_requests::lane_snapshot::{
@@ -13,7 +17,6 @@ use cairn_core::merge_requests::lane_snapshot::{
 pub(super) use cairn_core::merge_requests::resolution::GitHubProse;
 pub use cairn_core::merge_requests::resolution::{resolution_actor_label, PrResolutionAttribution};
 use cairn_core::transitions::Resolution;
-use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 use cairn_core::merge_requests::context::{
@@ -30,14 +33,22 @@ pub struct StoredPrResolutionAttribution {
     pub lane_snapshot: LaneSnapshot,
 }
 
+/// Where the rest of a resolution's provenance is read.
 #[derive(Debug, Clone, Default)]
 pub struct ProvenanceLinks {
+    /// The producing node's `/checks`, which holds each lane's full detail.
     pub checks: Option<String>,
+    /// The producing execution, which holds its snapshot.
     pub execution: Option<String>,
 }
 
+/// Lanes the provenance table lists before deferring to the checks link, so
+/// the block stays a summary however many checks a project configures.
 const PROVENANCE_LANE_ROWS: usize = 64;
 
+/// Names a summary line lists before counting the rest. The lane table and
+/// the linked resources carry every name; the cap keeps each line short
+/// enough that a grep of the artifact returns readable lines.
 const PROVENANCE_LINE_NAMES: usize = 5;
 
 fn bounded_list(items: &[String]) -> String {
@@ -56,8 +67,10 @@ fn bounded_list(items: &[String]) -> String {
     listed
 }
 
+/// Bytes of one failing test name a summary line shows.
 const PROVENANCE_NAME_BYTES: usize = 160;
 
+/// `text` cut to at most `bytes` on a character boundary, marked when cut.
 fn excerpt(text: &str, bytes: usize) -> String {
     let end = text
         .char_indices()
@@ -77,6 +90,9 @@ fn table_cell(text: &str) -> String {
     text.replace('|', "\\|").replace('\n', " ")
 }
 
+/// The resolution line and its provenance block, as a PR artifact renders it:
+/// who resolved it, on which surface, when, and a table of the check lanes as
+/// they stood, with links to the detail.
 pub fn render_resolution_provenance(
     attribution: &StoredPrResolutionAttribution,
     links: &ProvenanceLinks,
@@ -178,6 +194,7 @@ pub fn render_resolution_provenance(
             ));
         }
     } else {
+        // Rows journaled before each lane's missing verdict was classified.
         let waiting = lanes
             .iter()
             .filter(|lane| !lane.has_verdict())
@@ -234,6 +251,8 @@ pub fn render_resolution_provenance(
                     None => lane.observation.as_ref(),
                 }))
             );
+            // Rows give way before the failures and links do: whatever is
+            // left out is counted, and every row shown is whole.
             if out.len() + row.len() + OMITTED_LANES_LINE_BYTES + tail.len() >= PROVENANCE_BYTES {
                 break;
             }
@@ -252,12 +271,19 @@ pub fn render_resolution_provenance(
     out
 }
 
+/// The byte budget the lane table's rows fill after the block's header and
+/// tail are reserved: rows give way first, so the failing tests and links
+/// still show however many lanes a project configures. The header and tail
+/// are bounded by their own name caps, not by this budget.
 const PROVENANCE_BYTES: usize = 8_192;
 
+/// Room the lane table keeps for its `N more lanes are not listed.` line.
 const OMITTED_LANES_LINE_BYTES: usize = 48;
 
+/// What follows the lane table: the failing tests, the links, and the close.
 fn provenance_tail(lanes: &[LaneAtResolution], links: &ProvenanceLinks) -> String {
     let mut out = String::new();
+    // One budget across lanes bounds the failure detail of a very red merge.
     let shown = lanes
         .iter()
         .flat_map(|lane| {
@@ -300,12 +326,13 @@ fn provenance_tail(lanes: &[LaneAtResolution], links: &ProvenanceLinks) -> Strin
     out
 }
 
+/// The links a rendered provenance block offers for what it summarizes.
 pub async fn provenance_links(
     db: &LocalDb,
     owner_id: &str,
     snapshot: &LaneSnapshot,
 ) -> ProvenanceLinks {
-    let checks = cairn_core_base::jobs::queries::home_uri_for_job(db, owner_id)
+    let checks = cairn_core::jobs::queries::home_uri_for_job(db, owner_id)
         .await
         .ok()
         .flatten()
@@ -370,18 +397,24 @@ async fn review_wave_in_flight(
     }
 }
 
+/// Name `attempt` on every review lane still waiting on it: the resolution's
+/// cascade cancels the wave, so the lane will never have a verdict at this
+/// head, and saying only that it had none yet would hide why.
 fn record_cancelled_wave(
     snapshot: &mut LaneSnapshot,
     attempt: &str,
     planned_lanes: Option<&std::collections::HashSet<String>>,
 ) {
     for lane in &mut snapshot.systematic_checks {
-        let without_verdict_here = !lane.has_verdict() || lane.no_verdict.is_some();
+        // A lane showing an older wave's reading still had no verdict here.
+        let waiting = !lane.has_verdict() || lane.no_verdict.is_some();
         if lane.when.as_deref() == Some("review")
-            && without_verdict_here
+            && waiting
             && planned_lanes.is_none_or(|names| names.contains(&lane.name))
         {
             lane.cancelled_by = Some(attempt.to_string());
+            // The older wave's citation stays; only a lane with nothing to
+            // cite says the resolution cancelled it.
             if !lane.has_verdict() {
                 lane.observation = Some(LaneObservation::Absent {
                     reason: CANCELLED_BY_RESOLUTION.to_string(),
@@ -396,7 +429,9 @@ pub async fn latest_resolution_attribution(
     mr_id: &str,
 ) -> Option<StoredPrResolutionAttribution> {
     let mr_id = mr_id.to_string();
-    // WHY: a same-second Cairn merge outranks a refresh's observation of it.
+    // A Cairn merge can land on GitHub and be observed by a refresh before its
+    // own resolution journals, inside the same second. The principal that acted
+    // outranks the observation of its act.
     let mut attribution = db.query_opt("SELECT action, actor_kind, actor_identity, surface, created_at, lane_snapshot FROM pr_resolution_attributions WHERE merge_request_id = ?1 ORDER BY created_at DESC, CASE WHEN actor_kind = 'unjournaled' THEN 1 ELSE 0 END LIMIT 1", (mr_id,), |row| Ok(StoredPrResolutionAttribution { action: row.text(0)?, actor_kind: row.text(1)?, actor_identity: row.opt_text(2)?, surface: row.text(3)?, created_at: row.i64(4)?, lane_snapshot: LaneSnapshot::parse(&row.text(5)?) })).await.ok().flatten()?;
     hydrate_lane_failures(
         db,
@@ -408,6 +443,14 @@ pub async fn latest_resolution_attribution(
     Some(attribution)
 }
 
+/// Move a `merge_requests` row to its terminal status, returning whether this
+/// call moved it.
+///
+/// The conditional update is the claim on the resolution. A refresh that saw
+/// GitHub's merge and Cairn's own merge path can both reach one row, as can two
+/// readers that shared one refresh. The claim controls once-only effects;
+/// matching terminal retries still run the idempotent settlement cascade. A closed row may still become merged, because GitHub can
+/// merge a pull request that was closed and reopened. Nothing moves a merged row.
 #[cfg(test)]
 async fn claim_merge_request_resolution(
     db: &LocalDb,
@@ -431,6 +474,8 @@ async fn claim_merge_request_resolution_in_generation(
     now: i64,
     expected_generation: Option<i64>,
 ) -> Result<bool, String> {
+    // The resolution's own time is when it happened; `updated_at` is when the
+    // row learned of it.
     let resolved_at = landed.resolved_at.unwrap_or(now);
     let mr_id = mr_id.to_string();
     let issue_id = issue_id.map(str::to_string);
@@ -503,6 +548,16 @@ async fn claim_merge_request_resolution_in_generation(
     Ok(moved > 0)
 }
 
+/// Whether an observed resolution of `mr_id` speaks for its issue: the issue is
+/// still in the generation pinned by the terminal claim, and no other pull
+/// request of the issue is open or newer. Legacy unpinned claims speak only for
+/// generation zero; they cannot acquire authority over explicitly reopened work.
+///
+/// A person who closed the issue keeps that decision, and a pull request that a
+/// newer one superseded does not close the issue the newer one serves. An
+/// issue that already reads merged or closed is resolved again only while its
+/// `resolution_cleanups` entry says the resolution still owes something; a
+/// settled one has nothing for a repeat to do.
 async fn observation_resolves_issue(
     db: &LocalDb,
     issue_id: &str,
@@ -546,11 +601,18 @@ async fn observation_resolves_issue(
         }))
 }
 
+/// Whether the recorded terminal pull request `owner_id` produced still owes
+/// its resolution anything: its issue not yet resolved (a crash between the
+/// merge request's row and the issue cascade), its issue's
+/// `resolution_cleanups` entry still owed, or its `pr` action run not yet
+/// complete. A read of a pull request whose resolution owes nothing has no
+/// reason to retry it, and a retry each read re-ran the issue cascade, whose
+/// notifications prompted the next read (cairn/9022).
 pub(super) async fn recorded_resolution_owed(
     orch: &Orchestrator,
     owner_id: &str,
 ) -> Result<bool, String> {
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
+    let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
         .await
         .map_err(|error| error.to_string())?;
     let owed = db
@@ -578,10 +640,18 @@ pub(super) async fn recorded_resolution_owed(
         )
         .await
         .map_err(|error| db_error("Failed to read what a recorded resolution owes", error))?;
+    // No merge request to read: let the retry say why.
     Ok(owed.is_none_or(|owed| owed != 0))
 }
 
-// WHY: the PR already merged or closed, so this resolution cannot be refused.
+/// Resolve the PR's issue through the one terminal cascade.
+///
+/// The PR has already been merged or closed for real by the time this runs — on
+/// GitHub, or as a fold landed in the shared store — so the resolution cannot be
+/// refused back out; [`StopFailure::Escalates`] says so. Everything else is the
+/// same cascade the status-patch path runs: the issue's live work is stopped
+/// through the canonical node stop before the rows move, so no session is closed
+/// over a running turn and no batch outlives the issue that owns it.
 async fn resolve_issue_for_pr(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -622,12 +692,41 @@ async fn resolve_issue_for_pr(
     .map_err(|refusal| refusal.to_string())
 }
 
+/// Who brought a pull request to its terminal state.
 enum Resolver {
+    /// A Cairn action that performed the merge or close. `None` is a boundary
+    /// that did not say whom it acted for, which is journaled loudly.
     Performed(Option<PrResolutionAttribution>),
+    /// A terminal local row, not a new action or a GitHub observation.
     Recorded,
+    /// A refresh that saw GitHub report a merge or close Cairn did not perform,
+    /// with the title and body GitHub showed when it did.
     Observed(Option<GitHubProse>),
 }
 
+/// What a merge put where: the commit it wrote to the target, the commit the
+/// source branch is expected to hold once the landing is recorded, and the
+/// source head the landing consumed.
+///
+/// `source` is an exact identity the landing route accepted, never derived by
+/// comparison: the folded or published commit when the landing moved the
+/// source bookmark onto it, otherwise the source head the route merged. Branch
+/// cleanup deletes a merged branch only while it still holds this commit, so a
+/// commit its owner made after the landing is never deleted. `None` when the
+/// route cannot name it; cleanup then falls back to a real ancestry proof.
+/// It is recorded as `merged_source_commit`.
+///
+/// `consumed_source` is the source head the landing validated and merged (a
+/// publication's `source_before`, GitHub's merged head): the coordinate the
+/// pull request's lanes judged, so it is what the resolution's provenance
+/// names and what `head_sha` keeps. It differs from `source` whenever the
+/// landing re-points the source bookmark onto a squash, whose change against
+/// the target is empty and whose tree no lane judged. `None` when the route
+/// cannot name it; provenance then reads the pull request's recorded head.
+///
+/// `resolved_at` is when the merge or close actually happened, when that is
+/// known and is not now: GitHub's `merged_at`/`closed_at` for a resolution
+/// Cairn only observed. `None` stamps the claim with the time it runs.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct Landed<'a> {
     pub commit: Option<&'a str>,
@@ -636,6 +735,11 @@ pub struct Landed<'a> {
     pub resolved_at: Option<i64>,
 }
 
+/// Resolve a `pr` node by its owner id (`merge_requests.job_id`): the producing
+/// `pr` action_run (CAIRN-1220) or a legacy `create_pr` producing job.
+///
+/// `merged_commit` is the commit a merge wrote to the target branch, when the
+/// caller knows it.
 pub async fn resolve_pr_node(
     orch: &Orchestrator,
     owner_id: &str,
@@ -648,6 +752,8 @@ pub async fn resolve_pr_node(
         .map(|_| ())
 }
 
+/// [`resolve_pr_node`], answering with its issue's settlement: what a caller
+/// that hands the issue's teardown off reads the resolved generation from.
 pub(crate) async fn resolve_pr_node_reporting(
     orch: &Orchestrator,
     owner_id: &str,
@@ -670,6 +776,8 @@ pub(crate) async fn resolve_pr_node_reporting(
     .map(|(_, report)| report)
 }
 
+/// [`resolve_pr_node`] for a merge whose route knows exactly what it landed,
+/// including the source commit branch cleanup may later rely on.
 #[cfg(test)]
 pub(crate) async fn resolve_pr_node_landed(
     orch: &Orchestrator,
@@ -680,6 +788,8 @@ pub(crate) async fn resolve_pr_node_landed(
     resolve_pr_node_landed_judged(orch, owner_id, attribution, landed, None).await
 }
 
+/// [`resolve_pr_node_landed`] with the head the merger decided on, as
+/// `merge_pr_for_job` passes it from the landing's preparation.
 #[cfg(test)]
 pub(crate) async fn resolve_pr_node_landed_judged(
     orch: &Orchestrator,
@@ -689,7 +799,7 @@ pub(crate) async fn resolve_pr_node_landed_judged(
     judged_source: Option<String>,
 ) -> Result<SettlementReport, String> {
     let result = async {
-        let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
+        let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
             .await
             .map_err(|error| error.to_string())?;
         let context = resolve_merge_mr_context_for_job(&db, owner_id).await?;
@@ -711,6 +821,22 @@ pub(crate) async fn resolve_pr_node_landed_judged(
     }
 }
 
+/// Resolve a pull request that GitHub reports merged or closed by someone other
+/// than Cairn: the operator in GitHub's web UI, an integration agent using the
+/// GitHub CLI, a teammate.
+///
+/// It is the resolution a Cairn merge or close runs. The row moves, the `pr`
+/// node's terminal cascade runs, and the observation is journaled once as the
+/// resolution's provenance. It differs in one respect: a Cairn action resolves
+/// the issue because it acted on the issue's behalf, while an observation only
+/// knows the pull request moved, so it resolves the issue only when
+/// [`observation_resolves_issue`] says the pull request speaks for it.
+///
+/// Returns whether this call resolved the row; `false` means it already was.
+///
+/// Only a pull-request read observes, so this never waits on the issue's
+/// resolution hold: while another resolution of the issue holds it, that one
+/// settles the issue and this returns `false`. The next read observes again.
 pub(super) async fn resolve_observed_pr_node(
     orch: &Orchestrator,
     owner_id: &str,
@@ -730,6 +856,8 @@ pub(super) async fn resolve_observed_pr_node(
     .map(|(claimed, _)| claimed)
 }
 
+/// Recover one immutable publication, never whichever newer PR the owner may
+/// now produce, and never claim a terminal edge for a reopened issue lifetime.
 pub(super) async fn resolve_recovered_landing(
     orch: &Orchestrator,
     owner_id: &str,
@@ -738,7 +866,7 @@ pub(super) async fn resolve_recovered_landing(
     attribution: PrResolutionAttribution,
     landed: Landed<'_>,
 ) -> Result<SettlementReport, String> {
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
+    let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
         .await
         .map_err(|error| error.to_string())?;
     let context = resolve_merge_mr_context_for_job(&db, owner_id).await?;
@@ -763,13 +891,18 @@ pub(super) async fn resolve_recovered_landing(
     .await
 }
 
+/// How a resolution takes its issue's resolution hold.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum HoldWait {
+    /// Wait for it: this resolution is the one that must settle the issue.
     Wait,
-    // WHY: a repeating read must not wait out another resolution's cleanup of the same issue.
+    /// Take it only if it is free. A read that merely repeats a resolution
+    /// must not wait out another resolution's settlement of the same issue,
+    /// which can take as long as that issue's cleanup does.
     IfFree,
 }
 
+/// Retry a recorded local resolution without claiming a new terminal edge.
 pub(super) async fn resolve_recorded_pr_node(
     orch: &Orchestrator,
     owner_id: &str,
@@ -802,10 +935,13 @@ async fn resolve_pr_node_as(
     .await
 }
 
+/// The identity accepted before a landing can yield to publication or approval.
 #[derive(Clone)]
 pub(super) struct LandingResolutionContext {
     context: MergeMrContext,
     generation: Option<i64>,
+    /// The source head the merger decided on, when the landing carried it to
+    /// another before consuming it: what the lane snapshot judges.
     judged_source: Option<String>,
 }
 
@@ -839,6 +975,13 @@ pub(super) async fn capture_landing_resolution(
     })
 }
 
+/// Resolve a landing Cairn performed, pinned to the identity it accepted.
+///
+/// `reservation` is the landing's reservation of its source and target, if it
+/// still holds one. It is released as soon as the merge request is claimed,
+/// before the issue's cleanup runs: from then the merged record refuses a
+/// child landing into the source and any surviving writer, and nothing else
+/// needs the target held.
 pub(super) async fn resolve_pinned_landing(
     orch: &Orchestrator,
     owner_id: &str,
@@ -888,9 +1031,14 @@ async fn resolve_pr_node_in_context(
         PrNodeResolution::Merge => Resolution::Merged,
         PrNodeResolution::Close => Resolution::Closed,
     };
-    // WHY: the private database holds no team job's PR rows, so this routes to the
-    // database of the producing job.
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, owner_id)
+    // Route to the database that owns this PR's producing job (team replica or
+    // private DB). Every row this resolution reads or writes — the merge_requests
+    // status transition, the issue resolution, the pr action_run completion, and
+    // the producing-execution advance — lives in that database. This runs AFTER
+    // the merge/close already hit GitHub or the local jj fold, so reading the
+    // private DB for a team job would error with “No merge request found” and
+    // strand the team replica's PR (and its blocked action run) unresolved.
+    let db = cairn_core::execution::routing::routing_db_for_id(&orch.db, owner_id)
         .await
         .map_err(|e| e.to_string())?;
     let expected_generation = pin.as_ref().and_then(|pin| pin.generation);
@@ -954,24 +1102,13 @@ async fn resolve_pr_node_in_context(
             return Ok((false, SettlementReport::new(issue_resolution)));
         }
     }
-    if let (PrNodeResolution::Close, Some(issue_id)) =
-        (resolution, merge_context.issue_id.as_deref())
-    {
-        use cairn_core::internal::orchestrator::merge_queue::ingress;
-        ingress::withdraw_issue_logged(
-            orch,
-            &merge_context.project_id,
-            issue_id,
-            ingress::EntryMatch::Branch(&merge_context.source_branch),
-            cairn_db::storage::merge_queue::WithdrawReason::PullRequestClosed,
-        )
-        .await;
-    }
     let now = chrono::Utc::now().timestamp();
     if let Some(reservation) = reservation.as_deref() {
         reservation.step("claiming its merge request");
     }
-    // WHY: read before the claim, because the cascade it licenses cancels the review wave.
+    // Both read before the claim and the cascade it licenses, which cancels
+    // the node's review wave: the record is of the lanes as the resolution
+    // found them.
     let (wave_in_flight, mut lane_snapshot) =
         settlement_step(owner_id, "lane snapshot", || async {
             let wave_in_flight = review_wave_in_flight(orch, &db, owner_id).await;
@@ -1011,7 +1148,11 @@ async fn resolve_pr_node_in_context(
         )
         .await?
     };
-    // WHY: released before issue cleanup, so a later landing into the target does not wait.
+    // The merge request now reads merged (or, if the claim lost, the durable
+    // publication intent still denies writers until recovery records it), so
+    // the landing's reservation has nothing left to protect. Releasing it here
+    // rather than after the issue's cleanup is what lets the next landing into
+    // the same target proceed while this issue settles.
     if let Some(reservation) = reservation.take() {
         drop(reservation);
         log::info!(
@@ -1034,6 +1175,7 @@ async fn resolve_pr_node_in_context(
         .await
         .map_err(|e| db_error("Failed to read PR resolution", e))?;
     if stored_status.as_deref() != Some(expected_status) {
+        // A late close must not fire the close port of an already merged PR.
         report.lanes = Some(lane_snapshot);
         return Ok((false, report));
     }
@@ -1076,6 +1218,8 @@ async fn resolve_pr_node_in_context(
     if let (Some(_), Some(wave)) = (issue_to_resolve, wave_in_flight.as_ref()) {
         record_cancelled_wave(&mut lane_snapshot, &wave.attempt, wave.lanes.as_ref());
     }
+    // The resolution has already happened; a record it cannot write in full
+    // says why rather than failing it.
     let lane_snapshot_json = serde_json::to_string(&lane_snapshot).unwrap_or_else(|error| {
         log::error!("PR owner {owner_id}: the lane snapshot could not be serialized: {error}");
         serde_json::json!({
@@ -1104,6 +1248,8 @@ async fn resolve_pr_node_in_context(
                 surface: "unjournaled-path",
             }
         })),
+        // Only the call that resolved the row journals the observation, so a
+        // resolution observed by many readers is recorded once.
         Resolver::Observed(_) => {
             let recorded = db.query_opt_text(
                 "SELECT id FROM pr_resolution_attributions WHERE merge_request_id = ?1 AND action = ?2 LIMIT 1",
@@ -1128,7 +1274,11 @@ async fn resolve_pr_node_in_context(
     }
 
     if !claimed && matches!(resolution, PrNodeResolution::Merge) {
-        // WHY: `head_sha` is filled only with the first landing record, so a retry never rewrites it.
+        // A resolution that claimed without naming the landing (an observed
+        // merge, a proven-but-unrecorded one) leaves both coordinates to the
+        // landing's own record. The consumed head fills `head_sha` only
+        // alongside the first landing record, so a later retry never rewrites
+        // a head an earlier exact record already named.
         db.execute(
             "UPDATE merge_requests
              SET merged_commit = COALESCE(merged_commit, ?1),
@@ -1147,6 +1297,8 @@ async fn resolve_pr_node_in_context(
         .map_err(|e| db_error("Failed to record the merged commit", e))?;
     }
 
+    // Only the call that won the claim restores the record, so it is restored
+    // once however many readers saw the resolution.
     if claimed {
         restore_sealed_pr_record(
             orch,
@@ -1158,6 +1310,10 @@ async fn resolve_pr_node_in_context(
         .await;
     }
 
+    // Resolving the PR resolves its issue, and resolving an issue runs the
+    // terminal cascade: the issue's live work is stopped, its queued work is
+    // cancelled, its sessions close, and any in-flight turn-end review suite is
+    // quit (CAIRN-2648, CAIRN-3253).
     if let Some(issue_id) = issue_to_resolve {
         report = match settlement_step(owner_id, "issue cascade", || {
             resolve_issue_for_pr(
@@ -1166,6 +1322,7 @@ async fn resolve_pr_node_in_context(
                 issue_id,
                 issue_resolution,
                 expected_generation,
+                // The merge or close itself, GitHub's time when it reported one.
                 landed.resolved_at.unwrap_or(now) * 1000,
                 issue_guard.as_ref().expect("issue resolution hold"),
             )
@@ -1186,6 +1343,11 @@ async fn resolve_pr_node_in_context(
             PrNodeResolution::Close => "close",
         };
         cairn_workflow::ports::fire_pr_node_port_for_owner(&db, owner_id, port).await?;
+        // A first-class `pr` action_run was `Blocked` while the PR was open;
+        // resolution completes it so the execution can finish. The durable MR owner
+        // is the producing job, so the action_run is found by parent_job_id. Legacy
+        // `create_pr` PRs have no action_run to flip; a single-job recompute covers
+        // that path. See CAIRN-1220.
         match complete_pr_action_run_if_owner(&db, owner_id, now).await? {
             Some(execution_id) => {
                 cairn_core::execution::advancement::recompute_execution_jobs(orch, &execution_id)?
@@ -1207,9 +1369,18 @@ async fn resolve_pr_node_in_context(
             )
             .await
             {
-                // WHY: the claim commits before this enqueue; startup premise catch-up repairs the gap.
+                // The claim precedes this independent runner-local obligation;
+                // startup catch-up repairs the gap between these writes.
                 log::warn!("merge premise enqueue: {error}");
             }
+            // The base-advance follow-up (importing origin's default, base checks,
+            // service and code-map notices, re-pointing children of the merged
+            // branch) touches no sibling branch and has no bearing on whether THIS
+            // PR is merged. It is best-effort and idempotent, so spawn it off the
+            // synchronous merge path: the resolution — and the "merging" button —
+            // returns immediately, and the reconcile lands in the background.
+            // Recorded as the merge attempt's own `merge_downstream` record, so any
+            // branch work or wake it causes is attributed to this merge.
             let orch = orch.clone();
             let owner_id = owner_id.to_string();
             cairn_common::task::spawn(super::merge_metrics::downstream(async move {
@@ -1248,10 +1419,15 @@ async fn resolve_pr_node_in_context(
     Ok((claimed, report))
 }
 
+/// The chain a create-pr version written after its pull request resolved is
+/// kept in once the resolved record is restored over it. Its own name keeps it
+/// out of the pull-request artifact's identity, so nothing ever syncs it to
+/// GitHub, and labels it wherever the node's artifacts are listed.
 pub const POST_MERGE_DRAFT_CHAIN: &str = "create-pr-post-merge-draft";
 
 const CREATE_PR_CHAIN: &str = "create-pr";
 
+/// One stored version of a create-pr chain.
 struct ChainVersion {
     version: i32,
     data: serde_json::Value,
@@ -1268,13 +1444,15 @@ impl ChainVersion {
     }
 }
 
-// WHY: GitHub stores a body with CRLF ends and trailing spaces trimmed, so both
-// sides are compared normalized.
+/// GitHub stores a body it was sent with CRLF line ends and trailing space
+/// trimmed, so equal prose compares equal only after the same normalization.
 fn same_prose(a: &str, b: &str) -> bool {
     let normalize = |text: &str| text.replace("\r\n", "\n").trim().to_string();
     normalize(a) == normalize(b)
 }
 
+/// The lines a resolved pull request's live section adds: the record is
+/// sealed, and where a draft written after the resolution is kept, if one was.
 pub(super) async fn render_sealed_record(
     db: &LocalDb,
     mr_id: &str,
@@ -1357,6 +1535,20 @@ async fn load_create_pr_chain(db: &LocalDb, job_id: &str) -> Result<Vec<ChainVer
         .collect())
 }
 
+/// Put a resolved pull request's create-pr record back to what resolved.
+///
+/// A create-pr version written after the pull request's real resolution time
+/// was written over a sealed record: the resolution had not been seen yet. The
+/// version at or before that time is appended as the chain's newest (history
+/// stays append-only), and the newest post-resolution version is kept in
+/// [`POST_MERGE_DRAFT_CHAIN`] rather than lost. When the record has no version
+/// from before the resolution, GitHub's own prose is the record, unless it is
+/// one of the post-resolution versions.
+///
+/// GitHub is edited back only when its text is one of those post-resolution
+/// versions, which only Cairn's own sync puts there; prose someone else wrote
+/// on GitHub is theirs. A failure is logged, never raised: the resolution has
+/// already happened.
 async fn restore_sealed_pr_record(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1457,8 +1649,9 @@ async fn try_restore_sealed_pr_record(
     Ok(())
 }
 
-// WHY: the snapshot caches merged and closed rows without expiry, so this
-// invalidation is the only way readers see the move.
+/// Merged/closed is the settled terminal state the PR snapshot caches without
+/// an expiry, so every write that moves a resolved row advances the generation
+/// and tells the row's readers.
 fn announce_pr_resolution(orch: &Orchestrator, merge_context: &MergeMrContext) {
     orch.invalidate_pr_refresh(&merge_context.mr.job_id, "pull-request-resolved");
     let _ = orch.services.emitter.emit(
@@ -1484,6 +1677,10 @@ fn announce_pr_resolution(orch: &Orchestrator, merge_context: &MergeMrContext) {
     }
 }
 
+/// If `owner_id` is a producing job with a blocked `pr` action_run child, mark
+/// that action_run `complete` and return its execution_id. Also accepts an
+/// action_run id for unrepaired historical rows. Returns `None` for legacy
+/// `create_pr` jobs with no first-class PR action.
 async fn complete_pr_action_run_if_owner(
     db: &LocalDb,
     owner_id: &str,
@@ -1528,14 +1725,28 @@ async fn complete_pr_action_run_if_owner(
     .map_err(|e| db_error("Failed to complete PR action_run", e))
 }
 
-// WHY: callers swallow its error, because a webhook must not return one GitHub
-// would retry; the outbox row recovers a lost send.
+/// After a `merge_requests` row transitions to merged or closed, enqueue an
+/// `AdvanceDag` for the execution that produced the PR so any downstream node
+/// gated on PR-merged-ness wakes. No-op when the row has no linked job or the
+/// job has no `execution_id` (manually-attached or non-recipe PRs).
+///
+/// Idempotency: callers may invoke this more than once for the same `mr_id`
+/// without harm. Each call enqueues a fresh outbox entry and sends a follow-on
+/// `AdvanceDag`; `reduce_dag` is idempotent, so a duplicate advancement is
+/// cheap and strictly safer than dropping one.
+///
+/// Errors are swallowed at the call sites — webhook handlers must not return
+/// errors that GitHub will retry, and the durable outbox row is the recovery
+/// mechanism if the in-memory send is lost.
 pub async fn advance_producing_execution_after_pr_resolution(
     orch: &Orchestrator,
     mr_id: &str,
 ) -> Result<(), String> {
     let mr_id_owned = mr_id.to_string();
-    let db = match cairn_core_base::routing::routing_db_for_id(&orch.db, mr_id).await {
+    // Route to the owning database (team replica or private DB); the PR's
+    // producing job/action_run and execution live there. Best-effort: a routing
+    // failure logs and no-ops, matching the swallow-errors contract below.
+    let db = match cairn_core::execution::routing::routing_db_for_id(&orch.db, mr_id).await {
         Ok(db) => db,
         Err(e) => {
             log::warn!(
@@ -1548,6 +1759,9 @@ pub async fn advance_producing_execution_after_pr_resolution(
     };
     let execution_id = match db
         .query_opt_text(
+            // The PR's owner (`merge_requests.job_id`) is either a producing
+            // job (legacy `create_pr`) or a producing `pr` action_run
+            // (CAIRN-1220); resolve the execution from whichever it is.
             "SELECT COALESCE(j.execution_id, ar.execution_id)
              FROM merge_requests mr
              LEFT JOIN jobs j ON mr.job_id = j.id
@@ -1594,10 +1808,13 @@ mod tests {
     use super::*;
     use crate::actions::test_support::{migrated_db, test_orchestrator};
     use cairn_core::execution::resolution_cleanups::testing as cleanup_testing;
+    use cairn_core::internal::services::testing::MockGitClient;
     use cairn_core::merge_requests::lane_snapshot::{MainOwn, NoVerdict};
     use cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
-    use cairn_core_base::services::testing::MockGitClient;
 
+    /// Another job on the PR node fixture's issue. `recipe_node_id` stays NULL so
+    /// it is extra work on the issue rather than a second claimant of a snapshot
+    /// node.
     async fn seed_issue_job(db: &LocalDb, job_id: &str, node_name: &str, status: &str) {
         let job_id = job_id.to_string();
         let node_name = node_name.to_string();
@@ -1611,6 +1828,8 @@ mod tests {
         .unwrap();
     }
 
+    /// Give an existing job the session, run, and running turn a live agent holds
+    /// — the shape the canonical stop acts on.
     async fn attach_live_session(db: &LocalDb, job_id: &str) {
         let job_id = job_id.to_string();
         db.write(|conn| {
@@ -1669,7 +1888,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let caller_uri = cairn_core_base::jobs::queries::home_uri_for_job(&db, "merge-caller")
+        let caller_uri = cairn_core::jobs::queries::home_uri_for_job(&db, "merge-caller")
             .await
             .unwrap()
             .expect("the caller fixture has a canonical address");
@@ -1678,6 +1897,7 @@ mod tests {
             "run-merge-caller".to_string(),
             RunHandle::test_handle(Some("session-merge-caller"), Some("merge-caller")),
         );
+        // The authenticated caller is not the PR's owner ("builder-job").
         let report = cairn_core::merge_requests::resolution::preserve_merge_response(
             &orch,
             Some("run-merge-caller"),
@@ -1718,6 +1938,8 @@ mod tests {
             "{report}"
         );
 
+        // A concurrent settlement, without the invoking task's local identity,
+        // must not interrupt a response still travelling to its provider.
         lifecycle::stop_job_for_resolution(&orch, "merge-caller", Resolution::Merged).unwrap();
         assert_eq!(
             orch.process_state.has_process("run-merge-caller"),
@@ -1738,6 +1960,7 @@ mod tests {
             Some("live")
         );
 
+        // This is the same acknowledged tool-result boundary used by providers.
         assert!(lifecycle::finish_resolution_response(
             &orch,
             "run-merge-caller"
@@ -1762,6 +1985,9 @@ mod tests {
         ));
     }
 
+    /// The `issue_resolution_settled` detail recorded for `issue_id`, waiting
+    /// at most `within`: from the runner-event sink's buffer while it has no
+    /// journal, else from the journal's rows once flushed.
     async fn settled_event(
         orch: &Orchestrator,
         issue_id: &str,
@@ -1807,6 +2033,12 @@ mod tests {
         db.query_opt_text(sql, params![id]).await.unwrap()
     }
 
+    /// A landing releases its reservation of the target once its merge request
+    /// is claimed, not once its issue's cleanup finishes. With the cleanup
+    /// blocked (the cascade queues on the project store lock another writer
+    /// holds), a second landing into the same target reserves it; the merged
+    /// record still refuses a child landing into the source and any surviving
+    /// writer; and a pull-request read does not wait for the blocked cascade.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_landing_releases_its_target_at_the_claim_while_issue_cleanup_still_runs() {
         use cairn_core::runs::branch::{publication_authority_in, PublicationAuthority};
@@ -1815,8 +2047,10 @@ mod tests {
         let db = migrated_db().await;
         seed_pr_node_merge_request_for_artifact_job(&db).await;
         let orch = test_orchestrator(db, MockGitClient::new());
-        let store =
-            cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new("/repo"));
+        let store = cairn_core::internal::jj::project_store_dir(
+            &orch.config_dir,
+            std::path::Path::new("/repo"),
+        );
         let cleanup_blocker = orch
             .hold_jj_store_lock_on_another_task(
                 &store,
@@ -1893,6 +2127,7 @@ mod tests {
             Some("merged"),
             "the issue is not resolved yet"
         );
+        // The predicate a child landing into the source refuses on.
         assert!(
             scalar(
                 &orch.db.local,
@@ -2062,6 +2297,9 @@ mod tests {
         }
     }
 
+    /// The close door announces exactly as the merge door does. Neither the
+    /// UI close nor the recipe `close_issue` action calls anything after the
+    /// cascade, so the announcement has to come from the cascade itself.
     #[tokio::test(flavor = "current_thread")]
     async fn operator_ui_close_notifies_parent() {
         use cairn_core::internal::orchestrator::attention_push::{list_pending, Wake};
@@ -2088,7 +2326,10 @@ mod tests {
         assert_eq!(pushes[0].wake, Wake::Wake);
     }
 
-    // WHY: the repeat restamps the resolution instant the push fingerprint is keyed to.
+    /// Resolving an issue that is already terminal crosses no edge, so it is
+    /// not a second announcement — even though it restamps the resolution
+    /// instant the push fingerprint is keyed to, which is exactly what would
+    /// let a delivered notice fire again.
     #[tokio::test(flavor = "current_thread")]
     async fn resolving_an_already_resolved_issue_announces_nothing_new() {
         use cairn_core::internal::orchestrator::attention_push::list_pending;
@@ -2143,6 +2384,10 @@ mod tests {
         );
     }
 
+    /// The PR merge is the door CAIRN-3241 came through: the PR merged, the issue
+    /// row flipped, and the builder went on running test suites against a merged
+    /// issue — because this path resolved the issue directly instead of running
+    /// the cascade the confirmed-close path already had. It runs the same one now.
     #[tokio::test(flavor = "current_thread")]
     async fn merging_a_pr_stops_the_issues_live_work() {
         let db = migrated_db().await;
@@ -2192,6 +2437,8 @@ mod tests {
             Some("merged".to_string())
         );
 
+        // The running builder went through terminal resolution: its turn is
+        // cancelled with the typed merge cause and its run is not left executing.
         assert_eq!(
             scalar(
                 db,
@@ -2220,6 +2467,8 @@ mod tests {
             Some("issue_merged".to_string())
         );
 
+        // Work that never started is cancelled rather than left queued against a
+        // merged issue.
         assert_eq!(
             scalar(
                 db,
@@ -2236,6 +2485,7 @@ mod tests {
             "terminal resolution archives the stopped builder rather than leaving it running"
         );
 
+        // And the session closes over stopped work, not running work.
         assert_eq!(
             scalar(
                 db,
@@ -2252,10 +2502,19 @@ mod tests {
         );
     }
 
+    /// The half-dead state must be unrepresentable: a session that refuses to
+    /// continue while its own runs keep going.
+    ///
+    /// The cascade's enumeration reads the `jobs` table, so a job that is not
+    /// itself live work slips past it — here one already marked `complete` while
+    /// still holding an open session and a running turn, which is also what a
+    /// turn started between the enumeration and the close looks like. The
+    /// postcondition is what closes that gap.
     #[tokio::test(flavor = "current_thread")]
     async fn a_closed_session_is_never_left_with_a_turn_in_flight() {
         let db = migrated_db().await;
         seed_pr_node_merge_request_for_artifact_job(&db).await;
+        // `builder-job` is `complete`, so it is not enumerated as live work.
         attach_live_session(&db, "builder-job").await;
         let orch = test_orchestrator(db, MockGitClient::new());
         let db = &orch.db.local;
@@ -2292,6 +2551,10 @@ mod tests {
         assert_eq!(live_run_count(db).await, 0);
     }
 
+    /// The PR door reaches the projection settlement: once the merge lands, no
+    /// job on the issue rests running, pending, idle, or blocked — including
+    /// the builder the postcondition stopped, which before settlement re-derived
+    /// Pending against the merged issue.
     #[tokio::test(flavor = "current_thread")]
     async fn a_terminal_pr_retries_its_unfinished_cascade() {
         let db = migrated_db().await;
@@ -2389,6 +2652,8 @@ mod tests {
         );
     }
 
+    /// Pause at the publication boundary: the accepted request is fixed before
+    /// the owner can replace it or the issue can acquire a successor lifetime.
     #[tokio::test(flavor = "current_thread")]
     async fn performed_landing_keeps_successors_created_during_publication() {
         for replacement in [false, true] {
@@ -2420,6 +2685,8 @@ mod tests {
                 .unwrap()
             });
             if replacement {
+                // The old row remains durable but no longer belongs to the
+                // owner whose next PR must not inherit this landing.
                 seed_issue_job(&orch.db.local, "prior-owner", "prior-owner", "complete").await;
                 orch.db
                     .local
@@ -2434,6 +2701,8 @@ mod tests {
                      VALUES('replacement-mr','builder-job','proj-pr-node','issue-pr-node','Successor','next','main','open',2,2)", (),
                 ).await.unwrap();
             } else {
+                // Close/reopen is atomic at the generation increment; no
+                // elapsed-time ordering or second-resolution timestamp needed.
                 orch.db
                     .local
                     .execute(
@@ -2647,7 +2916,7 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     async fn a_new_pr_after_reopen_keeps_interrupted_cascade_recovery() {
         struct FixedClock(i64);
-        impl cairn_core_base::services::Clock for FixedClock {
+        impl cairn_core::internal::services::Clock for FixedClock {
             fn now(&self) -> i64 {
                 self.0
             }
@@ -2688,6 +2957,7 @@ mod tests {
                     "INSERT INTO merge_requests(id,job_id,project_id,issue_id,title,source_branch,target_branch,status,opened_at,updated_at)
                      VALUES('new-mr','new-owner','proj-pr-node','issue-pr-node','New','new-branch','main','open',2,2)", (),
                 ).await.unwrap();
+                // Claim only: model a crash before any issue settlement.
                 assert!(claim_merge_request_resolution(
                     &orch.db.local,
                     "new-mr",
@@ -2805,6 +3075,9 @@ mod tests {
         assert_ne!(report.resources[0].uri, "builder-job");
     }
 
+    /// A landed merge cannot be refused just because its retained provider
+    /// handle cannot be inspected. Repairing the handle must let a matching
+    /// terminal retry finish the cascade, without another resolution edge.
     #[tokio::test(flavor = "current_thread")]
     async fn landed_merge_reports_unconfirmed_process_and_retry_settles_it() {
         use cairn_core::internal::agent_process::process::RunHandle;
@@ -2818,6 +3091,9 @@ mod tests {
             let orch = test_orchestrator(db, MockGitClient::new());
             let handle = RunHandle::test_handle(Some("session-live-builder"), Some("live-builder"));
             let child = handle.child.clone();
+            // Poison only the child lock, not the registry. This injects a
+            // process-inspection failure without signalling an OS process or
+            // waiting for the graceful-stop timeout.
             let poison = child.clone();
             assert!(std::thread::spawn(move || {
                 let _guard = poison.lock().unwrap();
@@ -2870,6 +3146,7 @@ mod tests {
                 .as_deref(),
                 Some("merged"),
             );
+            // The resolution was asked for by the merge, at its landed time.
             let settled = settled_event(&orch, "issue-pr-node", std::time::Duration::ZERO)
                 .await
                 .expect("the settlement records its event");
@@ -2895,6 +3172,8 @@ mod tests {
                 Some("cancelled"),
             );
 
+            // The provider has now exited (the fixture has no child). Clearing
+            // the inspection fault makes that fact observable to reconciliation.
             child.clear_poison();
             let (claimed, report) = resolve_pr_node_as(
                 &orch,
@@ -2976,6 +3255,10 @@ mod tests {
             .count()
     }
 
+    /// A restart that cuts a merge's settlement short right after its row
+    /// leaves the announcement owed. The reconcile pass makes it, so the
+    /// parent coordinator hears of the merge exactly once, and a second pass
+    /// announces nothing more.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_restart_cut_tail_announces_its_resolution_exactly_once() {
         use cairn_core::internal::orchestrator::attention_push::list_pending;
@@ -3006,6 +3289,8 @@ mod tests {
                 .await
                 .unwrap()
         };
+        // The first recovery cannot record its push: the tail stays owed, and
+        // nothing that waits on it (the teardown) runs.
         orch.db
             .local
             .execute_script(
@@ -3049,6 +3334,9 @@ mod tests {
         assert_eq!(pending().await, 1, "and only once");
     }
 
+    /// A merged pull request whose resolution owes nothing gives a read no
+    /// reason to retry it, and a retry that runs anyway settles nothing: the
+    /// issue cascade a read once re-ran each time (cairn/9022) stays quiet.
     #[tokio::test(flavor = "current_thread")]
     async fn reading_a_settled_merged_pr_does_nothing() {
         let db = migrated_db().await;
@@ -3155,6 +3443,10 @@ mod tests {
         .unwrap_or(0)
     }
 
+    /// A merge made on GitHub by someone other than Cairn resolves exactly as a
+    /// Cairn merge does: the row, its merge commit, the issue, and the `pr`
+    /// node's blocked action run. The observation is journaled once, and seeing
+    /// it again changes nothing.
     #[tokio::test(flavor = "current_thread")]
     async fn premise_jobs_follow_claimed_merge_paths_only() {
         for path in ["local", "observed", "recovery", "close"] {
@@ -3339,6 +3631,8 @@ mod tests {
         assert_eq!(row("CAST(merged_at AS TEXT)").await, merged_at);
     }
 
+    /// GitHub closing a pull request says nothing about an issue somebody has
+    /// already resolved, so an observed close never rewrites a merged issue.
     #[tokio::test(flavor = "current_thread")]
     async fn an_observed_close_leaves_an_already_resolved_issue_alone() {
         let db = migrated_db().await;
@@ -3399,6 +3693,8 @@ mod tests {
         );
     }
 
+    /// A pull request a newer one superseded does not close the issue the newer
+    /// one serves.
     #[tokio::test(flavor = "current_thread")]
     async fn an_observed_close_of_a_superseded_pull_request_keeps_the_issue_open() {
         let db = migrated_db().await;
@@ -3447,6 +3743,9 @@ mod tests {
         );
     }
 
+    /// Cairn's own GitHub merge can be observed by a refresh before it resolves
+    /// the row itself. The observation then owns the cascade, and Cairn's late
+    /// resolution records only what it knows better: who acted, and the commit.
     #[tokio::test(flavor = "current_thread")]
     async fn a_cairn_merge_overtaken_by_its_observation_records_its_actor_and_commit() {
         let db = migrated_db().await;
@@ -3509,6 +3808,9 @@ mod tests {
         );
     }
 
+    /// A resolution names the execution it resolved and records what its jobs
+    /// were doing, but copies none of the execution's snapshot: the recipe
+    /// graph, prompts and skills stay on the execution.
     #[tokio::test(flavor = "current_thread")]
     async fn a_resolution_names_its_execution_and_copies_no_snapshot() {
         let db = migrated_db().await;
@@ -3619,6 +3921,10 @@ mod tests {
         }
     }
 
+    /// A lane pending on the merged head stays unverified when the retained
+    /// wave read it at an older head: that wave's pass is not a verdict here,
+    /// and its red is not a red here. The older reading is kept, at its own
+    /// head, for provenance.
     #[test]
     fn an_older_waves_reading_never_answers_for_the_merged_head() {
         use cairn_core::execution::checks_status::{test_status, NodeCheckState};
@@ -3634,6 +3940,8 @@ mod tests {
             test_status("rust-tests", "advisory", "review", NodeCheckState::Pending),
             test_status("lint", "advisory", "review", NodeCheckState::Pending),
         ];
+        // `lint` was not a branch lane at the older head: the merged head's
+        // cadence is what counts.
         let earlier = [
             test_status("rust-tests", "advisory", "review", NodeCheckState::Passed),
             test_status("lint", "advisory", "main", NodeCheckState::Failed),
@@ -3690,6 +3998,8 @@ mod tests {
         );
     }
 
+    /// Only branch lanes that applied, lack a verdict and are not main's own
+    /// are unverified, and the stored record keeps every key it was given.
     #[test]
     fn the_unverified_lanes_are_the_branchs_own_applicable_ones() {
         let mut lanes = [
@@ -3755,6 +4065,8 @@ mod tests {
         );
     }
 
+    /// A lane read that outruns its bound is recorded as unread, never as a
+    /// snapshot with no lanes, and an unread one stores no `unverified`.
     #[tokio::test]
     async fn a_lane_read_past_its_bound_is_unread() {
         let read = bounded_lane_read(
@@ -3899,6 +4211,10 @@ mod tests {
         );
     }
 
+    /// A review lane still waiting on the wave this resolution cancels is named
+    /// as cancelled by it, with the wave's attempt. A lane no wave of this
+    /// resolution was running still reads as having had no verdict yet, and
+    /// neither is ever "not applicable", which only the impact gate decides.
     #[test]
     fn a_lane_the_resolution_cancels_is_named_as_cancelled_not_inapplicable() {
         use cairn_core::execution::checks_status::{test_status, NodeCheckState};
@@ -3945,6 +4261,8 @@ mod tests {
         );
     }
 
+    /// The stored record keeps each lane's state, policy, cadence, counts and
+    /// verified head, and drops the detail a lane carries for live surfaces.
     #[test]
     fn the_lane_record_keeps_each_lanes_state_and_drops_its_detail() {
         let snapshot = LaneSnapshot {
@@ -4005,6 +4323,8 @@ mod tests {
         );
     }
 
+    /// The provenance block is a lane table that says which lanes had no
+    /// verdict, with links for the rest, never a raw JSON line.
     #[test]
     fn provenance_renders_the_lanes_as_a_table_with_links() {
         let attribution = attribution_with(LaneSnapshot {
@@ -4068,6 +4388,7 @@ mod tests {
         assert!(rendered.ends_with("</details>\n"));
     }
 
+    /// However many lanes a project configures, the block stays a summary.
     #[test]
     fn provenance_stays_under_its_size_bound() {
         use cairn_core::execution::checks_status::{test_status, NodeCheckState};
@@ -4131,6 +4452,8 @@ mod tests {
         );
     }
 
+    /// A red lane's failing tests are read through the observation it cites,
+    /// one shared budget across lanes, each name cut short and escaped.
     #[tokio::test(flavor = "current_thread")]
     async fn a_cited_red_lane_renders_its_observations_failures_within_a_bound() {
         let db = migrated_db().await;
@@ -4294,6 +4617,8 @@ mod tests {
         assert!(rendered.lines().all(|line| line.len() < 300));
     }
 
+    /// A row journaled before the lane record existed still renders as a lane
+    /// table: the copied execution snapshot and each lane's detail are skipped.
     #[test]
     fn a_legacy_lane_snapshot_renders_as_a_table() {
         let legacy = serde_json::json!({
@@ -4311,6 +4636,7 @@ mod tests {
         let snapshot = LaneSnapshot::parse(&legacy);
         assert_eq!(snapshot.systematic_checks.len(), 2);
 
+        // The unreadable shapes an earlier build could journal read as empty.
         assert_eq!(LaneSnapshot::parse("not json"), LaneSnapshot::default());
         assert_eq!(
             LaneSnapshot::parse(r#"{"execution":{"state":"unavailable"},"systematicChecks":[]}"#),
@@ -4318,6 +4644,9 @@ mod tests {
         );
     }
 
+    /// A lane cites the observation its verdict came from by its numbered
+    /// address, whether or not the row ever had a public handle. A lane with no
+    /// observation says why instead of leaving the pointer empty.
     #[tokio::test(flavor = "current_thread")]
     async fn each_lane_cites_its_observation_or_says_why_it_has_none() {
         let db = migrated_db().await;
@@ -4408,9 +4737,11 @@ mod tests {
         );
     }
 
+    /// The migration strips the copied execution snapshot and each lane's
+    /// detail from rows journaled before, and keeps every lane's state.
     #[tokio::test]
     async fn the_migration_shrinks_journaled_lane_snapshots() {
-        use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        use cairn_core::internal::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
         let db = LocalDb::open(dir.path().join("lane-snapshots.db"))
             .await

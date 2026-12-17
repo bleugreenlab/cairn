@@ -954,13 +954,13 @@ mod tests {
     /// path and asks the gateway it hands back.
     #[tokio::test]
     async fn the_orchestrator_installs_the_wrapper_around_every_gateway() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
 
         let _guard = register();
         let config_dir = tempfile::tempdir().unwrap().keep();
-        let db = cairn_core_base::storage::migrated_test_db("untrusted-gateway.db").await;
+        let db = crate::storage::migrated_test_db("untrusted-gateway.db").await;
         let db_state = Arc::new(DbState::new(
             Arc::new(db),
             Arc::new(SearchIndex::open_or_create(config_dir.join("search-index.db")).unwrap()),

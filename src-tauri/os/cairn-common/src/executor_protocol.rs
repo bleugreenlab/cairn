@@ -12071,10 +12071,6 @@ pub struct LearnedResourceEstimate {
 /// variants. An older peer can read both; death certification now determines
 /// when the executor may answer, independently of exit-event publication.
 ///
-/// cairn/8121 moves runner-owned storage, terminal data, and repository helpers
-/// below the engine. It does not change which requests the runner emits or how
-/// it reads executor replies; older peers see the same frames and meanings.
-///
 /// cairn/9277 does not move the number. ProcessEvent carries additive pipe,
 /// sequence and EOF evidence. An older runner ignores the optional field and
 /// receives the same text. An older executor sends text without framing, so a
@@ -12142,34 +12138,7 @@ pub struct LearnedResourceEstimate {
 /// own environment; `PreviewSandbox` and the evidence's shape are unchanged.
 /// An older executor keeps reporting the probes, which a runner reads exactly
 /// as it does today.
-///
-/// cairn/9691 does not move the number. The runner counts, for itself alone,
-/// when an executor attaches, its link ends, or its advertisement carries a
-/// different `publishIsolation`, so a publication leg waiting for a settling
-/// publisher wakes on it. Nothing is sent or read that was not before; an
-/// older executor's attach and advertisements move the same count.
-///
-/// cairn/9704 does not move the number. The runner's placement-rejection
-/// logging is its own; no frame, field or placement verdict changes.
-///
-/// Batch item progress does not move the number. [`MachineSample`] gains a defaulted
-/// `batchProgress`, the latest line each running batch item wrote to its
-/// `$CAIRN_BATCH_PROGRESS` file ([`crate::batch_progress::BatchItemProgress`]),
-/// skipped when empty. Neither the sample nor the frames that carry it decode
-/// with `deny_unknown_fields`, so an older runner ignores the list, and an
-/// older executor sends none, which a runner reads as no progress reported:
-/// the run card and `cairn:~/batches/<id>` show what they always have. Nothing
-/// placement or admission decides on changes.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
-
-#[cfg(test)]
-#[test]
-fn a_sample_without_batch_progress_neither_sends_nor_needs_the_key() {
-    let value = serde_json::to_value(MachineSample::default()).unwrap();
-    assert!(value.get("batchProgress").is_none());
-    let legacy: MachineSample = serde_json::from_value(value).unwrap();
-    assert!(legacy.batch_progress.is_empty());
-}
 
 /// The version `build.rs` derived from the paragraphs above
 /// [`EXECUTOR_PROTOCOL_VERSION`].
@@ -24422,8 +24391,6 @@ pub struct MachineSample {
     /// freshness is the sampler's, not the snapshot's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub engine_live_usage: Option<Measurement<Vec<EngineRankUsage>>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub batch_progress: Vec<crate::batch_progress::BatchItemProgress>,
 }
 
 impl MachineSample {
@@ -24448,7 +24415,6 @@ impl MachineSample {
             pipe_health: report.host.pipe_health.clone(),
             inference_engines: report.host.inference_engines.clone(),
             engine_live_usage: report.host.engine_live_usage.clone(),
-            batch_progress: Vec::new(),
         }
     }
 }
@@ -35419,22 +35385,6 @@ mod tests {
                         state_since_unix_ms: Some(1),
                         measured_at_unix_ms: Some(8),
                     },
-                    batch_progress: vec![crate::batch_progress::BatchItemProgress {
-                        request_id: "r".into(),
-                        attempt_id: "a".into(),
-                        stream_id: "toolu_1:0".into(),
-                        snapshot: crate::batch_progress::ProgressSnapshot {
-                            fields: crate::batch_progress::ProgressFields {
-                                phase: Some("prefill".into()),
-                                current: Some(3),
-                                total: Some(9),
-                                unit: Some("shards".into()),
-                                message: None,
-                            },
-                            written_at_unix_ms: 5,
-                            sampled_at_unix_ms: 8,
-                        },
-                    }],
                     ..MachineSample::default()
                 },
             },

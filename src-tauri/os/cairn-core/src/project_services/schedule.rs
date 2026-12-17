@@ -41,7 +41,7 @@ use serde_json::Value;
 
 use super::declaration::ScheduleEntry;
 use super::ServiceOwner;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Bound on how much of a failure the streak notice quotes; the service log
 /// keeps the call row and the status keeps the full last error.
@@ -768,7 +768,7 @@ mod tests {
     /// one an interval out, and drops an entry no longer declared.
     #[tokio::test]
     async fn sync_keeps_cadence_across_declarations() {
-        let db = cairn_core_base::storage::migrated_test_db("service-schedules.db").await;
+        let db = crate::storage::migrated_test_db("service-schedules.db").await;
         crate::project_services::testing::seed_project(&db).await;
         let owner = ServiceOwner::Project;
         let refresh = entry("refresh", 15 * 60_000);
@@ -828,7 +828,7 @@ mod tests {
     /// A `board` service with one `tick` entry every five minutes, and that
     /// entry's key.
     async fn board(name: &str) -> (LocalDb, String) {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         crate::project_services::testing::seed_project(&db).await;
         let owner = ServiceOwner::Project;
         sync(&db, "p", &owner, "board", &[entry("tick", 5 * 60_000)], 0)

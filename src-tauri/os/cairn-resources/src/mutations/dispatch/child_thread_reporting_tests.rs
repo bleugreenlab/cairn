@@ -1,10 +1,15 @@
+//! A child thread's two reporting lines to its parent (tenet 1510), end to end
+//! from a child created through the parent's own `threads` append: the
+//! parent's read cursor on the child's headlines, and the parent forwarding a
+//! child's question to the operator.
+
 use super::issue_mutation_tests::{
     apply, apply_as_run, change_item, exec_sql, seed_running_node, seed_thread_session_run,
     seeded_orch,
 };
 use super::*;
+use cairn_core::internal::storage::RowExt;
 use cairn_core::threads::headlines::{reporting_cursor, HeadlineReader};
-use cairn_core_base::storage::RowExt;
 
 pub(super) const PARENT: &str = "cairn://p/cairn/execution";
 pub(super) const CHILD: &str = "cairn://p/cairn/execution/latency";
@@ -19,6 +24,9 @@ pub(super) struct Tree {
     pub(super) child_session: String,
 }
 
+/// A parent `execution` with a live session run, and its child `latency`
+/// asked for by that run and accepted by the operator (tenet 1527), with a
+/// live session run `run-latency`.
 pub(super) async fn tree() -> Tree {
     let orch = seeded_orch().await;
     seed_running_node(&orch).await;
@@ -109,7 +117,7 @@ pub(super) fn seen(through: i64) -> ChangeItem {
 }
 
 async fn live_ids(tree: &Tree) -> Vec<i64> {
-    cairn_core_base::threads::store::open(&tree.child_id)
+    cairn_core::threads::db_store::open(&tree.child_id)
         .await
         .unwrap()
         .query_all(
@@ -121,6 +129,8 @@ async fn live_ids(tree: &Tree) -> Vec<i64> {
         .unwrap()
 }
 
+/// The parent's cursor and the operator's never move each other; the child's
+/// seed line and the live cap read the parent's.
 #[tokio::test]
 async fn a_parent_reads_its_childs_headlines_on_its_own_cursor() {
     let tree = tree().await;
@@ -138,6 +148,7 @@ async fn a_parent_reads_its_childs_headlines_on_its_own_cursor() {
     .await
     .unwrap();
 
+    // The operator opens the child and reads through #5, as his app would.
     exec_sql(
         orch,
         format!(
@@ -168,6 +179,8 @@ async fn a_parent_reads_its_childs_headlines_on_its_own_cursor() {
         "the operator's cursor retires nothing of a child's: {refused}"
     );
 
+    // Only the parent acknowledges: not the child, not a caller with no run,
+    // and a top-level thread's own headlines are the operator's.
     for refusal in [
         apply_as_run(orch, &seen(3), "run-latency")
             .await
@@ -234,6 +247,7 @@ async fn a_parent_reads_its_childs_headlines_on_its_own_cursor() {
         "the child's seed line is the parent's, whatever the operator read"
     );
 
+    // The parent's section lists the oldest unread lines and how to mark them.
     let section = crate::child_threads::section(&orch.db.local, &tree.parent_id).await;
     assert!(
         section.contains("#4 · unread — Latency line 4")
@@ -247,6 +261,8 @@ async fn a_parent_reads_its_childs_headlines_on_its_own_cursor() {
         "{section}"
     );
 
+    // At the cap, the oldest line the PARENT has read gives way, and one it
+    // has not does not, though the operator has read it.
     for n in 11..=13 {
         let appended = append_headline(&tree, n).await.unwrap();
         assert!(
@@ -264,6 +280,7 @@ async fn a_parent_reads_its_childs_headlines_on_its_own_cursor() {
     assert_eq!(int(orch, operator).await, Some(9));
 }
 
+/// Ask on `target`'s questions as `run`, without blocking; the report.
 pub(super) async fn ask(
     orch: &Orchestrator,
     run: &str,
@@ -313,6 +330,8 @@ pub(super) async fn prompt_of(orch: &Orchestrator, job: &str, segment: &str) -> 
     .unwrap()
 }
 
+/// The parent's session has an open turn its forwards are pinned to, as the
+/// live process state would pin them, so an answer has a turn to reach.
 pub(super) async fn open_parent_turn(tree: &Tree) {
     let (session, run) = (&tree.parent_session, &tree.parent_run);
     for sql in [
@@ -359,6 +378,9 @@ pub(super) fn operator() -> cairn_core::turns::queries::ResolutionProvenance {
     )
 }
 
+/// A forward is accepted once, refused while open and refused from a thread
+/// the question was not asked of; the operator answering the child directly
+/// moots it and tells the parent, with the answer.
 #[tokio::test]
 async fn a_direct_answer_to_the_child_moots_the_parents_forward() {
     let tree = tree().await;
@@ -489,6 +511,8 @@ async fn a_direct_answer_to_the_child_moots_the_parents_forward() {
     assert!(refusal(&late).contains("is no longer open"), "{late}");
 }
 
+/// An answer to the parent's forward reaches the parent, and the child's
+/// question stays open for the parent to answer in its own words.
 #[tokio::test]
 async fn an_answer_to_the_forward_wakes_the_parent_and_leaves_the_child_waiting() {
     let tree = tree().await;
@@ -545,6 +569,9 @@ async fn an_answer_to_the_forward_wakes_the_parent_and_leaves_the_child_waiting(
     );
 }
 
+/// The child asks, its parent forwards the question to the operator, and the
+/// parent's turn holds the forward: the child's question URI and prompt id,
+/// then the forward's.
 pub(super) async fn forwarded_question(tree: &Tree) -> (String, String, String, String) {
     let orch = &tree.orch;
     open_parent_turn(tree).await;
@@ -580,6 +607,7 @@ pub(super) async fn forwarded_question(tree: &Tree) -> (String, String, String, 
     (child_q, child_prompt, forward_q, forward_prompt)
 }
 
+/// Whether the operator's open questions list `prompt`.
 async fn operator_lists(orch: &Orchestrator, prompt: &str) -> i64 {
     int(
         orch,
@@ -592,6 +620,7 @@ async fn operator_lists(orch: &Orchestrator, prompt: &str) -> i64 {
     .unwrap()
 }
 
+/// What the parent was told about its forward `forward_q`.
 pub(super) async fn told_of(tree: &Tree, forward_q: &str) -> Vec<String> {
     told_parent(tree)
         .await
@@ -600,6 +629,8 @@ pub(super) async fn told_of(tree: &Tree, forward_q: &str) -> Vec<String> {
         .collect()
 }
 
+/// The forward closed as moot with a note naming the child's question and how
+/// it ended, left the operator's open questions, and its parent was told once.
 async fn assert_forward_mooted(
     tree: &Tree,
     child_q: &str,
@@ -626,6 +657,8 @@ async fn assert_forward_mooted(
     );
 }
 
+/// Deleting the child takes its questions with it and moots the parent's
+/// open forward, which still names the question it forwarded.
 #[tokio::test]
 async fn deleting_the_child_thread_moots_the_parents_forward() {
     let tree = tree().await;
@@ -644,6 +677,8 @@ async fn deleting_the_child_thread_moots_the_parents_forward() {
     .await;
 }
 
+/// The child withdrawing its question moots the parent's open forward, and the
+/// parent can no longer answer the child's question.
 #[tokio::test]
 async fn the_child_withdrawing_its_question_moots_the_parents_forward() {
     let tree = tree().await;
@@ -690,6 +725,8 @@ async fn the_child_withdrawing_its_question_moots_the_parents_forward() {
     );
 }
 
+/// Stopping the child withdraws its blocking question, which moots the
+/// parent's open forward of it.
 #[tokio::test]
 async fn stopping_the_child_moots_the_parents_forward() {
     let tree = tree().await;
@@ -728,6 +765,8 @@ async fn stopping_the_child_moots_the_parents_forward() {
     .await;
 }
 
+/// Closing the child moots the parent's open forward; the child's question
+/// itself stays open with the parent, as a closed thread keeps it.
 #[tokio::test]
 async fn closing_the_child_thread_moots_the_parents_forward() {
     let tree = tree().await;
@@ -766,6 +805,8 @@ async fn closing_the_child_thread_moots_the_parents_forward() {
     );
 }
 
+/// A forward the operator answered before the child withdrew its question is
+/// left answered, and the parent hears of it only through that answer.
 #[tokio::test]
 async fn a_forward_answered_before_the_withdrawal_stays_answered() {
     let tree = tree().await;

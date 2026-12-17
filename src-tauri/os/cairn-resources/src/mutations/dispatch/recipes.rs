@@ -1,3 +1,5 @@
+//! Recipe resource mutation dispatch, relocated from dispatch.rs.
+
 use super::super::build_failure;
 use super::super::recipes::{apply_recipe_create, apply_recipe_delete, apply_recipe_patch};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};

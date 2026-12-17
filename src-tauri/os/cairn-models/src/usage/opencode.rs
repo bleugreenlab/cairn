@@ -1,3 +1,9 @@
+//! OpenCode Go's live usage windows, from Go's own `usage` endpoint.
+//!
+//! The only thing that knows the subscription's real headroom. Cairn's own
+//! recorded spend is a separate measurement joined by the runtime; neither is
+//! derived from the other.
+
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -6,10 +12,36 @@ use cairn_models_types::usage::{ProviderUsageScope, ProviderUsageWindow};
 
 const USAGE_URL: &str = "https://opencode.ai/zen/go/v1/usage";
 
+/// The usage fetch is a settings-screen refresh, not a background timer, so it
+/// is bounded tightly: a provider that is slow to answer should fall back to the
+/// published policy quickly rather than hold the card.
 const USAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+// === Wire shape ===
+//
+// Captured from the live endpoint with a subscribed key on 2026-08-16:
+//
+// ```json
+// {"usage":{
+//   "rolling":{"status":"ok","percent":0,"resetsAt":"2026-08-17T03:08:13.701Z"},
+//   "weekly":{"status":"ok","percent":40,"resetsAt":"2026-08-17T00:00:00.701Z"},
+//   "monthly":{"status":"ok","percent":20,"resetsAt":"2026-09-15T20:44:06.701Z"}}}
+// ```
+//
+// The endpoint reports PERCENTAGES, not the dollar figures Go's published policy
+// is written in, so there is no division to do and no limit to divide by. That
+// `percent` means *used* rather than *remaining* is not an assumption: against
+// the published $30/week and $60/month limits, one spend of ~$12 is exactly 40%
+// and 20% respectively, which is what the capture shows. Read as "remaining",
+// the same capture would claim a freshly-reset 5-hour window was fully consumed.
 
 #[derive(Debug, Deserialize)]
 struct UsageResponse {
+    /// Required, deliberately. With a default, an error body — which is what
+    /// both the unauthenticated and unsubscribed responses are — would
+    /// deserialize into zero windows and read as "nothing to report" instead of
+    /// "we could not ask", quietly presenting a full subscription as an empty
+    /// one.
     usage: UsageWindows,
 }
 
@@ -33,6 +65,7 @@ struct UsageWindow {
     resets_at: Option<String>,
 }
 
+/// One window's identity, label, and known duration.
 struct WindowShape {
     id: &'static str,
     label: &'static str,
@@ -55,10 +88,17 @@ const WEEKLY: WindowShape = WindowShape {
 const MONTHLY: WindowShape = WindowShape {
     id: "monthly",
     label: "Month",
+    // The window contract has no monthly scope; `Custom` carries the duration
+    // rather than mislabelling a month as a week.
     scope: ProviderUsageScope::Custom,
     duration_mins: 30 * 24 * 60,
 };
 
+/// Map one captured window onto the percentage-based contract.
+///
+/// A window the provider did not report `ok` for, or reported without a
+/// percentage, is dropped rather than rendered as 0% used — which would read as
+/// "you have spent nothing", the most misleading answer available.
 fn map_window(shape: &WindowShape, window: Option<UsageWindow>) -> Option<ProviderUsageWindow> {
     let window = window?;
     if window
@@ -82,6 +122,8 @@ fn map_window(shape: &WindowShape, window: Option<UsageWindow>) -> Option<Provid
         used_percent,
         remaining_percent: 100.0 - used_percent,
         resets_at,
+        // Keep the raw timestamp only when it could not be parsed, so nothing
+        // observed is silently dropped.
         reset_at_text: match resets_at {
             Some(_) => None,
             None => window.resets_at,
@@ -90,6 +132,8 @@ fn map_window(shape: &WindowShape, window: Option<UsageWindow>) -> Option<Provid
     })
 }
 
+/// Parse a usage response body into windows. Pure, so the contract is testable
+/// without credentials or a network.
 pub fn parse_usage_windows(body: &str) -> Result<Vec<ProviderUsageWindow>, String> {
     let response: UsageResponse = serde_json::from_str(body)
         .map_err(|error| format!("OpenCode Go usage response could not be read: {error}"))?;
@@ -103,6 +147,11 @@ pub fn parse_usage_windows(body: &str) -> Result<Vec<ProviderUsageWindow>, Strin
     .collect())
 }
 
+/// Fetch the subscription's live windows.
+///
+/// Every failure mode — no key, auth, entitlement, timeout, transport, or a body
+/// that does not match the captured contract — returns `Err` and leaves the
+/// caller with no windows. None of them may invent a number.
 pub fn fetch_usage_windows(api_key: &str) -> Result<Vec<ProviderUsageWindow>, String> {
     let client = cairn_tls::blocking_client_builder()
         .timeout(USAGE_TIMEOUT)
@@ -131,6 +180,7 @@ pub fn fetch_usage_windows(api_key: &str) -> Result<Vec<ProviderUsageWindow>, St
 mod tests {
     use super::*;
 
+    /// The exact body the live endpoint returned for a subscribed account.
     const CAPTURED: &str = r#"{"usage":{
         "rolling":{"status":"ok","percent":0,"resetsAt":"2026-08-17T03:08:13.701Z"},
         "weekly":{"status":"ok","percent":40,"resetsAt":"2026-08-17T00:00:00.701Z"},
@@ -141,6 +191,9 @@ mod tests {
         let windows = parse_usage_windows(CAPTURED).expect("the captured body parses");
         assert_eq!(windows.len(), 3);
 
+        // `percent` is what has been USED. Against Go's published $30/week and
+        // $60/month, one ~$12 spend is exactly 40% and 20% — which is what makes
+        // this reading verifiable rather than assumed.
         assert_eq!(windows[0].id, "rolling");
         assert_eq!(windows[0].used_percent, 0.0);
         assert_eq!(windows[0].remaining_percent, 100.0);
@@ -156,12 +209,15 @@ mod tests {
         assert_eq!(windows[2].remaining_percent, 80.0);
         assert_eq!(windows[2].window_duration_mins, Some(43_200));
 
+        // 2026-08-17T03:08:13.701Z
         assert_eq!(windows[0].resets_at, Some(1_786_936_093));
         assert!(windows[0].reset_at_text.is_none());
     }
 
     #[test]
     fn an_over_limit_percentage_clamps_instead_of_reporting_negative_headroom() {
+        // A window can be overspent. "-7% remaining" is not a thing the card can
+        // draw, and an unclamped bar would render past its own track.
         let windows = parse_usage_windows(
             r#"{"usage":{"weekly":{"status":"ok","percent":107,"resetsAt":null}}}"#,
         )
@@ -172,6 +228,8 @@ mod tests {
 
     #[test]
     fn a_window_without_a_percentage_is_omitted_rather_than_shown_as_unused() {
+        // Rendering a missing measurement as 0% used would tell the reader they
+        // have spent nothing, which is the most misleading answer available.
         let windows = parse_usage_windows(
             r#"{"usage":{"rolling":{"status":"ok","resetsAt":null},
                           "weekly":{"status":"ok","percent":12,"resetsAt":null}}}"#,
@@ -202,6 +260,9 @@ mod tests {
 
     #[test]
     fn an_error_body_is_a_parse_failure_not_an_empty_success() {
+        // The unauthenticated and unsubscribed responses both look like this.
+        // Reading either as "no windows" would silently mean "nothing to report"
+        // instead of "we could not ask".
         for body in [
             r#"{"type":"error","error":{"type":"AuthError","message":"Missing API key."}}"#,
             r#"{"type":"error","error":{"type":"EntitlementError","message":"OpenCode Go subscription required."}}"#,

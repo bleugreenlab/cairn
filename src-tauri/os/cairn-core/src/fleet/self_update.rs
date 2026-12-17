@@ -16,7 +16,7 @@ use super::rollout::{NoticeKind, OwnerNotice, Resident};
 use super::{management, rollout::SelfUpdateDrain, FleetConfig};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 
 pub(super) struct SelfUpdateRuntime {
     pub(super) pass: Mutex<()>,
@@ -201,13 +201,11 @@ async fn resolve_owner(orch: &Orchestrator, resident: &Resident) -> Result<Resid
         _ => (holder_job, None, None),
     };
     let uri = match (&job_id, path) {
-        (Some(job), Some(path)) => {
-            cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, job)
-                .await
-                .ok()
-                .flatten()
-                .map(|home| format!("{home}/{path}"))
-        }
+        (Some(job), Some(path)) => crate::jobs::queries::home_uri_for_job(&orch.db.local, job)
+            .await
+            .ok()
+            .flatten()
+            .map(|home| format!("{home}/{path}")),
         _ => None,
     };
     Ok(ResidentOwner {
@@ -337,12 +335,7 @@ pub(crate) async fn deliver_owner_notice(
     };
     let (message, transcript) = notice_text(notice, owner.uri.as_deref());
     if let (Some(session), Some(line)) = (&owner.session_id, &transcript) {
-        cairn_core_base::execution_outputs::announce_in_terminal(
-            &orch.pty_state,
-            &*orch.services.emitter,
-            session,
-            line,
-        );
+        crate::execution_outputs::announce_in_terminal(orch, session, line);
     }
     let run = match &owner.job_id {
         Some(job) => {
@@ -638,16 +631,13 @@ mod tests {
     /// An owner and its terminal `lab`, with nothing parked yet.
     async fn owner_with_a_terminal(
         name: &str,
-    ) -> (
-        Orchestrator,
-        std::sync::Arc<cairn_core_base::storage::LocalDb>,
-    ) {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+    ) -> (Orchestrator, std::sync::Arc<crate::storage::LocalDb>) {
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
         use std::sync::Arc;
         let temp = tempfile::tempdir().unwrap().keep();
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('proj-1','default','Test Project','proj','/tmp/test-repo',1,1);
@@ -679,7 +669,7 @@ mod tests {
 
     /// Park the owner on `waitFor: terminal lab output` (or, with `batch`, a
     /// run batch beside it) as wait row `id`.
-    async fn park(db: &cairn_core_base::storage::LocalDb, id: &str, batch: Option<&str>) {
+    async fn park(db: &crate::storage::LocalDb, id: &str, batch: Option<&str>) {
         use crate::runs::durable_suspend::Condition;
         let condition = Condition::Terminal {
             uri: "cairn://p/proj/thread/terminal/lab".into(),
@@ -716,10 +706,7 @@ mod tests {
         }
     }
 
-    async fn wait_row(
-        db: &cairn_core_base::storage::LocalDb,
-        id: &str,
-    ) -> (String, Option<String>) {
+    async fn wait_row(db: &crate::storage::LocalDb, id: &str) -> (String, Option<String>) {
         db.query_one(
             "SELECT state, resolution_json FROM agent_waits WHERE id = ?1",
             cairn_db::turso::params![id.to_string()],
@@ -822,12 +809,12 @@ mod tests {
     /// owns is reported as such without failing the pass.
     #[tokio::test]
     async fn an_owner_is_told_each_notice_once() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
         use std::sync::Arc;
         let temp = tempfile::tempdir().unwrap();
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("self-update-notices").await);
+        let db = Arc::new(crate::storage::migrated_test_db("self-update-notices").await);
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('proj-1','default','Test Project','proj','/tmp/test-repo',1,1);
@@ -943,10 +930,10 @@ mod tests {
 
     #[tokio::test]
     async fn rollout_cannot_open_an_uninitialized_fleet_projection() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::LocalDb;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::LocalDb;
+        use crate::storage::SearchIndex;
         use std::sync::Arc;
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(
@@ -980,10 +967,10 @@ mod tests {
     /// A changed requirement, a lost record or an orphan takes the full write.
     #[tokio::test]
     async fn a_stable_pass_writes_and_publishes_nothing() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::LocalDb;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::LocalDb;
+        use crate::storage::SearchIndex;
         use std::sync::Arc;
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(

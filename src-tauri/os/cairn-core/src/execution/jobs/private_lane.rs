@@ -95,7 +95,7 @@ use super::{run_db, run_db_borrowed};
 use crate::agent_process::gc::SpawnRoom;
 use crate::orchestrator::Orchestrator;
 use crate::resume_timing::ResumeTimingEvent;
-use cairn_core_base::storage::{
+use crate::storage::{
     HostMemoryEnvelope, LaneBudget, LaneShortfall, RowExt, RuntimeResourceCapacity, SpawnWindow,
 };
 use cairn_session::agent_process::gc::{memory_reserve, DEFAULT_SPAWN_RSS};
@@ -130,17 +130,11 @@ pub(crate) struct PrivateLaneBudget {
     pub measured_at: i64,
 }
 
-/// Sessions one private lane runs at once, processes and shared-server
-/// threads alike. Far above any count of dedicated processes a host sustains,
-/// so only sessions sharing servers, which cost no process each, ever meet
-/// it.
-pub const PRIVATE_LANE_STREAMS: u32 = 128;
-
 impl PrivateLaneBudget {
     pub fn capacity(&self) -> RuntimeResourceCapacity {
         RuntimeResourceCapacity {
             resident_process_units: self.ceiling.unwrap_or(u32::MAX),
-            logical_stream_units: PRIVATE_LANE_STREAMS,
+            logical_stream_units: u32::MAX,
         }
     }
 }
@@ -585,7 +579,7 @@ pub(super) fn boot_ramp_window(orch: &Orchestrator) -> Option<SpawnWindow> {
         let launch_live = run_db({
             let db = orch.db.local.clone();
             async move {
-                cairn_core_base::storage::get_admission_request(&db, &request_id)
+                crate::storage::get_admission_request(&db, &request_id)
                     .await
                     .map_err(|error| error.to_string())
             }
@@ -701,7 +695,7 @@ fn lane_unit_holders(orch: &Orchestrator, lane: &str) -> Result<HashSet<String>,
         .await
         .map(|keys| {
             keys.into_iter()
-                .filter_map(|key| cairn_core_base::storage::launch_run_id(&key).map(str::to_string))
+                .filter_map(|key| crate::storage::launch_run_id(&key).map(str::to_string))
                 .collect()
         })
         .map_err(|error| error.to_string())
@@ -712,7 +706,7 @@ fn lane_unit_holders(orch: &Orchestrator, lane: &str) -> Result<HashSet<String>,
 /// its promoter last decided against and its current occupancy.
 pub async fn private_lane_budgets(
     orch: &Orchestrator,
-) -> cairn_core_base::storage::DbResult<Vec<LaneBudget>> {
+) -> crate::storage::DbResult<Vec<LaneBudget>> {
     private_lane_budgets_from(
         &orch.db.local,
         &orch.private_lanes,
@@ -723,19 +717,18 @@ pub async fn private_lane_budgets(
 }
 
 pub async fn private_lane_budgets_from(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     ledger: &PrivateLaneLedger,
     current_ceiling: Option<u32>,
     boot_at: i64,
-) -> cairn_core_base::storage::DbResult<Vec<LaneBudget>> {
-    let occupancy = cairn_core_base::storage::lane_occupancy(db, WORKSPACE).await?;
+) -> crate::storage::DbResult<Vec<LaneBudget>> {
+    let occupancy = crate::storage::lane_occupancy(db, WORKSPACE).await?;
     let boot_ramp = (chrono::Utc::now().timestamp()
         < boot_at.saturating_add(BOOT_RAMP_HORIZON.as_secs() as i64))
     .then(|| ledger.spawn_window());
     // Memory is one host, so every lane's headroom nets out spawns in flight on
     // all of them, ephemeral calls included, as the lease does.
-    let host_in_flight =
-        cairn_core_base::storage::host_in_flight_bytes(db, DEFAULT_SPAWN_RSS).await?;
+    let host_in_flight = crate::storage::host_in_flight_bytes(db, DEFAULT_SPAWN_RSS).await?;
     Ok(occupancy
         .into_iter()
         .map(|lane| {
@@ -748,7 +741,7 @@ pub async fn private_lane_budgets_from(
 /// One lane's occupancy joined with the decision its promoter last recorded.
 /// `current_ceiling` stands in for the bound when no pass has decided yet.
 fn lane_budget(
-    lane: cairn_core_base::storage::LaneOccupancy,
+    lane: crate::storage::LaneOccupancy,
     decision: Option<LaneDecision>,
     host_in_flight: u64,
     current_ceiling: Option<u32>,
@@ -797,13 +790,12 @@ pub struct CallLaneBudget {
 /// last decision its promoter recorded. Read from the ledger the lease writes,
 /// never a fresh probe, and never part of the provider snapshot.
 pub(crate) async fn call_lane_budgets_from(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     ledger: &PrivateLaneLedger,
-) -> cairn_core_base::storage::DbResult<Vec<CallLaneBudget>> {
-    let workspace = cairn_core_base::storage::CALL_ADMISSION_WORKSPACE;
-    let occupancy = cairn_core_base::storage::lane_occupancy(db, workspace).await?;
-    let host_in_flight =
-        cairn_core_base::storage::host_in_flight_bytes(db, DEFAULT_SPAWN_RSS).await?;
+) -> crate::storage::DbResult<Vec<CallLaneBudget>> {
+    let workspace = crate::storage::CALL_ADMISSION_WORKSPACE;
+    let occupancy = crate::storage::lane_occupancy(db, workspace).await?;
+    let host_in_flight = crate::storage::host_in_flight_bytes(db, DEFAULT_SPAWN_RSS).await?;
     Ok(occupancy
         .into_iter()
         .map(|lane| {
@@ -821,7 +813,7 @@ pub(crate) async fn call_lane_budgets_from(
 
 pub async fn call_lane_budgets(
     orch: &Orchestrator,
-) -> cairn_core_base::storage::DbResult<Vec<CallLaneBudget>> {
+) -> crate::storage::DbResult<Vec<CallLaneBudget>> {
     call_lane_budgets_from(&orch.db.local, &orch.private_lanes).await
 }
 
@@ -962,9 +954,9 @@ pub(crate) fn describe_network_wait(since_unix_s: i64) -> String {
 /// Render a job's in-flight ordinary launch from its admission projection, or
 /// `None` when the launch is not waiting on admission.
 pub(crate) fn render_launch_line(
-    projection: &cairn_core_base::storage::ProviderAdmissionRecord,
+    projection: &crate::storage::ProviderAdmissionRecord,
 ) -> Option<String> {
-    use cairn_core_base::storage::RuntimeAdmissionState as State;
+    use crate::storage::RuntimeAdmissionState as State;
     let lane_name = &projection.resource_lane;
     match projection.state {
         Some(State::Queued) => {
@@ -977,7 +969,7 @@ pub(crate) fn render_launch_line(
             };
             line.push_str(".\n");
             if projection.reason
-                == Some(cairn_core_base::storage::RuntimeAdmissionReason::WaitingForStartupRecovery)
+                == Some(crate::storage::RuntimeAdmissionReason::WaitingForStartupRecovery)
             {
                 line.push_str(&format!(
                     "Waiting because {}.\n",
@@ -1063,7 +1055,7 @@ pub(crate) fn promote_private_lanes(orch: &Orchestrator) {
 /// Returns how many rows were withdrawn.
 pub fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usize {
     let queued = match run_db_borrowed(async {
-        cairn_core_base::storage::list_queued_ordinary_launches(&orch.db.local)
+        crate::storage::list_queued_ordinary_launches(&orch.db.local)
             .await
             .map_err(|error| error.to_string())
     }) {
@@ -1086,14 +1078,13 @@ pub fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usize {
                     .write(|conn| {
                         let run_id = launch.run_id.clone();
                         Box::pin(async move {
-                            let withdrawn =
-                                cairn_core_base::storage::withdraw_queued_ordinary_admission(
-                                    conn,
-                                    &run_id,
-                                    "run settled before admission",
-                                    chrono::Utc::now().timestamp(),
-                                )
-                                .await?;
+                            let withdrawn = crate::storage::withdraw_queued_ordinary_admission(
+                                conn,
+                                &run_id,
+                                "run settled before admission",
+                                chrono::Utc::now().timestamp(),
+                            )
+                            .await?;
                             if let Some(withdrawn) = &withdrawn {
                                 crate::orchestrator::attention_push::return_withdrawn_delivery_conn(
                                     conn, withdrawn,
@@ -1123,7 +1114,7 @@ pub fn withdraw_orphaned_ordinary_admissions(orch: &Orchestrator) -> usize {
 /// when its owning database cannot be read, which proves nothing either way.
 pub(super) fn run_settled(orch: &Orchestrator, run_id: &str) -> Option<bool> {
     let status = run_db_borrowed(async {
-        let owning = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+        let owning = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
             .await
             .map_err(|error| error.to_string())?;
         owning

@@ -1,3 +1,17 @@
+//! Signing subscription accounts in and re-measuring usage through
+//! `cairn://models/accounts`.
+//!
+//! The write is read once by [`parse_models_account_change`], the same reading the
+//! authority gate prepared from. A sign-in start is re-authorized immediately
+//! before it starts (consuming a once-grant) and goes through
+//! `Orchestrator::start_provider_sign_in`, the entry every sign-in door uses,
+//! so its start is journaled with this run as initiator and it finishes on the
+//! same path as a Settings or `cairn auth login` sign-in.
+//!
+//! Results are built from account ids, resource URIs, the page a pending
+//! sign-in needs opened, and usage numbers. A sign-in's reference, a pasted
+//! code, and any token never appear in one.
+
 use std::fmt::Write as _;
 
 use super::super::{
@@ -25,6 +39,7 @@ fn account_uri(account_id: &str) -> String {
     format!("cairn://models/accounts/{account_id}")
 }
 
+/// The pending sign-in on an account, by the reference only the seam needs.
 fn pending_sign_in(orch: &Orchestrator, account_id: &str) -> Result<String, String> {
     orch.subscriptions()
         .pending_sign_ins()
@@ -157,6 +172,7 @@ pub(super) async fn dispatch(
     };
     let change = change.map_err(|error| build_failure(index, item, error))?;
     let fail = |error: String| build_failure(index, item, error);
+    // The boundary the gate prompted for, read from the same change.
     let authority = change.authority();
 
     let summary = match change {
@@ -177,6 +193,9 @@ pub(super) async fn dispatch(
             let initiator = authorize_sign_in(orch, request, &authority)
                 .await
                 .map_err(fail)?;
+            // A re-authentication may write only the account it was authorized
+            // for, and a new account may not overwrite one already held: the
+            // Update and Create the grant was asked for.
             let target = re_auth
                 .clone()
                 .map_or(SignInTarget::New, SignInTarget::Account);

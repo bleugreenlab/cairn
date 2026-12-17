@@ -17,7 +17,7 @@ use crate::models::{
     Execution, ExecutionDetail, ExecutionFilters, ExecutionGateCensus, ExecutionListResult,
     TriggeredExecution,
 };
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 pub fn get_execution_for_issue(
     db: Arc<LocalDb>,
@@ -114,5 +114,5 @@ where
     T: Send + 'static,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
-    cairn_core_base::storage::run_db_blocking(move || future)
+    crate::storage::run_db_blocking(move || future)
 }

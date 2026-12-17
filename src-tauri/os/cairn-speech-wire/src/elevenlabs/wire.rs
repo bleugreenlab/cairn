@@ -1,9 +1,13 @@
+//! ElevenLabs stream-input messages, server frames, and error classification.
+
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 
 use crate::SpeechWireError;
 
+/// ElevenLabs' expressive voice controls. These don't map across providers,
+/// so they ride as extras rather than as typed style.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VoiceSettings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -16,6 +20,7 @@ pub struct VoiceSettings {
     pub use_speaker_boost: Option<bool>,
 }
 
+/// Whether ElevenLabs spells out numbers and the like before speaking.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum TextNormalization {
@@ -34,20 +39,33 @@ impl TextNormalization {
     }
 }
 
+/// Everything ElevenLabs-specific a request can set. Typed, because these
+/// controls split between the handshake query and the initial message.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ElevenLabsExtras {
+    /// Initial message.
     pub voice_settings: Option<VoiceSettings>,
+    /// Initial message, as `generation_config.chunk_length_schedule`. Each
+    /// entry is 50 to 500 characters.
     pub chunk_length_schedule: Option<Vec<u16>>,
+    /// Query: ISO 639-1, ignored by models that don't support it.
     pub language_code: Option<String>,
+    /// Query.
     pub apply_text_normalization: Option<TextNormalization>,
+    /// Query: best-effort determinism.
     pub seed: Option<u32>,
+    /// Query: disables the chunk schedule and buffers. Only for whole sentences.
     pub auto_mode: Option<bool>,
+    /// Query: seconds of silence before ElevenLabs closes the socket, at most
+    /// 180. ElevenLabs' own default is 20.
     pub inactivity_timeout: Option<u16>,
+    /// Query: alignment on every audio frame rather than only some.
     pub sync_alignment: Option<bool>,
 }
 
 impl ElevenLabsExtras {
+    /// The handshake query parameters these extras set, in a fixed order.
     pub fn query(&self) -> Vec<(&'static str, String)> {
         let mut query = Vec::new();
         if let Some(seconds) = self.inactivity_timeout {
@@ -72,6 +90,8 @@ impl ElevenLabsExtras {
     }
 }
 
+/// The first message: a single space, plus voice settings (with speed) and the
+/// chunk schedule when either is set.
 pub fn init_message(extras: &ElevenLabsExtras, speed: Option<f32>) -> Value {
     let mut message = Map::new();
     message.insert("text".into(), json!(" "));
@@ -97,23 +117,32 @@ pub fn init_message(extras: &ElevenLabsExtras, speed: Option<f32>) -> Value {
     Value::Object(message)
 }
 
+/// A text chunk. ElevenLabs wants every chunk to end in a space and no word to
+/// be split across chunks; the caller guarantees both.
 pub fn text_message(text: &str) -> Value {
     json!({ "text": text })
 }
 
+/// `text` (possibly empty) with a forced generation of everything buffered.
+/// An empty text would read as the close message, so it is sent as a space.
 pub fn flush_message(text: &str) -> Value {
     let text = if text.is_empty() { " " } else { text };
     json!({ "text": text, "flush": true })
 }
 
+/// The keepalive ElevenLabs documents: a single space resets its inactivity
+/// timer without closing anything.
 pub fn keepalive_message() -> Value {
     json!({ "text": " " })
 }
 
+/// The end of input. ElevenLabs generates what remains, sends a final frame,
+/// and closes.
 pub fn close_message() -> Value {
     json!({ "text": "" })
 }
 
+/// Per-character timing for one audio frame, relative to that frame.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Alignment {
@@ -125,13 +154,17 @@ pub struct Alignment {
     pub char_durations_ms: Vec<u32>,
 }
 
+/// One frame ElevenLabs sent.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ServerEvent {
     Audio {
         audio: Vec<u8>,
+        /// Timing against the text as sent.
         alignment: Option<Alignment>,
+        /// Timing against the text as ElevenLabs normalized it.
         normalized_alignment: Option<Alignment>,
     },
+    /// Generation is complete; no more audio follows.
     Final,
 }
 
@@ -152,6 +185,9 @@ struct RawFrame {
     detail: Option<Value>,
 }
 
+/// Decode one text frame. `Ok(None)` is a frame that carries nothing to act
+/// on (no audio and not final). An error frame is classified like any other
+/// ElevenLabs error; `format` names the output format the socket asked for.
 pub fn decode_frame(text: &str, format: &str) -> Result<Option<ServerEvent>, SpeechWireError> {
     let frame: RawFrame = serde_json::from_str(text).map_err(|error| {
         SpeechWireError::InvalidResponse(format!(
@@ -175,8 +211,8 @@ pub fn decode_frame(text: &str, format: &str) -> Result<Option<ServerEvent>, Spe
         None => None,
     };
     if let Some(audio) = audio {
-        // WHY: ElevenLabs sends its final frame with audio: null, so a frame with audio
-        // is never the final one.
+        // A frame with audio is never also the final one (ElevenLabs sends
+        // `audio: null` with `isFinal: true`), so audio is reported first.
         return Ok(Some(ServerEvent::Audio {
             audio,
             alignment: frame.alignment,
@@ -189,10 +225,14 @@ pub fn decode_frame(text: &str, format: &str) -> Result<Option<ServerEvent>, Spe
     Ok(None)
 }
 
+/// Where an ElevenLabs error arrived.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Source {
+    /// The handshake was answered with this HTTP status.
     Http(u16),
+    /// The socket closed with this close code.
     Close(u16),
+    /// An error frame on an open socket.
     Frame,
 }
 
@@ -213,6 +253,7 @@ impl Source {
     }
 }
 
+/// ElevenLabs' documented error fields, wherever they appeared.
 #[derive(Debug, Default)]
 struct ErrorFields {
     kind: Option<String>,
@@ -220,6 +261,9 @@ struct ErrorFields {
     message: String,
 }
 
+/// Read an error body: the documented `{"detail": {type, code, message}}`, a
+/// plain `{"detail": "..."}`, an `{"error": ..., "message": ...}` frame, or
+/// plain text.
 fn error_fields(body: &str) -> ErrorFields {
     let text = |value: &Value| value.as_str().map(str::to_string);
     let Ok(parsed) = serde_json::from_str::<Value>(body) else {
@@ -251,6 +295,8 @@ fn error_fields(body: &str) -> ErrorFields {
     }
 }
 
+/// Classify an ElevenLabs error from its documented `type` and `code`, falling
+/// back to the HTTP status and then the message text.
 pub fn classify_error(source: Source, body: &str, format: &str) -> SpeechWireError {
     let fields = error_fields(body);
     let code = fields.code.as_deref().unwrap_or_default();

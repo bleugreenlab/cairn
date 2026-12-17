@@ -1,3 +1,10 @@
+//! Workspace settings resource reads (`cairn://settings`).
+//!
+//! Renders the whole settings document — app preferences, backends (plus a
+//! read-only model catalog and provider usage), git identities, provider
+//! accounts, keybinds, build services, and read-only GitHub status. Every
+//! section is sourced from the same cairn-core stores the Settings UI uses.
+
 use cairn_core::internal::orchestrator::Orchestrator;
 
 fn yes_no(value: bool) -> &'static str {
@@ -8,6 +15,7 @@ fn yes_no(value: bool) -> &'static str {
     }
 }
 
+/// The workspace's model defaults, each unset one shown as what it means.
 fn model_defaults(settings: &cairn_core::models::Settings) -> String {
     let line = |key: &str, value: Option<&str>, unset: String| match value {
         Some(model) => format!("- {key}: `{model}`\n"),
@@ -52,8 +60,8 @@ fn model_defaults(settings: &cairn_core::models::Settings) -> String {
 pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String> {
     let mut out = String::from("# Workspace settings\n\n");
 
-    // WHY: runtime probes and awaits must run only after the workspace settings
-    // lock is released, so the YAML-backed sections are captured together here.
+    // Capture YAML-backed sections together; runtime probes and awaits must
+    // happen after releasing the workspace settings lock.
     let snapshot =
         cairn_core::config::settings::with_settings_revision(&orch.config_dir, None, || {
             Ok((
@@ -66,6 +74,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
     let (settings, inference, served, build_services) =
         snapshot.map_err(|error| format!("Settings unavailable: {error}"))?;
 
+    // --- App preferences ---
     out.push_str(&format!(
         "Revision: `{}` (settings.yaml)\n\n",
         settings.revision
@@ -122,7 +131,10 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         channel.operator_presence
     ));
 
+    // --- Backends ---
     out.push_str("## Backends\n\n");
+    // Installed, not shipped: a provider absent here is one this workspace has
+    // not added, and it takes no part in discovery, pickers, or routing.
     out.push_str(&format!(
         "- enabledProviders: {}\n",
         settings.enabled_providers.join(", ")
@@ -143,6 +155,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
     }
     out.push_str("- The pools, bands and ladder: cairn://models/ladder\n\n");
 
+    // --- Model catalog (read-only) ---
     let catalog = orch.get_model_catalog();
     if !catalog.is_empty() {
         out.push_str("## Model catalog (read-only)\n\n");
@@ -157,6 +170,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         out.push('\n');
     }
 
+    // --- Provider usage (read-only) ---
     if let Ok(snapshots) = orch.provider_usage_snapshots.read() {
         if !snapshots.is_empty() {
             out.push_str("## Provider usage (read-only)\n\n");
@@ -184,6 +198,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         }
     }
 
+    // --- Git identities ---
     out.push_str("## Git identities\n\n");
     let identities = orch.list_git_identities();
     if identities.is_empty() {
@@ -199,6 +214,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         out.push('\n');
     }
 
+    // --- Provider accounts (state; sign-in is the runner's OAuth commands) ---
     out.push_str("## Provider accounts\n\n");
     out.push_str(
         "`cairn auth login claude` adds a Claude subscription profile; `--account <id>` re-authenticates one listed here.\n\n",
@@ -216,6 +232,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         out.push('\n');
     }
 
+    // --- Keybinds ---
     out.push_str("## Keybinds\n\n");
     let keybinds = orch.get_keybinds();
     if keybinds.keybinds.is_empty() {
@@ -245,12 +262,16 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         out.push('\n');
     }
 
+    // --- Build services ---
     out.push_str("## Build services\n\n");
     let services = orch.build_service_statuses_from_config(build_services);
     if services.is_empty() {
         out.push_str("None configured.\n\n");
     } else {
         for service in &services {
+            // A daemon can answer and still be unfit for one of this runner's
+            // managed roots; builds there compile directly, which is the one
+            // fact the reachable flag cannot say.
             let fitness: String = service
                 .fitness
                 .iter()
@@ -268,6 +289,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         out.push('\n');
     }
 
+    // --- Inference profile declarations ---
     out.push_str("## Inference\n\n");
     if inference.profiles.is_empty() {
         out.push_str("- profile declarations: none\n");
@@ -290,6 +312,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
     }
     out.push_str("- the records themselves: cairn://inference\n\n");
 
+    // --- Served API ---
     out.push_str("## Served API\n\n");
     {
         use cairn_core::internal::orchestrator::served_api::{listener, listener_status};
@@ -317,6 +340,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
     out.push_str(&format!("- load wait: {}s\n", served.load_wait().as_secs()));
     out.push_str("- clients and status: cairn://models/clients\n\n");
 
+    // --- GitHub (read-only; connect/disconnect handshake stays UI-only) ---
     out.push_str("## GitHub (read-only)\n\n");
     match cairn_core::github::credentials::get_github_credentials(&orch.db.local).await {
         Ok(creds) => {
@@ -350,6 +374,7 @@ pub(super) async fn read_settings(orch: &Orchestrator) -> Result<String, String>
         &cairn_core::security::secret_store_escrow::summary(),
     ));
 
+    // --- Backups (read-only; `cairn storage` runs and restores them) ---
     out.push_str("\n## Backups (read-only)\n\n");
     match cairn_core::backup::summary(orch).await {
         Ok(summary) => out.push_str(&summary.render()),
@@ -366,6 +391,9 @@ fn when(at: Option<i64>) -> String {
         })
 }
 
+/// What agents may know of the secret store's escrow: whether each kind is
+/// set up and when. No code id, address or path; escrow and restore are
+/// desktop acts.
 fn secret_store_section(
     summary: &cairn_core::security::secret_store_escrow::EscrowSummary,
 ) -> String {

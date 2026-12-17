@@ -294,8 +294,15 @@ impl AgentBackend for CodexBackend {
         // A call is a lightweight thread on a shared app-server (CAIRN-2549);
         // a session is one too where it was admitted onto the pool.
         if config.is_ephemeral_call {
-            return start_pooled_thread(config, orch, super::pool::AttachmentKind::OneShot, None);
+            return start_pooled_thread(config, orch, super::pool::AttachmentKind::OneShot);
         }
+        if session_starts_pooled(orch, &config)? {
+            return start_pooled_thread(config, orch, super::pool::AttachmentKind::Session);
+        }
+
+        let start_time = std::time::Instant::now();
+        let session_id = Some(config.session_start.session_id().to_string());
+
         // Resolve the run's owning DB ONCE (CAIRN-2208) and thread it through the
         // run-state, resume-fallback, and streaming-transcript writes below. A team
         // run lives wholly in its synced replica; routing those writes to the
@@ -344,13 +351,6 @@ impl AgentBackend for CodexBackend {
                 claimed,
             )?;
         }
-
-        if let OrdinaryStart::Pooled(ticket) = ordinary_start(orch, &config)? {
-            return start_pooled_thread(config, orch, super::pool::AttachmentKind::Session, ticket);
-        }
-
-        let start_time = std::time::Instant::now();
-        let session_id = Some(config.session_start.session_id().to_string());
 
         let runtime = orch.models_runtime();
         let codex_path = resolve_codex_cli(
@@ -689,8 +689,8 @@ impl AgentBackend for CodexBackend {
             let codex_auth = selection.identity.codex_auth.as_ref().ok_or_else(|| {
                 CompletionError::Upstream(crate::backends::codex::NO_CODEX_CREDENTIAL.to_string())
             })?;
-            let (server, ticket, _) =
-                acquire_shard(orch, codex_auth, None).map_err(CompletionError::Upstream)?;
+            let (server, _) =
+                acquire_pooled_server(orch, codex_auth).map_err(CompletionError::Upstream)?;
             let scratch = response_scratch_dir()?;
             let extras = request.options.clone();
             let spec = SessionSpec {
@@ -743,7 +743,6 @@ impl AgentBackend for CodexBackend {
             let (_attachment, notifications) = server
                 .attach(
                     &thread_id,
-                    ticket,
                     super::pool::AttachmentKind::OneShot,
                     None,
                     None,
@@ -804,7 +803,7 @@ impl AgentBackend for CodexBackend {
     fn ordinary_placement(
         &self,
         orch: &Orchestrator,
-        identity: Option<&cairn_core_base::identity::UserIdentity>,
+        identity: Option<&crate::identity::UserIdentity>,
     ) -> Option<crate::backends::OrdinaryPlacement> {
         let host = self
             .runtime_launch_capability(&crate::backends::RuntimeLaunch {
@@ -835,8 +834,11 @@ impl AgentBackend for CodexBackend {
                 host_requirement: RuntimeHostRequirement::ResidentOn(RuntimeHostKind::Runner),
                 claim: RuntimeResourceClaim {
                     resident_process_units: 1,
-                    // WHY: calls are classified before routing picks an account, so the key is
-                    // absent and start_call_run starts them outside admission (docs/runtime-admission.md).
+                    // The call funnel classifies runtime cost before Codex auth is
+                    // resolved. Durable admission must replace this provisional
+                    // claim with the exact pool_key_for_auth identity before
+                    // leasing; the synchronous local backstop may classify it
+                    // without turning existing Codex calls into launch failures.
                     server_instance_key: launch.server_instance_key.clone(),
                     logical_stream_units: 1,
                     estimated_memory_bytes: None,
@@ -942,7 +944,7 @@ pub(crate) fn codex_image_transport(
         .codex_auth
         .as_ref()
         .ok_or_else(|| crate::backends::codex::NO_CODEX_CREDENTIAL.to_string())?;
-    let (server, ticket, _) = acquire_shard(orch, codex_auth, None)?;
+    let (server, _) = acquire_pooled_server(orch, codex_auth)?;
     Ok(cairn_models::image::codex::CodexImages {
         session_host: orch.models_runtime().host.clone(),
         server: server.router(),
@@ -950,55 +952,32 @@ pub(crate) fn codex_image_transport(
         // removes what Codex saved for its thread.
         codex_home: super::cairn_codex_home(),
         http: cairn_models::image::http::HttpImages,
-        // One slot for the call, however many worker threads it opens.
-        slot: Some(Box::new(ticket)),
     })
 }
 
-/// The pooled app-server one slot on `codex_auth`'s key is on, started if it
-/// is a new shard, with that slot and the Cairn account the server's login
-/// belongs to. The slot is `ticket`, the one admission reserved for an
-/// ordinary session; every other open reserves its own here. Records
-/// nothing: a caller with a run reports a failure there itself.
-fn acquire_shard(
+/// The pooled app-server that serves `codex_auth`, started if none is running,
+/// and the Cairn account its login belongs to. Records nothing: a caller with
+/// a run reports a failure there itself.
+fn acquire_pooled_server(
     orch: &Orchestrator,
     codex_auth: &CodexAuth,
-    ticket: Option<super::pool::SlotTicket>,
-) -> Result<
-    (
-        Arc<super::pool::PooledAppServer>,
-        super::pool::SlotTicket,
-        Option<String>,
-    ),
-    String,
-> {
+) -> Result<(Arc<super::pool::PooledAppServer>, Option<String>), String> {
     let runtime = orch.models_runtime().clone();
     let (oauth_state, account_id) = codex_oauth_state(orch, codex_auth)?;
     // The release is part of the key, so after the managed Codex swaps, the
     // next call starts a server on the new release.
     let pool_key = super::placement::pool_key(orch, codex_auth);
-    let mut ticket = match ticket {
-        Some(ticket) if ticket.key() != pool_key => {
-            return Err(
-                "this session was admitted onto another pooled Codex server than its credential now names"
-                    .to_string(),
-            )
-        }
-        Some(ticket) => ticket,
-        None => orch.codex_pool.reserve_slot(&pool_key),
-    };
     orch.collect_warm_if_needed();
 
-    // Get-or-start the ticket's server (spawn + initialize + login run ONCE
-    // per shard, serialized by the pool's per-key init lock).
+    // Get-or-spawn the shared app-server (spawn + initialize + login run ONCE per
+    // key, serialized by the pool's per-key init lock).
     let codex_auth = codex_auth.clone();
-    let pool_key_for_record = pool_key.clone();
     let server = orch
         .codex_pool
-        .start_shard(&mut ticket, move |server_id| {
-            // Only a new server is refused: a slot on a running one never
-            // calls this, so calls on an existing shard go on. This is the
-            // one gate a provisional pooled call meets, since it starts
+        .ensure(&pool_key, move |server_id| {
+            // Only a new server is refused: `ensure` returns a running one
+            // without calling this, so calls on an existing pool go on. This
+            // is the one gate a provisional pooled call meets, since it starts
             // without a lease (cairn/6023).
             if let Some(floor) = orch.process_floor_refusal() {
                 return Err(format!(
@@ -1076,47 +1055,11 @@ fn acquire_shard(
                 .inspect_err(|_| {
                     revoke();
                 })?;
-            let pid = server_pid(&client);
-            orch.run_bearers.record_root(root, pid);
-            // Charged to its lane from here until its exit is confirmed.
-            let record = cairn_core_base::storage::PoolServerRecord {
-                server_id: server_id.to_string(),
-                pool_key: pool_key_for_record.clone(),
-                pid,
-                start_token: pid.and_then(cairn_common::process_identity::process_start_token),
-                boot_id: cairn_common::process_identity::boot_id(),
-                started_at: chrono::Utc::now().timestamp(),
-                exited_at: None,
-            };
-            // A server nobody records is charged to no lane and is out of
-            // reach of orphan reconciliation, so it is never published.
-            if let Err(error) = record_started_server(orch, record) {
-                revoke();
-                client.shutdown_and_reap(REAP_BOUND);
-                return Err(format!(
-                    "not publishing a Codex app-server it could not record: {error}"
-                ));
-            }
+            orch.run_bearers.record_root(root, server_pid(&client));
             Ok((client, super::pool::pool_host(orch, oauth_state)))
         })
         .map_err(|error| format!("Failed to start Codex app-server pool: {error}"))?;
-    Ok((server, ticket, account_id))
-}
-
-/// Record a shared server as started, charged to its lane until its exit is
-/// confirmed.
-fn record_started_server(
-    orch: &Orchestrator,
-    record: cairn_core_base::storage::PoolServerRecord,
-) -> Result<(), String> {
-    cairn_core_base::storage::run_db_blocking({
-        let db = orch.db.local.clone();
-        move || async move {
-            cairn_core_base::storage::record_pool_server(&db, &record)
-                .await
-                .map_err(|error| error.to_string())
-        }
-    })
+    Ok((server, account_id))
 }
 
 /// What a pooled session keeps with its attachment so its thread can be
@@ -1216,8 +1159,7 @@ pub(crate) fn reattach_pooled_session(
         .clone()
         .ok_or_else(|| "a session attachment without a run".to_string())?;
     let past = || std::time::Instant::now() >= deadline;
-    // The lost server has left lookup, so the slot lands on another shard.
-    let (server, ticket, _) = acquire_shard(orch, &recovery.codex_auth, None)?;
+    let (server, _) = acquire_pooled_server(orch, &recovery.codex_auth)?;
     if server.id() == identity.server_id {
         return Err("the lost server is still the pool's server for its key".to_string());
     }
@@ -1228,7 +1170,7 @@ pub(crate) fn reattach_pooled_session(
         .resume_permit(deadline)
         .ok_or_else(|| "no resume slot on the successor before the deadline".to_string())?;
     let mut reservation = server
-        .reserve(&identity.thread_id, ticket)
+        .reserve(&identity.thread_id)
         .map_err(|refused| refused.to_string())?;
     let client = server.router().client();
     // From the first request on, the successor may hold the thread: a
@@ -1277,20 +1219,6 @@ pub(crate) fn reattach_pooled_session(
         attachment.release();
         return Ok(Reattached::Superseded);
     }
-    // The session's admission now names the server it lives on, so the
-    // lease charges that one and not the lost one.
-    let concrete = super::pool::concrete_key(server.key(), server.id());
-    if let Err(error) = cairn_core_base::storage::run_db_blocking({
-        let db = orch.db.local.clone();
-        let run_id = run_id.clone();
-        move || async move {
-            cairn_core_base::storage::repoint_pooled_claim(&db, &run_id, &concrete)
-                .await
-                .map_err(|error| error.to_string())
-        }
-    }) {
-        log::warn!("codex pool: run {run_id}'s admission still names its lost server: {error}");
-    }
     // A run torn down after the move took its attachment with it.
     let Some(reader_identity) = orch.process_state.capture_process_identity(&run_id) else {
         log::warn!("codex pool: run {run_id} ended as its thread was resumed");
@@ -1327,53 +1255,51 @@ pub(crate) fn reattach_pooled_session(
     })
 }
 
-/// How an ordinary session starts.
-enum OrdinaryStart {
-    /// As a thread on the pool: on the slot admission reserved for it, or,
-    /// for a start admission never saw, on one it reserves itself.
-    Pooled(Option<super::pool::SlotTicket>),
-    /// In a Codex process of its own.
-    Dedicated,
-}
-
-/// What `config`'s session starts as. A launch starts exactly what admission
-/// reserved for it: the slot admission handed its start, or a process of its
-/// own. Anything that changed while it waited is caught before the start,
-/// which re-admits the launch instead, so one admitted onto the pool that
-/// arrives here with no slot is refused rather than started on something
-/// nobody reserved. A start admission never saw (a replacement's, say)
-/// follows the placement, and reserves its own slot.
-fn ordinary_start(orch: &Orchestrator, config: &SessionConfig) -> Result<OrdinaryStart, String> {
-    if let Some(ticket) = orch.codex_pool.take_admitted(&config.run_id) {
-        return Ok(OrdinaryStart::Pooled(Some(ticket)));
-    }
-    let admitted = cairn_core_base::storage::run_db_blocking({
+/// Whether `config`'s session starts as a thread on the pool. A launch starts
+/// what admission reserved for it: a dedicated reservation starts a process of
+/// its own. A pooled one starts on the pool unless the host can no longer pool
+/// it, in which case it starts dedicated and the launch records why, so the
+/// change is never silent. A start admission never saw (a replacement's, say)
+/// follows the placement alone.
+fn session_starts_pooled(orch: &Orchestrator, config: &SessionConfig) -> Result<bool, String> {
+    let admitted = crate::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let run_id = config.run_id.clone();
         move || async move {
-            cairn_core_base::storage::prepared_launch_capability_for_run(&db, &run_id)
+            crate::storage::prepared_launch_capability_for_run(&db, &run_id)
                 .await
                 .map_err(|error| error.to_string())
         }
     })?
     .map(|capability| capability.claim.server_instance_key.is_some());
-    match admitted {
-        Some(false) => Ok(OrdinaryStart::Dedicated),
-        Some(true) => Err(format!(
-            "run {} was admitted onto the Codex pool, but its start holds no slot there",
-            config.run_id
-        )),
-        None => {
-            let pooled = CodexBackend
-                .ordinary_placement(orch, config.identity.as_ref())
-                .is_some_and(|placement| placement.server_instance_key.is_some());
-            Ok(if pooled {
-                OrdinaryStart::Pooled(None)
-            } else {
-                OrdinaryStart::Dedicated
-            })
+    let placement = CodexBackend.ordinary_placement(orch, config.identity.as_ref());
+    let pooled_now = placement
+        .as_ref()
+        .is_some_and(|placement| placement.server_instance_key.is_some());
+    Ok(match admitted {
+        Some(false) => false,
+        Some(true) if pooled_now => true,
+        Some(true) => {
+            let reason = placement
+                .and_then(|placement| placement.pool_ineligible_reason)
+                .unwrap_or("unknown");
+            log::warn!(
+                "codex pool: run {} was admitted onto the pool and starts in a process of its own: {reason}",
+                config.run_id
+            );
+            crate::storage::run_db_blocking({
+                let db = orch.db.local.clone();
+                let run_id = config.run_id.clone();
+                move || async move {
+                    crate::storage::record_launch_route(&db, &run_id, "dedicated", Some(reason))
+                        .await
+                        .map_err(|error| error.to_string())
+                }
+            })?;
+            false
         }
-    }
+        None => pooled_now,
+    })
 }
 
 /// Start a run as a thread on the shared pooled Codex app-server (CAIRN-2549,
@@ -1387,7 +1313,6 @@ pub(crate) fn start_pooled_thread(
     config: SessionConfig,
     orch: &Orchestrator,
     kind: super::pool::AttachmentKind,
-    ticket: Option<super::pool::SlotTicket>,
 ) -> Result<(), String> {
     let session_kind = kind == super::pool::AttachmentKind::Session;
     let start_time = std::time::Instant::now();
@@ -1417,10 +1342,9 @@ pub(crate) fn start_pooled_thread(
         );
         return Err("Missing Codex credentials".to_string());
     };
-    let (server, ticket, account_id) =
-        acquire_shard(orch, &codex_auth, ticket).inspect_err(|error| {
-            insert_error_event(orch, &config.run_id, session_id.as_deref(), error);
-        })?;
+    let (server, account_id) = acquire_pooled_server(orch, &codex_auth).inspect_err(|error| {
+        insert_error_event(orch, &config.run_id, session_id.as_deref(), error);
+    })?;
 
     let workspace_instructions = crate::workspace::instructions::read_workspace_instructions();
     let prompt_segments = assemble_prompt_segments(
@@ -1461,19 +1385,11 @@ pub(crate) fn start_pooled_thread(
         SessionStart::Rewind { rewind, .. } => Some(rewind.conversation_id().to_string()),
         SessionStart::Fork { .. } | SessionStart::New { .. } => None,
     };
-    // The slot becomes that thread's; a fresh thread's slot waits as the
-    // ticket until the open names it.
-    let (mut reservation, mut ticket) = match known_thread.as_deref() {
-        Some(thread) => (
-            Some(
-                server
-                    .reserve(thread, ticket)
-                    .map_err(|refused| refused.to_string())?,
-            ),
-            None,
-        ),
-        None => (None, Some(ticket)),
-    };
+    let mut reservation = known_thread
+        .as_deref()
+        .map(|thread| server.reserve(thread))
+        .transpose()
+        .map_err(|refused| refused.to_string())?;
     let approval = crate::backends::approval_mode(config.permissions.fence);
     let base_instructions = base_instructions_from_segments(&prompt_segments);
     let developer_instructions = developer_instructions_from_segments(&prompt_segments);
@@ -1524,28 +1440,20 @@ pub(crate) fn start_pooled_thread(
     // Publish the thread's route and `threadId -> run` binding BEFORE
     // `turn/start`, so the first tool call routes to this run and the
     // dispatcher delivers this thread's notifications. A resume that rebuilt
-    // a fresh thread gives up its unopened reservation of the stale id and
-    // attaches the fresh thread on the same slot.
-    let fresh_slot = match reservation.take() {
+    // a fresh thread leaves its reservation unopened, and dropping it frees
+    // the stale id.
+    let attached = match reservation.take() {
         Some(mut reservation) if known_thread.as_deref() == Some(thread_id.as_str()) => {
             reservation.opened();
-            Err(reservation)
+            reservation.attach(
+                kind,
+                Some(&config.run_id),
+                session_id.as_deref(),
+                current_turn.clone(),
+            )
         }
-        Some(stale) => Ok(stale.into_ticket()),
-        None => Ok(ticket
-            .take()
-            .ok_or_else(|| "a pooled open lost its slot".to_string())?),
-    };
-    let attached = match fresh_slot {
-        Err(reservation) => reservation.attach(
-            kind,
-            Some(&config.run_id),
-            session_id.as_deref(),
-            current_turn.clone(),
-        ),
-        Ok(slot) => server.attach(
+        _ => server.attach(
             &thread_id,
-            slot,
             kind,
             Some(&config.run_id),
             session_id.as_deref(),
@@ -1693,10 +1601,10 @@ mod tests {
     use cairn_models::subscription::testing::RenewingCodex;
     use cairn_platform::services::process::RecordingProcessSpawner;
 
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
 
     /// An orchestrator renewing Codex tokens through `subscriptions`, whose
     /// every process spawn is recorded.
@@ -1704,7 +1612,7 @@ mod tests {
         name: &str,
         subscriptions: RenewingCodex,
     ) -> (Orchestrator, RecordingProcessSpawner) {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
         let root = tempfile::tempdir().unwrap().keep();
         let state = Arc::new(DbState::new(
             db,
@@ -1798,7 +1706,7 @@ mod tests {
             launching_orchestrator("codex-launch-refused", RenewingCodex::refusing()).await;
         let auth = expired_subscription();
 
-        let Err(_) = acquire_shard(&orch, &auth, None) else {
+        let Err(_) = acquire_pooled_server(&orch, &auth) else {
             panic!("a launch on dead tokens must be refused");
         };
 
@@ -1865,11 +1773,6 @@ mod tests {
         turns: Arc<std::sync::atomic::AtomicUsize>,
         /// Each server's notification stream, held open for the test.
         streams: Mutex<Vec<Box<dyn std::any::Any + Send>>>,
-        /// Whether each `thread/start` opens a thread of its own id rather
-        /// than `thread-fresh`, for tests that open many threads.
-        unique_threads: Arc<std::sync::atomic::AtomicBool>,
-        threads: Arc<std::sync::atomic::AtomicUsize>,
-        missing_threads: Arc<Mutex<std::collections::HashSet<String>>>,
     }
 
     impl ScriptedAppServer {
@@ -1880,9 +1783,6 @@ mod tests {
                 servers: Default::default(),
                 turns: Arc::default(),
                 streams: Mutex::default(),
-                unique_threads: Arc::default(),
-                threads: Arc::default(),
-                missing_threads: Arc::default(),
             }
         }
 
@@ -1944,7 +1844,6 @@ mod tests {
         match request["method"].as_str().unwrap_or_default() {
             "thread/resume" => thread(request["params"]["threadId"].as_str().unwrap_or("thread-s")),
             "thread/start" => thread("thread-fresh"),
-            "thread/fork" => thread("thread-forked"),
             "thread/revert" => json!({"result": {
                 "thread": {"id": "thread-s", "forkedFromId": null, "historyMode": "paginated"},
                 "turnsBackwardsCursor": null, "itemsBackwardsCursor": null
@@ -2001,26 +1900,9 @@ mod tests {
                 .servers
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             let sent = self.sent.clone();
-            let (unique, threads) = (self.unique_threads.clone(), self.threads.clone());
-            let missing_threads = self.missing_threads.clone();
             let (client, stream) = AppServerClient::for_test_with_notifications(
                 move |request| {
                     sent.lock().unwrap().push((ordinal, request.clone()));
-                    if request["method"] == "thread/resume" {
-                        if let Some(id) = request["params"]["threadId"].as_str() {
-                            if missing_threads.lock().unwrap().contains(id) {
-                                return Err(format!("no rollout found for thread id {id}"));
-                            }
-                        }
-                    }
-                    if request["method"] == "thread/start"
-                        && unique.load(std::sync::atomic::Ordering::SeqCst)
-                    {
-                        let n = threads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        return Ok(serde_json::json!({"result": {"thread": {
-                            "id": format!("thread-{n}"), "historyMode": "paginated"
-                        }}}));
-                    }
                     Ok(app_server_reply(request, &turns))
                 },
                 self.requests.clone(),
@@ -2186,7 +2068,7 @@ mod tests {
         );
         config.account_id = pinned_account(orch).await;
         let orch = orch.clone();
-        tokio::task::spawn_blocking(move || start_pooled_thread(config, &orch, kind, None))
+        tokio::task::spawn_blocking(move || start_pooled_thread(config, &orch, kind))
             .await
             .unwrap()
             .unwrap();
@@ -2630,7 +2512,7 @@ mod tests {
                 config
             }
         };
-        let try_start = |orch: &Orchestrator, config: SessionConfig| {
+        let start = |orch: &Orchestrator, config: SessionConfig| {
             let orch = orch.clone();
             async move {
                 tokio::task::spawn_blocking(move || {
@@ -2643,11 +2525,8 @@ mod tests {
                 })
                 .await
                 .unwrap()
+                .unwrap();
             }
-        };
-        let start = |orch: &Orchestrator, config: SessionConfig| {
-            let started = try_start(orch, config);
-            async move { started.await.unwrap() }
         };
 
         // Admitted onto the pool, on a host that can pool it.
@@ -2670,12 +2549,8 @@ mod tests {
             "admission keys the launch as the live pool keys its server"
         );
         assert_eq!(placement.pool_ineligible_reason, None);
-        let key = placement.server_instance_key.clone().unwrap();
-        let slot = orch.codex_pool.reserve_slot(&key);
-        admit_run_pool(&orch, Some(&slot.concrete_key())).await;
-        let admitted = orch.codex_pool.admit("run-pool", slot);
+        admit_run_pool(&orch, placement.server_instance_key.as_deref()).await;
         start(&orch, pooled).await;
-        drop(admitted);
         let attachment = orch.process_state.pooled_attachment("run-pool").unwrap();
         assert_eq!(
             attachment.kind(),
@@ -2703,118 +2578,13 @@ mod tests {
             "a dedicated server checks its own MCP attachment"
         );
 
-        // Admitted onto the pool, but its start holds no slot there: refused,
-        // never started dedicated on capacity nobody reserved.
-        let (orch, _requests, scripted) = pooled_fixture().await;
+        // Admitted onto the pool, but the host stopped serving its lineage
+        // socket before the start: never pooled, and never silently.
+        let (orch, _requests, _scripted) = pooled_fixture().await;
         admit_run_pool(&orch, Some("codex:stale@codex-1")).await;
         let stranded = config(&orch).await;
-        let refused = try_start(&orch, stranded).await.unwrap_err();
-        assert!(refused.contains("holds no slot"), "{refused}");
+        start(&orch, stranded).await;
         assert!(orch.process_state.pooled_attachment("run-pool").is_none());
-        assert_eq!(scripted.servers_started(), 0, "nothing started");
-    }
-
-    /// `run-pool`'s admission as a leased launch would see it, made
-    /// launchable: its turn awaits launch, and its model is a Codex one.
-    async fn leased_launch(
-        orch: &Orchestrator,
-        admitted: Option<&str>,
-    ) -> (
-        cairn_core_base::storage::AdmissionRequest,
-        cairn_core_base::storage::PreparedOrdinaryLaunch,
-    ) {
-        admit_run_pool(orch, admitted).await;
-        orch.db
-            .local
-            .execute_script(
-                "UPDATE turns SET state = 'pending' WHERE id = 'turn-pool';
-                 UPDATE prepared_ordinary_launches SET model = 'gpt-5.4' WHERE request_id = 'req-pool';",
-            )
-            .await
-            .unwrap();
-        (
-            cairn_core_base::storage::get_admission_request(&orch.db.local, "req-pool")
-                .await
-                .unwrap()
-                .unwrap(),
-            cairn_core_base::storage::get_prepared_ordinary_launch(&orch.db.local, "req-pool")
-                .await
-                .unwrap()
-                .unwrap(),
-        )
-    }
-
-    /// `req-pool`'s state, place in line, and the server its claim names.
-    async fn admission_row(orch: &Orchestrator) -> (String, i64, Option<String>) {
-        orch.db
-            .local
-            .query_opt(
-                "SELECT state, enqueue_seq,
-                        COALESCE(json_extract(claim_json, '$.serverInstanceKey'),
-                                 json_extract(claim_json, '$.server_instance_key'))
-                   FROM runtime_admission_requests WHERE request_id = 'req-pool'",
-                (),
-                |row| {
-                    Ok((
-                        cairn_db::storage::RowExt::text(row, 0)?,
-                        cairn_db::storage::RowExt::i64(row, 1)?,
-                        cairn_db::storage::RowExt::opt_text(row, 2)?,
-                    ))
-                },
-            )
-            .await
-            .unwrap()
-            .unwrap()
-    }
-
-    /// A leased launch whose placement changed while it waited is sent back
-    /// to the queue in its place, re-admitted as it now stands, before
-    /// anything starts: a launch admitted on another pool key (here, an
-    /// older Codex release) and one whose host stopped serving its lineage
-    /// socket. Its recorded route follows it.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_launch_whose_placement_changed_is_readmitted_before_it_starts() {
-        let start =
-            |orch: &Orchestrator,
-             lease: cairn_core_base::storage::AdmissionRequest,
-             snapshot: cairn_core_base::storage::PreparedOrdinaryLaunch| {
-                let orch = orch.clone();
-                async move {
-                    tokio::task::spawn_blocking(move || {
-                        crate::execution::jobs::start_leased_for_test(&orch, lease, snapshot, None)
-                    })
-                    .await
-                    .unwrap()
-                    .unwrap()
-                }
-            };
-
-        // Admitted on an older release's key.
-        let (orch, _requests, scripted) = pooled_fixture().await;
-        orch.run_bearers.mark_callback_socket_live();
-        let (lease, snapshot) = leased_launch(&orch, Some("codex:stale@codex-0.0.1")).await;
-        assert!(!start(&orch, lease, snapshot).await, "nothing started");
-        let now = CodexBackend.ordinary_placement(&orch, None).unwrap();
-        assert_eq!(
-            admission_row(&orch).await,
-            ("queued".to_string(), 1, now.server_instance_key.clone()),
-            "back in its place, admitted as it now stands"
-        );
-        assert_eq!(
-            launch_route(&orch).await.0.as_deref(),
-            Some(if now.server_instance_key.is_some() {
-                "pooled"
-            } else {
-                "dedicated"
-            })
-        );
-        assert_eq!(scripted.servers_started(), 0);
-
-        // Admitted onto the pool; the lineage socket is down at its start.
-        let (orch, _requests, scripted) = pooled_fixture().await;
-        let (lease, snapshot) = leased_launch(&orch, Some("codex:k@codex-1#codex-pool-1-0")).await;
-        assert!(!start(&orch, lease, snapshot).await, "nothing started");
-        assert_eq!(admission_row(&orch).await, ("queued".to_string(), 1, None));
         assert_eq!(
             launch_route(&orch).await,
             (
@@ -2822,427 +2592,12 @@ mod tests {
                 Some("no_lineage_socket".to_string())
             )
         );
-        assert_eq!(scripted.servers_started(), 0);
-    }
-
-    /// A pooled session resumed on a successor after its server was lost:
-    /// its admission names the successor, so the lease charges that server.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_recovered_session_s_claim_names_its_successor() {
-        let (orch, _requests, scripted) = pooled_fixture().await;
-        admit_run_pool(&orch, Some("codex:k@codex-1#lost")).await;
-        orch.db
-            .local
-            .execute(
-                "UPDATE runtime_admission_requests SET state = 'active' WHERE request_id = 'req-pool'",
-                (),
-            )
-            .await
-            .unwrap();
-        start_pooled(&orch, super::super::pool::AttachmentKind::Session).await;
-        orch.process_state.set_current_turn_id("run-pool", None);
-        let lost = orch
-            .process_state
-            .pooled_attachment("run-pool")
-            .unwrap()
-            .identity()
-            .clone();
-        scripted.streams.lock().unwrap().clear();
-        assert!(eventually(|| orch
-            .process_state
-            .pooled_attachment("run-pool")
-            .is_some_and(
-                |current| current.identity().server_id != lost.server_id
-            )));
-        let successor = orch
-            .process_state
-            .pooled_attachment("run-pool")
-            .unwrap()
-            .identity()
-            .server_id
-            .clone();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        loop {
-            let claimed = admission_row(&orch).await.2;
-            if claimed
-                .as_deref()
-                .is_some_and(|key| key.ends_with(&format!("#{successor}")))
-                || std::time::Instant::now() > deadline
-            {
-                assert!(
-                    claimed.unwrap().ends_with(&format!("#{successor}")),
-                    "the claim names the successor"
-                );
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
-    }
-
-    /// A shard whose server cannot be recorded is never published: the open
-    /// fails, the started process is let go, and the pool holds nothing.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_shard_it_cannot_record_is_never_published() {
-        let (orch, _requests, scripted) = pooled_fixture().await;
-        orch.db
-            .local
-            .exclusive(|conn| {
-                Box::pin(async move {
-                    conn.execute("DROP TABLE codex_pool_servers", ()).await?;
-                    Ok(())
-                })
-            })
-            .await
-            .unwrap();
-        let auth = CodexAuth::OAuthToken(live_subscription());
-        let refused = {
-            let orch = orch.clone();
-            tokio::task::spawn_blocking(move || acquire_shard(&orch, &auth, None).err())
-                .await
-                .unwrap()
-        }
-        .expect("the open is refused");
-        assert!(refused.contains("could not record"), "{refused}");
-        assert_eq!(scripted.servers_started(), 1, "it was started, then let go");
-        assert!(
-            orch.codex_pool.snapshot().servers.is_empty(),
-            "nothing published"
-        );
-    }
-
-    /// One hundred ordinary Codex launches queued on one pool key, promoted
-    /// by the real admission pass (lease, pin, detached start, ticket to
-    /// thread): their attachments and their concrete active claims split 64
-    /// and 36 across two servers, which are charged two units in all.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-    async fn a_hundred_admitted_launches_fill_two_shards_charged_two_units() {
-        let (orch, _requests, scripted) = pooled_fixture().await;
-        scripted
-            .unique_threads
-            .store(true, std::sync::atomic::Ordering::SeqCst);
-        orch.run_bearers.mark_callback_socket_live();
-        orch.update_settings(crate::models::UpdateSettings {
-            private_dedicated_process_capacity: Some(2),
-            ..Default::default()
-        })
-        .unwrap();
-        let key = CodexBackend
-            .ordinary_placement(&orch, None)
-            .and_then(|placement| placement.server_instance_key)
-            .expect("the fixture's identity pools");
-        const LAUNCHES: u32 = 100;
-        for n in 1..=LAUNCHES {
-            orch.db.local.execute_script(format!("\
-                INSERT INTO jobs(id, project_id, issue_id, node_name, uri_segment, status, current_session_id, created_at, updated_at)\
-                    VALUES('job-{n}', 'project-pool', 'issue-pool', 'builder{n}', 'builder{n}', 'running', 'session-{n}', 1, 1);\
-                INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)\
-                    VALUES('session-{n}', 'job-{n}', 'codex', 'open', 1, 1, 1);\
-                INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)\
-                    VALUES('run-{n}', 'project-pool', 'job-{n}', 'starting', 'session-{n}', 1, 1);\
-                INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)\
-                    VALUES('turn-{n}', 'session-{n}', 'run-{n}', 'job-{n}', 1, 'pending', 'resume', 1, 1);\
-                INSERT INTO events(id, run_id, turn_id, sequence, event_type, data, timestamp, created_at)\
-                    VALUES('event-{n}', 'run-{n}', 'turn-{n}', 1, 'user', '{{\"eventType\":\"user\",\"content\":\"go {n}\",\"isError\":false}}', 1, 1);\
-                INSERT INTO runtime_admission_requests(request_id, workspace_key, resource_lane, launch_key, claim_json, priority, enqueue_seq, state, lease_owner, lease_generation, lease_expires_at, created_at, updated_at)\
-                    VALUES('req-{n}', 'private-runtime', 'codex-session-process', 'ordinary:run-{n}', '{{\"residentProcessUnits\":1,\"serverInstanceKey\":\"{key}\",\"logicalStreamUnits\":1}}', 0, {n}, 'queued', NULL, 0, NULL, 1, 1);"
-            )).await.unwrap();
-            cairn_core_base::storage::persist_prepared_ordinary_launch(
-                &orch.db.local,
-                cairn_core_base::storage::PreparedOrdinaryLaunch {
-                    launch_branch: None,
-                    resume_json: None,
-                    request_id: format!("req-{n}"),
-                    job_id: format!("job-{n}"),
-                    run_id: format!("run-{n}"),
-                    session_id: format!("session-{n}"),
-                    turn_id: format!("turn-{n}"),
-                    execution_id: String::new(),
-                    prompt: format!("go {n}"),
-                    reason: crate::models::TurnStartReason::FollowUp,
-                    session_start: cairn_core_base::storage::PreparedSessionStart::New {
-                        session_id: format!("session-{n}"),
-                    },
-                    model: "gpt-5.4".into(),
-                    agent_config: serde_json::Value::Null,
-                    output_schema: None,
-                    runtime_capability: serde_json::from_value(serde_json::json!({
-                        "class": "multiplexed_server",
-                        "lane": "codex-session-process",
-                        "host_requirement": {"requirement": "resident_on", "host_kind": "runner"},
-                        "claim": {
-                            "resident_process_units": 1,
-                            "server_instance_key": key,
-                            "logical_stream_units": 1,
-                            "estimated_memory_bytes": null
-                        },
-                        "supports_warm_reuse": true,
-                        "provider": "codex"
-                    }))
-                    .unwrap(),
-                    provider_account_id: None,
-                    identity_override: None,
-                    origin: cairn_core_base::storage::LaunchOrigin::Background,
-                    created_at: 1,
-                },
-            )
-            .await
-            .unwrap();
-        }
-        orch.mark_startup_recovery_ready();
-        let began = std::time::Instant::now();
-        crate::execution::jobs::promote_private_lane(&orch, "codex-session-process");
-        let attached = |orch: &Orchestrator| {
-            (1..=LAUNCHES)
-                .filter_map(|n| orch.process_state.pooled_attachment(&format!("run-{n}")))
-                .map(|attachment| attachment.identity().server_id.clone())
-                .collect::<Vec<_>>()
-        };
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
-        let active = |orch: &Orchestrator| {
-            let db = orch.db.local.clone();
-            async move {
-                db.query_opt_i64(
-                    "SELECT COUNT(*) FROM runtime_admission_requests
-                      WHERE request_id LIKE 'req-%' AND state = 'active'",
-                    (),
-                )
-                .await
-                .unwrap()
-                .unwrap_or(0)
-            }
-        };
-        while (attached(&orch).len() < LAUNCHES as usize
-            || active(&orch).await < i64::from(LAUNCHES))
-            && std::time::Instant::now() < deadline
-        {
-            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        }
-        let elapsed = began.elapsed();
-        let states = orch
-            .db
-            .local
-            .query_all(
-                "SELECT state || ':' || COALESCE(failure_detail, '') FROM runtime_admission_requests
-                  WHERE request_id LIKE 'req-%' GROUP BY state, failure_detail",
-                (),
-                |row| cairn_db::storage::RowExt::text(row, 0),
-            )
-            .await
-            .unwrap();
-        let servers = attached(&orch);
-        assert_eq!(
-            servers.len(),
-            LAUNCHES as usize,
-            "every launch attached; admission rows {states:?}"
-        );
-        let split = |keys: Vec<String>| {
-            let mut per: BTreeMap<String, usize> = BTreeMap::new();
-            for key in keys {
-                *per.entry(key).or_default() += 1;
-            }
-            let mut counts: Vec<usize> = per.values().copied().collect();
-            counts.sort_unstable();
-            (per, counts)
-        };
-        let (by_server, counts) = split(servers);
-        assert_eq!(counts, [36, 64], "attachments per server");
-        assert_eq!(scripted.servers_started(), 2);
-        let claims = orch
-            .db
-            .local
-            .query_all(
-                "SELECT COALESCE(json_extract(claim_json, '$.serverInstanceKey'), '')
-                   FROM runtime_admission_requests WHERE request_id LIKE 'req-%' AND state = 'active'",
-                (),
-                |row| cairn_db::storage::RowExt::text(row, 0),
-            )
-            .await
-            .unwrap();
-        let (by_claim, claim_counts) = split(claims);
-        assert_eq!(claim_counts, [36, 64], "concrete active claims per server");
-        for (server, count) in &by_server {
-            assert_eq!(
-                by_claim.get(&super::super::pool::concrete_key(&key, server)),
-                Some(count),
-                "each claim names the server its thread is on"
-            );
-        }
-        cairn_core_base::storage::enqueue_admission_request(
-            &orch.db.local,
-            cairn_core_base::storage::NewAdmissionRequest {
-                request_id: "dedicated".into(),
-                workspace_key: "private-runtime".into(),
-                resource_lane: "codex-session-process".into(),
-                launch_key: "dedicated".into(),
-                resource_claim: cairn_core_base::storage::RuntimeResourceClaim {
-                    resident_process_units: 1,
-                    server_instance_key: None,
-                    logical_stream_units: 1,
-                    estimated_memory_bytes: None,
-                    requires_network: false,
-                },
-                urgent: false,
-                now: 1,
-            },
-        )
-        .await
-        .unwrap();
-        let decision = cairn_core_base::storage::lease_next_admission_within(
-            &orch.db.local,
-            "private-runtime",
-            "codex-session-process",
-            "runner",
-            10,
-            300,
-            cairn_core_base::storage::RuntimeResourceCapacity {
-                resident_process_units: 2,
-                logical_stream_units: u32::MAX,
-            },
-            None,
-            None,
-            cairn_core_base::storage::MemoryPriority::Interactive,
-            None,
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert!(
-            matches!(
-                decision,
-                cairn_core_base::storage::LeaseDecision::Blocked {
-                    shortfall: cairn_core_base::storage::LaneShortfall::Units { active: 2, .. },
-                    ..
-                }
-            ),
-            "two servers, two units: {decision:?}"
-        );
-        println!(
-            "codex pool admission stress: {LAUNCHES} launches promoted, leased, pinned and attached in {elapsed:?}; per server {counts:?}"
-        );
-    }
-
-    /// One hundred sessions on one key take exactly two shards (64 and 36),
-    /// each with one open server row, and the lane is charged two units for
-    /// them. Records how long each slot took, for execution's review.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn a_hundred_sessions_on_one_key_fill_two_shards_charged_two_units() {
-        let (orch, _requests, scripted) = pooled_fixture().await;
-        orch.run_bearers.mark_callback_socket_live();
-        let auth = CodexAuth::OAuthToken(live_subscription());
-        let held = {
-            let orch = orch.clone();
-            tokio::task::spawn_blocking(move || {
-                (0..100)
-                    .map(|_| {
-                        let began = std::time::Instant::now();
-                        let (server, ticket, _) = acquire_shard(&orch, &auth, None).unwrap();
-                        (server.id().to_string(), ticket, began.elapsed())
-                    })
-                    .collect::<Vec<_>>()
-            })
-            .await
-            .unwrap()
-        };
-        let mut per_server: BTreeMap<String, usize> = BTreeMap::new();
-        for (server, _, _) in &held {
-            *per_server.entry(server.clone()).or_default() += 1;
-        }
-        let mut counts: Vec<usize> = per_server.values().copied().collect();
-        counts.sort_unstable();
-        assert_eq!(counts, [36, 64]);
-        assert_eq!(scripted.servers_started(), 2);
-        let open = orch
-            .db
-            .local
-            .query_opt_i64(
-                "SELECT COUNT(*) FROM codex_pool_servers WHERE exited_at IS NULL AND resource_lane = 'codex-session-process'",
-                (),
-            )
-            .await
-            .unwrap()
-            .unwrap_or(0);
-        assert_eq!(open, 2);
-
-        // A process of its own waits under a ceiling of two units, and leases
-        // under three: the two servers are charged one unit each.
-        cairn_core_base::storage::enqueue_admission_request(
-            &orch.db.local,
-            cairn_core_base::storage::NewAdmissionRequest {
-                request_id: "dedicated".into(),
-                workspace_key: "w".into(),
-                resource_lane: "codex-session-process".into(),
-                launch_key: "dedicated".into(),
-                resource_claim: cairn_core_base::storage::RuntimeResourceClaim {
-                    resident_process_units: 1,
-                    server_instance_key: None,
-                    logical_stream_units: 1,
-                    estimated_memory_bytes: None,
-                    requires_network: false,
-                },
-                urgent: false,
-                now: 1,
-            },
-        )
-        .await
-        .unwrap();
-        let lease = |units: u32| {
-            let db = orch.db.local.clone();
-            async move {
-                cairn_core_base::storage::lease_next_admission_within(
-                    &db,
-                    "w",
-                    "codex-session-process",
-                    "runner",
-                    10,
-                    300,
-                    cairn_core_base::storage::RuntimeResourceCapacity {
-                        resident_process_units: units,
-                        logical_stream_units: u32::MAX,
-                    },
-                    None,
-                    None,
-                    cairn_core_base::storage::MemoryPriority::Interactive,
-                    None,
-                    None,
-                    None,
-                )
-                .await
-                .unwrap()
-            }
-        };
-        assert!(matches!(
-            lease(2).await,
-            cairn_core_base::storage::LeaseDecision::Blocked {
-                shortfall: cairn_core_base::storage::LaneShortfall::Units { active: 2, .. },
-                ..
-            }
-        ));
-        assert!(matches!(
-            lease(3).await,
-            cairn_core_base::storage::LeaseDecision::Leased(_)
-        ));
-
-        let mut timings: Vec<u128> = held.iter().map(|(_, _, took)| took.as_micros()).collect();
-        timings.sort_unstable();
-        println!(
-            "codex pool stress: 100 slots on one key; per-slot micros min {} p50 {} p90 {} max {}; shards {counts:?}",
-            timings[0], timings[50], timings[90], timings[99]
-        );
-    }
-
-    mod pool_admission {
-        include!("pool_admission_tests.rs");
-    }
-
-    mod pool_rollout {
-        include!("pool_rollout_tests.rs");
     }
 
     /// A message replacement installed with `continuation`, whose successor
     /// is `run` on turn `turn-<id>`.
     async fn install_replacement(
-        db: &cairn_core_base::storage::LocalDb,
+        db: &crate::storage::LocalDb,
         id: &str,
         run: &str,
         continuation: &crate::execution::jobs::replacement::ReplacementContinuation,

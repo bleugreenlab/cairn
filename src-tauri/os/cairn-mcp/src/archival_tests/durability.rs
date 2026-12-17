@@ -198,7 +198,7 @@ async fn archive_survives_branch_deletion_and_gc() {
 
     // No live range resolves (the branch is gone and there is no jj binary), so
     // the node diff falls back to the archived history.
-    let diff = cairn_core_base::diff::node_base_tip_diff(&db, "job", "", Path::new("/nonexistent"))
+    let diff = cairn_core::diff::node_base_tip_diff(&db, "job", "", Path::new("/nonexistent"))
         .await
         .unwrap()
         .expect("the archived history renders the node diff");
@@ -388,7 +388,7 @@ async fn execution_spanning_two_branches_archives_each_against_its_own() {
     let by_id: HashMap<&str, &Event> = reconstructed.iter().map(|e| (e.id.as_str(), e)).collect();
     assert_eq!(tool_result_of(by_id["e-p1"]), stored_plan);
     assert_eq!(tool_result_of(by_id["e-r1"]), stored_c);
-    let diff = cairn_core_base::diff::node_base_tip_diff(&db, "job", "", Path::new("/nonexistent"))
+    let diff = cairn_core::diff::node_base_tip_diff(&db, "job", "", Path::new("/nonexistent"))
         .await
         .unwrap()
         .expect("the builder's archived range renders its node diff");

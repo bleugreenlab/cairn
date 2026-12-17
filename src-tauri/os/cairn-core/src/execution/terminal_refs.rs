@@ -11,7 +11,7 @@
 //! caller happens to own a same-slug terminal it binds that one instead and
 //! reports success on a different process's output.
 
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::{self as uri, CairnResource};
 
@@ -167,7 +167,7 @@ pub async fn terminal_owner(
 
 /// [`terminal_owner`] on the caller's connection.
 pub(crate) async fn terminal_owner_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     resource: &CairnResource,
 ) -> DbResult<Option<TerminalOwner>> {
     let (project, number, exec_seq, node_id, task_name) = match resource {
@@ -198,19 +198,17 @@ pub(crate) async fn terminal_owner_conn(
                 .map(|project_id| TerminalOwner::Project { project_id }));
         }
         _ => {
-            return Err(cairn_core_base::storage::DbError::Row(format!(
+            return Err(crate::storage::DbError::Row(format!(
                 "{} is not a terminal URI",
                 resource.to_uri()
             )))
         }
     };
-    Ok(
-        cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
-            conn, project, number, exec_seq, node_id, task_name,
-        )
-        .await?
-        .map(|job_id| TerminalOwner::Job { job_id }),
+    Ok(crate::jobs::queries::job_id_for_node_coordinate_conn(
+        conn, project, number, exec_seq, node_id, task_name,
     )
+    .await?
+    .map(|job_id| TerminalOwner::Job { job_id }))
 }
 
 /// Whether the terminal at canonical `uri` is still live (running, recovering,
@@ -218,7 +216,7 @@ pub(crate) async fn terminal_owner_conn(
 /// reconciler's rule: a terminal whose row reads `exited`, or that has no row
 /// or owner at all, owes its subscribers nothing more.
 pub(crate) async fn terminal_is_live_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     uri: &str,
 ) -> DbResult<bool> {
     let Some(resource) = terminal_resource(uri) else {
@@ -293,7 +291,7 @@ async fn project_id_for_key(db: &LocalDb, project_key: &str) -> DbResult<Option<
 }
 
 async fn project_id_for_key_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_key: &str,
 ) -> DbResult<Option<String>> {
     let key = uri::canonical_project(project_key);
@@ -561,7 +559,7 @@ mod tests {
     /// tries a node terminal, learns it is on the wrong platform, and switches
     /// to the project terminal.
     async fn seed_same_slug_scopes(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO workspaces (id,name,created_at,updated_at) VALUES ('w','W',1,1);
              INSERT INTO projects (id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES ('p','w','Cairn','cairn','/tmp/p',1,1);

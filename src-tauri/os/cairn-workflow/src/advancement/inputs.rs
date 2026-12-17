@@ -1,25 +1,44 @@
+/// Resolved input from an upstream job's artifact.
 #[derive(Debug, Clone)]
 pub struct ResolvedInput {
     pub artifact_type: String,
     pub data: serde_json::Value,
+    /// The stored artifact version this input resolved to. `None` for trigger
+    /// context, static content, and transcript fallbacks: those have no version
+    /// chain a later write could supersede.
     pub source: Option<ArtifactInputSource>,
 }
 
+/// Which stored artifact version a launch input resolved to, and how the
+/// consumer receives it. This is the structural record of what a job was
+/// launched with, so a later revision of the same artifact can be delivered to
+/// it as a diff against exactly the version it holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ArtifactInputSource {
     pub producer_job_id: String,
+    /// The artifact's name, the key of its version chain on the producer.
     pub output_name: String,
     pub version: i64,
+    /// The artifact's canonical resource URI: the producer's home URI plus the
+    /// artifact name, the same address the write path reports.
     pub uri: String,
     pub delivery: InputDelivery,
 }
 
+/// How an artifact input reaches its consumer, decided by the port its context
+/// edge lands on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InputDelivery {
+    /// `context-in`: the content is embedded in the launch prompt.
     Content,
+    /// `context-ref`: only the URI and version are given; the consumer reads
+    /// the current version itself.
     Reference,
 }
 
+/// The line set beside an embedded artifact naming where it lives and which
+/// version the prompt holds. The text below it is a launch snapshot; the
+/// artifact is what stays true.
 fn authority_note(source: &ArtifactInputSource) -> String {
     format!(
         "> Embedded below: version {} of `{}`, as it stood when you launched. The artifact is authoritative. If it is revised while you work, the revision reaches you as a message carrying the changes, and it supersedes this copy.",
@@ -27,6 +46,8 @@ fn authority_note(source: &ArtifactInputSource) -> String {
     )
 }
 
+/// A referenced artifact: its identity and the version current at launch, never
+/// its content, so nothing in the prompt can be mistaken for the current text.
 fn format_reference(input: &ResolvedInput, source: &ArtifactInputSource) -> String {
     let heading = input
         .data
@@ -40,6 +61,7 @@ fn format_reference(input: &ResolvedInput, source: &ArtifactInputSource) -> Stri
     )
 }
 
+/// Format resolved inputs as markdown for injection into agent prompt.
 pub fn format_resolved_inputs(inputs: &[ResolvedInput]) -> String {
     if inputs.is_empty() {
         return String::new();
@@ -61,6 +83,7 @@ pub fn format_resolved_inputs(inputs: &[ResolvedInput]) -> String {
                 let has_event = input.data.get("event").is_some();
                 let mut parts = Vec::new();
 
+                // Accumulated triggers: multiple source issues
                 if let Some(issues_arr) = input.data.get("issues").and_then(|v| v.as_array()) {
                     let mut section = "## Source Issues\n\nThe following issues' jobs contributed to this batch:\n".to_string();
                     for issue in issues_arr {
@@ -80,6 +103,7 @@ pub fn format_resolved_inputs(inputs: &[ResolvedInput]) -> String {
                     }
                     parts.push(section);
                 } else if let Some(issue) = input.data.get("issue") {
+                    // Single event trigger: one source issue
                     let title = issue
                         .get("title")
                         .and_then(|v| v.as_str())
@@ -101,6 +125,12 @@ pub fn format_resolved_inputs(inputs: &[ResolvedInput]) -> String {
                         }
                         parts.push(section);
                     } else if is_thread && !description.is_empty() {
+                        // A thread opens with what the user said, verbatim. Its
+                        // title is a NAME for a place — usually derived from this
+                        // very message — so leading with it as a heading states
+                        // the message twice and dresses a conversation up as a
+                        // work item. An issue keeps the heading: there the title
+                        // is the objective, and the body is its detail.
                         parts.push(description.to_string());
                     } else if description.is_empty() {
                         parts.push(format!("# {}", title));

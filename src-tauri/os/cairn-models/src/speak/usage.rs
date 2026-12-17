@@ -1,3 +1,18 @@
+//! What one utterance consumed, counted on the wire and summed across
+//! segments.
+//!
+//! | Source | Meter |
+//! |---|---|
+//! | characters the facet sent (every wire) | Input, Characters |
+//! | PCM samples received ÷ sample rate (PCM only) | Output, Audio, Seconds |
+//! | OpenAI SSE `usage.input_tokens` | Input, Tokens |
+//! | OpenAI SSE `usage.output_tokens` | Output, Audio, Tokens |
+//!
+//! Characters and PCM samples are counted exactly by the facet, which is what
+//! lets ElevenLabs (whose socket reports no usage but bills input characters)
+//! be accounted at all. Seconds are whole units on the meter, so the exact
+//! sample count is rounded up, the way per-second billing rounds.
+
 use cairn_models_types::catalog::Modality;
 use cairn_models_types::usage::{BillingUnit, Charge, Measure, Meter, MeteredUsage};
 
@@ -12,14 +27,17 @@ pub(super) struct Tally {
 }
 
 impl Tally {
+    /// `text` went to the provider.
     pub(super) fn sent(&mut self, text: &str) {
         self.characters += text.chars().count() as u64;
     }
 
+    /// `bytes` of audio came back.
     pub(super) fn received(&mut self, bytes: usize) {
         self.audio_bytes += bytes as u64;
     }
 
+    /// A clip's provider reported `usage`.
     pub(super) fn reported(&mut self, usage: Option<ClipUsage>) {
         if let Some(usage) = usage {
             *self.input_tokens.get_or_insert(0) += usage.input_tokens;
@@ -85,6 +103,7 @@ mod tests {
         assert_eq!(pcm.quantity(Charge::Input, BillingUnit::Tokens), None);
         let mp3 = tally.metered(&AudioFormat::any(AudioEncoding::Mp3));
         assert_eq!(mp3.quantity(Charge::Output, BillingUnit::Seconds), None);
+        // A partial second is a whole one on the meter.
         tally.received(2);
         let pcm = tally.metered(&AudioFormat::pcm(24_000));
         assert_eq!(pcm.quantity(Charge::Output, BillingUnit::Seconds), Some(2));

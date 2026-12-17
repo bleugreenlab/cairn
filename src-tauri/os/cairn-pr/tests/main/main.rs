@@ -1,3 +1,5 @@
+//! Pull-request integration tests with the real PR surface installed.
+
 #[path = "../../../cairn-core/tests/main/common/repo.rs"]
 #[allow(dead_code)]
 mod common;

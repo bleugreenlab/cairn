@@ -1,3 +1,8 @@
+//! A routed batch's own fence crossing, driven through the real `run` host.
+//! Moved from cairn-core `tests/main/run_fence_suspend_resume.rs`: these
+//! cases need `cairn_mcp::handlers::run::handle_run`, which sits above the
+//! engine.
+
 mod seeded;
 
 use crate::common;
@@ -7,19 +12,44 @@ use std::sync::{Arc, Mutex};
 use crate::run_fence_suspend_resume_fixtures::{
     delivered_text, operator_approval, stranded_running_turns,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
+
+// ── A routed batch's own fence crossing (cairn/9123) ───────────────────────────
+//
+// The cases above seed the state a suspension leaves behind. These drive it. A
+// real `run` batch from an `ask`-fenced agent is placed on the test machine;
+// once its item has run, the machine raises a sandbox denial for it through
+// `Fleet::handle_runner_callback` with the batch's live context, as `cairn-exec`
+// does after a denied attempt, and reports the item the way `cairn-exec`
+// reports that callback's answer. The refusal is injected, so nothing is ever
+// actually fenced: the command is a benign `echo` run with no confinement.
+//
+// The provider is an in-memory process recording every prompt written to it.
+// The batch's call reaches `handle_run` stamped model-facing with no
+// tool-use id, as every MCP-hosted call does, and is bound through the turn's
+// recorded `run` call.
+//
+// The clock runs for real until the permission exists, then is paused, so the
+// relayed inline budget, the park grace and the answer are placed exactly.
+// While paused, every wait drives its future against `yield_now` instead of
+// sleeping: an idle runtime would let Tokio auto-advance through the 250 ms
+// park grace while a database write is in flight.
 
 const ROUTED_RUN: &str = "run-routed";
 const ROUTED_JOB: &str = "job-run-routed";
 const ROUTED_SESSION: &str = "session-routed";
 const ROUTED_TURN: &str = "turn-routed";
 const ROUTED_CALL: &str = "toolu-routed-run";
+/// The item the machine reports refused. Its output token is not in its
+/// command text, so a result carrying it is the command's output.
 const GUARDED_COMMAND: &str = "printf 'GUARDED%s\\n' -OUTPUT";
 const GUARDED_OUTPUT: &str = "GUARDED-OUTPUT";
+/// A sibling in the same batch, which runs once and is never refused.
 const SIBLING_COMMAND: &str = "printf 'SIBLING%s\\n' -RAN";
 const SIBLING_OUTPUT: &str = "SIBLING-RAN";
 const GUARDED_PATH: &str = "/outside/guarded-test-file";
 const DENIAL_NOTE: &str = "write it under $TMPDIR instead";
+/// `cairn-exec`'s body for an item whose fence callback answered `Suspended`.
 const EXECUTOR_SUSPENDED_BODY: &str = "Execution suspended while awaiting a runner fence decision.";
 
 fn routed_batch() -> serde_json::Value {
@@ -33,12 +63,19 @@ struct RoutedCrossing {
     db: Arc<LocalDb>,
     orch: cairn_core::internal::orchestrator::Orchestrator,
     cwd: String,
+    /// Every prompt written to the provider's stdin.
     delivered: Arc<Mutex<Vec<u8>>>,
+    /// Opened when the machine may raise its denial.
     raise: tokio::sync::watch::Sender<bool>,
+    /// The latest callback answer the runner gave.
     answered: tokio::sync::watch::Receiver<Option<String>>,
+    /// Every batch the machine was granted, in order.
     grants: Arc<Mutex<Vec<common::ScriptedGrant>>>,
 }
 
+/// Report item `index` as `cairn-exec` reports this callback answer
+/// (`execute_process_item_with_observer`). An approval reruns the item, which
+/// for this command reproduces the outcome already in hand.
 fn report_as_cairn_exec(
     mut outcome: cairn_common::executor_protocol::CellOutcome,
     index: usize,
@@ -76,6 +113,9 @@ fn report_as_cairn_exec(
     outcome
 }
 
+/// An `ask`-fenced agent mid-turn on a warm recording process, whose turn
+/// has recorded the `run` call. When `raises`, the machine raises a denial for
+/// the guarded item of the first batch holding it, once `raise` opens.
 async fn routed_crossing(raises: bool) -> RoutedCrossing {
     use cairn_common::executor_protocol::{
         CrossingAccess, CrossingRerun, RunnerCallback, SandboxDenial,
@@ -172,6 +212,9 @@ async fn routed_crossing(raises: bool) -> RoutedCrossing {
 }
 
 impl RoutedCrossing {
+    /// The batch's call, as the MCP transport delivers it: model-facing and
+    /// without a tool-use id. Only a model-facing call may claim the turn's
+    /// recorded `run` invocation; a program's unstamped call never does.
     fn call(&self) -> tokio::task::JoinHandle<String> {
         let mut payload = routed_batch();
         cairn_common::protocol::stamp_callback_origin(
@@ -219,6 +262,7 @@ impl RoutedCrossing {
         self.permissions().await.into_iter().next()
     }
 
+    /// The crossing's descriptor: the key a session grant is held under.
     async fn descriptor(&self) -> String {
         self.db
             .query_text(
@@ -231,6 +275,7 @@ impl RoutedCrossing {
             .expect("the crossing names its descriptor")
     }
 
+    /// `(status, response)` of the crossing's permission.
     async fn permission_response(&self) -> (String, Option<String>) {
         self.db
             .query_one(
@@ -242,6 +287,7 @@ impl RoutedCrossing {
             .unwrap()
     }
 
+    /// `(state, resolution)` of the batch's outer wait, if it was held.
     async fn outer_wait(&self) -> Option<(String, Option<String>)> {
         self.db
             .read(|conn| {
@@ -263,6 +309,7 @@ impl RoutedCrossing {
             .unwrap()
     }
 
+    /// Every stored tool result for the batch's own call.
     async fn call_results(&self) -> Vec<String> {
         self.db
             .read(|conn| {
@@ -286,6 +333,8 @@ impl RoutedCrossing {
             .unwrap()
     }
 
+    /// `(id, state, start_reason, end_reason)` of every turn after the
+    /// predecessor.
     async fn successors(&self) -> Vec<(String, String, String, Option<String>)> {
         self.db
             .read(|conn| {
@@ -309,6 +358,8 @@ impl RoutedCrossing {
             .unwrap()
     }
 
+    /// Whether the job continued: the call has a result, a successor started,
+    /// and the provider was prompted with `token`.
     async fn continued_with(&self, token: &str) -> bool {
         !self.call_results().await.is_empty()
             && self
@@ -319,6 +370,7 @@ impl RoutedCrossing {
             && delivered_text(&self.delivered).contains(token)
     }
 
+    /// The commands of every batch granted after the first.
     fn redispatched(&self) -> Vec<Vec<String>> {
         self.grants
             .lock()
@@ -329,6 +381,7 @@ impl RoutedCrossing {
             .collect()
     }
 
+    /// The evidence a failed continuation assertion reports.
     async fn evidence(&self) -> String {
         format!(
             "results {:?}\nsuccessors {:?}\npermissions {:?}\nouter wait {:?}\n\
@@ -343,6 +396,7 @@ impl RoutedCrossing {
     }
 }
 
+/// Wait in real time for `probe`, for at most `bound`.
 async fn until_real<Fut: std::future::Future<Output = bool>>(
     bound: std::time::Duration,
     mut probe: impl FnMut() -> Fut,
@@ -359,8 +413,8 @@ async fn until_real<Fut: std::future::Future<Output = bool>>(
     }
 }
 
-// WHY: while the clock is paused an idle runtime lets Tokio auto-advance through the 250 ms
-// park grace mid database write, so waits poll against `yield_now` instead of sleeping.
+/// Run `future` to completion on a paused clock without letting the clock
+/// auto-advance: the runtime is never idle while it is polled.
 async fn drive<T>(future: impl std::future::Future<Output = T>) -> T {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
     tokio::pin!(future);
@@ -377,6 +431,7 @@ async fn drive<T>(future: impl std::future::Future<Output = T>) -> T {
     }
 }
 
+/// Let the predecessor's park run: past the park grace on the paused clock.
 async fn pass_park_grace() {
     tokio::time::advance(
         cairn_core::internal::orchestrator::lifecycle::SUSPEND_HANDOFF_GRACE
@@ -388,6 +443,7 @@ async fn pass_park_grace() {
     }
 }
 
+/// The operator's answer.
 #[derive(Clone, Copy, Debug)]
 enum Decision {
     Deny,
@@ -416,6 +472,7 @@ impl Decision {
         }
     }
 
+    /// What the continued provider must be told.
     fn token(self) -> &'static str {
         match self {
             Self::Deny => DENIAL_NOTE,
@@ -424,18 +481,26 @@ impl Decision {
     }
 }
 
+/// Where the batch stands when the crossing is raised.
 #[derive(Clone, Copy, Debug)]
 enum Batch {
+    /// Its call is still waiting inline.
     Unheld,
+    /// Its call outlived its grace and is held by an outer wait.
     Held,
 }
 
+/// When the operator answers, relative to the relayed inline budget.
 #[derive(Clone, Copy, Debug)]
 enum Answered {
+    /// After the budget, before the predecessor parks.
     DuringParkGrace,
+    /// After the predecessor parked.
     AfterPark,
 }
 
+/// Hold the batch's call: let it outlive a one-millisecond grace so an outer
+/// wait owns it, and return that reply.
 async fn hold_the_call(crossing: &RoutedCrossing) -> String {
     std::env::set_var("CAIRN_RUN_GRACE_MS", "1");
     let call = crossing.call();
@@ -459,6 +524,8 @@ async fn hold_the_call(crossing: &RoutedCrossing) -> String {
     reply
 }
 
+/// Raise the crossing on `batch`, let its relayed inline budget expire on a
+/// paused clock, and return once the batch has settled on the suspension.
 async fn suspend_on_crossing(crossing: &RoutedCrossing, batch: Batch) {
     let call = match batch {
         Batch::Unheld => {
@@ -521,6 +588,10 @@ async fn suspend_on_crossing(crossing: &RoutedCrossing, batch: Batch) {
     }
 }
 
+/// The batch suspended on its own crossing and the operator answered it.
+/// The original call gets exactly one result and the job continues into one
+/// started successor whose prompt carries it. An approval reruns only the
+/// approved item; its sibling already ran.
 async fn assert_routed_answer_continues(batch: Batch, answered: Answered, decision: Decision) {
     use cairn_core::internal::authorization::permission::resolve_permission_request;
     let label = format!("{batch:?}/{answered:?}/{decision:?}");
@@ -558,6 +629,7 @@ async fn assert_routed_answer_continues(batch: Batch, answered: Answered, decisi
          successor:\n{}",
         crossing.evidence().await
     );
+    // Settle anything still in flight before counting.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let results = crossing.call_results().await;
     let evidence = crossing.evidence().await;
@@ -616,6 +688,8 @@ async fn assert_routed_answer_continues(batch: Batch, answered: Answered, decisi
     );
 }
 
+/// An inline denial is the batch's own result. The live provider adopts
+/// the logical successor without a park or a separate continuation prompt.
 #[tokio::test]
 async fn a_routed_crossing_denied_inline_is_the_batchs_own_result() {
     use cairn_core::internal::authorization::permission::resolve_permission_request;
@@ -670,6 +744,8 @@ async fn a_routed_crossing_denied_inline_is_the_batchs_own_result() {
     assert!(crossing.redispatched().is_empty());
 }
 
+/// Control without any crossing: a held batch that finishes is delivered by
+/// its outer wait, once, into one started successor.
 #[tokio::test]
 async fn a_held_routed_batch_without_a_crossing_is_delivered_once() {
     let crossing = routed_crossing(false).await;
@@ -695,12 +771,16 @@ async fn a_held_routed_batch_without_a_crossing_is_delivered_once() {
     assert!(crossing.redispatched().is_empty(), "{evidence}");
 }
 
+/// How the operator's Stop and answer meet inside the predecessor's park grace.
 #[derive(Clone, Copy, Debug)]
 enum StopRace {
+    /// Stop, then a late denial.
     StopThenAnswer,
+    /// An approval is accepted, then Stop.
     AnswerThenStop,
 }
 
+/// Advance the paused clock by `total` in small steps, driving between them.
 async fn settle_paused(total: std::time::Duration) {
     let step = std::time::Duration::from_millis(50);
     let mut advanced = std::time::Duration::ZERO;
@@ -713,6 +793,9 @@ async fn settle_paused(total: std::time::Duration) {
     }
 }
 
+/// The operator stops the asking run inside its predecessor's park grace.
+/// Nothing resumes: no successor starts or is left pending, the provider is
+/// not prompted, nothing is re-dispatched and no grant is left behind.
 async fn assert_stop_racing_park_grace(race: StopRace) {
     use cairn_core::internal::authorization::permission::resolve_permission_request;
     use cairn_core::internal::orchestrator::lifecycle::{operator_stop_run, StopOrigin};

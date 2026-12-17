@@ -1,27 +1,44 @@
+//! Memory-budget selection for already-scored, unprotected warm processes.
+//! The host resolves job relevance and protection before supplying candidates.
 use super::memory::SystemMemory;
 pub const MIB: u64 = 1024 * 1024;
 pub const GIB: u64 = 1024 * MIB;
 
+/// Floor on the memory the GC keeps free: the larger of this and 10% of total.
 pub const MIN_RESERVE: u64 = 2 * GIB;
+/// Assumed RSS for a warm process we cannot measure and have no measured
+/// siblings to borrow a median from.
 pub const DEFAULT_UNMEASURED_RSS: u64 = 512 * MIB;
+/// Assumed RSS of a process about to spawn when no warm sibling was measurable.
 pub const DEFAULT_SPAWN_RSS: u64 = GIB;
 
+/// The memory this host keeps free: the larger of [`MIN_RESERVE`] and 10% of
+/// total. One number shared by the warm GC and session admission, so admitting
+/// a session never plans to spend memory the next GC sweep would reclaim by
+/// evicting a warm process.
 pub fn memory_reserve(total: u64) -> u64 {
     std::cmp::max(MIN_RESERVE, total / 10)
 }
 
+/// Room a collection frees beyond the reserve for work about to start.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SpawnRoom {
+    /// The periodic sweep: only the reserve.
     None,
+    /// A spawn of unknown size: the largest measured warm RSS, else
+    /// [`DEFAULT_SPAWN_RSS`].
     NextProcess,
+    /// A queued admission whose claim declares its own cost.
     Bytes(u64),
 }
 
+/// A warm process scored for possible eviction, with its measured RSS (if any).
 pub struct ScoredCandidate {
     pub run_id: String,
     pub score: i32,
     pub rss: Option<u64>,
 }
+/// Median of a slice (upper-middle for even lengths), or `None` when empty.
 pub fn median(values: &[u64]) -> Option<u64> {
     if values.is_empty() {
         return None;
@@ -30,13 +47,23 @@ pub fn median(values: &[u64]) -> Option<u64> {
     sorted.sort_unstable();
     Some(sorted[sorted.len() / 2])
 }
+/// When a collection pass has freed enough.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum EvictionTarget {
+    /// Measured memory: stop once `available` plus what the retired runs
+    /// held reaches `needed` (the reserve plus any spawn room).
     Bytes { available: u64, needed: u64 },
+    /// Unmeasurable memory: stop once this many runs are retired, trimming
+    /// the pool to the fallback count cap.
     Count(usize),
 }
 
+/// One collection pass's choice: the unprotected candidates in the order
+/// they are given up, least relevant first, and the target that ends the
+/// pass. A candidate is credited toward the target only once it is actually
+/// retired, so a refused one yields to the next instead of counting as room.
 pub struct EvictionPlan {
+    /// Run id and the RSS credited when it is retired, lowest score first.
     candidates: Vec<(String, u64)>,
     target: EvictionTarget,
     warm_count: usize,
@@ -51,6 +78,8 @@ impl EvictionPlan {
         spawn_room: SpawnRoom,
         max_warm: usize,
     ) -> Self {
+        // Impute unmeasured RSS from the median of measured siblings so an
+        // un-probeable process still counts toward the budget.
         let measured: Vec<u64> = candidates.iter().filter_map(|c| c.rss).collect();
         let imputed_rss = median(&measured).unwrap_or(DEFAULT_UNMEASURED_RSS);
         candidates.sort_by_key(|candidate| candidate.score);
@@ -68,6 +97,8 @@ impl EvictionPlan {
                     needed: memory_reserve(total).saturating_add(spawn_room),
                 }
             }
+            // The total warm count (protected included) is the pool's real
+            // size, but only unprotected candidates are given up.
             None => EvictionTarget::Count(warm_count.saturating_sub(max_warm)),
         };
         Self {
@@ -93,6 +124,9 @@ impl EvictionPlan {
         }
     }
 
+    /// Offer each candidate to `retire` in order, once, until the target is
+    /// met, crediting only those it retired (`true`). Returns the retired run
+    /// ids.
     pub fn walk(self, mut retire: impl FnMut(&str) -> bool) -> Vec<String> {
         let mut retired = Vec::new();
         let mut refused = 0usize;
@@ -126,6 +160,7 @@ impl EvictionPlan {
     }
 }
 
+/// The runs a pass would give up if every one were retired.
 pub fn choose_evictions(
     candidates: Vec<ScoredCandidate>,
     warm_count: usize,
@@ -136,12 +171,20 @@ pub fn choose_evictions(
     EvictionPlan::new(candidates, warm_count, system, spawn_room, max_warm).walk(|_| true)
 }
 
+/// An unprotected idle process scored for retirement to the pipe budget, with
+/// what its process tree holds of the kernel's pipe buffers.
 pub struct PipeScoredCandidate {
     pub run_id: String,
     pub score: i32,
     pub pipe_bytes: u64,
 }
 
+/// The idle processes to retire so the idle pool's pipe buffers fit `budget`:
+/// least relevant first, crediting each one's bytes until
+/// `idle_total_bytes` less the credit is within budget. `idle_total_bytes`
+/// counts protected processes too, which are never candidates, so a pool
+/// whose protected share alone exceeds the budget retires every candidate and
+/// stays over. A candidate holding nothing frees nothing and is never chosen.
 pub fn choose_pipe_budget_evictions(
     mut candidates: Vec<PipeScoredCandidate>,
     idle_total_bytes: u64,
@@ -163,6 +206,11 @@ pub fn choose_pipe_budget_evictions(
     chosen
 }
 
+/// The order a full explicit unit ceiling gives up unprotected warm
+/// processes, least relevant first, so a queued session can take one's
+/// place. Each eviction frees exactly one unit and its release re-triggers
+/// promotion, so the caller stops at the first retired. Callers pass only
+/// unprotected candidates.
 pub fn unit_eviction_order(mut candidates: Vec<ScoredCandidate>) -> Vec<String> {
     candidates.sort_by_key(|candidate| candidate.score);
     candidates
@@ -185,6 +233,9 @@ mod tests {
 
     #[test]
     fn byte_spawn_room_reclaims_exactly_what_the_head_needs() {
+        // 64 GiB total keeps a 6.4 GiB reserve; 6.5 GiB is available. A 1 GiB
+        // head needs 0.9 GiB more: the lowest-scoring 600 MiB process is not
+        // enough alone, so two go, and the third stays.
         let evicted = choose_evictions(
             vec![
                 candidate("keep", 50, Some(600 * MIB)),
@@ -236,7 +287,11 @@ mod tests {
 
     #[test]
     fn the_pipe_budget_retires_least_relevant_first_until_the_pool_fits() {
+        // Under budget: nothing.
         assert!(choose_pipe_budget_evictions(vec![piped("a", -50, 100)], 300, 400).is_empty());
+        // 900 over a 500 budget, 300 of it protected (not a candidate): the
+        // lowest score goes first, a holder of nothing is passed over, and the
+        // pass stops once the rest fits.
         assert_eq!(
             choose_pipe_budget_evictions(
                 vec![
@@ -250,6 +305,8 @@ mod tests {
             ),
             vec!["stale".to_string(), "older".to_string()]
         );
+        // A larger holder credits more: one 600-byte retire does what two
+        // 200-byte ones would.
         assert_eq!(
             choose_pipe_budget_evictions(
                 vec![piped("codex", -60, 600), piped("claude", -50, 200)],
@@ -258,12 +315,16 @@ mod tests {
             ),
             vec!["codex".to_string()]
         );
+        // Protected processes alone over budget: every candidate goes and
+        // the pool stays over, which the caller reports.
         assert_eq!(
             choose_pipe_budget_evictions(vec![piped("only", 0, 100)], 1_000, 400),
             vec!["only".to_string()]
         );
     }
 
+    /// 64 GiB keeps a 6.4 GiB reserve; 100 MiB short, so one 600 MiB
+    /// process meets it.
     fn one_short() -> EvictionPlan {
         EvictionPlan::new(
             vec![
@@ -299,6 +360,7 @@ mod tests {
         assert!(retired.is_empty());
         assert_eq!(offered, 3, "every candidate is offered once");
 
+        // The count fallback counts only retired runs too.
         let plan = EvictionPlan::new(
             vec![
                 candidate("first", -30, None),

@@ -4,7 +4,7 @@ use super::testing::{
     runtime_update_hold_fixture, test_warm_roots,
 };
 use super::*;
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 
 mod workspace_source;
 use cairn_common::executor_protocol::{
@@ -965,14 +965,14 @@ async fn a_retired_joiner_ends_its_subscription_and_owes_the_execution_it_retire
     assert!(fleet.purpose_debts().is_empty());
 }
 
+use crate::db::DbState;
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{LocalDb, SearchIndex};
 use cairn_common::executor_protocol::{
     CellOccupancy, GitObjectFormat, MachineMemory, ResidencyFence, ResidentOccupancyEvidence,
     WarmRootChange, WarmRootInventory, EXECUTOR_LINK_STALL_REMEDIATION_MS,
 };
 use cairn_common::wire_vocabulary::{CellAdmissionKind, Measurement};
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, SearchIndex};
 
 fn relay_request(run_id: Option<&str>) -> cairn_common::protocol::CallbackRequest {
     cairn_common::protocol::CallbackRequest {
@@ -1234,8 +1234,8 @@ fn mcp_relay_authorization_binds_context_executor_generation_and_run() {
 
 #[tokio::test]
 async fn executor_batch_capture_accepts_only_the_granted_link_and_registered_item() {
+    use crate::execution_outputs;
     use cairn_common::executor_protocol::{BatchOutputFrame, BatchOutputPipe};
-    use cairn_core_base::execution_outputs;
 
     let dir = tempfile::tempdir().unwrap();
     let orch = test_orchestrator(dir.path()).await;
@@ -1260,20 +1260,12 @@ async fn executor_batch_capture_accepts_only_the_granted_link_and_registered_ite
         request_id: "request-1".into(),
         item: 4,
     };
-    let registration = execution_outputs::BatchCapture::prepare(
-        &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
-        &owner,
-        "p",
-        "job",
-    );
+    let registration = execution_outputs::BatchCapture::prepare(&orch, &owner, "p", "job");
     orch.db
         .local
         .write(move |conn| {
             let registration = registration.clone();
-            Box::pin(async move {
-                crate::execution::resolution_cleanups::register_output_capture(conn, &registration)
-                    .await
-            })
+            Box::pin(async move { registration.register_in(conn).await })
         })
         .await
         .unwrap();
@@ -1359,7 +1351,7 @@ async fn executor_batch_capture_accepts_only_the_granted_link_and_registered_ite
         )
         .await;
     }
-    let snapshot = execution_outputs::read_owner(orch.output_access(), &owner, None)
+    let snapshot = execution_outputs::read_owner(&orch, &owner, None)
         .await
         .unwrap()
         .unwrap();
@@ -1374,7 +1366,7 @@ async fn executor_batch_capture_accepts_only_the_granted_link_and_registered_ite
         *output = r#"[{"exitCode":0}]"#.into();
     }
     capture.lock().await.drain(&orch, &outcome).await;
-    let sealed = execution_outputs::read_owner(orch.output_access(), &owner, None)
+    let sealed = execution_outputs::read_owner(&orch, &owner, None)
         .await
         .unwrap()
         .unwrap();
@@ -3790,7 +3782,7 @@ fn an_executor_without_containment_reporting_is_refused_in_its_own_terms() {
 #[tokio::test]
 async fn a_stated_admission_floors_resolved_evidence_and_never_becomes_a_measurement() {
     use cairn_common::executor_protocol::{StatedAdmission, StatedMemorySetBy};
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("stated-admission.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("stated-admission.db").await);
     let mut request = provenance_request();
     request.command_class = CellCommandClass::Other;
     let inline = |body: &str, stated: Option<StatedAdmission>| ProcessBatchItem {
@@ -4113,7 +4105,7 @@ fn a_result_names_the_admission_to_state_or_correct() {
 /// after another.
 #[tokio::test]
 async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("parallel-batch-width.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("parallel-batch-width.db").await);
     let mut request = provenance_request();
     request.command_class = CellCommandClass::Other;
     let batch = |sequential: bool, items: usize| ProcessBatch {
@@ -4231,8 +4223,7 @@ async fn a_parallel_batch_is_charged_for_every_item_it_runs_at_once() {
 #[tokio::test]
 async fn a_class_suites_build_jobs_never_price_an_ad_hoc_compile() {
     const GIB: u64 = 1 << 30;
-    let db =
-        Arc::new(cairn_core_base::storage::migrated_test_db("class-suite-build-jobs.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("class-suite-build-jobs.db").await);
     let mut capabilities = capabilities_with_cores(16);
     capabilities.memory_budget_bytes = Some(120 * GIB);
     capabilities.service_bounds = Some(cairn_common::wire_vocabulary::ServiceBounds {
@@ -4402,7 +4393,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
     };
     use cairn_common::pipe_health::PipeFloorWork;
     const GIB: u64 = 1 << 30;
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("class-prior-charge.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("class-prior-charge.db").await);
     let mut capabilities = capabilities_with_cores(32);
     capabilities.memory_budget_bytes = Some(60 * GIB);
     let context = ReservationPlan::context_for("bbs-device", "bbs", &capabilities);
@@ -4554,7 +4545,7 @@ async fn work_with_no_measurement_of_its_own_is_charged_its_class_prior() {
 async fn a_proved_narrow_ad_hoc_compile_is_charged_the_narrow_prior() {
     use crate::execution::selection::CompileClosure;
     const GIB: u64 = 1 << 30;
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("narrow-ad-hoc-charge.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("narrow-ad-hoc-charge.db").await);
     let mut capabilities = capabilities_with_cores(32);
     capabilities.memory_budget_bytes = Some(60 * GIB);
     let context = ReservationPlan::context_for("bbs-device", "bbs", &capabilities);
@@ -4676,8 +4667,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
     const LARGE: &str = "large";
     const TOTAL: u64 = 154 * GIB / 10;
     const BOUND: u64 = 45 * GIB / 4;
-    let db =
-        Arc::new(cairn_core_base::storage::migrated_test_db("proved-heavy-placement.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("proved-heavy-placement.db").await);
     let mut request = spillable_request();
     request.command_class = CellCommandClass::CargoTest;
 
@@ -4894,7 +4884,7 @@ async fn proved_heavy_ad_hoc_compiles_wait_for_a_capable_machine() {
 #[tokio::test]
 async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured_process() {
     const GIB: u64 = 1 << 30;
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("declared-bound.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("declared-bound.db").await);
     let mut capabilities = capabilities_with_cores(16);
     capabilities.memory_budget_bytes = Some(120 * GIB);
     let context = ReservationPlan::context_for("device", "executor", &capabilities);
@@ -5011,8 +5001,7 @@ async fn a_declared_reservation_is_refused_at_an_ungrouped_bound_by_its_measured
 /// to a concurrency figure that learning cannot produce (CAIRN-3345).
 #[tokio::test]
 async fn a_declared_concurrency_and_a_learned_lookup_are_both_on_the_record() {
-    let db =
-        Arc::new(cairn_core_base::storage::migrated_test_db("reservation-provenance.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("reservation-provenance.db").await);
     let capabilities = capabilities_with_cores(16);
     let mut request = provenance_request();
     // Not a compile, which asks at least one compile slot whatever it
@@ -6409,7 +6398,7 @@ fn check_dispatch_phase_is_none_once_the_execution_settles() {
 #[tokio::test]
 async fn a_parked_requests_needs_are_worked_out_once_and_only_its_own_lessons_redo_them() {
     const GIB: u64 = 1024 * 1024 * 1024;
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("needs-worked-out-once.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("needs-worked-out-once.db").await);
     let capabilities = capabilities_with_cores(16);
     let identity = |key: &str| CommandResourceIdentity {
         version: 1,
@@ -9250,48 +9239,6 @@ fn assert_renamed_executor_telemetry(enrolled_name: &str) {
     assert_stored(&advertisement);
 }
 
-/// A publication leg waiting for a publisher wakes on attach and on a new
-/// isolation verdict, and not on an advertisement that changes nothing a
-/// publisher's eligibility reads.
-#[test]
-fn publisher_changes_moves_on_attach_and_on_a_new_isolation_verdict_only() {
-    use cairn_common::executor_protocol::BuildPrerequisiteStatus;
-    let fleet = Fleet::default();
-    let mut changes = fleet.publisher_changes();
-    let (generation, mut advertisement) = attach_telemetry_test_executor(&fleet, "fedora");
-    assert!(changes.has_changed().unwrap(), "attach moves it");
-    changes.mark_unchanged();
-
-    advertisement.observed_at_unix_ms += 30_000;
-    advertisement.capabilities.publish_isolation = Some(PublishIsolationEvidence {
-        verdict: PublishIsolationVerdict::Pass,
-        measured_at_unix_ms: advertisement.observed_at_unix_ms,
-        lines: Vec::new(),
-    });
-    assert!(fleet.handle_executor_message(
-        "fedora",
-        generation,
-        ExecutorMessage::AdvertisementUpdated {
-            advertisement: advertisement.clone(),
-        },
-    ));
-    assert!(changes.has_changed().unwrap(), "a new verdict moves it");
-    changes.mark_unchanged();
-
-    advertisement.observed_at_unix_ms += 30_000;
-    advertisement.capabilities.build_prerequisites =
-        Some(prerequisites(BuildPrerequisiteStatus::Missing));
-    assert!(fleet.handle_executor_message(
-        "fedora",
-        generation,
-        ExecutorMessage::AdvertisementUpdated { advertisement },
-    ));
-    assert!(
-        !changes.has_changed().unwrap(),
-        "an advertisement with the same verdict does not"
-    );
-}
-
 #[test]
 fn renamed_executor_telemetry_still_requires_machine_ids_and_current_generation() {
     let fleet = Fleet::default();
@@ -9515,7 +9462,7 @@ async fn process_fit_fleet(
     other_drained: bool,
 ) -> (Fleet, Arc<cairn_db::storage::LocalDb>, CellRequest) {
     const GIB: u64 = 1024 * 1024 * 1024;
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db(db_name).await);
+    let db = Arc::new(crate::storage::migrated_test_db(db_name).await);
     let identity = CommandResourceIdentity {
         version: 1,
         key: "rust-tests:never-seen".into(),
@@ -9804,7 +9751,7 @@ async fn a_terminal_running_across_a_runner_restart_teaches_its_kills_and_refuse
 async fn an_old_kill_still_posted_is_never_counted_again() {
     const GIB: u64 = 1024 * 1024 * 1024;
     const DAY: u64 = 24 * 60 * 60 * 1_000;
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("resident-kill-horizon.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("resident-kill-horizon.db").await);
     let pool = Fleet::default();
     let now = unix_time_ms();
     let (id, mut entry) = answering_fleet_entry("bgsrv-ub", "linux", 0, &[]);
@@ -9908,8 +9855,7 @@ async fn an_old_kill_still_posted_is_never_counted_again() {
 #[tokio::test]
 async fn a_terminal_command_a_batch_measured_is_judged_on_that_measurement() {
     const GIB: u64 = 1024 * 1024 * 1024;
-    let db =
-        Arc::new(cairn_core_base::storage::migrated_test_db("resident-measured-by-batch.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("resident-measured-by-batch.db").await);
     let pool = Fleet::default();
     let (id, mut entry) = answering_fleet_entry("fedora", "linux", 0, &[]);
     {
@@ -10278,7 +10224,7 @@ fn sized_room(total_bytes: u64, free_cores: u64) -> cairn_common::executor_proto
 async fn joining_compile_refigures_when_residents_start_or_stop() {
     use cairn_common::executor_protocol::CompileSlots;
     const GIB: u64 = 1 << 30;
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("join-resident-width.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("join-resident-width.db").await);
     for (before, after) in [(0, 2), (2, 0)] {
         let pool = Fleet::default();
         let now = unix_time_ms();
@@ -10373,7 +10319,7 @@ async fn assigned_within(
 async fn a_cold_compile_takes_fitting_room_while_the_larger_machine_is_busy() {
     const GIB: u64 = 1024 * 1024 * 1024;
     const SMALL: u64 = 12_992_276_070;
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-prior-busy.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("process-prior-busy.db").await);
     let pool = Fleet::default();
     let now = unix_time_ms();
     let mut connections = HashMap::new();
@@ -10451,11 +10397,8 @@ async fn a_clamped_peak_does_not_wait_for_a_busy_larger_machine() {
         ("nowhere larger", UB_BUDGET, false),
     ] {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db(&format!(
-                "ceiling-{}.db",
-                case.replace(' ', "-")
-            ))
-            .await,
+            crate::storage::migrated_test_db(&format!("ceiling-{}.db", case.replace(' ', "-")))
+                .await,
         );
         let identity = CommandResourceIdentity {
             version: 1,
@@ -10508,7 +10451,7 @@ async fn killed_fleet(
     ub_available: u64,
     co_resident_compile_jobs: u32,
 ) -> (Fleet, Arc<cairn_db::storage::LocalDb>, CellRequest) {
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db(db_name).await);
+    let db = Arc::new(crate::storage::migrated_test_db(db_name).await);
     let (pool, request) =
         killed_fleet_in(db.clone(), ub_available, co_resident_compile_jobs, true).await;
     (pool, db, request)
@@ -11189,150 +11132,6 @@ fn a_placement_rejection_line_names_its_attempt_and_summarizes_repeats() {
              (1 identical attempts suppressed)"
         )
     );
-}
-
-#[test]
-fn an_unplaced_retry_under_the_same_request_id_stays_suppressed() {
-    let pool = Fleet::default();
-    let request_id = "residency-acquire:service:channel-imessage".to_string();
-    let mut request = targeted_request("linux");
-    request.request_id = request_id.clone();
-    let rejection = |id: &str, reason| PlacementRejection {
-        unreadable_memory: Vec::new(),
-        drain_blockers: Vec::new(),
-        prediction: None,
-        executor_name: id.into(),
-        executor_id: id.into(),
-        reason,
-    };
-    let decision = selection::placement_decision(
-        &request,
-        NOW,
-        None,
-        None,
-        PlacementOutcome::Waiting {
-            diagnostic: "waiting".into(),
-        },
-        vec![
-            rejection("mac-id", PlacementRejectionReason::Drained),
-            rejection(
-                "linux-id",
-                PlacementRejectionReason::SelectorMismatch {
-                    requested: "os=macos".into(),
-                },
-            ),
-        ],
-    );
-    pool.record_placement_decision(decision);
-    // WHY: the reporter stamps with its own clock while recording, so `now`
-    // must not be earlier than that stamp.
-    let now = std::time::Instant::now();
-    let guard = |granted_to: Option<&str>| EntryDropGuard {
-        pool: pool.clone(),
-        request_id: request_id.clone(),
-        attempt_id: request.attempt_id.clone(),
-        entry_id: "e".into(),
-        granted_to: granted_to.map(Into::into),
-        cause: None,
-        armed: false,
-    };
-    let key = || (request_id.clone(), "mac-id".to_string());
-    let note = |at, signature: &str| {
-        pool.placement_rejection_log
-            .lock()
-            .unwrap()
-            .note(at, key(), signature)
-            .map(|due| due.line("x"))
-    };
-
-    drop(guard(None));
-    assert_eq!(note(now + Duration::from_secs(2), "drained"), None);
-    assert_eq!(
-        note(now + PLACEMENT_REJECTION_REPORT_INTERVAL, "drained").as_deref(),
-        Some("x (1 identical attempts suppressed)")
-    );
-    assert_eq!(
-        note(
-            now + PLACEMENT_REJECTION_REPORT_INTERVAL + Duration::from_secs(1),
-            "connectionStale"
-        )
-        .as_deref(),
-        Some("x")
-    );
-
-    // WHY: one second after the last note this signature would be suppressed
-    // had the key survived, so it reports only if the placed drop forgot it.
-    drop(guard(Some("mac-id")));
-    assert_eq!(
-        note(
-            now + PLACEMENT_REJECTION_REPORT_INTERVAL + Duration::from_secs(2),
-            "connectionStale"
-        )
-        .as_deref(),
-        Some("x")
-    );
-}
-
-#[test]
-fn structural_filters_log_at_debug_and_operational_blocks_at_warn() {
-    use cairn_common::executor_protocol::{MachineMeasurement, MachineRole, PlacementWorkClass};
-    use cairn_common::wire_vocabulary::MeasurementGap;
-
-    let row = |reason| PlacementRejection {
-        unreadable_memory: Vec::new(),
-        drain_blockers: Vec::new(),
-        prediction: None,
-        executor_name: "m".into(),
-        executor_id: "m".into(),
-        reason,
-    };
-    let level = |reason| selection::placement_rejection_log_level(&row(reason));
-    for structural in [
-        PlacementRejectionReason::SelectorMismatch {
-            requested: "os=macos".into(),
-        },
-        PlacementRejectionReason::PinMismatch {
-            pinned_executor_id: "other".into(),
-        },
-        PlacementRejectionReason::RoleExcluded {
-            role: MachineRole::BuildsOnly,
-            work_class: PlacementWorkClass::ReviewChecks,
-            publication_leg: false,
-        },
-        PlacementRejectionReason::UntrustedVerdictPlatform {
-            os: "windows".into(),
-            trusted: vec!["linux".into()],
-        },
-        PlacementRejectionReason::NotColocated,
-        PlacementRejectionReason::AvoidedInfrastructure,
-    ] {
-        assert_eq!(
-            level(structural.clone()),
-            log::Level::Debug,
-            "{structural:?}"
-        );
-    }
-    for operational in [
-        PlacementRejectionReason::Drained,
-        PlacementRejectionReason::ConnectionStale {
-            silence_ms: 120_000,
-            stale_after_ms: 30_000,
-        },
-        PlacementRejectionReason::TelemetryGap {
-            measurement: MachineMeasurement::Memory,
-            gap: MeasurementGap::NotSampled,
-        },
-        PlacementRejectionReason::InsufficientMemory {
-            required_bytes: 8 * GIB,
-            available_bytes: GIB,
-        },
-    ] {
-        assert_eq!(
-            level(operational.clone()),
-            log::Level::Warn,
-            "{operational:?}"
-        );
-    }
 }
 
 /// A machine's last decline replaces what the runner reads of it now, a
@@ -17604,7 +17403,7 @@ fn requests_demanding_different_platforms_lead_separate_executions() {
 
 #[tokio::test]
 async fn shared_publication_registration_allows_pending_retry_but_not_settled_movement() {
-    let db = cairn_core_base::storage::migrated_test_db("publication-registration.db").await;
+    let db = crate::storage::migrated_test_db("publication-registration.db").await;
     db.execute_script(
         "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
              VALUES('p','default','P','pub','/unused',1,1);
@@ -24171,8 +23970,7 @@ async fn a_refusal_lasts_until_the_machines_evidence_changes_or_it_is_repaired()
 /// stamped onto a machine that attached before the store was read.
 #[tokio::test]
 async fn refusals_are_durable_across_a_runner_restart() {
-    let db =
-        Arc::new(cairn_core_base::storage::migrated_test_db("fleet-preparation-refusals.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("fleet-preparation-refusals.db").await);
     let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
     probed(&mut entry, false);
     let pool = Fleet::default();
@@ -24761,7 +24559,7 @@ fn a_changed_setup_forgets_the_refusals_recorded_under_the_old_one() {
 /// row that a repair cleared while the store was still being read.
 #[tokio::test]
 async fn a_repair_is_never_overtaken_by_an_older_recording_or_by_hydration() {
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db("preparation-ordering.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("preparation-ordering.db").await);
     let (id, mut entry) = fleet_entry("bgsrv-ub2", "linux", 0, &[]);
     probed(&mut entry, false);
 
@@ -24867,8 +24665,7 @@ fn a_recording_racing_a_repair_never_leaves_a_stale_connection_copy() {
 /// "repaired" — a restart would bring the refusal back.
 #[tokio::test]
 async fn a_repair_that_is_not_durable_fails() {
-    let db =
-        Arc::new(cairn_core_base::storage::migrated_test_db("preparation-repair-failure.db").await);
+    let db = Arc::new(crate::storage::migrated_test_db("preparation-repair-failure.db").await);
     let pool = Fleet::default();
     pool.lock_connections()
         .extend([fleet_entry("bgsrv-ub2", "linux", 0, &[])]);

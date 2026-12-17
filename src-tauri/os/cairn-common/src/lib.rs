@@ -4,7 +4,6 @@ pub mod approvals;
 pub mod archive;
 pub mod auth;
 pub mod authorization;
-pub mod batch_progress;
 pub mod blocking_append;
 pub mod bucket_place;
 pub mod buckets;

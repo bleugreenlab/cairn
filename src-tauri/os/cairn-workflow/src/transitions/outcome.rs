@@ -1,13 +1,34 @@
+//! Execution and issue status recomputes.
+//!
+//! Execution status is recomputed from its jobs and action runs; issue status
+//! (progress + attention) is recomputed from its executions, prompts, permission
+//! requests, blocked jobs, and merge requests. Job status — the level beneath —
+//! is itself a projection now (see [`crate::transitions::projection`] and
+//! `execution::advancement::recompute`); these two functions are the upper
+//! projections that slot above it.
+
 use crate::models::{IssueAttention, IssueProgress, IssueStatus};
 use crate::storage::{DbError, DbResult, RowExt};
 use cairn_db::turso::params;
 
+/// What one [`recompute_issue_status_conn`] call actually did.
+///
+/// The projection itself is level-based: it derives an issue's status from the
+/// facts standing right now, and running it twice on unchanged facts must reach
+/// the same answer. Callers, though, need the *edge*. The resolved-attention
+/// emit announces that an issue **became** terminal, which is a transition and
+/// not a level — announcing the level re-announces every resolution that has
+/// ever happened, every time some unrelated sweep touches the issue.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct StatusWrite {
+    /// A projected column (`status`, `progress`, or `attention`) actually moved.
     pub changed: bool,
+    /// The issue crossed from non-terminal to terminal on THIS call.
     pub became_terminal: bool,
 }
 
+/// Quiet startup repair of cached success from empty work or historical attempts.
+/// Reuses the live derivation, never resolution writes or completion side effects.
 pub async fn repair_false_completion(db: &crate::storage::LocalDb) -> DbResult<usize> {
     db.write(|conn| {
         Box::pin(async move {
@@ -26,6 +47,7 @@ pub async fn repair_false_completion(db: &crate::storage::LocalDb) -> DbResult<u
                 executions.push(row.text(0)?);
             }
             drop(rows);
+            // Capture issue candidates before changing the execution caches.
             let mut rows = conn
                 .query(
                     "SELECT i.id FROM issues i WHERE i.status = 'complete'
@@ -64,12 +86,31 @@ pub async fn repair_false_completion(db: &crate::storage::LocalDb) -> DbResult<u
     .await
 }
 
+/// What an execution's completion stamp does when its status is projected.
 enum CompletionStamp {
+    /// Left as it is.
     Keep,
+    /// Stamped `now` on entering the status, or when the row has none; a
+    /// later sweep that derives the same terminal status leaves it alone.
     Stamp,
+    /// Cleared.
     Clear,
 }
 
+/// Project an execution's `status` (and its `completed_at`) from its facts,
+/// writing the row whether or not it changes.
+///
+/// The write is a fence, not only a projection. A transaction that changes
+/// any input of the status (a job, an action run, a condition verdict) reads
+/// the other inputs as they were when it began, so two such transactions can
+/// each derive a status that ignores the other's change: a blocked verdict
+/// beside the sweep that completes the last job, on an execution with no
+/// issue for them to share. Both writing this row is what makes one of them
+/// retry against the other's facts. `completed_at` is stamped on entering a
+/// terminal status and kept by later writes of the same status.
+///
+/// A transaction that changed nothing may use
+/// [`recompute_execution_status_if_changed_conn`] instead.
 pub async fn recompute_execution_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -77,12 +118,18 @@ pub async fn recompute_execution_status_conn(
     write_execution_status_conn(conn, execution_id, true).await
 }
 
+/// [`recompute_execution_status_conn`], writing nothing when the row already
+/// holds the derived values.
+///
+/// Only for a transaction that has written nothing else: it then writes
+/// nothing at all, so it can conflict with no one and cannot skew anyone's
+/// derivation, which is what lets a sweep with nothing to change run beside
+/// any number of others. A transaction that changed an input of the status
+/// must fence with [`recompute_execution_status_conn`].
 pub async fn recompute_execution_status_if_changed_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
 ) -> DbResult<()> {
-    // WHY: writes nothing when unchanged, so it fences nothing; only a transaction that
-    // wrote no other status input may use it.
     write_execution_status_conn(conn, execution_id, false).await
 }
 
@@ -92,6 +139,8 @@ async fn write_execution_status_conn(
     fence: bool,
 ) -> DbResult<()> {
     let (status, stamp) = derive_execution_status_conn(conn, execution_id).await?;
+    // The fenced form writes the row unconditionally; the stamp's CASE keeps a
+    // first terminal stamp either way.
     let (set, changed) = match stamp {
         CompletionStamp::Keep => ("status = ?2", "status IS NOT ?2"),
         CompletionStamp::Stamp => (
@@ -105,8 +154,6 @@ async fn write_execution_status_conn(
             "(status IS NOT ?2 OR completed_at IS NOT NULL)",
         ),
     };
-    // WHY: the unconditional write is the fence: two transactions that each changed a
-    // different status input both write this row, so one conflicts and re-derives.
     let sql = if fence {
         format!("UPDATE executions SET {set} WHERE id = ?1")
     } else {
@@ -128,6 +175,7 @@ async fn derive_execution_status_conn(
     execution_id: &str,
 ) -> DbResult<(&'static str, CompletionStamp)> {
     use CompletionStamp::{Clear, Keep, Stamp};
+    // Withdrawal is authoritative even after its gates have been removed.
     if count(
         conn,
         "SELECT COUNT(*) FROM executions WHERE id = ?1 AND lifecycle = 'withdrawn'",
@@ -139,6 +187,9 @@ async fn derive_execution_status_conn(
         return Ok(("withdrawn", Keep));
     }
 
+    // Release and cancellation are scheduling facts, not evidence of work.
+    // Keep lifecycle separate: only a never-run fenced attempt has no outcome
+    // other than supersession; an attempt that really ran retains its outcome.
     let runless_superseded = count(
         conn,
         "SELECT COUNT(*) FROM executions e
@@ -153,6 +204,9 @@ async fn derive_execution_status_conn(
         return Ok(("superseded", Keep));
     }
 
+    // Satisfied gates are not release: only the guarded released_at transition
+    // mints jobs. The census separately explains why unreleased work on a
+    // resolved issue cannot start; superseded run-less work returned above.
     let held_gates = count(
         conn,
         "
@@ -199,6 +253,11 @@ async fn derive_execution_status_conn(
         return Ok(("running", Keep));
     }
 
+    // A condition still routed nowhere is work waiting on someone, exactly like
+    // a blocked action run, so it keeps the execution running — but only while
+    // the execution is live. A superseded execution, or one whose issue was
+    // resolved, must still reach a terminal status; supersession and resolution
+    // recompute after they land so it does.
     let blocked_conditions = count(
         conn,
         concat!(
@@ -218,6 +277,9 @@ async fn derive_execution_status_conn(
         return Ok(("running", Keep));
     }
 
+    // A failed sub-agent task was answered by its parent, which received the
+    // failure as the task's result; the parent's own outcome is the one that
+    // counts here.
     let failed_jobs = count(
         conn,
         concat!(
@@ -281,6 +343,13 @@ pub async fn recompute_job_owner_attention_conn(
     }
 }
 
+/// Recompute every attention projection a run's question or permission request
+/// feeds: its issue's, and its job's thread's when the job belongs to a thread.
+///
+/// Every path that answers or withdraws one of those rows calls this in the
+/// same transaction. `threads.attention` is a persisted projection, so a path
+/// that recomputed only the issue left a thread reading `needs_input` or
+/// `needs_authorization` long after its last prompt was answered.
 pub async fn recompute_run_attention_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: Option<&str>,
@@ -295,6 +364,7 @@ pub async fn recompute_run_attention_conn(
     Ok(())
 }
 
+/// Recompute the attention of the thread that owns `job_id`, if one does.
 pub async fn recompute_job_thread_attention_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -320,6 +390,18 @@ async fn job_thread_id_conn(
         .flatten())
 }
 
+/// Project human attention for a first-class thread. Rest is silent; only a
+/// pending question, permission request, or approval asks for attention.
+///
+/// Idempotent like [`recompute_issue_status_conn`]: when the column already
+/// holds the derived value nothing is written, so `threads.updated_at` (the
+/// thread's "moved" ordering) reports a real change rather than when the
+/// projection last ran.
+///
+/// A question counts only on its job's current turn, as the sidebar counts it
+/// (`jobs.open_questions`): a prompt a cancelled or superseded turn left
+/// unanswered does not hold its thread at `needs_input`. The definition lives
+/// with the stored facts it reads, in `cairn_db::stored_status::threads`.
 pub async fn recompute_thread_attention_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -333,6 +415,16 @@ pub async fn recompute_thread_attention_conn(
     Ok(())
 }
 
+/// Project an issue's `status`/`progress`/`attention` from its current facts.
+///
+/// The write is idempotent: when all three projected columns already hold the
+/// derived values, nothing is written and `updated_at` does not move. That is
+/// load-bearing rather than an optimization. `issues.updated_at` is read as "when
+/// did this issue last actually change" — by recency ordering, by the resource
+/// hashes, and (until CAIRN-4756) by the resolved-push fingerprint. A recompute
+/// that stamps `now` onto a long-settled issue makes that column report when the
+/// projection last *ran*, which after a startup sweep is boot time for every
+/// issue the sweep touched.
 pub async fn recompute_issue_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -340,6 +432,8 @@ pub async fn recompute_issue_status_conn(
     recompute_issue_status_with_reopen_conn(conn, issue_id, false).await
 }
 
+/// Project after explicit unresolve has already advanced the resolution identity
+/// and cleared completion timestamps in this transaction.
 pub async fn recompute_issue_status_after_unresolve_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -356,6 +450,9 @@ async fn recompute_issue_status_with_reopen_conn(
     else {
         return Ok(StatusWrite::default());
     };
+    // The run queue's decision (`executions.queue_state`) refines active work:
+    // a park is the operator's explicit act and reads first; below the running
+    // line reads `queued` unless the issue is waiting on someone.
     let status = match progress {
         IssueProgress::Merged => "merged",
         IssueProgress::Closed => "closed",
@@ -372,8 +469,6 @@ async fn recompute_issue_status_with_reopen_conn(
     let progress_text = progress.to_string();
     let attention_text = attention.to_string();
     let (stored, project_id) = stored_projection(conn, issue_id).await?;
-    // WHY: issues.updated_at reads as "last actually changed" for recency ordering and
-    // resource hashes, so an unchanged projection must write nothing.
     let changed = match &stored {
         Some((stored_status, stored_progress, stored_attention)) => {
             stored_status != status
@@ -395,6 +490,7 @@ async fn recompute_issue_status_with_reopen_conn(
         && stored
             .as_ref()
             .is_some_and(|(status, _, _)| status == "failed");
+    // Every branch below writes the issue row the project's issue list reads.
     let writes = reopened_failure
         || changed
         || (matches!(progress, IssueProgress::Complete | IssueProgress::Failed)
@@ -403,12 +499,15 @@ async fn recompute_issue_status_with_reopen_conn(
         if let Some(project_id) = project_id.as_deref() {
             use cairn_db::stored_status::projection;
             conn.announce_on_commit(projection::ISSUE_LIST, project_id);
+            // The sidebar's issue rows are the live (active and waiting) ones.
             conn.announce_on_commit(projection::ISSUE_STATUS, project_id);
         }
     }
     if reopened_failure {
-        // WHY: identity advances in the same write that moves the issue off `failed`, so a
-        // repeated projection cannot advance it again; an explicit reopen already did.
+        // A delayed retry can revive failed work without explicit unresolve.
+        // Advance identity with the status write so repeated projections cannot
+        // increment it again; explicit reopen has already advanced it, including
+        // during the subsequent cancelled-job lift. Retain the historical quiet marker.
         conn.execute(
             "UPDATE issues
              SET status = ?1, progress = ?2, attention = ?3, updated_at = ?4,
@@ -462,6 +561,8 @@ async fn recompute_issue_status_with_reopen_conn(
         )
         .await?;
     }
+    // The projection that moves the issue into or out of merged or closed
+    // resolves or reopens its notification entries.
     let resolves = |status: &str| matches!(status, "merged" | "closed" | "done");
     let was_resolved = stored
         .as_ref()
@@ -480,6 +581,13 @@ async fn recompute_issue_status_with_reopen_conn(
     })
 }
 
+/// The three projected columns as they stand before this recompute writes.
+///
+/// Read as raw text rather than parsed: the comparison this feeds asks whether
+/// the write would be a no-op, and that is a question about the stored bytes. A
+/// value the model cannot parse must read as "different" so the projection
+/// repairs it.
+/// The issue's stored `(status, progress, attention)`, and its project.
 async fn stored_projection(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -501,8 +609,10 @@ async fn stored_projection(
     Ok((stored, project_id))
 }
 
-// WHY: runs on every issue recompute, so artifacts are read only through
-// idx_artifacts_awaiting_confirmation; a row read would load artifact data each time.
+/// How many of issue `?1`'s jobs have a gated artifact waiting on its approver.
+/// It runs on every issue recompute, so it seeks `jobs` on `issue_id` and reads
+/// `artifacts` only through `idx_artifacts_awaiting_confirmation`; a test pins
+/// that plan.
 macro_rules! pending_approval_jobs_sql {
     () => {
         concat!(
@@ -548,6 +658,8 @@ async fn issue_progress_attention(
                 (issue_id,),
             )
             .await?;
+        // Lifecycle, not historical success, chooses the one attempt whose
+        // outcome matters. A pending filing owns nothing until release.
         let status = match rows.next().await? {
             Some(row) => {
                 queue_state = row.opt_text(1)?;
@@ -593,8 +705,27 @@ async fn issue_progress_attention(
     } else if issue_count(
         conn,
         issue_id,
-        // WHY: counts jobs by cairn_db's pending-approval census rule, not by status, so the
-        // issue needs approval exactly when the approvals list shows one.
+        // A job whose gated artifact waits on its approver, a blocked
+        // action_run, a blocked condition, or an open merge request all mean
+        // the issue awaits a human decision.
+        //
+        // A job counts by the pending-approval census's own rule
+        // (`pending_approval_artifact_sql!`), not by `status = 'blocked'`: a
+        // planner whose plan waits can be stored running (a warm run, a
+        // follow-up turn, a parked resume gate), and a blocked job waiting on
+        // its own agent (a missing output, a task's unwritten return) waits on
+        // no human. So the issue needs approval exactly when the approvals list
+        // shows one, plus the approvals below that the census does not model.
+        //
+        // The merge_requests arm is load-bearing: a coordinator can still need
+        // child wakes after its PR has opened, even if the PR action_run is not
+        // the durable blocked row. Only terminal PR states release the approval
+        // attention.
+        //
+        // A condition has no job or action_run row, so it is counted from
+        // `condition_evaluations`: a condition still routed nowhere, in an
+        // execution that is still live. A condition left behind by a superseded
+        // execution waits on no one.
         concat!(
             "SELECT (",
             pending_approval_jobs_sql!(),
@@ -618,6 +749,12 @@ async fn issue_progress_attention(
     } else if issue_count(
             conn,
             issue_id,
+            // A job resting with nothing running, waiting on a wake rather than
+            // a human decision: a long-running node resting Idle, or a blocked
+            // job the approval arm above did not count because it waits on its
+            // own agent (a missing output, a delegated task's unwritten
+            // return). Ranked below the human-decision attentions so a real
+            // prompt/permission/approval wins.
             "SELECT COUNT(*) FROM jobs WHERE issue_id = ?1 AND status IN ('idle', 'blocked')",
         )
         .await?
@@ -766,6 +903,7 @@ mod tests {
         );
     }
 
+    /// Seed a project plus an issue carrying a running execution and one job.
     async fn seed_issue_with_job(db: &LocalDb, job_status: &str) {
         db.execute_script(format!(
             "
@@ -889,6 +1027,13 @@ mod tests {
 
     #[tokio::test]
     async fn a_no_op_recompute_leaves_updated_at_alone() {
+        // `issues.updated_at` answers "when did this issue last change". A
+        // recompute deriving exactly what is already stored has learned nothing
+        // and must not stamp the column with the time it happened to run --
+        // startup recovery sweeps every stale job's execution, which used to
+        // rewrite `updated_at` across every issue it touched and, through the
+        // fingerprint keyed on it, replay long-settled resolutions
+        // (CAIRN-4756).
         let db = migrated_db().await;
         seed_issue_with_job(&db, "idle").await;
 
@@ -898,6 +1043,8 @@ mod tests {
             "the first recompute moves attention none -> idle"
         );
 
+        // A sentinel rather than a re-read: both recomputes land in the same
+        // second, so comparing timestamps alone would pass even unfixed.
         db.execute("UPDATE issues SET updated_at = 4242 WHERE id = 'i'", ())
             .await
             .unwrap();
@@ -918,6 +1065,9 @@ mod tests {
 
     #[tokio::test]
     async fn only_the_crossing_recompute_reports_the_terminal_edge() {
+        // Terminality is a level anyone can read afterwards; the TRANSITION is
+        // visible only to the call that made it. This is the distinction the
+        // resolved-attention emit is keyed on.
         let db = migrated_db().await;
         seed_issue_with_job(&db, "idle").await;
 
@@ -926,6 +1076,7 @@ mod tests {
             "a waiting issue crosses no terminal edge"
         );
 
+        // What `issues::crud::merge` stamps; the projection follows it.
         db.execute("UPDATE issues SET merged_at = 100 WHERE id = 'i'", ())
             .await
             .unwrap();
@@ -946,6 +1097,8 @@ mod tests {
 
     #[tokio::test]
     async fn idle_job_holds_issue_waiting_with_idle_attention() {
+        // A long-running coordinator resting Idle keeps its issue in `waiting`
+        // with the dedicated `idle` attention — non-terminal, resumable.
         let db = migrated_db().await;
         seed_issue_with_job(&db, "idle").await;
 
@@ -957,6 +1110,9 @@ mod tests {
         );
     }
 
+    /// A delivery builder rests Idle between turns. Until its PR opens it waits
+    /// on a wake, not a human: its auto-confirmed `create-pr` is no approval.
+    /// Once its PR is open, the PR is the human decision the issue waits on.
     #[tokio::test]
     async fn an_idle_delivery_builder_waits_idle_until_its_open_pr_needs_approval() {
         let db = migrated_db().await;
@@ -993,6 +1149,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_thread_needing_a_human_decision_surfaces_like_any_issue() {
+        // Only the resting presentation is gated. A gated artifact awaiting its
+        // approver is a pending human decision, and it reaches the same
+        // attention on a thread as on an issue — one channel, not a
+        // thread-specific one.
         let db = migrated_db().await;
         seed_issue_with_job(&db, "blocked").await;
         db.execute(
@@ -1010,6 +1170,8 @@ mod tests {
         );
     }
 
+    /// A blocked job with no artifact waits on its own agent to write its
+    /// output (tenet 1314), not on a human, so the issue rests idle.
     #[tokio::test]
     async fn a_blocked_job_owing_its_own_output_rests_idle() {
         let db = migrated_db().await;
@@ -1021,6 +1183,9 @@ mod tests {
         );
     }
 
+    /// The pending-approval count runs on every issue recompute, so it must
+    /// seek jobs by issue and read artifacts only from the awaiting-confirmation
+    /// index, never a row (a row read assembles the artifact's `data`).
     #[tokio::test]
     async fn the_pending_approval_count_seeks_and_never_reads_an_artifact_row() {
         let db = migrated_db().await;
@@ -1083,6 +1248,7 @@ mod tests {
             .unwrap();
         assert_eq!(attention().await.as_deref(), Some("none"));
 
+        // A question on the job's current turn, through the writer that asks it.
         db.write(|conn| {
             Box::pin(async move {
                 conn.execute(
@@ -1108,6 +1274,8 @@ mod tests {
         .unwrap();
         assert_eq!(attention().await.as_deref(), Some("needs_input"));
 
+        // The turn moves on with the question unanswered: a prompt a superseded
+        // turn left behind does not hold its thread at needs_input.
         db.write(|conn| {
             Box::pin(async move {
                 conn.execute("UPDATE jobs SET current_turn_id = 't2' WHERE id = 'j'", ())
@@ -1142,6 +1310,9 @@ mod tests {
             .unwrap();
     }
 
+    /// A pending permission asks for authorization; answering it clears the
+    /// thread back to `none`. A recompute that derives what the column already
+    /// holds writes nothing, so the thread's `updated_at` does not move.
     #[tokio::test]
     async fn thread_authorization_follows_its_permission_and_settles_without_churn() {
         let db = migrated_db().await;
@@ -1153,6 +1324,7 @@ mod tests {
              INSERT INTO runs(id,job_id,project_id,status,created_at,updated_at) VALUES('r','j','p','live',1,1);
              INSERT INTO permission_requests(id,run_id,tool_use_id,tool_name,tool_input,status,created_at) VALUES('pr','r','t','read','{}','pending',1);"
         ).await.unwrap();
+        // The request's filing, as its writer records it.
         db.write(|conn| {
             Box::pin(async move {
                 let cause = cairn_db::stored_status::notifications::Cause {
@@ -1205,6 +1377,10 @@ mod tests {
         );
     }
 
+    /// Seed an issue carrying one execution with ZERO jobs, optionally gated
+    /// and optionally released. `status` starts at a deliberately wrong value so
+    /// every assertion below is on what the projection derived, not on what the
+    /// seed wrote.
     async fn seed_gated_execution(db: &LocalDb, gates: &[(&str, Option<i64>)], released: bool) {
         db.execute_script(
             "
@@ -1264,6 +1440,14 @@ mod tests {
         .unwrap();
     }
 
+    /// cairn/8939: a reporter's sub-agent task failed at launch, the reporter
+    /// received that failure as the task's result, re-ran the task, and
+    /// published. The failed task is not the execution's failure, so the issue
+    /// reads what its published work product gives it and never crosses into a
+    /// terminal `failed` (the edge the filer's failure wake rides). The packet
+    /// for the failed task names its job only through the node it materialized,
+    /// as a launch that failed before the result was bound does; the re-run's
+    /// packet names its job as the awaited result.
     #[tokio::test]
     async fn a_task_failure_its_parent_answered_does_not_fail_the_issue() {
         let db = migrated_db().await;
@@ -1301,6 +1485,8 @@ mod tests {
             "no terminal edge, so no failure wake"
         );
 
+        // The parent's own outcome decides: had the reporter failed, the issue
+        // fails.
         db.execute(
             "UPDATE jobs SET status = 'failed' WHERE id = 'reporter'",
             (),
@@ -1341,6 +1527,12 @@ mod tests {
         }
     }
 
+    /// The projection trap. A held execution has zero jobs, and the job counts
+    /// run first, so before the gate branch existed this execution fell straight
+    /// through to the terminal arms and derived as `complete` — with
+    /// `completed_at` stamped — and the issue projection then called the issue
+    /// done. A gate that reports finished work that never started is worse than
+    /// no gate at all, so the gate facts are read BEFORE the job counts.
     #[tokio::test]
     async fn a_gated_execution_with_no_jobs_is_held_not_complete() {
         let db = migrated_db().await;
@@ -1368,6 +1560,7 @@ mod tests {
         );
     }
 
+    /// Fencing an unstarted gated execution ends its attempt without success.
     #[tokio::test]
     async fn a_superseded_gated_execution_derives_superseded() {
         let db = migrated_db().await;
@@ -1545,6 +1738,7 @@ mod tests {
         }
     }
 
+    /// One satisfied gate out of two is still held: `after:` is an AND.
     #[tokio::test]
     async fn a_partly_satisfied_gate_set_stays_held() {
         let db = migrated_db().await;
@@ -1555,6 +1749,9 @@ mod tests {
         assert_eq!(derived_execution_status(&db).await, "held");
     }
 
+    /// Release is the whole of the transition. `released_at` is set, so the same
+    /// row — gates and all, satisfied or not — derives from its jobs exactly as
+    /// any other execution does. Held is not sticky.
     #[tokio::test]
     async fn a_released_execution_derives_from_its_jobs_again() {
         let db = migrated_db().await;
@@ -1570,6 +1767,9 @@ mod tests {
         );
     }
 
+    /// A held execution filed onto an issue that already finished one does not
+    /// drag that issue backwards. Only an issue whose executions are ALL held
+    /// reads as backlog.
     #[tokio::test]
     async fn a_held_execution_beside_a_completed_one_leaves_the_issue_complete() {
         let db = migrated_db().await;

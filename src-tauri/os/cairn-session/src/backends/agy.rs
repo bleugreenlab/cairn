@@ -1,3 +1,28 @@
+//! Antigravity (`agy acp`) session driver: reads one agy process's events,
+//! streams live thinking and text deltas, writes its transcript, supervises
+//! its turns, and reports each turn's end to the host, which owns what the run
+//! and job become.
+//!
+//! The facet (`cairn_models::session::agy`) has already judged every turn:
+//! its [`SessionEvent::TurnComplete`] is the one end a prompt gets, from ACP's
+//! `session/prompt` response or, failing that, from the end of the stream.
+//! This driver adds what a Cairn run needs on top:
+//!
+//! - Live streaming + finalized transcript rows: `ThinkingDelta` and
+//!   `TextDelta` stream through `StreamAccumulator` / `open_stream` /
+//!   `streaming-update` and finalize into an `assistant` transcript row before
+//!   any tool call or turn completion. Tool calls and results are persisted as
+//!   their own rows, and one `result:*` row per turn carries the turn's exact
+//!   per-turn token counts and context snapshot.
+//! - A no-progress watchdog on the durable `watchdog_ledger`, as Claude and
+//!   Codex have: a turn that streams nothing for
+//!   [`AGY_TURN_NO_PROGRESS_TIMEOUT`] while no tool is outstanding expires,
+//!   and the host's shared watchdog recovery takes it from there. A tool call
+//!   Cairn is serving (a held `run`) suspends the clock until it answers.
+//! - The account conditions agy named ([`SessionEvent::ProviderRefused`]):
+//!   carried to the turn's end so the host holds the work rather than
+//!   failing it.
+
 use crate::agent_process::process::AgentProcessState;
 use crate::agent_process::stream::{TokenCounts, ToolUseInfo, TranscriptEvent, TranscriptJson};
 use crate::backends::claude::ClaudeTurnProgressWatchdog;
@@ -25,23 +50,36 @@ use std::time::{Duration, Instant};
 use uuid::Uuid;
 
 pub const AGY_BACKEND_NAME: &str = "Antigravity";
+/// The provider key transcript rows and watchdog records name.
 const AGY_PROVIDER: &str = cairn_models::session::agy::AGY_PROVIDER;
 
+/// How long a turn may go without a streamed event while no tool is
+/// outstanding.
 pub const AGY_TURN_NO_PROGRESS_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const AGY_TURN_WATCHDOG_POLL: Duration = Duration::from_secs(1);
 const AGY_TURN_WATCHDOG_HEARTBEAT: Duration = Duration::from_secs(30);
+/// How long one read waits before the loop looks again. Nothing depends on
+/// it but responsiveness to a closed stream.
 const AGY_READ_SLICE: Duration = Duration::from_secs(1);
 
+/// How a turn ended, as the host needs to act on it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgyTurnEnd {
+    /// ACP `session/prompt` settled with `end_turn`. The process stays warm
+    /// for the next message.
     Completed,
+    /// ACP `session/cancel` settled the turn with `cancelled`. Under ACP, a
+    /// host-requested cancel or artifact handoff keeps the process warm for
+    /// follow-up turns.
     Interrupted {
         message: String,
         host_requested: bool,
     },
-    Failed {
-        message: String,
-    },
+    /// Anything else: the process is retired, and the conversation continues
+    /// in a new process resumed by its id.
+    Failed { message: String },
+    /// agy named an account condition as the cause. `tool_in_flight` says a
+    /// tool call was still unanswered, so resuming could repeat it.
     Refused {
         refusal: ProviderRefusal,
         evidence: String,
@@ -50,15 +88,21 @@ pub enum AgyTurnEnd {
     },
 }
 
+/// What the run's owner does with the driver's evidence. One host serves one
+/// run.
 pub trait AgyHost: Send + Sync {
     fn transcripts(&self) -> &dyn TranscriptHost;
     fn emitter(&self) -> &Arc<dyn cairn_platform::services::emitter::EventEmitter>;
     fn error(&self, message: &str);
     fn first_output(&self);
     fn subscription_tier(&self, id: Option<&str>, name: Option<&str>);
+    /// The turn's `result:*` row is written; settle the Cairn turn.
+    /// `terminal_tool_called` says the turn handed its work off.
     fn complete(&self, end: AgyTurnEnd, terminal_tool_called: bool);
     fn recover_watchdog(&self, identity: &WatchdogIdentity, now: i64) -> Result<(), String>;
+    /// The stream closed; every turn it owed has already been completed.
     fn eof(&self);
+    /// Exact context occupancy reported by ACP `usage_update { used, size }`.
     fn context_usage(&self, used_tokens: u64, context_window: Option<u64>);
 }
 
@@ -91,6 +135,9 @@ pub struct AgyRuntime {
 }
 
 impl AgyRuntime {
+    /// Read the process until its stream closes. `confirm_conversation` is
+    /// set for a new or forked conversation, whose id agy mints: it is
+    /// recorded as the session's backend id, which every resume needs.
     pub fn reader_thread(
         &self,
         run_id: &str,
@@ -225,6 +272,8 @@ impl AgyRuntime {
                         run_id,
                         session_id.as_deref(),
                         &row("assistant", session_id.as_deref(), |event| {
+                            // The single-call fields beside `tool_uses`, as
+                            // Claude's rows carry them for older readers.
                             event.tool_name = Some(name.clone());
                             event.tool_input = Some(input.clone());
                             event.tool_uses = Some(vec![ToolUseInfo { id, name, input }]);
@@ -492,6 +541,7 @@ impl AgyRuntime {
     }
 }
 
+/// What one turn has gathered before its end.
 #[derive(Default)]
 struct TurnState {
     outstanding: HashSet<String>,
@@ -542,6 +592,10 @@ fn system_init(
     })
 }
 
+/// Supervises turns on one agy process. Each turn gets a durable watchdog
+/// lease in `watchdog_ledger`; a tool call in flight pauses the clock, a
+/// settled turn disarms the lease, and an expired lease hands recovery to
+/// [`AgyHost::recover_watchdog`].
 struct TurnWatchdog {
     state: Arc<Mutex<AgyWatchdogState>>,
     lease: Arc<Mutex<Option<WatchdogIdentity>>>,
@@ -549,6 +603,8 @@ struct TurnWatchdog {
     db: Arc<LocalDb>,
 }
 
+/// The turn clock, whose settled-turn tombstones keep a current-turn marker
+/// the host leaves in place after the reader settles from re-arming a lease.
 struct AgyWatchdogState {
     clock: ClaudeTurnProgressWatchdog,
 }
@@ -627,7 +683,9 @@ impl TurnWatchdog {
                     last_heartbeat = Instant::now();
                 }
                 let current_turn = process_state.get_current_turn_id(&run_id);
-                // WHY: never nest the process registry lock inside watchdog locks.
+                // State serializes observation, durable arm/expiry and settlement.
+                // Process ownership is sampled before taking it; never nest the
+                // process registry lock inside watchdog locks.
                 let Ok(mut state_guard) = state.lock() else {
                     break;
                 };
@@ -712,7 +770,8 @@ impl TurnWatchdog {
             }
             clock.clock.set_pending_tool_count(0);
             clock.clock.observe_turn(None, now);
-            // WHY: state before lease, held through the durable disarm so no poll replaces the lease.
+            // Always acquire state before lease, just as polling does. Keep state
+            // through durable disarm so no poll can replace the lease in between.
             self.disarm("turn_settled");
         }
     }
@@ -883,6 +942,7 @@ mod tests {
                 lease.lock().unwrap().as_ref().unwrap().generation,
                 generation
             );
+            // A poll sampled before settlement must not disturb the next turn.
             assert!(poll("turn-1", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 3).is_none());
             assert_eq!(
                 lease.lock().unwrap().as_ref().unwrap().provider_turn_id,
@@ -893,6 +953,7 @@ mod tests {
                 Some("turn-2".to_string())
             );
             watchdog.turn_settled(Some("turn-2"));
+            // The reader can settle a short turn before the first watchdog poll.
             watchdog.turn_settled(Some("turn-3"));
             assert!(poll("turn-3", now + AGY_TURN_NO_PROGRESS_TIMEOUT * 5).is_none());
             assert!(lease.lock().unwrap().is_none());
@@ -1106,12 +1167,14 @@ mod tests {
         .await
         .unwrap();
 
+        // Conversation id was persisted on confirm_conversation.
         let recorded_backend = db
             .query_opt_text("SELECT backend_id FROM sessions WHERE id = 'sess-1'", ())
             .await
             .unwrap();
         assert_eq!(recorded_backend.as_deref(), Some(CONVERSATION));
 
+        // Two finalized streams: pre-tool (thinking + text) and post-tool (text).
         let finalized = host.finalized.lock().unwrap().clone();
         assert_eq!(finalized.len(), 2);
         assert_eq!(
@@ -1122,11 +1185,13 @@ mod tests {
         assert_eq!(finalized[1].content.as_deref(), Some("All done."));
         assert!(host.capturing.has_event("streaming-update"));
 
+        // Exact context usage recorded.
         assert_eq!(
             *host.context_usages.lock().unwrap(),
             vec![(3085, Some(1_048_576))]
         );
 
+        // Result row carries exact context window and turn tokens.
         let rows = host.rows.lock().unwrap();
         let result_row = rows
             .iter()

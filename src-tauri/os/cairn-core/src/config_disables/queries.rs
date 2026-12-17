@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use cairn_db::turso::params;
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// One inherited artifact a project has disabled.
 #[derive(Debug, Clone, serde::Serialize)]
@@ -177,7 +177,7 @@ pub async fn list_disabled_configs(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
 
     async fn db() -> LocalDb {
         let db = LocalDb::open_migrated_for_test(

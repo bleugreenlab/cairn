@@ -1,3 +1,14 @@
+//! The projections of a [`Transcript`]: the bounded digest a rebuilt session is
+//! seeded with, the verbatim text native resume re-sends, and the digest's
+//! match projection, which answers a search over everything the transcript
+//! carries rather than over what the digest shows.
+//!
+//! The digest is the text form of a flat-row tool model: turn-structured, one
+//! row per target, a right-pinned count figure, no inline JSON bodies. The host
+//! owns any header above it and the vocabulary of its own tools, which it
+//! registers on a [`ToolRenderers`]; everything else renders through
+//! [`generic_rows`].
+
 use std::collections::HashMap;
 use std::fmt;
 
@@ -6,32 +17,56 @@ use serde_json::Value;
 
 use super::transcript::{Entry, ToolCall, Transcript, Turn};
 
+// Tool-input summary preview cap (the fallback row's label).
 const TOOL_SUMMARY_PREVIEW: usize = 80;
 
-// WHY: a first user turn often replays the whole plan, and assistant prose is the narrative once tool noise is gone, so both truncate late.
+// Digest truncation thresholds. User content gets a generous window (its first
+// turn often replays the whole plan); assistant prose is the narrative and is
+// cheap once tool noise is gone, so it truncates only at a high ceiling.
 const USER_CONTENT_THRESHOLD: usize = 3000;
 const USER_CONTENT_PREVIEW: usize = 1200;
 const DIGEST_ASSISTANT_THRESHOLD: usize = 6000;
 const DIGEST_ASSISTANT_PREVIEW: usize = 2000;
+/// The width of a one-line error or injection preview.
 pub const ERROR_LINE_PREVIEW: usize = 200;
+/// The width of a tool row's label.
 pub const ROW_LABEL_PREVIEW: usize = 120;
 
+/// Rendering options for a digest. `since` and `until` select turns by when
+/// they started; `latest`, `turn_offset`, and `turn_limit` then order and page
+/// the selected turns whole; `unabridged` and `inline_diffs` are the
+/// reseed-fidelity knobs, whose defaults keep the output the lean digest.
+/// These are rendering windows, not exclusive source boundaries. For an exact
+/// replacement prefix, cut source events before building the transcript (and
+/// before pairing tool results); trimming these rendered turns is too late.
 #[derive(Debug, Clone, Default)]
 pub struct DigestOptions {
+    /// Keep only turns that started at or after this epoch second.
     pub since: Option<i64>,
+    /// Keep only turns that started at or before this epoch second.
     pub until: Option<i64>,
+    /// Render newest turn first.
     pub latest: bool,
+    /// The first rendered turn, in render order. Negative counts from the end.
     pub turn_offset: Option<i64>,
     pub turn_limit: Option<usize>,
+    /// Render user and assistant prose whole rather than truncated: on reseed,
+    /// misremembering the user's instructions or losing the assistant's
+    /// reasoning trail is the worst failure mode.
     pub unabridged: bool,
+    /// Let tool renderers inline change bodies beneath their rows.
     pub inline_diffs: bool,
 }
 
 impl DigestOptions {
+    /// Whether `since` or `until` bounds which turns are kept.
     pub fn is_time_bounded(&self) -> bool {
         self.since.is_some() || self.until.is_some()
     }
 
+    /// Whether a turn that started at `started_at` falls in the `since`/`until`
+    /// range. A turn with no start time is outside any bounded range, since
+    /// nothing places it inside.
     fn admits(&self, started_at: Option<i64>) -> bool {
         if !self.is_time_bounded() {
             return true;
@@ -42,18 +77,24 @@ impl DigestOptions {
     }
 }
 
+/// What a tool renderer may consult besides the call.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RowContext {
     pub inline_diffs: bool,
 }
 
+/// One rendered digest row: `<bullet> <text> [metric] — <detail> <trailer>`,
+/// optionally followed by an indented multi-line `body` block.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct DigestRow {
+    /// Renders the `✗` bullet instead of `·`.
     pub error: bool,
     pub text: String,
     pub metric: Option<String>,
     pub detail: Option<String>,
     pub trailer: Option<String>,
+    /// Multi-line body rendered beneath the row line, indented into a markdown
+    /// code block so `+`/`-` markers render safely.
     pub body: Option<String>,
 }
 
@@ -86,6 +127,10 @@ impl DigestRow {
 
 type RenderRows = dyn Fn(&ToolCall, &RowContext) -> Vec<DigestRow> + Send + Sync;
 
+/// Per-tool row builders, keyed by the tool's name with any `mcp__<server>__`
+/// prefix removed and case folded — so `mcp__cairn__read`, `Read`, and `read`
+/// all reach the renderer registered as `read`. Unregistered tools render
+/// through [`generic_rows`].
 #[derive(Default)]
 pub struct ToolRenderers {
     renderers: HashMap<String, Box<RenderRows>>,
@@ -103,6 +148,7 @@ impl fmt::Debug for ToolRenderers {
 }
 
 impl ToolRenderers {
+    /// The generic fallback only.
     pub fn new() -> Self {
         Self::default()
     }
@@ -116,6 +162,9 @@ impl ToolRenderers {
         self
     }
 
+    /// The rows one call renders as. An unpaired call (in flight or
+    /// interrupted) has no result, so its otherwise-blank rows are marked
+    /// `[pending]` whichever renderer built them.
     pub fn rows(&self, call: &ToolCall, ctx: &RowContext) -> Vec<DigestRow> {
         let mut rows = match self.renderers.get(&registry_key(&call.name)) {
             Some(render) => render(call, ctx),
@@ -136,6 +185,10 @@ fn registry_key(name: &str) -> String {
     cleaned_tool_name(name).to_ascii_lowercase()
 }
 
+/// The fallback row for any tool without a registered renderer: the tool's
+/// name, a one-line summary of its input, a count figure from its output, and
+/// its first output line when it failed. Public so a renderer can delegate to
+/// it for shapes it does not special-case.
 pub fn generic_rows(call: &ToolCall) -> Vec<DigestRow> {
     let verb = cleaned_tool_name(&call.name);
     let outcome = call.outcome.as_ref();
@@ -161,6 +214,17 @@ pub fn generic_rows(call: &ToolCall) -> Vec<DigestRow> {
     }]
 }
 
+/// The turn sections of a digest, each opening `\n## Turn …`. The caller owns
+/// any header above them.
+///
+/// A heading names its clock, because it is the stamp most often compared
+/// against a resume marker or an app log. It carries only the time while the
+/// digest stays on one local day, and states the date on the first rendered
+/// turn whose day differs from the stamp before it — seeded from the first
+/// turn's own day, so a host header dated from that turn agrees with it. The
+/// rule is "differs from the stamp before it", not "is later than", which is
+/// why it holds under `latest` ordering too. A turn without a time renders
+/// `## Turn N` alone.
 pub fn render_digest(
     transcript: &Transcript,
     tools: &ToolRenderers,
@@ -184,8 +248,13 @@ pub fn render_digest(
     out
 }
 
+/// The turn indices a digest renders, in render order: `since`/`until` keep
+/// the turns that started in range, `latest` reverses them, then
+/// `turn_offset`/`turn_limit` page whole turns of that order. An index stays
+/// the turn's position in the whole transcript, so its heading does not move.
 pub struct TurnWindow {
     pub indices: Vec<usize>,
+    /// Turns admitted by the bounds, before paging.
     pub selected: usize,
 }
 
@@ -211,6 +280,8 @@ pub fn turn_window(turns: &[Turn], opts: &DigestOptions) -> TurnWindow {
     }
 }
 
+/// The local day turn headings are dated against before any has rendered: the
+/// first turn's, which is also the day a host header above the digest states.
 fn first_local_date(transcript: &Transcript, clock: &HostClock) -> Option<chrono::NaiveDate> {
     transcript
         .turns
@@ -219,10 +290,19 @@ fn first_local_date(transcript: &Transcript, clock: &HostClock) -> Option<chrono
         .and_then(|at| clock.local_date(at))
 }
 
+/// Whether the host numbers its turns. When it does, an unnumbered block is
+/// history outside any turn, and its position is no turn's number.
 fn host_numbers_turns(transcript: &Transcript) -> bool {
     transcript.turns.iter().any(|turn| turn.number.is_some())
 }
 
+/// One turn's `\n## Turn …` heading, advancing `previous_local_date` to the day
+/// it stamps. Only headings that actually render may advance it, so a projection
+/// that skips turns still dates the next one it shows correctly.
+///
+/// An unnumbered turn is labelled by its position, unless the host numbers
+/// turns (`numbered`): then the position would collide with a real turn's
+/// number, so the block reads `## Outside a turn`.
 fn turn_heading(
     turn: &Turn,
     index: usize,
@@ -250,6 +330,10 @@ fn turn_heading(
     }
 }
 
+/// What a host's search found in one field of one entry: the matching lines
+/// with their context, already rendered, and how many matches the field holds
+/// against how many of them `rendered` carries. `unit_ends` says where each
+/// shown match ends in `rendered`, in lines.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct FieldMatches {
     pub rendered: String,
@@ -258,6 +342,9 @@ pub struct FieldMatches {
     pub unit_ends: Vec<usize>,
 }
 
+/// [`render_digest_matches`]'s result: the rendered body and the counts of the
+/// whole result, of which the body carries `shown`, each ending at the body
+/// line `unit_ends` names.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DigestMatches {
     pub body: String,
@@ -266,6 +353,24 @@ pub struct DigestMatches {
     pub unit_ends: Vec<usize>,
 }
 
+/// The digest's match projection: every entry with a field that matches, as
+/// its usual summary row followed by the matching lines of each field that
+/// matched, under the heading of the turn it belongs to. Entries and turns with
+/// no match are left out, as a grep leaves out lines.
+///
+/// The search runs over each entry's full content — message text, a tool
+/// call's whole input and result, a marker's longest form — not over its row.
+/// A row is a lossy summary (a `run` item renders as its description), so a
+/// search of the rendered digest answers a question about the summary, and its
+/// zero reads as "the transcript never contained this".
+///
+/// The host supplies the matcher: `search` is called once per non-empty field
+/// with how many of the field's matches to skip and how many more the body may
+/// still show (`None` is no cap), and reports how many matches the field holds
+/// in total. `head_offset` skips that many matches across the whole transcript
+/// and `head_limit` caps the shown ones after them; fields outside the window
+/// are still searched, so [`DigestMatches::matches`] is the complete count.
+/// Thinking has no field: no projection of a transcript carries it.
 pub fn render_digest_matches<E>(
     transcript: &Transcript,
     tools: &ToolRenderers,
@@ -284,6 +389,8 @@ pub fn render_digest_matches<E>(
         let mut section_ends: Vec<usize> = Vec::new();
         let mut seen_user = false;
         for entry in &turn.entries {
+            // Decided for every entry, matched or not: whether a user entry is
+            // the turn's message or an injection depends on the ones before it.
             let injection = match entry {
                 Entry::User(content) if !content.is_empty() => {
                     let injection = seen_user || content.contains("<system-reminder>");
@@ -341,6 +448,7 @@ pub fn render_digest_matches<E>(
     Ok(result)
 }
 
+/// The fields of one entry a search reads, each named by where it lives.
 fn searchable_fields(entry: &Entry) -> Vec<(&'static str, String)> {
     match entry {
         Entry::User(content) | Entry::Assistant(content) => vec![("message", content.clone())],
@@ -363,6 +471,9 @@ fn searchable_fields(entry: &Entry) -> Vec<(&'static str, String)> {
     }
 }
 
+/// The summary line(s) an entry renders as above its matches: a tool call's
+/// rows exactly as the lean digest renders them, and a one-line preview of
+/// anything whose digest form is prose.
 fn entry_summary(entry: &Entry, injection: bool, tools: &ToolRenderers) -> String {
     let preview = |text: &str| single_line_preview(text, ROW_LABEL_PREVIEW);
     let mut out = match entry {
@@ -400,6 +511,13 @@ fn entry_summary(entry: &Entry, injection: bool, tools: &ToolRenderers) -> Strin
     out
 }
 
+/// A tool call's input as searchable text: a string input as is, and a
+/// structured one as a `path: value` line per leaf (`commands[0].code: …`).
+///
+/// A string leaf is written verbatim, so a multi-line command or script keeps
+/// its own lines instead of collapsing into one JSON-escaped line, and a match
+/// inside it reports the line it is on. Key paths are part of the text, so a
+/// search for a field name (`interpreter`) finds the calls that set it.
 pub fn searchable_tool_input(input: &Value) -> String {
     fn leaf(out: &mut String, path: &str, text: &str) {
         if !path.is_empty() {
@@ -451,6 +569,9 @@ fn render_turn(out: &mut String, turn: &Turn, tools: &ToolRenderers, opts: &Dige
         match entry {
             Entry::User(content) if content.is_empty() => {}
             Entry::User(content) => {
+                // The turn's leading user entry is the user message; later ones
+                // (and any system-reminder content) are injections —
+                // load-bearing base-branch updates and direct messages.
                 if seen_user || content.contains("<system-reminder>") {
                     out.push_str(&format!(
                         "⚠ {}\n",
@@ -487,6 +608,8 @@ fn render_turn(out: &mut String, turn: &Turn, tools: &ToolRenderers, opts: &Dige
                     );
                 }
             }
+            // Reasoning does not survive into a seed: the thinking that produced
+            // a conclusion is exactly what a rebuild gives up.
             Entry::Thinking(_) => {}
             Entry::Tool(call) => {
                 for row in tools.rows(call, &ctx) {
@@ -519,6 +642,14 @@ fn render_turn(out: &mut String, turn: &Turn, tools: &ToolRenderers, opts: &Dige
     }
 }
 
+/// Full-fidelity text of what native resume re-sends: every message, every
+/// tool call's input, and every result, unelided. This is the baseline a cold
+/// rebuild is priced against, so its length is what matters; its wording keeps
+/// the `**Speaker:**` blocks of Cairn's full transcript projection.
+///
+/// Thinking and errors contribute nothing: providers do not re-send prior
+/// reasoning as prefix, and an error is not conversation. An empty transcript
+/// renders as the empty string.
 pub fn render_verbatim(transcript: &Transcript) -> String {
     let mut out = String::new();
     for entry in transcript.turns.iter().flat_map(|turn| &turn.entries) {
@@ -559,6 +690,8 @@ pub fn render_verbatim(transcript: &Transcript) -> String {
     out
 }
 
+/// [`render_verbatim`]'s length: the denominator of
+/// [`super::price_cold_rebuild`].
 pub fn verbatim_bytes(transcript: &Transcript) -> i64 {
     render_verbatim(transcript).len() as i64
 }
@@ -592,6 +725,9 @@ fn push_truncated(
     }
 }
 
+// ── Row helpers shared with host renderers ──────────────────────────────────────
+
+/// A JSON value as display text: a string as is, anything else pretty-printed.
 pub fn json_value_to_display(value: &Value) -> String {
     match value {
         Value::String(text) => text.to_string(),
@@ -599,6 +735,7 @@ pub fn json_value_to_display(value: &Value) -> String {
     }
 }
 
+/// Truncate text and return `(display_text, was_truncated, original_len)`.
 pub fn truncate_with_info(
     text: &str,
     threshold: usize,
@@ -608,6 +745,7 @@ pub fn truncate_with_info(
     if original_len <= threshold {
         (text.to_string(), false, original_len)
     } else {
+        // Find a safe truncation point (don't break in middle of multi-byte char)
         let safe_len = text
             .char_indices()
             .take_while(|(i, _)| *i < preview_len)
@@ -618,6 +756,7 @@ pub fn truncate_with_info(
     }
 }
 
+/// A tool's name without its `mcp__<server>__` prefix.
 pub fn cleaned_tool_name(tool_name: &str) -> &str {
     if tool_name.starts_with("mcp__") {
         tool_name.rsplit("__").next().unwrap_or(tool_name)
@@ -626,6 +765,8 @@ pub fn cleaned_tool_name(tool_name: &str) -> &str {
     }
 }
 
+/// Whitespace collapsed to single spaces and capped at `max_len` bytes (on a
+/// character boundary) with a trailing `...`.
 pub fn single_line_preview(text: &str, max_len: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let trimmed = collapsed.trim();
@@ -647,6 +788,7 @@ pub fn single_line_preview(text: &str, max_len: usize) -> String {
     }
 }
 
+/// A scalar input field as a one-line label; `None` for containers and blanks.
 pub fn summarize_scalar(value: &Value) -> Option<String> {
     match value {
         Value::String(text) => {
@@ -663,6 +805,8 @@ pub fn summarize_scalar(value: &Value) -> Option<String> {
     }
 }
 
+/// The fallback row's input summary: the field that names a call's target for
+/// the tools both CLIs ship, else the first of a list of common target fields.
 pub fn summarize_tool_input(tool_name: &str, input: &Value) -> Option<String> {
     let obj = input.as_object()?;
     let cleaned = cleaned_tool_name(tool_name);
@@ -708,6 +852,9 @@ pub fn summarize_tool_input(tool_name: &str, input: &Value) -> Option<String> {
     }
 }
 
+/// What one `run` batch item does: its description, else its command or
+/// target, else the interpreter its inline code runs under. A `waitFor` item
+/// reads as the wait. Empty when the item names none of these.
 pub fn run_item_label(item: &Value) -> String {
     let text = |key: &str| {
         item.get(key)
@@ -738,7 +885,11 @@ pub fn run_item_label(item: &Value) -> String {
         .unwrap_or_default()
 }
 
-// WHY: codeSummaryLine in src/components/toolFormatters/jsCall.ts is this function's twin; change both together.
+/// One-line summary of inline source: the first line that is not blank, a
+/// shebang or a `#`/`//` comment, else the first non-blank line, with a
+/// ` +N line(s)` suffix counting the non-blank lines after it. The desktop's
+/// `codeSummaryLine` (`src/components/toolFormatters/jsCall.ts`) is this
+/// function's twin; keep the two in step.
 pub fn code_summary_line(code: &str) -> String {
     let lines: Vec<&str> = code
         .lines()
@@ -760,6 +911,9 @@ pub fn code_summary_line(code: &str) -> String {
     }
 }
 
+/// The label of a `read({js})` or `run({js})` call: its trimmed `toolSummary`,
+/// else [`code_summary_line`] of its source. `None` when the input carries no
+/// non-blank `js` body.
 pub fn js_call_label(input: &Value) -> Option<String> {
     let js = input
         .get("js")
@@ -773,6 +927,11 @@ pub fn js_call_label(input: &Value) -> Option<String> {
     Some(summary.map_or_else(|| code_summary_line(js), str::to_string))
 }
 
+/// One line naming what a call acts on, for a surface that already shows the
+/// tool's name beside it. A Cairn batch verb (`read`, `write`, `run`) reads as
+/// its first item, with `+N` for the rest of the batch; any other tool reads as
+/// [`summarize_tool_input`], else its input's first string field. Empty when
+/// the input names nothing, never the tool's name again.
 pub fn tool_call_summary(tool_name: &str, input: &Value) -> String {
     let items = |key: &str| {
         input
@@ -819,6 +978,8 @@ pub fn tool_call_summary(tool_name: &str, input: &Value) -> String {
     summary.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// The first item's label, with `+N` counting the rest; empty when the first
+/// item has no label.
 fn batch_summary(items: &[Value], label: impl Fn(&Value) -> String) -> String {
     let first = label(&items[0]);
     let first = first.trim();
@@ -829,17 +990,21 @@ fn batch_summary(items: &[Value], label: impl Fn(&Value) -> String) -> String {
     }
 }
 
+/// Lines in `text`, counting a non-empty text without a newline as one.
 pub fn line_count(text: &str) -> usize {
     text.lines()
         .count()
         .max(if text.is_empty() { 0 } else { 1 })
 }
 
+/// `[N lines]` for a read's output.
 pub fn figure_for_read_result(text: &str) -> Option<String> {
     let count = line_count(text);
     (count > 0).then(|| format!("[{} lines]", count))
 }
 
+/// `[exit N]` from a command's output: an exit-code line near its end, or an
+/// `exit_code`/`exitCode`/`code` field when the output is JSON.
 pub fn figure_for_run_result(text: &str) -> Option<String> {
     let patterns = ["Exit code:", "exit code", "exit status", "status:"];
     for line in text.lines().rev().take(20) {
@@ -864,6 +1029,7 @@ pub fn figure_for_run_result(text: &str) -> Option<String> {
     })
 }
 
+/// `(+A −D)` from a diff's `+`/`-` lines, skipping the `+++`/`---` headers.
 pub fn count_prefixed_diff_lines(text: &str) -> Option<String> {
     let mut adds = 0usize;
     let mut dels = 0usize;
@@ -895,6 +1061,7 @@ fn figure_for_tool_io(tool_name: Option<&str>, text: &str) -> Option<String> {
     }
 }
 
+/// The first non-blank line, trimmed.
 pub fn first_nonempty_line(text: &str) -> Option<String> {
     text.lines()
         .map(str::trim)
@@ -902,6 +1069,7 @@ pub fn first_nonempty_line(text: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A failed result's detail: its first non-blank line, previewed.
 pub fn first_result_line(text: &str) -> String {
     first_nonempty_line(text)
         .map(|line| single_line_preview(&line, ERROR_LINE_PREVIEW))
@@ -959,6 +1127,7 @@ mod tests {
                 "{name} missed the renderer"
             );
         }
+        // An unregistered tool falls back to the generic row.
         let rows = tools.rows(
             &call(
                 "mcp__x__lookup",
@@ -1066,6 +1235,10 @@ mod tests {
         );
     }
 
+    /// What a host holding only a session's event stream — triome's persisted
+    /// JSONL — gets from this module, end to end: the stream round-trips through
+    /// JSON, folds into a transcript, and renders a digest with no host
+    /// vocabulary registered at all.
     #[test]
     fn a_session_event_stream_builds_a_transcript_and_digest() {
         let stream = vec![
@@ -1153,6 +1326,7 @@ mod tests {
             },
         ];
 
+        // triome's path: each event is persisted as a JSON line and read back.
         let reread = |events: Vec<SessionEvent>| -> Vec<SessionEvent> {
             events
                 .iter()
@@ -1182,6 +1356,8 @@ mod tests {
         assert!(verbatim_bytes(&transcript) > digest.len() as i64);
     }
 
+    /// A stand-in for the host's grep: `N:line` for each line containing
+    /// `needle`, rendering at most `remaining` of them.
     fn substring_search(
         needle: &'static str,
     ) -> impl FnMut(&str, usize, Option<usize>) -> Result<FieldMatches, ()> {
@@ -1305,6 +1481,7 @@ mod tests {
             substring_search("e"),
         )
         .unwrap();
+        // Every field still reports its matches; only the first one renders.
         assert_eq!(found.shown, 1);
         assert!(found.matches > 1, "{found:?}");
         assert_eq!(found.body.matches("\n    ").count(), 1, "{}", found.body);
@@ -1315,6 +1492,7 @@ mod tests {
             .unwrap();
         assert_eq!(found.unit_ends, vec![first_row + 1]);
 
+        // The next window starts at the second match: nothing shown twice.
         let next = render_digest_matches(
             &hidden_command_transcript(),
             &ToolRenderers::new(),

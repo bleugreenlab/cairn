@@ -1,7 +1,15 @@
-#![deny(
-    clippy::string_slice,
-    reason = "a byte index inside a multi-byte character panics, and the MCP server never answers that call"
-)]
+//! `cairn-cmd` binary entry point: argument dispatch and module wiring.
+//!
+//! The MCP server itself (tool surface, schemas, resolution, output shaping)
+//! lives in the `cairn-mcp-server` crate, shared with the orchestrator's HTTP
+//! endpoint. This binary supplies its stdio transport and HTTP callback sink
+//! (`http_sink`), the `cairn` CLI subcommands (`cli`), and the
+//! interactive shell (`shell`).
+//!
+//! `clippy::string_slice` is denied as in `cairn-mcp-server`: a byte-index
+//! slice inside a multi-byte character panics, and in the MCP server that is a
+//! call nobody answers.
+#![deny(clippy::string_slice)]
 use anyhow::Result;
 use clap::Parser;
 use std::{env, io::IsTerminal};
@@ -40,6 +48,9 @@ struct Args {
     client_key_file: Option<std::path::PathBuf>,
 }
 
+/// The resource model, shown under `cairn --help`. A caller arriving with only
+/// the CLI has no other way to learn that URIs are the whole surface or where
+/// their reference lives.
 const RESOURCE_MODEL_HELP: &str = "\
 Everything in Cairn is a resource addressed by a URI, reached with `cairn read` and `cairn write`:
   cairn://p/PROJECT/...   a project's issues, threads, messages, terminals, and nodes
@@ -142,6 +153,8 @@ mod cli_parse_tests {
         command.render_long_help().to_string()
     }
 
+    /// `cairn --help` is the whole entry point for a caller with only the CLI:
+    /// it must name the resource model and where its reference lives.
     #[test]
     fn top_level_help_names_the_resource_model_and_its_reference() {
         let help = rendered_help(&[]);
@@ -153,6 +166,8 @@ mod cli_parse_tests {
         assert!(!help.contains("MCP Server - tools for Claude"), "{help}");
     }
 
+    /// `cairn write --help` gives the payload shape and says where each
+    /// target's keys are listed, rather than naming a type the reader cannot see.
     #[test]
     fn write_help_gives_the_payload_shape_and_where_keys_are_listed() {
         let help = rendered_help(&["write"]);
@@ -435,7 +450,11 @@ async fn async_main() -> Result<()> {
         cli::set_client_key_file(path.clone());
     }
 
-    let keeps_stderr_clean = matches!(
+    // CLI subcommands (read/write) keep stderr clean for piping — logs go to
+    // the file only. The MCP server path also logs to stderr.
+    // The shell shares this: a log line written to stderr lands in the middle of
+    // the prompt.
+    let is_cli = matches!(
         args.command,
         Some(Command::Read { .. })
             | Some(Command::Write { .. })
@@ -446,16 +465,20 @@ async fn async_main() -> Result<()> {
             | Some(Command::Storage { .. })
             | None
     );
+    // `None` level: the spawning app injects `CAIRN_LOG_LEVEL`, which the filter
+    // resolution picks up; a directly-launched cairn-cmd falls back to Standard.
     let _log_guard = cairn_common::logging::init(cairn_common::logging::LogConfig {
         process: cairn_common::logging::ProcessTag::Cmd,
         log_dir: None,
-        stderr: !keeps_stderr_clean,
+        stderr: !is_cli,
         level: None,
         stderr_level: None,
         retention_days: None,
     })
     .expect("Failed to initialize logging");
 
+    // CLI subcommands: thin forward to the running app, print to stdout, exit
+    // with a code reflecting success. The MCP server path falls through below.
     match &args.command {
         Some(Command::Read {
             targets,
@@ -510,6 +533,8 @@ async fn async_main() -> Result<()> {
         }
         Some(Command::Mcp) => {}
         None => {
+            // A terminal gets the shell; anything else is an MCP client that has
+            // not been told the server moved.
             if std::io::stdin().is_terminal() {
                 let ok = shell::run().await;
                 std::process::exit(if ok { 0 } else { 1 });
@@ -518,12 +543,17 @@ async fn async_main() -> Result<()> {
         }
     }
 
+    // Callback URL - passed from main app via MCP config env var.
+    // If omitted, fall back to the build-profile default app port.
     let callback_url = env::var("CAIRN_CALLBACK_URL").unwrap_or_else(|_| default_callback_url());
+    // Get current working directory - fallback for run identification
     let cwd = env::current_dir()
         .map(|p| p.to_string_lossy().to_string())
         .unwrap_or_else(|_| "unknown".to_string());
+    // Run ID - preferred method for accurate run identification (avoids cwd ambiguity)
     let run_id = env::var("CAIRN_RUN_ID").ok();
     let socket = http_sink::callback_socket();
+    // Stable home URI for client-side Cairn shorthand resolution.
     let home_uri = env::var("CAIRN_HOME_URI").ok().and_then(|uri| {
         if parse_cairn_uri(&uri).is_some() {
             Some(uri)
@@ -543,6 +573,9 @@ async fn async_main() -> Result<()> {
         tracing::info!("Home URI: {}", uri);
     }
 
+    // Named a lineage callback socket, this process calls it with no
+    // credential. Otherwise (Windows, or outside Cairn) it presents the run's
+    // bearer, or, outside any run, this home's machine credential.
     let service = match socket {
         #[cfg(unix)]
         Some(socket) => {
@@ -562,9 +595,11 @@ async fn async_main() -> Result<()> {
         None => service,
     };
 
+    // Create stdio transport and run the server
     let transport = cairn_mcp_server::classic_stdio_transport(rmcp::transport::stdio());
     let server = service.serve(transport).await?;
 
+    // Wait for the server to complete
     server.waiting().await?;
 
     Ok(())

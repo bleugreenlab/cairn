@@ -22,7 +22,7 @@ fn write_events(root: &Path, id: &str, events: &[Value]) {
 }
 
 async fn db() -> LocalDb {
-    cairn_core_base::storage::migrated_test_db("rebuild-ingestion").await
+    crate::storage::migrated_test_db("rebuild-ingestion").await
 }
 
 #[tokio::test]

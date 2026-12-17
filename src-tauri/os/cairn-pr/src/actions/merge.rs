@@ -1,3 +1,8 @@
+//! Merge orchestration: the conflict gate, default-branch vs child landing,
+//! merge-method resolution, and post-merge reconciliation. Every landing is a
+//! store fold; a remote one is published by a leased fast-forward of origin's
+//! target, never through GitHub's merge API.
+
 use cairn_core::execution::teardown::{cleanup_issue_jobs, TeardownReason, TeardownScope};
 use cairn_core::internal::orchestrator::landing::checkout::CheckoutReconciliation;
 pub(super) use cairn_core::internal::orchestrator::landing::checkout::{
@@ -19,6 +24,7 @@ pub(super) use cairn_core::merge_requests::landing_policy::{
 
 pub use cairn_core::merge_requests::resolution::{parse_merge_precondition, MergePrecondition};
 
+/// Append an ordinary (ungated) attempt's terminal event, sequence 1.
 async fn journal_merge_attempt_outcome(
     db: &LocalDb,
     attempt: MergeAttemptJournal<'_>,
@@ -32,7 +38,7 @@ async fn journal_merge_attempt_outcome(
     journal_merge_attempt_terminal(db, attempt, state, detail).await
 }
 
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::models::HumanBaseMergePolicyReadState;
 use cairn_db::turso::params;
 use std::path::Path;
@@ -44,6 +50,27 @@ use super::refresh::refresh_pr_for_job;
 use super::resolution::{capture_landing_resolution, resolve_pinned_landing, Landed};
 use cairn_core::merge_requests::context::{resolve_merge_mr_context_for_job, MergeMrContext};
 
+/// Background post-merge reconciliation shared by the in-app merge
+/// (`merge_pr_for_job`) and the GitHub merge path.
+///
+/// Runs the side effects that follow a PR landing, in order:
+/// 1. reconcile the user's main checkout only when the merge advanced the project
+///    default branch,
+/// 2. store the merged file list for issue history, rendered from the
+///    [`LandedRange`] the landing journaled (`None` skips it),
+/// 3. tear down the merged issue's worktrees,
+/// 4. refresh the cached PR row.
+///
+/// Every step is non-fatal: each logs and continues on failure so one broken
+/// step never strands the rest. The PR-merged state transition itself
+/// (`resolve_pr_node`, which also fires base-advance notifications, plus the
+/// caller's attention emit) has already happened by the time this runs. Takes
+/// owned values so callers can spawn it detached via `tokio::spawn`.
+///
+/// `resolved_generation` is the issue's resolution generation as the merge's
+/// resolution left it: the teardown runs only while that resolution still owes
+/// it. Without a generation from this merge, the engine's recovery pass
+/// handles any cleanup that remains owed.
 pub async fn reconcile_after_merge(
     orch: Orchestrator,
     db: Arc<LocalDb>,
@@ -64,6 +91,8 @@ pub async fn reconcile_after_merge(
         target_branch
     );
 
+    // 1. Reconcile the user's project checkout FIRST, before the file capture
+    //    below, so the detach window is not stretched behind a range render.
     reconcile_project_checkout(
         &orch,
         &ctx.project_id,
@@ -75,12 +104,32 @@ pub async fn reconcile_after_merge(
     )
     .await;
 
+    // 2. Capture file changes for issue history, before teardown retires the
+    //    branch.
     match landed {
         Some(range) => capture_landed_files(&orch, &db, &owner_id, &repo_path, range).await,
         None => log::warn!("The landing for owner {owner_id} journaled no range; no file capture"),
     }
 
+    // 3. Downstream-workspace reconciliation is spawned (not awaited) inside
+    //    `resolve_pr_node`, so it runs in the background off the user-facing merge
+    //    path, in `base_advance::reconcile_jj_downstream`. It does two asymmetric
+    //    things over the shared store: in-flight SIBLINGS (branched FROM the
+    //    integration branch) auto-rebase onto the advanced tip, and the workspace
+    //    whose branch IS the integration branch (a Coordinator) has its `@`
+    //    re-parented onto the folded tip via `cairn_core::internal::jj::advance_workspace_onto` —
+    //    the jj-native restoration of the old git "post-merge fast-forward of
+    //    active worktrees". So there is no git worktree fast-forward step here.
+
+    // 4. Release runtime resources and apply the established branch cleanup policy.
+    //    Scoped to the merged PR's issue, so a Coordinator worktree on a
+    //    different issue survives and the step-3 fast-forward sticks.
     if let (Some(issue_id), Some(generation)) = (issue_id.as_deref(), resolved_generation) {
+        // A merge that reaches here already ran a verified fold (the merge
+        // postcondition) or an out-of-band GitHub squash — the content is
+        // incorporated, so branches are cleaned up unconditionally. The
+        // preserve-unlanded guard belongs on the record-only status path, not
+        // here, where an ancestor test would misfire on a legitimate squash.
         if let Err(e) = cleanup_issue_jobs(
             &orch,
             TeardownScope::Issue {
@@ -95,11 +144,16 @@ pub async fn reconcile_after_merge(
         }
     }
 
+    // 5. Refresh PR details.
     let _ = refresh_pr_for_job(&orch, &owner_id).await;
 
     log::info!("Post-merge reconciliation completed for owner {}", owner_id);
 }
 
+/// Resolve the effective merge method for a PR. Squash is the default shape for
+/// a normal PR landing on the default branch (one commit per PR), but workspace
+/// PRs deliberately preserve their individual commits, so they always force
+/// `"merge"` regardless of the requested method.
 fn effective_merge_method(merge_context: &MergeMrContext, merge_method: Option<String>) -> String {
     let force_merge = merge_context.is_workspace;
     if force_merge {
@@ -109,6 +163,21 @@ fn effective_merge_method(merge_context: &MergeMrContext, merge_method: Option<S
     }
 }
 
+/// The merge method a DEFAULT-BRANCH landing uses. Only meaningful when the
+/// target IS the default branch.
+///
+/// A remote pull request's landing is published by a leased fast-forward of
+/// origin's target, and is journaled and recovered by the shape it publishes
+/// (`default_landing`, `PublicationShape`). An ordinary pull request lands as
+/// ONE commit whose only parent is origin's expected old target
+/// (`PublicationShape::Squash`), so it takes only `squash`. The pull request of
+/// the project's Sync with upstream issue (`sync_issue`) lands as one commit
+/// whose second parent is the upstream commit its branch merged
+/// (`default_landing::UPSTREAM_MERGE_METHOD`, `PublicationShape::Merge`),
+/// whatever was requested short of another method. Any other requested method
+/// is refused by name, never silently squashed or published under a shape the
+/// journal does not describe. A local fold applies the workspace forcing
+/// (`effective_merge_method`).
 fn default_landing_method(
     ctx: &MergeMrContext,
     resolved_default: &str,
@@ -144,6 +213,18 @@ fn default_landing_method(
     }
 }
 
+/// Whether this merge is a remote pull request's landing on the default branch,
+/// which publishes one squash commit to origin, rather than a local fold. Every
+/// default landing is a store fold (`default_landing`); this decides only the
+/// method it may use (`default_landing_method`). Pure so it is unit-testable
+/// without an `Orchestrator`: `resolved_default` is the config-aware default
+/// resolved by the caller.
+///
+/// True only for a real remote PR (`github_pr_number` present, not a local-only
+/// project) that lands on the default branch and is not a workspace PR. A
+/// Coordinator child→integration PR (`target_branch` is the integration branch,
+/// not the default) and a local-only project are local folds; workspace PRs
+/// force the keep-every-commit `merge` method and are excluded too.
 fn is_remote_default_landing(ctx: &MergeMrContext, resolved_default: &str) -> bool {
     ctx.mr.github_pr_number.is_some()
         && !ctx.mr.is_local
@@ -152,9 +233,14 @@ fn is_remote_default_landing(ctx: &MergeMrContext, resolved_default: &str) -> bo
 }
 
 tokio::task_local! {
+    /// What the person merging from the app is told, gathered while a merge
+    /// runs under [`merge_pr_for_operator`].
     static OPERATOR_NOTICES: std::sync::Mutex<Vec<String>>;
 }
 
+/// What a merge answers a person in the app: the reply in full, exactly as an
+/// agent or tool gets it, and apart from it the notices that person can act
+/// on, each one plain sentence with no agent-facing detail.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MergeReply {
@@ -162,6 +248,8 @@ pub struct MergeReply {
     pub notices: Vec<String>,
 }
 
+/// Tell the person merging from the app `notice`; outside
+/// [`merge_pr_for_operator`] nobody is listening and it is dropped.
 fn tell_operator(notice: &str) {
     let _ = OPERATOR_NOTICES.try_with(|notices| {
         notices
@@ -171,6 +259,12 @@ fn tell_operator(notice: &str) {
     });
 }
 
+/// What an accepted landing records on its pull request. Every landing moves
+/// the source and the target to the same landing commit (a default landing's
+/// squash, a child's prepared head), so that commit is what branch cleanup
+/// expects the source to hold. The lanes judged the head the landing consumed,
+/// its publication's `source_before`: for a squash that is the replayed head,
+/// not the landing commit.
 pub(super) fn landing_resolution(landing: &DefaultLanding) -> Landed<'_> {
     let publication = landing
         .published
@@ -190,6 +284,11 @@ fn short_oid(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
+/// The head a submission-gated producer's change may land at: its current
+/// submission's, while both the pull request's cached head and the job's
+/// logical head are that head and every gate lane passed there. `None` for a
+/// job outside the submission contract; `Some(Err)` names why landing is
+/// refused.
 async fn submitted_landing_head(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -242,6 +341,8 @@ async fn submitted_landing_head(
     if let Some(cached) = cached.filter(|cached| *cached != head) {
         return Some(unsubmitted("the pull request's head", &cached));
     }
+    // The check ledger answers for the job's logical head, so the gate lanes
+    // judge the submitted head only while the branch is at it.
     match cairn_core::execution::cache::resolve_job_logical_head(orch, producer_job_id).await {
         Ok(logical) if logical != head => return Some(unsubmitted("the branch's head", &logical)),
         Ok(_) => {}
@@ -274,6 +375,9 @@ async fn submitted_landing_head(
     })
 }
 
+/// [`merge_pr_for_job`] for a person in the app: the same merge and reply,
+/// with what they must know carried as typed notices rather than left inside
+/// the agent's prose.
 pub async fn merge_pr_for_operator(
     orch: &Orchestrator,
     job_id: &str,
@@ -295,6 +399,7 @@ pub async fn merge_pr_for_operator(
         .await
 }
 
+/// The caller identity comes from the authenticated callback, never the PR owner.
 pub async fn merge_pr_for_job_preserving_run(
     orch: &Orchestrator,
     job_id: &str,
@@ -303,6 +408,7 @@ pub async fn merge_pr_for_job_preserving_run(
     precondition: Option<MergePrecondition>,
     response_run_id: Option<&str>,
 ) -> Result<String, String> {
+    // The actor, not the pull request's owner: paced work never merges.
     cairn_core::execution::pacing::refuse_paced_actor(orch, response_run_id).await?;
     cairn_core::merge_requests::resolution::preserve_merge_response(
         orch,
@@ -312,6 +418,8 @@ pub async fn merge_pr_for_job_preserving_run(
     .await
 }
 
+/// Merge a PR, settle its issue, and reconcile the landing in the background.
+/// Held source-branch commits must be published before landing.
 pub async fn merge_pr_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -319,7 +427,12 @@ pub async fn merge_pr_for_job(
     attribution: Option<super::PrResolutionAttribution>,
     precondition: Option<MergePrecondition>,
 ) -> Result<String, String> {
+    // One measured record per call, refusals included (`merge_metrics`).
     let attempt = super::merge_metrics::MergeAttempt::begin(job_id);
+    // Built off-frame: `measured`, `preserve_merge_response` and the resource
+    // dispatcher each hold this future by value, and inline it doubled at every
+    // layer, which kept the PR-action merge path from fitting `stack_headroom`'s
+    // budget.
     let result = super::merge_metrics::measured(
         Arc::clone(&attempt),
         cairn_platform::stack::off_frame(|| {
@@ -338,28 +451,12 @@ async fn merge_pr_for_job_measured(
     attribution: Option<super::PrResolutionAttribution>,
     precondition: Option<MergePrecondition>,
 ) -> Result<String, String> {
+    // Until the landing starts; a refusal before then ends it on return.
     let gates = super::merge_metrics::time(super::merge_metrics::Phase::Gates);
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
-    let resolved_default = resolve_project_default_branch(
-        orch,
-        &merge_context.project_id,
-        &merge_context.default_branch,
-    )
-    .await?;
-    if let super::merge_queue_ingress::Route::Answered(answer) = super::merge_queue_ingress::route(
-        orch,
-        &db,
-        &merge_context,
-        &resolved_default,
-        attribution.as_ref(),
-    )
-    .await
-    {
-        return answer;
-    }
     super::merge_metrics::identify(
         &merge_context.mr.mr_id,
         merge_context.mr.github_pr_number,
@@ -371,15 +468,21 @@ async fn merge_pr_for_job_measured(
     let barrier =
         cairn_core::runs::batches::held::pr_commit_barrier(orch, project_id, source).await;
     barrier.refuse_merge()?;
+    // A regeneration holding the source settles before the landing reserves
+    // anything: its own commit needs the reservation the landing would hold.
+    // A merge waits on it and is told why; it is never refused for it.
     let mut gates = Some(gates);
+    // The head each attempt lands, read just before it: what the merge reply
+    // judges declared outputs at, since landing moves the source bookmark.
     let merged_head = std::sync::Mutex::new(None::<String>);
     let (landing_db, merged_head_ref): (&LocalDb, _) = (&db, &merged_head);
     let (result, waited) = regenerate::land_after_regenerations(&db, project_id, source, || {
         let timer = gates
             .take()
             .unwrap_or_else(|| super::merge_metrics::time(super::merge_metrics::Phase::Gates));
-        // WHY: boxed as a trait object because, nested unboxed in the regeneration wait, the
-        // landing future exceeds the trait solver's recursion limit (E0275).
+        // Erased so its `Send` proof is settled here once: nested inside the
+        // regeneration wait unboxed, the landing future overflows the trait
+        // solver's recursion limit (E0275) in every binary that spawns it.
         let landing: std::pin::Pin<
             Box<dyn std::future::Future<Output = Result<String, String>> + Send + '_>,
         > = Box::pin(merge_pr_for_job_past_barrier(
@@ -444,18 +547,35 @@ async fn merge_pr_for_job_past_barrier(
     precondition: Option<MergePrecondition>,
     gates: super::merge_metrics::PhaseTimer,
 ) -> Result<String, String> {
+    // Only an agent's reply names the lanes its merge outran; the operator's
+    // merge carries no lane text (tenet 1500).
     let replies_with_lanes = attribution
         .as_ref()
         .is_some_and(|attribution| attribution.actor_kind == "agent");
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    // Route to the owning database (team replica or private DB). The merge
+    // request, its issue, and the producing job for a team execution all live in
+    // the team replica; GitHub credentials stay on the private DB.
+    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let merge_context = resolve_merge_mr_context_for_job(&db, job_id).await?;
     let resolution_context = capture_landing_resolution(&db, &merge_context).await?;
     let repo_path = merge_context.mr.repo_path.clone();
 
+    // Per-phase timing for the synchronous merge path. The downstream sibling
+    // reconcile no longer runs here (it is spawned inside `resolve_pr_node`), so
+    // these spans bound only the work the "merging" button actually waits on:
+    // the conflict gate, the store fold + origin round-trips, and the DB/
+    // execution-recompute resolution. Logged at `info` so a live merge reports
+    // real numbers from the user's own instance.
     let merge_started = std::time::Instant::now();
 
+    // Merge boundary: refuse a jj-conflicted source bookmark before the store
+    // fold. Fails closed regardless of cached/rendered mergeable state — a
+    // conflicted child must never be folded into integration. Under
+    // store-owns-merge the old staleness window largely dissolves: a
+    // cleanly-rebased sibling is pushed immediately, so origin's PR head tracks
+    // the local rebased tip rather than lagging a stale pre-rebase commit.
     let gate_started = std::time::Instant::now();
     let resolved_default = resolve_project_default_branch(
         orch,
@@ -479,6 +599,8 @@ async fn merge_pr_for_job_past_barrier(
     .await?;
     super::merge_metrics::journaled(&attempt_id);
 
+    // Evaluated ahead of the ordinary policy refusal so a pin bump that cannot
+    // land names its own condition rather than the generic policy message.
     let pin_bump = match precondition {
         None => None,
         Some(MergePrecondition::PinBump) => {
@@ -516,9 +638,18 @@ async fn merge_pr_for_job_past_barrier(
             }
         }
     };
+    // The landing is bound to the commit the bump was verified at: GitHub is
+    // told the expected head, and the local fold re-reads the source under the
+    // store lock.
     let verified_head = pin_bump
         .as_ref()
         .map(|evidence| evidence.head_commit.clone());
+    // An agent lands a submission-gated change only at its current
+    // submission, the exact head its review and handoff lanes judged, once
+    // every gate lane passed there; every landing route then binds its
+    // prepared source to that head, so a head that moved fails at the
+    // landing boundary. The operator's own merge is not gated here (tenets
+    // 1359 and 1500).
     let mut submitted_head = None;
     if replies_with_lanes {
         if let Some(submitted) =
@@ -577,6 +708,9 @@ async fn merge_pr_for_job_past_barrier(
     let journal_merge_request_id = merge_context.mr.mr_id.clone();
     let journal_target_ref = merge_context.target_branch.clone();
     let journal_source_ref = merge_context.source_branch.clone();
+    // An earlier approved merge of this pull request whose outcome is still
+    // being reconciled owns whatever lands next; a second one would make that
+    // landing impossible to attribute.
     if approval_enrollment.is_some() {
         if let Some(previous) =
             super::human_approval::unsettled_attempt_for(&db, &merge_context.mr.mr_id).await?
@@ -601,11 +735,19 @@ async fn merge_pr_for_job_past_barrier(
         }
     }
     let mut config_notice: Option<String> = None;
+    // A landing origin accepted, whose journal outcome is written once the
+    // merge is recorded.
     let mut published: Option<PublishedLanding> = None;
     let mut settles_github = false;
+    // Once the ceremony starts it journals the attempt's outcome itself; a
+    // gated attempt refused before then is journaled here like any other.
     let mut ceremony_started = false;
     let merge_result = async {
         let db = db.clone();
+        // A conflicted source history is the shared owner-merge preparation's
+        // to heal or refuse (opening the conflict session), and the landing
+        // then validates the exact combined tree. The default landing judges
+        // the configuration it would land on that same exact tree.
     if merge_context.target_branch == resolved_default {
         assert_main_checkout_clean_for_default_merge(
             &*orch.services.git,
@@ -614,9 +756,12 @@ async fn merge_pr_for_job_past_barrier(
         )?;
     }
     let fold_started = std::time::Instant::now();
-    // WHY: folds and base-advance reconciles on one store must not run jj operations
-    // concurrently; the landings take the store lock themselves, and this function holds none.
-    let merge_store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    // Serialize every fold behind the per-store mutex so a merge fold and a
+    // base-advance reconcile on the same shared store never run jj ops
+    // concurrently (which would mint divergent conflicted copies). The detached
+    // downstream reconcile spawned later inside `resolve_pr_node` acquires the
+    // same lock, after this guard drops — no nested acquisition.
+    let merge_store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
     super::merge_metrics::route(
         match (
             merge_context.target_branch == resolved_default,
@@ -632,6 +777,11 @@ async fn merge_pr_for_job_past_barrier(
     );
     drop(gates);
     let (merged_commit, landed) = if merge_context.target_branch == resolved_default {
+        // The default branch takes only a merge result prepared onto its
+        // exact target, bound and validated there, and only if the source, the
+        // target and the relationship are unchanged since (`default_landing`).
+        // It lands by the store fold, published to origin (when there is one)
+        // by a leased fast-forward of the target alone.
         let sync_issue = match merge_context.issue_id.as_deref() {
             Some(issue) => {
                 cairn_core::internal::orchestrator::upstream_merge::is_sync_issue(
@@ -649,6 +799,8 @@ async fn merge_pr_for_job_past_barrier(
             merge_method.clone(),
             sync_issue,
         )?;
+        // Each landing is built off-frame: held inline, the larger of the two
+        // made this block's poll frame the deepest on the merge path.
         let landed = match approval_enrollment.as_deref() {
             Some(enrollment_id) => {
                 ceremony_started = true;
@@ -727,6 +879,9 @@ async fn merge_pr_for_job_past_barrier(
             "merge_pr_for_job[{job_id}]: merge gates took {:?}",
             gate_started.elapsed()
         );
+        // A child lands on its integration branch by the same reserved,
+        // two-phase protocol, as a fast-forward of the integration branch to
+        // the prepared source head (`child_landing`).
         let landed = super::child_landing::land_on_integration(
             orch,
             job_id,
@@ -756,6 +911,8 @@ async fn merge_pr_for_job_past_barrier(
         reservation.landed(&merged_commit);
         reservation.step("recording the landing");
     }
+    // Carries the landing's reservation until it is handed to the resolution,
+    // which releases it once the merge request is claimed.
     let mut landing = Some(landed);
     log::info!(
         "merge_pr_for_job[{job_id}]: the landing (preparation, validation and publication) took \
@@ -764,6 +921,9 @@ async fn merge_pr_for_job_past_barrier(
     );
     let _bookkeeping = super::merge_metrics::time(super::merge_metrics::Phase::Bookkeeping);
 
+    // A local bookmark proves a recorded landing, not whether origin accepted
+    // the push. An accepted publication with incomplete recording is already
+    // landed and must settle the issue while its existing intent drives repair.
     let recording_pending = published.as_ref().and_then(|landing| landing.recording_pending.as_deref());
     if let Some(error) = recording_pending {
         config_notice = merge_journal_detail(&[
@@ -772,8 +932,8 @@ async fn merge_pr_for_job_past_barrier(
         ]);
     }
     {
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        if !cairn_core_base::jj::bookmark_landed_in(
+        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        if !cairn_core::internal::jj::bookmark_landed_in(
             &jj,
             &merge_store,
             &merge_context.source_branch,
@@ -786,8 +946,9 @@ async fn merge_pr_for_job_past_barrier(
             ));
         }
     }
-    // WHY: recorded before the bookkeeping below, which can fail, because the write that asked
-    // for this merge has already applied it.
+    // The landing is authoritative from here: origin accepted it, or the
+    // target bookmark holds the source tip. Whatever the bookkeeping below
+    // does, a write that asked for this merge applied it.
     cairn_core::internal::callback::delivery::note_effect_landed(None, Some(&merged_commit));
     super::merge_metrics::landed(&merged_commit);
     if let Some(landed) = landing.as_ref() {
@@ -816,10 +977,14 @@ async fn merge_pr_for_job_past_barrier(
     ).await;
     let resolve_started = std::time::Instant::now();
     let settlement_uri = cairn_core::issues::status::settlement_uri_for_job(&db, job_id).await;
-    // WHY: the resolution releases the reservation once the merge request is claimed; from then
-    // the row or the executing publication intent denies writers, so cleanup holds no target.
+    // The resolution releases the reservation as soon as the merge request is
+    // claimed: from then the MR record (or, if the claim failed, the
+    // still-executing durable publication intent, which lifecycle maintenance
+    // recovers) denies surviving writers, and the issue's cleanup after it may
+    // take as long as it takes without holding the target for everyone else.
     let reservation = landing.as_mut().and_then(|landed| landed.reservation.take());
-    // WHY: read before settlement resolves the merged issue, which may be the incident it repairs.
+    // Read before the settlement resolves the merged issue, which may itself
+    // be the incident it repairs.
     let repairs_main = match (replies_with_lanes, merge_context.issue_id.as_deref()) {
         (true, Some(issue_id)) => repairs_open_main_incident(&db, issue_id).await,
         _ => false,
@@ -845,7 +1010,7 @@ async fn merge_pr_for_job_past_barrier(
         resolve_started.elapsed()
     );
     let lanes_paragraph = if replies_with_lanes {
-        let checks = cairn_core_base::jobs::queries::home_uri_for_job(&db, job_id)
+        let checks = cairn_core::jobs::queries::home_uri_for_job(&db, job_id)
             .await
             .ok()
             .flatten()
@@ -866,6 +1031,9 @@ async fn merge_pr_for_job_past_barrier(
         None
     };
 
+    // Background reconciliation, shared with the GitHub webhook merge path. The
+    // local fold already advanced the checkout ref, so reconciliation repairs the
+    // checkout without an unnecessary network pull.
     cairn_common::task::spawn(reconcile_after_merge(
         orch.clone(),
         db,
@@ -888,7 +1056,6 @@ async fn merge_pr_for_job_past_barrier(
         Ok(with_merge_notice(reply, config_notice.as_deref()))
     }
     .await;
-    let journals_base = approval_enrollment.is_none() || !ceremony_started;
 
     if merge_result.is_ok() && settles_github {
         let _settle = super::merge_metrics::time(super::merge_metrics::Phase::Settle);
@@ -909,11 +1076,21 @@ async fn merge_pr_for_job_past_barrier(
         published,
         merge_result,
         merge_journal_detail(&[pin_bump_detail.as_deref(), config_notice.as_deref()]),
-        journals_base,
+        // An approval-gated attempt's ceremony journals its own outcome,
+        // which only a proven landing makes `succeeded`.
+        approval_enrollment.is_none() || !ceremony_started,
     )
     .await
 }
 
+/// Journal how a merge ended, then answer with its result.
+///
+/// A publication origin accepted journals its own outcome under its own
+/// attempt, and only once the merge is recorded; until then its intent is what
+/// recovery records it from, and `published` keeps it in flight so recovery
+/// leaves it to this call. The base attempt's terminal outcome is written
+/// whatever the publication's journal said: a merge that landed always has
+/// one. Only a publication outcome that contradicts the landing is an error.
 async fn journal_merge_outcomes(
     db: &LocalDb,
     attempt: MergeAttemptJournal<'_>,
@@ -944,6 +1121,7 @@ async fn journal_merge_outcomes(
         }
         _ => Ok(()),
     };
+    // Settled, or left unsettled for recovery: no longer driven here.
     drop(published);
     let base = if journals_base {
         journal_merge_attempt_outcome(db, attempt, &merge_result, success_detail.as_deref()).await
@@ -967,6 +1145,9 @@ async fn journal_merge_outcomes(
     }
 }
 
+/// What the successful landing of a merge request recorded beyond an ordinary
+/// one (a pin bump's evidence, a config notice), for the merged PR's
+/// rendering.
 pub(super) async fn landing_record(db: &LocalDb, merge_request_id: &str) -> Option<String> {
     db.query_opt_text(
         "SELECT detail FROM merge_attempt_events
@@ -981,11 +1162,18 @@ pub(super) async fn landing_record(db: &LocalDb, merge_request_id: &str) -> Opti
     .flatten()
 }
 
+/// What the merge journal's outcome event records beyond an ordinary landing:
+/// a pin bump's evidence, a config notice, the empty commits dropped.
 fn merge_journal_detail(details: &[Option<&str>]) -> Option<String> {
     let details: Vec<&str> = details.iter().flatten().copied().collect();
     (!details.is_empty()).then(|| details.join("; "))
 }
 
+/// Whether `issue_id` is a main incident's issue, or a child of one: the merge
+/// that repairs main, which tenet 1529 lets land on named targeted evidence.
+/// Only an incident whose issue is still open counts: a closed one is no
+/// longer a red on main. An unreadable answer is `false`, so the reply names
+/// the tenet.
 async fn repairs_open_main_incident(db: &LocalDb, issue_id: &str) -> bool {
     db.query_opt_i64(
         concat!(
@@ -1006,6 +1194,8 @@ async fn repairs_open_main_incident(db: &LocalDb, issue_id: &str) -> bool {
     .is_some()
 }
 
+/// A merge's reply with a notice the person who merged must read, set apart
+/// as a `⚠️` paragraph, and told to them in the app ([`tell_operator`]).
 fn with_merge_notice(reply: String, notice: Option<&str>) -> String {
     match notice {
         Some(notice) => {
@@ -1019,9 +1209,9 @@ fn with_merge_notice(reply: String, notice: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_core::internal::storage::RowExt;
     use cairn_core::merge_requests::context::MrContext;
     use cairn_core::merge_requests::testing::merge_journal_test_db;
-    use cairn_core_base::storage::RowExt;
 
     async fn journal_rows(
         db: &LocalDb,
@@ -1133,6 +1323,8 @@ mod tests {
         }
     }
 
+    /// An ordinary merge attempt whose landing origin accepted as `landing`:
+    /// its gate event, and its publication's intent, still driven.
     async fn landed_attempt(db: &LocalDb, landing: &str) -> (String, PublishedLanding) {
         let attempt_id = journal_policy_gate_event(
             db,
@@ -1181,6 +1373,8 @@ mod tests {
         (attempt_id, published)
     }
 
+    /// The outcome a landing-recovery pass journals for a publication it
+    /// finds landed.
     async fn settle_by_recovery(db: &LocalDb, publication_id: &str, landed: &str) {
         journal_merge_attempt_event(
             db,
@@ -1267,6 +1461,9 @@ mod tests {
         assert!(super::super::default_landing::PublicationInFlight::enter(&publication_id).is_ok());
     }
 
+    /// Recovery settled the publication as the same landing before the
+    /// command journaled it: one fact, recorded once. The merge still answers
+    /// success and its attempt still gets its terminal outcome.
     #[tokio::test]
     async fn a_publication_recovery_already_settled_as_this_landing_does_not_fail_the_merge() {
         let db = merge_journal_test_db().await;
@@ -1298,6 +1495,8 @@ mod tests {
         );
     }
 
+    /// A settlement naming another commit contradicts what this merge landed:
+    /// it is returned, naming both, after the attempt's own outcome is written.
     #[tokio::test]
     async fn a_publication_settled_as_a_different_landing_is_surfaced() {
         let db = merge_journal_test_db().await;
@@ -1378,6 +1577,7 @@ mod tests {
             BaseMergeGate::NotApplicable
         );
 
+        // Enabled without a phone, and an unknown version, both fail closed.
         for stored in [
             r#"{"version":1,"state":"enabled"}"#,
             r#"{"version":2,"state":"enabled"}"#,
@@ -1418,14 +1618,21 @@ mod tests {
         }
     }
 
+    /// Squash is the default landing shape; only workspace PRs force `merge` so
+    /// their individual commits survive, even when the caller asks for another
+    /// method.
     #[test]
     fn effective_merge_method_defaults_squash_and_only_forces_merge_for_workspace() {
+        // An explicit method on a normal PR is honored.
         assert_eq!(
             effective_merge_method(&merge_context(false), Some("merge".to_string())),
             "merge"
         );
     }
 
+    /// A remote PR's default landing is one squash commit, so it takes only
+    /// `squash` and refuses any other method by name instead of silently
+    /// squashing it; a local fold keeps the workspace forcing.
     #[test]
     #[allow(clippy::single_element_loop)]
     fn a_remote_default_landing_takes_only_squash_and_refuses_other_methods_by_name() {
@@ -1441,6 +1648,8 @@ mod tests {
             assert!(refused.contains(method), "{refused}");
         }
 
+        // The Sync with upstream issue's pull request lands merge-shaped,
+        // whether squash was asked or nothing was; any other method is refused.
         for asked in [None, Some("squash"), Some("upstream-merge")] {
             assert_eq!(
                 default_landing_method(&remote, "main", asked.map(str::to_string), true).unwrap(),
@@ -1450,6 +1659,8 @@ mod tests {
         default_landing_method(&remote, "main", Some("merge".to_string()), true)
             .expect_err("the sync issue's pull request takes no other method");
 
+        // Local-only default PR (a local fold): a normal PR defaults to squash,
+        // a workspace PR is forced to merge (preserve).
         let mut local = merge_context(false);
         local.mr.is_local = true;
         assert_eq!(
@@ -1465,12 +1676,16 @@ mod tests {
         );
     }
 
+    /// A remote PR landing on the default branch is a remote default landing;
+    /// everything else (local-only, child→integration, workspace) is a local fold.
     #[test]
     fn is_remote_default_landing_only_for_remote_default_branch_pr() {
+        // Base case: a real remote PR on the default branch.
         let mut ctx = merge_context(false);
         ctx.mr.github_pr_number = Some(7);
         assert!(is_remote_default_landing(&ctx, "main"));
 
+        // Local-only project (no GitHub PR) is a local fold.
         let mut local = ctx.clone();
         local.mr.github_pr_number = None;
         assert!(!is_remote_default_landing(&local, "main"));
@@ -1478,14 +1693,19 @@ mod tests {
         is_local.mr.is_local = true;
         assert!(!is_remote_default_landing(&is_local, "main"));
 
+        // Coordinator child→integration PR (target ≠ default) is a local fold.
         let mut child = ctx.clone();
         child.target_branch = "agent/cairn-1-coordinator-0".to_string();
         assert!(!is_remote_default_landing(&child, "main"));
 
+        // Workspace PRs (keep-every-commit) are excluded.
         let mut workspace = ctx.clone();
         workspace.is_workspace = true;
         assert!(!is_remote_default_landing(&workspace, "main"));
 
+        // A stale stored default that disagrees with the real base is judged by
+        // the PR's actual base: target "staging" against resolved "staging" is a
+        // remote default landing, against a stale "main" it is not.
         let mut staging = ctx.clone();
         staging.target_branch = "staging".to_string();
         assert!(is_remote_default_landing(&staging, "staging"));
@@ -1494,7 +1714,7 @@ mod tests {
 
     #[test]
     fn main_checkout_dirty_gate_allows_only_regenerable_lockfile_churn() {
-        use cairn_core_base::services::testing::MockGitClient;
+        use cairn_core::internal::services::testing::MockGitClient;
 
         let mut clean = MockGitClient::new();
         clean.expect_status().returning(|_| Ok(String::new()));

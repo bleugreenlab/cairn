@@ -8,11 +8,37 @@
 
 use std::path::{Path, PathBuf};
 
-use cairn_config::project_source::{ConfigSourceKind, ProjectConfigSource};
+use cairn_config::project_source::ProjectConfigSource;
 use cairn_workflow::advancement::{ProjectDefaultBranchRow, ProjectDefaultBranches};
 
-use cairn_core_base::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::config::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
+use crate::storage::{LocalDb, RowExt};
+
+/// The stored value of `projects.config_source`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfigSourceKind {
+    /// The checkout's `.cairn/`, read live or at a code commit.
+    InTree,
+    /// The append-only store under `<cairn-home>/project-config/<project-id>/`.
+    Workspace,
+}
+
+impl ConfigSourceKind {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::InTree => "in_tree",
+            Self::Workspace => "workspace",
+        }
+    }
+
+    pub fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "in_tree" => Ok(Self::InTree),
+            "workspace" => Ok(Self::Workspace),
+            other => Err(format!("unknown project config source '{other}'")),
+        }
+    }
+}
 
 /// One project's selected configuration source: the checkout, and for a
 /// Workspace project the store snapshot pinned when the context was loaded.
@@ -34,12 +60,12 @@ impl ProjectSourceContext {
 
     /// [`Self::load`] for synchronous callers.
     pub fn load_blocking(db: &LocalDb, project_id: &str) -> Result<Self, String> {
-        cairn_core_base::storage::run_db_blocking(|| Self::load(db, project_id))
+        crate::storage::run_db_blocking(|| Self::load(db, project_id))
     }
 
     /// [`Self::load_in`] for synchronous callers.
     pub fn load_in_blocking(db: &LocalDb, home: &Path, project_id: &str) -> Result<Self, String> {
-        cairn_core_base::storage::run_db_blocking(|| Self::load_in(db, home, project_id))
+        crate::storage::run_db_blocking(|| Self::load_in(db, home, project_id))
     }
 
     /// Resolve against an explicit Cairn home, for callers (and tests) that
@@ -327,7 +353,7 @@ mod tests {
                 snapshot.sha(),
                 &creator(),
                 "later configuration",
-                &[cairn_core_base::project_config_store::StoreEffect::Write {
+                &[crate::config::project_config_store::StoreEffect::Write {
                     path: "config.yaml".into(),
                     bytes: b"setupCommands: [later]\n".to_vec(),
                 }],

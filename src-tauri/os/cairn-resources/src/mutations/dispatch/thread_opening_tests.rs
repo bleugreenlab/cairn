@@ -1,11 +1,18 @@
+//! A requested thread's opening message reaches the new session's first turn
+//! exactly once (cairn/9028). The thread is asked for the way production asks
+//! (an agent's session appends to the project's `threads` with `content`), the
+//! operator accepts it, and delivering the birth's outbox item cold-launches
+//! the never-run session on a recording provider, so the assertions read what
+//! the agent was actually handed rather than what was stored.
+
 use super::issue_mutation_tests::{
     apply_as_run, change_item, seed_running_node, seed_thread_session_run, seeded_orch,
 };
 use super::*;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
+use cairn_core::internal::services::testing::TestServicesBuilder;
 use cairn_core::operator_requests::create_thread::testing::{accept, drain, newest_open};
 use cairn_core::runs::queries::restart_resume_tests::install_recording_backend;
-use cairn_core_base::services::testing::TestServicesBuilder;
 use serde_json::json;
 use std::sync::{Arc, Mutex};
 
@@ -29,6 +36,9 @@ fn openings(prompts: &[String]) -> usize {
         .sum()
 }
 
+/// The provider's prompts once one of them carries the opening, or all it saw
+/// within five seconds. The request's outcome also wakes the run that asked,
+/// so the first prompt to reach the provider need not be the new thread's.
 async fn until_opening(prompts: &Mutex<Vec<String>>) -> Vec<String> {
     for _ in 0..500 {
         let seen = prompts.lock().unwrap().clone();
@@ -40,6 +50,10 @@ async fn until_opening(prompts: &Mutex<Vec<String>>) -> Vec<String> {
     prompts.lock().unwrap().clone()
 }
 
+/// The birth's outbox item launches the never-run session, whose first turn
+/// carries the opening, a direct from the run that asked. A stop after that
+/// handoff but before the item was acknowledged replays it on the next runner
+/// successfully, and the opening never reaches the agent a second time.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_opening_reaches_the_first_turn_once_across_a_replayed_birth() {
     let orch = seeded_orch().await;
@@ -52,6 +66,7 @@ async fn an_opening_reaches_the_first_turn_once_across_a_replayed_birth() {
         .unwrap()
         .unwrap();
     let (_, _, asking_run) = seed_thread_session_run(&orch, &project_id, "execution").await;
+    // The shipped thread agent in miniature, so the session can launch.
     let agents = orch.config_dir.join("agents");
     std::fs::create_dir_all(&agents).unwrap();
     std::fs::write(
@@ -73,6 +88,8 @@ async fn an_opening_reaches_the_first_turn_once_across_a_replayed_birth() {
     .await
     .unwrap();
     accept(&orch, &newest_open(&orch).await).await.unwrap();
+    // Dispatch births the thread and queues its opening in one commit; the
+    // birth's own item then launches the session.
     drain(&orch).await;
     drain(&orch).await;
     let birth_error = orch
@@ -107,6 +124,7 @@ async fn an_opening_reaches_the_first_turn_once_across_a_replayed_birth() {
         "the new thread's first turn carries the opening: {first:?}"
     );
 
+    // A stop after the handoff, before the birth's item was acknowledged.
     orch.db
         .local
         .execute(

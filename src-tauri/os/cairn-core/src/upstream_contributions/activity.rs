@@ -2,7 +2,7 @@ use cairn_db::storage::upstream_contributions::{self as store, ActivityBatch, Co
 
 use crate::messages::{delivery, queued::DeliveryUrgency};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 pub(super) async fn deliver(
     orch: &Orchestrator,

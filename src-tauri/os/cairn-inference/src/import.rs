@@ -1,3 +1,28 @@
+//! Importing a published serving profile: compiling one service of a compose
+//! file, pinned at a commit, into a container profile's engine.
+//!
+//! The importer is a parser, not a guesser. What it can read from the files it
+//! reads; what it cannot (which values a machine needs, which variable holds
+//! the port, where a host path lives) it refuses by name, listing every
+//! missing key with what it means, so whoever imports (an agent, usually)
+//! supplies them in the [`ImportSpec`] and tries again. Verification is the
+//! gate on whether the result runs.
+//!
+//! Compose variables are interpolated as Compose does (`${V}`, `${V:-d}`,
+//! `${V-d}`, `${V:+a}`, `${V+a}`, `${V:?e}`, `$$`), taking a value from the
+//! spec's `env` first, then the env files (a later file over an earlier one),
+//! then the compose default. A variable a spec rank sets is a rank variable: it
+//! differs per machine, so it is never fixed at import. In the command it is
+//! left for the container's own shell to expand (the command must be a shell's
+//! for that, which a multi-machine compose command is), and in the environment
+//! it lands in each rank's env.
+//!
+//! Some compose keys describe what Cairn decides itself and are dropped with
+//! the reason said (`restart`: what runs after a reboot is placement's call;
+//! `healthcheck`: Cairn checks health; `pull_policy`: the image is pinned by
+//! digest; `stop_grace_period` and `container_name`: Cairn names and removes its
+//! containers). Any other key it does not translate is refused, named.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -9,43 +34,67 @@ use crate::profile::{
     HostOptions, Mount, MountSource, Server, SourcePin,
 };
 
+/// What an import names: the compose file and service, and every value the
+/// files cannot supply.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ImportSpec {
+    /// The repository (`https://github.com/<owner>/<repo>`).
     pub url: String,
+    /// A ref the host resolves to a full commit sha before compiling.
     pub commit: String,
+    /// The compose file's path in the repository.
     pub compose: String,
     pub service: String,
+    /// Env files in the repository, read in order; a later one wins.
     #[serde(default)]
     pub env_files: Vec<String>,
+    /// Values over everything the files say. May hold placeholders
+    /// (`{port}`, `{head.link}`, ...).
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// One env map per machine, the head first, giving what differs per
+    /// machine. Absent for a single-machine service.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ranks: Option<Vec<BTreeMap<String, String>>>,
+    /// What a mount at a container path takes from the host, for a mount
+    /// whose host side is an absolute path.
     #[serde(default)]
     pub host_paths: BTreeMap<String, HostPath>,
+    /// The registered model the profile serves.
     pub model: String,
+    /// The repository the weights come from, when not the model's own (a
+    /// quantized derivative).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub weights: Option<String>,
+    /// The image pinned by digest, when its registry cannot be asked.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// The profile id; derived from the model, quantization, server and
+    /// machine count when absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
 }
 
+/// What a host path at a container path becomes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum HostPath {
+    /// The machine's Hugging Face cache.
     HfCache,
+    /// No mount: the container keeps its own path.
     Drop,
 }
 
+/// One value the import needs and the files do not give.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Missing {
+    /// Where in the spec it goes (`ranks`, `env.VLLM_PORT`, `hostPaths./tmp`).
     pub key: String,
     pub meaning: String,
 }
 
+/// Why an import did not compile: every missing key, and every refusal.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImportError {
     pub missing: Vec<Missing>,
@@ -70,18 +119,24 @@ impl fmt::Display for ImportError {
     }
 }
 
+/// The files an import read, by path in the repository.
 #[derive(Debug, Clone, Default)]
 pub struct Files {
     pub compose: String,
+    /// Each env file's text, in the spec's order.
     pub env_files: Vec<(String, String)>,
 }
 
+/// A compiled service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Compiled {
     pub container: Container,
     pub machines: u32,
     pub accelerator: Option<Accelerator>,
+    /// An image named by tag, which the host resolves to its digest and
+    /// writes into `container.image`.
     pub unpinned_image: Option<String>,
+    /// What was dropped from the compose file, and why.
     pub notes: Vec<String>,
 }
 
@@ -109,6 +164,8 @@ const TRANSLATED: &[&str] = &[
     "ulimits",
 ];
 
+/// Parse a dotenv file: `KEY=VALUE` lines, `#` comments, an optional
+/// `export`, and one level of quotes.
 pub fn parse_env_file(text: &str) -> BTreeMap<String, String> {
     let mut values = BTreeMap::new();
     for line in text.lines() {
@@ -132,11 +189,14 @@ pub fn parse_env_file(text: &str) -> BTreeMap<String, String> {
     values
 }
 
+/// Where interpolation looks a variable up, and what it leaves alone.
 struct Scope<'a> {
     values: &'a dyn Fn(&str) -> Option<String>,
+    /// Rank variables: left as `${...}` for the container's shell.
     keep: Option<&'a BTreeSet<String>>,
 }
 
+/// Every variable interpolation read that had neither a value nor a default.
 #[derive(Default)]
 struct Unset(BTreeSet<String>);
 
@@ -148,6 +208,8 @@ fn is_name(c: char) -> bool {
     c.is_ascii_alphanumeric() || c == '_'
 }
 
+/// The end (exclusive) of a `${...}` body starting after its `{`, honouring
+/// nested `${...}`.
 fn closing(text: &str) -> Option<usize> {
     let bytes = text.as_bytes();
     let mut depth = 1;
@@ -277,6 +339,7 @@ fn expand(body: &str, scope: &Scope<'_>, unset: &mut Unset) -> Result<String, St
     })
 }
 
+/// Every variable `text` reads, at any depth.
 fn variables(text: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
     let mut rest = text;
@@ -296,6 +359,7 @@ fn variables(text: &str) -> BTreeSet<String> {
     found
 }
 
+/// Split a command string as Compose does: words, with quotes.
 fn shell_words(text: &str) -> Vec<String> {
     let mut words = Vec::new();
     let mut word = String::new();
@@ -346,6 +410,8 @@ fn words_of(value: &Value) -> Option<Vec<String>> {
     }
 }
 
+/// The variable a flag's value comes from in the compose text (`--port
+/// ${VLLM_PORT:-8888}` reads `VLLM_PORT`), or the literal it is fixed at.
 enum FlagSource {
     Variable(String),
     Literal(String),
@@ -372,6 +438,7 @@ fn flag_source(raw: &str, flag: &str) -> Option<FlagSource> {
     None
 }
 
+/// What a named compiled argument must carry, and how the spec supplies it.
 struct Binding {
     flag: &'static str,
     placeholder: &'static str,
@@ -406,6 +473,7 @@ const BINDINGS: &[Binding] = &[
     },
 ];
 
+/// Compile `spec`'s service from `files`.
 pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError> {
     let mut error = ImportError::default();
     let missing = |error: &mut ImportError, key: String, meaning: &str| {
@@ -510,6 +578,7 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
         )
     };
 
+    // The image.
     let mut unpinned_image = None;
     let image = match (&spec.image, get("image").and_then(scalar)) {
         (Some(image), _) => {
@@ -541,6 +610,7 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
         }
     };
 
+    // Entrypoint and command, rank variables left for the container's shell.
     let in_shell = |words: &[String]| {
         words
             .first()
@@ -597,6 +667,7 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
     let entrypoint = compile_words(entrypoint_words, &mut unset, &mut error);
     let args = compile_words(command_words, &mut unset, &mut error).unwrap_or_default();
 
+    // The environment, per rank where it differs.
     let mut env = BTreeMap::new();
     let mut rank_env: Vec<BTreeMap<String, String>> = ranks.clone();
     let environment: Vec<(String, String)> = match get("environment") {
@@ -654,8 +725,8 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
             }
         }
     }
-    // WHY: a rank variable the environment block never forwarded still reaches the
-    // container's shell, which reads it.
+    // A variable a spec rank sets but the environment block never passed on
+    // is still in the container's env: its shell reads it.
     for (rank, values) in ranks.iter().enumerate() {
         for (key, value) in values {
             rank_env[rank]
@@ -669,6 +740,7 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
         }
     }
 
+    // Mounts.
     let mut mounts = Vec::new();
     let mut uses_source = false;
     let volumes = get("volumes")
@@ -749,6 +821,7 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
         }
     }
 
+    // Host options.
     let mut host = HostOptions::default();
     let mut accelerator = None;
     match get("ipc").and_then(scalar).as_deref() {
@@ -756,6 +829,8 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
         Some("host") => host.ipc_host = true,
         Some(other) => error.refused.push(format!("ipc {other} is not translated")),
     }
+    // Every container shares the host's network, so its server can listen
+    // on the machine's own address (`{host}`).
     host.network_host = true;
     match get("network_mode").and_then(scalar).as_deref() {
         None => notes.push(
@@ -838,6 +913,7 @@ pub fn compile(spec: &ImportSpec, files: &Files) -> Result<Compiled, ImportError
         }
     }
 
+    // The server, and the arguments Cairn assigns.
     let joined = entrypoint
         .iter()
         .flatten()
@@ -955,6 +1031,7 @@ mod tests {
             .collect()
     }
 
+    /// What an agent supplies for the Sparks, from the operator's .env.dspark.
     fn dspark_spec() -> ImportSpec {
         ImportSpec {
             url: "https://github.com/MiaAI-Lab/DeepSeek-v4-Flash-DSpark-2x-DGX-Spark".into(),

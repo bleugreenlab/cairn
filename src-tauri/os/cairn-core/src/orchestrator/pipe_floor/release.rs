@@ -32,7 +32,7 @@ use cairn_procmem::ProcessIdentity;
 use serde::{Deserialize, Serialize};
 
 use super::census::{family_delta, Attribution, FamilyDelta};
-use cairn_core_base::storage::pipe_floor::Reclamation;
+use crate::storage::pipe_floor::Reclamation;
 
 /// Releases one round may make toward the recovery bar. A host at its pipe
 /// budget can need several: each release frees one session's pipes, which

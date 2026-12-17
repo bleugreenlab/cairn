@@ -36,6 +36,8 @@ struct Written {
     operation: String,
 }
 
+/// A commit on `parent` under bookmark `name`, written through a loader of
+/// its own: the cached one never sees the write, as with another process.
 fn write_elsewhere(store: &Path, parent: &str, name: &str) -> Written {
     runtime().block_on(async {
         let workspace = crate::load_workspace(store).unwrap();
@@ -61,6 +63,7 @@ fn write_elsewhere(store: &Path, parent: &str, name: &str) -> Written {
     })
 }
 
+/// A Git repository at `path` with one commit on `main`, returning it.
 fn project(path: &Path, body: &str) -> String {
     std::fs::create_dir_all(path).unwrap();
     let repo = path.to_str().unwrap();
@@ -76,6 +79,7 @@ fn project(path: &Path, body: &str) -> String {
     command("git", &["-C", repo, "rev-parse", "HEAD"])
 }
 
+/// `.pack` files in the Git repository at `git_dir`.
 fn pack_count(git_dir: &Path) -> usize {
     std::fs::read_dir(git_dir.join("objects").join("pack"))
         .unwrap()
@@ -100,6 +104,9 @@ fn log_to(runtime: &tokio::runtime::Runtime, store: &Path, to: &str) -> crate::h
         .unwrap_or_else(|error| panic!("log to {to}: {error}"))
 }
 
+/// gix sizes a store's pack-index table once, when the store opens. Packs
+/// written behind a warm cache past that size are read through a reopened
+/// store, never through the one that can no longer register them.
 #[test]
 fn a_store_reopens_when_packs_outgrow_the_slot_map() {
     let dir = tempfile::tempdir().unwrap();
@@ -141,6 +148,8 @@ fn a_store_reopens_when_packs_outgrow_the_slot_map() {
     assert!(since(before, &store).cold_opens >= 1);
 }
 
+/// Reads of a store whose packs do not change never reopen it, including
+/// reads of a commit another loader wrote as a loose object.
 #[test]
 fn an_unchanged_pack_directory_never_reopens() {
     let dir = tempfile::tempdir().unwrap();
@@ -172,6 +181,8 @@ fn an_unchanged_pack_directory_never_reopens() {
     assert_eq!(since(before, &store).cold_opens, 1);
 }
 
+/// A store at `store` over a fresh Git project, returning the project's Git
+/// directory.
 fn retry_fixture(dir: &Path) -> (PathBuf, PathBuf) {
     let project_dir = dir.join("project");
     project(&project_dir, "retry");
@@ -180,6 +191,8 @@ fn retry_fixture(dir: &Path) -> (PathBuf, PathBuf) {
     (store, project_dir.join(".git"))
 }
 
+/// Write one new object and pack it, changing the pack directory. The object
+/// is given a ref, since an incremental repack packs only reachable objects.
 fn add_pack(git_dir: &Path, n: usize) {
     let blob = git_dir.join(format!("blob-{n}"));
     std::fs::write(&blob, format!("blob {n}\n")).unwrap();
@@ -188,7 +201,6 @@ fn add_pack(git_dir: &Path, n: usize) {
         "git",
         &["-C", git, "hash-object", "-w", blob.to_str().unwrap()],
     );
-    // WHY: an incremental repack packs only reachable objects.
     command(
         "git",
         &["-C", git, "update-ref", &format!("refs/test/blob-{n}"), &id],
@@ -214,11 +226,13 @@ fn object_not_found_error() -> String {
     })
 }
 
+/// A coordinate or path a caller supplied that merely says what a failed read
+/// says.
 const MIMIC: &str = "Error when reading object abababab of type commit";
 
-// WHY: pins jj-lib's wording of a failed object read; a jj bump that rewords it fails here instead
-// of silently disabling the retry. MIMIC is caller text that merely repeats that wording and must
-// never be classified.
+/// The retry predicate pins jj's rendering of a failed read: a jj bump that
+/// rewords it fails here rather than quietly disabling the retry. Only a
+/// repository diagnostic is classified, never a caller's coordinate or path.
 #[test]
 fn only_a_failed_object_read_is_retried_on_an_unchanged_store() {
     use crate::history::HistoryError;
@@ -251,6 +265,8 @@ fn only_a_failed_object_read_is_retried_on_an_unchanged_store() {
     ));
 }
 
+/// A missing coordinate or path that reads like a failed object read is
+/// answered from the store it was asked of, which stays open.
 #[test]
 fn a_request_that_mimics_a_failed_read_does_not_reopen_the_store() {
     let dir = tempfile::tempdir().unwrap();
@@ -280,6 +296,8 @@ fn a_request_that_mimics_a_failed_read_does_not_reopen_the_store() {
     assert!(Arc::ptr_eq(&before, &CACHE.holds(&store).unwrap()));
 }
 
+/// A read is run again only when the store it read moved under it or it failed
+/// to read an object, and never more than once.
 #[test]
 fn a_read_retries_once_only_when_the_store_moved() {
     use std::cell::{Cell, RefCell};
@@ -288,13 +306,15 @@ fn a_read_retries_once_only_when_the_store_moved() {
     let held = || CACHE.holds(&store).expect("the store is cached");
     let packs = Cell::new(0);
     let moved = || {
-        // WHY: ext4 and tmpfs advance a directory's mtime in ticks of a few milliseconds; a pack in
-        // the same tick as the last reopen leaves the identity unchanged.
+        // ext4 and tmpfs advance a directory's modification time in ticks of
+        // a few milliseconds; a pack in the same tick as the last reopen would
+        // leave the identity unchanged.
         std::thread::sleep(Duration::from_millis(25));
         packs.set(packs.get() + 1);
         add_pack(&git_dir, packs.get());
     };
     let refused = || CoordinateResolutionError::Repository("refused".to_string());
+    // Each attempt's answer, and the store each attempt was handed.
     let run = |answers: &dyn Fn(usize) -> Result<(), CoordinateResolutionError>| {
         let read = RefCell::new(Vec::new());
         let result = futures::executor::block_on(read_with_retry(&store, |store| {
@@ -304,12 +324,15 @@ fn a_read_retries_once_only_when_the_store_moved() {
         (result, read.into_inner())
     };
 
+    // (a) An unchanged store and an ordinary error: one attempt, same store.
     let before = super::store(&store).unwrap();
     let (result, read) = run(&|_| Err(refused()));
     assert!(result.is_err());
     assert_eq!(read.len(), 1);
     assert!(Arc::ptr_eq(&before, &read[0]) && Arc::ptr_eq(&before, &held()));
 
+    // (b) The store moved during the first attempt: the second reads the
+    // reopened store and answers.
     let (result, read) = run(&|attempt| {
         if attempt == 1 {
             moved();
@@ -321,6 +344,8 @@ fn a_read_retries_once_only_when_the_store_moved() {
     assert!(!Arc::ptr_eq(&read[0], &read[1]));
     assert!(Arc::ptr_eq(&read[1], &held()));
 
+    // (c) A store that keeps moving under a read that keeps failing: still
+    // only one retry.
     let (result, read) = run(&|_| {
         moved();
         Err(refused())
@@ -328,6 +353,8 @@ fn a_read_retries_once_only_when_the_store_moved() {
     assert!(result.is_err());
     assert_eq!(read.len(), 2);
 
+    // (d) A failed object read on an unchanged store closes it and reads
+    // again from a fresh one.
     let (result, read) = run(&|attempt| {
         if attempt == 1 {
             return Err(CoordinateResolutionError::Repository(read_object_error()));
@@ -337,6 +364,7 @@ fn a_read_retries_once_only_when_the_store_moved() {
     assert_eq!((result, read.len()), (Ok(()), 2));
     assert!(!Arc::ptr_eq(&read[0], &read[1]));
 
+    // (e) An absent object is an answer, not a failed read.
     let before = super::store(&store).unwrap();
     let (result, read) = run(&|_| {
         Err(CoordinateResolutionError::Absent {
@@ -348,6 +376,9 @@ fn a_read_retries_once_only_when_the_store_moved() {
     assert_eq!(read.len(), 1);
     assert!(Arc::ptr_eq(&before, &held()));
 
+    // (f) Another reader replaces the store while the first attempt is still
+    // reading the old one: the old one is what decides, and the retry reads
+    // the replacement rather than opening a third.
     let replacement = RefCell::new(None);
     let (result, read) = run(&|attempt| {
         if attempt == 1 {
@@ -363,6 +394,9 @@ fn a_read_retries_once_only_when_the_store_moved() {
     assert!(Arc::ptr_eq(&read[1], &replacement));
     assert!(Arc::ptr_eq(&replacement, &held()));
 
+    // (g) A failed object read on a store another reader has already
+    // replaced, with nothing moved on disk: the healthy replacement is kept
+    // and the retry reads it.
     let replacement = RefCell::new(None);
     let (result, read) = run(&|attempt| {
         if attempt == 1 {
@@ -378,6 +412,8 @@ fn a_read_retries_once_only_when_the_store_moved() {
     assert!(Arc::ptr_eq(&replacement, &held()));
 }
 
+/// Many reads of an unchanged store open it once and load its index at most
+/// once; names never load it at all.
 #[test]
 fn an_unchanged_store_is_opened_once_and_names_never_load_the_index() {
     let (dir, commit, _, _) = fixture();
@@ -415,6 +451,8 @@ fn an_unchanged_store_is_opened_once_and_names_never_load_the_index() {
     );
 }
 
+/// A bookmark moved by another writer is the very next read's answer, and the
+/// cached repository follows the new operation head.
 #[test]
 fn a_write_from_another_loader_is_seen_by_the_next_read() {
     let (dir, commit, _, _) = fixture();
@@ -430,6 +468,9 @@ fn a_write_from_another_loader_is_seen_by_the_next_read() {
     assert_eq!(op_heads(store), vec![written.operation]);
 }
 
+/// A commit written behind the cache's back is read with the change ID its
+/// writer recorded: the cached backend re-reads its metadata table on a miss
+/// rather than importing the commit afresh.
 #[test]
 fn a_commit_another_loader_wrote_reads_with_the_writers_change_id() {
     let (dir, commit, _, _) = fixture();
@@ -457,6 +498,8 @@ fn a_commit_another_loader_wrote_reads_with_the_writers_change_id() {
     assert_eq!(change, written.change);
 }
 
+/// A warm cache serves no answer for a split log, and answers from the merge
+/// once a writer makes one.
 #[test]
 fn a_warm_cache_refuses_a_split_log_and_answers_once_it_is_merged() {
     let (_dir, store, local, _) = conflicted_bookmark_fixture();
@@ -483,8 +526,7 @@ fn a_warm_cache_refuses_a_split_log_and_answers_once_it_is_merged() {
     );
     assert_eq!(op_heads(&store), heads, "reads merged nothing");
 
-    // WHY: loading at head through a writer's workspace merges the split log, as the next jj
-    // command would.
+    // A writer merges the log, as the next jj command would.
     let merged = runtime.block_on(async {
         let workspace = crate::load_workspace(&store).unwrap();
         let repo = workspace.repo_loader().load_at_head().await.unwrap();
@@ -504,6 +546,9 @@ fn a_warm_cache_refuses_a_split_log_and_answers_once_it_is_merged() {
     );
 }
 
+/// A store deleted and recreated at the same path is a different store: its
+/// answers come from the new store's backend, never the old one's, and a
+/// store that is gone fails as an uncached read does.
 #[test]
 fn a_store_recreated_at_the_same_path_is_reopened() {
     let dir = tempfile::tempdir().unwrap();
@@ -518,7 +563,7 @@ fn a_store_recreated_at_the_same_path_is_reopened() {
         .block_on(commit_stamp(&store, &first, None))
         .unwrap();
 
-    // WHY: no read between removal and recreation, as when the filesystem reuses the inode.
+    // Replaced with no read in between, the way an inode can be reused.
     std::fs::remove_dir_all(&store).unwrap();
     init_jj_store(&store, &dir.path().join("second"));
     assert_eq!(resolve(&runtime, &store, "main").unwrap(), second);
@@ -540,6 +585,9 @@ fn a_store_recreated_at_the_same_path_is_reopened() {
     assert!(settled_operation(&store).is_err());
 }
 
+/// Workspaces of one store share its entry, and a workspace's `.jj/repo`
+/// pointer is followed on every read: retargeted in place, it reads the store
+/// it names now; removed, it fails as an uncached read does.
 #[test]
 fn workspaces_share_their_store_and_a_retargeted_pointer_is_followed() {
     let dir = tempfile::tempdir().unwrap();
@@ -551,6 +599,7 @@ fn workspaces_share_their_store_and_a_retargeted_pointer_is_followed() {
     init_jj_store(&second_store, &dir.path().join("second"));
     let runtime = runtime();
 
+    // A secondary workspace names the store through a relative pointer file.
     let secondary = dir.path().join("secondary");
     std::fs::create_dir_all(secondary.join(".jj")).unwrap();
     std::fs::write(secondary.join(".jj/repo"), "../../first-store/.jj/repo").unwrap();
@@ -565,6 +614,7 @@ fn workspaces_share_their_store_and_a_retargeted_pointer_is_followed() {
         "the workspaces share one open store"
     );
 
+    // Retargeted in place: the old store still exists and is unchanged.
     assert_eq!(resolve(&runtime, &second_store, "main").unwrap(), second);
     std::fs::write(secondary.join(".jj/repo"), "../../second-store/.jj/repo").unwrap();
     assert_eq!(resolve(&runtime, &secondary, "main").unwrap(), second);
@@ -577,6 +627,8 @@ fn workspaces_share_their_store_and_a_retargeted_pointer_is_followed() {
     assert_eq!(resolve(&runtime, &first_store, "main").unwrap(), first);
 }
 
+/// An idle store gives up its index, then closes; past the cap, the least
+/// recently used store is closed first.
 #[test]
 fn idle_stores_release_their_index_then_close_and_the_cap_evicts_the_least_recent() {
     let dir = tempfile::tempdir().unwrap();

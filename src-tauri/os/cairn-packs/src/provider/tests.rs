@@ -261,6 +261,7 @@ fn option_descriptors_are_validated() {
     assert!(error.contains("integer"), "{error}");
 }
 
+/// Every bundled pack validates, so a broken declaration cannot ship.
 #[test]
 fn every_bundled_pack_validates() {
     let mut provider_packs = Vec::new();
@@ -307,6 +308,8 @@ fn search_mapping(provider: &PackProvider) -> &http::SearchMapping {
     }
 }
 
+/// The requests the compiled adapters built, captured before the port, are
+/// reproduced exactly by the bundled declarations.
 #[test]
 fn the_bundled_declarations_reproduce_every_captured_request() {
     for case in goldens()["requests"].as_array().unwrap() {
@@ -337,6 +340,8 @@ fn the_bundled_declarations_reproduce_every_captured_request() {
     }
 }
 
+/// The results the compiled parsers produced from each captured fixture are
+/// reproduced exactly, title-from-url fallback included.
 #[test]
 fn the_bundled_declarations_reproduce_every_captured_result_list() {
     for case in goldens()["renders"].as_array().unwrap() {
@@ -376,6 +381,8 @@ fn a_non_json_body_reports_the_parser_error_the_compiled_adapter_did() {
     );
 }
 
+/// A JSON null in a result field is the same as the field being absent, for
+/// every provider: responses that failed to parse before now render.
 #[test]
 fn a_null_field_is_treated_as_missing() {
     let tavily = bundled("tavily", Slot::WebSearch);
@@ -421,7 +428,8 @@ fn a_field_of_the_wrong_type_is_a_shape_error() {
     assert!(error.contains("is not a list"), "{error}");
 }
 
-// WHY: Jina percent-decodes the target path once, so the target is `|query`-encoded.
+/// Jina percent-decodes its path once, so the target is sent fully encoded:
+/// escapes, `?`, `&` and `#` in it reach the origin exactly.
 #[test]
 fn jina_fetch_sends_the_target_encoded_with_the_shared_credential() {
     let fetch = bundled("jina", Slot::WebFetch);
@@ -466,6 +474,7 @@ fn fetch_goldens() -> Value {
     serde_json::from_str(include_str!("testdata/fetch_goldens.json")).unwrap()
 }
 
+/// A golden case with its deliberate changes applied.
 fn now(case: &Value) -> Value {
     let mut case = case.clone();
     if let Some(Value::Object(changed)) = case.get("now").cloned() {
@@ -476,6 +485,8 @@ fn now(case: &Value) -> Value {
     case
 }
 
+/// The requests the compiled fetch adapters built are reproduced by the
+/// bundled declarations, except where a case records a deliberate change.
 #[test]
 fn the_bundled_fetch_declarations_reproduce_every_captured_request() {
     let goldens = fetch_goldens();
@@ -509,6 +520,7 @@ fn the_bundled_fetch_declarations_reproduce_every_captured_request() {
     }
 }
 
+/// bmd binds its own pack's `bmd` server's `fetch` tool with `{source}`.
 #[test]
 fn the_bmd_binding_calls_fetch_with_the_target_as_source() {
     let golden = &fetch_goldens()["bmd"];
@@ -535,6 +547,8 @@ fn the_bmd_binding_calls_fetch_with_the_target_as_source() {
 
 const FETCH_CREDENTIAL: &str = "label: K\nkind: secret\nvar: API_KEY\nhosts: [api.example.test]\naccessors: [provider:web-fetch]\n";
 
+/// A pack root holding one fetch provider, a credential, and optionally an
+/// `mcp.yaml`.
 fn fetch_pack(credential: Option<&str>, provider: &str, mcp: Option<&str>) -> (TempDir, PathBuf) {
     let temp = TempDir::new().unwrap();
     let root = temp.path().join("example");
@@ -645,6 +659,8 @@ fn binding(adapter: &str) -> String {
 
 const BINDING: &str = "    server: reader\n    tool: fetch\n    arguments: { source: \"${target}\", mode: \"${options.mode}\" }\n    result: text\n";
 
+/// Search has no result contract for a tool's text, so a search provider may
+/// not bind one: it would install, show ready and be selectable, then fail.
 #[test]
 fn an_mcp_binding_is_refused_for_web_search() {
     let temp = TempDir::new().unwrap();
@@ -810,6 +826,8 @@ fn an_oauth_credential_declares_its_client_and_redirect() {
     assert!(error.contains("needs `var`"), "{error}");
 }
 
+/// An access token is a credential like any other: it may only be sent to the
+/// hosts it lists.
 #[test]
 fn an_oauth_token_sent_to_an_undeclared_host_is_refused() {
     let provider = json_fetch("      markdown: { json: [result] }\n")
@@ -851,6 +869,8 @@ fn with_accounts(provider: &str, accounts: &str) -> String {
     provider.replace("options:\n", &format!("options:\n{accounts}"))
 }
 
+/// A select may take its choices from a request made with the provider's own
+/// credential; it is required like a text option and has no default.
 #[test]
 fn a_select_may_take_its_choices_from_the_providers_credential() {
     let (_temp, root) = pack(CREDENTIAL, &with_accounts(PROVIDER, ACCOUNTS));
@@ -868,6 +888,8 @@ fn a_select_may_take_its_choices_from_the_providers_credential() {
         prepared.headers,
         vec![("Authorization".to_string(), "Bearer tok".to_string())]
     );
+    // A label never falls back to the value, an id the operator has no use
+    // for: an unnamed item reads `Unnamed`, and a repeated name is numbered.
     let choices = http::map_choices(
         source,
         r#"{"result":[{"id":"b2","name":"beta"},{"id":"a1","name":"Alpha"},{"id":7},{"id":"a0","name":"alpha"}]}"#,
@@ -892,6 +914,8 @@ fn a_select_may_take_its_choices_from_the_providers_credential() {
     assert!(http::map_choices(source, "not json").is_err());
 }
 
+/// Each way a fetched-choices request could send the credential somewhere it
+/// should not, or be shaped by something other than it, is refused by name.
 #[test]
 fn a_fetched_select_is_refused_by_name_when_it_would_misuse_the_credential() {
     let no_credential = with_accounts(PROVIDER, ACCOUNTS).replace("credential: api-key\n", "");
@@ -937,6 +961,8 @@ fn a_fetched_select_is_refused_by_name_when_it_would_misuse_the_credential() {
     }
 }
 
+/// The shipped Cloudflare fetch provider lists its accounts with the token it
+/// already holds, from the host that token may reach.
 #[test]
 fn the_cloudflare_account_is_chosen_from_the_connected_login() {
     let cloudflare = bundled("cloudflare", Slot::WebFetch);

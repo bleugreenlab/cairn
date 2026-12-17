@@ -1,10 +1,10 @@
 //! A live native-loop run whose turn can park an execution batch.
 
 use crate::backends::openrouter::OPENROUTER_BACKEND_KEY;
+use crate::db::DbState;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, SearchIndex};
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{LocalDb, SearchIndex};
 use std::sync::Arc;
 
 /// One live run of the Cairn-native loop in a turn that can park, and a
@@ -16,14 +16,14 @@ pub async fn env() -> Orchestrator {
 /// [`env`], and everything it emits to the frontend.
 pub async fn env_capturing() -> (
     Orchestrator,
-    Arc<cairn_core_base::services::testing::CapturingEmitter>,
+    Arc<crate::services::testing::CapturingEmitter>,
 ) {
     let root = tempfile::tempdir().unwrap().keep();
     let local = LocalDb::open_migrated_for_test(root.join("test.db"))
         .await
         .unwrap();
     let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
-    let emitted = Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
+    let emitted = Arc::new(crate::services::testing::CapturingEmitter::new());
     let orch = Orchestrator::builder(
         Arc::new(DbState::new(Arc::new(local), search)),
         Arc::new(

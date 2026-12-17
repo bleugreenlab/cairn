@@ -759,13 +759,13 @@ async fn only_this_projects_merge_queue_observations_are_found() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn only_a_landing_main_holds_yields_its_tree() {
-    let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
+    let Some(bin) = crate::jj::tests::jj_bin() else {
         return;
     };
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let repo = project.path();
-    cairn_core_base::jj::tests::init_project(repo);
+    crate::jj::tests::init_project(repo);
     let git = |args: &[&str]| {
         let out = cairn_platform::env::git()
             .args(args)
@@ -774,7 +774,7 @@ async fn only_a_landing_main_holds_yields_its_tree() {
             .unwrap();
         assert!(out.status.success(), "git {args:?}: {out:?}");
     };
-    let head = || cairn_core_base::jj::tests::git_stdout(repo, &["rev-parse", "HEAD"]);
+    let head = || crate::jj::tests::git_stdout(repo, &["rev-parse", "HEAD"]);
     let commit = |file: &str| {
         std::fs::write(repo.join(file), file).unwrap();
         git(&["add", "-A"]);
@@ -790,8 +790,8 @@ async fn only_a_landing_main_holds_yields_its_tree() {
     let ahead = commit("ahead.rs");
     git(&["checkout", "-q", "main"]);
 
-    let jj = cairn_core_base::jj::environment(&bin, home.path());
-    let store = cairn_core_base::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
+    let jj = crate::jj::environment(&bin, home.path());
+    let store = crate::jj::coordinate_repository(&jj, home.path(), repo).unwrap();
     let receipt = |base: &str, landed: &str| TargetReceipt {
         base_oid: base.into(),
         landed_oid: landed.into(),
@@ -802,7 +802,7 @@ async fn only_a_landing_main_holds_yields_its_tree() {
         landed_tree(&jj, &store, "main", &receipt(&base, &landed))
             .await
             .unwrap(),
-        cairn_core_base::jj::logical_tree_hash(&jj, &store, &landed).unwrap()
+        crate::jj::logical_tree_hash(&jj, &store, &landed).unwrap()
     );
     assert!(
         matches!(
@@ -837,15 +837,15 @@ async fn only_a_landing_main_holds_yields_its_tree() {
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn the_entry_point_promotes_a_real_batch_row_and_records_a_filtered_one_once() {
+    use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
     use cairn_common::identity::PrincipalRef;
-    use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
 
     let mut fixture = crate::projects::default_branch::testing::fixture().await;
     fixture.orch.jj_binary_path =
         cairn_vcs::jj::testing::resolve_jj().expect("real jj is required for the landing");
     let repo = fixture.repo.clone();
     let git = |args: &[&str]| crate::projects::default_branch::testing::git(args, &repo);
-    let head = || cairn_core_base::jj::tests::git_stdout(&repo, &["rev-parse", "HEAD"]);
+    let head = || crate::jj::tests::git_stdout(&repo, &["rev-parse", "HEAD"]);
     git(&["commit", "--allow-empty", "-q", "-m", "base"]);
     let base = head();
     std::fs::write(repo.join("landed.rs"), "landed\n").unwrap();
@@ -853,9 +853,8 @@ async fn the_entry_point_promotes_a_real_batch_row_and_records_a_filtered_one_on
     git(&["commit", "-q", "-m", "the batch lands"]);
     let landed = head();
     let orch = &fixture.orch;
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let repository =
-        cairn_core_base::jj::coordinate_repository(&jj, &orch.config_dir, &repo).unwrap();
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let repository = crate::jj::coordinate_repository(&jj, &orch.config_dir, &repo).unwrap();
     let db = &orch.db.local;
 
     // No machine knows this platform, so resolving the lane never places it.
@@ -918,7 +917,7 @@ async fn the_entry_point_promotes_a_real_batch_row_and_records_a_filtered_one_on
     .await
     .unwrap();
     let (environment, _) = contract.reuse_seal();
-    let tree = cairn_core_base::jj::logical_tree_hash(&jj, &repository, &landed).unwrap();
+    let tree = crate::jj::logical_tree_hash(&jj, &repository, &landed).unwrap();
     for (id, input, selection) in [
         ("mq", contract.context.input_hash.as_str(), "full"),
         ("scoped", "scoped-key", "filtered"),

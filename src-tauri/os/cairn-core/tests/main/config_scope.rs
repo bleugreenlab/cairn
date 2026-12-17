@@ -6,13 +6,13 @@ use crate::common;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::services::testing::TestServicesBuilder;
+use cairn_core::internal::services::RealClock;
+use cairn_core::internal::storage::SearchIndex;
 use cairn_core::models::{AgentConfig, CreateProject, Recipe, SkillConfig};
-use cairn_core_base::db::DbState;
-use cairn_core_base::projects::crud as project_crud;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::services::RealClock;
-use cairn_core_base::storage::SearchIndex;
+use cairn_core::projects::crud as project_crud;
 use tempfile::{tempdir, TempDir};
 
 struct TestOrchestrator {

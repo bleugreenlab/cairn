@@ -19,7 +19,7 @@
 //! advances [`subscribe`]'s generation, which is what the forge settlement in
 //! `cairn-pr`'s `actions::forge_wait` waits on.
 
-use cairn_core_base::services::TransportKind;
+use crate::services::TransportKind;
 use std::sync::{LazyLock, Mutex};
 
 /// GitHub could not be reached from this machine. Never an answer from GitHub.

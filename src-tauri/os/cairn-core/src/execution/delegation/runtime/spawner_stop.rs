@@ -34,7 +34,7 @@
 
 use crate::models::JobStatus;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Who is stopping a task, and why.
@@ -148,7 +148,7 @@ pub async fn stop_task(
     orch: &Orchestrator,
     request: TaskStopRequest,
 ) -> Result<TaskStopOutcome, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &request.task_job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &request.task_job_id)
         .await
         .map_err(|error| error.to_string())?;
     let settled = {
@@ -298,7 +298,7 @@ pub async fn stop_task(
     let mut homes = Vec::with_capacity(sub_tasks.len());
     for job in &sub_tasks {
         homes.push(
-            cairn_core_base::jobs::queries::home_uri_for_job(&db, job)
+            crate::jobs::queries::home_uri_for_job(&db, job)
                 .await
                 .ok()
                 .flatten()
@@ -345,7 +345,7 @@ pub async fn is_spawner_lineage(
         if parent == actor_job_id {
             return Ok(true);
         }
-        let home = cairn_core_base::jobs::queries::home_uri_for_job(db, &parent)
+        let home = crate::jobs::queries::home_uri_for_job(db, &parent)
             .await
             .map_err(|error| format!("read the home of job {parent}: {error}"))?;
         if home.as_deref() == Some(actor_home) {
@@ -363,7 +363,7 @@ mod tests {
     use super::*;
 
     async fn tree() -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db("task-stop-lineage.db").await;
+        let db = crate::storage::migrated_test_db("task-stop-lineage.db").await;
         db.execute_script(
             r#"INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p1', 'default', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);

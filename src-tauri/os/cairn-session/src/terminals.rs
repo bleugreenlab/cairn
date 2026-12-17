@@ -1,15 +1,36 @@
+//! Durable terminal recovery and lease-incarnation fences.
 use cairn_db::{
     storage::{DbResult, LocalDb, RowExt},
     turso::params,
 };
 use std::{collections::HashSet, sync::Arc};
+/// What fencing a terminal into recovery found.
+///
+/// A terminal's death can be delivered more than once — the fleet synthesizes a
+/// process event from every snapshot that still carries the exited entry, and
+/// the executor reports the exit itself — so "did this call move the row" and
+/// "is this terminal recovery's" are different questions. Answering them
+/// together is what would let a second delivery of one death conclude that
+/// recovery had declined the terminal, and finalize it out from under the
+/// restart already pending.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TerminalRecovery {
+    /// This call moved a live terminal into recovery. It is recovery's now.
     Fenced,
+    /// The terminal was already in recovery: another delivery of the same death
+    /// got here first, and the restart it set up is still coming.
     AlreadyRecovering,
+    /// No terminal of this session is in a state recovery can take — it settled
+    /// by some other path — so the caller finalizes as it would any exit.
     NotRecoverable,
 }
 
+/// Fence a terminal whose executor went away into recovery, which is what makes
+/// the host lifecycle reconciliation start it again once an executor advertises
+/// the environment holding it.
+///
+/// The moment of loss is stamped once (`lost_at`): it is where the terminal's
+/// run clock stops, so a second delivery of the same death never moves it.
 pub async fn mark_terminal_recovering(
     db: Arc<LocalDb>,
     session_id: String,
@@ -29,6 +50,10 @@ pub async fn mark_terminal_recovering(
             {
                 return Ok(TerminalRecovery::Fenced);
             }
+            // Nothing moved, which means either recovery already holds this
+            // terminal or there is nothing here to recover. Only the first must
+            // stop the caller from finalizing, so the two are read apart rather
+            // than collapsed into one "no".
             let mut rows = conn
                 .query(
                     "SELECT status FROM job_terminals WHERE session_id = ?1 LIMIT 1",

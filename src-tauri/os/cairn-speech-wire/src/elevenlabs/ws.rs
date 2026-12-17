@@ -1,3 +1,5 @@
+//! The ElevenLabs socket: handshake, sends, and timed receives on one thread.
+
 use std::io::ErrorKind;
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
@@ -12,14 +14,20 @@ use tungstenite::{Connector, Message, WebSocket};
 use super::wire::{self, classify_error, ElevenLabsExtras, ServerEvent, Source};
 use crate::{percent_encode, SpeechWireError};
 
+/// ElevenLabs' global endpoint. Regional and data-residency hosts
+/// (`wss://api.us.elevenlabs.io`, `wss://api.eu.residency.elevenlabs.io`, ...)
+/// are other bases for the same protocol.
 pub const DEFAULT_BASE: &str = "wss://api.elevenlabs.io";
 
+/// Where ElevenLabs lives and the key that authenticates to it.
 #[derive(Clone)]
 pub struct ElevenLabsEndpoint {
+    /// `wss://api.elevenlabs.io`, a regional host, or (in tests) `ws://...`.
     pub base: String,
     pub api_key: String,
 }
 
+/// The key is a secret; only the base is printed.
 impl std::fmt::Debug for ElevenLabsEndpoint {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ElevenLabsEndpoint")
@@ -29,16 +37,21 @@ impl std::fmt::Debug for ElevenLabsEndpoint {
     }
 }
 
+/// What one utterance is opened with.
 #[derive(Debug, Clone, Copy)]
 pub struct ElevenLabsOpen<'a> {
     pub voice_id: &'a str,
     pub model: &'a str,
+    /// ElevenLabs' `codec_rate[_kbps]` spelling, for example `pcm_24000`.
     pub output_format: &'a str,
+    /// 1.0 is normal; ElevenLabs accepts 0.7 to 1.2.
     pub speed: Option<f32>,
     pub extras: &'a ElevenLabsExtras,
 }
 
 impl ElevenLabsEndpoint {
+    /// The stream-input URL for `open`: voice in the path, model, format and
+    /// the query extras in the query.
     pub fn url(&self, open: &ElevenLabsOpen<'_>) -> String {
         let mut url = format!(
             "{}/v1/text-to-speech/{}/stream-input?model_id={}&output_format={}",
@@ -54,8 +67,16 @@ impl ElevenLabsEndpoint {
     }
 }
 
+/// One open stream-input socket.
+///
+/// Writes and timed reads happen on the caller's thread: the read timeout is
+/// set on the underlying TCP socket before each receive, so a single worker
+/// can interleave sending text and draining audio. Dropping the socket sends a
+/// close frame and shuts the connection down without waiting for a reply.
 pub struct ElevenLabsSocket {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
+    /// The same OS socket as inside `socket`, kept to set timeouts and shut it
+    /// down.
     tcp: TcpStream,
     output_format: String,
 }
@@ -69,6 +90,8 @@ impl std::fmt::Debug for ElevenLabsSocket {
 }
 
 impl ElevenLabsSocket {
+    /// Open the socket and send the initial message. `timeout` bounds the TCP
+    /// connect, the handshake, and every later write.
     pub fn connect(
         endpoint: &ElevenLabsEndpoint,
         open: &ElevenLabsOpen<'_>,
@@ -119,9 +142,9 @@ impl ElevenLabsSocket {
         )
         .map_err(|error| match error {
             HandshakeError::Failure(tungstenite::Error::Http(response)) => {
-                // WHY: tungstenite keeps only the body bytes that arrived with the
-                // response head, so the body may be partial or absent; the reason
-                // phrase stands in.
+                // tungstenite keeps only the body bytes that arrived with the
+                // response head, so the body can be partial or absent; the
+                // status still classifies, and its reason phrase stands in.
                 let status = response.status();
                 let body = response
                     .body()
@@ -148,22 +171,29 @@ impl ElevenLabsSocket {
         Ok(socket)
     }
 
+    /// Send a text chunk. It must end in a space and split no word.
     pub fn send_text(&mut self, text: &str) -> Result<(), SpeechWireError> {
         self.send(&wire::text_message(text))
     }
 
+    /// Send `text` (possibly empty) and force generation of everything
+    /// buffered.
     pub fn flush(&mut self, text: &str) -> Result<(), SpeechWireError> {
         self.send(&wire::flush_message(text))
     }
 
+    /// Reset ElevenLabs' inactivity timer.
     pub fn keepalive(&mut self) -> Result<(), SpeechWireError> {
         self.send(&wire::keepalive_message())
     }
 
+    /// End input. Audio for what remains still arrives, then a final frame.
     pub fn close_input(&mut self) -> Result<(), SpeechWireError> {
         self.send(&wire::close_message())
     }
 
+    /// The next frame, waiting at most `timeout`. `Ok(None)` means nothing
+    /// arrived in time, or a frame carried nothing to act on.
     pub fn recv(&mut self, timeout: Duration) -> Result<Option<ServerEvent>, SpeechWireError> {
         self.tcp
             .set_read_timeout(Some(timeout.max(Duration::from_millis(1))))
@@ -207,6 +237,8 @@ impl ElevenLabsSocket {
 }
 
 impl Drop for ElevenLabsSocket {
+    /// Barge-in: say goodbye and drop the connection at once. Nothing waits
+    /// for ElevenLabs to answer the close.
     fn drop(&mut self) {
         let _ = self.tcp.set_write_timeout(Some(Duration::from_millis(500)));
         let _ = self.socket.close(None);

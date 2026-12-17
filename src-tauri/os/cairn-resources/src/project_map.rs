@@ -1,16 +1,20 @@
+//! Text rendering for `cairn://p/{project}/map`.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use cairn_common::executor_protocol::{EnrolledRemote, ExecutorHealthStatus, ExecutorInspection};
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::projects::codemap::{self, CodeMap, CodeMapFile};
-use cairn_core_base::storage::{LocalDb, RowExt};
 
 use super::common::{lookup_project_by_key, read_resource};
 use cairn_core::internal::resource_support::paging::ReadLimits;
 
 const WAKE_SECONDS: i64 = 60 * 60;
+/// The overview's length for a model-facing read; a read from code gets the
+/// whole tree.
 const DEFAULT_LINES: usize = 25;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -71,6 +75,8 @@ pub(crate) async fn read_project_map(
         Err(error) => return Err(error),
     };
 
+    // Activity and machines were read independently of the code map, so a
+    // code-map cache failure leaves them standing beside an unavailable map.
     let view = codemap::current(orch, db, &project.project_id).await.ok();
     let state = match view.as_ref() {
         None => MapState::Unavailable,
@@ -346,11 +352,13 @@ fn render_overview(
     }
 }
 
+/// What every level of the overview tree renders against.
 struct Overview<'a> {
     map: &'a CodeMap,
     activity: &'a [Activity],
     occupied: &'a HashSet<&'a str>,
     now: i64,
+    /// The overview's line budget; `None` renders the whole tree.
     line_cap: Option<usize>,
 }
 

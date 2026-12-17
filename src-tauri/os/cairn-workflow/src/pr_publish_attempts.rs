@@ -1,3 +1,6 @@
+//! PR-only publication attempts and revision-gated retries.
+//! A retry keeps the action row (and URI); a manual retry starts a new bounded
+//! cycle without deleting the terminal causes of earlier cycles.
 use crate::advancement::{load_nodes_from_execution, run_advancement_db};
 use crate::effects::types::{EffectContext, EffectSource, WorkflowEffect};
 use crate::runtime::{WorkflowOwner, WorkflowRuntime};
@@ -129,6 +132,9 @@ impl RearmedPrAction {
     }
 }
 
+/// Persist before claiming the owning row: private and team databases cannot
+/// share a transaction. An unclaimed intent is harmless on replay because its
+/// attempt id must match the journal. A successful claim always has an intent.
 async fn persist_dispatch(
     runtime: &WorkflowRuntime,
     action: &RearmedPrAction,
@@ -229,6 +235,7 @@ fn new_attempt(
     }
 }
 
+/// One conditional claim is shared by manual and revision-triggered retries.
 async fn rearm(
     runtime: &WorkflowRuntime,
     id: &str,
@@ -313,6 +320,10 @@ pub fn rearm_failed_pr_actions(
             if !nodes.iter().any(|n| n.id == node && n.node_type == "pr") {
                 continue;
             }
+            // A concurrent pass may have won the claim since enumeration.
+            if validate_pr_publish_retry(&runtime, &id).await.is_err() {
+                continue;
+            }
             if let Some(action) = rearm(&runtime, &id, false).await? {
                 out.push(action);
             }
@@ -331,8 +342,8 @@ pub async fn retry_pr_publish(runtime: &WorkflowRuntime, id: &str) -> Result<(),
     Ok(())
 }
 
-// WHY: the caller writes this baseline in the same transaction as the action
-// row, so no PR action lacks a journal.
+/// The intent precedes the action row. The caller inserts this baseline in the
+/// same transaction as the row, so no visible PR action lacks a journal.
 pub(crate) fn prepare_initial_publish_attempt(
     runtime: &WorkflowRuntime,
     id: &str,
@@ -352,6 +363,10 @@ pub(crate) fn prepare_initial_publish_attempt(
     Ok(attempt)
 }
 
+/// Resolve only an initial, not-yet-dispatched baseline; a no-op for any other
+/// action. Unknown revisions stay conservative: failing to resolve a revision
+/// is logged and must not strand the durable action. Errs only when the journal
+/// itself cannot be read.
 pub(crate) async fn capture_initial_publish_revision(
     runtime: &WorkflowRuntime,
     id: &str,
@@ -375,6 +390,8 @@ pub(crate) async fn capture_initial_publish_revision(
     Ok(())
 }
 
+/// Only the winner of pending -> running may cross the host boundary. Legacy
+/// actions without a PR journal retain their existing execution semantics.
 pub async fn claim_dispatch(runtime: &WorkflowRuntime, id: &str) -> Result<bool, String> {
     let db = runtime.database(WorkflowOwner::ActionRun(id))?;
     capture_initial_publish_revision(runtime, id).await?;
@@ -396,6 +413,8 @@ pub async fn claim_dispatch(runtime: &WorkflowRuntime, id: &str) -> Result<bool,
     }).await.map_err(|e| e.to_string())
 }
 
+/// Startup-only replay. Generation checks discard orphaned intents and earlier
+/// cycles. A running attempt belonged to the previous process and is reclaimable.
 pub async fn replay_dispatch(
     runtime: &WorkflowRuntime,
     payload: &str,
@@ -403,8 +422,8 @@ pub async fn replay_dispatch(
 ) -> Result<Option<WorkflowEffect>, String> {
     let action: RearmedPrAction =
         serde_json::from_str(payload).map_err(|e| format!("Invalid PR dispatch: {e}"))?;
-    // WHY: an intent created after boot may still be between its outbox write and
-    // its owning-database claim, so this host's live delivery owns it.
+    // Startup runs after ingress opens. An intent created by this host may
+    // still be between outbox persistence and the owning-database claim.
     if action.created_at_millis >= boot_at_millis {
         return Ok(None);
     }
@@ -436,6 +455,8 @@ pub async fn replay_dispatch(
     if replay.1 {
         finish_dispatch_intent(runtime, &action.attempt_id).await?;
     }
+    // A running claim created by this host is not replayed or acknowledged.
+    // Its original live delivery still owns the intent until settlement.
     Ok(replay.0.then(|| action.effect()))
 }
 

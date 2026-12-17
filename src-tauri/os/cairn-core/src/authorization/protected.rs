@@ -306,7 +306,7 @@ pub fn read_refusal(config_dir: &Path, path: &Path) -> Option<&'static str> {
 /// the parse error, and inventing paths from a malformed one would refuse valid
 /// work for the wrong reason.
 fn change_item_paths(item: &crate::callback::types::ChangeItem, residence: &Path) -> Vec<PathBuf> {
-    use cairn_core_base::git::file_targets::normalize_change_target;
+    use crate::git::file_targets::normalize_change_target;
 
     let mut targets: Vec<String> = vec![item.target.clone()];
     if item.mode == crate::callback::types::ChangeMode::UnifiedPatch {
@@ -316,7 +316,7 @@ fn change_item_paths(item: &crate::callback::types::ChangeItem, residence: &Path
             .and_then(|payload| payload.get("patch"))
             .and_then(|patch| patch.as_str())
         {
-            if let Ok(sections) = cairn_core_base::git::diff::parse_patch_envelope(patch) {
+            if let Ok(sections) = crate::git::diff::parse_patch_envelope(patch) {
                 for section in sections {
                     let path = section.path();
                     targets.push(if path.starts_with("file:") {

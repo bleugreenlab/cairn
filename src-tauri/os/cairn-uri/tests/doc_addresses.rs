@@ -1,8 +1,18 @@
+//! Every concrete cairn:// address the docs, the skills and the agent tool
+//! descriptions teach is one the grammar parses.
+//!
+//! Agents copy addresses out of these texts verbatim, so an address that names
+//! nothing in the grammar becomes a refusal the moment it is followed. Templates are not addresses and are skipped by the few rules in
+//! [`is_template`]; a line that says an address is invalid is a counterexample,
+//! not a teaching, and is skipped too. `docs/plans/**` records proposals,
+//! legacy shapes included, and is not scanned.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 
 use cairn_uri::parse_uri;
 
+/// All-caps segments the docs use as stand-ins for a real value.
 const PLACEHOLDER_SEGMENTS: &[&str] = &[
     "P",
     "N",
@@ -21,8 +31,11 @@ const PLACEHOLDER_SEGMENTS: &[&str] = &[
     "CONVERSATION",
 ];
 
+/// `cairn://` hosts the desktop app's URL handler reserves for itself
+/// (`src-tauri/src/deep_links.rs`): links the OS hands the app, not resources.
 const APP_LINK_HOSTS: &[&str] = &["auth-callback"];
 
+/// The same delimiters `scan_uris` stops a prose URI at, plus a table pipe.
 fn continues_uri(c: char) -> bool {
     !c.is_whitespace()
         && !matches!(
@@ -33,6 +46,8 @@ fn continues_uri(c: char) -> bool {
 
 const TRAILING_PUNCTUATION: &[char] = &['.', ',', ';', ':', '!', '?', '*'];
 
+/// Whether `candidate` (followed in the text by `next`) is a template rather
+/// than a concrete address.
 fn is_template(candidate: &str, next: Option<char>) -> bool {
     if matches!(next, Some('<' | '{'))
         || candidate.contains('{')
@@ -52,6 +67,7 @@ fn is_template(candidate: &str, next: Option<char>) -> bool {
         .any(|segment| PLACEHOLDER_SEGMENTS.contains(&segment))
 }
 
+/// The concrete addresses in `text` that do not parse, as `(line, address)`.
 fn unparseable(text: &str) -> Vec<(usize, String)> {
     let mut found = Vec::new();
     for (index, line) in text.lines().enumerate() {
@@ -111,6 +127,7 @@ fn every_taught_cairn_address_parses() {
             .filter(|path| path.extension().is_some_and(|ext| ext == "md")),
     );
     files_under(&skills, &mut files);
+    // The tool descriptions and input-schema docs every agent is handed.
     files.push(mcp_server.join("server.rs"));
     files.push(mcp_server.join("schemas.rs"));
     files.sort();

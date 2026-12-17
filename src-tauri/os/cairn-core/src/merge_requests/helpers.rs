@@ -6,7 +6,7 @@
 use crate::github::api;
 use crate::models::{Check, CheckState, ChecksStatus, MergeableState, PrState, ReviewDecision};
 use crate::security::broker::github::InstallationAuthority;
-use cairn_core_base::services::{GitClient, HttpClient};
+use crate::services::{GitClient, HttpClient};
 use cairn_vcs::checkout::{
     classify_checkout_changes, repair_checkout, repair_checkout_patiently,
     stale_with_edits_recovery, CheckoutChanges, RepairOutcome, LOCK_PATIENCE,
@@ -413,12 +413,7 @@ fn judge_main_checkout(
     default_branch: &str,
 ) -> Result<Option<Vec<String>>, String> {
     let repo = Path::new(repo_path);
-    match classify_checkout_changes(
-        git,
-        repo,
-        default_branch,
-        cairn_core_base::jj::CHECKOUT_REPAIR_POLICY,
-    )? {
+    match classify_checkout_changes(git, repo, default_branch, crate::jj::CHECKOUT_REPAIR_POLICY)? {
         CheckoutChanges::Clean => Ok(None),
         CheckoutChanges::Edits(paths) => Err(uncommitted_refusal(repo_path, &paths)),
         CheckoutChanges::StaleWithEdits { edits, .. } => Err(format!(
@@ -439,7 +434,7 @@ fn main_checkout_merge_gate(
     patience: &[Duration],
 ) -> Result<(), String> {
     let repo = Path::new(repo_path);
-    let policy = cairn_core_base::jj::CHECKOUT_REPAIR_POLICY;
+    let policy = crate::jj::CHECKOUT_REPAIR_POLICY;
     match judge_main_checkout(git, repo_path, default_branch)? {
         None => Ok(()),
         Some(paths) => {
@@ -507,12 +502,8 @@ pub(crate) fn reconcile_main_checkout_after_merge(
     pull: bool,
 ) -> Result<Option<LeftBehind>, String> {
     let repo = Path::new(repo_path);
-    let left = match repair_checkout(
-        git,
-        repo,
-        default_branch,
-        cairn_core_base::jj::CHECKOUT_REPAIR_POLICY,
-    )? {
+    let left = match repair_checkout(git, repo, default_branch, crate::jj::CHECKOUT_REPAIR_POLICY)?
+    {
         RepairOutcome::OnOtherBranch => {
             // A pull would fight the user's branch choice.
             log::info!("Main repo not on default '{default_branch}'; leaving checkout untouched");
@@ -554,7 +545,7 @@ pub enum LeftBehind {
 
 /// Compute local mergeability without touching the working tree.
 pub(crate) fn compute_local_mergeable(
-    output: Result<cairn_core_base::services::GitOutput, String>,
+    output: Result<crate::services::GitOutput, String>,
 ) -> MergeableState {
     match output {
         Ok(output) if output.success => MergeableState::Mergeable,
@@ -587,7 +578,7 @@ pub(crate) mod tests {
     #[test]
     fn local_mergeability_requires_a_complete_conflict_record() {
         let classify = |stdout: String| {
-            compute_local_mergeable(Ok(cairn_core_base::services::GitOutput {
+            compute_local_mergeable(Ok(crate::services::GitOutput {
                 success: false,
                 stdout,
                 stderr: "fatal or conflict".into(),
@@ -786,7 +777,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn fetch_checks_via_api_maps_states_correctly() {
-        use cairn_core_base::services::{testing::MockHttpClient, HttpResponse};
+        use crate::services::{testing::MockHttpClient, HttpResponse};
 
         let token_body = serde_json::json!({
             "token": "ghs_test",
@@ -840,7 +831,7 @@ pub(crate) mod tests {
     fn pr_response(
         mergeable: serde_json::Value,
         mergeable_state: serde_json::Value,
-    ) -> cairn_core_base::services::HttpResponse {
+    ) -> crate::services::HttpResponse {
         let body = serde_json::json!({
             "title": "Poll PR",
             "body": null,
@@ -853,27 +844,24 @@ pub(crate) mod tests {
             "merged": false,
             "head": { "sha": "headsha" }
         });
-        cairn_core_base::services::HttpResponse::new(200, serde_json::to_vec(&body).unwrap())
+        crate::services::HttpResponse::new(200, serde_json::to_vec(&body).unwrap())
     }
 
-    fn token_response() -> cairn_core_base::services::HttpResponse {
+    fn token_response() -> crate::services::HttpResponse {
         let token_body = serde_json::json!({
             "token": "ghs_test",
             "expires_at": "2099-01-01T00:00:00Z"
         });
-        cairn_core_base::services::HttpResponse::new(201, serde_json::to_vec(&token_body).unwrap())
+        crate::services::HttpResponse::new(201, serde_json::to_vec(&token_body).unwrap())
     }
 
-    fn empty_reviews_response() -> cairn_core_base::services::HttpResponse {
-        cairn_core_base::services::HttpResponse::new(
-            200,
-            serde_json::to_vec(&serde_json::json!([])).unwrap(),
-        )
+    fn empty_reviews_response() -> crate::services::HttpResponse {
+        crate::services::HttpResponse::new(200, serde_json::to_vec(&serde_json::json!([])).unwrap())
     }
 
     #[tokio::test]
     async fn fetch_pr_via_api_polls_past_null_mergeable_window() {
-        use cairn_core_base::services::testing::MockHttpClient;
+        use crate::services::testing::MockHttpClient;
 
         // First GET lands inside GitHub's compute window (`mergeable: null`);
         // the next resolves to a real value. The poll must surface MERGEABLE.
@@ -899,7 +887,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn fetch_pr_via_api_returns_unknown_when_mergeable_never_settles() {
-        use cairn_core_base::services::testing::MockHttpClient;
+        use crate::services::testing::MockHttpClient;
 
         // GitHub never finishes computing within the budget: every GET returns
         // `mergeable: null`. The poll must give up and return UNKNOWN, not hang.
@@ -922,8 +910,8 @@ pub(crate) mod tests {
 
     // ── reconcile_main_checkout_after_merge ─────────────────────
 
-    use cairn_core_base::services::testing::MockGitClient;
-    use cairn_core_base::services::GitOutput;
+    use crate::services::testing::MockGitClient;
+    use crate::services::GitOutput;
 
     fn git_output(success: bool, stdout: &str, stderr: &str) -> GitOutput {
         GitOutput {
@@ -1086,7 +1074,7 @@ pub(crate) mod tests {
         assert_ne!(checkout.git(&["status", "--porcelain"]), "");
         assert_eq!(
             main_checkout_merge_gate(
-                &cairn_core_base::services::RealGitClient,
+                &crate::services::RealGitClient,
                 checkout.path(),
                 "main",
                 &[]
@@ -1105,7 +1093,7 @@ pub(crate) mod tests {
         let lock = std::path::Path::new(checkout.path()).join(".git/index.lock");
         std::fs::write(&lock, "").unwrap();
         let refusal = main_checkout_merge_gate(
-            &cairn_core_base::services::RealGitClient,
+            &crate::services::RealGitClient,
             checkout.path(),
             "main",
             &[],
@@ -1125,7 +1113,7 @@ pub(crate) mod tests {
         checkout.write("kept.txt", "the user's edit\n");
         let status = checkout.git(&["status", "--porcelain"]);
         let refusal = main_checkout_merge_gate(
-            &cairn_core_base::services::RealGitClient,
+            &crate::services::RealGitClient,
             checkout.path(),
             "main",
             &[],

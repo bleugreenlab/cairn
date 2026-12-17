@@ -28,7 +28,7 @@ use super::resource::{format_time, parse_limit, parse_offset, row_head};
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::paging::{record_end, ReadLimits, RecordPage};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// A kept search's results per page by default, and at most: a live
 /// search's.
@@ -144,7 +144,7 @@ struct Kept {
 const KEPT_COLUMNS: &str = "id, created_at, scope_kind, mode, hits, run_id, project_id, \
      scope_uri, query, filters, stored";
 
-fn kept_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Kept> {
+fn kept_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<Kept> {
     Ok(Kept {
         id: row.i64(0)?,
         created_at: row.i64(1)?,
@@ -179,7 +179,7 @@ impl Kept {
 async fn searcher(db: &LocalDb, run_id: Option<&str>) -> String {
     match run_id {
         None => "the operator".to_string(),
-        Some(run_id) => cairn_core_base::run_context::lookup_home_uri_by_run_id(db, run_id)
+        Some(run_id) => crate::callback::run_context::lookup_home_uri_by_run_id(db, run_id)
             .await
             .unwrap_or_else(|_| "a run that is gone".to_string()),
     }
@@ -309,7 +309,7 @@ async fn stored(
     if let Some(afresh) = kept.afresh() {
         out.push_str(&format!("\n\nrun afresh (a new search): {afresh}"));
     }
-    if let Ok(home) = cairn_core_base::run_context::lookup_home_uri_by_run_id(
+    if let Ok(home) = crate::callback::run_context::lookup_home_uri_by_run_id(
         db,
         kept.run_id.as_deref().unwrap_or_default(),
     )
@@ -527,10 +527,9 @@ impl Resolver<'_> {
         if let Some(found) = self.threads.get(&cache_key) {
             return Ok(found.clone());
         }
-        let found =
-            cairn_core_base::threads::address::thread_id_in_project(self.db, project_id, home)
-                .await
-                .map_err(|error| format!("Failed to resolve a kept result's thread: {error}"))?;
+        let found = crate::threads::thread_id_in_project(self.db, project_id, home)
+            .await
+            .map_err(|error| format!("Failed to resolve a kept result's thread: {error}"))?;
         self.threads.insert(cache_key, found.clone());
         Ok(found)
     }
@@ -639,9 +638,9 @@ async fn listing(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
+    use crate::services::testing::TestServicesBuilder;
     use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
     use cairn_db::storage::SearchIndex;
     use std::sync::Arc;
 
@@ -679,10 +678,7 @@ mod tests {
     async fn eventually<T: Send + 'static>(
         db: &LocalDb,
         sql: &str,
-        map: impl Fn(&cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<T>
-            + Send
-            + Clone
-            + 'static,
+        map: impl Fn(&cairn_db::turso::Row) -> crate::storage::DbResult<T> + Send + Clone + 'static,
     ) -> Vec<T> {
         for _ in 0..300 {
             let rows = db.query_all(sql, (), map.clone()).await.unwrap();
@@ -948,7 +944,7 @@ mod tests {
             crate::surface_testing::surface_ports(),
         )
         .build();
-        let (_, appearance) = cairn_core_base::run_context::AuthenticatedAgent {
+        let (_, appearance) = crate::callback::run_context::AuthenticatedAgent {
             home: "cairn://p/cairn/harness".into(),
             run_id: "r".into(),
             job_id: "j".into(),

@@ -26,7 +26,7 @@ use crate::embeddings::embedder::VectorKey;
 use crate::embeddings::turn_index::{self, TurnIndex};
 use crate::models::{SearchContentType, SearchFilters};
 use crate::resource_support::paging::ReadLimits;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 use cairn_db::storage::{SearchDocumentMeta, SearchIndex};
 
 /// The page a model-facing ranked read returns by default.

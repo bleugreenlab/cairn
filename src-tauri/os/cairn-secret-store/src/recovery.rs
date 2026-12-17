@@ -1,3 +1,27 @@
+//! The recovery code: a random key that wraps the data key, shown to the
+//! operator once and never stored anywhere.
+//!
+//! The recovery key is 32 bytes from the OS random source. HKDF-SHA256 derives
+//! from it the key that wraps the data key into the store file's
+//! `recoveryCode` record, and a 20-bit code id that tells a wrong code from a
+//! corrupt record. Issuing a new code replaces the record; showing a code
+//! again means issuing a new one.
+//!
+//! # Encoding
+//!
+//! `CAIRN1-` (a version tag), then the key in Crockford base32 (52 data
+//! characters), split into 13 groups of 4 data characters, each followed by a
+//! Luhn mod 32 check character:
+//!
+//! ```text
+//! CAIRN1-7KQ2MX-...  (13 groups of 5)
+//! ```
+//!
+//! Parsing ignores case, spaces and hyphens, reads `I` and `L` as `1` and `O`
+//! as `0`, and names the group a typo landed in. Luhn mod N catches every
+//! single substitution and every adjacent transposition but `0`/`Z`; the AEAD
+//! unwrap is the final authority either way.
+
 use hkdf::Hkdf;
 use rand::RngCore;
 use sha2::Sha256;
@@ -6,14 +30,17 @@ use zeroize::Zeroizing;
 use crate::escrow::{wrap_aad, EscrowKind};
 use crate::seal::{self, Dek, DEK_LEN};
 
+/// The version tag every code starts with.
 pub const PREFIX: &str = "CAIRN1";
 const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 const KEY_LEN: usize = 32;
 const DATA_CHARS: usize = 52;
 const GROUP_DATA: usize = 4;
 const GROUP_LEN: usize = GROUP_DATA + 1;
+/// How many groups a code has.
 pub const GROUPS: usize = DATA_CHARS / GROUP_DATA;
 
+/// The recovery key. Zeroized on drop; never written anywhere.
 pub struct RecoveryKey(Zeroizing<[u8; KEY_LEN]>);
 
 impl RecoveryKey {
@@ -35,6 +62,8 @@ impl RecoveryKey {
         key
     }
 
+    /// `R-` and four Crockford characters: 20 bits of the key's HKDF id.
+    /// Non-secret; it names the code without revealing it.
     pub fn code_id(&self) -> String {
         let mut id = [0u8; 3];
         self.expand(b"cairn-secret-store/v2/recovery-id", &mut id);
@@ -46,6 +75,8 @@ impl RecoveryKey {
         format!("R-{chars}")
     }
 
+    /// The data key, wrapped under this code for a store whose key id is
+    /// `key_id`.
     pub(crate) fn wrap(&self, dek: &Dek, key_id: &str) -> String {
         seal::seal(
             &self.wrap_key(),
@@ -54,6 +85,8 @@ impl RecoveryKey {
         )
     }
 
+    /// The data key a record wrapped, or `None` if this code does not open it
+    /// (or the record or its key id was altered).
     pub(crate) fn unwrap(&self, wrapped: &str, key_id: &str) -> Option<Dek> {
         let bytes = seal::open(
             &self.wrap_key(),
@@ -64,6 +97,8 @@ impl RecoveryKey {
     }
 }
 
+/// A code as it is shown once. Opaque and zeroizing; [`Self::display`] is the
+/// only way to read it.
 pub struct RecoveryCode {
     text: Zeroizing<String>,
     code_id: String,
@@ -77,6 +112,7 @@ impl RecoveryCode {
         }
     }
 
+    /// The code, grouped for writing down. The deliberate exposure.
     pub fn display(&self) -> &str {
         &self.text
     }
@@ -86,11 +122,16 @@ impl RecoveryCode {
     }
 }
 
+/// Why text is not a recovery code. Never quotes the text.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CodeError {
+    /// It does not start with a known version tag.
     NotACode,
+    /// It starts with a newer version tag this build does not know.
     UnknownVersion,
+    /// It has the wrong number of characters after the tag.
     Length { characters: usize },
+    /// A group fails its check, or holds a character no code uses. 1-based.
     Mistyped { group: usize },
 }
 
@@ -140,6 +181,7 @@ fn encode(key: &RecoveryKey) -> Zeroizing<String> {
     text
 }
 
+/// Parse a code as the operator typed it.
 pub fn parse(text: &str) -> Result<RecoveryKey, CodeError> {
     let compact: Zeroizing<String> = Zeroizing::new(
         text.chars()
@@ -197,6 +239,7 @@ pub fn parse(text: &str) -> Result<RecoveryKey, CodeError> {
             at += 1;
         }
     }
+    // 52 characters carry 260 bits; the last 4 are padding and must be zero.
     if buffer & ((1 << bits) - 1) != 0 {
         return Err(CodeError::Mistyped { group: GROUPS });
     }
@@ -209,6 +252,7 @@ fn fold(addend: u32) -> u32 {
     addend / N + addend % N
 }
 
+/// The Luhn mod 32 check character over a group's data characters.
 fn luhn_check(data: &[u8]) -> u8 {
     let mut factor = 2;
     let mut sum = 0;
@@ -219,6 +263,7 @@ fn luhn_check(data: &[u8]) -> u8 {
     ((N - sum % N) % N) as u8
 }
 
+/// Whether a group (data characters then its check character) checks.
 fn luhn_valid(group: &[u8]) -> bool {
     let mut factor = 1;
     let mut sum = 0;
@@ -256,8 +301,8 @@ mod tests {
         }
     }
 
-    // WHY: the encoding and code id are a format read later from what an operator
-    // wrote down; never regenerate these vectors.
+    /// Pinned vectors: the encoding and the code id are a format, read by
+    /// every later build from what an operator wrote down years before.
     #[test]
     fn test_vectors() {
         let zero = RecoveryCode::of(&key_of(0));
@@ -267,6 +312,7 @@ mod tests {
         );
         let ones = encode(&key_of(0xff));
         assert!(ones.starts_with("CAIRN1-ZZZZ"), "{}", ones.as_str());
+        // 256 one-bits end in a lone 1 bit and four zero padding bits: `G`.
         assert_eq!(&ones[ones.len() - 5..ones.len() - 1], "ZZZG");
         assert!(same(&parse(&ones).unwrap(), &key_of(0xff)));
         let pattern = encode(&key_of(0xa5));
@@ -286,6 +332,7 @@ mod tests {
             .replace('-', "  ")
             .replace('1', "l")
             .replace('0', "o");
+        // The tag's own `1` became an `l` too; the prefix must still read.
         let loose = format!("cairn1{}", &loose["cairnl".len()..]);
         assert!(same(&parse(&loose).unwrap(), &key));
         let with_i = text.replace('1', "I");
@@ -312,12 +359,15 @@ mod tests {
         ));
     }
 
+    /// Every single substitution and every adjacent transposition (but the
+    /// one pair Luhn mod 32 cannot see) is caught and names its group.
     #[test]
     fn a_substitution_or_transposition_names_its_group() {
         let text = RecoveryCode::of(&RecoveryKey::generate())
             .display()
             .to_string();
         let body: Vec<char> = text[PREFIX.len() + 1..].chars().collect();
+        // Positions of the characters (not the hyphens) within `body`.
         let positions: Vec<usize> = (0..body.len()).filter(|i| body[*i] != '-').collect();
         let rebuild = |chars: &[char]| format!("{PREFIX}-{}", chars.iter().collect::<String>());
         for (ordinal, at) in positions.iter().enumerate() {
@@ -340,6 +390,7 @@ mod tests {
             if a == b || matches!((a, b), ('0', 'Z') | ('Z', '0')) {
                 continue;
             }
+            // A swap within one group; a swap across groups breaks both.
             if ordinal / GROUP_LEN != (ordinal + 1) / GROUP_LEN {
                 continue;
             }

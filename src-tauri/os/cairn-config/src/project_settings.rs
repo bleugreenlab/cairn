@@ -1,3 +1,8 @@
+//! Project settings parsed from the explicitly selected configuration source.
+//!
+//! Preparation is pure. InTree persistence stays here; authenticated Workspace
+//! publication belongs to core's append-only project-config store.
+
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::io::Write;
@@ -13,8 +18,13 @@ use crate::models::{Preset, TerminalCommand};
 use crate::project_reference::ProjectReference;
 use crate::project_source::{ProjectConfigSource, Revision};
 
+/// The frontend roots served by a branch preview and fingerprinted for freshness.
 pub const PREVIEW_UI_TREE: &[&str] = &["src", "packages/ui"];
 
+/// Opt-in preview relevance policy. Within this section, missing fields retain
+/// the default frontend impact policy. It marks which diffs a preview is
+/// relevant to and holds nothing: no value here can make a preview gate a
+/// merge (`docs/previews.md`).
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviewSettings {
@@ -22,6 +32,8 @@ pub struct PreviewSettings {
     pub required: PreviewRequiredSettings,
 }
 
+/// `previews.required`: the historical key name for the globs that mark a diff
+/// as one a preview is relevant to. It requires nothing.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PreviewRequiredSettings {
@@ -75,15 +87,21 @@ impl Default for PreviewRequiredSettings {
     }
 }
 
+/// Executor materialization settings.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct MaterializationSettings {
+    /// Legacy field — deserialized for migration but not re-serialized.
     #[serde(default, skip_serializing)]
     seed_ignored: Option<bool>,
+    /// Rules for populating gitignored paths into executor materializations, grouped by strategy.
     #[serde(default, skip_serializing_if = "PopulateConfig::is_empty")]
     pub populate: PopulateConfig,
 }
 
+// The check/materialization-populate config value types now live in `models::project`
+// (pure serde data, no upward dependency on config). Re-exported here so every
+// `project_settings::CheckCommand`-style path keeps resolving.
 use crate::models::{read_declared_check, DeclaredCheck};
 pub use crate::models::{
     CheckCommand, CheckPolicy, CheckResourceClass, CheckScopeSelector, CheckTree, CheckVocabulary,
@@ -95,6 +113,7 @@ pub use cairn_domain::merge_queue::{
     SizingSignal,
 };
 
+/// Policy for a future upstream contribution, separate from normal project checks.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase", deny_unknown_fields)]
 pub struct ContributionSettings {
@@ -269,8 +288,8 @@ impl<'de> Deserialize<'de> for ContributorAgreement {
                 self,
                 map: A,
             ) -> Result<Self::Value, A::Error> {
-                // WHY: an untagged enum would hide the map's unknown-key error
-                // behind a variant mismatch.
+                // Preserve mapping errors rather than hiding unknown keys behind an
+                // untagged-enum mismatch.
                 ContributorAgreementNote::deserialize(serde::de::value::MapAccessDeserializer::new(
                     map,
                 ))
@@ -363,6 +382,8 @@ fn nonportable_contribution_component(component: &str) -> bool {
             })
 }
 
+/// Project settings as stored in YAML file.
+/// All fields are optional - missing fields use defaults.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectSettingsFile {
@@ -374,8 +395,17 @@ pub struct ProjectSettingsFile {
     pub terminal_commands: Option<Vec<TerminalCommand>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checks: Option<HashMap<String, CheckCommand>>,
+    /// Declared checks this build cannot run (see [`UnsupportedCheck`]). They
+    /// are kept out of `checks`, so nothing plans them and no editor that
+    /// replaces `checks` can see them, and [`parse_project_settings`] fills
+    /// this rather than serde: a settings save writes them back verbatim.
     #[serde(skip)]
     pub unsupported_checks: BTreeMap<String, UnsupportedCheck>,
+    /// Inputs of a dependency-graph NODE that no manifest edge expresses, keyed
+    /// by the same `rust:<crate>` / `ts:<package>` token a check's `scope` uses.
+    /// Attaching them to the node rather than to a check makes them compose
+    /// transitively: the SQL a crate `include_str!`s becomes an input of every
+    /// check whose closure reaches that crate. See docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extra_inputs: Option<HashMap<String, Vec<String>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,43 +414,87 @@ pub struct ProjectSettingsFile {
     pub references: Option<Vec<ProjectReference>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub materialization: Option<MaterializationSettings>,
+    /// The retired tier grid overrides (`tierDefaults`, a legacy global
+    /// `activeBackend`, `backends` cells). Read only, as input to the
+    /// in-memory conversion into a `models` overlay
+    /// ([`convert_project_tiers`]). Cairn never rewrites a project's file to
+    /// remove them: a save leaves them where they are.
     #[serde(default, skip_serializing)]
     pub tier_defaults: Option<HashMap<String, String>>,
     #[serde(default, skip_serializing)]
     pub active_backend: Option<String>,
     #[serde(default, skip_serializing)]
     pub backends: Option<HashMap<String, HashMap<String, Preset>>>,
+    /// Pools and ladder entries this project adds to or replaces in the
+    /// workspace's: pools merge by id, ladder entries by model.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<crate::allotment::ModelsOverlay>,
+    /// Project-level external MCP servers (overlay workspace set; project wins
+    /// on key collision).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_servers: Option<HashMap<String, cairn_packs::server_config::McpServerConfig>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contextual_packages: Option<ContextualPackagesConfig>,
+    /// Upstream tool pins whose version bumps may land through the `pinBump`
+    /// merge precondition, keyed by tool name. Read from the merge TARGET's
+    /// revision, never the PR's, so a bump cannot redefine its own gate. See
+    /// docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_bumps: Option<BTreeMap<String, PinBumpSpec>>,
+    /// Commands an operator may approve by name, keyed by that name. Read
+    /// from the default branch's tip, never a branch's, so no branch can
+    /// declare the command it asks to have approved. See docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approved_commands: Option<BTreeMap<String, ApprovedCommandSpec>>,
+    /// How the store lands work: which registry files merge by structure
+    /// rather than by lines. Read from the commit being landed onto, never from
+    /// the branch being landed, so no branch can change the rules it lands by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub landing: Option<LandingSettings>,
+    /// Preview impact policy, read from the default branch's committed config.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub previews: Option<PreviewSettings>,
+    /// The node scratch: how much of a node's `$TMPDIR` may travel between
+    /// machines. See docs/execution-fabric.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scratch: Option<ScratchSettings>,
+    /// Machine capabilities every batch, check and session in the project
+    /// needs, beyond the toolchains its commands name: a machine that has
+    /// measured itself without one is refused by name. Not part of any check's
+    /// identity, since it changes where work runs and not what a verdict means.
+    /// See docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requires: Option<Vec<cairn_common::executor_protocol::ProjectCapability>>,
+    /// Wall-time budgets the check cadences are measured against. A budget
+    /// is reported beside what was measured and never gates a verdict or
+    /// changes a wake. See docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub check_budgets: Option<CheckBudgets>,
+    /// How the executor distribution is published: which targets Cairn's
+    /// publication actor builds and uploads itself rather than leaving to
+    /// GitHub Actions. See docs/releases.md, "Publish as placement".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub publish: Option<PublishSettings>,
 
+    /// None means no contribution policy was declared.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contribution: Option<ContributionSettings>,
+    /// When a merged change counts as live, which is when an issue's success
+    /// criteria start their clock: `merge` (also the meaning when absent) or
+    /// `runnerBoot`. Kept as the raw text: a value this build does not know
+    /// (a later build's `releaseTag`) must not make the whole file unreadable,
+    /// so it is interpreted only where a criterion freezes, from the revision
+    /// being landed onto. See [`LiveAt`] and docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_at: Option<String>,
+    /// The merge queue's opt-in, the inputs every lane reads, and its runtime
+    /// policy. Absent, the queue is unavailable. See docs/checks.md, "Merge
+    /// queue".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<cairn_domain::merge_queue::MergeQueueSettings>,
 }
 
+/// The values of `liveAt` this build knows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LiveAt {
     Merge,
@@ -430,6 +504,7 @@ pub enum LiveAt {
 impl LiveAt {
     pub const VALUES: &'static [&'static str] = &["merge", "runnerBoot"];
 
+    /// The kind a declared `liveAt` names; `Err` carries the value unread.
     pub fn parse(raw: Option<&str>) -> Result<Self, String> {
         match raw.map(str::trim) {
             None | Some("merge") => Ok(Self::Merge),
@@ -439,48 +514,83 @@ impl LiveAt {
     }
 }
 
+/// The `publish` section of `.cairn/config.yaml`.
+///
+/// Unknown keys are refused: a misspelled `liveTargets` would otherwise leave
+/// every target in shadow while the project believed it had cut one over.
+/// The triples are checked against the published targets by the publication
+/// actor, which owns that list.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PublishSettings {
+    /// Targets whose build, upload and verify legs run live on a publisher
+    /// executor. Every other target stays a shadow leg, or GitHub's.
     #[serde(default)]
     pub live_targets: Vec<String>,
+    /// The desktop release (`desktopRelease` publications): every desktop
+    /// target and who builds it. Never read by a merge, which starts executor
+    /// publications only. Absent, a desktop release refuses to start.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub desktop: Option<DesktopPublishSettings>,
 }
 
+/// The `publish.desktop` section of `.cairn/config.yaml`. The triples and
+/// their builders are checked by the publication actor, which owns the list
+/// of desktop targets: every one is required on every release.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct DesktopPublishSettings {
+    /// Each desktop target and the system that builds and signs it.
     #[serde(default)]
     pub targets: BTreeMap<String, DesktopBuilder>,
+    /// The thread a failed, refused, deferred or stalled release leg wakes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notify: Option<String>,
 }
 
+/// Who builds one desktop target.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum DesktopBuilder {
+    /// A `desktopRelease` publisher executor in Cairn's fleet.
     Fleet,
+    /// GitHub Actions, uploading to the release's draft, which the actor
+    /// polls. Windows only, until its signing credential moves (cairn/7055).
     GithubActions,
 }
 
+/// The `checkBudgets` section of `.cairn/config.yaml`.
+///
+/// Unknown keys are refused, so a misspelled budget is an error rather than a
+/// budget the project believes it set. A zero budget is refused too: it would
+/// report every wave as over.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct CheckBudgets {
+    /// A review (turn-end) wave's wall time, in seconds: from the lanes'
+    /// submission, after the wave stops deferring to its node's own work, to
+    /// the last lane's verdict.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub review_wave_seconds: Option<std::num::NonZeroU64>,
 }
 
 impl CheckBudgets {
+    /// The review wave budget in milliseconds, when one is set.
     pub fn review_wave_ms(&self) -> Option<u64> {
         self.review_wave_seconds
             .map(|seconds| seconds.get().saturating_mul(1_000))
     }
 }
 
+/// The `scratch` section of `.cairn/config.yaml`.
+///
+/// Unknown keys are refused: a misspelled `ceilingMB` would otherwise leave the
+/// default ceiling in force while the project believed it had raised it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ScratchSettings {
+    /// Synced, uncompressed bytes a node's scratch may hold, in MiB. A
+    /// write-back that would grow the scratch past it is refused by name.
     #[serde(
         default,
         rename = "ceilingMiB",
@@ -489,11 +599,12 @@ pub struct ScratchSettings {
     pub ceiling_mib: Option<u64>,
 }
 
-// WHY: matches the codec's per-pack cap, so any file that fits a transfer fits
-// the scratch.
+/// The node scratch ceiling when a project sets none: 512 MiB, the object
+/// codec's per-pack cap, so any one file that fits a transfer fits the scratch.
 pub const DEFAULT_SCRATCH_CEILING_MIB: u64 = 512;
 
 impl ScratchSettings {
+    /// The ceiling in bytes, falling back to [`DEFAULT_SCRATCH_CEILING_MIB`].
     pub fn ceiling_bytes(settings: Option<&Self>) -> u64 {
         settings
             .and_then(|settings| settings.ceiling_mib)
@@ -502,17 +613,34 @@ impl ScratchSettings {
     }
 }
 
+/// One upstream tool pin a `pinBump` merge may advance.
+///
+/// The pin file is a JSON object with a string `version` and an optional `skip`
+/// array of versions a bump must never select. Unknown keys are refused rather
+/// than ignored: a misspelled `frozen` would otherwise silently drop a guard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PinBumpSpec {
+    /// Repo-relative path of the pin file.
     pub pin: String,
+    /// Top-level pin fields a bump must leave unchanged.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub frozen: Vec<String>,
+    /// Configured checks that must have passed, with verified evidence, at the
+    /// PR head on every one of `platforms`.
     pub checks: Vec<String>,
+    /// The platforms a bump must be proven on, each by its own verdict. Every
+    /// one must be in each required check's `verdictPlatforms`, which stays a
+    /// trust set: widening a check's trust never adds a platform a bump needs.
     pub platforms: Vec<String>,
 }
 
 impl PinBumpSpec {
+    /// Every (check, platform) pair a bump of this pin is proven by: each of
+    /// `checks` in configuration order, on each of `platforms` sorted and
+    /// deduplicated. The `pinBump` merge gate requires a verdict for each pair,
+    /// and a review wave on a change to this pin requests a lane for each, so
+    /// the two cannot disagree about which verdicts a bump needs.
     pub fn verdict_lanes(&self) -> Vec<(String, String)> {
         let mut platforms = self.platforms.clone();
         platforms.sort();
@@ -528,29 +656,52 @@ impl PinBumpSpec {
     }
 }
 
+/// The most bytes an approved command's `command` may hold.
 pub const APPROVED_COMMAND_MAX_BYTES: usize = 16 * 1024;
 
+/// One project-declared command an operator may approve by name
+/// (`approvedCommands`): what it is called, what approving it will do, the
+/// parameters the approval supplies, and the command those fill in. Read from
+/// the default branch's tip, so no branch can declare the command it asks for.
+/// Unknown keys are refused: a misspelled `land` would otherwise run the
+/// command and land nothing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovedCommandSpec {
+    /// What the approval is called where it is asked for.
     pub label: String,
+    /// What approving it does, in the operator's terms. May name params as
+    /// `{name}`, which the approval shows filled in.
     pub consequence: String,
+    /// The values an approval supplies, by placeholder name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub params: BTreeMap<String, ApprovedCommandParam>,
+    /// The shell command, its `{name}` placeholders filled from `params`.
+    /// Blank exactly when the declaration names an `action` instead.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub command: String,
+    /// Where the command may run: the toolchains it needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<ApprovedCommandExecutor>,
+    /// Seconds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u64>,
+    /// The one commit the command's changes seal into and land on the
+    /// default branch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lands: Option<ApprovedCommandLands>,
+    /// What follows the landing under the same approval: one element or a
+    /// list, each started independently.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub then: Option<ThenList<ApprovedCommandThen>>,
+    /// A project action the approval starts directly, in place of a command:
+    /// no machine runs anything. Mutually exclusive with `command`, `lands`
+    /// and `executor`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub action: Option<ApprovedCommandAction>,
 }
 
+/// Where an approved command may run.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovedCommandExecutor {
@@ -558,13 +709,18 @@ pub struct ApprovedCommandExecutor {
     pub required_toolchains: Vec<String>,
 }
 
+/// One value an approval supplies to its command.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase", deny_unknown_fields)]
 pub enum ApprovedCommandParam {
+    /// A release version, offered relative to the one `current` reads.
     ReleaseVersion { current: VersionSource },
+    /// One of a fixed list of values.
     Choice { values: Vec<String> },
 }
 
+/// Where a project's current version is read: a string at a top-level key of
+/// a repo-relative JSON file.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct VersionSource {
@@ -572,28 +728,41 @@ pub struct VersionSource {
     pub json_key: String,
 }
 
+/// The commit an approved command lands: only changes inside `paths` are
+/// sealed, under `message` (which may name params as `{name}`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovedCommandLands {
+    /// Repo-relative globs (`*` stays within a path segment, `**` crosses
+    /// them).
     pub paths: Vec<String>,
     pub message: String,
 }
 
+/// One thing an approved command chains into once its commit has landed:
+/// `rebuild`, or `{publish: {kind, version}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "ThenRepr", into = "ThenRepr")]
 pub enum ApprovedCommandThen {
+    /// Rebuild and reinstall the desktop app at exactly the landed commit.
     Rebuild,
+    /// Start the project's publication of `kind` at exactly the landed commit.
     Publish(ApprovedCommandPublish),
 }
 
+/// A project action an approved command names as its whole body:
+/// `{publish: {kind, version}}`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "PublishEntry", into = "PublishEntry")]
 pub enum ApprovedCommandAction {
+    /// Start the project's publication of `kind`.
     Publish(ApprovedCommandPublish),
 }
 
-// WHY: serde_yaml reads an externally tagged enum only from a `!publish` tag,
-// and the declaration is written as a map.
+/// `{publish: {...}}` as a plain map. serde_yaml reads an externally tagged
+/// enum only from a `!publish` tag, and the declaration is written as a map;
+/// as JSON this is the same `{"publish":{...}}` an external tag encodes, so
+/// the declaration digest is unaffected.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublishEntry {
@@ -643,26 +812,46 @@ impl From<ApprovedCommandAction> for PublishEntry {
     }
 }
 
+/// A publication an approval starts: its kind, and its version as a template
+/// over the declared params (`"{version}"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ApprovedCommandPublish {
     pub kind: String,
     pub version: String,
+    /// `rehearsal: true` starts the release in shadow mode: every leg runs on
+    /// the publishers and nothing public is touched. Omitted when false, so a
+    /// declaration without it keeps the digest it always had.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub rehearsal: bool,
+    /// `channel: dev` publishes the approved main snapshot to the desktop dev
+    /// channel at its dev version (`publications::dev_version`), never the
+    /// public latest release. Only an `action` takes it, with `version: main`.
+    /// Omitted for stable, so a declaration without it keeps its digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub channel: Option<String>,
 }
 
+/// The channels a desktop release publishes on; absent means `stable`.
 pub const PUBLISH_CHANNELS: &[&str] = &["stable", "dev"];
 
+/// The publication kinds an approval may start. A desktop release is the only
+/// one a person must approve; executor and tool-pin publications start from
+/// merges and the publish action.
 pub const APPROVED_PUBLISH_KINDS: &[&str] = &["desktopRelease"];
 
+/// The `version` a rehearsal `action` declares to rehearse the approved main
+/// snapshot: the act's `defined_by_commit`, at the version that commit's
+/// `package.json` names. A live release and a `then` element always name an
+/// X.Y.Z, which selects its tag or accepted bump.
 pub const REHEARSE_MAIN: &str = "main";
 
 pub use cairn_common::requests::ThenList;
 
 impl ApprovedCommandSpec {
+    /// The names inside `{...}` in `text`, in order of first appearance and
+    /// deduplicated. A `{` with no closing `}` ends the scan; validation
+    /// refuses it.
     pub fn placeholders(text: &str) -> Vec<String> {
         scan_placeholders(text).0
     }
@@ -773,6 +962,9 @@ impl ApprovedCommandSpec {
         Ok(())
     }
 
+    /// A publication the approval starts: a kind an approval may start, and a
+    /// version template over declared params, or [`REHEARSE_MAIN`] on a
+    /// rehearsal `action`.
     fn check_publish(
         &self,
         field: &str,
@@ -826,6 +1018,7 @@ impl ApprovedCommandSpec {
         self.check_placeholders(&format!("{field}.version"), &publish.version)
     }
 
+    /// Every placeholder in `text` is closed and names a declared param.
     fn check_placeholders(&self, field: &str, text: &str) -> Result<(), String> {
         let (names, unclosed) = scan_placeholders(text);
         if let Some(error) = unclosed {
@@ -874,6 +1067,8 @@ impl ApprovedCommandParam {
     }
 }
 
+/// The `{...}` names in `text` (in order, deduplicated), and the refusal for
+/// a `{` left unclosed, which ends the scan.
 fn scan_placeholders(text: &str) -> (Vec<String>, Option<String>) {
     let mut names: Vec<String> = Vec::new();
     let mut rest = text;
@@ -897,18 +1092,21 @@ fn scan_placeholders(text: &str) -> (Vec<String>, Option<String>) {
     (names, None)
 }
 
+/// `^[a-z][a-z0-9-]*$`
 fn is_approved_command_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
 }
 
+/// `^[a-z][a-zA-Z0-9_]*$`
 fn is_param_name(name: &str) -> bool {
     let mut chars = name.chars();
     chars.next().is_some_and(|c| c.is_ascii_lowercase())
         && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
 }
 
+/// A nonblank path inside the repository: not absolute, no `..` component.
 fn validate_repo_relative(path: &str) -> Result<(), String> {
     if path.trim().is_empty() {
         return Err("a path is blank".into());
@@ -926,6 +1124,7 @@ fn validate_repo_relative(path: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// A repo-relative glob whose `[...]` classes and `{...}` alternations close.
 fn validate_repo_glob(glob: &str) -> Result<(), String> {
     validate_repo_relative(glob)?;
     let mut in_class = false;
@@ -949,6 +1148,9 @@ fn validate_repo_glob(glob: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// What the deserializer cannot say about `approvedCommands`: each name, and
+/// each declaration's fields taken together. The first refusal names the
+/// command it belongs to, and fails the whole file.
 pub fn validate_approved_commands(
     map: &BTreeMap<String, ApprovedCommandSpec>,
 ) -> Result<(), String> {
@@ -964,32 +1166,56 @@ pub fn validate_approved_commands(
     Ok(())
 }
 
+/// The `landing` section of `.cairn/config.yaml`.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LandingSettings {
+    /// Sequential identifiers a branch authors provisionally and the store
+    /// binds when the branch lands on the default branch, by name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub identifiers: BTreeMap<String, LandingIdentifier>,
+    /// Paths whose conflicts the store settles structurally, first match wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub merge: Vec<LandingMergeRule>,
+    /// Committed outputs a command derives from sources. A replay whose every
+    /// conflict falls inside these globs lands taking the branch's bytes, marks
+    /// them stale, and regenerates them in a placed batch; first match wins.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub regenerate: Vec<LandingRegenerateRule>,
 }
 
+/// One declared regenerable output (`landing.regenerate`): the globs it covers,
+/// the command that rewrites them from the branch's sources, and the command
+/// that proves the result fresh. Every field but the placement and timeout is
+/// required, and a rule missing one fails the whole file: a rule that quietly
+/// dropped out would turn a conflict into a stale landing nobody regenerates.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LandingRegenerateRule {
+    /// Repo-relative globs (`*` stays within a path segment, `**` crosses
+    /// them).
     pub paths: Vec<String>,
+    /// Rewrites the covered paths in the branch's checkout.
     pub regenerate: String,
+    /// Exits zero only when the covered paths are fresh for the checkout.
     pub check: String,
+    /// Where the regeneration may run: the toolchains it needs.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub executor: Option<cairn_common::executor_protocol::ExecutorSelector>,
+    /// Seconds each of the two commands may run.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
+    /// The project check whose pass at a head proves these outputs fresh
+    /// there. Only it clears a failed regeneration: a check whose `impact`
+    /// merely includes the paths reads them as inputs and proves nothing about
+    /// them. Without one, only a regeneration that succeeds clears it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lane: Option<String>,
 }
 
 impl LandingRegenerateRule {
+    /// What the deserializer cannot say: a rule covers something and names
+    /// both of its commands.
     fn validate(&self) -> Result<(), String> {
         if self.paths.iter().all(|path| path.trim().is_empty()) {
             return Err("a regenerate rule names the `paths` it covers".into());
@@ -1006,6 +1232,11 @@ impl LandingRegenerateRule {
         Ok(())
     }
 
+    /// A rule's batch is placed only on a platform its proving lane's verdict
+    /// counts on, so an `executor.os` outside the lane's declared
+    /// `verdictPlatforms` names a machine it could never run on. The lane is
+    /// the one source of the platforms; a lane that declares none counts the
+    /// runner's own platform, which only the runner knows.
     fn validate_placement(
         &self,
         checks: Option<&HashMap<String, CheckCommand>>,
@@ -1038,27 +1269,43 @@ impl LandingRegenerateRule {
     }
 }
 
+/// One declared sequential identifier: a binding rule and where it applies.
+/// The rules are code; this instantiates one. Fields are kept as written so a
+/// kind this build does not know survives a settings round trip;
+/// [`LandingIdentifier::rule`] is the typed reading.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LandingIdentifier {
     pub kind: String,
+    /// `numbered-file`: the repo-relative directory of `NNNN_name.ext` files.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub directory: Option<String>,
+    /// `numbered-file`: digits in a bound number.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub width: Option<usize>,
+    /// `version-heading`: the repo-relative file declaring the constant.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file: Option<String>,
+    /// `version-heading`: the constant whose doc block holds the headings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
 }
 
+/// The binding rules the landing knows how to apply.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum IdentifierRule {
+    /// Files named `NNNN_name.ext` (or provisionally `NEXT_name.ext`) in one
+    /// directory: every file a branch adds takes the destination's next free
+    /// numbers, its stem rewritten wherever the branch names it.
     NumberedFile { directory: String, width: usize },
+    /// `/// Version N` headings above a constant: the one heading a branch
+    /// authors takes the destination's version plus one.
     VersionHeading { file: String, anchor: String },
 }
 
 impl LandingIdentifier {
+    /// The rule this declaration instantiates: `Ok(None)` for a kind this
+    /// build does not know, an error for a known kind missing what it needs.
     pub fn rule(&self) -> Result<Option<IdentifierRule>, String> {
         match self.kind.as_str() {
             "numbered-file" => match (&self.directory, self.width) {
@@ -1080,22 +1327,37 @@ impl LandingIdentifier {
     }
 }
 
+/// One declared structural merge: a merge kind and the path globs it covers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct LandingMergeRule {
+    /// Repo-relative globs (`*` stays within a path segment, `**` crosses
+    /// them).
     pub paths: Vec<String>,
+    /// The merge kind's wire name. Kept as written so a kind this build does
+    /// not know survives a settings round trip; [`LandingMergeRule::merge_kind`]
+    /// is the typed reading.
     pub kind: String,
+    /// `version-paragraphs`: the constant whose doc block is merged.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anchor: Option<String>,
 }
 
+/// The structural merges the store knows how to perform.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LandingMergeKind {
+    /// The elements of a list merge as a set in base order: both sides'
+    /// insertions are kept, an identical insertion once.
     OrderedSet,
+    /// The paragraphs of one constant's doc block merge as an ordered set,
+    /// the same way: two branches each adding a `/// Version` paragraph keep
+    /// both, the landed side's first.
     VersionParagraphs,
 }
 
 impl LandingMergeRule {
+    /// The kind this build can perform, or `None` for one it does not know,
+    /// whose paths keep the line merge.
     pub fn merge_kind(&self) -> Option<LandingMergeKind> {
         match self.kind.as_str() {
             "ordered-set" => Some(LandingMergeKind::OrderedSet),
@@ -1106,6 +1368,11 @@ impl LandingMergeRule {
 }
 
 impl ProjectSettingsFile {
+    /// These settings without any key that makes Cairn run a command: what an
+    /// untrusted project has in force. Trust covers the whole in-repo
+    /// `.cairn/`, but only these keys are cleared rather than the whole file,
+    /// because the rest (the default branch above all, which fixes the base a
+    /// project's branches are cut from) must not change when trust is granted.
     pub fn without_commands(mut self) -> Self {
         self.setup_commands = None;
         self.terminal_commands = None;
@@ -1120,10 +1387,13 @@ impl ProjectSettingsFile {
         self
     }
 
+    /// The legacy global default provider this project config still carries, if any.
     pub fn legacy_active_backend(&self) -> Option<&str> {
         self.active_backend.as_deref()
     }
 
+    /// Get the populate config for executor materializations.
+    /// Returns the configured PopulateConfig, or empty (skip-all) by default.
     pub fn populate_config(&self) -> PopulateConfig {
         self.materialization
             .as_ref()
@@ -1132,6 +1402,8 @@ impl ProjectSettingsFile {
     }
 }
 
+/// Intermediate struct for loading legacy config files.
+/// Used to detect removed fields (ciCommands, persistent) for migration.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyProjectSettingsFile {
@@ -1145,6 +1417,8 @@ struct LegacyProjectSettingsFile {
     copy_files: Option<Vec<String>>,
     #[serde(default)]
     terminal_commands: Option<Vec<LegacyTerminalCommand>>,
+    /// Read entry by entry under the build's vocabulary, so one value this
+    /// build does not know costs only the check that carries it.
     #[serde(default)]
     checks: Option<BTreeMap<String, serde_yaml::Value>>,
     #[serde(default)]
@@ -1155,6 +1429,7 @@ struct LegacyProjectSettingsFile {
     references: Option<Vec<ProjectReference>>,
     #[serde(default)]
     materialization: Option<MaterializationSettings>,
+    // Preset fields — must be present so they survive the legacy parse path
     #[serde(default)]
     tier_defaults: Option<HashMap<String, String>>,
     #[serde(default)]
@@ -1185,12 +1460,15 @@ struct LegacyProjectSettingsFile {
     publish: Option<PublishSettings>,
     #[serde(default)]
     contribution: Option<ContributionSettings>,
+    /// Any YAML value: one this build cannot read as text is kept as its
+    /// rendering, so the criterion that reads it can say what it found.
     #[serde(default)]
     live_at: Option<serde_yaml::Value>,
     #[serde(default)]
     merge_queue: Option<cairn_domain::merge_queue::MergeQueueSettings>,
 }
 
+/// Legacy terminal command with persistent field
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LegacyTerminalCommand {
@@ -1265,6 +1543,10 @@ impl fmt::Display for ProjectConfigError {
 
 impl std::error::Error for ProjectConfigError {}
 
+/// Where `source`'s config file lives on disk: the checkout's live file, or the
+/// immutable published view of a Workspace commit, whose path changes with
+/// every commit. For diagnostics and change detection; bytes are read through
+/// [`crate::project_source::resolve`].
 pub fn source_config_path(source: &ProjectConfigSource<'_>) -> PathBuf {
     match source {
         ProjectConfigSource::InTree { checkout } => {
@@ -1276,6 +1558,7 @@ pub fn source_config_path(source: &ProjectConfigSource<'_>) -> PathBuf {
     }
 }
 
+/// Strictly load the project configuration without writing or migrating it.
 pub fn load_project_settings_strict(
     source: &ProjectConfigSource<'_>,
 ) -> Result<(ProjectSettingsFile, ProjectConfigMigration), ProjectConfigError> {
@@ -1290,6 +1573,8 @@ pub fn load_project_settings_strict(
     parse_project_settings_bytes(&path, &bytes)
 }
 
+/// Tolerant, read-only projection. Missing or invalid configuration becomes the
+/// default, but is never migrated or otherwise written as a side effect.
 pub fn load_project_settings_read_only(source: &ProjectConfigSource<'_>) -> ProjectSettingsFile {
     match load_project_settings_strict(source) {
         Ok((file, _)) => file,
@@ -1301,6 +1586,14 @@ pub fn load_project_settings_read_only(source: &ProjectConfigSource<'_>) -> Proj
     }
 }
 
+/// The checkout whose missing operator trust keeps what `source` declares to
+/// run out of force, or `None` when its commands are in force.
+///
+/// An InTree source is asked of the checkout it names, which must be the
+/// project's primary checkout: trust is recorded for that path, never for a
+/// worktree. A Workspace source is trusted by construction: its store holds
+/// only what authenticated principals committed, and no file planted in the
+/// checkout is ever read through it.
 pub fn untrusted_checkout<'a>(source: &ProjectConfigSource<'a>) -> Option<&'a Path> {
     match source {
         ProjectConfigSource::InTree { checkout }
@@ -1312,6 +1605,12 @@ pub fn untrusted_checkout<'a>(source: &ProjectConfigSource<'a>) -> Option<&'a Pa
     }
 }
 
+/// The project's settings as they are in force for `source`:
+/// [`load_project_settings_read_only`], with every key that makes Cairn run a
+/// command cleared when an InTree project is untrusted
+/// ([`ProjectSettingsFile::without_commands`], [`untrusted_checkout`]). A
+/// caller that acts on the settings reads here; one that shows or edits the
+/// file reads it whole.
 pub fn load_project_settings_in_force(source: &ProjectConfigSource<'_>) -> ProjectSettingsFile {
     let file = load_project_settings_read_only(source);
     if untrusted_checkout(source).is_some() {
@@ -1321,6 +1620,12 @@ pub fn load_project_settings_in_force(source: &ProjectConfigSource<'_>) -> Proje
     }
 }
 
+/// Resolve the effective default branch for a project.
+///
+/// Precedence: an explicit `defaultBranch` in the project's `.cairn/config.yaml`
+/// wins, then the value stored on the project row, then the hard fallback
+/// `"main"`. Both the UI projection and branch-coordinate creation resolve
+/// through this helper so they always agree on the durable base.
 pub fn resolve_default_branch(
     config: &ProjectSettingsFile,
     stored_default_branch: Option<&str>,
@@ -1332,6 +1637,12 @@ pub fn resolve_default_branch(
         .unwrap_or_else(|| "main".to_string())
 }
 
+/// The effective default branch of a project whose checkout is at
+/// `project_path` (absent for a project with no local checkout) and whose row
+/// stores `stored_default_branch`: [`resolve_default_branch`] over the
+/// checkout's read-only settings. Every reader that needs the effective default
+/// resolves it here, so the config's precedence over the stored column is
+/// decided in one place.
 pub fn effective_default_branch(
     source: Option<&ProjectConfigSource<'_>>,
     stored_default_branch: Option<&str>,
@@ -1342,6 +1653,8 @@ pub fn effective_default_branch(
     resolve_default_branch(&config, stored_default_branch)
 }
 
+/// Load the raw project settings file.
+/// Returns (settings, needs_migration) where needs_migration is true if legacy fields were found.
 fn load_project_settings_file(
     source: &ProjectConfigSource<'_>,
 ) -> Result<(ProjectSettingsFile, bool), String> {
@@ -1352,6 +1665,8 @@ fn load_project_settings_file(
     }
 }
 
+/// The config document's YAML root, after the checks every reader shares:
+/// UTF-8, well-formed YAML, and a mapping (or the comment-only null root).
 fn parse_project_config_root<'a>(
     path: &Path,
     bytes: &'a [u8],
@@ -1366,7 +1681,9 @@ fn parse_project_config_root<'a>(
             source: error.to_string(),
         }
     })?;
-    // WHY: the generated default config is comment-only, so its root reads as null.
+    // A null root is the file Cairn itself generates: the default template is
+    // comment-only, which YAML parses as null. Only a genuinely wrong root
+    // (sequence, scalar) is invalid.
     if !matches!(
         root,
         serde_yaml::Value::Mapping(_) | serde_yaml::Value::Null
@@ -1398,19 +1715,34 @@ fn parse_project_settings_bytes(
     ))
 }
 
+/// Parse `.cairn/config.yaml` CONTENT into settings, independent of where those
+/// bytes came from. The filesystem loader reads a checkout; the check cadences
+/// read the same file out of the immutable commit they are evaluating. Both go
+/// through this one parser so a commit-sourced contract and a checkout-sourced
+/// contract can never diverge in how they interpret the same bytes.
+///
+/// Returns (settings, needs_migration) where needs_migration is true if legacy
+/// fields were found. A commit-sourced caller ignores the migration flag: a
+/// sealed commit is not something to rewrite.
 pub fn parse_project_settings(content: &str) -> Result<(ProjectSettingsFile, bool), String> {
     let parsed = parse_project_settings_under(content, &CheckVocabulary::this_build())?;
     note_unsupported_checks(&parsed.0.unsupported_checks);
     Ok(parsed)
 }
 
+/// [`parse_project_settings`] under an explicit check vocabulary, which is how
+/// a test stands in for a build older than the config it reads. Logs nothing:
+/// a caller judging a file the project does not run yet, such as a merge's
+/// preflight, must not report its checks as skipped.
 fn parse_project_settings_under(
     content: &str,
     vocabulary: &CheckVocabulary,
 ) -> Result<(ProjectSettingsFile, bool), String> {
+    // First try to parse as legacy format to detect deprecated fields
     let legacy: LegacyProjectSettingsFile = serde_yaml::from_str(content)
         .map_err(|e| format!("Failed to parse project config file: {}", e))?;
 
+    // Check if migration is needed
     let has_ci_commands = legacy.ci_commands.is_some();
     let has_copy_files = legacy.copy_files.is_some();
     if let Some(ref files) = legacy.copy_files {
@@ -1425,6 +1757,7 @@ fn parse_project_settings_under(
         .as_ref()
         .map(|cmds| cmds.iter().any(|c| c.persistent))
         .unwrap_or(false);
+    // Legacy seedIgnored field triggers migration to clear it from the file
     let has_legacy_seed_ignored = legacy
         .materialization
         .as_ref()
@@ -1456,6 +1789,7 @@ fn parse_project_settings_under(
         checks = Some(supported);
     }
 
+    // Convert to current format (dropping deprecated fields)
     let mut settings = ProjectSettingsFile {
         search: legacy.search,
         setup_commands: legacy.setup_commands,
@@ -1546,6 +1880,8 @@ const MAIN_IMPACT_UNRUN: &str = "`mainImpact` needs a `mainCadence` block: its g
 const MAIN_IMPACT_UNKEYED: &str = "`mainImpact` needs `impact` or `scope`: a check that \
      declares neither already keys on, and starts for, the whole tree";
 
+/// The cadence rules the deserializer cannot express, because each relates two
+/// fields of one check.
 fn validate_check_cadence(check: &CheckCommand) -> Result<(), String> {
     if check.when == CheckWhen::Handoff && check.policy == CheckPolicy::Gate {
         return Err(HANDOFF_GATE.to_string());
@@ -1573,6 +1909,11 @@ fn validate_check_cadence(check: &CheckCommand) -> Result<(), String> {
     Ok(())
 }
 
+/// The merge queue lane rules that relate a check's `mergeQueue` block to its
+/// other fields. A `fast` lane can admit a candidate to Pool M, so it may not
+/// be a whole-tree or platform lane; a platform lane runs on the one OS its
+/// check is placed on and whose verdict the project counts, and names at
+/// least one trigger.
 fn validate_check_merge_queue(check: &CheckCommand) -> Result<(), String> {
     use cairn_domain::merge_queue::{MergeQueueLaneRole, MergeQueueSelection};
     let Some(lane) = &check.merge_queue else {
@@ -1638,6 +1979,7 @@ fn validate_check_merge_queue(check: &CheckCommand) -> Result<(), String> {
     Ok(())
 }
 
+/// The project `mergeQueue` block: its policy and its barrier globs.
 fn validate_merge_queue(
     queue: &cairn_domain::merge_queue::MergeQueueSettings,
 ) -> Result<(), String> {
@@ -1648,6 +1990,9 @@ fn validate_merge_queue(
     Ok(())
 }
 
+/// Log each unsupported check once per process. The config is parsed on every
+/// projection and cadence, so logging per parse would repeat the same line
+/// for as long as the build and the file disagree.
 fn note_unsupported_checks(unsupported: &BTreeMap<String, UnsupportedCheck>) {
     static NOTED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
     if unsupported.is_empty() {
@@ -1667,6 +2012,14 @@ fn note_unsupported_checks(unsupported: &BTreeMap<String, UnsupportedCheck>) {
     }
 }
 
+/// Load the project's terminal commands.
+///
+/// Reads `[project_path]/.cairn/config.yaml` directly without the migration
+/// rewrite that `load_project_settings_read_only` performs, so it is safe on the hot
+/// logical-fence policy-build path. Returns an empty list when absent or invalid.
+///
+/// An InTree `source` names the project's primary checkout, and an untrusted
+/// project's shortcuts are not in force: the list is empty.
 pub fn load_terminal_commands(
     source: &ProjectConfigSource<'_>,
 ) -> Vec<crate::models::TerminalCommand> {
@@ -1678,13 +2031,29 @@ pub fn load_terminal_commands(
         .unwrap_or_default()
 }
 
+/// The project's canonical executor setup: what placing ANY batch in the
+/// project reads from the live primary checkout.
+///
+/// Unlike [`load_project_settings_read_only`], errors remain visible so an
+/// unreadable or invalid setup policy fails before any command reaches an
+/// executor. Because such a failure refuses every execution in the project,
+/// this reads only the keys placement needs: a check, a backend preset, or any
+/// other section the running build cannot read must not take placement down
+/// with it.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ExecutionProjectPolicy {
     pub setup_commands: Vec<String>,
     pub populate: PopulateConfig,
+    /// The capabilities `requires` declares that this build knows. A name it
+    /// does not know is left out here rather than refused: placement cannot
+    /// honour a requirement it cannot measure, and refusing it would refuse
+    /// every execution in the project. The settings parser refuses it, naming
+    /// the accepted values, so the config does not land that way.
     pub requires: Vec<cairn_common::executor_protocol::ProjectCapability>,
 }
 
+/// The keys of `.cairn/config.yaml` that [`ExecutionProjectPolicy`] is read
+/// from. Every other key is ignored here.
 #[derive(Debug, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ExecutionPolicySection {
@@ -1696,6 +2065,11 @@ struct ExecutionPolicySection {
     requires: Option<Vec<String>>,
 }
 
+///
+/// An untrusted project's `setupCommands` are not in force: the policy carries
+/// none, while its population and machine requirements, which run nothing,
+/// stand. The file is still read, so a broken one refuses placement whether
+/// or not the project is trusted.
 pub fn load_execution_project_policy(
     source: &ProjectConfigSource<'_>,
 ) -> Result<ExecutionProjectPolicy, String> {
@@ -1724,6 +2098,8 @@ pub fn load_execution_project_policy(
     Ok(policy)
 }
 
+/// [`ExecutionProjectPolicy`] from the bytes of a config document; `path`
+/// only names it in an error.
 fn execution_project_policy_from(
     path: &Path,
     bytes: &[u8],
@@ -1751,26 +2127,41 @@ fn execution_project_policy_from(
     })
 }
 
+/// What failing to read a config document would cost the project, which is
+/// what a refusal to land it has to say.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UnreadableConfigCost {
+    /// Placement cannot load its policy, so every batch, check lane, and
+    /// terminal in the project is refused.
     EveryExecution,
+    /// Placement still works, but the settings do not parse: no check is
+    /// planned for any commit carrying the file, and the project's terminals
+    /// and Settings do not load.
     ChecksAndSettings,
 }
 
+/// A config document the running build cannot read, and what that costs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnreadableProjectConfig {
     pub cost: UnreadableConfigCost,
+    /// The parser's own words.
     pub reason: String,
 }
 
+/// What the running build makes of one `.cairn/config.yaml` document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ProjectConfigReading {
+    /// It loads. The checks it sets aside as unsupported are listed.
     Readable {
         unsupported: BTreeMap<String, UnsupportedCheck>,
     },
     Unreadable(UnreadableProjectConfig),
 }
 
+/// Read a config document's bytes the way the running build would read it from
+/// a checkout: the placement policy first, since that is what refuses every
+/// execution, then the whole settings file. `None` is an absent file, which
+/// reads as the defaults.
 pub fn read_project_config(content: Option<&[u8]>) -> ProjectConfigReading {
     read_project_config_under(content, &CheckVocabulary::this_build())
 }
@@ -1790,6 +2181,7 @@ fn read_project_config_under(
     if let Err(reason) = execution_project_policy_from(path, bytes) {
         return unreadable(UnreadableConfigCost::EveryExecution, reason);
     }
+    // The policy read above confirmed the bytes are UTF-8.
     let content = String::from_utf8_lossy(bytes);
     match parse_project_settings_under(&content, vocabulary) {
         Ok((settings, _)) => ProjectConfigReading::Readable {
@@ -1799,13 +2191,29 @@ fn read_project_config_under(
     }
 }
 
+/// What landing a branch's `.cairn/config.yaml` on the default branch would do
+/// to the build that is running now, which reads the default branch's copy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LandingConfigJudgement {
+    /// Nothing changes for this build: the branch left the file as it found
+    /// it, the file it lands reads with nothing new set aside, or the target's
+    /// copy is already unreadable, which is not this landing's doing.
     Unaffected,
+    /// The landed file would not load where the target's copy does.
     Unreadable(UnreadableProjectConfig),
+    /// The landed file loads, but sets aside checks the target's copy runs or
+    /// does not declare: they will not run until the app is rebuilt.
     NeedsNewerBuild(BTreeMap<String, UnsupportedCheck>),
 }
 
+/// Judge the file a branch would land, from its content at the fork point, on
+/// the target, and at the branch head (`None` where the file is absent).
+///
+/// The head is judged, not a merge result: the two agree whenever the branch
+/// is current with the target, which a base advance keeps it. Like the parse
+/// gate, only what the branch changed is judged, and only positive evidence
+/// counts against it: a defect the target already carries is not this
+/// landing's to answer for.
 pub fn judge_landing_config(
     fork: Option<&[u8]>,
     target: Option<&[u8]>,
@@ -1853,20 +2261,45 @@ pub fn load_setup_commands(source: &ProjectConfigSource<'_>) -> Result<Vec<Strin
     load_execution_project_policy(source).map(|policy| policy.setup_commands)
 }
 
-// WHY: the when:write runner calls this on every sealed commit against the live
-// checkout, so it must never migrate or write.
+/// Load just the `checks` contract from a project's `.cairn/config.yaml`.
+///
+/// Reads the file without a migration rewrite, like
+/// [`load_project_settings_read_only`] and [`load_terminal_commands`]. The synchronous `when:write` check runner calls
+/// this against the project's LIVE main checkout on every sealed commit, so it
+/// must stay side-effect free — a migration commit fired from inside an agent
+/// run would be surprising. Returns `None` when the file is absent, invalid, or
+/// declares no checks.
 pub fn load_checks(source: &ProjectConfigSource<'_>) -> Option<HashMap<String, CheckCommand>> {
     load_checks_contract(source).map(|contract| contract.checks)
 }
 
+/// A project's checks contract: the checks themselves plus the node-level extra
+/// inputs their `scope` closures compose in. They travel together because the
+/// input selector cannot be resolved from either half alone.
 #[derive(Debug, Clone, Default)]
 pub struct ChecksContract {
     pub checks: HashMap<String, CheckCommand>,
     pub extra_inputs: HashMap<String, Vec<String>>,
+    /// Declared checks this build cannot run. Never planned; carried so every
+    /// surface that lists the contract can say why they are not running.
     pub unsupported: BTreeMap<String, UnsupportedCheck>,
+    /// The wall-time budgets the same commit declares for its cadences.
     pub budgets: CheckBudgets,
 }
 
+/// Load the checks contract from a CHECKOUT without migrating. See [`load_checks`]
+/// for why this path must stay side-effect free. Returns `None` when the file is
+/// absent, invalid, or declares no checks.
+///
+/// This is the PROJECT-LEVEL read: the Settings editor and the project-wide
+/// display of "what checks does this project declare". It is deliberately NOT
+/// the source for a cadence — a cadence's contract comes from the commit it is
+/// evaluating (core’s `execution::checks::checks_contract_at_commit`), because a
+/// project-sourced contract is what let one branch's config edit rewrite every
+/// sibling job's checks (CAIRN-3333).
+///
+/// An untrusted InTree project declares no checks in force, so this is `None`
+/// for it.
 pub fn load_checks_contract(source: &ProjectConfigSource<'_>) -> Option<ChecksContract> {
     if untrusted_checkout(source).is_some() {
         return None;
@@ -1875,6 +2308,9 @@ pub fn load_checks_contract(source: &ProjectConfigSource<'_>) -> Option<ChecksCo
     checks_contract_from(file)
 }
 
+/// The checks contract carried by already-parsed settings. `None` when the file
+/// declares no `checks` at all, which every caller treats as "this project has no
+/// checks" rather than "an empty set of checks".
 pub fn checks_contract_from(file: ProjectSettingsFile) -> Option<ChecksContract> {
     let checks = file.checks?;
     Some(ChecksContract {
@@ -1885,10 +2321,15 @@ pub fn checks_contract_from(file: ProjectSettingsFile) -> Option<ChecksContract>
     })
 }
 
+/// The landing rules carried by already-parsed settings; none declared is the
+/// empty set, under which every path keeps the line merge.
 pub fn landing_from(file: &ProjectSettingsFile) -> LandingSettings {
     file.landing.clone().unwrap_or_default()
 }
 
+/// Managed top-level config keys: the current schema fields plus the legacy keys
+/// the migration removes. A top-level key on disk that is NOT in this set is a
+/// user-authored key the comment-preserving merge leaves untouched.
 const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "setupCommands",
     "terminalCommands",
@@ -1900,6 +2341,8 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "scratch",
     "requires",
     "worktree",
+    // The retired tier keys are deliberately unmanaged: a save leaves them as
+    // the user wrote them, and they convert in memory on every read.
     "models",
     "mcpServers",
     "contextualPackages",
@@ -1912,12 +2355,14 @@ const MANAGED_TOP_LEVEL_KEYS: &[&str] = &[
     "contribution",
     "liveAt",
     "mergeQueue",
+    // Legacy keys the load-path migration strips.
     "ciCommands",
     "copyFiles",
 ];
 
 static PROJECT_SETTINGS_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
 
+/// Validated bytes to publish, or `None` for a semantic no-op. Preparation has no side effects.
 pub struct PreparedProjectSettings<T> {
     pub output: T,
     pub bytes: Option<Vec<u8>>,
@@ -1958,6 +2403,8 @@ pub fn prepare_project_settings<T>(
         path: path.clone(),
         source: error.to_string(),
     })?;
+    // The tier grid is read but never written, so clearing it leaves the
+    // rendered value unchanged; the file still has to lose those keys.
     let retired_tier_grid = had_tier_grid && !settings.has_tier_grid();
 
     if before == after && migration == ProjectConfigMigration::Current && !retired_tier_grid {
@@ -1985,6 +2432,8 @@ pub fn prepare_project_settings<T>(
     })
 }
 
+/// All writable top-level config keys. Patches replace a supplied field in full;
+/// null removes its declaration. Absent fields remain unchanged.
 pub const PROJECT_SETTINGS_KEYS: &[&str] = &[
     "setupCommands",
     "terminalCommands",
@@ -2011,6 +2460,9 @@ pub const PROJECT_SETTINGS_KEYS: &[&str] = &[
     "mergeQueue",
 ];
 
+/// Validate a newly supplied Workspace field, including keys serde normally ignores.
+/// Existing documents still use the tolerant canonical parser; unrelated future
+/// declarations must survive an edit made by an older build.
 pub fn validate_workspace_settings_field(
     key: &str,
     value: &serde_json::Value,
@@ -2021,6 +2473,8 @@ pub fn validate_workspace_settings_field(
     if value.is_null() {
         return Ok(());
     }
+    // Reading tolerates a value this build does not know; a save it makes
+    // need not write one.
     if key == "liveAt" {
         return match value.as_str() {
             Some(raw) if LiveAt::parse(Some(raw)).is_ok() => Ok(()),
@@ -2064,6 +2518,8 @@ pub fn validate_workspace_settings_field(
     }
 }
 
+/// Prepare a document edit without losing retired fields or unsupported checks.
+/// The canonical parser validates the complete result before it can be published.
 pub fn prepare_project_settings_document<T>(
     source: &ProjectConfigSource<'_>,
     mutate: impl FnOnce(&mut serde_yaml::Mapping) -> Result<T, String>,
@@ -2113,20 +2569,23 @@ pub fn prepare_project_settings_document<T>(
     })
 }
 
+/// Why a prepared settings edit cannot be carried onto a moved document.
 #[derive(Debug)]
 pub enum SettingsRebaseError {
+    /// Both sides changed these dotted key paths, to different values.
     Conflict(Vec<String>),
     Invalid(ProjectConfigError),
 }
 
-fn whole_document_keys(document: &serde_yaml::Mapping) -> Vec<&str> {
-    PROJECT_SETTINGS_KEYS
-        .iter()
-        .copied()
-        .chain(document.keys().filter_map(serde_yaml::Value::as_str))
-        .collect()
-}
-
+/// Carry a settings edit onto a document that moved after it was prepared.
+///
+/// `base` is the document the edit was prepared from, `ours` the bytes it
+/// prepared, and `head` the document now current. Every value the edit changed
+/// is applied to `head`, key by key and recursing through mappings, so edits to
+/// different keys (or different entries of one mapping) both survive. A value
+/// both sides changed differently is a conflict, named by its key path. The
+/// result keeps `head`'s formatting and passes the canonical parser. `None`
+/// means `head` already holds the result.
 pub fn rebase_project_settings(
     path: &Path,
     base: Option<&[u8]>,
@@ -2160,7 +2619,18 @@ pub fn rebase_project_settings(
     let rendered = match nonempty(head) {
         Some(head) => {
             let head = std::str::from_utf8(head).expect("parsed as UTF-8 above");
-            super::yaml_edit::merge_into_yaml(head, &merged, &whole_document_keys(&head_root))
+            // The merged mapping is the whole document, so every key it drops
+            // is deleted, not only the schema's own.
+            let present: Vec<&str> = head_root
+                .keys()
+                .filter_map(serde_yaml::Value::as_str)
+                .collect();
+            let managed: Vec<&str> = PROJECT_SETTINGS_KEYS
+                .iter()
+                .copied()
+                .chain(present)
+                .collect();
+            super::yaml_edit::merge_into_yaml(head, &merged, &managed)
         }
         None => serde_yaml::to_string(&merged).map_err(|error| error.to_string()),
     }
@@ -2225,6 +2695,7 @@ fn merge_settings_value(
     if theirs == base || theirs == ours {
         return ours.cloned();
     }
+    // Never combine two drafts into a policy neither writer approved.
     if path == "contribution" {
         conflicts.push(path);
         return theirs.cloned();
@@ -2250,6 +2721,13 @@ fn merge_settings_value(
     }
 }
 
+/// Mutate project settings as one process-wide, fail-closed transaction.
+///
+/// Existing non-empty documents are always updated through the preserving YAML
+/// merge. A missing or empty file may be serialized from scratch. The rendered
+/// bytes are canonically reparsed and atomically replaced for unversioned
+/// directories. Versioned project changes are refused before persistence: they
+/// must be authored on a review branch through the ordinary file transaction.
 pub fn mutate_project_settings<T>(
     source: &ProjectConfigSource<'_>,
     mutate: impl FnOnce(&mut ProjectSettingsFile) -> Result<T, String>,
@@ -2314,11 +2792,23 @@ fn mutate_project_settings_inner<T>(
 }
 
 impl ProjectSettingsFile {
+    /// Whether this file still carries any of the retired tier grid keys.
     pub fn has_tier_grid(&self) -> bool {
         self.tier_defaults.is_some() || self.active_backend.is_some() || self.backends.is_some()
     }
 }
 
+/// A project's tier overrides (`tierDefaults`, a legacy `activeBackend`,
+/// `backends` cells) converted into a `models` overlay over the workspace's
+/// conversion, with the notes the project's grid adds. `None` when the project
+/// overrides no part of the grid.
+///
+/// The project's effective grid is the workspace's with the overrides merged
+/// the way the tier resolver merged them: `activeBackend` first as every
+/// tier's default, then `tierDefaults` tier by tier, then `backends` cell by
+/// cell. Both grids are converted and the overlay is their difference, so the
+/// workspace's pools with this overlay laid over them are exactly the
+/// project's grid converted.
 pub fn convert_project_tiers(
     file: &ProjectSettingsFile,
     workspace: &crate::settings::LegacyGrid,
@@ -2358,6 +2848,8 @@ pub fn convert_project_tiers(
     ))
 }
 
+/// Test helper for exercising complete typed replacements through the transaction.
+/// It still receives all strict loading, merge, guard, and persistence guarantees.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn save_project_settings(
     source: &ProjectConfigSource<'_>,
@@ -2370,6 +2862,10 @@ pub fn save_project_settings(
     .map_err(|error| error.to_string())
 }
 
+/// The settings as the document they render to: the typed fields, plus every
+/// unsupported check written back exactly as it was declared. A check the
+/// caller declared under the same name replaces it, since that is an edit of
+/// the check rather than a failure to read it.
 fn settings_document(
     path: &Path,
     settings: &ProjectSettingsFile,
@@ -2466,6 +2962,7 @@ fn guard_destructive_change(
     Ok(())
 }
 
+/// The single comments-only template for either configuration source.
 pub fn default_project_config_template() -> &'static str {
     r#"# Cairn Project Configuration
 #
@@ -2508,13 +3005,16 @@ pub fn default_project_config_template() -> &'static str {
 "#
 }
 
+/// Create a default project config file with commented template
 pub fn create_default_project_config(project_path: &Path) -> Result<(), String> {
     let path = crate::project_source::live_config_path(project_path);
 
+    // Don't overwrite existing config
     if path.exists() {
         return Ok(());
     }
 
+    // Ensure .cairn directory exists
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create .cairn directory: {}", e))?;
@@ -2528,14 +3028,6 @@ pub fn create_default_project_config(project_path: &Path) -> Result<(), String> 
 mod tests {
     use super::*;
     use tempfile::TempDir;
-
-    fn live_repo_config() -> Option<String> {
-        // WHY: the public mirror carries no .cairn/, so live-config tests skip there.
-        std::fs::read_to_string(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml"),
-        )
-        .ok()
-    }
 
     const Q8_CONTRIBUTION: &str = r#"
 upstream:
@@ -2745,6 +3237,7 @@ contribution:
         let mut servers: Vec<_> = settings.mcp_servers.unwrap().into_keys().collect();
         servers.sort();
         assert_eq!(servers, ["one", "three", "two"]);
+        // HEAD already holds the edit.
         assert!(rebase_project_settings(path, Some(base), ours, Some(ours))
             .unwrap()
             .is_none());
@@ -2775,6 +3268,8 @@ contribution:
         }
     }
 
+    /// Record the checkout at `path` as a trusted project, so what its config
+    /// declares is in force.
     fn trusted(path: &Path) {
         crate::library::trust::set(path, "test", crate::library::ProjectTrust::Trusted);
     }
@@ -3123,7 +3618,9 @@ contribution:
     #[test]
     fn resolve_default_branch_precedence() {
         let mut config = ProjectSettingsFile::default();
+        // Stored column used when there is no config override.
         assert_eq!(resolve_default_branch(&config, Some("staging")), "staging");
+        // Config override wins over the stored column.
         config.default_branch = Some("develop".to_string());
         assert_eq!(resolve_default_branch(&config, Some("staging")), "develop");
     }
@@ -3153,6 +3650,8 @@ checks:
         assert_eq!(frontend.command, "vitest related {changedFiles}");
         assert_eq!(frontend.full_command.as_deref(), Some("vitest run"));
         assert_eq!(frontend.policy, CheckPolicy::Gate);
+        // `when: idle` is a legacy alias that deserializes to the merged Review
+        // cadence (see `CheckWhen`).
         assert_eq!(frontend.when, CheckWhen::Review);
         assert_eq!(
             frontend.verdict_environment,
@@ -3345,6 +3844,9 @@ approvedCommands:
                 .unwrap()
         };
         let single = bump(APPROVED_BUMP);
+        // The declaration digest is taken over this encoding, so a `then`
+        // that stays `rebuild` keeps every digest already on the default
+        // branch.
         let encoded = serde_json::to_value(&single).unwrap();
         assert_eq!(encoded["then"], serde_json::json!("rebuild"));
         assert!(encoded.get("action").is_none(), "{encoded}");
@@ -3426,6 +3928,8 @@ approvedCommands:
         assert!(release.command.is_empty());
         let encoded = serde_json::to_value(&release).unwrap();
         assert!(encoded.get("command").is_none());
+        // Absent, the flag is absent from the encoding the declaration
+        // digest is taken over, so every digest already declared still holds.
         assert_eq!(
             encoded["action"],
             serde_json::json!({"publish": {"kind": "desktopRelease", "version": "{version}"}})
@@ -3491,6 +3995,8 @@ approvedCommands:
         }
     }
 
+    /// A dev release publishes the approved main snapshot at its derived dev
+    /// version: only an `action` takes `channel: dev`, and only at `main`.
     #[test]
     fn a_dev_channel_action_publishes_main_and_nothing_else() {
         let dev =
@@ -3536,6 +4042,8 @@ approvedCommands:
         }
     }
 
+    /// `version: main` rehearses the approved main snapshot, so only a
+    /// rehearsal `action` may declare it.
     #[test]
     fn only_a_rehearsal_action_may_rehearse_main() {
         let main_rehearsal = APPROVED_RELEASE.replacen(
@@ -3583,9 +4091,14 @@ approvedCommands:
         }
     }
 
+    /// Cairn's own `bump` declaration parses and chains into a rebuild and the
+    /// desktop release; `release` and `rehearse-release` start it directly,
+    /// and `publish.desktop` declares every target. Read at runtime and
+    /// skipped when absent: the public mirror carries no `.cairn/`.
     #[test]
     fn the_repository_config_declares_the_bump_command() {
-        let Some(repository) = live_repo_config() else {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml");
+        let Ok(repository) = std::fs::read_to_string(&path) else {
             return;
         };
         let (settings, _) = parse_project_settings(&repository).unwrap();
@@ -3644,11 +4157,13 @@ approvedCommands:
         assert!(desktop.notify.is_some());
     }
 
+    /// An install's regenerations run in declaration order, and the notices'
+    /// fingerprint digests the workspace-hack manifest, so the hack's rule
+    /// comes first. Skipped where the public mirror carries no `.cairn/`.
     #[test]
     fn the_repository_config_regenerates_the_workspace_hack_before_the_notices() {
-        // WHY: the notices fingerprint digests the workspace-hack manifest, so
-        // the hack's rule must run first.
-        let Some(repository) = live_repo_config() else {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml");
+        let Ok(repository) = std::fs::read_to_string(&path) else {
             return;
         };
         let (settings, _) = parse_project_settings(&repository).unwrap();
@@ -3671,6 +4186,9 @@ approvedCommands:
 
     #[test]
     fn test_check_timeout_parses_and_round_trips() {
+        // A per-check `timeout` (seconds) parses, defaults to `None` when absent,
+        // and survives serialization. `timeout` has no `skip_serializing_if`
+        // default guard, so a plain non-zero value round-trips faithfully.
         let yaml = r#"
 checks:
   rust-full:
@@ -3684,6 +4202,7 @@ checks:
         let checks = settings.checks.as_ref().unwrap();
         assert_eq!(checks.get("rust-full").unwrap().timeout, Some(2400));
 
+        // Round-trip: the configured timeout survives a serialize/parse cycle.
         let serialized = serde_yaml::to_string(&settings).unwrap();
         let reparsed: ProjectSettingsFile = serde_yaml::from_str(&serialized).unwrap();
         assert_eq!(reparsed.checks, settings.checks);
@@ -3759,6 +4278,13 @@ landing:
         parse_project_settings(&config("Linux")).expect("a platform the lane counts is accepted");
     }
 
+    /// A fixture modelled on this repository's `.cairn/config.yaml`, not the
+    /// file itself: the `landing-compile` check exactly as #4311 merged it,
+    /// whose `when: landing` cadence this build does not have (the landing
+    /// gate was removed), beside siblings of the other shapes (a `write`
+    /// check, a `review` check, and one placed by an executor selector with
+    /// `verdictPlatforms`). Carried inline because the public mirror
+    /// `check:external-host` builds has no `.cairn/`.
     const CONFIG_WITH_LANDING_COMPILE: &str = r#"
 setupCommands:
 - bun install --frozen-lockfile
@@ -3816,9 +4342,13 @@ checks:
         assert_only_landing_compile_set_aside(CONFIG_WITH_LANDING_COMPILE, 3);
     }
 
+    /// The same proof over the live repository config, with `landing-compile`
+    /// put back as #4311 merged it. Read at runtime and skipped when absent:
+    /// the public mirror carries no `.cairn/`.
     #[test]
     fn the_repository_config_with_landing_compile_put_back_sets_aside_only_that_check() {
-        let Some(repository) = live_repo_config() else {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../.cairn/config.yaml");
+        let Ok(repository) = std::fs::read_to_string(&path) else {
             return;
         };
         let fixture: serde_yaml::Value = serde_yaml::from_str(CONFIG_WITH_LANDING_COMPILE).unwrap();
@@ -3836,6 +4366,7 @@ checks:
         assert_only_landing_compile_set_aside(&serde_yaml::to_string(&document).unwrap(), others);
     }
 
+    /// `content` declares `landing-compile` beside `others` sibling checks.
     fn assert_only_landing_compile_set_aside(content: &str, others: usize) {
         let (settings, _) = parse_project_settings(content)
             .expect("one unknown cadence must not fail the project config");
@@ -3864,6 +4395,7 @@ checks:
                 unsupported: BTreeMap::new()
             }
         );
+        // Placement's own keys broken: every execution is refused.
         let ProjectConfigReading::Unreadable(placement) = read("setupCommands: 7\n") else {
             panic!("a setupCommands that is not a list cannot load placement");
         };
@@ -3872,6 +4404,7 @@ checks:
             panic!("a document that is not YAML cannot load placement");
         };
         assert_eq!(yaml.cost, UnreadableConfigCost::EveryExecution);
+        // Placement loads, the settings do not.
         let ProjectConfigReading::Unreadable(settings) =
             read("checks:\n  frontend:\n    when: review\n")
         else {
@@ -3895,17 +4428,20 @@ checks:
             )
         };
 
+        // The #4311 shape: the branch declares a cadence this build lacks.
         let LandingConfigJudgement::NeedsNewerBuild(unsupported) = judge(base, base, with_landing)
         else {
             panic!("a landed check this build cannot run must be named");
         };
         assert_eq!(unsupported.keys().collect::<Vec<_>>(), ["landing-compile"]);
         assert_eq!(unsupported["landing-compile"].value, "landing");
+        // A check the target already sets aside the same way is not news.
         assert_eq!(
             judge(base, with_landing, &format!("{with_landing}\n# edited\n")),
             LandingConfigJudgement::Unaffected
         );
 
+        // A file that stops loading is refused, with what it would cost.
         let LandingConfigJudgement::Unreadable(unreadable) = judge(base, base, broken) else {
             panic!("a landed file that stops loading must be refused");
         };
@@ -3917,6 +4453,8 @@ checks:
         };
         assert_eq!(placement.cost, UnreadableConfigCost::EveryExecution);
 
+        // Positive evidence only: the target is already unreadable, or the
+        // branch left the file as it found it.
         assert_eq!(
             judge(base, broken, broken),
             LandingConfigJudgement::Unaffected
@@ -3925,6 +4463,7 @@ checks:
             judge(broken, base, broken),
             LandingConfigJudgement::Unaffected
         );
+        // Deleting the file lands the defaults, which every build reads.
         assert_eq!(
             judge_landing_config_under(
                 Some(base.as_bytes()),
@@ -3952,6 +4491,7 @@ checks:
         })
         .unwrap();
         assert!(loaded.unsupported_checks.contains_key("future"));
+        // The settings editor saves the whole map of the checks it can show.
         mutate_project_settings(
             &ProjectConfigSource::InTree {
                 checkout: temp.path(),
@@ -4063,34 +4603,6 @@ checks:
     }
 
     #[test]
-    fn a_merge_queue_key_this_build_does_not_know_refuses_the_file() {
-        for (to, key) in [
-            (
-                "mergeQueue:\n  coalesceWindw: 2m\n  barriers",
-                "coalesceWindw",
-            ),
-            ("mergeQueue:\n  staleNotfy: 3\n  barriers", "staleNotfy"),
-            (
-                "mergeQueue:\n  sizing: { cieling: 6 }\n  barriers",
-                "cieling",
-            ),
-            (
-                "mergeQueue:\n  breaker: { windw: 30m }\n  barriers",
-                "windw",
-            ),
-            (
-                "mergeQueue:\n  platformWait: { renotfy: 30m }\n  barriers",
-                "renotfy",
-            ),
-        ] {
-            let content = MERGE_QUEUE.replacen("mergeQueue:\n  barriers", to, 1);
-            assert_ne!(content, MERGE_QUEUE);
-            let error = parse_project_settings(&content).unwrap_err();
-            assert!(error.contains(key), "{key}: {error}");
-        }
-    }
-
-    #[test]
     fn a_merge_queue_lane_this_build_cannot_read_sets_only_its_check_aside() {
         let content = MERGE_QUEUE.replace("{ lane: fast }", "{ lane: medium }");
         let (settings, _) = parse_project_settings(&content).unwrap();
@@ -4164,6 +4676,8 @@ checks:
     fn load_checks_reads_without_migrating() {
         let temp = TempDir::new().unwrap();
         let project_path = temp.path();
+        // A legacy config (ciCommands) that `load_project_settings_read_only` would rewrite
+        // and commit. `load_checks` must read the checks WITHOUT that side effect.
         let legacy =
             "ciCommands:\n  - npm test\nchecks:\n  frontend:\n    command: vitest run\n    when: write\n";
         let config_path = crate::project_source::live_config_path(project_path);
@@ -4185,6 +4699,7 @@ checks:
 
     #[test]
     fn retired_symlink_populate_strategy_is_rejected_with_its_replacement_named() {
+        // An empty list names no pattern, so there is nothing to migrate.
         let empty = "materialization:\n  populate:\n    copy: [\".env\"]\n    symlink: []\n";
         let (settings, _) = parse_project_settings(empty).unwrap();
         assert_eq!(settings.populate_config().copy, vec![".env"]);
@@ -4195,6 +4710,7 @@ checks:
         let temp = TempDir::new().unwrap();
         let project_path = temp.path();
 
+        // Write a legacy config with copyFiles
         let legacy_content = r#"setupCommands:
   - npm install
 copyFiles:
@@ -4205,6 +4721,7 @@ copyFiles:
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy_content).unwrap();
 
+        // Migration runs only through the transaction boundary.
         let loaded = mutate_project_settings(
             &ProjectConfigSource::InTree {
                 checkout: project_path,
@@ -4214,6 +4731,7 @@ copyFiles:
         .unwrap();
         assert_eq!(loaded.setup_commands, Some(vec!["npm install".to_string()]));
 
+        // Verify file was migrated (no copyFiles)
         let migrated_content = std::fs::read_to_string(&config_path).unwrap();
         assert!(!migrated_content.contains("copyFiles"));
     }
@@ -4353,6 +4871,12 @@ copyFiles:
 
     #[test]
     fn test_legacy_seed_populate_config_is_ignored() {
+        // The `seed` materialization-populate mechanism was removed (CAIRN-2622): the
+        // clone source was a live dev-instance target dir and could capture a
+        // torn snapshot; sccache is the canonical cross-worktree compile cache.
+        // A pre-existing config that still carries a `seed:` block must keep
+        // deserializing — the key is now an ignored unknown field, and the
+        // surviving copy rules are honored.
         let raw = r#"
 materialization:
   populate:
@@ -4374,6 +4898,7 @@ materialization:
         let temp = TempDir::new().unwrap();
         let project_path = temp.path();
 
+        // Create a custom config first
         let settings = ProjectSettingsFile {
             setup_commands: Some(vec!["custom".to_string()]),
             ..Default::default()
@@ -4386,6 +4911,7 @@ materialization:
         )
         .unwrap();
 
+        // Try to create default - should not overwrite
         create_default_project_config(project_path).unwrap();
 
         let loaded = load_project_settings_read_only(&ProjectConfigSource::InTree {
@@ -4429,6 +4955,7 @@ references:
         let temp = TempDir::new().unwrap();
         let project_path = temp.path();
 
+        // Write a legacy config with ciCommands and persistent field
         let legacy_content = r#"# Legacy config
 ciCommands:
   - npm test
@@ -4445,10 +4972,12 @@ defaultBranch: main
         std::fs::create_dir_all(config_path.parent().unwrap()).unwrap();
         std::fs::write(&config_path, legacy_content).unwrap();
 
+        // Load should trigger migration
         let loaded = load_project_settings_read_only(&ProjectConfigSource::InTree {
             checkout: project_path,
         });
 
+        // Verify deprecated fields are gone
         assert_eq!(loaded.setup_commands, Some(vec!["npm install".to_string()]));
         assert_eq!(loaded.default_branch, Some("main".to_string()));
         let cmds = loaded.terminal_commands.unwrap();
@@ -4468,6 +4997,7 @@ defaultBranch: main
         let temp = TempDir::new().unwrap();
         let project_path = temp.path();
 
+        // Write a config with both legacy fields and preset overrides
         let content = r#"
 setupCommands:
   - npm install
@@ -4487,6 +5017,7 @@ backends:
             checkout: project_path,
         });
 
+        // Preset fields must survive the legacy parse path
         assert_eq!(loaded.legacy_active_backend(), Some("codex"));
         let backends = loaded.backends.unwrap();
         assert!(backends.contains_key("codex"));
@@ -4708,6 +5239,8 @@ terminalCommands:
         );
     }
 
+    // === A project's tier overrides converted to a `models` overlay ===
+
     fn workspace() -> crate::settings::LegacyGrid {
         crate::settings::SettingsFile::default().legacy_grid()
     }
@@ -4736,6 +5269,9 @@ terminalCommands:
         path
     }
 
+    /// The workspace's pools with the project's overlay laid over them are
+    /// the project's own grid converted: its replaced cell is in, the cell it
+    /// replaced is off the ladder.
     #[test]
     fn a_project_cell_override_becomes_an_overlay_that_replaces_the_cell() {
         let file: ProjectSettingsFile = serde_yaml::from_str(
@@ -4758,6 +5294,7 @@ terminalCommands:
     fn a_project_that_overrides_nothing_converts_to_nothing() {
         let file: ProjectSettingsFile = serde_yaml::from_str("defaultBranch: main\n").unwrap();
         assert!(convert_project_tiers(&file, &workspace(), &installed()).is_none());
+        // A default alone moves no model: every installed cell is a candidate.
         let file: ProjectSettingsFile = serde_yaml::from_str("activeBackend: codex\n").unwrap();
         let (overlay, notes) = convert_project_tiers(&file, &workspace(), &installed()).unwrap();
         assert!(overlay.is_empty(), "{overlay:?}");
@@ -4769,6 +5306,9 @@ terminalCommands:
         );
     }
 
+    /// A save of other project settings leaves the retired tier keys exactly
+    /// as the user wrote them: they still convert in memory on every read, and
+    /// dropping them on save would lose the project's model choices.
     #[test]
     fn a_project_save_keeps_its_retired_tier_keys() {
         let temp = TempDir::new().unwrap();

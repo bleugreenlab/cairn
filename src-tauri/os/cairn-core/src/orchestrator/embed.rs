@@ -363,7 +363,7 @@ impl WorkspaceEmbedSource {
 /// database and every open team replica, and the workspace's skills.
 #[async_trait::async_trait]
 impl crate::embeddings::resources::ResourceSource for Orchestrator {
-    async fn corpus_dbs(&self) -> Vec<Arc<cairn_core_base::storage::LocalDb>> {
+    async fn corpus_dbs(&self) -> Vec<Arc<crate::storage::LocalDb>> {
         self.db.all_dbs().await
     }
 
@@ -477,14 +477,14 @@ impl Orchestrator {
     /// when it creates or patches one. `db` is the database that owns it.
     pub async fn enqueue_issue_embed(
         &self,
-        db: &cairn_core_base::storage::LocalDb,
+        db: &crate::storage::LocalDb,
         issue: &crate::models::Issue,
     ) {
         let key = db
             .query_opt(
                 "SELECT key FROM projects WHERE id = ?1",
                 (issue.project_id.clone(),),
-                |row| cairn_core_base::storage::RowExt::text(row, 0),
+                |row| crate::storage::RowExt::text(row, 0),
             )
             .await;
         match key {
@@ -1610,9 +1610,7 @@ pub(crate) mod tests {
     async fn an_upgraded_gateway_install_reconciles_unchanged_and_keeps_every_vector() {
         use crate::embeddings::space::recorded_space;
         use crate::embeddings::{EmbedSpace, Reconciled, Trigger};
-        use cairn_core_base::storage::{
-            LocalDb, MigrationRunner, RowExt, SearchIndex, TURSO_MIGRATIONS,
-        };
+        use crate::storage::{LocalDb, MigrationRunner, RowExt, SearchIndex, TURSO_MIGRATIONS};
         use cairn_models::types::embedding::CAIRN_GATEWAY_EMBED_MODEL;
 
         let migration = include_str!("../../../../turso_migrations/0285_embedding_space.sql");
@@ -1664,9 +1662,8 @@ pub(crate) mod tests {
             .unwrap();
 
         let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
-        let db_state = Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search));
-        let services =
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build());
+        let db_state = Arc::new(crate::db::DbState::new(Arc::new(db), search));
+        let services = Arc::new(crate::services::testing::TestServicesBuilder::new().build());
         let orch = crate::orchestrator::OrchestratorBuilder::new(
             db_state,
             services,

@@ -349,7 +349,7 @@ pub async fn serve_filing(
     if rendered.failed {
         return None;
     }
-    let home = cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
+    let home = crate::callback::run_context::lookup_home_uri_routed(&orch.db, request)
         .await
         .unwrap_or_default();
     use crate::fleet::runner_events::{RunnerEvent, RunnerEventKind};
@@ -368,7 +368,7 @@ pub async fn serve_filing(
 /// remote on a blocking thread.
 async fn project_scope(orch: &Orchestrator, project_id: &str) -> Option<(String, Option<String>)> {
     let (repo_path, project_key) =
-        cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+        crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
             .await
             .ok()?;
     let repository = tokio::task::spawn_blocking(move || {

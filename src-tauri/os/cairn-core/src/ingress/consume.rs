@@ -23,9 +23,9 @@ use cairn_common::identity::{
 };
 
 use super::{EndpointRecord, IngressEventRow, MAX_BODY_CHARS};
+use crate::issues::crud::IssueAuthorship;
 use crate::orchestrator::Orchestrator;
 use crate::routes::RouteFact;
-use cairn_core_base::issues::authorship::IssueAuthorship;
 
 /// One endpoint event as the relay delivered it.
 #[derive(Debug, Clone)]
@@ -514,7 +514,7 @@ pub(crate) mod tests {
     use super::*;
     use crate::routes::fixture::orchestrator;
 
-    pub(crate) async fn bugs_endpoint(db: &cairn_core_base::storage::LocalDb) {
+    pub(crate) async fn bugs_endpoint(db: &crate::storage::LocalDb) {
         super::super::upsert_endpoint(
             db,
             &super::super::EndpointRecord {
@@ -554,11 +554,11 @@ pub(crate) mod tests {
         }
     }
 
-    async fn count(db: &cairn_core_base::storage::LocalDb, sql: &str) -> i64 {
+    async fn count(db: &crate::storage::LocalDb, sql: &str) -> i64 {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
     }
 
-    async fn external_endpoint(db: &cairn_core_base::storage::LocalDb, id: &str, provider: &str) {
+    async fn external_endpoint(db: &crate::storage::LocalDb, id: &str, provider: &str) {
         crate::ingress::upsert_endpoint(
             db,
             &crate::ingress::EndpointRecord {
@@ -589,16 +589,14 @@ pub(crate) mod tests {
         }
     }
 
-    async fn stored_origin(
-        db: &cairn_core_base::storage::LocalDb,
-    ) -> (Option<String>, Option<String>) {
+    async fn stored_origin(db: &crate::storage::LocalDb) -> (Option<String>, Option<String>) {
         db.query_opt(
             "SELECT origin_principal_json, origin_appearance_json FROM fact_log WHERE source = 'ingress' ORDER BY id DESC LIMIT 1",
             (),
             |row| {
                 Ok((
-                    cairn_core_base::storage::RowExt::opt_text(row, 0)?,
-                    cairn_core_base::storage::RowExt::opt_text(row, 1)?,
+                    crate::storage::RowExt::opt_text(row, 0)?,
+                    crate::storage::RowExt::opt_text(row, 1)?,
                 ))
             },
         )
@@ -729,10 +727,10 @@ pub(crate) mod tests {
             panic!("expected delivery")
         };
 
-        let row = cairn_core_base::storage::list_facts(
+        let row = crate::storage::list_facts(
             &db,
-            cairn_core_base::storage::FactFilter {
-                scope: cairn_core_base::storage::FactScope::Project("p".into()),
+            crate::storage::FactFilter {
+                scope: crate::storage::FactScope::Project("p".into()),
                 source: Some("ingress".into()),
                 since_ms: None,
                 from_id: None,
@@ -824,7 +822,7 @@ pub(crate) mod tests {
     }
 
     /// The GitHub App's own endpoint: `github`, scoped to no project.
-    pub(crate) async fn github_app_endpoint(db: &cairn_core_base::storage::LocalDb) {
+    pub(crate) async fn github_app_endpoint(db: &crate::storage::LocalDb) {
         crate::ingress::upsert_endpoint(
             db,
             &crate::ingress::EndpointRecord {
@@ -874,22 +872,19 @@ pub(crate) mod tests {
     /// The fixture, with project `p`'s checkout pointing at `acme/repo`.
     async fn mapped_orchestrator(
         temp: &std::path::Path,
-    ) -> (
-        Orchestrator,
-        std::sync::Arc<cairn_core_base::storage::LocalDb>,
-    ) {
-        let mut git = cairn_core_base::services::testing::MockGitClient::new();
+    ) -> (Orchestrator, std::sync::Arc<crate::storage::LocalDb>) {
+        let mut git = crate::services::testing::MockGitClient::new();
         git.expect_remote_get_url()
             .returning(|_| Ok("git@github.com:acme/repo.git".into()));
         crate::routes::fixture::orchestrator_with(
             temp,
             &[],
-            cairn_core_base::services::testing::TestServicesBuilder::new().with_git(git),
+            crate::services::testing::TestServicesBuilder::new().with_git(git),
         )
         .await
     }
 
-    async fn app_row(db: &cairn_core_base::storage::LocalDb) -> IngressEventRow {
+    async fn app_row(db: &crate::storage::LocalDb) -> IngressEventRow {
         crate::ingress::recent_events(db, "src_app", 1)
             .await
             .unwrap()
@@ -901,7 +896,7 @@ pub(crate) mod tests {
     /// row says it was routed without keeping the body.
     #[tokio::test]
     async fn a_github_app_endpoint_mention_mints_github_comment_not_ingress() {
-        use cairn_core_base::storage::RowExt;
+        use crate::storage::RowExt;
         let temp = tempfile::tempdir().unwrap();
         let (orch, db) = mapped_orchestrator(temp.path()).await;
         github_app_endpoint(&db).await;

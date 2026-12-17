@@ -61,11 +61,11 @@ use crate::execution::checks::{
 };
 use crate::execution::inputs::{ResolvedInputs, TreeBlobs, TreeSnapshot};
 use crate::issues::relations::{canonicalize_issue_uri, resolve_issue_uri};
+use crate::jj::JjEnv;
 use crate::models::IssueStatus;
 use crate::orchestrator::Orchestrator;
 use crate::routes::{value_matches, FieldKind, TriggerClause};
-use cairn_core_base::jj::JjEnv;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// A boxed, sendable future borrowing for `'a`: the object-safe return of an async trait method.
 pub type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
@@ -761,7 +761,7 @@ async fn deleted_target(ctx: &GateContext<'_>, clause: &TriggerClause) -> DbResu
 
 /// Whether the project `issue_uri` names has a row in this database.
 async fn project_present(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     issue_uri: &str,
 ) -> DbResult<bool> {
     let Some(cairn_uri::CairnResource::Issue { project, .. }) = cairn_uri::parse_uri(issue_uri)
@@ -1931,7 +1931,7 @@ async fn check_verdict_coordinate(
         let repository = repository.clone();
         tokio::task::spawn_blocking(move || {
             let jj = JjEnv::resolve(&jj_binary_path, &config_dir);
-            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &repository)
+            crate::jj::coordinate_repository(&jj, &config_dir, &repository)
         })
         .await
         .ok()?
@@ -1972,8 +1972,8 @@ async fn check_verdict_coordinate(
     }
 
     let jj = JjEnv::resolve(&jj_binary_path, &config_dir);
-    let tree_hash = cairn_core_base::jj::logical_tree_hash(&jj, &repository, &commit).ok()?;
-    let entries = cairn_core_base::jj::tree_entries(&jj, &repository, &commit).ok();
+    let tree_hash = crate::jj::logical_tree_hash(&jj, &repository, &commit).ok()?;
+    let entries = crate::jj::tree_entries(&jj, &repository, &commit).ok();
     let blobs = TreeBlobs {
         jj: &jj,
         repository: &repository,
@@ -2002,13 +2002,9 @@ async fn check_verdict_coordinate(
         if let Ok(fork) =
             cairn_vcs::merge_base(&coordinate_repository, &commit, &integration_target).await
         {
-            changed = cairn_core_base::jj::logical_changed_files(
-                &jj,
-                &coordinate_repository,
-                &fork.base,
-                &commit,
-            )
-            .ok();
+            changed =
+                crate::jj::logical_changed_files(&jj, &coordinate_repository, &fork.base, &commit)
+                    .ok();
             base_entries = crate::execution::checks::key_base_entries(
                 &checks,
                 &jj,
@@ -2302,13 +2298,13 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
     use crate::execution::cache::{
         record_fresh_check_observation, CheckTestResultRow, FreshCheckObservationWrite,
         SealedCheckCoordinate,
     };
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{migrated_test_db, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{migrated_test_db, SearchIndex};
 
     const TREE: &str = "tree-gated";
     const INPUT: &str = "input-gated";

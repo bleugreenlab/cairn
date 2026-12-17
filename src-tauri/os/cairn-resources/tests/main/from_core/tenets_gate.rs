@@ -1,25 +1,30 @@
+//! Moved from cairn-core `tenets/gate_tests.rs`.
+
 use cairn_common::identity::PrincipalRef;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::execution::gates::sweep::sweep_at;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
+use cairn_core::internal::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::tenets::Answer;
 use cairn_core::tenets::Answered;
 use cairn_core::tenets::Proposal;
 use cairn_core::tenets::Proposer;
 use cairn_core::tenets::TenetOrigin;
 use cairn_core::tenets::Verdict;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use serde_json::{json, Value};
 use std::sync::Arc;
 
 const NOW: i64 = 1_900_000_000;
 
+/// The one recipe on disk; it stands for any recipe, planning ones included.
 const RECIPE: &str = "chore";
 
+/// The planning thread's session run.
 const THREAD_RUN: &str = "run-thread";
 
+/// A coordinator working issue 9: an agent, but acting for no thread.
 const COORD_RUN: &str = "run-coord";
 
 const TENET_1: &str = "cairn://p/prj/tenets/1";
@@ -30,9 +35,11 @@ struct Env {
     db: Arc<LocalDb>,
 }
 
+/// A project `prj` with a planning thread on a live session run, a
+/// coordinator on issue 9, and its live children 1..=3.
 async fn env(name: &str) -> Env {
     let temp = tempfile::tempdir().unwrap();
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+    let db = Arc::new(cairn_core::internal::storage::migrated_test_db(name).await);
     let config_dir = temp.path().join("config");
     let project_dir = temp.path().join("project");
     std::fs::create_dir_all(config_dir.join("agents")).unwrap();
@@ -76,7 +83,7 @@ async fn env(name: &str) -> Env {
     db.execute_script(&seed).await.unwrap();
 
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
-    let mut clock = cairn_core_base::services::testing::MockClock::new();
+    let mut clock = cairn_core::internal::services::testing::MockClock::new();
     clock.expect_now().returning(|| NOW);
     clock.expect_now_u64().returning(|| NOW as u64);
     let services = Arc::new(
@@ -99,6 +106,7 @@ async fn env(name: &str) -> Env {
     }
 }
 
+/// The `after` list that holds a filing on tenet `number` of `prj`.
 fn on_tenet(number: i64) -> Value {
     json!([{"fact": "tenet_verdict", "tenet": format!("cairn://p/prj/tenets/{number}"), "outcome": "answered"}])
 }
@@ -111,6 +119,7 @@ async fn count(env: &Env, sql: &str) -> i64 {
     env.db.query_opt_i64(sql, ()).await.unwrap().unwrap()
 }
 
+/// The newest execution on issue `number`: (id, status).
 async fn execution(env: &Env, number: i32) -> (String, String) {
     env.db
         .query_all(
@@ -139,6 +148,7 @@ async fn answer(env: &Env, number: i64, verdict: Verdict, comment: Option<&str>)
     answer_at(env, number, 1, verdict, comment).await
 }
 
+/// The operator's answer to revision `revision` of tenet `number`.
 async fn answer_at(
     env: &Env,
     number: i64,
@@ -184,6 +194,8 @@ fn request(run: Option<&str>) -> McpCallbackRequest {
     }
 }
 
+/// One append through the agent's own `write` path: its summary and the
+/// change data it reports, or the refusal.
 async fn append(
     env: &Env,
     run: &str,
@@ -212,6 +224,7 @@ async fn write(env: &Env, run: &str, target: &str, payload: Value) -> Result<Str
         .map(|(summary, _)| summary)
 }
 
+/// A tenet the planning thread proposed through the tenets collection.
 async fn proposed_tenet(env: &Env, rationale: Option<&str>) -> i64 {
     cairn_core::tenets::propose(
         &env.db,
@@ -237,6 +250,7 @@ async fn proposed_tenet(env: &Env, rationale: Option<&str>) -> i64 {
     .number
 }
 
+/// The issue-`number` filing that holds on tenet `tenet`, by `run`.
 async fn file_on(env: &Env, run: &str, number: i32, tenet: i64) -> String {
     write(
         env,
@@ -248,6 +262,8 @@ async fn file_on(env: &Env, run: &str, number: i32, tenet: i64) -> String {
     .unwrap()
 }
 
+/// `after` sent beside an issue filing's `execution` object can mean only
+/// `execution.after`: the write carries it there, says so, and the filing holds.
 #[tokio::test]
 async fn a_top_level_after_beside_execution_files_the_issue_held() {
     let env = env("tenet-gate-top-level-after.db").await;
@@ -269,6 +285,8 @@ async fn a_top_level_after_beside_execution_files_the_issue_held() {
     assert_eq!(execution(&env, 10).await.1, "held");
 }
 
+/// The refusal an issue filing gets through the agent's `write`, which no
+/// issue survives.
 async fn filing_refusal(env: &Env, payload: Value) -> String {
     let mut call = request(Some(THREAD_RUN));
     call.payload = json!({"changes": [{"target": "cairn://p/prj/issues", "mode": "append", "payload": payload}]});
@@ -286,6 +304,9 @@ async fn filing_refusal(env: &Env, payload: Value) -> String {
     parsed["failures"][0]["error"].as_str().unwrap().to_string()
 }
 
+/// A top-level `after` with no single home is refused, saying which value to
+/// keep or what shape to send; one that moves still meets the gate grammar,
+/// refused exactly as `execution.after` is, with the move named.
 #[tokio::test]
 async fn a_top_level_after_with_no_single_home_or_a_bad_clause_is_refused() {
     let env = env("tenet-gate-top-level-after-refused.db").await;
@@ -327,6 +348,8 @@ async fn a_top_level_after_with_no_single_home_or_a_bad_clause_is_refused() {
         )
     );
 
+    // A key inside `execution` the filing does not read is refused, never
+    // dropped: dropping this one would start the work ungated.
     let misspelled = filing_refusal(
         &env,
         json!({"title": "t", "execution": {"recipe": RECIPE, "afer": on_tenet(tenet)}}),
@@ -338,6 +361,8 @@ async fn a_top_level_after_with_no_single_home_or_a_bad_clause_is_refused() {
     );
 }
 
+/// The blanket rule is gone: a thread files whatever recipe it judges right,
+/// with no tenet, through either door, and the work starts.
 #[tokio::test]
 async fn a_thread_files_any_recipe_without_a_tenet_and_it_starts() {
     let env = env("tenet-gate-none.db").await;
@@ -364,6 +389,9 @@ async fn a_thread_files_any_recipe_without_a_tenet_and_it_starts() {
     assert_eq!(count(&env, "SELECT COUNT(*) FROM tenets").await, 0);
 }
 
+/// `proposal` and `tenet` are no filing's keys. Either, on either door, is
+/// refused before anything is written, and the refusal names the two forms
+/// that remain: the tenets append, and the `after` clause.
 #[tokio::test]
 async fn a_filing_carrying_proposal_or_tenet_is_refused_pointing_at_after() {
     let env = env("tenet-gate-keys.db").await;
@@ -408,6 +436,8 @@ async fn a_filing_carrying_proposal_or_tenet_is_refused_pointing_at_after() {
     assert_eq!(count(&env, "SELECT COUNT(*) FROM tenets").await, 1);
 }
 
+/// Proposing is the tenets append alone, and it still names the tenet it
+/// proposed as change data; a filing proposes nothing and names none.
 #[tokio::test]
 async fn only_the_tenets_append_reports_a_proposed_tenet() {
     let env = env("tenet-gate-data.db").await;
@@ -440,6 +470,8 @@ async fn only_the_tenets_append_reports_a_proposed_tenet() {
     .await
     .unwrap();
     let mut created = created.unwrap();
+    // The filing's own record is the execution it started, held on the tenet;
+    // nothing in it reports a tenet.
     let execution = created
         .as_object_mut()
         .and_then(|data| data.remove("execution"))
@@ -501,6 +533,7 @@ async fn an_after_tenet_clause_holds_the_filing_on_the_verdict() {
         .unwrap();
     census.values().next().unwrap();
 
+    // The issue-create door holds the same way.
     write(
         &env,
         THREAD_RUN,
@@ -571,6 +604,7 @@ async fn an_already_approved_tenet_releases_at_creation_and_comments_once() {
     answer(&env, tenet, Verdict::Yes, Some("go")).await;
     file_on(&env, THREAD_RUN, 1, tenet).await;
     assert_eq!(execution(&env, 1).await.1, "running");
+    // A second filing gets its own copy, and a re-sweep no other.
     file_on(&env, THREAD_RUN, 2, tenet).await;
     sweep_at(&env.orch, NOW).await.unwrap();
     assert_eq!(
@@ -583,6 +617,9 @@ async fn an_already_approved_tenet_releases_at_creation_and_comments_once() {
     );
 }
 
+/// A rewording of an approved tenet holds nothing: work already released
+/// stays released, a new filing on the tenet starts at once, and the answer
+/// tells the proposing thread and no gated issue.
 #[tokio::test]
 async fn a_rewording_awaiting_the_operator_leaves_the_gate_released() {
     let env = env("tenet-gate-rewording.db").await;
@@ -626,7 +663,8 @@ async fn a_rewording_awaiting_the_operator_leaves_the_gate_released() {
     let before = comments().await;
     answer_at(&env, tenet, 2, Verdict::Yes, None).await;
     assert_eq!(comments().await, before, "a rewording releases nothing");
-    // WHY: both verdicts can share a created_at tick, so the rewording's verdict is asserted by content.
+    // Both verdicts can share a `created_at` tick, so their order is not the
+    // answers' order: the rewording's verdict is asserted by content.
     let messages = thread_messages(&env).await;
     assert_eq!(
         messages
@@ -638,6 +676,9 @@ async fn a_rewording_awaiting_the_operator_leaves_the_gate_released() {
     );
 }
 
+/// A decline forecloses the filing and wakes the thread that PROPOSED the
+/// tenet, whoever filed the work held on it: here a coordinator filed it, and
+/// the coordinator hears nothing.
 #[tokio::test]
 async fn no_forecloses_and_wakes_the_proposer_not_the_filer() {
     let env = env("tenet-gate-no.db").await;
@@ -702,6 +743,9 @@ async fn withdrawing_the_tenet_forecloses_its_filing() {
     assert_eq!(thread_messages(&env).await.len(), 1);
 }
 
+/// A filing launches the recipe id its file declares: a path or file-name
+/// spelling is refused at both doors, naming the id, before anything is
+/// written; a case variant launches the canonical id.
 #[tokio::test]
 async fn a_filing_names_its_recipe_by_id() {
     let env = env("tenet-gate-spellings.db").await;

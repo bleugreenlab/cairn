@@ -16,6 +16,8 @@ fn output(success: bool, stdout: &str, stderr: &str) -> GitOutput {
     }
 }
 
+/// Real git, except that the first `failures` invocations of `verb` fail the
+/// way they do while an editor holds `index.lock`.
 struct LockedOnce {
     verb: &'static str,
     failures: Cell<usize>,
@@ -44,6 +46,9 @@ impl CheckoutGit for LockedOnce {
     }
 }
 
+/// A real checkout on `main` that a jj export just moved from `before` to
+/// `tip`, the way jj leaves it: HEAD detached at `before`, its tree clean, and
+/// the branch reflog recording the move as an export.
 struct ExportedCheckout {
     _temp: tempfile::TempDir,
     repo: PathBuf,
@@ -67,6 +72,7 @@ impl ExportedCheckout {
         checkout.write("landed.txt", "before\n");
         checkout.commit("before");
         let before = checkout.git(&["rev-parse", "HEAD"]);
+        // The landing is built off to the side and exported onto main.
         checkout.git(&["checkout", "-q", "--detach"]);
         checkout.write("landed.txt", "after\n");
         checkout.write("added.txt", "new\n");
@@ -88,6 +94,8 @@ impl ExportedCheckout {
         }
     }
 
+    /// The state an interrupted symbolic-ref-first repair left on 12-10: HEAD
+    /// attached at the tip, index and files still at the pre-move commit.
     fn poisoned() -> Self {
         let checkout = Self::new();
         checkout.git(&["symbolic-ref", "HEAD", "refs/heads/main"]);
@@ -176,6 +184,7 @@ fn a_tree_update_lost_to_index_lock_leaves_a_clean_detached_checkout() {
         "behind, never showing phantom changes"
     );
 
+    // The next reconcile pass, with the lock released, finishes the repair.
     assert_eq!(
         checkout.repair(&RealGitClient, NO_PATIENCE),
         Ok(RepairOutcome::Repaired)
@@ -208,6 +217,7 @@ fn a_failure_that_is_not_lock_contention_is_not_retried() {
         .withf(|_, args| *args == ["symbolic-ref", "--quiet", "HEAD"])
         .returning(|_, _| Ok(output(false, "", "")));
     git.expect_status().returning(|_| Ok(String::new()));
+    // The branch adds nothing, so no untracked file can stand in the way.
     git.expect_run()
         .withf(|_, args| args.first().map(String::as_str) == Some("diff"))
         .returning(|_, _| Ok(output(true, "", "")));
@@ -277,6 +287,8 @@ fn a_stale_index_with_user_edits_is_named_and_left_alone() {
 #[test]
 fn an_untracked_file_where_the_reset_would_write_is_an_edit() {
     let checkout = ExportedCheckout::poisoned();
+    // `added.txt` is in the tip but not the stale index; a file there now is
+    // the user's, and a reset would overwrite it.
     checkout.write("added.txt", "the user's own file\n");
     assert!(matches!(
         classify_checkout_changes(&RealGitClient, &checkout.repo, "main", Default::default()),
@@ -291,6 +303,8 @@ fn staged_changes_matching_no_export_origin_are_edits() {
         checkout.repair(&RealGitClient, NO_PATIENCE),
         Ok(RepairOutcome::Repaired)
     );
+    // The user's own staged revert of the landing is indistinguishable by
+    // content, but the reflog says no export moved main from this new commit.
     checkout.write("landed.txt", "the user's\n");
     checkout.git(&["add", "landed.txt"]);
     assert_eq!(

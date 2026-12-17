@@ -1,6 +1,12 @@
+//! Moved from cairn-core `backends/codex/runtime.rs` (`tests`).
+
 use cairn_core::internal::backends::codex::runtime::testing::*;
 use serde_json::json;
 
+/// A Codex turn refused by the provider holds only its prompt and the cause.
+/// The cause is stamped with the failing turn, so the digest, the turn read,
+/// the Markdown raw stream and a transcript grep all show it; before, only
+/// `chat/raw?format=json` did, and the turn read as having nothing to say.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_refused_turns_cause_reads_in_the_digest_the_turn_and_markdown_raw() {
     use cairn_core::internal::callback::types::McpCallbackRequest;

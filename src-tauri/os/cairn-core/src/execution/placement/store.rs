@@ -1,7 +1,7 @@
 //! Private-store obligations. Call membership hooks in the same transaction as
 //! run_queue; execution insertion may have committed in a different database.
 use super::projection::Owner;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
 pub(super) const CLAIM_SQL: &str = "UPDATE queue_placement_jobs SET state='leased', lease_owner=?2,\n                 lease_generation=lease_generation+1,lease_expires_at=?3,\n                 started_at=COALESCE(started_at,?4),\n                 last_rescore_started_at=CASE WHEN kind='rescore' AND started_at IS NULL THEN ?4 ELSE last_rescore_started_at END,\n                 updated_at=?4\n                 WHERE id=?1 AND ((state='pending' AND next_attempt_at<=?4) OR\n                    (state='leased' AND lease_expires_at<=?4))";

@@ -2,8 +2,8 @@
 use crate::agent_process::stream::{TokenCounts, TranscriptEvent};
 use crate::effects::outbox::{self, OutboxEntry};
 use crate::orchestrator::Orchestrator;
+use crate::storage::LocalDb;
 use crate::transcripts::file_activity;
-use cairn_core_base::storage::LocalDb;
 pub use cairn_session::transcripts::stream_store::*;
 use std::sync::Arc;
 
@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// actually lands, matching the resolver's append-only delta expectations.
 pub fn insert_event_emit(
     db: Arc<LocalDb>,
-    emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
+    emitter: &Arc<dyn crate::services::EventEmitter>,
     event: EventInsert,
 ) -> Result<bool, String> {
     let run_id = event.run_id.clone();
@@ -49,7 +49,7 @@ pub fn insert_event_emit(
 pub fn finalize_stream_emit(
     db: Arc<LocalDb>,
     private_db: Arc<LocalDb>,
-    emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
+    emitter: &Arc<dyn crate::services::EventEmitter>,
     stream_id: &str,
     expected_version: i32,
     final_event: Option<TranscriptEvent>,
@@ -196,11 +196,11 @@ mod tests {
     use cairn_session::transcripts::stream_store::testing::{insert_run, test_db};
     #[tokio::test]
     async fn insert_event_emit_emits_one_scoped_change() {
-        use cairn_core_base::services::testing::CapturingEmitter;
+        use crate::services::testing::CapturingEmitter;
         let (_temp, db) = test_db().await;
         insert_run(&db, "run-1").await;
         let capturing = Arc::new(CapturingEmitter::new());
-        let emitter: Arc<dyn cairn_core_base::services::EventEmitter> = capturing.clone();
+        let emitter: Arc<dyn crate::services::EventEmitter> = capturing.clone();
 
         let event = EventInsert {
             selected_model: None,
@@ -243,11 +243,11 @@ mod tests {
 
     #[tokio::test]
     async fn finalize_stream_emit_emits_scoped_change() {
-        use cairn_core_base::services::testing::CapturingEmitter;
+        use crate::services::testing::CapturingEmitter;
         let (_temp, db) = test_db().await;
         insert_run(&db, "run-1").await;
         let capturing = Arc::new(CapturingEmitter::new());
-        let emitter: Arc<dyn cairn_core_base::services::EventEmitter> = capturing.clone();
+        let emitter: Arc<dyn crate::services::EventEmitter> = capturing.clone();
 
         let opened = open_stream(db.clone(), "run-1", Some("session-1"), None, "claude").unwrap();
         let appended = append_chunks(

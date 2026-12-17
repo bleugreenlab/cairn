@@ -1,5 +1,34 @@
+//! Preset resolution of the backend a session runs on. The shipped provider
+//! catalog itself lives in `cairn_models_types::catalog`.
+
 use cairn_models_types::catalog::resolved_backend_for_model;
 
+/// The backend a session will actually run on, given the agent's resolved
+/// selection and the model persisted on the job.
+///
+/// A model and the provider that serves it are ONE fact. Every site that needs
+/// the provider asks here — the spawn in `start_agent_session`, the rotation
+/// comparison in `continue_job_impl`, call admission, the session row a new job
+/// is created with — so none of them can answer differently from the process
+/// that actually starts.
+///
+/// `jobs.model` is a concrete model: written from the atomic selection the job
+/// launched with, rewritten only by an explicit model edit, and handed verbatim
+/// to the CLI at spawn. So when a model is present it decides the provider, with
+/// one exception — a selection naming that SAME model speaks for it, because an
+/// atomic `{ backend, model }` pair is the only thing able to name a provider a
+/// model name cannot carry (an Ollama tag, a custom backend; see
+/// [`CLAUDE_FAMILY_BACKEND`]).
+///
+/// The exception is deliberately narrow. An agent config whose selection was
+/// made for a DIFFERENT model than the job persisted must not name the
+/// provider, or it splits the pair: that is CAIRN-3798, where live Claude
+/// `fable` threads were rotated onto Codex, which then rejected the model
+/// outright. An agent's selection may choose a model for a job that has none;
+/// it may not reinterpret one the job already has.
+///
+/// With no job model the agent's own selection answers. `None` collapses to
+/// Claude in `backend_for_name`.
 pub fn effective_backend_name(
     selection: Option<&crate::models::ModelSelection>,
     model: Option<&str>,
@@ -7,8 +36,6 @@ pub fn effective_backend_name(
     let Some(model) = model else {
         return selection.map(|selection| selection.backend.clone());
     };
-    // WHY: a selection naming the job's own model speaks for its provider,
-    // because Ollama and custom model names carry none.
     match selection.filter(|selection| selection.model.as_str() == model) {
         Some(selection) => Some(selection.backend.clone()),
         None => Some(resolved_backend_for_model(model).to_string()),
@@ -23,6 +50,11 @@ mod effective_selection_tests {
         crate::models::ModelSelection::new(backend, Model::new(model))
     }
 
+    /// The CAIRN-3798 regression, stated as the resolution that produces it: a
+    /// thread persisted on `fable` whose agent default has since resolved to a
+    /// Codex model. The selection describes a different model, so it does not
+    /// get to name the provider for this one — `fable` runs on Claude, which is
+    /// what both the rotation check and the spawn must see.
     #[test]
     fn an_agent_default_never_reinterprets_the_job_model() {
         assert_eq!(
@@ -32,6 +64,8 @@ mod effective_selection_tests {
         );
     }
 
+    /// The deliberate switch, which is the same question answered the other way:
+    /// the job's model IS the Codex one, so Codex is what serves it.
     #[test]
     fn an_explicit_codex_model_resolves_to_codex() {
         assert_eq!(
@@ -41,6 +75,8 @@ mod effective_selection_tests {
         );
     }
 
+    /// A selection naming the job's own model is the atomic pair, and it is the
+    /// only authority that can spell a provider the model name cannot carry.
     #[test]
     fn a_matching_selection_speaks_for_its_model() {
         assert_eq!(
@@ -50,6 +86,8 @@ mod effective_selection_tests {
         );
     }
 
+    /// With no model persisted there is nothing to reinterpret, so the agent's
+    /// own selection answers.
     #[test]
     fn without_a_job_model_the_agent_selection_answers() {
         assert_eq!(

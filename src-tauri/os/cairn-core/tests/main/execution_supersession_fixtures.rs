@@ -7,7 +7,7 @@ use crate::common;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::canonical::{self, Fence, SupersessionActor};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
 use std::sync::Arc;
 

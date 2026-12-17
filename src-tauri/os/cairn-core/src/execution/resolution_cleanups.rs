@@ -52,8 +52,8 @@
 //! ends, a check request settles), so the delay is capped at a minute: that is
 //! the most a deferral adds before resolved resources are released.
 
+use crate::storage::{DbResult, LocalDb, RowExt};
 use crate::transitions::Resolution;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 
@@ -521,22 +521,11 @@ pub(crate) async fn note_acquisition_conn(conn: &TrackedConnection, job_id: &str
     Ok(())
 }
 
-/// Register captured output and record any cleanup obligation in the same transaction.
-pub async fn register_output_capture(
-    conn: &TrackedConnection,
-    capture: &cairn_core_base::execution_outputs::BatchCapture,
-) -> DbResult<()> {
-    if capture.register_in(conn).await? {
-        note_acquisition_conn(conn, capture.job_id()).await?;
-    }
-    Ok(())
-}
-
 /// [`note_acquisition`] for a site that holds the orchestrator's databases but
 /// not the job's own: the job's database is routed to first. A failure is
 /// logged and never fails the acquisition it follows.
-pub async fn note_job_acquisition(dbs: &cairn_core_base::db::DbState, job_id: &str) {
-    let result = match cairn_core_base::routing::owning_db_for_job(dbs, job_id).await {
+pub async fn note_job_acquisition(dbs: &crate::db::DbState, job_id: &str) {
+    let result = match crate::execution::routing::owning_db_for_job(dbs, job_id).await {
         Ok(db) => note_acquisition(&db, job_id).await,
         Err(error) => Err(error.to_string()),
     };

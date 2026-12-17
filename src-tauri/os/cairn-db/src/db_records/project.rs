@@ -1,3 +1,5 @@
+//! Project models for database records
+
 #[derive(Debug)]
 pub struct DbProject {
     pub id: String,
@@ -18,10 +20,16 @@ pub struct DbProject {
     pub config: Option<String>,
     pub hidden: i32,
     pub is_workspace: i32,
+    /// The stored `projects.config_source` text, decoded by the core source
+    /// context, which refuses a value it does not know.
     pub config_source: String,
+    /// `owner/repo` the checkout was forked from, when it is a tracked fork.
     pub upstream_full_name: Option<String>,
     pub upstream_default_branch: Option<String>,
+    /// Whether Cairn follows the recorded upstream. Meaningless without one.
     pub upstream_tracking: bool,
+    /// Whether Cairn merges upstream into the default branch on its own: the
+    /// operator's separate consent, meaningless while tracking is off.
     pub upstream_auto_sync: bool,
 }
 

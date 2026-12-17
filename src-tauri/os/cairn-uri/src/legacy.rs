@@ -1,3 +1,5 @@
+//! Read-only address translations outside the resource grammar.
+
 use crate::query::encode_search_query;
 
 const OLD_ADDRESS: &str = "cairn://websearch";

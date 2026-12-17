@@ -1,3 +1,13 @@
+//! The writes the facet's read side accepts.
+//!
+//! Stopping a model session is the node stop reached by another address: the
+//! session resolves to its live run, and that run goes through the same
+//! `stop_session` a node's `action:"stop"` does, so the turn is interrupted,
+//! the session parks warm and resumable, and child runs stop with it.
+//!
+//! Pausing or resuming the embedding backfill goes through the one control
+//! Settings uses (`Orchestrator::set_embedding_backfill_paused`).
+
 use super::super::{build_failure, payload_str};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -57,6 +67,7 @@ pub(super) async fn dispatch(
     )))
 }
 
+/// `action:"pause"` or `"resume"` on `cairn://models/embeddings`.
 async fn backfill(
     orch: &Orchestrator,
     index: usize,

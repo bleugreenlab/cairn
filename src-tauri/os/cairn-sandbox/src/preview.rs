@@ -1,21 +1,81 @@
+//! The confinement every branch-preview process runs under (see
+//! `docs/previews.md`).
+//!
+//! A preview runs branch code on the operator's own machine: the branch's
+//! Vite and its plugins, its `bun install` lifecycle scripts, its `cargo build`
+//! build scripts and proc macros, and a `cairn-orch` built from the branch.
+//! None of it may act as the operator. So the executor spawns each of those
+//! processes under one policy, built here, that:
+//!
+//! - writes only the preview's own directories (its home, temp, database
+//!   clone, checkout and Cargo target);
+//! - reads everything but the operator's home, every Cairn home and the
+//!   executor's build root, except the toolchain subtrees a build needs
+//!   (`~/.cargo/registry`, never `~/.cargo`) and the preview's own
+//!   directories. The home is withheld whole rather than by listing the
+//!   credential files in it, so a credential nobody has named yet is withheld
+//!   too;
+//! - binds, accepts and dials loopback on its own ports and nothing else, and
+//!   looks up no Mach service, which is what keeps the keychain, DNS and every
+//!   other host daemon out of reach. A process that serves nothing (the
+//!   dependency install, the runner build) names no port and reaches no
+//!   socket at all;
+//! - refuses a few paths that toolchains probe and carry on without (Cargo's
+//!   package-cache locks, Xcode's user Toolchains directory) without tagging
+//!   the refusal ([`preview_quiet_probes`]). A tagged denial is evidence that
+//!   the policy, and so Cairn, broke the process; a probe the toolchain
+//!   tolerates is not, and left tagged it would be the first denial found;
+//! - is closed by the operator credential floor, like every other fence.
+//!
+//! The profile is the one the executor applies at spawn, never one a preview
+//! applies to itself: macOS refuses a second Seatbelt profile inside a
+//! sandboxed process, and nothing a preview runs is trusted to apply it.
+//!
+//! Linux cannot withhold a subtree inside a readable tree (Landlock only
+//! allow-lists), so a preview policy refuses to spawn there rather than run
+//! with its reads open.
+
 use std::path::{Path, PathBuf};
 
 use crate::operator_credential::OperatorCredentialFloor;
 use crate::{NetworkScope, PolicyReach, ReadScope, SandboxPolicy, ViolationTag};
 
+/// What one preview process may touch, before the machine's own roots are
+/// added. The executor builds it from the preview's spawn request.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PreviewScope {
+    /// The preview's own directories, the only places it writes. The first is
+    /// the process's working root.
     pub own: Vec<PathBuf>,
+    /// Directories the preview reads and never writes, inside a withheld root:
+    /// the shared main-built runner binary and the checkout's dependency tree
+    /// when they live under the build root.
     pub readable: Vec<PathBuf>,
+    /// Roots withheld beyond the operator's home and every Cairn home, which
+    /// [`SandboxPolicy::for_preview`] always withholds: the executor's build
+    /// root, which holds every other cell's checkout and scratch.
     pub withheld: Vec<PathBuf>,
+    /// Toolchain subtrees inside a withheld root that builds read
+    /// ([`preview_toolchain_reads`]).
     pub toolchain: Vec<PathBuf>,
+    /// The loopback ports this process serves on and dials. Empty for a
+    /// process that serves nothing, which then binds and dials no port.
     pub ports: Vec<u16>,
+    /// Probes the policy refuses without a tagged violation
+    /// ([`preview_quiet_probes`]). One that does not apply to this scope is
+    /// left out of the policy, never a reason to refuse the spawn.
     pub quiet: Vec<QuietProbe>,
 }
 
+/// An access a toolchain makes and carries on without when it is refused. The
+/// preview policy refuses it exactly as before but tags no violation for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum QuietProbe {
+    /// Any write to the path or beneath it, and any read of it where the
+    /// policy withholds it. Reads the policy allows stay allowed.
     Subtree(PathBuf),
+    /// Setting an extended attribute on the path itself, and nothing else:
+    /// any other write to it, or reads of what it holds, are untouched.
     Xattr(PathBuf),
 }
 
@@ -28,6 +88,11 @@ impl QuietProbe {
 }
 
 impl SandboxPolicy {
+    /// The policy a branch-preview process runs under; see the module docs.
+    ///
+    /// Refuses a scope whose own or readable directories would reach the
+    /// operator's home itself, a Cairn home, or a withheld root whole: the
+    /// preview's directories are carved out of those roots, never the roots.
     pub fn for_preview(scope: &PreviewScope) -> Result<Self, String> {
         Self::for_preview_on(scope, &OperatorCredentialFloor::for_this_machine())
     }
@@ -107,6 +172,8 @@ impl SandboxPolicy {
             control_sockets: Vec::new(),
             violation_tag: ViolationTag::fresh(),
             reach: PolicyReach {
+                // The build root's directories can be listed on the way down
+                // to the preview's own; the homes' cannot.
                 reads: ReadScope::Withholding {
                     withheld,
                     carved,
@@ -127,6 +194,14 @@ impl SandboxPolicy {
     }
 }
 
+/// Whether a quiet probe silences something this policy refuses and nothing it
+/// opens. A relative probe does not apply, nor one the preview's own
+/// directories reach (it writes there, so nothing is refused). A subtree probe
+/// must also stay clear of every readable and toolchain directory, so its quiet
+/// rules never cover a path the policy opens. Writes are refused everywhere
+/// outside the preview's own directories, so a probe whose path resolves
+/// outside every withheld root (a symlinked Cargo home) still applies; only
+/// its reads, which are allowed there, are left alone (see `sbpl_profile`).
 fn quiet_probe_applies(probe: &QuietProbe, scope: &PreviewScope) -> bool {
     let path = probe.path();
     if !path.is_absolute() {
@@ -146,12 +221,20 @@ fn quiet_probe_applies(probe: &QuietProbe, scope: &PreviewScope) -> bool {
     }
 }
 
+/// Whether `path` lies strictly beneath `root`, compared canonically the way
+/// [`crate::paths_overlap`] compares.
 fn beneath(path: &Path, root: &Path) -> bool {
     let path = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     path != root && path.starts_with(&root)
 }
 
+/// The toolchain subtrees inside the operator's home that a preview's builds
+/// read: Cargo's binaries, registry and git checkouts and its config (never
+/// its home, which holds `credentials.toml`), rustup's toolchains, and the
+/// directory of any toolchain program on `PATH` whose real location is under
+/// the home. Read from this process's environment, so the executor answers
+/// for its own machine.
 pub fn preview_toolchain_reads() -> Vec<PathBuf> {
     let Some(home) = cairn_common::paths::os_home_dir() else {
         return Vec::new();
@@ -164,6 +247,11 @@ pub fn preview_toolchain_reads() -> Vec<PathBuf> {
     )
 }
 
+/// The accesses a preview's toolchains make and carry on without, which the
+/// policy refuses without tagging a violation. Measured from an offline `cargo
+/// build` with a `cc` build script under the policy; each entry names the tool
+/// that tolerates it. Read from this process's environment, so the executor
+/// answers for its own machine; the policy leaves out any that do not apply.
 pub fn preview_quiet_probes() -> Vec<QuietProbe> {
     let Some(home) = cairn_common::paths::os_home_dir() else {
         return Vec::new();
@@ -174,15 +262,23 @@ pub fn preview_quiet_probes() -> Vec<QuietProbe> {
 fn quiet_probes_in(home: &Path, cargo_home: Option<PathBuf>) -> Vec<QuietProbe> {
     let cargo_home = cargo_home.unwrap_or_else(|| home.join(".cargo"));
     [
+        // Cargo's package-cache locks: it opens them read-write to lock, and
+        // an offline build that cannot goes on without the lock.
         QuietProbe::Subtree(cargo_home.join(".package-cache")),
         QuietProbe::Subtree(cargo_home.join(".package-cache-mutate")),
+        // Cargo's last-use tracking database; unopened, Cargo skips tracking.
         QuietProbe::Subtree(cargo_home.join(".global-cache")),
+        // Cargo marks its registry excluded from backups with an extended
+        // attribute on every build and ignores the failure.
         QuietProbe::Xattr(cargo_home.join("registry")),
+        // xcodebuild and xcrun list the user's Swift toolchains and fall back
+        // to Xcode's own when they cannot.
         QuietProbe::Subtree(home.join("Library/Developer/Toolchains")),
     ]
     .into()
 }
 
+/// The programs a preview's processes run by name.
 const PREVIEW_PROGRAMS: [&str; 5] = ["bun", "node", "cargo", "rustc", "rustup"];
 
 fn toolchain_reads_in(
@@ -209,6 +305,9 @@ fn toolchain_reads_in(
         };
         for path in [found.clone(), found.canonicalize().unwrap_or(found)] {
             let Some(dir) = path.parent() else { continue };
+            // A program kept directly in the home, or in a Cairn home's own
+            // `bin`, is reached through its resolved location instead: opening
+            // its directory would open the home.
             if dir == home
                 || !dir.starts_with(home)
                 || dir
@@ -331,6 +430,8 @@ mod tests {
         assert!(SandboxPolicy::for_preview_on(&only_ephemeral, &floor).is_err());
     }
 
+    /// The dependency install and the runner build serve nothing: they get a
+    /// policy, and it opens no loopback port.
     #[test]
     fn a_preview_that_serves_nothing_reaches_no_port() {
         let mut portless = scope();
@@ -398,6 +499,8 @@ mod tests {
             };
             assert!(quiet.is_empty(), "{probe:?} was kept");
         }
+        // A probe outside every withheld root still applies: its writes are
+        // refused there too.
         let mut outside = scope();
         outside.quiet = vec![QuietProbe::Subtree("/opt/cargo/.package-cache".into())];
         let policy = SandboxPolicy::for_preview_on(&outside, &floor).unwrap();
@@ -407,6 +510,8 @@ mod tests {
         assert_eq!(quiet, &outside.quiet);
     }
 
+    /// A Cargo registry symlinked outside the home is still carved for reads,
+    /// and its quiet attribute probe still applies: the preview spawns.
     #[test]
     fn a_registry_symlinked_outside_the_home_keeps_the_preview_spawnable() {
         let root = tempfile::tempdir().unwrap();

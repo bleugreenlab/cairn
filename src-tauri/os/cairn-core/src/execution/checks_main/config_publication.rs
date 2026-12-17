@@ -1,7 +1,7 @@
 //! Recover the Git-publication / database-intent gap from retained store history.
+use crate::config::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::project_config_store::{ProjectConfigStore, WorkspaceSnapshot};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 fn projection(snapshot: &WorkspaceSnapshot) -> Result<serde_yaml::Value, String> {
     let Some(bytes) = snapshot.file("config.yaml")? else {
@@ -44,7 +44,7 @@ pub fn published(orch: &Orchestrator, project: &str, before: &str, after: &str) 
     let before = before.to_string();
     cairn_common::task::spawn(async move {
         let result = async {
-            let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project)
+            let db = crate::execution::routing::owning_db_for_project(&orch.db, &project)
                 .await.map_err(|e| e.to_string())?;
             // The successful publication provides the baseline even when this
             // is the first edit since the scheduling migration.
@@ -175,14 +175,12 @@ pub(super) async fn settle(
     let Some(target) = pending_target(db, project).await? else {
         return Ok(false);
     };
-    let project = cairn_core_base::projects::crud::get_db(db, project)
+    let project = crate::projects::crud::get_db(db, project)
         .await
         .map_err(|error| error.to_string())?
         .ok_or("pending project absent")?;
-    let repository = cairn_core_base::jj::project_store_dir(
-        &orch.config_dir,
-        std::path::Path::new(&project.repo_path),
-    );
+    let repository =
+        crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&project.repo_path));
     let revision = cairn_config::project_source::ConfigRevision::WorkspaceCommit {
         project_id: project.id.clone(),
         sha: target.sha.clone(),
@@ -344,9 +342,9 @@ pub(super) async fn config_only_reuse(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::project_config_store::StoreEffect;
     use cairn_common::identity::PrincipalRef;
     use cairn_config::project_source::ConfigRevision;
-    use cairn_core_base::project_config_store::StoreEffect;
 
     #[allow(clippy::too_many_arguments)]
     async fn config_only_reuse(
@@ -431,16 +429,9 @@ mod tests {
             .output()
             .unwrap();
         let code = String::from_utf8(output.stdout).unwrap().trim().to_string();
-        let jj = cairn_core_base::jj::environment(
-            &fixture.orch.jj_binary_path,
-            &fixture.orch.config_dir,
-        );
-        let repository = cairn_core_base::jj::coordinate_repository(
-            &jj,
-            &fixture.orch.config_dir,
-            &fixture.repo,
-        )
-        .unwrap();
+        let jj = crate::jj::environment(&fixture.orch.jj_binary_path, &fixture.orch.config_dir);
+        let repository =
+            crate::jj::coordinate_repository(&jj, &fixture.orch.config_dir, &fixture.repo).unwrap();
         let orch = &fixture.orch;
         let db = &orch.db.local;
         let principal = PrincipalRef::Machine {
@@ -673,16 +664,9 @@ mod tests {
         };
         git(&["commit", "--allow-empty", "-q", "-m", "main"]);
         let code = git(&["rev-parse", "HEAD"]);
-        let jj = cairn_core_base::jj::environment(
-            &fixture.orch.jj_binary_path,
-            &fixture.orch.config_dir,
-        );
-        let repository = cairn_core_base::jj::coordinate_repository(
-            &jj,
-            &fixture.orch.config_dir,
-            &fixture.repo,
-        )
-        .unwrap();
+        let jj = crate::jj::environment(&fixture.orch.jj_binary_path, &fixture.orch.config_dir);
+        let repository =
+            crate::jj::coordinate_repository(&jj, &fixture.orch.config_dir, &fixture.repo).unwrap();
         let orch = &fixture.orch;
         let db = &orch.db.local;
         let principal = PrincipalRef::Machine {
@@ -817,12 +801,8 @@ mod tests {
         };
         git(&["commit", "--allow-empty", "-q", "-m", "main"]);
         let code = git(&["rev-parse", "HEAD"]);
-        let jj = cairn_core_base::jj::environment(
-            &fixture.orch.jj_binary_path,
-            &fixture.orch.config_dir,
-        );
-        cairn_core_base::jj::coordinate_repository(&jj, &fixture.orch.config_dir, &fixture.repo)
-            .unwrap();
+        let jj = crate::jj::environment(&fixture.orch.jj_binary_path, &fixture.orch.config_dir);
+        crate::jj::coordinate_repository(&jj, &fixture.orch.config_dir, &fixture.repo).unwrap();
         let orch = &fixture.orch;
         let db = &orch.db.local;
         let principal = PrincipalRef::Machine {
@@ -955,16 +935,9 @@ mod tests {
         let prior_code = git(&["rev-parse", "HEAD"]);
         git(&["commit", "--allow-empty", "-q", "-m", "current main"]);
         let code = git(&["rev-parse", "HEAD"]);
-        let jj = cairn_core_base::jj::environment(
-            &fixture.orch.jj_binary_path,
-            &fixture.orch.config_dir,
-        );
-        let canonical_repository = cairn_core_base::jj::coordinate_repository(
-            &jj,
-            &fixture.orch.config_dir,
-            &fixture.repo,
-        )
-        .unwrap();
+        let jj = crate::jj::environment(&fixture.orch.jj_binary_path, &fixture.orch.config_dir);
+        let canonical_repository =
+            crate::jj::coordinate_repository(&jj, &fixture.orch.config_dir, &fixture.repo).unwrap();
         assert_ne!(canonical_repository, fixture.repo);
         assert!(super::super::main_chain(&fixture.orch, &fixture.repo, &code).is_err());
         assert!(

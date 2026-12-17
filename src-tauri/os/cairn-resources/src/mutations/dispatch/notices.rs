@@ -1,3 +1,6 @@
+//! Standing instructions are attributed to the authenticated thread or operator,
+//! never to an author supplied in the payload.
+
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -13,13 +16,15 @@ async fn author(
     if request.is_desktop_operator() {
         return Ok((project.unwrap_or_default().to_string(), "operator".into()));
     }
+    // Drain ownership already resolves delegation and issue ancestry, refuses
+    // cycles, and excludes unverified, page and service callers.
     let actor = cairn_core::internal::fleet::management::thread_drain_actor(orch, request).await?;
     for db in orch.db.all_dbs().await {
         let found = db.query_opt(
             "SELECT p.key,t.name FROM threads t JOIN projects p ON p.id=t.project_id WHERE t.id=?1",
             (actor.thread_id.clone(),),
             |row| {
-                use cairn_core_base::storage::RowExt;
+                use cairn_core::internal::storage::RowExt;
                 Ok((row.text(0)?, row.text(1)?))
             },
         ).await.map_err(|error| error.to_string())?;

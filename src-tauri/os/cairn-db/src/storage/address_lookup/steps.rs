@@ -296,6 +296,13 @@ pub static TENET_BY_SLUG: KeyStep = KeyStep::point(
     "SELECT id, number FROM tenets WHERE project_id = ?1 AND slug = ?2",
 );
 
+pub static CAMP_BY_SLUG: KeyStep = KeyStep::point(
+    "camp by slug",
+    "camps",
+    &["project_id", "slug"],
+    "SELECT id FROM camps WHERE project_id = ?1 AND slug = ?2",
+);
+
 pub static METRIC_BY_NAME: KeyStep = KeyStep::point(
     "metric by name",
     "metrics",

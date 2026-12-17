@@ -1,3 +1,6 @@
+//! The data key and the AEAD under it. The one home of XChaCha20-Poly1305 in
+//! the workspace.
+
 use base64::{engine::general_purpose::STANDARD, Engine};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -11,17 +14,22 @@ use crate::escrow::{EscrowKind, IssuedBy};
 pub(crate) const DEK_LEN: usize = 32;
 const NONCE_LEN: usize = 24;
 
-// WHY: no Debug, Display or serde on the data key.
+/// The data-encryption key: 32 random bytes, the only secret the platform
+/// holds for the store.
+///
+/// No `Debug`, no `Display`, no `serde`. It zeroizes on drop, clones included.
 #[derive(Clone)]
 pub struct Dek(Zeroizing<[u8; DEK_LEN]>);
 
 impl Dek {
+    /// A fresh key from the operating system's random source.
     pub fn generate() -> Self {
         let mut bytes = Zeroizing::new([0u8; DEK_LEN]);
         rand::rngs::OsRng.fill_bytes(bytes.as_mut());
         Self(bytes)
     }
 
+    /// The key as custody stores it: base64 text.
     pub(crate) fn to_text(&self) -> Zeroizing<String> {
         Zeroizing::new(STANDARD.encode(self.0.as_ref()))
     }
@@ -45,6 +53,8 @@ impl Dek {
     }
 }
 
+/// The keys derived from one data key, the key itself (escrow wraps it), and
+/// the non-secret id that names it.
 pub(crate) struct Keys {
     dek: Dek,
     value: Zeroizing<[u8; 32]>,
@@ -87,6 +97,7 @@ impl Keys {
         open(&self.value, aad, sealed)
     }
 
+    /// A tag over `aad` alone: the AEAD of an empty message.
     pub fn manifest_tag(&self, aad: &[u8]) -> String {
         seal(&self.manifest, aad, b"")
     }
@@ -95,6 +106,7 @@ impl Keys {
         open(&self.manifest, aad, tag).is_some_and(|plaintext| plaintext.is_empty())
     }
 
+    /// Who set up an escrow record, sealed so a copied file names nobody.
     pub fn seal_issuer(&self, kind: EscrowKind, issued_by: &IssuedBy) -> String {
         let plaintext = serde_json::to_vec(issued_by).expect("an issuer always serializes");
         seal(&self.escrow_meta, &self.issuer_aad(kind), &plaintext)
@@ -114,6 +126,7 @@ fn cipher(key: &[u8; 32]) -> XChaCha20Poly1305 {
     XChaCha20Poly1305::new_from_slice(key).expect("a 32-byte key is valid")
 }
 
+/// Base64 of nonce, ciphertext and tag.
 pub(crate) fn seal(key: &[u8; 32], aad: &[u8], plaintext: &[u8]) -> String {
     let mut nonce = [0u8; NONCE_LEN];
     rand::rngs::OsRng.fill_bytes(&mut nonce);

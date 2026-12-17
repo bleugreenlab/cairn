@@ -47,7 +47,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{mpsc, oneshot};
 
 use super::{presigned, refusal, Admitted, Asking, Pin, Refused, SlotS3Binding, SlotUseError};
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// The per-request log target: purpose, operation and request class, never a
 /// URL, key, header or credential. Logs are not permanent; the journal is.

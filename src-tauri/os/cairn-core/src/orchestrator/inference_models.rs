@@ -21,7 +21,7 @@ use cairn_models::types::catalog::Modality;
 use futures_util::StreamExt;
 
 use super::inference::{write_inventory, Authoring, Removals};
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 pub const HUGGING_FACE: &str = "https://huggingface.co";
 
@@ -976,7 +976,7 @@ pub(crate) mod tests {
 
     #[tokio::test]
     async fn registering_a_derivative_registers_its_base_and_says_so() {
-        let db = cairn_core_base::storage::migrated_test_db("inference-models-derivative").await;
+        let db = crate::storage::migrated_test_db("inference-models-derivative").await;
         let hub = FakeHub::fixtures();
         let registered = register_detailed(&db, &hub, "nvidia/Qwen3.6-35B-A3B-NVFP4", None)
             .await

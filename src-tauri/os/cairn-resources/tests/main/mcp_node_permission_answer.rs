@@ -6,12 +6,15 @@ use std::sync::Arc;
 use crate::common::orchestrator;
 use cairn_core::internal::authorization::fence::{raise_fence, Crossing, FenceDecision};
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{ExecutionSnapshot, Fence};
-use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
 
+/// A fence-crossing `tool_input` an agent may answer. `descriptor` is the
+/// session-grant key; `request` is the originating verb, embedded for resume, a
+/// `read` so that re-dispatching it here is harmless.
 fn crossing_tool_input() -> String {
     json!({
         "kind": "shell_path_crossing",
@@ -29,6 +32,8 @@ fn crossing_tool_input() -> String {
     .to_string()
 }
 
+/// Ask requires an existing exact session grant; it does not itself authorize
+/// a parent to allow its child's crossing.
 fn permission_snapshot(project_id: &str, issue_id: Option<&str>) -> String {
     let snapshot: ExecutionSnapshot = serde_json::from_value(json!({
         "recipe": {
@@ -61,11 +66,17 @@ fn permission_snapshot(project_id: &str, issue_id: Option<&str>) -> String {
     snapshot.to_json().unwrap()
 }
 
+/// Insert a node fixture with one pending fence permission request. The request
+/// has no `turn_id`, so resolving it does not create a successor turn or resume
+/// a (nonexistent) process — keeping the test to the resolution semantics.
 async fn insert_permission_fixture(db: &LocalDb) {
     let project_id = common::create_project(db, "tpa").await;
     insert_builder_node(db, &project_id, Filing::default()).await;
 }
 
+/// How `issue-1` was filed: its parent edge and creating job, written in the
+/// issue's own INSERT as a real filing writes them. The parent rows must
+/// therefore exist first.
 #[derive(Clone, Copy, Default)]
 struct Filing {
     parent_issue: Option<&'static str>,
@@ -77,6 +88,8 @@ fn sql_text(value: Option<&str>) -> String {
     value.map_or_else(|| "NULL".to_string(), |value| format!("'{value}'"))
 }
 
+/// `issue-1` as filed by `filing`, with its running `builder` node and one
+/// pending crossing at `perm-1`.
 async fn insert_builder_node(db: &LocalDb, project_id: &str, filing: Filing) {
     let project_id = project_id.to_string();
     let snapshot = permission_snapshot(&project_id, Some("issue-1"));
@@ -133,6 +146,10 @@ async fn insert_builder_node(db: &LocalDb, project_id: &str, filing: Filing) {
     .unwrap();
 }
 
+/// The node fixture plus a sub-agent task `write-scripts` beneath `builder`,
+/// whose own run holds a pending crossing at `perm-1` — the same segment the
+/// node's request carries, so an answer that resolved the wrong owner would
+/// show up as the node's request changing instead.
 async fn insert_task_permission_fixture(db: &LocalDb) {
     insert_permission_fixture(db).await;
     let tool_input = crossing_tool_input();
@@ -172,6 +189,9 @@ async fn insert_task_permission_fixture(db: &LocalDb) {
     .unwrap();
 }
 
+/// A thread `design` that has actually run (session job with no issue, the
+/// reserved `thread` segment, no parent) with a task `probe` beneath its
+/// session, whose run holds a pending crossing at `perm-1`.
 async fn insert_thread_task_permission_fixture(db: &LocalDb) {
     let project_id = common::create_project(db, "tpt").await;
     let snapshot = permission_snapshot(&project_id, None);
@@ -322,6 +342,10 @@ async fn node_permission_patch_self_deny_is_refused() {
     );
 }
 
+/// A sub-agent task's job has a parent, so it is not addressable as a node: its
+/// permission must resolve through the parent node AND the task. Answering by
+/// the task segment alone failed with `node tpa/1/1/write-scripts not found`,
+/// leaving the task's batch blocked on a prompt nobody could answer.
 #[tokio::test]
 async fn task_permission_patch_allow_resolves_the_tasks_request() {
     let (temp, db) = common::migrated_db().await;
@@ -338,6 +362,7 @@ async fn task_permission_patch_allow_resolves_the_tasks_request() {
         "{card}"
     );
 
+    // The answering builder's own session holds the crossing it delegates.
     orch.containment_grants
         .grant_crossing("session-1", "/etc/hosts");
 
@@ -363,6 +388,9 @@ async fn task_permission_patch_allow_resolves_the_tasks_request() {
     );
 }
 
+/// A thread-hosted task's permission URI normalizes onto the reserved
+/// `(0, 0, thread)` coordinate; it resolves through the thread's session to the
+/// task beneath it, exactly as an issue-hosted task resolves through its node.
 #[tokio::test]
 async fn thread_task_permission_patch_resolves_the_tasks_request() {
     for (decision, expected) in [("allow", "allowed"), ("deny", "denied")] {
@@ -460,6 +488,7 @@ async fn raise_fence_honors_policy_and_session_grant() {
         callback_id: None,
     };
 
+    // Allow / Deny short-circuit without touching the DB.
     assert!(matches!(
         raise_fence(
             &orch,
@@ -483,6 +512,8 @@ async fn raise_fence_honors_policy_and_session_grant() {
         FenceDecision::Deny(_)
     ));
 
+    // A grant the run's own session holds for the descriptor short-circuits
+    // Ask to Allow with no permission_requests row inserted (no suspend).
     orch.containment_grants.grant_crossing(
         "session-1",
         &Crossing::read_denied(Path::new("/outside")).descriptor,
@@ -505,6 +536,14 @@ async fn raise_fence_honors_policy_and_session_grant() {
     );
 }
 
+// ============================================================================
+// Authority prompts are not agent-answerable
+// ============================================================================
+
+/// An authority `tool_input`, as `raise_authority` stores it: a normalized
+/// scope, the concrete mutation, and the resultant configuration identity. It
+/// carries no `descriptor`, which is what keeps it from ever parsing as a fence
+/// crossing.
 fn authority_tool_input() -> String {
     json!({
         "kind": "authority_request",
@@ -582,11 +621,15 @@ async fn grant_count(db: &LocalDb) -> i64 {
     .unwrap()
 }
 
+/// Even a legitimate ancestor cannot mint authority grants at any lifetime.
+/// The refusal must leave the prompt pending for the operator.
 #[tokio::test]
 async fn an_agent_cannot_approve_an_authority_prompt_at_any_lifetime() {
     for lifetime in ["once", "turn", "session", "standing"] {
         let (temp, db) = common::migrated_db().await;
         let db = Arc::new(db);
+        // Filed by the thread, so the thread is a legitimate ancestor and the
+        // refusal is about authority issuance, not lineage.
         insert_filed_permission_fixture(&db, None, THREAD_FILED).await;
         make_request_an_authority_prompt(&db).await;
         let orch = orchestrator(&temp, db.clone());
@@ -612,6 +655,8 @@ async fn an_agent_cannot_approve_an_authority_prompt_at_any_lifetime() {
     }
 }
 
+/// Self-denial is not authority to resolve a request: it remains pending for
+/// an authenticated ancestor or the operator.
 #[tokio::test]
 async fn an_agent_cannot_resolve_its_own_authority_prompt_by_denying() {
     let (temp, db) = common::migrated_db().await;
@@ -710,6 +755,8 @@ async fn assert_resolution_actor(db: &LocalDb, request_id: &str, node: &str, run
     assert_eq!(winner.as_deref(), Some(actor.as_str()));
 }
 
+/// A separate thread session in the same project does not inherit any authority
+/// over the builder or its tasks.
 async fn insert_unrelated_thread(db: &LocalDb) {
     let project_id = db
         .query_opt_text("SELECT project_id FROM issues WHERE id = 'issue-1'", ())
@@ -719,6 +766,9 @@ async fn insert_unrelated_thread(db: &LocalDb) {
     insert_unrelated_thread_in(db, &project_id).await;
 }
 
+/// Thread `other` (home `cairn://p/tpa/other`) with its session job in its own
+/// issue-less host execution, so it can exist before `issue-1` and be named as
+/// `issue-1`'s filing parent. Its agent holds an `ask` fence.
 async fn insert_unrelated_thread_in(db: &LocalDb, project_id: &str) {
     let project_id = project_id.to_string();
     let snapshot = permission_snapshot(&project_id, None);
@@ -763,6 +813,9 @@ async fn insert_unrelated_thread_in(db: &LocalDb, project_id: &str) {
     .unwrap();
 }
 
+/// Issue `tpa/2` (`parent-issue`), routed under thread `other`, with a running
+/// builder `parent-job` / `run-parent` (home `cairn://p/tpa/2/1/builder`).
+/// `thread_filed` records, at INSERT, that the thread filed it.
 async fn insert_parent_issue(db: &LocalDb, project_id: &str, thread_filed: bool) {
     let project_id = project_id.to_string();
     let snapshot = permission_snapshot(&project_id, Some("parent-issue"));
@@ -809,6 +862,8 @@ async fn insert_parent_issue(db: &LocalDb, project_id: &str, thread_filed: bool)
     .unwrap();
 }
 
+/// Project `tpa` with thread `other` and, optionally, `parent-issue`, then
+/// `issue-1` filed as `filing` says.
 async fn insert_filed_permission_fixture(
     db: &LocalDb,
     with_parent_issue: Option<bool>,
@@ -822,12 +877,15 @@ async fn insert_filed_permission_fixture(
     insert_builder_node(db, &project_id, filing).await;
 }
 
+/// `issue-1` genuinely filed by thread `other`.
 const THREAD_FILED: Filing = Filing {
     parent_issue: None,
     parent_thread: Some("other-thread"),
     creator_job: Some("other-job"),
 };
 
+/// Exercise the resource boundary at the point where a batch has already
+/// suspended and released its inline waiter.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn parent_thread_permission_patch_continues_a_parked_batch_with_its_denial() {
     const PARENT: &str = "cairn://p/tpa/other";
@@ -927,6 +985,7 @@ async fn unrelated_thread_cannot_answer_even_with_forged_parent_payload_then_par
     insert_unrelated_thread(&db).await;
     let orch = orchestrator(&temp, db.clone());
     let target = "cairn://p/tpa/1/1/builder/task/write-scripts/permissions/perm-1";
+    // Even an already-held crossing grant cannot make an unrelated agent an ancestor.
     orch.containment_grants
         .grant_crossing("other-session", "/etc/hosts");
     for decision in ["deny", "allow"] {
@@ -1012,6 +1071,7 @@ async fn ancestor_cannot_allow_a_crossing_outside_its_effective_grants() {
     let db = Arc::new(db);
     insert_task_permission_fixture(&db).await;
     let orch = orchestrator(&temp, db.clone());
+    // A different descriptor is not authority for /etc/hosts.
     orch.containment_grants
         .grant_crossing("session-1", "/etc/resolv.conf");
     handle_write(
@@ -1033,6 +1093,9 @@ async fn ancestor_cannot_allow_a_crossing_outside_its_effective_grants() {
     }
 }
 
+/// Issue→issue and issue→thread edges confer answering authority as they
+/// stand, whether or not the parent filed the child: the grandparent thread
+/// answers across both edges with or without a recorded filer on either.
 #[tokio::test]
 async fn grandparent_thread_answers_through_the_parent_edges_as_they_stand() {
     for (child_filed, parent_filed) in [(false, false), (true, true)] {
@@ -1064,6 +1127,8 @@ async fn grandparent_thread_answers_through_the_parent_edges_as_they_stand() {
     }
 }
 
+/// `issue-1` filed by `parent-issue`'s builder, which thread `other` filed.
+/// Thread `adopter` exists but has never filed anything.
 async fn insert_issue_parent_lineage(db: &LocalDb) {
     insert_filed_permission_fixture(
         db,
@@ -1101,6 +1166,9 @@ async fn refusal_journal_count(db: &LocalDb, request_id: &str) -> i64 {
     ).await.unwrap()
 }
 
+/// Reparenting through the real issue write moves answering authority with the
+/// edge: the former parent and grandparent are refused, and the new parent
+/// thread answers though it never filed the child.
 #[tokio::test]
 async fn reparenting_moves_answer_authority_to_the_new_parent() {
     for orphan_first in [false, true] {
@@ -1108,10 +1176,14 @@ async fn reparenting_moves_answer_authority_to_the_new_parent() {
         let db = Arc::new(db);
         insert_issue_parent_lineage(&db).await;
         let orch = orchestrator(&temp, db.clone());
+        // Both former ancestors already hold the crossing grant. Their refusal
+        // must therefore be about the active lineage, not missing effect grants.
         for session in ["parent-session", "other-session"] {
             orch.containment_grants
                 .grant_crossing(session, "/etc/hosts");
         }
+        // Positive controls: before the edge changes, the parent and
+        // grandparent answer, so the refusals below are the move's doing.
         for (run_id, home, segment, row) in [
             (
                 "run-parent",
@@ -1194,6 +1266,7 @@ async fn reparenting_moves_answer_authority_to_the_new_parent() {
                 }
             }
         }
+        // The adopting thread is the parent now, so it answers.
         handle_write(
             &orch,
             &change_request_as(
@@ -1206,6 +1279,13 @@ async fn reparenting_moves_answer_authority_to_the_new_parent() {
     }
 }
 
+// ============================================================================
+// Answering authority follows the parent edges as they stand
+// ============================================================================
+
+/// Every allow/deny from `run_id` is refused on lineage, journaled once each,
+/// and leaves the request pending with no resolution claim. `refusals` is the
+/// running journal count for `request_id`.
 async fn assert_lineage_refuses_both(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -1264,6 +1344,9 @@ async fn assert_answers(
     assert_resolution_actor(db, request_id, adopter.home, adopter.run).await;
 }
 
+/// An agent that can write a parent edge: an issue node (`tpa/2`) or a thread
+/// (`tpa/other`), each holding the `/etc/hosts` crossing grant under an `ask`
+/// fence so its refused allows prove lineage rather than missing effect grants.
 #[derive(Clone, Copy)]
 struct Adopter {
     label: &'static str,
@@ -1295,6 +1378,9 @@ const THREAD_ADOPTER: Adopter = Adopter {
     thread_parent: Some("other-thread"),
 };
 
+/// The builder fixture (`tpa/1`, its pending `perm-1`), the unrelated thread,
+/// and an unrelated issue `tpa/2` with its own running builder. Issues filed
+/// through the real write path number from 10 so they never collide.
 async fn seed_adopters(db: &LocalDb) {
     insert_permission_fixture(db).await;
     insert_unrelated_thread(db).await;
@@ -1313,6 +1399,8 @@ async fn seed_adopters(db: &LocalDb) {
     ").await;
 }
 
+/// Both adopters' sessions hold the crossing, so an adopter's refusal is about
+/// its lineage, never a missing effect grant.
 fn grant_hosts(orch: &cairn_core::internal::orchestrator::Orchestrator) {
     for session in ["adopter-session", "other-session"] {
         orch.containment_grants
@@ -1339,6 +1427,7 @@ async fn patch_parent(
     .await
 }
 
+/// The stored `(parent_issue_id, parent_thread_id, parent_job_id)` of an issue.
 async fn parent_columns(
     db: &LocalDb,
     issue_id: &str,
@@ -1367,6 +1456,9 @@ fn current_edge(adopter: Adopter) -> (Option<String>, Option<String>) {
     )
 }
 
+/// File a child through the real `issues` append as `run_id`, then give it a
+/// running builder holding three pending crossings `perm-a`..`perm-c`.
+/// Returns the child's `(id, number)`.
 async fn file_child_with_pending_prompts(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -1420,6 +1512,8 @@ async fn file_child_with_pending_prompts(
     (id, number)
 }
 
+/// An agent that adopts an issue is its parent, and answers its prompts like
+/// one that filed it (an allow still only within a grant it holds).
 #[tokio::test]
 async fn adopting_an_issue_confers_answer_authority() {
     for adopter in [ISSUE_ADOPTER, THREAD_ADOPTER] {
@@ -1450,8 +1544,13 @@ async fn adopting_an_issue_confers_answer_authority() {
     }
 }
 
+/// On the real write path: a child A files is A's to answer, and naming the
+/// current parent again changes nothing. Orphaned, its prompts go to the
+/// operator alone; re-adopted, A answers again.
 #[tokio::test]
 async fn an_orphaned_child_answers_to_the_operator_until_readopted() {
+    // The issue filer names its own issue; the thread filer relies on the
+    // ordinary inferred parent a thread's filing gets.
     for (adopter, explicit_parent) in [
         (ISSUE_ADOPTER, Some(ISSUE_ADOPTER.parent_uri)),
         (THREAD_ADOPTER, None),
@@ -1483,6 +1582,7 @@ async fn an_orphaned_child_answers_to_the_operator_until_readopted() {
             "{case}: filing must store the edge and the authenticated creating job",
         );
 
+        // Positive control: the filer answers its genuine child.
         assert_answers(
             &orch,
             &db,
@@ -1494,6 +1594,7 @@ async fn an_orphaned_child_answers_to_the_operator_until_readopted() {
         )
         .await;
 
+        // Naming the current parent again is not a change.
         let result = patch_parent(&orch, adopter.run, number, json!(adopter.parent_uri)).await;
         assert_eq!(
             parent_columns(&db, &child).await,
@@ -1511,6 +1612,7 @@ async fn an_orphaned_child_answers_to_the_operator_until_readopted() {
         )
         .await;
 
+        // Orphan: the edge is gone; creator provenance deliberately survives.
         let result = patch_parent(&orch, adopter.run, number, serde_json::Value::Null).await;
         assert_eq!(
             parent_columns(&db, &child).await,
@@ -1529,6 +1631,7 @@ async fn an_orphaned_child_answers_to_the_operator_until_readopted() {
         )
         .await;
 
+        // Re-adoption restores the edge, and with it the authority.
         let result = patch_parent(&orch, adopter.run, number, json!(adopter.parent_uri)).await;
         assert_eq!(
             parent_columns(&db, &child).await,
@@ -1548,6 +1651,9 @@ async fn an_orphaned_child_answers_to_the_operator_until_readopted() {
     }
 }
 
+/// An ancestor may delegate only a fence crossing. A tool prompt, whichever
+/// form it arrives in, is the operator's: every agent holds exactly the three
+/// Cairn verbs, so any tool a prompt names is outside the ancestor's grants.
 async fn check_ancestor_cannot_allow_a_tool_prompt(mcp_prompt: bool) {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);

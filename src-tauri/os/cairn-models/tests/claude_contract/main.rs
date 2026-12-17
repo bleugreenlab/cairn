@@ -1,3 +1,19 @@
+//! The `claude-contract` suite: Cairn's own Claude client code against the
+//! REAL pinned Claude Code binary, with a hermetic fake Messages API.
+//!
+//! Built only with `--features claude-contract`, and run by
+//! `bun run claude:contract`, which stages the pinned binary and names its
+//! root in `CAIRN_CLAUDE_CONTRACT_ROOT`. Without that variable every test
+//! FAILS rather than skipping, so the lane can never read green without
+//! evidence.
+//!
+//! One `#[test]` per surface, so the lane's per-test result has one row per
+//! case. Every `negative_*` test runs a case against the real binary behind
+//! `break_relay.ts`, rewritten to break exactly that case's surface (or, for
+//! the updater, with the update switches stripped from the launch), and
+//! requires the case to fail naming itself: a gate that cannot go red fails
+//! its own lane. See docs/backends.md, "Managed CLIs".
+
 #![cfg(unix)]
 
 mod cases;
@@ -16,6 +32,7 @@ fn pass(result: CaseResult) {
     }
 }
 
+/// `case` must fail, and say it was `case` that failed.
 fn red(case: &str, result: CaseResult) {
     match result {
         Ok(()) => panic!(
@@ -96,6 +113,10 @@ negative! {
     negative_egress: no_egress under Egress;
 }
 
+/// Not a relay surface: the launch runs without `DISABLE_AUTOUPDATER` and
+/// `DISABLE_UPDATES`. Measured on 2.1.311 (macOS and Linux): `claude update`
+/// then tries `downloads.claude.ai` for its `latest` channel, where under the
+/// hardening it answers "Updates are disabled" and connects nowhere.
 #[test]
 fn negative_updater_enabled() {
     red(
@@ -128,6 +149,8 @@ fn account_email_never_reaches_the_model() {
     pass(cases::account_email_never_reaches_the_model(&env(), true));
 }
 
+/// Not a relay surface: the home keeps the email Cairn's launch preparation
+/// would remove, which the pinned CLI sends.
 #[test]
 fn negative_account_email_kept() {
     red(

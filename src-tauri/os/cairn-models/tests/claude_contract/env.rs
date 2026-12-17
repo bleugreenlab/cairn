@@ -1,3 +1,28 @@
+//! One case's world: the real pinned Claude Code installed through
+//! `ManagedTool`, launched by Cairn's own `LocalSessionHost` and
+//! `ClaudeCli::open` (and so `ClaudeCli::spawn_config`, Cairn's argument
+//! vector and environment, `CLAUDE_HARDENING_ENV` included), read through the
+//! wire crate's parser, against the fake Messages API.
+//!
+//! The only departures from production, all set in the launch's own
+//! `SessionSpec::env` (which `spawn_config` overlays after Cairn's session
+//! environment, so the hardening env is Cairn's own, never a copy):
+//!
+//! - `ANTHROPIC_BASE_URL`, at the fake Messages API;
+//! - `HTTPS_PROXY`/`HTTP_PROXY`/`ALL_PROXY` (and their lowercase forms) at
+//!   the egress trap, with `NO_PROXY` exempting loopback;
+//! - `CLAUDE_CODE_MAX_RETRIES`, for the error cases only;
+//! - dummy credentials, handed through Cairn's real descriptor path
+//!   (`ClaudeSessionCredential::for_launch`, `api_key_launch`).
+//!
+//! Around the launch is the sandbox a test process needs and a host already
+//! is: the CLI inherits nothing from the test's own environment but a system
+//! `PATH`, a fake `HOME` populated as an operator's (`~/.claude` hooks,
+//! `CLAUDE.md`, skills and `~/.claude.json` MCP servers), and a `TMPDIR` of
+//! the case's own. The working directory is under the test's `TMPDIR`, below
+//! an ancestor planted with a project `.claude/skills/planted`, `CLAUDE.md`
+//! and `.mcp.json`. Each case has a fresh `CLAUDE_CONFIG_DIR`.
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, Write};
@@ -22,6 +47,8 @@ use cairn_models::session::mcp::{
     McpServer, McpServers, McpTransport, CAIRN_SERVER_NAME, CAIRN_TOOLS,
 };
 
+/// The variable the contract's HTTP MCP server reads its bearer from. A
+/// fixture name: Cairn attaches its own agents over stdio, never this way.
 const FIXTURE_MCP_TOKEN_ENV: &str = "FIXTURE_MCP_TOKEN";
 use cairn_models::wire::claude_stream::{parse_event, ClaudeEvent, Init};
 use cairn_models::wire::MessageContent;
@@ -33,25 +60,39 @@ use serde_json::{json, Value};
 
 use crate::fake_messages::{FakeMessages, McpStub};
 
+/// Where `bun run claude:contract` staged the pinned binary.
 pub const ROOT_ENV: &str = "CAIRN_CLAUDE_CONTRACT_ROOT";
 
+/// Record mode: with a directory here, the tool-surface cases write the raw
+/// `system`/`init` event they saw to `<dir>/claude_init_<case>-<version>.json`
+/// (the fixtures under `tests/fixtures/`).
 pub const RECORD_ENV: &str = "CAIRN_CLAUDE_CONTRACT_RECORD";
 
+/// How long one turn may take.
 pub const TURN: Duration = Duration::from_secs(90);
 
+/// The bearer Cairn's HTTP MCP attachment carries.
 pub const MCP_BEARER: &str = "mcp-contract-bearer";
+/// The dummy OAuth token a launch carries unless a case names another.
 pub const OAUTH_TOKEN: &str = "sk-ant-oat01-contract-dummy";
+/// A dummy key in the shape of a real Anthropic API key.
 pub const API_KEY: &str = "sk-ant-api03-DUMMY-contract-key-000000000000000000000000-0000AA";
 
+/// Canaries only the planted project ancestor holds.
 pub const ANCESTOR_CANARY: &str = "CANARY-ancestor-claude-md-41c9";
 pub const ANCESTOR_SKILL_CANARY: &str = "CANARY-ancestor-skill-8d2e";
+/// Canaries only the fake operator's `~/.claude` holds.
 pub const OPERATOR_CANARY: &str = "CANARY-operator-claude-md-7f3a";
 pub const OPERATOR_SKILL_CANARY: &str = "CANARY-operator-skill-2b61";
 
+/// A failed contract case, named so a gate negative can prove which case it
+/// turned red.
 #[derive(Debug)]
 pub struct CaseFailure {
     pub case: &'static str,
     pub detail: String,
+    /// The case never reached its assertions: installing or starting the CLI
+    /// failed. A gate negative must not count this as its surface going red.
     pub setup: bool,
 }
 
@@ -67,6 +108,7 @@ impl fmt::Display for CaseFailure {
 
 pub type CaseResult = Result<(), CaseFailure>;
 
+/// The assertions of one named case.
 #[derive(Clone, Copy)]
 pub struct Check(pub &'static str);
 
@@ -79,6 +121,7 @@ impl Check {
         }
     }
 
+    /// A step that only prepares the case; its failure is a setup failure.
     pub fn setup<T, E: fmt::Display>(
         self,
         result: Result<T, E>,
@@ -111,6 +154,8 @@ impl Check {
     }
 }
 
+/// One way `break_relay.ts` rewrites the real binary's stdio, to prove the
+/// case covering that surface can go red.
 #[derive(Debug, Clone, Copy)]
 pub enum Surface {
     ClaudeVersionRenamed,
@@ -148,6 +193,7 @@ impl Surface {
     }
 }
 
+/// `bun`, which runs the break relay.
 fn bun() -> String {
     std::env::var_os("PATH")
         .and_then(|path| {
@@ -173,6 +219,8 @@ pub fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// The environment a launch inherits: a system `PATH`, the fake operator
+/// home, and the case's own temp dir. Nothing else of the test's own.
 #[derive(Clone)]
 struct Sandbox {
     home: PathBuf,
@@ -201,6 +249,8 @@ impl Sandbox {
     }
 }
 
+/// Every line Cairn wrote to a CLI's stdin, and the argument vector of every
+/// spawn.
 #[derive(Clone, Default)]
 pub struct Tap {
     sent: Arc<Mutex<Vec<String>>>,
@@ -216,6 +266,7 @@ impl Tap {
         self.spawned.lock().unwrap().clone()
     }
 
+    /// The `request_id` of the last control request of `subtype` Cairn sent.
     pub fn last_control_request(&self, subtype: &str) -> Option<String> {
         self.sent().iter().rev().find_map(|line| {
             let message: Value = serde_json::from_str(line).ok()?;
@@ -287,9 +338,13 @@ impl Write for TapWriter {
     }
 }
 
+/// The sandbox's spawner: what Cairn's host hands its process spawner, sealed
+/// and tapped.
 struct SandboxSpawner {
     sandbox: Sandbox,
     tap: Tap,
+    /// Names removed from every launch: only the `UpdaterEnabled` negative
+    /// sets any.
     strip: Vec<&'static str>,
 }
 
@@ -320,6 +375,8 @@ impl ProcessSpawner for SandboxSpawner {
     }
 }
 
+/// Cairn's [`LocalSessionHost`], with, for a gate negative, the CLI wrapped
+/// in the break relay.
 pub struct ContractHost {
     inner: LocalSessionHost,
     broken: Option<(Surface, PathBuf)>,
@@ -365,19 +422,25 @@ impl SessionHost for ContractHost {
     }
 }
 
+/// The credential a launch carries, by Cairn's own descriptor path.
 #[derive(Clone, Copy)]
 pub enum Credential {
     OAuth(&'static str),
     ApiKey(&'static str),
 }
 
+/// The MCP servers a launch attaches.
 #[derive(Clone)]
 pub enum Mcp {
+    /// A server named `cairn` offering Cairn's three verbs, over streamable
+    /// HTTP with a bearer read from the environment.
     Cairn,
+    /// None: a tool-free launch.
     Without,
     Servers(McpServers),
 }
 
+/// What one launch opens with, beyond what every contract launch shares.
 pub struct Launch {
     pub start: SessionStart,
     pub credential: Credential,
@@ -387,10 +450,13 @@ pub struct Launch {
     pub model: Option<String>,
     pub retries: Option<u32>,
     pub hook_settings: Option<String>,
+    /// A `CLAUDE_CONFIG_DIR` other than the case's own.
     pub config: Option<PathBuf>,
 }
 
 impl Launch {
+    /// A new interactive agent session with Cairn's MCP attached, on a
+    /// managed account's dummy OAuth token.
     pub fn new() -> Self {
         Self {
             start: SessionStart::New {
@@ -440,6 +506,7 @@ impl Launch {
         self
     }
 
+    /// A print-mode one-shot: tool-free, its prompt fed by `ClaudeCli::open`.
     pub fn one_shot(mut self, prompt: &str) -> Self {
         self.mode = ClaudeMode::OneShot {
             prompt: prompt.to_string(),
@@ -474,6 +541,8 @@ impl Launch {
     }
 }
 
+/// One stdout line: the raw JSON (or text) and, when Cairn's parser read it,
+/// the typed event.
 #[derive(Clone, Debug)]
 pub struct Frame {
     pub raw: Value,
@@ -494,12 +563,16 @@ impl Frame {
     }
 }
 
+/// A launched session, read as Cairn reads one: every stdout line through
+/// `claude_stream::parse_event`.
 pub struct Session {
     pub control: Box<dyn SessionControl>,
     process: ProcessHandle,
     rx: Receiver<Frame>,
     pub frames: Vec<Frame>,
     stderr: Arc<Mutex<Vec<String>>>,
+    /// The id Cairn launched the session under (`--session-id`, or the
+    /// resumed one).
     pub session_id: String,
     opened: bool,
     tap: Tap,
@@ -552,6 +625,8 @@ impl Session {
         }
     }
 
+    /// Send a user turn the way Cairn does: the first through `open_turn`,
+    /// later ones through `send`.
     pub fn turn(&mut self, text: &str) -> Result<(), String> {
         if self.opened {
             self.send_as(text, InputAuthor::Operator)
@@ -560,11 +635,13 @@ impl Session {
         }
     }
 
+    /// Open the session's first turn through `open_turn`, as `author`.
     pub fn open_as(&mut self, text: &str, author: InputAuthor) -> Result<(), String> {
         self.opened = true;
         self.control.open_turn(&MessageContent::text(text), author)
     }
 
+    /// Send a message to the opened session through `send`, as `author`.
     pub fn send_as(&mut self, text: &str, author: InputAuthor) -> Result<(), String> {
         self.control.send(&SessionInput {
             content: &MessageContent::text(text),
@@ -574,6 +651,7 @@ impl Session {
         })
     }
 
+    /// Read until `stop` holds for a frame, at most `timeout`.
     pub fn until(
         &mut self,
         timeout: Duration,
@@ -590,10 +668,12 @@ impl Session {
         }
     }
 
+    /// Read everything that arrives within `period`.
     pub fn drain(&mut self, period: Duration) {
         self.until(period, |_| false);
     }
 
+    /// The turn's `result`, or a failure carrying what the CLI did say.
     pub fn result(&mut self, c: Check) -> Result<Frame, CaseFailure> {
         match self.until(TURN, |frame| frame.kind() == "result") {
             Some(frame) => Ok(frame),
@@ -604,11 +684,13 @@ impl Session {
         }
     }
 
+    /// Send a turn and read it to its `result`.
     pub fn run_turn(&mut self, c: Check, text: &str) -> Result<Frame, CaseFailure> {
         c.ok(self.turn(text), "sending a turn through ClaudeControl")?;
         self.result(c)
     }
 
+    /// [`Self::run_turn`], requiring the turn to succeed.
     pub fn ok_turn(&mut self, c: Check, text: &str) -> Result<Frame, CaseFailure> {
         let result = self.run_turn(c, text)?;
         let failed = matches!(
@@ -625,6 +707,7 @@ impl Session {
         Ok(result)
     }
 
+    /// The session's `init`, read so far.
     pub fn init(&self) -> Option<(Frame, Init)> {
         self.frames
             .iter()
@@ -647,6 +730,7 @@ impl Session {
             .map(|child| child.id())
     }
 
+    /// Whether the process is still running.
     pub fn alive(&self) -> bool {
         self.process
             .lock()
@@ -655,6 +739,7 @@ impl Session {
             .is_some_and(|child| matches!(child.try_wait(), Ok(None)))
     }
 
+    /// Wait up to `timeout` for the process to exit, answering its status.
     pub fn wait_exit(&self, timeout: Duration) -> Option<std::process::ExitStatus> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -670,6 +755,8 @@ impl Session {
         }
     }
 
+    /// Close stdin, as Cairn does when a session ends, and wait for the CLI
+    /// to exit, so its transcript is complete for a resume.
     pub fn close(mut self) {
         self.control = Box::new(Closed);
         if self.wait_exit(Duration::from_secs(20)).is_none() {
@@ -683,6 +770,7 @@ impl Session {
         &self.tap
     }
 
+    /// What a failure shows: the last frames, and stderr.
     pub fn report(&self) -> String {
         let frames: Vec<String> = self
             .frames
@@ -709,6 +797,7 @@ impl Drop for Session {
     }
 }
 
+/// The control a closed session is left holding.
 struct Closed;
 
 impl SessionControl for Closed {
@@ -748,9 +837,13 @@ pub struct ContractEnv {
     staged: PathBuf,
     dir: tempfile::TempDir,
     managed: Arc<ManagedTool>,
+    /// The fake operator's `HOME`.
     pub home: PathBuf,
+    /// This case's `CLAUDE_CONFIG_DIR`.
     pub config: PathBuf,
+    /// Every launch's working directory.
     pub work: PathBuf,
+    /// Where the operator's and the project's hooks leave their marks.
     pub markers: PathBuf,
     tmp: PathBuf,
     broken: Option<Surface>,
@@ -759,6 +852,9 @@ pub struct ContractEnv {
 }
 
 impl ContractEnv {
+    /// A fresh world for one case. Fails, never skips, when the suite was not
+    /// run through `bun run claude:contract`: a skip would read as a green
+    /// gate with no evidence behind it.
     pub fn new() -> Result<Self, String> {
         let root = std::env::var_os(ROOT_ENV).ok_or_else(|| {
             format!("{ROOT_ENV} is unset: run `bun run claude:contract`, which stages the pinned Claude Code binary")
@@ -775,6 +871,8 @@ impl ContractEnv {
                 staged.display()
             ));
         }
+        // One install for the whole run, made by whichever test gets there
+        // first; the tests nextest runs in parallel share it.
         let shared = Path::new(&root).join("managed");
         let managed = Arc::new(install_root(&shared));
         with_install_lock(Path::new(&root), || {
@@ -787,7 +885,11 @@ impl ContractEnv {
                 .map_err(|error| error.to_string())
         })?;
 
-        // WHY: an executor's TMPDIR can sit under the real home; the planted ancestor is nearer, so the hardening must keep both unread.
+        // In the test's own TMPDIR, the one temp root a fence grants. An
+        // executor's TMPDIR can sit under the real home, whose `.claude` is
+        // then one more project ancestor above the working directory; the
+        // planted ancestor is nearer, so the hardening that keeps it unread
+        // keeps the real one unread too, and the cases fail if it does not.
         let dir = tempfile::Builder::new()
             .prefix("claude-contract-")
             .tempdir()
@@ -824,11 +926,14 @@ impl ContractEnv {
         })
     }
 
+    /// Run the CLI through `break_relay.ts`, broken for `surface`.
     pub fn broken(mut self, surface: Surface) -> Self {
         self.broken = Some(surface);
         self
     }
 
+    /// Launch without `DISABLE_AUTOUPDATER` and `DISABLE_UPDATES`: the
+    /// `UpdaterEnabled` gate negative.
     pub fn updater_enabled(mut self) -> Self {
         self.strip = vec!["DISABLE_AUTOUPDATER", "DISABLE_UPDATES"];
         self
@@ -842,6 +947,8 @@ impl ContractEnv {
         &self.tap
     }
 
+    /// A managed Claude with nothing installed yet and the staged binary in
+    /// its downloads, as a host has after a manual download.
     pub fn fresh_managed(&self) -> Result<ManagedTool, String> {
         let root = self.dir.path().join("fresh");
         stage(&root, &self.staged)?;
@@ -888,6 +995,8 @@ impl ContractEnv {
         }
     }
 
+    /// The launch's departures from production: where the model is, and the
+    /// trap every other request goes through.
     fn departures(&self, retries: Option<u32>) -> BTreeMap<String, String> {
         let proxy = self.fake.proxy_url();
         let mut env = BTreeMap::from([
@@ -911,6 +1020,7 @@ impl ContractEnv {
         env
     }
 
+    /// Open a session through Cairn's `ClaudeCli::open`.
     pub fn launch(&self, launch: Launch) -> Result<Session, String> {
         let config = launch.config.clone().unwrap_or_else(|| self.config.clone());
         let mut secrets = match launch.credential {
@@ -984,6 +1094,9 @@ impl ContractEnv {
         Ok(Session::start(launched, self.tap.clone()))
     }
 
+    /// Run the installed CLI with `args` the way Cairn runs any Claude
+    /// command outside a session: under `CLAUDE_HARDENING_ENV`, through the
+    /// host's spawner, with this case's departures.
     pub fn run_cli(&self, cli: &Path, args: &[&str], timeout: Duration) -> Result<CliRun, String> {
         let mut config = SpawnConfig::new(&cli.to_string_lossy()).cwd(&self.work.to_string_lossy());
         for arg in args {
@@ -1031,6 +1144,7 @@ impl ContractEnv {
         })
     }
 
+    /// Write `init` as a fixture when [`RECORD_ENV`] names a directory.
     pub fn record_init(&self, case: &str, raw: &Value) {
         let Ok(dir) = std::env::var(RECORD_ENV) else {
             return;
@@ -1038,6 +1152,7 @@ impl ContractEnv {
         let version = raw["claude_code_version"].as_str().unwrap_or("unknown");
         let _ = std::fs::create_dir_all(&dir);
         let path = Path::new(&dir).join(format!("claude_init_{case}-{version}.json"));
+        // Paths and ids are this run's; the fixture keeps only what tests read.
         let kept = json!({
             "type": raw["type"],
             "subtype": raw["subtype"],
@@ -1053,12 +1168,14 @@ impl ContractEnv {
     }
 }
 
+/// What one non-session CLI run printed.
 pub struct CliRun {
     pub status: Option<std::process::ExitStatus>,
     pub stdout: String,
     pub stderr: String,
 }
 
+/// A managed account's OAuth credential carrying `token`.
 fn oauth(token: &str) -> Result<ClaudeOAuth, String> {
     ClaudeOAuth::from_cli_credentials(
         &json!({"claudeAiOauth": {"accessToken": token, "expiresAt": 4_102_444_800_000i64}})
@@ -1066,6 +1183,9 @@ fn oauth(token: &str) -> Result<ClaudeOAuth, String> {
     )
 }
 
+/// The operator's `~/.claude` under `home`: hooks and a `statusLine` that
+/// touch markers, a `CLAUDE.md` and a skill holding canaries, and a
+/// `~/.claude.json` declaring a user MCP server.
 fn plant_operator_home(home: &Path, markers: &Path) -> std::io::Result<()> {
     let touch = |name: &str| format!("touch {}", markers.join(name).display());
     let hook = |name: &str| json!([{"hooks": [{"type": "command", "command": touch(name)}]}]);
@@ -1102,6 +1222,9 @@ fn plant_operator_home(home: &Path, markers: &Path) -> std::io::Result<()> {
     )
 }
 
+/// A project above the working directory: a skill, a `CLAUDE.md`, project
+/// settings with a hook, and a `.mcp.json` server, each of which only a
+/// project-scope load would pick up.
 fn plant_project(ancestor: &Path, markers: &Path) -> std::io::Result<()> {
     let touch = |name: &str| format!("touch {}", markers.join(name).display());
     let dot_claude = ancestor.join(".claude");
@@ -1128,6 +1251,7 @@ fn plant_project(ancestor: &Path, markers: &Path) -> std::io::Result<()> {
     )
 }
 
+/// A managed Claude rooted at `root` that can never download.
 fn install_root(root: &Path) -> ManagedTool {
     ManagedTool::new(
         &CLAUDE,
@@ -1138,7 +1262,10 @@ fn install_root(root: &Path) -> ManagedTool {
     )
 }
 
-// WHY: ManagedTool::ensure renames the download into place, so the staged binary is linked or copied, never moved.
+/// Put `staged` in the downloads of the managed Claude at `root`, where
+/// `ensure()` installs it from without a download. The install moves the
+/// download into place, so the staged file is linked (or copied), never
+/// moved itself.
 fn stage(root: &Path, staged: &Path) -> Result<(), String> {
     let downloads = root.join("tools").join("claude").join("downloads");
     std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
@@ -1151,7 +1278,8 @@ fn stage(root: &Path, staged: &Path) -> Result<(), String> {
     std::fs::rename(&partial, &download).map_err(|error| error.to_string())
 }
 
-// WHY: nextest runs each test in its own process, so an in-process lock cannot serialize the install.
+/// Run `install` holding a lock file in `dir`, so the test processes nextest
+/// runs in parallel install the shared binary once.
 fn with_install_lock(
     dir: &Path,
     install: impl FnOnce() -> Result<(), String>,
@@ -1179,6 +1307,10 @@ fn with_install_lock(
     installed
 }
 
+/// A live process's launch environment, the block `KERN_PROCARGS2` and
+/// `/proc/<pid>/environ` show any process of the same user. Only names and
+/// containment checks leave it, never a value: on a real machine the values
+/// would be real credentials.
 pub struct LaunchEnvironment(Vec<Vec<u8>>);
 
 impl LaunchEnvironment {
@@ -1200,13 +1332,15 @@ impl LaunchEnvironment {
             .any(|entry| entry.windows(needle.len()).any(|window| window == needle))
     }
 
+    /// Whether one entry is exactly `name=value`.
     pub fn has(&self, name: &str, value: &str) -> bool {
         let entry = format!("{name}={value}");
         self.0.iter().any(|candidate| candidate == entry.as_bytes())
     }
 }
 
-// WHY: KERN_PROCARGS2 layout: argc, the executable path, NUL padding, the argv, then the environment.
+/// `KERN_PROCARGS2` is the argument count, the executable path, NUL padding,
+/// the arguments, then the environment up to the first empty string.
 #[cfg(target_os = "macos")]
 fn launch_environment_entries(pid: u32) -> Vec<Vec<u8>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid as libc::c_int];

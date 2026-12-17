@@ -1,3 +1,37 @@
+//! Web-service providers: a credential the operator fills, and a provider bound
+//! to one slot of the app's closed slot set.
+//!
+//! A pack ships `credentials/<name>.yaml` and `providers/<slot>.yaml`. The app
+//! owns the slot set ([`Slot`]) and each slot's result contract, plus one
+//! generic declarative HTTP engine ([`http`]); the provider itself — its
+//! endpoint, auth header, body, result paths and options — is data in the pack.
+//! Adding a provider is therefore a change to a pack, never to the app.
+//!
+//! Both kinds are installed into the pack's own layer (`packs/<id>/providers/`,
+//! `packs/<id>/credentials/`), not the flat workspace, because every provider
+//! pack ships the same file names: the pack id is their namespace, the way it
+//! already is for `packs/<id>/mcp.yaml`. The installed layer has the same
+//! relative layout as the pack source, so [`load_pack_provider`] reads either.
+//!
+//! A provider has one of two adapter forms. An `http` adapter is a declared
+//! request and result mapping run by [`http`], sending the pack credential it
+//! names. An `mcp` adapter ([`binding`]) calls a tool on an MCP server the same
+//! pack declares; that server's own connection authenticates it, so it names no
+//! credential.
+//!
+//! A credential is a `secret` the operator pastes, or an `oauth` access token
+//! the operator obtains by authorizing a client the pack declares. Either way
+//! only the hosts it lists may receive it.
+//!
+//! Every declaration is validated when it is loaded, at install and at use:
+//! the slot must be known and match the file stem, the credential must exist
+//! and name the provider as an accessor, the request may only send the
+//! credential to a host the credential lists, an MCP binding may only name a
+//! server in its own pack, and every interpolation must be one the slot
+//! defines. Forms that are reserved for later (`run`/`tool:` accessors, the
+//! `tool` adapter, an `http` adapter for `pdf`) parse and are refused as not supported yet,
+//! so adopting them is not a schema change.
+
 pub mod binding;
 pub mod http;
 
@@ -9,26 +43,39 @@ use serde::{Deserialize, Serialize};
 use crate::mcp::{McpVarKind, McpVarSetup};
 use crate::provider_options::{Choice, OptionControl, ProviderOption};
 
-// WHY: these must match the web relay route `oauth/:relay/callback` (web/src/App.tsx).
+/// The app's OAuth relay. An authorization server redirects to
+/// `{OAUTH_RELAY_PREFIX}<relay>{OAUTH_RELAY_SUFFIX}`, and that page forwards the
+/// response to the desktop as `cairn://auth-callback?provider=<relay>&…`.
 pub const OAUTH_RELAY_PREFIX: &str = "https://cairn.computer/oauth/";
 pub const OAUTH_RELAY_SUFFIX: &str = "/callback";
 
+/// Pack-relative directory of provider declarations.
 pub const PROVIDERS_DIR: &str = "providers";
+/// Pack-relative directory of credential declarations.
 pub const CREDENTIALS_DIR: &str = "credentials";
+/// The words every reserved form is refused with.
 pub const NOT_SUPPORTED_YET: &str = "not supported yet";
+/// The keychain owner segment reserved for operator-owned credentials that
+/// belong to no pack, so no pack id may take it.
 pub const RESERVED_CREDENTIAL_OWNER: &str = "workspace";
 
+/// The closed set of slots a provider can fill. Each is a built-in verb with a
+/// fixed result contract, owned by the app.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum Slot {
+    /// `cairn://search/web?q=`: a ranked list of title, url, snippet and score.
     WebSearch,
+    /// `read http(s)://`: markdown.
     WebFetch,
+    /// `read *.pdf`: markdown.
     Pdf,
 }
 
 impl Slot {
     pub const ALL: [Slot; 3] = [Slot::WebSearch, Slot::WebFetch, Slot::Pdf];
 
+    /// The `provides:` value and the provider's file stem.
     pub fn as_str(self) -> &'static str {
         match self {
             Slot::WebSearch => "web-search",
@@ -41,6 +88,7 @@ impl Slot {
         Slot::ALL.into_iter().find(|slot| slot.as_str() == value)
     }
 
+    /// The slot's name mid-sentence: "the <label> web-search provider".
     pub fn noun(self) -> &'static str {
         match self {
             Slot::WebSearch => "web-search",
@@ -50,25 +98,36 @@ impl Slot {
     }
 }
 
+/// A credential a pack declares and the operator fills.
+///
+/// Carries only where the value may go and who may use it; the value lives in
+/// the keychain and never in a declaration, a catalog, or a read path.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialDecl {
+    /// The file stem: `api-key`.
     pub name: String,
     pub label: String,
     #[serde(flatten)]
     pub kind: CredentialKind,
+    /// The only hosts this value may be sent to.
     pub hosts: Vec<String>,
+    /// The pack items that may use the value. Only providers in the same pack
+    /// are implemented.
     pub accessors: Vec<Slot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub setup: Option<McpVarSetup>,
 }
 
+/// How a credential's value comes to exist.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum CredentialKind {
-    Secret {
-        var: String,
-    },
+    /// A value the operator pastes, stored under `var`: the env-style name it
+    /// is stored and, later, injected under.
+    Secret { var: String },
+    /// An access token the operator obtains by authorizing the declared client.
+    /// `var` is the name it would be injected under by a later `run` accessor.
     #[serde(rename = "oauth")]
     OAuth {
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +136,8 @@ pub enum CredentialKind {
     },
 }
 
+/// A pre-registered OAuth client, its endpoints and the scopes it asks for.
+/// Run by the generic PKCE and token-store code; nothing here is discovered.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OAuthDecl {
@@ -87,14 +148,18 @@ pub struct OAuthDecl {
     pub redirect: OAuthRedirect,
 }
 
+/// Where the authorization server sends the operator back to.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum OAuthRedirect {
+    /// The app relay page for this segment, which deep-links into the desktop.
     Relay(String),
+    /// A one-shot listener on `127.0.0.1`.
     Loopback,
 }
 
 impl OAuthRedirect {
+    /// The relay segment, for a relay redirect.
     pub fn relay(&self) -> Option<&str> {
         match self {
             OAuthRedirect::Relay(relay) => Some(relay),
@@ -102,6 +167,7 @@ impl OAuthRedirect {
         }
     }
 
+    /// The redirect URI a relay redirect sends to the authorization server.
     pub fn relay_uri(&self) -> Option<String> {
         self.relay()
             .map(|relay| format!("{OAUTH_RELAY_PREFIX}{relay}{OAUTH_RELAY_SUFFIX}"))
@@ -109,6 +175,7 @@ impl OAuthRedirect {
 }
 
 impl CredentialDecl {
+    /// The env-style name the value is stored or injected under, if any.
     pub fn var(&self) -> Option<&str> {
         match &self.kind {
             CredentialKind::Secret { var } => Some(var),
@@ -116,6 +183,7 @@ impl CredentialDecl {
         }
     }
 
+    /// The declared OAuth client, for an `oauth` credential.
     pub fn oauth(&self) -> Option<&OAuthDecl> {
         match &self.kind {
             CredentialKind::Secret { .. } => None,
@@ -124,6 +192,7 @@ impl CredentialDecl {
     }
 }
 
+/// A web-search request option the engine can set for paging.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResultCount {
     pub key: String,
@@ -131,23 +200,29 @@ pub struct ResultCount {
     pub max: usize,
 }
 
+/// A provider bound to one slot.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProviderDecl {
     pub slot: Slot,
     pub label: String,
+    /// The credential's name in the same pack. An `mcp` adapter has none.
     pub credential: Option<String>,
     pub options: Vec<ProviderOption>,
     pub result_count: Option<ResultCount>,
     pub adapter: Adapter,
 }
 
+/// How a provider reaches its service.
 #[derive(Debug, Clone, PartialEq)]
 pub enum Adapter {
+    /// A declared HTTP request and result mapping.
     Http(http::HttpAdapter),
+    /// A tool on an MCP server the same pack declares.
     Mcp(binding::McpBinding),
 }
 
 impl ProviderDecl {
+    /// The HTTP adapter, for an `http` provider.
     pub fn http(&self) -> Option<&http::HttpAdapter> {
         match &self.adapter {
             Adapter::Http(adapter) => Some(adapter),
@@ -156,10 +231,12 @@ impl ProviderDecl {
     }
 }
 
+/// One provider with the credential it reads, both from one pack.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PackProvider {
     pub pack: String,
     pub provider: ProviderDecl,
+    /// `None` for an `mcp` adapter, which authenticates through its server.
     pub credential: Option<CredentialDecl>,
 }
 
@@ -213,6 +290,8 @@ struct OptionFile {
     key: String,
     role: Option<OptionRole>,
     label: String,
+    /// A literal `[[value, label], …]` list, or `{from: …}`: the choices a
+    /// request made with the provider's credential returns.
     #[serde(default)]
     select: Option<serde_yaml::Value>,
     #[serde(default)]
@@ -275,6 +354,7 @@ fn is_host(host: &str) -> bool {
         && !host.ends_with('.')
 }
 
+/// An OAuth endpoint: `https://` with a literal lowercase host.
 fn oauth_endpoint(field: &str, url: &str) -> Result<String, String> {
     let rest = url
         .strip_prefix("https://")
@@ -336,6 +416,7 @@ fn parse_oauth(file: OAuthFile) -> Result<OAuthDecl, String> {
     })
 }
 
+/// Parse and validate one credential declaration. `name` is its file stem.
 pub fn parse_credential(name: &str, text: &str) -> Result<CredentialDecl, String> {
     let file: CredentialFile = serde_yaml::from_str(text).map_err(|e| e.to_string())?;
     if let Some(var) = file.var.as_deref().filter(|var| !is_env_name(var)) {
@@ -409,6 +490,8 @@ pub fn parse_credential(name: &str, text: &str) -> Result<CredentialDecl, String
     })
 }
 
+/// The credential a provider names, as a `select.from` request needs it: the
+/// provider's own, resolved once before its options are parsed.
 type OptionCredential<'a> = Option<Result<&'a CredentialDecl, String>>;
 
 fn parse_option(
@@ -557,6 +640,8 @@ fn parse_option(
     })
 }
 
+/// The credential an `http` adapter names, which must exist in the pack and
+/// list the provider's slot as an accessor.
 fn named_credential<'a>(
     slot: Slot,
     name: Option<&str>,
@@ -592,8 +677,9 @@ fn parse_adapter(
     }
     let (form, body) = adapter.into_iter().next().expect("one entry");
     match form.as_str() {
-        // WHY: the PDF slot runs only an MCP binding (cairn-mcp `handlers::pdf`), so an
-        // HTTP adapter would install and never run.
+        // A PDF is extracted by a tool that takes the URL; the app has no
+        // path that would run a declared HTTP request for the slot, so a
+        // declaration of one would install, show ready, and never run.
         Some("http") if slot == Slot::Pdf => Err(format!(
             "adapter `http` for `pdf` is {NOT_SUPPORTED_YET}: it serves the `mcp` form"
         )),
@@ -616,6 +702,7 @@ fn parse_adapter(
     }
 }
 
+/// The names of the MCP servers a pack root declares in its `mcp.yaml`.
 pub fn pack_mcp_server_names(root: &Path) -> Result<BTreeSet<String>, String> {
     let path = root.join(crate::manifest::PACK_MCP_FILE);
     if !path.is_file() {
@@ -627,6 +714,8 @@ pub fn pack_mcp_server_names(root: &Path) -> Result<BTreeSet<String>, String> {
         .collect())
 }
 
+/// Parse and validate one provider declaration against its pack's credentials
+/// and MCP servers. `stem` is the file stem, which must equal the slot.
 pub fn parse_provider(
     stem: &str,
     text: &str,
@@ -699,6 +788,7 @@ pub fn parse_provider(
     })
 }
 
+/// Every credential a pack root declares, validated.
 pub fn load_pack_credentials(root: &Path, pack_id: &str) -> Result<Vec<CredentialDecl>, String> {
     let mut paths: Vec<_> = match std::fs::read_dir(root.join(CREDENTIALS_DIR)) {
         Ok(entries) => entries.filter_map(|e| e.ok()).map(|e| e.path()).collect(),
@@ -737,6 +827,8 @@ pub fn load_pack_credentials(root: &Path, pack_id: &str) -> Result<Vec<Credentia
     Ok(credentials)
 }
 
+/// Every installed pack credential that claims the OAuth relay `relay`, with
+/// its pack id. Read from each pack's installed layer.
 pub fn relay_holders(config_dir: &Path, relay: &str) -> Vec<(String, CredentialDecl)> {
     crate::lock::installed_packs(config_dir)
         .into_iter()
@@ -754,6 +846,8 @@ pub fn relay_holders(config_dir: &Path, relay: &str) -> Vec<(String, CredentialD
         .collect()
 }
 
+/// Every provider a pack root declares, each with its credential, validated.
+/// `root` is a pack source or an installed `packs/<id>/` layer.
 pub fn load_pack_providers(root: &Path, pack_id: &str) -> Result<Vec<PackProvider>, String> {
     let credentials = load_pack_credentials(root, pack_id)?;
     let servers = pack_mcp_server_names(root)?;
@@ -780,6 +874,7 @@ pub fn load_pack_providers(root: &Path, pack_id: &str) -> Result<Vec<PackProvide
     Ok(out)
 }
 
+/// The provider one pack declares for `slot`, with its credential, if any.
 pub fn load_pack_provider(
     root: &Path,
     pack_id: &str,

@@ -21,9 +21,9 @@ use crate::models::{
     OutputSchemaInfo, Run, RunStatus, Session, SessionStatus, TurnStartReason, TurnState,
 };
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use crate::transcripts::stream_store::{insert_event, insert_event_stamping_pushes, EventInsert};
 use cairn_common::ids;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -45,8 +45,6 @@ pub mod liveness;
 pub(crate) mod node_selection;
 pub(crate) use node_selection::{pinned, probe_launch};
 mod ordinary_admission;
-#[cfg(test)]
-pub(crate) use ordinary_admission::start_leased_for_test;
 pub mod persistence;
 mod private_lane;
 pub(crate) mod replacement;
@@ -474,7 +472,7 @@ pub async fn mark_job_start_failed(
         log::error!("Failed to transition job {} to failed: {}", job_id, e);
     }
 
-    match cairn_core_base::jobs::queries::get_job(owning_db, job_id).await {
+    match crate::jobs::queries::get_job(owning_db, job_id).await {
         Ok(job) => {
             let _ = orch
                 .services
@@ -567,9 +565,9 @@ fn start_ordinary_session(
     agent_config: Option<&AgentConfig>,
     artifact_schema_info: Option<&OutputSchemaInfo>,
     execution_id: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     opening_author: cairn_models::interface::session::InputAuthor,
-    launch_branch: Option<&cairn_core_base::storage::PreparedLaunchBranch>,
+    launch_branch: Option<&crate::storage::PreparedLaunchBranch>,
 ) -> Result<(), String> {
     crate::orchestrator::session::start_agent_session(
         orch,
@@ -600,7 +598,7 @@ fn start_ordinary_session(
 pub fn start_prepared_job_session(
     orch: &Orchestrator,
     mut prepared: PreparedJob,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
 ) -> Result<bool, String> {
     if let Some(execution_id) = prepared.execution_id.as_deref() {
         let backend = ordinary_admission::backend_key_for(&prepared);
@@ -617,7 +615,7 @@ pub fn start_prepared_job_session(
 fn start_ordinary_session_now(
     orch: &Orchestrator,
     prepared: &PreparedJob,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
 ) -> Result<(), String> {
     start_ordinary_session(
         orch,
@@ -698,7 +696,7 @@ pub struct PreparedCallRun {
 /// Returned by [`prepare_job`] after branch preparation, DB work, run creation,
 /// and initial user-event storage are complete.
 pub struct PreparedJob {
-    pub(crate) launch_branch: Option<cairn_core_base::storage::PreparedLaunchBranch>,
+    pub(crate) launch_branch: Option<crate::storage::PreparedLaunchBranch>,
     /// Exact continuation input retained atomically if routing refuses supply.
     pub resume_json: Option<String>,
     pub job_id: String,
@@ -715,7 +713,7 @@ pub struct PreparedJob {
     pub start_reason: TurnStartReason,
     /// Who this launch serves. An operator launch is admitted as urgent, ahead
     /// of background work; see `ordinary_admission`.
-    pub origin: cairn_core_base::storage::LaunchOrigin,
+    pub origin: crate::storage::LaunchOrigin,
     /// Ownership of this job's launch, held from admission until the spawned
     /// process registers. The host layer must keep it alive across the spawn and
     /// drop it only once the process is registered or the start has failed;
@@ -767,7 +765,7 @@ where
     T: Send + 'static,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
-    cairn_core_base::storage::run_db_blocking(move || future)
+    crate::storage::run_db_blocking(move || future)
 }
 
 /// [`run_db`] for a future that BORROWS its inputs, so a synchronous caller
@@ -777,7 +775,7 @@ fn run_db_borrowed<T>(future: impl Future<Output = Result<T, String>> + Send) ->
 where
     T: Send,
 {
-    cairn_core_base::storage::run_db_blocking(move || future)
+    crate::storage::run_db_blocking(move || future)
 }
 
 fn db_error(context: &str, error: DbError) -> String {

@@ -91,9 +91,7 @@ use rand::rngs::StdRng;
 use rand::seq::SliceRandom;
 use rand::{Rng, SeedableRng};
 
-use cairn_core_base::storage::events::history::{
-    archived_run_sql, EventFilter, HistoryReader, HotRow,
-};
+use crate::storage::events::history::{archived_run_sql, EventFilter, HistoryReader, HotRow};
 
 use super::embedder::{Corpus, Embed, EmbedFailure, Lane, Purpose};
 use super::space::{Reconciled, SpaceKeeper, Trigger};
@@ -103,7 +101,7 @@ use super::vibe_axes::{
 };
 use super::vibes::{AxisSet, VibeState};
 use super::{extract_embeddable_text, vector};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// The log target a recompute reports on.
 pub const VIBES_TARGET: &str = "embeddings::vibes";
@@ -789,7 +787,7 @@ async fn load_events(
         .await?;
     Ok(rows
         .into_iter()
-        .filter(|row| row.reconstruction != cairn_core_base::storage::Reconstruction::Undecodable)
+        .filter(|row| row.reconstruction != crate::storage::Reconstruction::Undecodable)
         .map(|row| row.event)
         .collect())
 }
@@ -984,7 +982,7 @@ mod tests {
     }
 
     async fn db(name: &str) -> Arc<LocalDb> {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at)
               VALUES ('workspace-1', 'Workspace', 1, 1);
@@ -1002,7 +1000,7 @@ mod tests {
             archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
             seed_hot_tail,
         };
-        let db = cairn_core_base::storage::migrated_test_db("vibe-sample-archived.db").await;
+        let db = crate::storage::migrated_test_db("vibe-sample-archived.db").await;
         seed_fixture_execution(&db, "sample").await;
         resolve_fixture_issue(&db, 1).await;
         publish_for_test(&db, "exec-1").await;
@@ -1116,13 +1114,11 @@ mod tests {
 
     #[tokio::test]
     async fn vibe_selected_ids_keep_pack_and_quarantine_parity() {
-        use cairn_core_base::storage::history_pack::testing::{
+        use crate::storage::history_pack::testing::{
             publish_for_test, read_both, seed_fixture_execution,
         };
-        use cairn_core_base::storage::quarantine::{
-            quarantine, QuarantineSet, TRANSCRIPT_EVENT_SINK,
-        };
-        let db = cairn_core_base::storage::migrated_test_db("vibe-selected-parity").await;
+        use crate::storage::quarantine::{quarantine, QuarantineSet, TRANSCRIPT_EVENT_SINK};
+        let db = crate::storage::migrated_test_db("vibe-selected-parity").await;
         let events = seed_fixture_execution(&db, "vibe-selected-parity").await;
         let ids = vec![events.restored.clone(), events.second_run];
         publish_for_test(&db, "exec-1").await;
@@ -1148,17 +1144,17 @@ mod tests {
 
     #[tokio::test]
     async fn vibe_metadata_and_body_id_plan_uses_primary_key_at_production_size() {
-        let db = cairn_core_base::storage::migrated_test_db("vibe-id-plan").await;
+        let db = crate::storage::migrated_test_db("vibe-id-plan").await;
         let binds = (0..256)
             .map(|n| Value::Text(format!("event-{n}")))
             .collect();
-        let plan = cairn_core_base::storage::query_plan(&db, &vibe_events_sql(256), binds).await;
+        let plan = crate::storage::query_plan(&db, &vibe_events_sql(256), binds).await;
         assert!(
             plan.contains("SEARCH events") && plan.contains("sqlite_autoindex_events"),
             "{plan}"
         );
         assert!(
-            !plan.contains("SCAN events") && !cairn_core_base::storage::plan_has_sort(&plan),
+            !plan.contains("SCAN events") && !crate::storage::plan_has_sort(&plan),
             "{plan}"
         );
     }

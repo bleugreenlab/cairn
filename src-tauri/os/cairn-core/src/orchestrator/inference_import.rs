@@ -21,7 +21,7 @@ use sha2::{Digest, Sha256};
 
 use super::inference::{load_inventory, write_inventory, Authoring, Removals};
 use super::inference_models::{read_repo, Hub};
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// `https://github.com/<owner>/<repo>` as `(owner, repo)`.
 fn github_repo(url: &str) -> Result<(String, String), String> {
@@ -540,7 +540,7 @@ mod tests {
     use super::super::inference_models::tests::FakeHub;
     use super::super::inference_models::HUGGING_FACE;
     use super::*;
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     use std::collections::BTreeMap;
 
     const COMMIT: &str = "f3d76450e075d5f89698aed2e865655f0b7eeb1c";
@@ -612,7 +612,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_dspark_profile_imports_pinned_and_says_how_to_verify() {
-        let db = cairn_core_base::storage::migrated_test_db("inference-import-dspark").await;
+        let db = crate::storage::migrated_test_db("inference-import-dspark").await;
         let hub = hub();
         super::super::inference_models::register(
             &db,
@@ -645,7 +645,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_import_names_what_it_lacks_and_needs_a_registered_model() {
-        let db = cairn_core_base::storage::migrated_test_db("inference-import-refusals").await;
+        let db = crate::storage::migrated_test_db("inference-import-refusals").await;
         let hub = hub();
         import(&db, &hub, &spec()).await.unwrap_err().to_string();
         super::super::inference_models::register(
@@ -704,7 +704,7 @@ mod tests {
     }
 
     async fn registered(name: &str) -> (LocalDb, FakeHub) {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         let hub = hub();
         super::super::inference_models::register(
             &db,
@@ -793,8 +793,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_preview_keeps_secrets_as_named_references_and_never_shows_their_values() {
-        let db =
-            cairn_core_base::storage::migrated_test_db("inference-import-preview-secrets").await;
+        let db = crate::storage::migrated_test_db("inference-import-preview-secrets").await;
         let hub = secret_hub();
         super::super::inference_models::register(
             &db,
@@ -862,7 +861,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_preview_that_would_carry_a_withheld_value_another_way_is_refused() {
-        let db = cairn_core_base::storage::migrated_test_db("inference-import-preview-leak").await;
+        let db = crate::storage::migrated_test_db("inference-import-preview-leak").await;
         let hub = secret_hub();
         super::super::inference_models::register(
             &db,
@@ -890,7 +889,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_previewed_reference_cannot_be_written_until_its_entry_is_dropped() {
-        let db = cairn_core_base::storage::migrated_test_db("inference-import-preview-write").await;
+        let db = crate::storage::migrated_test_db("inference-import-preview-write").await;
         let hub = secret_hub();
         super::super::inference_models::register(
             &db,

@@ -1,16 +1,26 @@
+//! The fit report: every window's rates with their intervals and support,
+//! the held-out error, the component check, account heterogeneity,
+//! week-by-week stability, what was left out, and the exhausted-window seed
+//! cross-check. `cairn://models/usage?capacity=fit` renders it.
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use super::{Components, DrainFit, Estimate, Rates, WindowFit};
 
+/// One account read at 0% of the all-models weekly window, with the tokens
+/// spent since the window began, in millions: cache read, cache write,
+/// output (uncached input was under 0.1M).
 pub struct ExhaustedSeed {
     pub account: &'static str,
     pub opus: [f64; 3],
     pub all_models: [f64; 3],
 }
 
-// WHY: these seeds are attributed through `runs.account_id`, weaker than
-// per-event attribution, so they are a cross-check that must never be fitted.
+/// Four Claude Max 20x accounts read at 0% of the all-models weekly window
+/// (recorded on cairn/6270, 2026-11-05). They were attributed through
+/// `runs.account_id`, the last account of each run, which is weaker than
+/// per-event attribution, so they are a cross-check and never fitted.
 pub const EXHAUSTED_SEEDS: [ExhaustedSeed; 4] = [
     ExhaustedSeed {
         account: "acc_d2db948b",
@@ -36,7 +46,6 @@ pub const EXHAUSTED_SEEDS: [ExhaustedSeed; 4] = [
 
 fn millions(tokens: [f64; 3]) -> Components {
     Components {
-        // WHY: the seeds record no uncached input, which was under 0.1M per account.
         input: 0.0,
         cache_read: tokens[0] * 1e6,
         cache_write: tokens[1] * 1e6,
@@ -44,6 +53,7 @@ fn millions(tokens: [f64; 3]) -> Components {
     }
 }
 
+/// A number to three significant figures.
 pub fn sig(value: f64) -> String {
     if !value.is_finite() {
         return "∞".to_string();
@@ -55,6 +65,7 @@ pub fn sig(value: f64) -> String {
     format!("{value:.decimals$}")
 }
 
+/// `value [low, high]` with each part through `show`.
 pub fn interval(estimate: &Estimate, show: impl Fn(f64) -> String) -> String {
     format!(
         "{} [{}, {}]",
@@ -64,6 +75,7 @@ pub fn interval(estimate: &Estimate, show: impl Fn(f64) -> String) -> String {
     )
 }
 
+/// Whole dollars with thousands separators: `$2,140`.
 pub fn dollars(value: f64) -> String {
     if !value.is_finite() {
         return "∞".to_string();
@@ -83,6 +95,7 @@ pub fn dollars(value: f64) -> String {
     format!("{}${grouped}", if whole < 0 { "-" } else { "" })
 }
 
+/// A token count: `1.23B`, `456M`, `12.3k`.
 pub fn token_count(value: f64) -> String {
     if !value.is_finite() {
         return "∞".to_string();
@@ -100,9 +113,10 @@ pub fn token_count(value: f64) -> String {
 }
 
 fn when(at: i64) -> String {
+    // Days and hours since the epoch, as a UTC date, without a date crate.
     let days = at.div_euclid(86_400);
     let seconds = at.rem_euclid(86_400);
-    let (year, month, day) = civil_from_days(days);
+    let (year, month, day) = civil(days);
     format!(
         "{year:04}-{month:02}-{day:02} {:02}:{:02} UTC",
         seconds / 3600,
@@ -110,7 +124,9 @@ fn when(at: i64) -> String {
     )
 }
 
-fn civil_from_days(days: i64) -> (i64, u32, u32) {
+/// The proleptic Gregorian date of a day count since 1970-01-01 (Howard
+/// Hinnant's `civil_from_days`).
+fn civil(days: i64) -> (i64, u32, u32) {
     let z = days + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z.rem_euclid(146_097);
@@ -127,6 +143,7 @@ fn date(at: i64) -> String {
     when(at)[..10].to_string()
 }
 
+/// The first block of an account id, enough to tell accounts apart.
 pub fn short_account(id: &str) -> &str {
     match id.find('-') {
         Some(end) if id.starts_with("acc_") => &id[..end],
@@ -347,6 +364,8 @@ fn seed_block(fit: &DrainFit, out: &mut String) {
     let (Some(opus), Some(rates)) = (week.family("opus"), fit.rates.get("opus")) else {
         return;
     };
+    // The seeds do not say which models the non-Opus tokens ran on, so they
+    // are bounded by the cheapest and dearest family the window prices.
     let others: Vec<(&str, f64, &Rates)> = week
         .families
         .iter()
@@ -433,6 +452,7 @@ fn left_out(fit: &DrainFit, out: &mut String) {
     }
 }
 
+/// The whole report, as markdown.
 pub fn render_fit_report(fit: &DrainFit) -> String {
     let mut out = String::from("# Window drain fit\n\n");
     let _ = writeln!(

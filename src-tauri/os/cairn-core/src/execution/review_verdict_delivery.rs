@@ -10,7 +10,7 @@ use crate::orchestrator::{
     attention_push::{direct_push_key, push_fingerprinted_conn, Boundary},
     Orchestrator,
 };
-use cairn_core_base::storage::{DbError, DbResult, RowExt};
+use crate::storage::{DbError, DbResult, RowExt};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,9 +62,6 @@ impl Verdict {
 pub(crate) struct Delivery {
     direct: Option<DirectWake>,
     comment: Option<CommentNotice>,
-    /// The reviewed execution and whether the verdict approved: a merge-queue
-    /// repair's verdict re-checks it in or escalates it.
-    verdict: Option<(String, bool)>,
 }
 
 struct DirectWake {
@@ -84,19 +81,6 @@ impl Delivery {
     /// Only post-commit effects live here. A daemon restart can recover the
     /// durable direct push without rerunning artifact storage.
     pub(crate) async fn notify(self, orch: &Orchestrator) {
-        if let Some((execution_id, approved)) = &self.verdict {
-            if let Ok(db) =
-                cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await
-            {
-                crate::orchestrator::merge_queue::repair::on_review_verdict(
-                    orch,
-                    &db,
-                    execution_id,
-                    *approved,
-                )
-                .await;
-            }
-        }
         if let Some(direct) = self.direct {
             orch.notifier.emit_change("messages");
             orch.notifier.emit_change("attention_pushes");
@@ -161,8 +145,7 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
                     (SELECT id FROM runs WHERE job_id = reviewer.id ORDER BY created_at DESC, id DESC LIMIT 1),
                     (SELECT id FROM runs WHERE job_id = builder.id ORDER BY created_at DESC, id DESC LIMIT 1),
                     (SELECT json_extract(e.snapshot, '$.contribution') IS NOT NULL
-                       FROM executions e WHERE e.id = reviewer.execution_id),
-                    reviewer.execution_id
+                       FROM executions e WHERE e.id = reviewer.execution_id)
              FROM artifacts a
              JOIN jobs reviewer ON reviewer.id = a.job_id
              JOIN jobs builder ON builder.id = reviewer.parent_job_id
@@ -190,7 +173,6 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
     let sender_run_id = row.opt_text(9)?;
     let run_id_at_send = row.opt_text(10)?;
     let stewarding = row.opt_i64(11)?.unwrap_or(0) != 0;
-    let execution_id = row.opt_text(12)?;
 
     let reviewer_uri = node_uri(conn, &reviewer).await?;
     let builder_uri = node_uri(conn, &builder).await?;
@@ -252,7 +234,7 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
         // reviewer's address in the body as well.
         let content = format!("{content}\n\n[Reviewer]({reviewer_uri})");
         let comment_id = cairn_common::ids::mint_child(&issue);
-        cairn_core_base::issues::comments::insert_conn(
+        crate::issues::comments::insert_conn(
             conn,
             &comment_id,
             &issue,
@@ -277,7 +259,6 @@ pub(crate) async fn record_conn(conn: &TrackedConnection, artifact_id: &str) -> 
             wakes_idle: wake.wakes_idle(),
         }),
         comment,
-        verdict: execution_id.map(|execution_id| (execution_id, approved)),
     })
 }
 
@@ -292,10 +273,10 @@ async fn node_uri(conn: &TrackedConnection, job: &str) -> DbResult<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
 
     async fn execution() -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db("review_verdict_delivery").await;
+        let db = crate::storage::migrated_test_db("review_verdict_delivery").await;
         db.execute_script(
             "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
                VALUES('p','default','P','proj','/tmp/p',1,1);

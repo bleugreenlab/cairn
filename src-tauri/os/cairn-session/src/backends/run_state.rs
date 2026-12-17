@@ -6,6 +6,9 @@ where
     T: Send + 'static,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
+    // The bridge's own failures (no runtime, a panic) carry the backend name,
+    // a borrow rather than a `'static` literal so a run is attributed to the
+    // provider its operator named; the future's errors pass through unchanged.
     match run_db_blocking(move || async move { Ok(future.await) }) {
         Ok(result) => result,
         Err(error) => Err(format!("{backend_name} backend: {error}")),

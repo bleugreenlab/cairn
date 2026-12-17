@@ -1,3 +1,9 @@
+//! Agent configuration file reading.
+//!
+//! Agents are markdown files with YAML frontmatter, one per layer directory
+//! (`agents/<id>.md` in a project's `.cairn/`, the workspace, or an installed
+//! pack), resolved nearest-first through [`crate::library`].
+
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::path::{Path, PathBuf};
@@ -14,6 +20,7 @@ use crate::models::Fence;
 
 use super::{id_from_path, ConfigResult};
 
+/// Agent loaded from a file
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FileAgent {
@@ -21,11 +28,14 @@ pub struct FileAgent {
     pub name: String,
     pub description: String,
     pub prompt: String,
+    /// The pools and models this agent selects within; empty means the
+    /// workspace's default allotment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<AllotmentEntry>,
     pub fence: Option<Fence>,
     pub skills: Option<Vec<String>>,
     pub hooks: Option<serde_json::Value>,
+    /// Optional lucide icon name (kebab-case) for the agent's visual identity.
     #[serde(default)]
     pub icon: Option<String>,
     #[serde(default)]
@@ -34,9 +44,13 @@ pub struct FileAgent {
     pub seed_budget_tokens: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_eras: Option<i32>,
+    /// A reading role: it never changes files or commits, so its assembled
+    /// prompt leaves out the authoring sections. Shapes the prompt only.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// The layer this agent was read from, or the layer a new one is for.
     pub origin: Origin,
+    /// Path to the source file
     pub file_path: PathBuf,
 }
 
@@ -45,9 +59,14 @@ impl LibraryItem for FileAgent {
         &self.id
     }
 
+    /// An agent's tool grant is always authority, even when empty, so every
+    /// project agent is confirmed before it runs. Every field is named below,
+    /// so one added to `FileAgent` does not compile until it is classified.
     fn authority(&self) -> Map<String, Value> {
         let FileAgent {
+            // The name resolution keys it by.
             id: _,
+            // Prose.
             name: _,
             description: _,
             prompt: _,
@@ -55,10 +74,13 @@ impl LibraryItem for FileAgent {
             fence,
             skills,
             hooks,
+            // Its picture in the UI.
             icon: _,
+            // Which bundled sets list it: catalog metadata.
             bundles: _,
             seed_budget_tokens,
             seed_eras,
+            // Narrows what its prompt says; it grants nothing.
             read_only: _,
             origin: _,
             file_path: _,
@@ -82,6 +104,7 @@ impl LibraryItem for FileAgent {
         if let Some(hooks) = hooks {
             fields.insert("hooks".into(), hooks.clone());
         }
+        // How much earlier history is seeded into its context: what it spends.
         if let Some(tokens) = seed_budget_tokens {
             fields.insert("seedBudgetTokens".into(), json!(tokens));
         }
@@ -97,6 +120,8 @@ impl FileAgent {
         self.origin.is_project()
     }
 
+    /// This agent as the runtime config a job launches with in `project_id`,
+    /// with no model chosen yet.
     pub fn agent_config(&self, project_id: &str) -> crate::models::AgentConfig {
         crate::models::AgentConfig {
             id: self.id.clone(),
@@ -116,6 +141,9 @@ impl FileAgent {
         }
     }
 
+    /// This agent as an execution snapshot freezes it: its allotment and
+    /// definition, with no model chosen. A node running it selects at its own
+    /// launch; only an operator's pin sets `selection`.
     pub fn snapshot(&self) -> crate::models::AgentSnapshot {
         crate::models::AgentSnapshot {
             edited_keys: Default::default(),
@@ -166,6 +194,8 @@ fn enumerate_agents(
     Ok(results)
 }
 
+/// Every agent definition across the layers, with its origin and what it
+/// shadows, the user's pins applied (tenet 1133: over whichever layer).
 pub fn list_agent_rows(roots: &LibraryRoots) -> Result<Vec<Listed<FileAgent>>, String> {
     let pins = agent_pins::load_pins(&roots.workspace);
     Ok(roots
@@ -180,6 +210,7 @@ pub fn list_agent_rows(roots: &LibraryRoots) -> Result<Vec<Listed<FileAgent>>, S
         .collect())
 }
 
+/// The agents in force, one per name.
 pub fn list_agents(roots: &LibraryRoots) -> Result<Vec<ConfigResult<FileAgent>>, String> {
     Ok(library::active(list_agent_rows(roots)?))
 }
@@ -190,6 +221,8 @@ fn apply_pin(pins: &agent_pins::AgentPins, agent: &mut FileAgent) {
     }
 }
 
+/// Resolve an agent reference (a bare id or `cairn://packs/<pack>/agents/<id>`)
+/// nearest-first, with the user's pins applied.
 pub fn resolve_agent(
     roots: &LibraryRoots,
     reference: &str,
@@ -206,6 +239,9 @@ pub fn resolve_agent(
     Ok(resolved)
 }
 
+/// Agent `id` in one layer as it stands on disk, in force or not, with the
+/// user's pins applied: what a write addressed to that layer edits (see
+/// [`LibraryRoots::find_in`]).
 pub fn find_agent_in(
     roots: &LibraryRoots,
     layer: &Origin,
@@ -216,6 +252,8 @@ pub fn find_agent_in(
     Ok(found)
 }
 
+/// The agent a reference resolves to, `None` when nothing defines it. Any
+/// other failure (untrusted, unconfirmed, a collision) is an error naming why.
 pub fn get_agent(roots: &LibraryRoots, id: &str) -> Result<Option<FileAgent>, String> {
     match resolve_agent(roots, id) {
         Ok(resolved) => Ok(Some(resolved.item)),
@@ -224,6 +262,7 @@ pub fn get_agent(roots: &LibraryRoots, id: &str) -> Result<Option<FileAgent>, St
     }
 }
 
+/// A pack agent loaded as its pack ships it, with no pins.
 fn pack_version(roots: &LibraryRoots, pack: &str, id: &str) -> Result<FileAgent, String> {
     let reference = LibraryRef::Pack {
         pack: pack.to_string(),
@@ -234,6 +273,7 @@ fn pack_version(roots: &LibraryRoots, pack: &str, id: &str) -> Result<FileAgent,
         .item)
 }
 
+// Save and delete both compare and mutate under the same lock.
 static AGENT_WRITES: Mutex<()> = Mutex::new(());
 
 fn resolve_for_write(
@@ -244,6 +284,8 @@ fn resolve_for_write(
 ) -> Result<Option<Resolved<FileAgent>>, String> {
     let workspace;
     let roots = if !target.is_project() && roots.project.is_some() {
+        // A project override cannot authorize changing a lower layer that
+        // will also be used outside that project.
         workspace = LibraryRoots {
             project: None,
             ..roots.clone()
@@ -273,6 +315,7 @@ fn resolve_for_write(
     }
 }
 
+/// The resolved widening checked under the definition write lock.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentFenceWidening {
@@ -306,16 +349,27 @@ impl AgentFenceGate<'_> {
     }
 }
 
+/// A preview stops the real write path at its fence guard, before any mutation.
 pub const FENCE_INSPECTION_COMPLETE: &str = "Agent fence inspection complete";
 
+/// Save an agent into a definite layer.
+///
+/// `layer` names where to write; `None` writes back where the agent was read
+/// from (`agent.origin`). A pack's own agent is never edited: saving one with
+/// no layer may change only its pins (`icon`, `models`), which go to the pin
+/// document, and anything else is refused. Saving one into the workspace or a
+/// project writes a definition there, in front of the pack's, and keeps its
+/// pinnable keys in the pin document. A workspace or project agent's file
+/// carries every key, and any pin for it is cleared so the file is what
+/// applies. Returns the path written; callers stage [`agent_stage_paths`].
 pub fn save_agent(
     roots: &LibraryRoots,
     agent: &FileAgent,
     layer: Option<&Origin>,
     gate: AgentFenceGate<'_>,
 ) -> Result<PathBuf, String> {
-    // WHY: read and save share one lock so a stale edit cannot restore a wider
-    // fence after another save narrowed it.
+    // Read the destination and save under one lock, so a stale edit cannot
+    // restore a wider fence after another save narrows it.
     let _guard = AGENT_WRITES
         .lock()
         .map_err(|_| "Agent write lock was poisoned")?;
@@ -339,6 +393,7 @@ pub fn save_agent(
         return agent_pins::save_pins(&roots.workspace, &pins);
     }
 
+    // Written back where it was read from unless a layer is named.
     let path = if layer.is_none() && !agent.file_path.as_os_str().is_empty() {
         agent.file_path.clone()
     } else {
@@ -357,6 +412,8 @@ pub fn save_agent(
     };
     let in_force = resolve_for_write(roots, target, &agent.id, None)?
         .map(|active| active.item.fence.unwrap_or_default());
+    // A save must not silently widen either the destination or the
+    // definition it shadows. Bind the more restrictive of the two.
     let mut previous = previous.or(in_force).unwrap_or_default();
     if let Some(active) = in_force.filter(|active| previous.widens(*active)) {
         previous = active;
@@ -374,6 +431,7 @@ pub fn save_agent(
     }
 
     if let Origin::Pack { id: pack } = &agent.origin {
+        // A definition placed in front of a pack's: its pins stay pins.
         let shipped = pack_version(roots, pack, &agent.id)?;
         let (mut file_agent, pin) = split_pins(agent, &shipped);
         file_agent.origin = target.clone();
@@ -393,16 +451,24 @@ pub fn save_agent(
     Ok(path)
 }
 
+/// Every path a save or delete of an agent may have changed: the file (or the
+/// lock recording a pack removal) and the workspace pin document.
 pub fn agent_stage_paths(roots: &LibraryRoots, primary_path: &Path) -> Vec<PathBuf> {
     let mut paths = vec![primary_path.to_path_buf()];
     let pins = agent_pins::pins_path(&roots.workspace);
-    // WHY: staging an absent, untracked path fails the whole commit.
+    // Only an existing document: staging an absent, untracked path would fail
+    // the whole commit.
     if pins.exists() && pins != primary_path {
         paths.push(pins);
     }
     paths
 }
 
+/// Split a desired agent into what its file should hold and what it pins.
+///
+/// A pinnable key equal to the file's value pins nothing. A key the user
+/// cleared while the file sets it cannot be expressed as a pin (absence means
+/// "use the file"), so that one change is written to the file instead.
 fn split_pins(desired: &FileAgent, on_disk: &FileAgent) -> (FileAgent, AgentPin) {
     fn pin<T: Clone + PartialEq>(
         desired: &Option<T>,
@@ -420,6 +486,7 @@ fn split_pins(desired: &FileAgent, on_disk: &FileAgent) -> (FileAgent, AgentPin)
         }
     }
 
+    // An empty allotment is the absent key: "use the workspace default".
     let allotment = |agent: &FileAgent| (!agent.models.is_empty()).then(|| agent.models.clone());
 
     let mut file_agent = desired.clone();
@@ -439,6 +506,9 @@ fn split_pins(desired: &FileAgent, on_disk: &FileAgent) -> (FileAgent, AgentPin)
     (file_agent, pin)
 }
 
+/// Whether two agents define the same thing, ignoring formatting the editors
+/// normalize away (surrounding whitespace, an explicit default fence). Anything
+/// this calls different is more than a pin.
 fn same_definition(a: &FileAgent, b: &FileAgent) -> bool {
     a.name == b.name
         && a.description.trim() == b.description.trim()
@@ -474,6 +544,13 @@ fn write_agent_file(path: &Path, agent: &FileAgent) -> Result<(), String> {
     std::fs::write(path, markdown).map_err(|e| format!("Failed to write agent file: {}", e))
 }
 
+/// Delete the agent `id` resolves to, or the one in `layer` when named.
+///
+/// A workspace or project definition is deleted outright and nothing else is
+/// recorded; whatever it shadowed resolves again. A pack's own agent is
+/// recorded as removed from its pack (tenet 1121), since there is no local
+/// file to delete. Either way the user's pin for the agent is cleared. Returns
+/// the path that changed (`None` when nothing defined it), for the commit.
 pub fn delete_agent(
     roots: &LibraryRoots,
     id: &str,
@@ -507,6 +584,7 @@ pub fn delete_agent(
     };
     let mut widening = None;
     if let Some(fallback) = resolve_for_write(roots, &origin, id, Some(&origin))? {
+        // Removing an already-shadowed definition leaves the winner alone.
         let active = resolve_for_write(roots, &origin, id, None)?;
         if active
             .as_ref()
@@ -527,6 +605,8 @@ pub fn delete_agent(
     }
     gate.check(widening)?;
     let changed = library::remove_definition(roots, LibraryKind::Agent, id, &origin, &path)?;
+    // Deleting is the user's decision about the whole agent; a pin left
+    // behind would silently re-apply to whatever resolves next.
     let mut pins = agent_pins::load_pins(&roots.workspace);
     if pins.get(id).is_some() {
         pins.set(id, AgentPin::default());
@@ -535,6 +615,7 @@ pub fn delete_agent(
     Ok(Some(changed))
 }
 
+/// Load a single agent file
 fn load_agent_file(path: &Path, origin: Origin) -> ConfigResult<FileAgent> {
     let id = match id_from_path(path) {
         Some(id) => id,
@@ -632,6 +713,8 @@ mod tests {
         assert!(get_agent(&roots, "missing").unwrap().is_none());
     }
 
+    /// A workspace agent keeps every key in its own file, and saving it clears
+    /// any pin so the file is what applies.
     #[test]
     fn a_workspace_agent_keeps_its_pins_in_the_file() {
         let temp = tempdir().unwrap();
@@ -712,6 +795,9 @@ mod tests {
         );
     }
 
+    /// Editing a pack's agent: a pin-only change touches only the pin
+    /// document; anything more is refused unless it names a layer, which puts
+    /// a definition in front of the pack's and leaves the pack's file alone.
     #[test]
     fn a_pack_agent_is_pinned_or_shadowed_but_never_edited() {
         let temp = tempdir().unwrap();
@@ -758,6 +844,8 @@ mod tests {
             "pins still apply"
         );
 
+        // Deleting the workspace definition is plain deletion: the pack's
+        // agent resolves again and nothing is recorded against the pack.
         delete_agent(&roots, "build", None, AgentFenceGate::Unverified).unwrap();
         assert!(!config_dir.join("agents/build.md").exists());
         let roots = LibraryRoots::workspace(config_dir);

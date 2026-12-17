@@ -1,3 +1,11 @@
+//! One server, two transports.
+//!
+//! The same [`CairnMcpServer`] is served over a stdio-style byte stream and
+//! over streamable HTTP, and every observable answer must match: the tool
+//! inventory, each tool result (text, reminders, images), and the callback the
+//! host receives. These tests are the behavioral half of the parity guarantee;
+//! the structural half (no second tool router anywhere) lives in cairn-core's
+//! source-structure suite.
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -34,6 +42,8 @@ impl ClientHandler for VersionedClient {
 
 type Client = RunningService<RoleClient, VersionedClient>;
 
+/// Serve a per-request server at `/mcp`, attaching `principal` to every request
+/// the way the orchestrator's bearer middleware does.
 async fn serve_http(sink: Arc<RecordingSink>, principal: Option<RequestCaller>) -> String {
     serve_http_beating(sink, principal, HEARTBEAT_INTERVAL).await
 }
@@ -106,6 +116,8 @@ fn as_json(result: &CallToolResult) -> serde_json::Value {
     serde_json::to_value(result).unwrap()
 }
 
+/// What the host answers every call with: an envelope carrying text and an
+/// image, plus two reminders, so every post-processing step is exercised.
 fn host_answer() -> CallbackOutcome {
     CallbackOutcome {
         result: serde_json::to_string(&cairn_common::read::ReadBatchEnvelope {
@@ -196,6 +208,7 @@ async fn http_and_stdio_serve_identical_tools_results_and_callbacks() {
             Some(serde_json::json!({"claudecode/toolUseId": null, "callId": "fallback-id"})),
             Some("fallback-id"),
         ),
+        // A blank id is absent: it would key every such call to one row.
         (
             Some(serde_json::json!({"claudecode/toolUseId": "", "callId": " \t"})),
             None,
@@ -243,6 +256,7 @@ async fn http_and_stdio_serve_identical_tools_results_and_callbacks() {
             assert_eq!(request.run_id.as_deref(), Some(RUN));
         }
     }
+    // The image-bearing verbs lift the envelope's image into its own block.
     let read = http
         .call_tool(call("read", serde_json::json!({"paths": ["cairn:~/"]})))
         .await
@@ -250,6 +264,7 @@ async fn http_and_stdio_serve_identical_tools_results_and_callbacks() {
     assert!(read.content.iter().any(|block| block.as_image().is_some()));
     assert_eq!(http_sink.requests().last().unwrap().tool_use_id, None);
 
+    // And the host saw the same callbacks, attributed to the same run.
     let strip = |sink: &RecordingSink| {
         sink.requests()
             .into_iter()
@@ -278,6 +293,7 @@ async fn http_initializes_at_the_protocol_versions_the_clis_use() {
     )
     .await;
 
+    // Codex speaks 2025-06-18; Claude falls back to 2025-11-25.
     for version in [ProtocolVersion::V_2025_06_18, ProtocolVersion::V_2025_11_25] {
         let client = http_client(&url, version.clone()).await;
         assert_eq!(client.peer_info().unwrap().protocol_version, version);
@@ -285,6 +301,8 @@ async fn http_initializes_at_the_protocol_versions_the_clis_use() {
         client.cancel().await.unwrap();
     }
 
+    // Claude tries `server/discover` at 2026-07-28 first. The server declines
+    // it, which is what sends the client to classic initialization.
     let auto = VersionedClient(ProtocolVersion::V_2025_11_25)
         .serve_with_lifecycle(
             StreamableHttpClientTransport::from_config(
@@ -362,6 +380,7 @@ async fn a_client_chosen_thread_id_never_reaches_the_host_over_http() {
     client.cancel().await.unwrap();
 }
 
+/// Raw JSON-RPC: no client SDK may add metadata or reopen the connection.
 #[tokio::test]
 async fn discovery_fallback_lists_and_calls_on_the_same_stdio_connection() {
     stdio_wire_lifecycle(true, "2025-11-25").await;
@@ -467,6 +486,7 @@ type WireLines =
     tokio::io::Lines<tokio::io::BufReader<tokio::io::ReadHalf<tokio::io::DuplexStream>>>;
 type WireWriter = tokio::io::WriteHalf<tokio::io::DuplexStream>;
 
+/// A raw stdio connection to a fixed server over `sink`, initialized.
 async fn initialized_stdio_wire(sink: Arc<RecordingSink>) -> (WireLines, WireWriter) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
     let server = CairnMcpServer::new(
@@ -504,6 +524,10 @@ async fn initialized_stdio_wire(sink: Arc<RecordingSink>) -> (WireLines, WireWri
     (lines, writer)
 }
 
+/// Send one `read` call with `meta` as its `_meta`, held by the sink, and
+/// collect every notification that precedes its response, each stamped with
+/// the virtual time since the call was sent. The connection is handed back
+/// still open, so the caller can keep listening.
 async fn held_stdio_call(
     meta: Option<serde_json::Value>,
 ) -> (
@@ -542,7 +566,8 @@ async fn held_stdio_call(
     (notifications, answered, (lines, writer))
 }
 
-// WHY: the duplex pipe has no I/O driver, so a paused clock jumps straight to the next beat.
+/// Virtual time: the duplex pipe has no I/O driver, so a paused clock advances
+/// straight to the next beat and the timings below are exact.
 #[tokio::test(start_paused = true)]
 async fn a_held_stdio_call_reports_progress_on_its_token_until_it_answers() {
     let (notifications, answered, (mut lines, _writer)) =
@@ -566,10 +591,14 @@ async fn a_held_stdio_call_reports_progress_on_its_token_until_it_answers() {
         "read still running (60s elapsed)"
     );
 
+    // Nothing follows the answer.
     let after = tokio::time::timeout(HEARTBEAT_INTERVAL * 3, lines.next_line()).await;
     assert!(after.is_err(), "a message followed the answer: {after:?}");
 }
 
+/// Once the client cancels a held call, nothing more is sent for it: no beat
+/// on a token the client has forgotten, and (rmcp drops a cancelled request's
+/// response) no answer when the held work finally finishes.
 #[tokio::test(start_paused = true)]
 async fn a_cancelled_stdio_call_stops_its_heartbeat() {
     use tokio::io::AsyncWriteExt;
@@ -603,6 +632,7 @@ async fn a_cancelled_stdio_call_stops_its_heartbeat() {
         .write_all(format!("{cancel}\n").as_bytes())
         .await
         .unwrap();
+    // Listen past the moment the held work finishes.
     let after = tokio::time::timeout(hold, lines.next_line()).await;
     assert!(
         after.is_err(),
@@ -617,6 +647,7 @@ async fn a_held_stdio_call_without_a_progress_token_hears_no_heartbeat() {
     assert!(notifications.is_empty(), "{notifications:?}");
 }
 
+/// A client that records every progress notification it hears.
 #[derive(Clone)]
 struct ProgressClient(tokio::sync::mpsc::UnboundedSender<ProgressNotificationParam>);
 
@@ -637,6 +668,8 @@ impl ClientHandler for ProgressClient {
     }
 }
 
+/// Over streamable HTTP, rmcp routes a call's progress onto that request's own
+/// response stream, so the client hears it before the result.
 #[tokio::test]
 async fn a_held_http_call_reports_progress_on_its_own_stream() {
     let every = Duration::from_millis(25);
@@ -657,14 +690,16 @@ async fn a_held_http_call_reports_progress_on_its_own_stream() {
         .await
         .expect("HTTP client initializes");
 
-    // WHY: rmcp's client stamps every request with a progress token, as the Claude CLI does.
+    // rmcp's client stamps every request with a progress token of its own, as
+    // the Claude CLI does.
     let result = client
         .call_tool(call("read", serde_json::json!({"paths": ["cairn:~/"]})))
         .await
         .unwrap();
     assert_ne!(result.is_error, Some(true));
 
-    // WHY: a notification sent before the result can reach the handler just after it.
+    // A notification that preceded the result may reach the handler just
+    // after it; let those settle before counting.
     tokio::time::sleep(every * 2).await;
     let mut beats = Vec::new();
     while let Ok(progress) = heard.try_recv() {
@@ -692,12 +727,15 @@ async fn a_held_http_call_reports_progress_on_its_own_stream() {
     client.cancel().await.unwrap();
 }
 
+/// The `run` log line once cut the redacted first command at byte 100, which
+/// panics inside a multi-byte character; the call was never answered and never
+/// reached the runner. Each case must be forwarded whole and answered.
 #[tokio::test]
 async fn a_run_with_a_multibyte_character_at_byte_100_is_forwarded_and_answered() {
-    // WHY: '✗' spans bytes 98..101 and the emoji ends at byte 100, either side of the 100-byte
-    // cut the log line once made.
+    // '✗' at bytes 98..101: the old cut fell inside it.
     let across = format!("echo {}✗ done", "a".repeat(93));
     assert_eq!(across.find('✗'), Some(98));
+    // A 4-byte emoji at bytes 96..100, ending exactly at the cut.
     let ending = format!("echo {}🙂 done", "b".repeat(91));
     assert_eq!(ending.find('🙂'), Some(96));
     for command in [across, ending] {
@@ -721,6 +759,9 @@ async fn a_run_with_a_multibyte_character_at_byte_100_is_forwarded_and_answered(
     }
 }
 
+/// A sink that panics on any call whose payload carries `PANIC_HOOK`, and
+/// otherwise answers as the host does. It keeps the outcome handles of the
+/// calls it panicked on.
 #[derive(Default)]
 struct PanicOnMarkerSink {
     panicked_callback_ids: std::sync::Mutex<Vec<Option<String>>>,
@@ -758,6 +799,10 @@ async fn send_line(
     write.write_all(line.as_bytes()).await.unwrap();
 }
 
+/// A handler that panics answers its own request id exactly once, as a tool
+/// error, and the same connection answers the next request normally. Spoken
+/// as raw JSON-RPC lines so a duplicate or missing reply cannot be hidden by a
+/// client's correlation.
 #[tokio::test]
 async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_the_next() {
     use tokio::io::{AsyncBufReadExt, BufReader};
@@ -844,7 +889,7 @@ async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_
             replies.push(message);
         }
     }
-    // WHY: a duplicate reply would follow closely, so wait briefly for one.
+    // A duplicate would follow closely; give one the chance to arrive.
     while let Ok(Ok(Some(line))) =
         tokio::time::timeout(Duration::from_millis(300), lines.next_line()).await
     {
@@ -882,6 +927,8 @@ async fn a_panicking_handler_answers_its_request_once_and_the_connection_serves_
         "{answered}"
     );
 
+    // A write that panicked after it was sent names the outcome handle the
+    // request carried, as an answer the transport lost does.
     let sent_ids = sink.panicked_callback_ids.lock().unwrap().clone();
     let write_id = sent_ids
         .iter()

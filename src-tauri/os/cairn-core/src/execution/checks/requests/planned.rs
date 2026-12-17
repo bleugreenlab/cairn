@@ -38,7 +38,7 @@ struct Snapshot {
     priority: CellPriority,
     item: PlannedCheckBatchItem,
     #[serde(skip)]
-    run_context: Option<cairn_core_base::run_context::RunContext>,
+    run_context: Option<crate::callback::run_context::RunContext>,
     // Only the three content transports are data. Launch credentials are
     // reacquired from the runner's environment, never journaled.
     //
@@ -178,7 +178,7 @@ impl Snapshot {
         id: &str,
         transport: Vec<(String, String)>,
     ) -> PlannedCheckRequest {
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let env = super::super::slot_check_env(jj.shell_env());
         let mut item = self.item.clone();
         item.env = super::super::write_check_transport_env(&env, transport);
@@ -386,9 +386,9 @@ const SETTLED_STATES: &str = "('recorded','failed','cancelled','lost')";
 /// Retire the settled write requests of `job` once it has no undelivered wave,
 /// inside the transaction that delivered its last one.
 pub(crate) async fn retire_settled_requests(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job: &str,
-) -> cairn_core_base::storage::DbResult<u64> {
+) -> crate::storage::DbResult<u64> {
     Ok(conn
         .execute(
             &format!(
@@ -847,7 +847,7 @@ pub(super) async fn rearm(orch: &Orchestrator, db: &Arc<LocalDb>, row: &CheckReq
 /// Why a row that reads granted can never hear from a lane of its own.
 fn unbacked_grant_evidence(
     row: &CheckRequestRow,
-    foreign: Option<&cairn_core_base::storage::check_lane_adoptions::Claim>,
+    foreign: Option<&crate::storage::check_lane_adoptions::Claim>,
 ) -> String {
     match foreign {
         Some(claim) => format!(
@@ -869,7 +869,7 @@ fn unbacked_grant_evidence(
 async fn claim_for(
     orch: &Orchestrator,
     row: &CheckRequestRow,
-) -> Result<Option<cairn_core_base::storage::check_lane_adoptions::Claim>, String> {
+) -> Result<Option<crate::storage::check_lane_adoptions::Claim>, String> {
     // A grant and its waiter are durable together. A progress update is not the
     // grant boundary and may have been lost with the runner.
     let identity = orch.db.local.query_opt(
@@ -877,20 +877,17 @@ async fn claim_for(
         (row.id.clone(),), |r| Ok((r.text(0)?,r.text(1)?))
     ).await.map_err(|e|e.to_string())?;
     match identity {
-        Some((request, attempt)) => cairn_core_base::storage::check_lane_adoptions::lookup(
-            &orch.db.local,
-            &request,
-            &attempt,
-        )
-        .await
-        .map_err(|e| e.to_string()),
+        Some((request, attempt)) => {
+            crate::storage::check_lane_adoptions::lookup(&orch.db.local, &request, &attempt)
+                .await
+                .map_err(|e| e.to_string())
+        }
         None => match &row.request_id {
-            Some(request) => cairn_core_base::storage::check_lane_adoptions::latest_for_request(
-                &orch.db.local,
-                request,
-            )
-            .await
-            .map_err(|e| e.to_string()),
+            Some(request) => {
+                crate::storage::check_lane_adoptions::latest_for_request(&orch.db.local, request)
+                    .await
+                    .map_err(|e| e.to_string())
+            }
             None => Ok(None),
         },
     }
@@ -1097,7 +1094,7 @@ async fn drive_inner(
                     .fleet
                     .bind_adopted(identity.clone(), &claim.executor_id)
                     .await;
-                let current = cairn_core_base::storage::check_lane_adoptions::lookup(
+                let current = crate::storage::check_lane_adoptions::lookup(
                     &orch.db.local,
                     &identity.0,
                     &identity.1,
@@ -1265,13 +1262,10 @@ async fn drive_inner(
     // physical claim `lost`, naming the refusal. The request answers with
     // that loss, never with a verdict whose recording was refused.
     if let (None, Some(identity)) = (outcome.left_running.as_ref(), returned.identity.as_ref()) {
-        let claim = cairn_core_base::storage::check_lane_adoptions::lookup(
-            &orch.db.local,
-            &identity.0,
-            &identity.1,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        let claim =
+            crate::storage::check_lane_adoptions::lookup(&orch.db.local, &identity.0, &identity.1)
+                .await
+                .map_err(|error| error.to_string())?;
         if let Some(claim) = claim.filter(|claim| claim.state == "lost") {
             let evidence = claim
                 .evidence
@@ -1639,7 +1633,7 @@ mod tests;
 pub(crate) async fn install_granted_write_for_test(
     db: &LocalDb,
     id: &str,
-    claim: &cairn_core_base::storage::check_lane_adoptions::Claim,
+    claim: &crate::storage::check_lane_adoptions::Claim,
 ) {
     let recording: super::super::CheckAdoptionRecordingPlan =
         serde_json::from_value(claim.recording_plans[0].clone()).unwrap();

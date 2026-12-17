@@ -1,10 +1,23 @@
+//! Turn boundary detection for safe message injection
+//!
+//! Detects when Claude is at a "safe" turn boundary where we can stop the
+//! session and inject a message without corrupting the conversation.
+//!
+//! Safe boundaries are:
+//! - After an assistant message with no pending tool calls
+//! - After all tool results have been received for pending tool calls
+//! - After a result:success or result:failure event
+
 use crate::agent_process::stream::TranscriptEvent;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Tracks conversation state to detect safe injection boundaries
 #[derive(Debug, Default)]
 pub struct TurnBoundaryChecker {
+    /// Tool IDs from the most recent assistant message that haven't received results yet
     pending_tool_ids: HashSet<String>,
+    /// Whether we just saw a definitive boundary (result event)
     at_definitive_boundary: bool,
 }
 
@@ -13,13 +26,17 @@ impl TurnBoundaryChecker {
         Self::default()
     }
 
+    /// Update state based on an incoming event.
+    /// Returns true if we're at a safe injection boundary after this event.
     pub fn update(&mut self, event: &TranscriptEvent) -> bool {
+        // Result events are always definitive boundaries
         if event.event_type.starts_with("result:") {
             self.pending_tool_ids.clear();
             self.at_definitive_boundary = true;
             return true;
         }
 
+        // System events don't affect boundary state
         if event.event_type.starts_with("system:") {
             return false;
         }
@@ -28,35 +45,49 @@ impl TurnBoundaryChecker {
 
         match event.event_type.as_str() {
             "assistant" => {
+                // Clear any previous pending tools
                 self.pending_tool_ids.clear();
 
+                // Check if this assistant message has tool uses
                 if let Some(ref tool_uses) = event.tool_uses {
+                    // Track all tool IDs as pending
                     for tool_use in tool_uses {
                         self.pending_tool_ids.insert(tool_use.id.clone());
                     }
+                    // Not safe - tools are pending
                     false
                 } else {
+                    // Text-only assistant response - safe to inject after
                     true
                 }
             }
             "tool_result" => {
+                // Remove the completed tool from pending set
                 if let Some(ref tool_use_id) = event.tool_use_id {
                     self.pending_tool_ids.remove(tool_use_id);
                 }
 
+                // Safe if all tools have received results
                 self.pending_tool_ids.is_empty()
             }
-            "user" => false,
+            "user" => {
+                // User events don't affect safety
+                false
+            }
             _ => false,
         }
     }
 
+    /// Get the number of pending tool calls
     #[cfg(test)]
     fn pending_tool_count(&self) -> usize {
         self.pending_tool_ids.len()
     }
 }
 
+/// Return true exactly once when a terminal artifact/tool flag is armed and the
+/// reader has reached a safe turn boundary. The caller performs the actual
+/// backend interrupt after this returns true.
 pub fn should_interrupt_terminal_tool_at_boundary(
     terminal_tool_called: &AtomicBool,
     at_boundary: bool,

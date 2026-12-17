@@ -163,8 +163,8 @@ pub(crate) fn dispatch_event_recipes(
     for recipe in recipes {
         if recipe.scope() == TriggerScope::Issue {
             if let Some(issue_id) = event_issue_id {
-                let admission = cairn_core_base::storage::run_db_blocking(|| async {
-                    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+                let admission = crate::storage::run_db_blocking(|| async {
+                    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
                         .await
                         .map_err(|error| error.to_string())?;
                     crate::upstream_contributions::filing::admit_plain_launch(&db, issue_id).await
@@ -232,7 +232,7 @@ pub(crate) fn dispatch_event_recipes(
         // The dispatcher runs on the blocking pool, so the async launch is
         // bridged through the one sanctioned bridge, as every other database
         // step here is.
-        match cairn_core_base::storage::run_db_blocking(|| {
+        match crate::storage::run_db_blocking(|| {
             start_event_triggered_execution(
                 orch,
                 &recipe,
@@ -253,7 +253,7 @@ pub(crate) fn dispatch_event_recipes(
                     );
                 }
 
-                match cairn_core_base::storage::run_db_blocking(|| {
+                match crate::storage::run_db_blocking(|| {
                     create_jobs_for_execution(orch, &execution.id)
                 }) {
                     Ok(jobs) => {
@@ -330,7 +330,7 @@ where
     T: Send + 'static,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
-    cairn_core_base::storage::run_db_blocking(move || future)
+    crate::storage::run_db_blocking(move || future)
 }
 
 fn record_trigger_sources(
@@ -347,7 +347,7 @@ fn record_trigger_sources(
         let dbs = orch.db.clone();
         let execution_id = execution_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_execution(&dbs, &execution_id)
+            crate::execution::routing::owning_db_for_execution(&dbs, &execution_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -624,7 +624,6 @@ mod tests {
         let make_snapshot = |tt: TriggerType| ExecutionSnapshot {
             contribution: None,
             cut: None,
-            adopted_branch: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

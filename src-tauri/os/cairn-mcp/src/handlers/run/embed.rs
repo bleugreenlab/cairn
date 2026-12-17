@@ -20,9 +20,9 @@
 use serde::{Deserialize, Serialize};
 
 use super::types::ItemOutcome;
+use cairn_core::internal::callback::run_context::RunContext;
 use cairn_core::internal::orchestrator::embed::{EmbedDoorRequest, EmbedOutcome, EmbedUsage};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::run_context::RunContext;
 
 const URI: &str = "cairn://models/embed";
 
@@ -167,10 +167,15 @@ async fn keep(
     let Some(run) = run_context else {
         return Kept::Unsaved;
     };
-    let db = match cairn_core_base::routing::routing_db_for_id(&orch.db, &run.run_id).await {
-        Ok(db) => db,
-        Err(error) => return Kept::Refused(format!("the run's database is unavailable: {error}")),
-    };
+    let db =
+        match cairn_core::internal::execution::routing::routing_db_for_id(&orch.db, &run.run_id)
+            .await
+        {
+            Ok(db) => db,
+            Err(error) => {
+                return Kept::Refused(format!("the run's database is unavailable: {error}"))
+            }
+        };
     cairn_core::internal::node_scratch::lifecycle::ensure_subscribed(orch);
     let scratch =
         match cairn_core::internal::node_scratch::resolve_scratch(orch, &db, &run.job_id).await {
@@ -326,7 +331,7 @@ mod tests {
     async fn embed(orch: &Orchestrator, in_run: bool, save: Option<bool>) -> ItemOutcome {
         let context = match in_run {
             true => Some(
-                cairn_core_base::run_context::lookup_run_by_id(&orch.db.local, "r")
+                cairn_core::internal::callback::run_context::lookup_run_by_id(&orch.db.local, "r")
                     .await
                     .unwrap(),
             ),
@@ -348,7 +353,7 @@ mod tests {
                 .unwrap()
                 .expect("run r's job belongs to a node")
                 .scratch;
-        let repo = cairn_core_base::node_scratch::store::open(
+        let repo = cairn_core::internal::node_scratch::store::open(
             &orch.config_dir,
             &scratch.project_id,
             &scratch.id,

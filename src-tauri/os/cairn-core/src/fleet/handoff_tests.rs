@@ -7,12 +7,12 @@ use crate::authorization::permission::{
     resolve_permission_request, test_hooks, AnswerSurface, PermissionAnswer, PermissionDecision,
     PermissionScope,
 };
+use crate::storage::RowExt;
 use cairn_common::callback_contract::{
     INLINE_DURABLE_WAIT_BUDGET, LEGACY_EXECUTOR_CALLBACK_TIMEOUT, RELAYED_FENCE_WAIT_BUDGET,
 };
 use cairn_common::executor_protocol::SandboxDenial;
 use cairn_common::executor_protocol::{CrossingAccess, CrossingRerun};
-use cairn_core_base::storage::RowExt;
 
 const RUN: &str = "run-1";
 const TURN: &str = "turn-1";
@@ -86,7 +86,7 @@ async fn fence_orchestrator_for(with_process: bool, payload: serde_json::Value) 
 }
 
 fn parent_answer(decision: PermissionDecision) -> PermissionAnswer {
-    let (actor, appearance) = cairn_core_base::run_context::AuthenticatedAgent {
+    let (actor, appearance) = crate::callback::run_context::AuthenticatedAgent {
         home: "cairn://p/prj/1/1/parent".to_string(),
         run_id: "run-parent".to_string(),
         job_id: "job-parent".to_string(),
@@ -344,9 +344,13 @@ async fn a_relayed_read_of_a_key_only_the_executor_denies_cannot_be_self_approve
     let orch = fence_orchestrator(true).await;
     let key = "/Users/remote-executor-account/.ssh/id_ed25519";
     assert!(
-        !orch.sandbox_deny_read().iter().any(|denied| {
-            cairn_core_base::services::sandbox::paths_overlap(std::path::Path::new(key), denied)
-        }),
+        !orch
+            .sandbox_deny_read()
+            .iter()
+            .any(|denied| crate::services::sandbox::paths_overlap(
+                std::path::Path::new(key),
+                denied
+            )),
         "this case is only meaningful for a path off the runner's own denylist"
     );
     let task = raise_denial(&orch, key, CrossingAccess::Read).await;

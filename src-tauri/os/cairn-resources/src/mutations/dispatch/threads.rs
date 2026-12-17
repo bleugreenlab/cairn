@@ -50,10 +50,10 @@ fn thread_model_selection(
         cairn_core::models::Model::new(model),
     ))
 }
+use cairn_core::threads::crud::by_home as thread_by_home;
 use cairn_core::threads::db_store::{
     apply_write, police, split_write_sql, RowAction, RowKey, RowTarget, WriteScope, WriteStatement,
 };
-use cairn_core_base::threads::queries::by_home as thread_by_home;
 
 fn thread_db_refusal(project: &str, home: &cairn_uri::ThreadHome, issue: Option<i32>) -> String {
     let name = home.path();
@@ -183,11 +183,11 @@ async fn thread_write_scope(
     project: &str,
     home: &cairn_uri::ThreadHome,
 ) -> Result<(WriteScope, Writer), String> {
-    use cairn_core_base::run_context::{lookup_home_uri_routed, lookup_run_routed};
+    use cairn_core::internal::callback::run_context::{lookup_home_uri_routed, lookup_run_routed};
     let (db, project_id) = project_id(orch, project).await?;
     let thread = thread_by_home(&db, &project_id, home).await?;
     let mut scope = WriteScope {
-        home: cairn_core_base::threads::queries::home_of(&thread),
+        home: cairn_core::threads::crud::home_of(&thread),
         thread_id: thread.id,
         project_id,
         project: cairn_uri::canonical_project(project),
@@ -216,7 +216,7 @@ async fn thread_write_scope(
                         "SELECT COALESCE(j.issue_id, parent.issue_id) FROM jobs j LEFT JOIN jobs parent ON parent.id = j.parent_job_id WHERE j.id = ?1",
                         (context.job_id,),
                         |row| {
-                            use cairn_core_base::storage::RowExt;
+                            use cairn_core::internal::storage::RowExt;
                             row.opt_text(0)
                         },
                     ).await.map_err(|e| e.to_string())?,
@@ -283,9 +283,10 @@ pub(super) async fn run_thread_id(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Option<String> {
-    let (context, context_db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .ok()?;
+    let (context, context_db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .ok()?;
     owning_thread_id(&context_db, &context.job_id)
         .await
         .ok()
@@ -298,9 +299,10 @@ pub(super) async fn run_thread_home(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Option<String> {
-    let (context, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .ok()?;
+    let (context, db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .ok()?;
     let thread_id = owning_thread_id(&db, &context.job_id).await.ok()??;
     let (project, home) = db
         .read(move |conn| {
@@ -391,9 +393,10 @@ pub(super) async fn child_reporting_line(
     if request.run_id.as_deref().is_none_or(str::is_empty) {
         return Ok(None);
     }
-    let (context, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .map_err(unread)?;
+    let (context, db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .map_err(unread)?;
     #[cfg(test)]
     if REPORTING_LINE_READ_FAILS.with(std::cell::Cell::get) {
         return Err(unread("injected read failure".to_string()));
@@ -517,7 +520,7 @@ pub(super) async fn issue_parents(
             let Some(row) = rows.next().await? else {
                 return Ok(None);
             };
-            use cairn_core_base::storage::RowExt;
+            use cairn_core::internal::storage::RowExt;
             let has_issue_parent = row.opt_text(0)?.is_some();
             // A thread edge whose thread row is unreadable still counts as a
             // parent: adoption must never paper over an existing edge.
@@ -576,10 +579,10 @@ async fn write_target_shape(scope: &WriteScope, table: &str) -> Result<TableShap
     if table == cairn_uri::RESERVED_TABLE_SEGMENT {
         return Err(cairn_uri::reserved_table_segment_refusal(&root));
     }
-    let db = cairn_core_base::threads::store::open(&scope.thread_id).await?;
+    let db = cairn_core::threads::db_store::open(&scope.thread_id).await?;
     cairn_core::internal::resource_support::sql_rows::load_shape(&db, table)
         .await
-        .map_err(cairn_core_base::threads::store::sanitize_error)?
+        .map_err(cairn_core::threads::db_store::sanitize_error)?
         .ok_or_else(|| cairn_core::internal::resource_support::sql_rows::no_table(&root, table))
 }
 
@@ -588,7 +591,7 @@ pub(super) async fn project_id(
     project: &str,
 ) -> Result<(std::sync::Arc<cairn_db::storage::LocalDb>, String), String> {
     let db = orch.db.for_project(project).await;
-    let id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
+    let id = cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await?;
     Ok((db, id))
 }
 
@@ -716,7 +719,7 @@ async fn mutate_db_grant(
     let by = if request.row_write_origin().is_some() {
         "operator".to_string()
     } else {
-        cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
+        cairn_core::internal::callback::run_context::lookup_home_uri_routed(&orch.db, request)
             .await
             .map_err(|e| build_failure(index, item, e))?
     };
@@ -1157,7 +1160,7 @@ pub(super) async fn dispatch(
             let mut replaced = None;
             let mut live_note = None;
             let (sql, params, action) = if mode == ChangeMode::Patch {
-                let db = cairn_core_base::threads::store::open(&scope.thread_id)
+                let db = cairn_core::threads::db_store::open(&scope.thread_id)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
                 let resolved = db_rows::resolve_row_patch(
@@ -1382,7 +1385,7 @@ pub(super) async fn dispatch(
                                 let project = project.to_string();
                                 let home = home.clone();
                                 Box::pin(async move {
-                                    cairn_core_base::threads::address::session_job_id_by_home_conn(
+                                    cairn_core::threads::session_job_id_by_home_conn(
                                         conn, &project, &home,
                                     )
                                     .await
@@ -1411,7 +1414,7 @@ pub(super) async fn dispatch(
                                 )))
                             }
                             None => {
-                                let job = cairn_core_base::jobs::queries::get_job(&db, &job_id)
+                                let job = cairn_core::jobs::queries::get_job(&db, &job_id)
                                     .await
                                     .map_err(|error| build_failure(index, item, error.to_string()))?;
                                 if job.status.is_terminal() {
@@ -1425,7 +1428,7 @@ pub(super) async fn dispatch(
                                 } else {
                                     cairn_core::internal::orchestrator::lifecycle::stop_job(orch, &job_id)
                                         .map_err(|error| build_failure(index, item, error))?;
-                                    let status = cairn_core_base::jobs::queries::get_job(&db, &job_id)
+                                    let status = cairn_core::jobs::queries::get_job(&db, &job_id)
                                         .await
                                         .map_err(|error| {
                                             build_failure(index, item, error.to_string())
@@ -1571,7 +1574,7 @@ pub(super) async fn dispatch(
                             "Patched thread {}{closed}{took}",
                             cairn_uri::build_thread_uri(
                                 project,
-                                &cairn_core_base::threads::queries::home_of(&outcome.thread)
+                                &cairn_core::threads::crud::home_of(&outcome.thread)
                             )
                         )
                     };

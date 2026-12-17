@@ -1,5 +1,22 @@
+//! Input and data types for the cairn-cmd MCP tools: the lenient `ChangeInput`
+//! carrier, the `read`/`run` inputs, and the agent-info descriptor. Pure data
+//! plus raw run-input validation; no I/O.
 use serde::{Deserialize, Serialize};
 
+/// One change item as received from the MCP client.
+///
+/// Every field is optional and `skip_serializing_if` so serde never hard-rejects
+/// a malformed item before `write()` runs: control always reaches our own
+/// validator, which owns the friendly error text. The advertised contract (the
+/// manual `JsonSchema` on `ChangeInput`) still marks `target`/`mode` required —
+/// the schema guides the model; the lenient struct is the runtime gate.
+///
+/// Scope: `#[serde(default)]` only supplies the default when a field is *absent*
+/// or null, so this disambiguates the absent/null `changes` case (the reported
+/// `-32602` symptom). A present-but-wrong-typed `changes` (e.g. a string, or an
+/// item that isn't an object) still fails rmcp deserialization before `write()`;
+/// cairn-core's `handle_write` runs the same validator on the raw `Value` and
+/// catches those shapes authoritatively.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeItemInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -10,6 +27,13 @@ pub struct ChangeItemInput {
     pub payload: Option<serde_json::Value>,
 }
 
+/// Input for canonical change tool.
+/// Manual JsonSchema impl to produce a flat, inline schema without $ref.
+///
+/// Fields are lenient (see `ChangeItemInput`). A genuinely-absent `changes`
+/// stays absent on re-serialization (`skip_serializing_if`), so the validator
+/// can emit a precise "required and not present" message instead of the opaque
+/// rmcp `-32602 missing field 'changes'`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChangeInput {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -127,6 +151,9 @@ impl ReadFileInput {
     }
 }
 
+/// Validate a normalized view without replacing the original wire input. A
+/// locally refused call has no host reply, so its notes belong on this error;
+/// a valid call keeps its raw keys for the host to normalize and report.
 pub fn validate_raw_run_input(raw: &serde_json::Value) -> Result<(), String> {
     if cairn_common::js_call::source(raw)?.is_some() {
         return Ok(());
@@ -185,9 +212,10 @@ fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
         }
         return Ok(());
     }
-    // WHY: cairn-mcp's handlers/run/resolve.rs (resolve_run_item, resolve_repl_send, resolve_code_spec)
-    // enforces these item rules again for callers that skip this preflight; change both together.
     for (i, item) in input.commands.iter().enumerate() {
+        // A `repl` key routes inline `code` into a live REPL session; it requires
+        // `code` + `interpreter` and rejects `command`/`target`. Kept in lockstep
+        // with cairn-core's `resolve_repl_send`.
         if item.repl.is_some() {
             if item.command.is_some() || item.target.is_some() {
                 return Err(format!(
@@ -205,6 +233,9 @@ fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
                 ));
             }
         }
+        // Exactly one of `command` / `target` / `code`. Kept in lockstep with
+        // cairn-core's `resolve_run_item` so a headless caller that bypasses
+        // cairn-cmd gets the same three-way exclusivity message.
         let present: Vec<&str> = [
             item.command.as_deref().map(|_| "command"),
             item.target.as_deref().map(|_| "target"),
@@ -226,6 +257,8 @@ fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
             }
             _ => {}
         }
+        // `code` requires an `interpreter`, and `interpreter` is only valid with
+        // inline `code`.
         if item.code.is_some() && item.interpreter.is_none() {
             return Err(format!(
                 "commands[{i}] has `code` but no `interpreter`; set `interpreter` to one of: typescript (ts), javascript (js), python (py)"
@@ -236,6 +269,8 @@ fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
                 "commands[{i}] has `interpreter` but no `code`; `interpreter` is only valid with inline `code`"
             ));
         }
+        // `payload` is meaningless for inline code — reject it at the front door so
+        // this edge matches cairn-core's `resolve_code_spec` (both refuse it).
         if item.code.is_some() && item.payload.is_some() {
             return Err(format!(
                 "commands[{i}] has both `code` and `payload`; inline code takes no payload"
@@ -268,6 +303,8 @@ fn validate_normalized_run_input(input: &RunInput) -> Result<(), String> {
     Ok(())
 }
 
+/// A selector that asks for nothing, or for two contradictory things, is a
+/// caller error rather than a request to interpret.
 fn validate_executor_selector(selector: &RunExecutorSelectorInput) -> Result<(), String> {
     if selector.name.is_some() && selector.os.is_some() {
         return Err(
@@ -284,6 +321,9 @@ fn validate_executor_selector(selector: &RunExecutorSelectorInput) -> Result<(),
     Ok(())
 }
 
+/// The MCP edge publishes the canonical schema but forwards the exact input.
+/// Parsing modeled fields here would discard or reject keys before the host
+/// can normalize them and report its adjustments on the actual execution reply.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(transparent)]
 pub struct RawRunInput(pub serde_json::Value);
@@ -294,7 +334,7 @@ impl schemars::JsonSchema for RawRunInput {
     }
 
     fn json_schema(generator: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        // WHY: MCP requires the input schema's root to be the object itself, not a $ref to a definition.
+        // MCP requires the root object itself, not a reference to its definition.
         RunInput::json_schema(generator)
     }
 }
@@ -656,6 +696,9 @@ mod tests {
     use super::*;
     use crate::test_support::run_input;
 
+    /// The advertised JSON-schema `mode` enum must list exactly the canonical
+    /// `ChangeMode` variants, so the schema the model sees never drifts from the
+    /// modes the shared validator accepts.
     #[test]
     fn change_input_schema_mode_enum_matches_change_mode() {
         let mut generator = schemars::SchemaGenerator::default();
@@ -676,6 +719,9 @@ mod tests {
         from_enum.sort();
         assert_eq!(from_schema, from_enum);
     }
+    /// A genuinely-absent `changes` survives the lenient deserialize + the
+    /// re-serialization the validator runs on, producing the precise "not
+    /// present" message rather than an opaque rmcp parse error.
     #[test]
     fn absent_changes_round_trips_to_not_present() {
         let input: ChangeInput = serde_json::from_str("{}").unwrap();
@@ -685,6 +731,8 @@ mod tests {
         assert!(errors[0].message.contains("was not present"));
     }
 
+    /// File target without commit_msg + a bad mode + a missing target are all
+    /// reported together in a single validation pass over the lenient input.
     #[test]
     fn multiple_problems_reported_in_one_pass_via_lenient_input() {
         let input: ChangeInput = serde_json::from_value(serde_json::json!({
@@ -732,6 +780,9 @@ mod tests {
 
     #[test]
     fn run_input_preserves_mcp_args_json() {
+        // An MCP tool call carries its named arguments in payload.args_json.
+        // The field must survive deserialize so the re-serialized payload
+        // forwarded to the backend still contains the args.
         let input = run_input(serde_json::json!({
             "commands": [
                 { "target": "cairn://mcp/axon/look", "payload": { "args_json": { "app": "Finder" } } }
@@ -742,6 +793,8 @@ mod tests {
             payload.args_json,
             Some(serde_json::json!({ "app": "Finder" }))
         );
+        // Round-trip: re-serializing the input (as `run` does before forwarding)
+        // keeps args_json intact.
         let reser = serde_json::to_value(&input).expect("serialize RunInput");
         assert_eq!(
             reser["commands"][0]["payload"]["args_json"],
@@ -749,6 +802,9 @@ mod tests {
         );
     }
 
+    /// Both selector forms survive the forward to the backend byte for byte:
+    /// the tool schema is the only place the agent's words are checked, so a
+    /// key that silently changed shape here would place work elsewhere.
     #[test]
     fn run_input_forwards_each_executor_selector_form_verbatim() {
         let named = run_input(serde_json::json!({
@@ -772,6 +828,9 @@ mod tests {
         );
     }
 
+    /// The retired placement vocabulary is refused, not ignored. A silently
+    /// dropped `constraints` block would run the batch wherever the fleet felt
+    /// like while the caller believed it had pinned a machine.
     #[test]
     fn run_input_rejects_the_retired_placement_vocabulary() {
         for retired in [
@@ -788,6 +847,7 @@ mod tests {
                 "expected a rejection for {raw}"
             );
         }
+        // A single legacy selector has one meaning and is normalized.
         let legacy = run_input(serde_json::json!({
             "commands": [{"command": "uname -m"}],
             "constraints": {"os": "linux"}
@@ -827,6 +887,8 @@ mod tests {
         assert!(error.ends_with("Nothing ran."), "{error}");
     }
 
+    /// `background` is a documented key (workflow, MCP-tool and response
+    /// targets): it reaches the backend instead of being dropped.
     #[test]
     fn background_is_forwarded() {
         let input = run_input(serde_json::json!({
@@ -839,6 +901,7 @@ mod tests {
         );
     }
 
+    /// The capture of unknown keys stays out of the schema the model reads.
     #[test]
     fn the_published_run_schema_does_not_advertise_the_capture() {
         let schema = serde_json::to_string(&schemars::schema_for!(RunInput))
@@ -847,6 +910,8 @@ mod tests {
         assert!(schema.contains("\"background\""), "{schema}");
     }
 
+    /// The retired key is refused, not advertised. Publishing it in the tool
+    /// schema would invite the very call the validator exists to reject.
     #[test]
     fn the_published_run_schema_does_not_advertise_the_retired_key() {
         let schema = serde_json::to_value(schemars::schema_for!(RunInput))
@@ -865,6 +930,9 @@ mod tests {
         );
     }
 
+    /// The preflight has no fleet: it reads a string selector provisionally to
+    /// validate the call, but forwards the agent's string untouched for the
+    /// host to confirm. Only a string that can name nothing is refused here.
     #[test]
     fn the_preflight_accepts_a_string_selector_and_forwards_it_as_written() {
         for shorthand in ["linux", " MacOS ", "bginf-studio", "not-yet-known"] {
@@ -890,6 +958,8 @@ mod tests {
         }
     }
 
+    /// `admission` is published beside `commands`, with the keys a statement
+    /// takes, and a call carrying it validates over several items.
     #[test]
     fn the_published_run_schema_offers_a_call_level_admission() {
         let schema = serde_json::to_value(schemars::schema_for!(RunInput)).unwrap();
@@ -914,6 +984,7 @@ mod tests {
         assert!(validate_raw_run_input(&call).is_ok());
     }
 
+    /// An empty selector and a self-contradicting one are caller errors.
     #[test]
     fn run_input_rejects_empty_and_contradictory_executor_selectors() {
         let empty =
@@ -973,6 +1044,8 @@ mod tests {
         );
     }
 
+    /// `from` replaces `commands`: exactly one of the two, and `patch` and a
+    /// call-level `timeout` only beside `from`.
     #[test]
     fn javascript_shapes_preserve_the_ordinary_forms() {
         use serde_json::json;

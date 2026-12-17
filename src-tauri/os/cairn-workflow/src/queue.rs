@@ -1,3 +1,6 @@
+//! Pure admission over durable rank and seat membership.
+
+/// What an entry is doing, as its jobs' stored activity says.
 pub use cairn_db::stored_status::jobs::Activity;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -8,19 +11,28 @@ pub struct QueueEntry {
     pub move_intent: bool,
 }
 
+/// An entry's place against the fleet cap. Places are one-based.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Place {
+    /// Holds a seat: `place` among the seated entries, in list order, of the
+    /// fleet cap's `of` seats.
     Seat { place: usize, of: usize },
+    /// Below the line and wanting a seat: its place among all such entries,
+    /// in list order, which is the order they are seated in as seats free.
     Line { place: usize },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueueDecision {
+    /// Holds a seat: above the running line.
     pub admitted: bool,
+    /// `None` for an entry below the line that wants no seat: it takes no
+    /// room until its work is due again.
     pub place: Option<Place>,
 }
 
 impl QueueDecision {
+    /// Its place among those waiting for a seat, when it is one of them.
     pub fn in_line(&self) -> Option<usize> {
         match self.place {
             Some(Place::Line { place }) => Some(place),
@@ -29,8 +41,10 @@ impl QueueDecision {
     }
 }
 
-// WHY: callers pass unparked entries in durable rank order, and
-// `plan_shown_move` judges move intent upstream, not here.
+/// Input is eligible, nonparked entries in durable rank order. Partition
+/// stably, then seat the first `cap`. A claim is competitive only while the
+/// explicitly moved entry is ready; whether the move landed among the seats
+/// is judged once, on the order the operator saw, when the intent is set.
 pub fn selection(entries: &[QueueEntry], cap: usize) -> Vec<(&str, QueueDecision)> {
     let mut bands = [Vec::new(), Vec::new(), Vec::new()];
     for entry in entries {

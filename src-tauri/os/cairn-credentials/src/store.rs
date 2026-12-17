@@ -1,3 +1,12 @@
+//! Credential store — file I/O for `~/.cairn/credentials.yaml`.
+//!
+//! Supports two on-disk formats:
+//! - **v1** (legacy): flat `userId/email/name/claudeAuth/codexAuth/githubToken`
+//! - **v2** (current): `version: 2` with `gitIdentities[]` and `accounts[]`
+//!
+//! v1 files are auto-migrated to v2 on load. Sensitive fields (API keys, tokens)
+//! are encrypted at rest using a machine-derived key.
+
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
@@ -11,16 +20,19 @@ use std::ops::Not;
 
 pub const CREDENTIALS_FILENAME: &str = "credentials.yaml";
 const LEGACY_FILENAME: &str = "identity.yaml";
+/// Keep the existing scope so migration serializes with credential refresh writers.
 const CREDENTIAL_STORE_LEASE: &str = "identity-store";
 
-// WHY: the store lease is best-effort, so writers sharing one staged path could
-// interleave bytes and rename a corrupt store into place.
+/// Distinguishes the staged files of concurrent writes within one process.
 static STAGE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 fn default_custom_max_output_tokens() -> i64 {
     super::DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS
 }
 
+// === V1 (legacy) on-disk format ===
+
+/// On-disk representation of identity (v1 format). Detected by absence of `version` field.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct IdentityFileV1 {
@@ -32,9 +44,10 @@ struct IdentityFileV1 {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     codex_auth: Option<CodexAuthFile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    github_token: Option<String>,
+    github_token: Option<String>, // encrypted
 }
 
+/// On-disk representation of Claude auth with encrypted token value.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum ClaudeAuthFile {
@@ -42,6 +55,7 @@ enum ClaudeAuthFile {
     ApiKey { encrypted: String },
 }
 
+/// On-disk representation of Codex auth with encrypted value.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 enum CodexAuthFile {
@@ -49,6 +63,9 @@ enum CodexAuthFile {
     ApiKey { encrypted: String },
 }
 
+// === V2 (current) on-disk format ===
+
+/// On-disk representation of the credential store (v2 format).
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CredentialStoreFile {
@@ -74,6 +91,12 @@ struct GitIdentityFile {
     sort_order: i32,
 }
 
+/// On-disk provider id.
+///
+/// `bginf` is a retired id: it held the token for bginf's control service,
+/// which Cairn read its inference records from until bginf retired. Such
+/// rows are readable only so an existing file still parses, and are dropped
+/// when the file loads, as `local_cli` rows are; nothing writes one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ProviderFile {
     Current(ApiProvider),
@@ -126,6 +149,11 @@ struct AccountFile {
     health: Option<super::ProviderAccountHealth>,
 }
 
+/// On-disk account provenance.
+///
+/// `local_cli` is a retired shape: ambient CLI accounts used to be written
+/// here. The runtime model has no such source any more, so those rows are
+/// dropped when the file loads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum SourceFile {
@@ -134,6 +162,10 @@ enum SourceFile {
     Server,
 }
 
+/// On-disk credential shape.
+///
+/// `local_cli` is likewise retired and readable only so an existing file still
+/// parses; nothing writes it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "type")]
 enum AuthFile {
@@ -143,6 +175,13 @@ enum AuthFile {
     OAuthToken { encrypted: String },
     #[serde(rename = "base_url")]
     BaseUrl { url: String },
+    /// One Actual target. The endpoint and the cluster pin are plain connection
+    /// metadata; the relay credential is encrypted at rest exactly like any
+    /// other secret, so a target that gains a key does not become a plaintext
+    /// credential on disk.
+    // The rest of `credentials.yaml` is camelCase, so these multi-word fields say
+    // so explicitly; without it they would be the only snake_case keys in the
+    // file.
     #[serde(rename = "actual_target", rename_all = "camelCase")]
     ActualTarget {
         kind: ActualTargetKind,
@@ -152,12 +191,24 @@ enum AuthFile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_id: Option<String>,
     },
+    /// One named custom provider. Where to reach it, what it speaks, and how
+    /// its models are known are plain configuration; the bearer key and every
+    /// operator header VALUE are encrypted at rest, because the only reason to
+    /// add a header to an inference endpoint is to authenticate to it.
+    ///
+    /// Header values are sealed together as one JSON blob rather than one
+    /// ciphertext each. Encrypting them individually would publish how many
+    /// there are and how long each one is, and would let a file editor reorder
+    /// or drop one without the seal noticing.
     #[serde(rename = "custom_endpoint", rename_all = "camelCase")]
     CustomEndpoint {
         base_url: String,
         protocol: CustomProtocol,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         encrypted_api_key: Option<String>,
+        /// Header names in order, paired positionally with the decrypted
+        /// values. Names are not secret and stay readable so an operator can
+        /// see what a provider sends without decrypting anything.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         header_names: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -167,13 +218,17 @@ enum AuthFile {
         sampling: CustomSampling,
         #[serde(default = "default_custom_max_output_tokens")]
         max_output_tokens: i64,
+        /// Declared embedding models; not secret.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         embeddings: Vec<crate::CustomEmbeddingModel>,
+        /// Not secret: what an image server can draw.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         images: Option<Box<cairn_models_types::image::ImageCapabilities>>,
     },
     #[serde(rename = "local_cli")]
     LocalCli,
+    /// A managed Claude account. A row written before Cairn held its tokens
+    /// has no `encryptedOauth` and still parses, as "not yet harvested".
     #[serde(rename = "claude_profile", rename_all = "camelCase")]
     ClaudeProfile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -181,6 +236,7 @@ enum AuthFile {
     },
 }
 
+/// Intermediate struct to detect format version during load.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct VersionProbe {
@@ -188,6 +244,10 @@ struct VersionProbe {
     version: Option<u32>,
 }
 
+// === Public API ===
+
+/// Presence, including an unreadable or dangling canonical entry. Such an
+/// entry must produce an error, never cause fallback to retired credentials.
 fn file_entry_exists(path: &Path) -> Result<bool, String> {
     match std::fs::symlink_metadata(path) {
         Ok(_) => Ok(true),
@@ -196,26 +256,35 @@ fn file_entry_exists(path: &Path) -> Result<bool, String> {
     }
 }
 
+/// Load credential store from `<config_dir>/credentials.yaml`.
+///
+/// Returns `None` if the file doesn't exist. Automatically migrates v1 → v2.
 pub fn load_credential_store(config_dir: &Path) -> Result<Option<CredentialStore>, String> {
     let canonical = config_dir.join(CREDENTIALS_FILENAME);
     if file_entry_exists(&canonical)? {
         let (store, needs_write) = decode_store(config_dir, &canonical)?;
+        // Atomic replacement makes ordinary reads safe without a writer lease.
         if !needs_write {
             return Ok(Some(store));
         }
     } else if !file_entry_exists(&config_dir.join(LEGACY_FILENAME))? {
         return Ok(None);
     }
+    // Re-read after acquiring the lease: a writer may have rotated a token
+    // since the initial inspection. Only the newly read state can be migrated.
     let lease = store_lease(config_dir);
     read_credential_store(config_dir, lease.is_some())
 }
 
+/// Load under the writer's existing lease, including filename migration.
 fn read_credential_store(
     config_dir: &Path,
     leased: bool,
 ) -> Result<Option<CredentialStore>, String> {
     let canonical = config_dir.join(CREDENTIALS_FILENAME);
     let legacy = config_dir.join(LEGACY_FILENAME);
+    // An existing canonical file is authoritative, including when it is invalid.
+    // Never resurrect stale credentials from the old filename after a rotation.
     if file_entry_exists(&canonical)? {
         let (store, needs_write) = decode_store(config_dir, &canonical)?;
         if needs_write {
@@ -231,14 +300,20 @@ fn read_credential_store(
     if !leased {
         return Err("Cannot migrate identity.yaml without the credential store lease".into());
     }
+    // Decode before publishing. A malformed or undecryptable legacy file stays
+    // intact; v1 conversion and retired-login pruning are persisted once below.
     let (store, _) = decode_store(config_dir, &legacy)?;
     write_credential_store(config_dir, &store)?;
+    // Publication completed atomically before retiring the old source.
+    // If removal fails, canonical precedence still prevents stale fallback.
     if let Err(error) = std::fs::remove_file(&legacy) {
         log::warn!("Migrated credentials but could not remove identity.yaml: {error}");
     }
     Ok(Some(store))
 }
 
+/// Decode the file and report whether its schema or retired accounts need a write.
+/// Parsing never mutates files; callers choose when they hold the writer lease.
 fn decode_store(config_dir: &Path, path: &Path) -> Result<(CredentialStore, bool), String> {
     let content = std::fs::read_to_string(path)
         .map_err(|e| format!("Failed to read credential file: {}", e))?;
@@ -250,6 +325,7 @@ fn decode_store(config_dir: &Path, path: &Path) -> Result<(CredentialStore, bool
 
     match probe.version {
         Some(2) => {
+            // V2 format — parse directly
             let file: CredentialStoreFile = serde_yaml::from_str(&content)
                 .map_err(|e| format!("Failed to parse v2 credential file: {}", e))?;
             let (mut store, retired) = store_from_v2_file(file, &machine_id)?;
@@ -257,6 +333,7 @@ fn decode_store(config_dir: &Path, path: &Path) -> Result<(CredentialStore, bool
             Ok((store, retired))
         }
         None | Some(1) => {
+            // V1 or unversioned — migrate
             let file: IdentityFileV1 = serde_yaml::from_str(&content)
                 .map_err(|e| format!("Failed to parse v1 credential file: {}", e))?;
             let mut store = migrate_v1_to_store(file, &machine_id)?;
@@ -268,17 +345,36 @@ fn decode_store(config_dir: &Path, path: &Path) -> Result<(CredentialStore, bool
     }
 }
 
+/// Save credential store to `<config_dir>/credentials.yaml` in v2 format.
+///
+/// Serialized machine-wide against every other writer of this file, because
+/// several Cairn processes share one `CAIRN_HOME`.
 pub fn save_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<(), String> {
     let _lease = store_lease(config_dir);
     write_credential_store(config_dir, store)
 }
 
+/// Read the store, change it, and write it back without leaving a window in
+/// which another process can publish between the read and the write.
+///
+/// This is the only correct way to change one field of the credential store from a
+/// process that may be holding a stale copy. Plain `save_credential_store` writes
+/// a whole store, so a caller that loaded it minutes ago silently reverts
+/// everything another process published since — including a rotating OAuth token
+/// whose old value is already spent and unrecoverable.
+///
+/// The mutator's `Ok` return is handed back alongside the store as it was
+/// written, so a caller can publish and learn the published state in one step.
+/// An `Err` from the mutator leaves the file untouched.
 pub fn update_credential_store<T>(
     config_dir: &Path,
     fallback: Option<CredentialStore>,
     mutate: impl FnOnce(&mut CredentialStore) -> Result<T, String>,
 ) -> Result<(T, CredentialStore), String> {
     let lease = store_lease(config_dir);
+    // The file is authoritative whenever there is one. `fallback` covers the
+    // home that has not written one yet, where the caller's copy is all there
+    // is and there is nothing newer to have missed.
     let mut store = read_credential_store(config_dir, lease.is_some())?
         .or(fallback)
         .ok_or_else(|| "No credential store to update".to_string())?;
@@ -287,6 +383,12 @@ pub fn update_credential_store<T>(
     Ok((outcome, store))
 }
 
+/// Take the machine-wide lease that serializes writers of `credentials.yaml`.
+///
+/// Best-effort by design: a home where the lock file cannot be created is
+/// unusual, and an credential store that refuses to save is worse than one written
+/// unserialized. The write itself is atomic either way, so the cost of losing
+/// the lease is a lost update, not a corrupt file.
 fn store_lease(config_dir: &Path) -> Option<super::lease::CredentialLease> {
     match super::lease::acquire_credential_lease(
         config_dir,
@@ -301,10 +403,16 @@ fn store_lease(config_dir: &Path) -> Option<super::lease::CredentialLease> {
     }
 }
 
+/// Write the store without taking the lease. Callers must already hold it.
+///
+/// Written to a sibling temp file and renamed into place, so a concurrent reader
+/// sees either the whole previous store or the whole new one. A reader is not
+/// asked to take the lease at all; atomic replacement is what makes that safe.
 fn write_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<(), String> {
     let machine_id = get_machine_id();
     let file = store_to_v2_file(store, &machine_id)?;
 
+    // Ensure directory exists
     std::fs::create_dir_all(config_dir)
         .map_err(|e| format!("Failed to create config directory: {}", e))?;
 
@@ -313,6 +421,11 @@ fn write_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<
     let content = format!("# Cairn Credentials (v2)\n{}", yaml);
 
     let path = config_dir.join(CREDENTIALS_FILENAME);
+    // Unique per write, not merely per process. The lease normally keeps writers
+    // apart, but it is best-effort, and two threads sharing one staged path
+    // would interleave their bytes and rename the result into place — turning
+    // the documented cost of losing the lease from a lost update into a corrupt
+    // store.
     let staged = config_dir.join(format!(
         "{CREDENTIALS_FILENAME}.{}.{}.tmp",
         std::process::id(),
@@ -321,8 +434,8 @@ fn write_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<
     std::fs::write(&staged, content)
         .map_err(|e| format!("Failed to write credential file: {}", e))?;
 
-    // WHY: Unix only (Windows has no mode bits); set before the rename so the store
-    // is never reachable under its name with wider permissions.
+    // Set restrictive permissions on Unix, before the file is reachable under
+    // its real name rather than after.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -340,6 +453,7 @@ fn write_credential_store(config_dir: &Path, store: &CredentialStore) -> Result<
     Ok(())
 }
 
+/// Check whether an credential file exists in the config directory.
 pub fn credential_store_exists(config_dir: &Path) -> bool {
     config_dir.join(CREDENTIALS_FILENAME).exists() || config_dir.join(LEGACY_FILENAME).exists()
 }
@@ -349,6 +463,9 @@ fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<Credent
     let mut retired_logins = Vec::new();
     let now = chrono::Utc::now().timestamp();
 
+    // Migrate Claude auth. A v1 setup token is the oldest form of the shape
+    // this model dropped, so it retires here rather than migrating forward
+    // into an account nothing can use.
     match file.claude_auth {
         Some(ClaudeAuthFile::OAuthToken { .. }) => retired_logins.push(RetiredLogin {
             label: "Anthropic".to_string(),
@@ -375,6 +492,7 @@ fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<Credent
         None => {}
     }
 
+    // Migrate Codex auth
     if let Some(codex_file) = file.codex_auth {
         let auth = match codex_file {
             CodexAuthFile::OAuthToken { encrypted } => ProviderAuth::OAuthToken {
@@ -401,6 +519,7 @@ fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<Credent
         });
     }
 
+    // Migrate GitHub token
     if let Some(encrypted) = file.github_token {
         let token = decrypt_credential(&encrypted, machine_id)?;
         accounts.push(ProviderAccount {
@@ -432,10 +551,20 @@ fn migrate_v1_to_store(file: IdentityFileV1, machine_id: &str) -> Result<Credent
         }],
         project_overrides: Default::default(),
         retired_logins,
+        // Stamped by `load_credential_store`, which is the only caller and the
+        // only place that knows which root this file came from.
         config_dir: std::path::PathBuf::new(),
     })
 }
 
+/// Load a v2 file, dropping credential shapes the model no longer accepts.
+///
+/// Returns the store and whether anything was dropped, so the caller can write
+/// the pruned file back. Two shapes go: ambient CLI rows (any provider) and
+/// Anthropic setup tokens. Anthropic ones leave a `RetiredLogin` behind — the
+/// user chose that credential, and needs to be told it is gone and that signing
+/// in again creates a managed profile. OpenAI's ambient row was already
+/// unusable before this and leaves nothing.
 fn store_from_v2_file(
     file: CredentialStoreFile,
     machine_id: &str,
@@ -548,6 +677,8 @@ fn store_from_v2_file(
                     .map(|encrypted| decrypt_credential(&encrypted, machine_id))
                     .transpose()?,
             },
+            // Both retired shapes are handled above; a `local_cli` row never
+            // reaches here.
             AuthFile::LocalCli => continue,
         };
         accounts.push(ProviderAccount {
@@ -592,6 +723,7 @@ fn store_from_v2_file(
             git_identities,
             project_overrides: file.project_overrides,
             retired_logins,
+            // Stamped by `load_credential_store`, which knows the root.
             config_dir: std::path::PathBuf::new(),
         },
         migrated,
@@ -806,6 +938,8 @@ mod tests {
         }
     }
 
+    // === V2 format tests ===
+
     #[test]
     fn test_v2_save_and_load_roundtrip() {
         let dir = TempDir::new().unwrap();
@@ -876,6 +1010,10 @@ mod tests {
         assert!(raw.contains("type: base_url"), "got: {raw}");
     }
 
+    /// The endpoint and cluster pin stay readable (they are connection
+    /// metadata), while the relay credential is encrypted like any other
+    /// secret. Both halves are asserted against the bytes on disk, because a
+    /// round-trip alone would pass just as happily if the key were plaintext.
     #[test]
     fn an_actual_relay_target_encrypts_only_its_credential_on_disk() {
         let dir = TempDir::new().unwrap();
@@ -993,6 +1131,9 @@ mod tests {
 
     #[test]
     fn legacy_anthropic_logins_are_retired_on_load_and_pruned_from_disk() {
+        // The acceptance case for an existing install: a store carrying an
+        // ambient CLI row and a setup token loads cleanly, keeps the accounts
+        // that are still credentials, and can explain the two that went.
         let dir = TempDir::new().unwrap();
         let machine_id = get_machine_id();
         let encrypted = encrypt_credential("sk-ant-setup-token", &machine_id).unwrap();
@@ -1052,9 +1193,13 @@ accounts:
             ]
         );
 
+        // The pruned store is written back, so the notice survives a restart
+        // and the dropped rows do not come back.
         let reloaded = load_credential_store(dir.path()).unwrap().unwrap();
         assert_eq!(reloaded.accounts.len(), 1);
         assert_eq!(reloaded.retired_logins.len(), 2);
+        // The retired entries name the shapes they used to have, so look for
+        // the account fields specifically rather than the words.
         let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
         assert!(!raw.contains("type: local_cli"), "got: {raw}");
         assert!(!raw.contains("source: local_cli"), "got: {raw}");
@@ -1112,8 +1257,16 @@ accounts:
         assert!(serde_yaml::from_str::<ProviderFile>("nonsense").is_err());
     }
 
+    // === V1 migration tests ===
+
+    // === Backward-compatible API tests ===
+
+    // === Additional coverage ===
+
     #[test]
     fn a_loaded_store_knows_the_root_it_came_from() {
+        // Managed profiles live under this root, so a store that could not name
+        // it resolved sessions to a different directory than sign-in wrote.
         let dir = TempDir::new().unwrap();
         let store = credential_store("test", vec![], vec![]);
         save_credential_store(dir.path(), &store).unwrap();
@@ -1209,6 +1362,8 @@ accounts:
 
         let file = store_to_v2_file(&store, machine).unwrap();
         let yaml = serde_yaml::to_string(&file).unwrap();
+        // Nothing secret is legible on disk; the header NAMES are, so an
+        // operator can see what a provider sends without decrypting anything.
         assert!(!yaml.contains("sk-secret-value"), "{yaml}");
         assert!(!yaml.contains("tenant-secret"), "{yaml}");
         assert!(!yaml.contains("route-secret"), "{yaml}");
@@ -1261,6 +1416,10 @@ accounts:
 
     #[test]
     fn a_tampered_custom_endpoint_refuses_to_load() {
+        // Header names are readable on disk and their values are sealed as one
+        // blob. Adding a name by hand therefore desynchronizes the pair, and a
+        // provider that silently sent the wrong header value would be worse
+        // than one that refuses to load.
         let machine = "test-machine";
         let account = configured_account(
             "acc_spark",
@@ -1316,6 +1475,8 @@ accounts:
 
         let store = load_credential_store(dir.path()).unwrap().unwrap();
         assert!(store.accounts.is_empty());
+        // An ambient OpenAI row was never a usable credential, so it goes
+        // without a notice.
         assert!(store.retired_logins.is_empty());
     }
 
@@ -1328,6 +1489,8 @@ accounts:
 
     #[test]
     fn test_v2_oauth_token_alias_on_disk() {
+        // AuthFile::OAuthToken should deserialize from "o_auth_token" alias
+        // (matches what older versions might write)
         let dir = TempDir::new().unwrap();
         let machine_id = get_machine_id();
         let encrypted = encrypt_credential("my-oauth-token", &machine_id).unwrap();
@@ -1351,6 +1514,7 @@ accounts:
         );
         std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
 
+        // Should parse without error (alias handling)
         let store = load_credential_store(dir.path())
             .expect("Failed to parse o_auth_token alias")
             .expect("Store should not be None");
@@ -1364,6 +1528,7 @@ accounts:
     fn test_v1_migration_preserves_credentials() {
         let dir = TempDir::new().unwrap();
 
+        // Write v1 format directly
         let machine_id = get_machine_id();
         let v1_file = IdentityFileV1 {
             user_id: "local-v1-user".into(),
@@ -1381,11 +1546,13 @@ accounts:
         let content = format!("# Cairn User Identity\n{}", yaml);
         std::fs::write(dir.path().join(CREDENTIALS_FILENAME), content).unwrap();
 
+        // Load should migrate to v2
         let store = load_credential_store(dir.path()).unwrap().unwrap();
 
         assert_eq!(store.git_identities.len(), 1);
         assert_eq!(store.git_identities[0].email, "v1@example.com");
 
+        // Should have 3 accounts (Anthropic, OpenAI, GitHub)
         assert_eq!(store.accounts.len(), 3);
 
         let anthropic = store
@@ -1418,6 +1585,7 @@ accounts:
             other => panic!("Expected ApiKey, got {:?}", other),
         }
 
+        // Verify the file was migrated on disk to v2
         let raw = std::fs::read_to_string(dir.path().join(CREDENTIALS_FILENAME)).unwrap();
         assert!(raw.contains("version: 2"));
     }
@@ -1644,6 +1812,7 @@ codexAuth:
             tx.send(load_credential_store(&path)).unwrap();
         });
         let result = rx.recv_timeout(std::time::Duration::from_secs(2));
+        // Release before asserting, so a regressed reader can finish and join.
         drop(lease);
         reader.join().unwrap();
         let store = result

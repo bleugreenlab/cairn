@@ -10,11 +10,11 @@ use super::{HttpUsageExt, TurnToolCall, TurnUsage};
 use crate::agent_process::stream::{TokenCounts, ToolUseInfo, TranscriptEvent};
 use crate::callback::dispatch_types::DispatchOutput;
 use crate::orchestrator::Orchestrator;
+use crate::storage::LocalDb;
 use crate::transcripts::stream_store::{
     append_chunks, finalize_stream_emit, insert_event_emit, open_stream,
     process_post_commit_outbox, EmitDelta, EventInsert, StreamAccumulator, StreamChunkInput,
 };
-use cairn_core_base::storage::LocalDb;
 use cairn_session::agent_process::stream::TranscriptJson;
 use serde_json::{json, Value};
 use std::sync::Arc;

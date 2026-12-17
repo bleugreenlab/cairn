@@ -1,12 +1,27 @@
+//! Tagged compression for archived event payloads.
+//!
+//! Each compressed payload is stored next to a per-row codec marker so that
+//! decompression stays stable forever: adding a future codec never changes how
+//! existing rows are read.
+
+/// zstd compression level for archived payloads. Level 3 is zstd's default and a
+/// good ratio/speed balance for the small text payloads events carry.
 const ZSTD_LEVEL: i32 = 3;
 
+/// Codec marker for an uncompressed payload.
 pub const CODEC_NONE: &str = "none";
+/// Codec marker for a zstd-compressed payload (version 1).
 pub const CODEC_ZSTD_V1: &str = "zstd_v1";
 
+/// Compress `data` with zstd, to be stored alongside the [`CODEC_ZSTD_V1`] marker.
 pub fn compress(data: &[u8]) -> Result<Vec<u8>, String> {
     zstd::encode_all(data, ZSTD_LEVEL).map_err(|e| format!("zstd compression failed: {e}"))
 }
 
+/// Decompress `blob` according to its stored `codec` marker.
+///
+/// The marker — not the call site — decides how bytes are read, so rows written
+/// under one codec keep decoding correctly after newer codecs are introduced.
 pub fn decompress(codec: &str, blob: &[u8]) -> Result<Vec<u8>, String> {
     match codec {
         CODEC_ZSTD_V1 => {

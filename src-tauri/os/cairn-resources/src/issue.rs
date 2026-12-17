@@ -1,3 +1,5 @@
+//! Issue detail resource reader.
+
 use cairn_db::turso::params;
 
 use super::common::{
@@ -6,11 +8,13 @@ use super::common::{
     visible_job_node_segment, ResourceJob, JOB_COLUMNS,
 };
 
+use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
 use cairn_core::issues::relations;
 use cairn_core::models::{ExecutionSnapshot, RecipeNodeType};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_uri::{build_issue_comment_uri, build_issue_uri, build_node_uri};
 
+/// Project the issue's stored resolution or a named current facet with its
+/// own date, never the date of an unrelated issue edit.
 pub(super) async fn dated_lifecycle_rows(
     conn: &cairn_db::storage::TrackedConnection,
     ids: Vec<String>,
@@ -66,6 +70,8 @@ pub(super) async fn dated_lifecycle_rows(
             }
         }
         for approval in pending_approvals_conn(conn, &scope).await? {
+            // The Children census also prefers an actionable approval over a
+            // deferral, and keeps pending approvals in publication order.
             let entry = pending
                 .entry(approval.issue_id.clone())
                 .or_insert_with(|| approval.clone());
@@ -158,6 +164,7 @@ struct IssuePrSummary {
     resolved_at: Option<i64>,
 }
 
+/// The canonical URI of a thread, from its id.
 async fn thread_uri_for_id(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
@@ -187,6 +194,10 @@ async fn render_family_block(
     parent_thread_id: Option<&str>,
 ) -> String {
     let mut lines = Vec::new();
+    // One parent line whichever kind the edge names — the two columns are
+    // exclusive, and an issue owned by a thread is no more parentless than one
+    // owned by an issue. Without this the overview of an adopted issue reads
+    // exactly like an orphan's while the thread's census lists it.
     if let Some(parent_issue_id) = parent_issue_id {
         if let Ok(parent_uri) = relations::issue_uri_for_id(conn, parent_issue_id).await {
             lines.push(format!("Parent: `{parent_uri}`"));
@@ -292,6 +303,12 @@ async fn render_possibly_related_block(
     }
 }
 
+/// `db` owns this issue's rows — the private database, or the team replica for
+/// a shared project. `local` is always the private one: the alias registries a
+/// principal resolves against live there and nowhere else.
+///
+/// `upstream` is the issue's "Upstream PR" section, placed after its family;
+/// empty when the issue stewards no upstream PR.
 pub(super) async fn read_issue_with_sections(
     db: &LocalDb,
     local: &LocalDb,
@@ -310,7 +327,9 @@ pub(super) async fn read_issue_with_sections(
             Ok(parts) => parts,
             Err(error) => return Err(error),
         };
-    let created_by = cairn_core_base::identity::display::display_for(
+    // The author's display name reads the private database's alias
+    // registries, so it is resolved after the issue's read has released.
+    let created_by = cairn_core::identity::display::display_for(
         local,
         authorship.as_ref().map(|value| &value.author),
         authorship.as_ref().map(|value| &value.appearance),
@@ -353,6 +372,9 @@ pub(super) async fn read_issue_with_sections(
     ))
 }
 
+/// The "Upstream PR" section of an issue that stewards an upstream pull
+/// request, empty for every other issue. Renders the last observed state
+/// without contacting GitHub.
 pub(super) async fn upstream_pr_section(db: &LocalDb, project_key: &str, number: i32) -> String {
     use cairn_db::storage::upstream_contributions as store;
     let issue = db
@@ -434,6 +456,8 @@ fn render_upstream_pr(
              done and its close resolves it closed, except that a failed issue is left failed.\n",
             row.state.as_str()
         )),
+        // Between rounds the issue reads `complete`: the round was pushed or
+        // is waiting on the operator, and the PR waits on upstream.
         _ if issue_status == "complete" => out.push_str(&format!(
             "- waiting on upstream review of {pr} (state {}, observed {observed})\n",
             row.state.as_str()
@@ -534,29 +558,9 @@ mod upstream_pr_tests {
     }
 }
 
-async fn merge_queue_lines(conn: &cairn_db::storage::TrackedConnection, issue_id: &str) -> String {
-    use cairn_db::storage::{merge_queue, merge_queue_fixes};
-    let mut out = String::new();
-    if let Ok(Some(entry)) = merge_queue::active_entry_for_issue_conn(conn, issue_id).await {
-        let since = cairn_core::internal::clock::stamp(entry.first_checked_in_at_ms / 1000)
-            .unwrap_or_else(|| "unknown".to_string());
-        out.push_str(&format!(
-            "Merge queue: checked in (entry `{}`, {}, since {since})\n",
-            entry.id,
-            entry.state.as_str()
-        ));
-    }
-    if let Ok(Some(fix)) = merge_queue_fixes::open_for_issue_conn(conn, issue_id).await {
-        out.push_str(&format!(
-            "Merge queue: queue-fix round {} in progress (entry `{}` ejected, {})\n",
-            fix.fix_round + 1,
-            fix.entry_id,
-            fix.ejection.replace('_', " ")
-        ));
-    }
-    out
-}
-
+/// The issue page around its "Created by" line: everything before it, the
+/// authorship that line names, and everything after it. Statements, and the
+/// formatting of the rows they return, only; it runs inside the read.
 async fn render_issue_parts(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -564,15 +568,17 @@ async fn render_issue_parts(
 ) -> Result<
     (
         String,
-        Option<cairn_core_base::issues::authorship::IssueAuthorship>,
+        Option<cairn_core::issues::crud::IssueAuthorship>,
         String,
         String,
         String,
     ),
     String,
 > {
+    // Get project
     let project_ctx = lookup_project_by_key(conn, project_key).await?;
 
+    // The issue by its key, then its row (description is Nullable).
     let issue_key = cairn_db::storage::address_lookup::issue_id(
         conn,
         &project_ctx.project_id,
@@ -611,7 +617,7 @@ async fn render_issue_parts(
     ) = match issue_rows.next().await {
         Ok(Some(row)) => {
             let parsed: DbResult<_> = (|| {
-                let authorship = cairn_core_base::issues::authorship::decode_issue_authorship(
+                let authorship = cairn_core::issues::crud::decode_issue_authorship(
                     row.opt_text(7)?,
                     row.opt_text(8)?,
                 )?;
@@ -640,15 +646,18 @@ async fn render_issue_parts(
     };
 
     let description = description.unwrap_or_default();
-    let labels = cairn_core_base::labels::attach::list_labels_for_issue(conn, &issue_id)
+    let labels = cairn_core::labels::attach::list_labels_for_issue(conn, &issue_id)
         .await
         .unwrap_or_default();
 
+    // Format header
     let created_date = cairn_core::internal::clock::date(created_at as i64)
         .unwrap_or_else(|| "Unknown".to_string());
 
     let mut head = format!("# {}/{}: {}\n\n", project_key, number, title);
     head.push_str(&format!("Status: {} | Created: {}\n", status, created_date));
+    // A done issue names what resolved it: the report that was its work, or
+    // nothing when it was marked done by hand with no confirmed report.
     if let Some((done_at, uri, title)) = &done {
         let when =
             cairn_core::internal::clock::date(*done_at).unwrap_or_else(|| "Unknown".to_string());
@@ -659,7 +668,6 @@ async fn render_issue_parts(
         };
         head.push_str(&format!("Resolved: done {when}{what}\n"));
     }
-    head.push_str(&merge_queue_lines(conn, &issue_id).await);
     let duplicates = cairn_core::issues::duplicates::of_issue_conn(conn, &issue_id)
         .await
         .map_err(|error| storage_error("Failed to load duplicates", error))?;
@@ -684,6 +692,7 @@ async fn render_issue_parts(
         ));
     }
 
+    // Get PR data for this issue (via merge_requests)
     let pr: Option<IssuePrSummary> = match conn
         .query(
             "
@@ -713,6 +722,9 @@ async fn render_issue_parts(
         Err(_) => None,
     };
 
+    // A non-positive number is not a pull-request binding: rendering "PR: #0"
+    // here is what let a phantom binding pass for a real pull request on the
+    // issue's own summary. See `bound_pr_number` in `pr_data::actions::context`.
     if let Some(IssuePrSummary {
         number: Some(pr_number),
         url: Some(pr_url),
@@ -762,6 +774,7 @@ async fn render_issue_parts(
 
     let before_endorsements = std::mem::take(&mut output);
 
+    // Description
     if !description.is_empty() {
         output.push_str("## Description\n\n");
         output.push_str(&description);
@@ -775,6 +788,7 @@ async fn render_issue_parts(
         )),
     }
 
+    // Comments (inlined)
     let mut comment_rows: Vec<(i64, String, String, i32)> = Vec::new();
     if let Ok(mut rows) = conn
         .query(
@@ -803,6 +817,8 @@ async fn render_issue_parts(
         for (seq, content, source, comment_created_at) in &comment_rows {
             let comment_date = cairn_core::internal::clock::stamp(*comment_created_at as i64)
                 .unwrap_or_else(|| "Unknown".to_string());
+            // `[#N]` is the per-issue comment seq: the addressable id for
+            // `cairn://p/PROJECT/NUMBER/comments/N` (edit/delete).
             output.push_str(&format!("[#{}] [{}] {}\n", seq, source, comment_date));
             output.push_str(content);
             output.push_str("\n\n");
@@ -811,9 +827,14 @@ async fn render_issue_parts(
 
     output.push_str(&render_possibly_related_block(conn, &issue_id).await);
 
+    // Nodes - grouped by execution
     output.push_str("## Nodes\n\n");
     output.push_str(&format!("`{}`\n", build_issue_uri(project_key, number)));
 
+    // Get executions ordered by started_at, carrying the `seq` column. Every
+    // node URI is addressed by `seq` (not positional index) so the tree agrees
+    // with the read resolver and watch `detail_uri`, which both key on
+    // `executions.seq` (CAIRN-1222).
     let mut executions: Vec<(String, i64)> = Vec::new();
     if let Ok(mut rows) = conn
         .query(
@@ -839,6 +860,8 @@ async fn render_issue_parts(
         return Ok((head, authorship, before_endorsements, output, issue_id));
     }
 
+    // A held execution has no nodes, so its gate census is the only thing
+    // under its line — and the only thing saying why it has none.
     let mut gate_census =
         match cairn_core::internal::execution::gates::census::census_for_executions_conn(
             conn,
@@ -850,6 +873,8 @@ async fn render_issue_parts(
         .await
         {
             Ok(census) => census,
+            // Absent census lines would read as "nothing is held"; say instead
+            // that they could not be read.
             Err(error) => {
                 output.push_str(&format!("  (gate census unavailable: {error})\n"));
                 Default::default()
@@ -863,6 +888,7 @@ async fn render_issue_parts(
             output.push_str(&format!("│  {}\n", census.summary));
         }
 
+        // Get jobs for this execution
         let job_sql = format!(
             "
             SELECT {JOB_COLUMNS}
@@ -880,6 +906,7 @@ async fn render_issue_parts(
             }
         }
 
+        // Separate top-level and task jobs
         let top_level: Vec<&ResourceJob> = exec_jobs
             .iter()
             .filter(|j| j.parent_job_id.is_none())
@@ -889,6 +916,9 @@ async fn render_issue_parts(
             .filter(|j| j.parent_job_id.is_some())
             .collect();
 
+        // Top-level action_runs (e.g. a `pr` node) are nodes too — enumerate
+        // them beside the job nodes so the tree URIs match the read resolver
+        // (CAIRN-1222).
         let mut action_nodes: Vec<(String, String, Option<String>)> = Vec::new();
         if let Ok(mut rows) = conn
             .query(
@@ -927,6 +957,8 @@ async fn render_issue_parts(
 
             let node_segment = visible_job_node_segment(conn, job).await;
 
+            // A node held for want of supply reads `pending` or at rest
+            // otherwise; the tree says it is held and until when.
             let held =
                 cairn_core::internal::orchestrator::wakes::active_supply_hold_conn(conn, &job.id)
                     .await
@@ -942,6 +974,8 @@ async fn render_issue_parts(
                         )
                     })
                     .unwrap_or_default();
+            // A node at rest on a turn the provider watchdog cut off, which
+            // nothing continued.
             let cut = if super::node::ended_on_cut_turn_conn(conn, &job.id, &job.status).await {
                 " cut"
             } else {
@@ -949,6 +983,7 @@ async fn render_issue_parts(
             };
             let status = format!("{}{held}{cut}", job_status_icon(&job.status));
 
+            // Resource indicators
             let has_artifact = has_artifact_for_job(conn, &job.id).await;
             let has_terminal = has_terminal_for_job(conn, &job.id).await;
             let mut indicators = String::new();
@@ -959,6 +994,7 @@ async fn render_issue_parts(
                 indicators.push_str(" 🖥");
             }
 
+            // Todo progress
             let todo = get_todo_progress(conn, &job.id)
                 .await
                 .map(|t| format!(" {}", t))
@@ -996,6 +1032,8 @@ async fn render_issue_parts(
             }
         }
 
+        // Render action_run node lines after the job nodes, addressed by the
+        // same `(seq, uri_segment)` key.
         for (aidx, (segment, status, step)) in action_nodes.iter().enumerate() {
             let is_last_node = top_level.len() + aidx == total_nodes - 1;
             let prefix = if is_last_node {
@@ -1004,6 +1042,7 @@ async fn render_issue_parts(
                 "│  ├─"
             };
             let status_icon = job_status_icon(status);
+            // A cut's PR node says why it holds, in place of a PR.
             let handed_off =
                 cairn_core::upstream_contributions::cut::recorded_step(step.as_deref())
                     .map(|(state, detail)| {
@@ -1028,6 +1067,8 @@ async fn render_issue_parts(
     Ok((head, authorship, before_endorsements, output, issue_id))
 }
 
+/// Read an issue's executions collection. Lists each execution's seq, status,
+/// and trigger, and advertises the append-to-start action.
 pub(super) async fn read_issue_executions(
     db: &LocalDb,
     project_key: &str,
@@ -1040,6 +1081,7 @@ pub(super) async fn read_issue_executions(
     .await
 }
 
+/// Statements, and the formatting of the rows they return, only.
 async fn render_issue_executions(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -1080,8 +1122,8 @@ async fn render_issue_executions(
             }
         }
     }
-    // WHY: a second statement on this connection while the listing's cursor is live empties
-    // the listing, so this read comes first.
+    // Read before the listing query opens its cursor: a second statement on
+    // this connection while that cursor is live empties the listing.
     let mut gate_census =
         match cairn_core::internal::execution::gates::census::census_for_executions_conn(
             conn,
@@ -1111,6 +1153,9 @@ async fn render_issue_executions(
             (issue_id.as_str(),),
         )
         .await;
+    // A failed query must not read as an issue with no executions: that
+    // is how a broken column reference once made every issue look as if
+    // its executions had been deleted.
     let mut rows = match listing {
         Ok(rows) => rows,
         Err(error) => return Err(storage_error("Failed to load executions", error.into())),
@@ -1120,6 +1165,8 @@ async fn render_issue_executions(
             found = true;
             let census = row.text(5).ok().and_then(|id| gate_census.remove(&id));
             let seq = row.opt_i64(0).ok().flatten().unwrap_or(0);
+            // The projection keeps `held` for a gated execution that can never
+            // start (it never ran); the census is what says it is not waiting.
             let withdrawn = row.opt_text(4).ok().flatten().as_deref() == Some("withdrawn");
             let status = match census.as_ref().and_then(|c| c.wont_start.as_ref()) {
                 _ if withdrawn => "withdrawn".to_string(),
@@ -1131,6 +1178,9 @@ async fn render_issue_executions(
                 .unwrap_or_default();
             let triggered_by = row.opt_text(2).ok().flatten().unwrap_or_default();
             let error = row.opt_text(3).ok().flatten();
+            // Canonical standing (CAIRN-4665). Secondary evidence, not the
+            // enforcement: the fence refuses a superseded execution's turns and
+            // effects whether or not this line renders.
             let lifecycle = row.opt_text(4).ok().flatten().unwrap_or_default();
             let standing = match lifecycle.as_str() {
                 "superseded" => " — superseded; it no longer owns this issue's attempt".to_string(),
@@ -1189,6 +1239,8 @@ fn render_comment(comment: &cairn_core::models::Comment, uri: &str) -> String {
     let date = cairn_core::internal::clock::stamp(comment.created_at)
         .unwrap_or_else(|| "Unknown".to_string());
     let mut out = format!("### comment {}\n", comment.seq);
+    // Surface the addressable member URI inline so a reader of the collection
+    // can patch (edit content) or delete this specific comment.
     out.push_str(&format!(
         "[{}] {} · edit/delete: {}\n",
         comment.source, date, uri
@@ -1198,6 +1250,9 @@ fn render_comment(comment: &cairn_core::models::Comment, uri: &str) -> String {
     out
 }
 
+/// Render an issue's stored comments, each with its stable id, source
+/// (user or agent), and timestamp so a caller can pick one to edit or delete.
+/// Read-only: creating a comment stays on the issue-URI append.
 pub(super) async fn read_issue_comments(
     db: &LocalDb,
     project_key: &str,
@@ -1207,7 +1262,7 @@ pub(super) async fn read_issue_comments(
         Ok(issue_id) => issue_id,
         Err(message) => return Err(message),
     };
-    let comments = match cairn_core_base::issues::comments::list(db, &issue_id).await {
+    let comments = match cairn_core::issues::comments::list(db, &issue_id).await {
         Ok(comments) => comments,
         Err(error) => return Err(format!("Failed to load comments: {error}")),
     };
@@ -1225,6 +1280,8 @@ Post a new comment by appending to the issue URI.\n\n",
     Ok(out)
 }
 
+/// Render a single issue comment, addressed by its stable id. The comment must
+/// belong to the named issue; a mismatch or unknown id reports not-found.
 pub(super) async fn read_issue_comment(
     db: &LocalDb,
     project_key: &str,
@@ -1235,16 +1292,13 @@ pub(super) async fn read_issue_comment(
         Ok(issue_id) => issue_id,
         Err(message) => return Err(message),
     };
-    let comment = match cairn_core_base::issues::comments::by_issue_seq(
-        db,
-        &issue_id,
-        i64::from(comment_seq),
-    )
-    .await
-    {
-        Ok(comment) => comment,
-        Err(error) => return Err(format!("Failed to load comment: {error}")),
-    };
+    let comment =
+        match cairn_core::issues::comments::by_issue_seq(db, &issue_id, i64::from(comment_seq))
+            .await
+        {
+            Ok(comment) => comment,
+            Err(error) => return Err(format!("Failed to load comment: {error}")),
+        };
     match comment {
         Some(comment) => {
             let project_upper = cairn_uri::canonical_project(project_key);
@@ -1263,6 +1317,7 @@ pub(super) async fn read_issue_comment(
     }
 }
 
+/// An execution's id, frozen snapshot, and whether it is live. Statements only.
 async fn execution_snapshot_row(
     conn: &cairn_db::storage::TrackedConnection,
     project_key: &str,
@@ -1326,6 +1381,10 @@ async fn execution_snapshot_row(
     Ok(row)
 }
 
+/// Render a single execution's frozen snapshot: the recipe graph, every agent
+/// snapshot (selection, fence, tools, skills), and the skill set. This is the
+/// read half of the execution-snapshot resource; the agent-edit half lives in
+/// the mutation dispatch.
 pub(super) async fn read_issue_execution(
     db: &LocalDb,
     project_key: &str,
@@ -1382,7 +1441,7 @@ pub(super) async fn read_issue_execution(
         .read(|conn| {
             let execution_id = execution_id.clone();
             Box::pin(async move {
-                Ok::<_, cairn_core_base::storage::DbError>(
+                Ok::<_, cairn_core::internal::storage::DbError>(
                     cairn_core::internal::execution::recipe_resolution::resolution_block(
                         conn,
                         &execution_id,
@@ -1405,6 +1464,10 @@ pub(super) async fn read_issue_execution(
     Ok(output)
 }
 
+/// One line per condition evaluation, oldest first. In a live execution, a node
+/// whose latest row is blocked is followed by the exact write that re-evaluates
+/// it, so a stalled run reads as something to act on; a superseded or resolved
+/// execution says why it offers none. Reasons are shown whole.
 fn render_condition_evaluations(
     project_key: &str,
     number: i32,
@@ -1460,6 +1523,7 @@ fn render_condition_evaluations(
             (ConditionOutcome::Blocked, _) => {
                 output.push_str(&format!("- {label} BLOCKED, routed nowhere: {reason}\n"));
                 if latest.get(node_id) != Some(&index) {
+                    // An earlier attempt; the latest row speaks for the node.
                 } else if !live {
                     output.push_str(
                         "  not re-evaluable: this execution was superseded or its issue is resolved\n",
@@ -1475,6 +1539,7 @@ fn render_condition_evaluations(
     output
 }
 
+/// An allotment as one line, the workspace default when it names nothing.
 fn allotment_line(models: &[cairn_config::allotment::AllotmentEntry]) -> String {
     if models.is_empty() {
         return "(workspace default)".to_string();
@@ -1826,6 +1891,8 @@ mod execution_snapshot_read_tests {
         .unwrap();
     }
 
+    /// The issue's executions collection names a held execution's gates and
+    /// their evidence, and leaves the ungated execution beside it alone.
     #[tokio::test]
     async fn execution_collection_renders_a_held_execution_with_its_gates() {
         use cairn_core::internal::execution::gates::census::test_support::{
@@ -1833,6 +1900,7 @@ mod execution_snapshot_read_tests {
         };
         let db = test_db().await;
         seed(&db).await;
+        // A re-run supersedes the attempt before it; one canonical per issue.
         exec(
             &db,
             "UPDATE executions SET lifecycle = 'superseded' WHERE id = 'exec-1'",
@@ -1883,6 +1951,9 @@ mod execution_snapshot_read_tests {
         assert!(out.contains("full detail"), "{out}");
     }
 
+    /// cairn/4897's issue listed "no executions yet" while it had two, which
+    /// read as though the execution had been deleted. A superseded execution
+    /// and its canonical successor both list, each with its standing.
     #[tokio::test]
     async fn execution_collection_lists_a_superseded_execution_and_its_successor() {
         let db = test_db().await;

@@ -1,14 +1,31 @@
+//! Run, event, and prompt types.
+
 use serde::{Deserialize, Serialize};
 
+/// Per-target token count for one section of a composed read result. Serialized
+/// onto `Event.read_segments` (camelCase `readSegments`) and consumed by the
+/// read formatter, which maps segments to rows by input order. The token-counting
+/// logic that produces these lives in `runs::read_tokens`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReadSegmentTokens {
+    /// Suffix-stripped header URI for this section, or the single input path for
+    /// a no-header read. Empty when neither is known.
     pub target: String,
+    /// Approximate token count of this section's body.
     pub tokens: i64,
+    /// The durable `cairn://p/{KEY}/images/{sha256}` reference this section's read
+    /// promoted, when the target was an image. The list projection strips read
+    /// bodies, so this is how a row renders the image it read without re-fetching
+    /// the result.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_uri: Option<String>,
 }
 
+/// A run — one process attachment lifetime.
+///
+/// Created when a process spawns, finalized when it exits.
+/// A warm process that serves multiple turns is one Run with multiple Turns.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Run {
@@ -28,11 +45,15 @@ pub struct Run {
     pub start_mode: Option<RunStartMode>,
 }
 
+/// How the run was started — fresh session or resuming existing.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStartMode {
+    /// Started with --session-id (new conversation)
     Fresh,
+    /// Started with --resume (continuing existing conversation)
     Resume,
+    /// Started by forking an existing session into a new child session
     Fork,
 }
 
@@ -59,20 +80,31 @@ impl std::str::FromStr for RunStartMode {
     }
 }
 
+/// Run lifecycle status (stored).
+///
+/// Tracks the process lifecycle only — semantic work outcome is on Turn.
+/// Transitions are validated by `transitions::transition_run`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum RunStatus {
+    /// Process spawned, not yet producing events.
     Starting,
+    /// Process connected and responsive.
     Live,
+    /// Process exited cleanly.
     Exited,
+    /// Process died unexpectedly.
     Crashed,
 }
 
 impl RunStatus {
+    /// Whether the run is in a terminal state (process no longer alive).
     pub fn is_terminal(&self) -> bool {
         matches!(self, RunStatus::Exited | RunStatus::Crashed)
     }
 
+    /// Whether the run still owns a live process lifecycle that a death must
+    /// settle (`Starting` or `Live`).
     pub fn is_active(&self) -> bool {
         matches!(self, RunStatus::Starting | RunStatus::Live)
     }
@@ -98,7 +130,7 @@ impl std::str::FromStr for RunStatus {
             "live" => Ok(RunStatus::Live),
             "exited" => Ok(RunStatus::Exited),
             "crashed" => Ok(RunStatus::Crashed),
-            // WHY: rows stored before the run-status migration still carry these names.
+            // Backwards compat for pre-migration data
             "pending" => Ok(RunStatus::Starting),
             "running" | "idle" => Ok(RunStatus::Live),
             "complete" | "completed" => Ok(RunStatus::Exited),
@@ -109,6 +141,7 @@ impl std::str::FromStr for RunStatus {
     }
 }
 
+/// An event in a run's transcript
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
@@ -127,12 +160,26 @@ pub struct Event {
     pub output_tokens: Option<i32>,
     pub turn_id: Option<String>,
     pub thinking_tokens: Option<i32>,
+    /// Metered per-event cost in USD. Written only on a metered backend's
+    /// `result:success` event (OpenRouter); `None` for subscription backends
+    /// (Claude/Codex) and for streamed assistant messages, where cost lands on
+    /// the result event. Read-only here — surfaced in the event detail; the
+    /// write path lives in the backend runtime.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub cost_usd: Option<f64>,
+    /// Archival storage mode (CAIRN-1538): `full` (or absent) for a live inline
+    /// event, `gitcoord`/`zstd` for one rewritten by archival once its issue
+    /// resolved. These coordinate fields drive `storage::reconstruct_events` and
+    /// are skipped
+    /// from serialization — consumers only ever see reconstructed `data`.
     #[serde(skip, default)]
     pub storage_mode: Option<String>,
     #[serde(skip, default)]
     pub content_commit: Option<String>,
+    /// The stable jj change-id of the commit `content_commit` was forward-mapped
+    /// to at teardown (CAIRN-1964). Durable provenance for the git coordinate;
+    /// never consumed by reconstruction. `None` for plain-git worktrees and for
+    /// non-git-addressed shapes.
     #[serde(skip, default)]
     pub content_change_id: Option<String>,
     #[serde(skip, default)]
@@ -141,10 +188,15 @@ pub struct Event {
     pub data_blob: Option<Vec<u8>>,
     #[serde(skip, default)]
     pub codec: Option<String>,
+    /// Per-target read token counts (CAIRN-1593). Populated only by the lean
+    /// read projection on frontend-facing event loads, where the read body is
+    /// stripped from `data` and replaced by these counts. `None` everywhere
+    /// else (skyline path, plain row loads).
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub read_segments: Option<Vec<ReadSegmentTokens>>,
 }
 
+/// A prompt awaiting user response
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ResolutionReceipt {
@@ -167,10 +219,14 @@ pub struct Prompt {
     pub answered_at: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub resolution: Option<ResolutionReceipt>,
+    /// The waiting `write` call a blocking ask's answer is the result of;
+    /// `None` for a non-blocking ask. The transcript keys the in-flight
+    /// question card by it.
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub tool_use_id: Option<String>,
 }
 
+/// A permission request awaiting user approval
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PermissionRequest {
@@ -193,6 +249,8 @@ pub enum PermissionStatus {
     Pending,
     Allowed,
     Denied,
+    /// Retired unanswered because the handoff that would have carried its
+    /// answer closed first. It accepts no answer.
     Withdrawn,
 }
 
@@ -227,9 +285,13 @@ mod tests {
 
     #[test]
     fn test_from_str_backwards_compat() {
+        // pending → Starting
         assert_eq!("pending".parse::<RunStatus>().unwrap(), RunStatus::Starting);
+        // running, idle → Live
         assert_eq!("running".parse::<RunStatus>().unwrap(), RunStatus::Live);
+        // complete, completed → Exited
         assert_eq!("complete".parse::<RunStatus>().unwrap(), RunStatus::Exited);
+        // failed → Crashed
         assert_eq!("failed".parse::<RunStatus>().unwrap(), RunStatus::Crashed);
     }
 
@@ -261,18 +323,20 @@ mod tests {
     }
 }
 
+/// Todo item stored in the todos table
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TodoItem {
     pub id: String,
     pub content: String,
-    pub status: String,
+    pub status: String, // "pending" | "in_progress" | "completed"
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub priority: Option<String>,
+    pub priority: Option<String>, // "high" | "medium" | "low"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub active_form: Option<String>,
 }
 
+/// Todos grouped by run, for showing accumulated todos across multiple runs
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RunTodos {

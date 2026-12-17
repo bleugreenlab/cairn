@@ -1,6 +1,6 @@
 use cairn_db::turso::{params, Row};
 
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 pub const MAX_ATTEMPTS: i64 = 6;
 
@@ -80,9 +80,7 @@ pub async fn staged_answers_for_prompt(
                     .rsplit_once(':')
                     .and_then(|(_, value)| value.parse().ok())
                     .ok_or_else(|| {
-                        cairn_core_base::storage::DbError::Row(format!(
-                            "invalid question binding: {binding}"
-                        ))
+                        crate::storage::DbError::Row(format!("invalid question binding: {binding}"))
                     })?;
                 answers.push((index, row.text(1)?));
             }
@@ -1462,9 +1460,7 @@ pub async fn answered_for_prompt(
                     .rsplit_once(':')
                     .and_then(|(_, value)| value.parse().ok())
                     .ok_or_else(|| {
-                        cairn_core_base::storage::DbError::Row(format!(
-                            "invalid question binding: {binding}"
-                        ))
+                        crate::storage::DbError::Row(format!("invalid question binding: {binding}"))
                     })?;
                 answers.push((index, row.text(1)?));
             }
@@ -1912,7 +1908,7 @@ pub async fn conversation_messages(
                 bare_alias(conversation).to_string(),
                 since_ms,
                 direction.as_str().to_string(),
-                cairn_core_base::storage::sql_limit(limit),
+                crate::storage::sql_limit(limit),
                 provider.to_string()
             ],
             conversation_message,
@@ -2138,7 +2134,7 @@ pub async fn mark_inbound_acknowledged(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::storage::migrated_test_db;
+    use crate::storage::migrated_test_db;
 
     fn stored_winner(
         surface: &str,
@@ -2643,13 +2639,13 @@ mod tests {
     /// leasing its action get one lease. Looped, from OS threads.
     #[test]
     fn concurrent_transports_share_one_winner_and_one_domain_lease() {
-        let runtime = cairn_core_base::storage::race_runtime();
+        let runtime = crate::storage::race_runtime();
         let db = runtime.block_on(migrated_test_db("all-surface-ask-race.db"));
         for round in 0..20 {
             let action = format!("prompt-{round}");
             let binding = format!("{action}:0");
             let (rt, db, action, binding) = (&runtime, &db, action.as_str(), binding.as_str());
-            let claims = cairn_core_base::storage::race_on_threads(
+            let claims = crate::storage::race_on_threads(
                 [
                     (
                         "Desktop",
@@ -2688,7 +2684,7 @@ mod tests {
                 .collect::<Vec<_>>();
             assert_eq!(answers[0], answers[1]);
 
-            let leases = cairn_core_base::storage::race_on_threads((0..2).map(|_| {
+            let leases = crate::storage::race_on_threads((0..2).map(|_| {
                 move || {
                     rt.block_on(try_lease_ask_action(db, action, 11, 100))
                         .unwrap()

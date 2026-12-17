@@ -57,7 +57,7 @@
 //! [`operator_stop_run`]: crate::orchestrator::lifecycle::operator_stop_run
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 use super::spawner_stop::is_terminal_status;
@@ -483,7 +483,7 @@ pub fn after_cut_resume_given_up(
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             let latest_run = db
@@ -528,7 +528,7 @@ fn park_and_wake(
         let job_id = job_id.to_string();
         let at_head = at_head.map(str::to_string);
         async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             record_park(&db, &job_id, &cause, at_head.as_deref()).await

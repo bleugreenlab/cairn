@@ -1,3 +1,5 @@
+//! Machines, named the way Cairn names executors, and where to reach them.
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::net::IpAddr;
@@ -9,8 +11,20 @@ use crate::inventory::Inventory;
 use crate::record::RecordSource;
 use crate::render::MachineAt;
 
-crate::string_id!(MachineName);
+crate::string_id!(
+    /// A machine by its Cairn executor name, whether or not that executor is
+    /// enrolled yet: the Sparks are `bginf-sp1` and `bginf-sp2`, and the halo
+    /// box is `fedora`.
+    MachineName
+);
 
+/// A machine's network address, written by the operator. An enrolled
+/// executor needs none: its address is observed from its connection to the
+/// orch (see [`Addresses`]), and a record only overrides that. A machine that
+/// is not an enrolled executor is reachable only through its record.
+///
+/// Which machines form a pool is not recorded: placement detects it from the
+/// links the executors report.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineRecord {
@@ -20,16 +34,27 @@ pub struct MachineRecord {
     pub address: String,
 }
 
+/// What the fleet observes now of how its attached executors are reached,
+/// each by its public name.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Network {
+    /// Where each attached executor's connection to the orch came from. Only
+    /// the orch's own executor, which shares its machine, is loopback; the host
+    /// leaves out a remote executor whose connection arrived on loopback (a
+    /// forwarded port), since loopback names the orch's machine, not that one.
     pub connections: BTreeMap<String, IpAddr>,
+    /// Each pooled machine's address on the fast link joining its pool.
     pub links: BTreeMap<String, IpAddr>,
 }
 
+/// Where a resolved address came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressSource {
+    /// The operator's machine record.
     Record,
+    /// The executor's own connection to the orch.
     Connection,
+    /// The machine's address on the fast link joining its pool.
     Link,
 }
 
@@ -43,6 +68,7 @@ impl AddressSource {
     }
 }
 
+/// A machine's address and where Cairn learned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Address {
     pub address: String,
@@ -55,12 +81,31 @@ impl fmt::Display for Address {
     }
 }
 
+/// Why `machine` has no address, and what gives it one.
 pub fn unknown_address(machine: &MachineName) -> String {
     format!(
         "{machine}'s address is unknown: no executor named {machine} is attached and it has no machine record; enrol it as an executor or add a machine record"
     )
 }
 
+/// The one answer to where a machine is reached: its machine record, else
+/// what the fleet observes of it.
+///
+/// Two vantage points need an address, and they differ:
+///
+/// - **From the orch** ([`Self::from_orch`]): a deployment's API base, its
+///   health URL (which the head itself polls) and its metrics. A record wins;
+///   otherwise the address the executor's connection came from, a route the
+///   orch and that machine already share. Loopback is kept: it is the orch's
+///   own machine, where loopback is right both for the orch and for the head
+///   polling itself.
+/// - **From a gang's head** ([`Self::from_head`]): where the head reaches a
+///   peer over ssh. A record wins; otherwise the peer's address on the fast
+///   link joining the pool, which the head shares by construction; otherwise
+///   its observed connection address, unless that is loopback, which names the
+///   orch's machine only to the orch.
+///
+/// A machine that is neither recorded nor attached has no address.
 pub struct Addresses<'a> {
     inventory: &'a Inventory,
     network: &'a Network,
@@ -82,6 +127,7 @@ impl<'a> Addresses<'a> {
         self.network.connections.get(machine.as_str()).copied()
     }
 
+    /// Where the orch reaches `machine`.
     pub fn from_orch(&self, machine: &MachineName) -> Option<Address> {
         self.record(machine).or_else(|| {
             self.connection(machine).map(|ip| Address {
@@ -91,6 +137,7 @@ impl<'a> Addresses<'a> {
         })
     }
 
+    /// Where a gang's head reaches `machine`, one of its peers.
     pub fn from_head(&self, machine: &MachineName) -> Option<Address> {
         let link = || {
             self.network.links.get(machine.as_str()).map(|ip| Address {
@@ -109,12 +156,21 @@ impl<'a> Addresses<'a> {
         self.record(machine).or_else(link).or_else(connection)
     }
 
-    // WHY: only an IP is bound, since a recorded host name can resolve on the machine to
-    // another interface (Debian maps its own name to 127.0.1.1).
+    /// The address a server on `machine` listens on: where the orch reaches
+    /// it ([`Self::from_orch`]), so the address its health URL and every
+    /// client's requests use is the one it binds, and nothing else on the
+    /// machine shares the port. A server is never bound to every interface
+    /// (`0.0.0.0`): on Linux before the fix for CVE-2026-143532, a local
+    /// process can take such a port over through IPv6 `SO_REUSEPORT`, and
+    /// agent batches run in the host's network namespace. Only an IP address
+    /// is bound: a recorded host name could resolve on the machine to another
+    /// interface than the orch reaches (Debian maps its own name to
+    /// 127.0.1.1), so a machine whose record names a host has none.
     pub fn listen_on(&self, machine: &MachineName) -> Option<IpAddr> {
         self.from_orch(machine)?.address.parse().ok()
     }
 
+    /// `deployment`'s machines as its renderer reaches them from the head.
     pub fn machines_at(&self, deployment: &Deployment) -> Vec<MachineAt> {
         deployment
             .machines
@@ -132,6 +188,8 @@ impl<'a> Addresses<'a> {
             .collect()
     }
 
+    /// Why a gang of `head` and `peers` cannot be started and probed, naming
+    /// every machine with no address it needs; `None` when each has one.
     pub fn unreachable<'m>(
         &self,
         head: &MachineName,
@@ -254,6 +312,8 @@ mod tests {
         assert_eq!(addresses.unreachable(&halo, [&halo]), None);
     }
 
+    /// The orch's own machine is loopback: right for the orch and for that
+    /// machine probing itself, never for another machine reaching it.
     #[test]
     fn loopback_serves_the_orch_but_not_a_gang_s_head() {
         let records = inventory(&[]);
@@ -277,10 +337,15 @@ mod tests {
         );
         assert_eq!(addresses.from_head(&local), None);
         assert_eq!(addresses.from_head(&mac2), None);
+        // The orch's machine heads a gang: its peer was seen from the orch,
+        // which is the head, so the observed address serves.
         assert_eq!(addresses.unreachable(&local, [&local, &spark]), None);
+        // The orch's machine as a peer cannot be reached from another head.
         addresses.unreachable(&spark, [&spark, &local]).unwrap();
     }
 
+    /// A gang's head reaches its peers on the fast link joining the pool, and
+    /// the orch reaches the head where its connection came from.
     #[test]
     fn a_gang_s_peers_are_reached_on_the_pool_link() {
         let records = inventory(&[]);
@@ -320,6 +385,8 @@ mod tests {
         );
     }
 
+    /// A server listens where the orch reaches its machine, and only on an
+    /// address: never a host name, which the machine may resolve elsewhere.
     #[test]
     fn a_server_listens_on_the_address_the_orch_reaches_its_machine_at() {
         let records = inventory(&[("named", "halo.lan"), ("fedora", "10.20.20.43")]);

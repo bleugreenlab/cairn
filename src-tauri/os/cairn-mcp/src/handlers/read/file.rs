@@ -7,10 +7,10 @@ use cairn_core::internal::callback::target::invalid_target_error;
 use cairn_core::internal::callback::types::{
     IssueHistoryMode, McpCallbackRequest, ReadFilePayload,
 };
+use cairn_core::internal::git::file_targets::validate_read_path;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::git::file_targets::validate_read_path;
-use cairn_core_base::storage::render::ReadComposition;
-use cairn_core_base::storage::RowExt;
+use cairn_core::internal::storage::render::ReadComposition;
+use cairn_core::internal::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_uri::{build_issue_uri, classify_uri, CairnResource};
 use serde::Serialize;
@@ -270,7 +270,8 @@ async fn read_ignored_materialization(
     request: &McpCallbackRequest,
     plan: IgnoredMaterializationRead,
 ) -> Result<Vec<u8>, String> {
-    let (run, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (run, _) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
     if run.project_id != plan.project_id {
         return Err("This file belongs to a different project than this run.".into());
     }
@@ -719,7 +720,7 @@ fn object_target_kind(
         let hint = match candidates.as_slice() {
             [only] => format!(
                 "\n{}{only}",
-                cairn_core_base::git::file_targets::UNIQUE_SUFFIX_LINE
+                cairn_core::internal::git::file_targets::UNIQUE_SUFFIX_LINE
             ),
             [] => String::new(),
             several => format!(
@@ -734,7 +735,7 @@ fn object_target_kind(
         };
         Err(format!(
             "{} at branch/rev '{rev}': file:{repo_path}{hint}",
-            cairn_core_base::git::file_targets::MISSING_PATH
+            cairn_core::internal::git::file_targets::MISSING_PATH
         ))
     }
 }
@@ -1109,7 +1110,6 @@ pub(crate) fn file_read_accepted_keys(params: &[QueryParam]) -> &'static [&'stat
             "limit",
             "multiline",
             "only_matching",
-            "exclude",
             "branch",
         ]
     } else if find_query_value(params, "ast").is_some() {
@@ -1477,7 +1477,7 @@ pub(crate) async fn produce_file_segment_with(
         };
     if issue_history.is_some() {
         if let Ok((run, _)) =
-            cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await
+            cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await
         {
             if run.thread_id.is_some() {
                 return Produced::Segment(error_segment(
@@ -1499,9 +1499,10 @@ pub(crate) async fn produce_file_segment_with(
 
     // Explicit host crossings are gated before existence validation. Logical
     // relative targets never derive authority from process cwd.
-    if let Ok(full) =
-        cairn_core_base::git::file_targets::resolve_file_path_lenient(worktree, &split.identity)
-    {
+    if let Ok(full) = cairn_core::internal::git::file_targets::resolve_file_path_lenient(
+        worktree,
+        &split.identity,
+    ) {
         // The desktop operator credential is refused rather than prompted, and
         // the check is deliberately independent of the read denylist below: a
         // denied read raises an APPROVABLE crossing, and allowing a containment
@@ -1513,9 +1514,12 @@ pub(crate) async fn produce_file_segment_with(
         {
             return Produced::Segment(error_segment(uri, refusal.to_string()));
         }
-        if cairn_core_base::git::file_targets::target_crosses_logical_root(&split.identity)
+        if cairn_core::internal::git::file_targets::target_crosses_logical_root(&split.identity)
             .unwrap_or(true)
-            && cairn_core_base::git::file_targets::path_within_any(&full, &orch.sandbox_deny_read())
+            && cairn_core::internal::git::file_targets::path_within_any(
+                &full,
+                &orch.sandbox_deny_read(),
+            )
         {
             use cairn_core::internal::authorization::fence;
             match fence::resolve_run_fence(orch, request).await {
@@ -1582,9 +1586,9 @@ pub(crate) async fn produce_file_segment_with(
     }
 
     let logical_target =
-        cairn_core_base::git::file_targets::resolve_logical_file_target(&split.identity);
+        cairn_core::internal::git::file_targets::resolve_logical_file_target(&split.identity);
     let logical_project_target = logical_target.is_ok()
-        && cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+        && cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
             .await
             .is_ok();
     let resolved_target = match if branch.is_some() || logical_project_target {
@@ -2392,7 +2396,7 @@ mod tests {
         // A pattern that matches nothing renders one line of prose. Counting the
         // rendered body's lines would head that absence `[1 files]`.
         let (dir, service, base) = projection_fixture();
-        let registry = cairn_core_base::git::overlay::ProjectOverlayRegistry::default();
+        let registry = cairn_core::internal::git::overlay::ProjectOverlayRegistry::default();
         let entries = registry
             .entries(
                 "project",
@@ -2457,7 +2461,7 @@ mod tests {
     fn store_native_branch_projections_match_materialized_filesystem() {
         let (dir, service, base) = projection_fixture();
         let root = dir.path().join("fixture");
-        let registry = cairn_core_base::git::overlay::ProjectOverlayRegistry::default();
+        let registry = cairn_core::internal::git::overlay::ProjectOverlayRegistry::default();
         let overlay_entries = registry
             .entries(
                 "project",
@@ -2590,14 +2594,13 @@ mod tests {
             multiline: None,
             line_window: None,
             only_matching: None,
-            exclude: None,
             lines_unaddressable: false,
             whole_lines: false,
         };
         // The visible tree exceeds this budget, but each scoped query fits.
         // Exercise the real overlay loader rather than a synthetic byte counter.
         let bounded =
-            cairn_core_base::git::overlay::ProjectOverlayRegistry::with_query_capacity(256);
+            cairn_core::internal::git::overlay::ProjectOverlayRegistry::with_query_capacity(256);
         let load = |entries: &[super::super::object_read::ContentEntry]| {
             bounded
                 .load_entries("project", dir.path(), entries, service.limits())
@@ -2941,10 +2944,10 @@ mod tests {
         cairn_core::internal::orchestrator::Orchestrator,
         tempfile::TempDir,
     ) {
+        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::{LocalDb, SearchIndex};
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
 
         let local =
@@ -3087,21 +3090,6 @@ mod tests {
                 &payload
             ),
             (false, "files_with_matches".to_string())
-        );
-    }
-
-    #[test]
-    fn a_file_grep_accepts_every_grep_modifier() {
-        let accepted = file_read_accepted_keys(&[QueryParam {
-            key: "grep".into(),
-            value: "x".into(),
-        }]);
-        for key in cairn_common::query::GREP_MODIFIER_KEYS {
-            assert!(accepted.contains(key), "file grep must accept `{key}`");
-        }
-        assert_eq!(
-            grep_projection("grep=x&exclude=y").exclude.as_deref(),
-            Some("y")
         );
     }
 

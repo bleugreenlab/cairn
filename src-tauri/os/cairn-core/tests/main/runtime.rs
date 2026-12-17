@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use cairn_core_base::storage::{DbError, RowExt, SearchIndex};
+use cairn_core::internal::storage::{DbError, RowExt, SearchIndex};
 
 use crate::common::{migrated_db, query_i64};
 

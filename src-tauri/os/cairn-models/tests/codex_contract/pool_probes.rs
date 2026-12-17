@@ -1,3 +1,13 @@
+//! Probes for running ordinary Codex sessions as threads on one shared
+//! app-server (cairn/4314, Milestone 0). Each drives the real pinned binary
+//! with several threads on one server and records what it saw as a
+//! `CODEX_POOL_PROBE` line on stderr, appended also to the file named by
+//! `CAIRN_CODEX_PROBE_RECORD` when that is set.
+//!
+//! A probe fails only on a stop condition the design rests on. A probe whose
+//! outcome chooses between designs (how long shims live, whether a thread
+//! can bring its own MCP server) records its outcome and passes.
+
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -23,6 +33,8 @@ use crate::env::{
 use crate::fake_responses::{Gate, Mode};
 use crate::proc_tree::ProcessTree;
 
+/// A marker no other marker contains, routing a thread's provider requests
+/// to its own queue.
 fn marker(probe: &str, thread: &str) -> String {
     format!("[[{probe}-{thread}]]")
 }
@@ -51,9 +63,12 @@ fn status_name(done: &Value) -> String {
     }
 }
 
+/// P1(a): a thread unsubscribed while still loaded resumes on the same
+/// server as the same thread, and its next turn completes.
 pub fn pool_resume_after_unsubscribe_while_loaded(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_resume_after_unsubscribe_while_loaded");
-    // WHY: a tool-free thread is ephemeral and keeps no rollout, so Codex cannot resume it.
+    // A tool-free thread is ephemeral (no rollout), so these threads carry
+    // the fixture, as every ordinary session carries Cairn's server.
     let mcp = fixture_mcp();
     let client = c.setup(env.launch(Some(&mcp), None), "starting the app-server")?;
     let mut stream = env.stream(&client);
@@ -115,6 +130,8 @@ pub fn pool_resume_after_unsubscribe_while_loaded(env: &ContractEnv) -> CaseResu
     env.no_egress(c)
 }
 
+/// P2: interrupting a turn whose MCP tool call never answers ends that turn,
+/// leaves the thread usable, and does not touch a neighbour on the server.
 pub fn pool_interrupt_during_hung_mcp_call(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_interrupt_during_hung_mcp_call");
     let (mcp, log) = env.logged_fixture("p2");
@@ -241,6 +258,7 @@ fn alive(pid: u64) -> bool {
     unsafe { libc::kill(pid as libc::pid_t, 0) == 0 }
 }
 
+/// Poll the attached child for exit, which also reaps it.
 pub(crate) fn exits_within(client: &Arc<AppServerClient>, within: Duration) -> bool {
     let deadline = Instant::now() + within;
     loop {
@@ -261,6 +279,7 @@ pub(crate) fn exits_within(client: &Arc<AppServerClient>, within: Duration) -> b
     }
 }
 
+/// A server with two fixture-carrying threads that have each run a turn.
 fn two_thread_server(
     c: Check,
     env: &ContractEnv,
@@ -286,6 +305,10 @@ fn two_thread_server(
     Ok((client, log, threads))
 }
 
+/// P4: how many MCP shims a server runs per thread, and which of them
+/// outlive an unsubscribe, a SIGTERM to the server pid alone, and the
+/// server's stdin closing (the runner dying). Recorded, not asserted: a
+/// surviving shim means a server restart must signal the whole group.
 #[cfg(unix)]
 pub fn pool_shim_lifetime(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_shim_lifetime");
@@ -344,6 +367,8 @@ pub fn pool_shim_lifetime(env: &ContractEnv) -> CaseResult {
     })
 }
 
+/// P6: `_meta.threadId` on a tool call comes from Codex, and a model that
+/// writes `_meta` or `threadId` into its arguments does not change it.
 pub fn pool_tool_call_thread_id_comes_from_codex(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_tool_call_thread_id_comes_from_codex");
     let (mcp, log) = env.logged_fixture("p6");
@@ -390,6 +415,8 @@ pub fn pool_tool_call_thread_id_comes_from_codex(env: &ContractEnv) -> CaseResul
     env.no_egress(c)
 }
 
+/// The per-thread `config` that adds the logging fixture as a thread's own
+/// MCP server.
 fn fixture_thread_config(log: &FixtureLog) -> Value {
     json!({
         "mcp_servers.fixture.command": bun(),
@@ -413,6 +440,8 @@ fn with_config(mut params: Value, config: &Value) -> Value {
     params
 }
 
+/// Run one raw turn on `thread` that asks for the fixture's echo, and say
+/// whether the provider was offered it and the fixture answered it.
 fn echo_turn(
     c: Check,
     env: &ContractEnv,
@@ -470,6 +499,9 @@ fn opened_thread(result: &Value) -> Option<String> {
         .map(str::to_string)
 }
 
+/// P7: a thread on a server started with no MCP server brings the fixture
+/// in through its own `config`, on start, resume and fork. Recorded, not
+/// asserted: if it cannot, the MCP set belongs in the pool key.
 pub fn pool_thread_brings_its_own_mcp_server(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_thread_brings_its_own_mcp_server");
     let (_, log) = env.logged_fixture("p7");
@@ -586,15 +618,41 @@ pub fn pool_thread_brings_its_own_mcp_server(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
+/// The provider requests served across `period`, before and after. A goal's
+/// continuation requests do not repeat its objective, so a marker cannot
+/// count them: a case using this runs one thread on its own provider.
 fn still_running(env: &ContractEnv, period: Duration) -> (usize, usize) {
     let before = env.fake.served().len();
     std::thread::sleep(period);
     (before, env.fake.served().len())
 }
 
-// WHY: Codex answers turn/interrupt only once the turn has aborted, which can take seconds on a loaded host.
+/// How long P3(c) lets each request of the release take. Generous: an
+/// interrupt is answered only once its turn has aborted, which a loaded host
+/// can take seconds over, and a timeout here would read as a contract break.
 const PROBE_RELEASE_STEP: Duration = Duration::from_secs(20);
 
+/// P3: a native goal on a shared server. (a) Does an active goal keep
+/// starting turns once its thread is unsubscribed? (b) Can its goal be
+/// paused while unsubscribed, and does resuming the now-paused thread run no
+/// turn by itself? The resume also carries `deferGoalContinuation`, which
+/// upstream declares on fork only, so this establishes nothing about an
+/// active goal: that case, across a server's loss, is
+/// `pool_active_goal_paused_before_resume_after_server_loss`. (c) Does
+/// Cairn's own release (`release_thread`: pause, interrupt, unsubscribe)
+/// leave nothing running? Turns are counted by provider requests, since an
+/// unsubscribed thread sends its client nothing.
+///
+/// A pause stops the goal launching turns; it does not stop the turn already
+/// running, which may not have sent its request yet (on a loaded host it has
+/// been seen to send it seconds later, while `thread/read` still answered
+/// `idle`). So (c) pins that turn: its request is held in flight across the
+/// release, and answers with a tool call once released, as a turn the
+/// release missed would carry on. The release knows no live turn, as a
+/// client unsubscribed from a goal's turns knows none: it must find the turn
+/// from the server's record and interrupt it, and that interrupt is answered
+/// only once the turn has aborted. The count is taken when the release
+/// returns, and the held request released into the window.
 pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_goal_on_a_shared_server");
     let mcp = fixture_mcp();
@@ -630,7 +688,6 @@ pub fn pool_goal_on_a_shared_server(env: &ContractEnv) -> CaseResult {
     )?;
     let (a_before, a_after) = still_running(env, Duration::from_secs(3));
 
-    // WHY: a turn a pause did not stop can send its request after thread/read reports idle, so the request is held until release.
     let gate = Gate::default();
     env.fake.queue([Mode::Held(
         gate.clone(),
@@ -739,6 +796,8 @@ fn mib_of(bytes: u64) -> f64 {
     (bytes as f64 / (1024.0 * 1024.0) * 10.0).round() / 10.0
 }
 
+/// Run one turn on every session at once, and answer each thread's
+/// streamed text.
 fn concurrent_turns(
     c: Check,
     stream: &mut Stream,
@@ -778,6 +837,12 @@ fn concurrent_turns(
     Ok(texts)
 }
 
+/// P8: many threads, each with its own fixture shim, on one server. Sizes
+/// the shard limit K: footprint (server, code-mode host, shims), open
+/// latency, routing of concurrent turns, and the time to resume every
+/// thread on a fresh server one at a time, as the resume permit would.
+/// `CAIRN_CODEX_POOL_LOAD` sets the thread count (20 by default, so the
+/// lane stays quick; the plan's measurement is 100).
 pub fn pool_load(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_load");
     let n: usize = std::env::var("CAIRN_CODEX_POOL_LOAD")
@@ -901,6 +966,8 @@ pub fn pool_load(env: &ContractEnv) -> CaseResult {
     env.no_egress(c)
 }
 
+/// Start a thread with raw `thread/start` params plus `config`, as Cairn
+/// would on a shared server, and answer its id.
 fn raw_thread(
     c: Check,
     env: &ContractEnv,
@@ -928,6 +995,8 @@ fn raw_thread(
     c.some(opened_thread(&started), "thread/start's thread id")
 }
 
+/// Run one raw turn carrying `mark` with the provider answering `modes`,
+/// and answer the requests it served for the turn.
 fn raw_turn(
     c: Check,
     env: &ContractEnv,
@@ -962,6 +1031,7 @@ fn raw_turn(
         .collect())
 }
 
+/// What model code inside code mode reports about its reach.
 const CODE_MODE_REACH: &str = r#"const r = {};
 for (const name of ["process", "require", "fetch", "Deno", "Bun", "XMLHttpRequest", "WebSocket"]) {
   r[name] = typeof globalThis[name];
@@ -974,6 +1044,13 @@ for (const spec of ["node:child_process", "node:fs", "child_process", "fs", "htt
 r.globals = Object.getOwnPropertyNames(globalThis).sort().join(",");
 text("CODE_MODE_REACH " + JSON.stringify(r));"#;
 
+/// P5 (security condition 2): nothing an agent controls makes the shared
+/// server start a process. (a) A worktree's own `.codex/config.toml` and
+/// `.codex/hooks.json`, an agent can write both, plant an MCP server and a
+/// command hook on every event; neither may run, nor the planted server be
+/// offered. (b) With code mode switched on for one thread, model code must
+/// reach no process, file system, network, module or environment. Any
+/// reach is a stop: the build goes back to the security thread.
 #[cfg(unix)]
 pub fn pool_agent_cannot_spawn_under_the_server(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_agent_cannot_spawn_under_the_server");
@@ -1053,6 +1130,7 @@ pub fn pool_agent_cannot_spawn_under_the_server(env: &ContractEnv) -> CaseResult
     let planted_started = planted_log.named("start");
     let after_planted = c.ok(ProcessTree::under(pid), "reading the server's tree")?;
 
+    // (b) code mode, switched on for one thread.
     let default_offers_exec = offered.iter().any(|tool| tool == "exec");
     let thread = raw_thread(c, env, &client, json!({ "features.code_mode": true }))?;
     let served = raw_turn(
@@ -1092,14 +1170,16 @@ pub fn pool_agent_cannot_spawn_under_the_server(env: &ContractEnv) -> CaseResult
         .iter()
         .filter_map(|l| l["pid"].as_u64())
         .collect();
-    // WHY: with code mode on, Codex starts one code-mode host of its own; any other process is one an agent caused.
+    // Codex's own code-mode host is expected once: (b) switched code mode on,
+    // and its reach is what (b) checks. Anything else, or a second host, is
+    // a process an agent caused.
     let mut hosts = 0;
     let unexpected: Vec<String> = after_code
         .processes
         .iter()
         .filter(|process| process.pid != pid && !shims.contains(&(process.pid as u64)))
         .filter(|process| {
-            // WHY: Linux cuts a process name to 15 bytes, so the code-mode host is matched by prefix.
+            // Linux reports a name cut to 15 bytes: `codex-code-mode`.
             let host = process.command.starts_with("codex-code-mode");
             hosts += usize::from(host);
             !(host && hosts == 1)
@@ -1142,6 +1222,9 @@ pub fn pool_agent_cannot_spawn_under_the_server(env: &ContractEnv) -> CaseResult
     env.no_egress(c)
 }
 
+/// How many provider requests carrying `mark` the fake has served. A goal's
+/// continuation turns repeat the thread's history, so a marker in its first
+/// prompt counts them.
 fn served_by(env: &ContractEnv, mark: &str) -> usize {
     env.fake
         .served()
@@ -1150,6 +1233,12 @@ fn served_by(env: &ContractEnv, mark: &str) -> usize {
         .count()
 }
 
+/// P3(b) for recovery: two threads whose goals are active when their server
+/// is killed. On the successor one has its goal paused before it is resumed,
+/// the way server-loss recovery would; the other, the control, is resumed
+/// untouched. The paused thread must start no turn by itself. The control
+/// must continue its goal, or the probe could not tell a paused resume from
+/// one that ignores the goal altogether.
 pub fn pool_active_goal_paused_before_resume_after_server_loss(env: &ContractEnv) -> CaseResult {
     let c = Check("pool_active_goal_paused_before_resume_after_server_loss");
     let mcp = fixture_mcp();
@@ -1158,6 +1247,8 @@ pub fn pool_active_goal_paused_before_resume_after_server_loss(env: &ContractEnv
     let marks = [marker("p3r", "paused"), marker("p3r", "control")];
     let mut threads = Vec::new();
     for mark in &marks {
+        // Registered with no modes: the fake attributes requests only to a
+        // known marker, and answers these normally.
         env.fake.queue_for(mark, []);
         let mut session = c.ok(
             env.open(&client, Open::new().mcp(mcp.clone())),

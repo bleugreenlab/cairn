@@ -1,3 +1,12 @@
+//! The one way library code runs `git` against a remote.
+//!
+//! Every invocation pins the transport policy on the command line
+//! (`protocol.allow=never` with only `https` re-allowed), ignores system and
+//! global configuration, disables hooks and prompts, separates the URL from
+//! options with `--`, and is killed after [`FETCH_TIMEOUT`]. URLs are checked
+//! before git sees them: https only, nothing starting with `-`, and no
+//! `<transport>::<address>` helper syntax (`ext::sh -c ...`).
+
 use std::io::Read;
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -7,22 +16,26 @@ use super::is_full_commit;
 
 pub const FETCH_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Which transports a fetch may use.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct GitPolicy {
     allow_file: bool,
 }
 
 impl GitPolicy {
+    /// https only. The only policy production code can construct.
     pub const fn production() -> Self {
         GitPolicy { allow_file: false }
     }
 
+    /// Additionally allows `file://` fixture repositories.
     #[cfg(any(test, feature = "test-support"))]
     pub const fn allowing_file_urls_for_tests() -> Self {
         GitPolicy { allow_file: true }
     }
 }
 
+/// Refuse a URL git must never be handed.
 pub fn check_url(url: &str, policy: GitPolicy) -> Result<(), String> {
     if url.starts_with('-') {
         return Err(format!(
@@ -62,6 +75,9 @@ fn check_rev(rev: &str) -> Result<(), String> {
     }
 }
 
+/// Fetch `rev` of `url` into the new directory `dest` (depth 1, no tags, no
+/// submodules) and check it out. Returns the resolved commit, which must equal
+/// `rev` when `rev` is itself a commit.
 pub fn fetch_tree(url: &str, rev: &str, dest: &Path, policy: GitPolicy) -> Result<String, String> {
     check_url(url, policy)?;
     check_rev(rev)?;
@@ -72,6 +88,8 @@ pub fn fetch_tree(url: &str, rev: &str, dest: &Path, policy: GitPolicy) -> Resul
     }
     std::fs::create_dir_all(dest).map_err(|e| format!("Failed to create {dest:?}: {e}"))?;
     let dest_arg = dest.to_string_lossy().to_string();
+    // The checkout below is detached at FETCH_HEAD; the branch is named only so
+    // no host default is ever consulted.
     run_git(
         policy,
         None,
@@ -111,6 +129,8 @@ pub fn fetch_tree(url: &str, rev: &str, dest: &Path, policy: GitPolicy) -> Resul
     Ok(commit)
 }
 
+/// The commit `refs/heads/<branch>` of `url` points at, or `None` when the
+/// branch does not exist.
 pub fn ls_remote(url: &str, branch: &str, policy: GitPolicy) -> Result<Option<String>, String> {
     check_url(url, policy)?;
     check_rev(branch)?;

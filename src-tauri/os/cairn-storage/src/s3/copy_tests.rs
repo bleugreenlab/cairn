@@ -1,3 +1,4 @@
+//! Copy, HEAD and DELETE against the stateful mock, by the requests they make.
 use super::*;
 use crate::testing::{Faults, MockS3, Op};
 
@@ -58,6 +59,7 @@ async fn a_copy_answered_200_with_an_error_body_fails() {
 async fn a_source_gone_after_its_head_is_not_found() {
     let mock = MockS3::start().await;
     let backend = mock.backend(MockS3::small_part_options());
+    // The CopyObject itself answers 404 NoSuchKey.
     let source = backend.copy_source("absent").unwrap();
     let error = backend.copy_whole("dst", source).await.unwrap_err();
     assert!(error.is_not_found(), "{error:?}");

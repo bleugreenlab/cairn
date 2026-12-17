@@ -1,11 +1,16 @@
+//! Moved from cairn-core `projects/default_branch_tests.rs`.
+
 use cairn_core::config::project_source::live_config_path;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::StoreLockClass;
+use cairn_core::internal::storage::RowExt;
 use cairn_core::projects::default_branch::testing::*;
-use cairn_core_base::storage::RowExt;
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The mixed-batch shape: a write batch holding its store guard dispatches a
+/// `settings` patch that changes the default of the same project. The item
+/// runs under the lent guard instead of queueing behind the batch's own hold.
 #[tokio::test]
 async fn settings_patch_runs_under_the_write_batch_guard() {
     let fixture = Arc::new(unversioned_fixture().await);
@@ -58,6 +63,9 @@ async fn settings_patch_runs_under_the_write_batch_guard() {
     assert_eq!(fixture.declared_default().as_deref(), Some("develop"));
 }
 
+/// A `cairn://projects` create whose explicit default contradicts the
+/// repository's declared one is refused before anything is written: no route,
+/// no row, and the config file is left as it was.
 #[tokio::test]
 async fn project_create_refuses_a_default_contradicting_the_declared_one() {
     let fixture = fixture().await;
@@ -77,6 +85,7 @@ async fn project_create_refuses_a_default_contradicting_the_declared_one() {
             "configSource": "in_tree",
         })),
     };
+    // Only the operator creates a project, so the request is the desktop's.
     let request = McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,

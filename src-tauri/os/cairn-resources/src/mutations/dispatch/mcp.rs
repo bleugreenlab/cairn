@@ -1,3 +1,5 @@
+//! External MCP server registry mutation dispatch, relocated from dispatch.rs.
+
 use super::super::build_failure;
 use super::super::mcp::{
     apply_mcp_action, apply_mcp_create, apply_mcp_delete, apply_mcp_patch, is_connection_action,
@@ -16,6 +18,10 @@ pub(super) async fn dispatch(
     resource: &CairnResource,
 ) -> ResourceMutationResult<Option<String>> {
     let summary = match (resource, item.mode) {
+        // External MCP server registry (cairn://mcp write CRUD). create targets
+        // the family root (cairn://mcp); patch/delete name one server
+        // (cairn://mcp/<server>). Workspace-scope writes are routed through the
+        // worktree fence in the change handler BEFORE this dispatch runs.
         (
             CairnResource::Mcp {
                 server: None,
@@ -58,6 +64,8 @@ pub(super) async fn dispatch(
         ) => apply_mcp_delete(orch, request, item.payload.as_ref(), server, dry_run)
             .await
             .map_err(|error| build_failure(index, item, error))?,
+        // Mcp shape mismatches: create must target cairn://mcp (no server);
+        // patch/delete must name a server (cairn://mcp/<server>).
         (
             CairnResource::Mcp {
                 server: Some(_),

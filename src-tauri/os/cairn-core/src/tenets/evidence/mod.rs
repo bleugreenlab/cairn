@@ -136,10 +136,7 @@ pub fn utc_date(at: i64, format: &str) -> String {
 }
 
 /// Announce a change to the evidence table to the desktop.
-pub(crate) fn emit_evidence_changed(
-    emitter: &dyn cairn_core_base::services::EventEmitter,
-    action: &str,
-) {
+pub(crate) fn emit_evidence_changed(emitter: &dyn crate::services::EventEmitter, action: &str) {
     if let Err(error) = emitter.emit(
         "db-change",
         serde_json::json!({"table": EVIDENCE_TABLE, "action": action}),

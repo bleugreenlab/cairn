@@ -1,3 +1,6 @@
+//! The blocking transport every image wire shares: headers, one request, and
+//! the status-to-error mapping.
+
 use std::time::Duration;
 
 use reqwest::blocking::{Client, RequestBuilder};
@@ -36,6 +39,7 @@ pub(crate) fn header_map(endpoint: &ImagesEndpoint) -> Result<HeaderMap, ImageWi
     Ok(map)
 }
 
+/// Send `request` and return the success body, or the error it answered.
 pub(crate) fn send(request: RequestBuilder, provider: &str) -> Result<String, ImageWireError> {
     let response = request.send().map_err(|error| {
         if error.is_timeout() {
@@ -58,6 +62,7 @@ pub(crate) fn send(request: RequestBuilder, provider: &str) -> Result<String, Im
     Ok(text)
 }
 
+/// Decode a reply body, naming what it was meant to be.
 pub(crate) fn read<T: DeserializeOwned>(text: &str, what: &str) -> Result<T, ImageWireError> {
     serde_json::from_str(text).map_err(|error| {
         let shown: String = text.chars().take(400).collect();
@@ -67,11 +72,13 @@ pub(crate) fn read<T: DeserializeOwned>(text: &str, what: &str) -> Result<T, Ima
 
 #[cfg(test)]
 pub(crate) mod loopback {
+    //! One-request HTTP servers for the wire tests.
 
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::sync::mpsc::Receiver;
 
+    /// One request as it crossed the socket.
     pub struct Captured {
         pub head: String,
         pub body: Vec<u8>,
@@ -91,6 +98,8 @@ pub(crate) mod loopback {
         }
     }
 
+    /// Serve one request with `status` and `reply`; returns the base URL and
+    /// the captured request.
     pub fn serve_once(status: &'static str, reply: String) -> (String, Receiver<Captured>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

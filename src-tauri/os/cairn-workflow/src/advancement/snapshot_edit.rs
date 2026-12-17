@@ -1,7 +1,34 @@
+//! Reconcile an execution's jobs with an edited snapshot's node set.
+//!
+//! Adding job materialization for newly added nodes already lives in
+//! [`super::job_creation`]. This module owns the inverse: when a node is removed
+//! from a live execution's snapshot, its job is **archived, not erased** — but
+//! only when it is in a state the editor is allowed to discard. Running and
+//! complete nodes are immutable; an attempt to remove one is rejected here,
+//! server-side, so the rule holds regardless of what the editor UI permits.
+//!
+//! Archival means flipping the job to [`JobStatus::Cancelled`] (a sticky
+//! override the status projection never re-derives; the projection's only own
+//! edge into Cancelled is settling a job onto a merged or closed issue, and the
+//! only edge out is lifting a resolution's cancel when that issue reopens — an
+//! archived node is never lifted, because its node is gone from the snapshot)
+//! and preserving the entire
+//! transcript — runs, events, turns, sessions, artifacts all stay readable from
+//! the issue's execution history. The job is excluded from DAG
+//! readiness/advancement and counts as terminal for execution status, so an
+//! archived node never blocks, triggers, or wedges the execution.
+//!
+//! The DB half (validate + cancel) is a pure, testable connection-level routine.
+//! Branch coordinates and transcript history remain durable; lifetime executor
+//! resources are reclaimed by their canonical owners.
+
 use super::*;
 
+/// Outcome of reconciling removed nodes: the job rows archived (cancelled).
 #[derive(Debug, Default, Clone)]
 pub struct RemovedNodesReconcile {
+    /// Ids of the jobs flipped to `cancelled` for removed nodes. Their rows and
+    /// transcript history are preserved.
     pub cancelled_job_ids: Vec<String>,
 }
 
@@ -17,6 +44,11 @@ struct ExecutionJobRow {
     status: String,
 }
 
+/// Validate and archive jobs whose recipe nodes were removed from the snapshot.
+///
+/// Rejects (returns `Err`, before any mutation) when a removed node's job is
+/// `running` or `complete`. Pending, failed, and blocked jobs are archivable:
+/// each is flipped to `cancelled` with its transcript and branch coordinate preserved.
 pub async fn reconcile_removed_nodes_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -52,6 +84,8 @@ pub async fn reconcile_removed_nodes_conn(
         })
         .collect();
 
+    // Server-side immutability: running and complete nodes can never be dropped,
+    // whatever the editor allowed. Reject before mutating anything.
     for job in &removed {
         if matches!(job.status.as_str(), "running" | "complete") {
             return Err(db_internal(format!(
@@ -71,6 +105,7 @@ pub async fn reconcile_removed_nodes_conn(
     Ok(RemovedNodesReconcile { cancelled_job_ids })
 }
 
+/// Blocking wrapper over [`reconcile_removed_nodes_conn`] for host command paths.
 pub fn reconcile_removed_nodes(
     db: Arc<LocalDb>,
     execution_id: &str,
@@ -91,13 +126,29 @@ pub fn reconcile_removed_nodes(
     })
 }
 
+/// Why a job's sessions were closed by a cancel or by its issue's resolution,
+/// as `sessions.terminal_reason` records it.
+///
+/// The reason is what the launch funnel turns into the operator's next step
+/// (`closed_session_refusal` in cairn-core), so each close names its own cause
+/// rather than one constant: a merged builder told to "add the node back to the
+/// execution" has been told something false.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SessionCloseReason {
+    /// The job's issue was merged.
     IssueMerged,
+    /// The job's issue was closed.
     IssueClosed,
+    /// The job's issue was resolved done: its work succeeded without landing
+    /// code.
     IssueDone,
+    /// The job's node was removed from its snapshot, or the job was a prior
+    /// attempt archived by a restart.
     NodeRemoved,
+    /// The job's execution was superseded by another attempt on its issue.
     Superseded,
+    /// The job was cancelled with no resolution to name: a node-less job with no
+    /// issue, or one whose issue is not resolved.
     JobCancelled,
 }
 
@@ -113,6 +164,7 @@ impl SessionCloseReason {
         }
     }
 
+    /// The reason a recorded `terminal_reason` names, when it is one of these.
     pub fn parse(value: &str) -> Option<Self> {
         Some(match value {
             "issue_merged" => Self::IssueMerged,
@@ -125,6 +177,8 @@ impl SessionCloseReason {
         })
     }
 
+    /// The reason for a cancel derived on a job whose issue reads `issue_status`
+    /// (`None` when the job has no issue).
     pub fn for_issue_status(issue_status: Option<&str>) -> Self {
         match issue_status {
             Some("merged") => Self::IssueMerged,
@@ -145,6 +199,12 @@ impl From<crate::transitions::status::Resolution> for SessionCloseReason {
     }
 }
 
+/// Close every open session of a job with `reason`, returning the ids it
+/// closed.
+///
+/// The one way a job's sessions close when it is cancelled or its issue is
+/// resolved, whatever the job's status, so such a job never keeps an open
+/// session that would let a turn through or tell the operator nothing.
 pub async fn close_job_sessions_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -162,6 +222,7 @@ pub async fn close_job_sessions_conn(
         closed.push(row.text(0)?);
     }
     drop(rows);
+    // No process access here: lifecycle::sweep_process_lifetimes stops retained session processes.
     for session_id in &closed {
         conn.execute(
             "UPDATE sessions
@@ -174,6 +235,19 @@ pub async fn close_job_sessions_conn(
     Ok(closed)
 }
 
+/// Archive a job: flip it to `cancelled` and close any open session with
+/// `reason`, leaving the transcript (runs, events, turns, sessions, artifacts)
+/// intact for history.
+///
+/// `cancelled` is terminal and sticky — the status projection never re-derives
+/// it (see `recompute`), so this single write is durable. Closing the open
+/// session (without deleting it) keeps the resume/warm-process machinery from
+/// treating an archived job as live work while preserving its record.
+///
+/// Two callers share it: removing a node from a live snapshot (and a restart's
+/// archive of prior attempts), which closes with `node_removed`, and confirming
+/// a terminal issue resolution, which stops the issue's live work and closes
+/// with the resolution's own reason (`issues::status`).
 pub async fn cancel_job_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -187,6 +261,7 @@ pub async fn cancel_job_conn(
     .await?;
     let _ = cairn_db::stored_status::notifications::job_status_written(conn, job_id, "cancelled")
         .await?;
+    // An ended job may free a fleet slot or a thread's open-children count.
     conn.on_commit(cairn_db::admission_hint::evidence_changed);
     close_job_sessions_conn(conn, job_id, reason, now).await?;
     Ok(())
@@ -369,6 +444,7 @@ mod tests {
                 )
                 .await;
                 seed_job(conn, "job-drop", "drop", "pending", None, true).await;
+                // A transcript row that must survive archival.
                 conn.execute(
                     "INSERT INTO runs (id, job_id, status, created_at, updated_at)
                      VALUES ('run-drop', 'job-drop', 'exited', 1, 1)",
@@ -382,6 +458,7 @@ mod tests {
                     .unwrap();
 
                 assert_eq!(outcome.cancelled_job_ids, vec!["job-drop".to_string()]);
+                // Archived, not erased: the job and its whole transcript remain.
                 assert_eq!(
                     job_status(conn, "job-drop").await.as_deref(),
                     Some("cancelled"),
@@ -481,6 +558,10 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn added_node_is_ready_once_its_control_dep_completes() {
+        // A node added downstream of an existing node: its freshly-created
+        // pending job gates on the upstream job and becomes ready the moment the
+        // upstream completes — readiness is recomputed from existing facts, so an
+        // add downstream of an already-complete node starts immediately.
         let db = migrated_db().await;
         db.write(|conn| {
             Box::pin(async move {
@@ -504,11 +585,13 @@ mod tests {
                     .unwrap()
                     .unwrap();
 
+                // Upstream still running → the added node is gated.
                 assert!(
                     !is_job_ready_conn(conn, &added).await.unwrap(),
                     "added node must wait on its control dependency"
                 );
 
+                // Upstream completes → the added node is ready to claim.
                 conn.execute(
                     "UPDATE jobs SET status = 'complete' WHERE id = 'job-up'",
                     (),
@@ -540,6 +623,7 @@ mod tests {
                     vec![control_edge("e1", "trigger", "keep")],
                 );
                 seed_project_issue_execution(conn, &snap).await;
+                // Surviving job uses its own branch coordinate.
                 seed_job(
                     conn,
                     "job-keep",
@@ -549,6 +633,7 @@ mod tests {
                     true,
                 )
                 .await;
+                // Removed failed job retains its historical branch coordinate.
                 seed_job(
                     conn,
                     "job-own",
@@ -558,6 +643,7 @@ mod tests {
                     true,
                 )
                 .await;
+                // Removed blocked job is archived independently of physical paths.
                 seed_job(
                     conn,
                     "job-shared",
@@ -579,6 +665,7 @@ mod tests {
                     outcome.cancelled_job_ids,
                     vec!["job-own".to_string(), "job-shared".to_string()]
                 );
+                // Both removed jobs are archived (cancelled), not deleted.
                 assert_eq!(
                     job_status(conn, "job-own").await.as_deref(),
                     Some("cancelled")
@@ -600,6 +687,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_job_does_not_wedge_execution_status() {
+        // An archived (cancelled) job is terminal: it must not count as a
+        // non-terminal job keeping the execution "running", nor as a failure.
         let db = migrated_db().await;
         db.write(|conn| {
             Box::pin(async move {
@@ -640,6 +729,8 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn cancelled_status_survives_recompute() {
+        // Stickiness: the status projection must never re-derive a cancelled job
+        // back to a live status, even though it carries no terminal turn.
         let db = migrated_db().await;
         db.write(|conn| {
             Box::pin(async move {
@@ -681,6 +772,9 @@ mod tests {
         rows.next().await.unwrap().unwrap().text(0).unwrap()
     }
 
+    /// The projection sweep that settles a job onto a merged issue closes its
+    /// session with the merge's reason. On 10-14 a sweep like it cancelled 999
+    /// jobs and closed none of their sessions.
     #[tokio::test(flavor = "current_thread")]
     async fn a_derived_cancel_closes_the_session_with_the_issue_reason() {
         let db = migrated_db().await;
@@ -718,6 +812,7 @@ mod tests {
         .unwrap();
     }
 
+    /// A cancel no resolution explains closes as `job_cancelled`.
     #[tokio::test(flavor = "current_thread")]
     async fn a_derived_cancel_without_a_resolution_closes_as_job_cancelled() {
         let db = migrated_db().await;
@@ -755,6 +850,7 @@ mod tests {
         .unwrap();
     }
 
+    /// Node removal keeps its own reason.
     #[tokio::test(flavor = "current_thread")]
     async fn removing_a_node_closes_its_session_as_node_removed() {
         let db = migrated_db().await;

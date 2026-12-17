@@ -1,12 +1,18 @@
+//! File-change resource readers and projections.
+
 use std::sync::Arc;
 
 use super::common::{parse_optional_usize_param, read_resource, resolve_issue_id};
+use cairn_core::diff::NodeDiff;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core_base::diff::NodeDiff;
 
 use cairn_common::query::QueryParam;
-use cairn_core_base::storage::{LocalDb, NodeDiffFile, RowExt};
+use cairn_core::internal::storage::{LocalDb, NodeDiffFile, RowExt};
+
+// ============================================================================
+// File Changes Readers
+// ============================================================================
 
 #[derive(Clone)]
 struct FileProjectionEntry {
@@ -19,6 +25,13 @@ fn parse_file_projection_lines(
     entries: Vec<FileProjectionEntry>,
     resource_name: &str,
 ) -> Result<String, String> {
+    // `glob` is this resource's own pushdown filter; `grep` is now a universal
+    // view projection applied upstream over this rendered body (the
+    // glob-filtered file list), so grep-family params are stripped before this
+    // renderer runs and are not accepted here. A projection with only modifiers
+    // (output_mode, offset/limit) lists every changed entry in the chosen mode;
+    // `output_mode=files_with_matches` (the default) is the common case and must
+    // never error. `resource_name` still labels the empty-match note.
     let glob = find_query_value(params, "glob");
 
     if let Some(unsupported) = params.iter().find(|param| {
@@ -136,6 +149,8 @@ pub(super) fn push_file_change_table(output: &mut String, rows: &[FileChangeRow]
     push_file_change_table_with(output, rows, &|_| None);
 }
 
+/// [`push_file_change_table`] with `cell` overriding a path's `+/-` cell, as a
+/// binary change's marker replaces its meaningless 0/0.
 pub(super) fn push_file_change_table_with(
     output: &mut String,
     rows: &[FileChangeRow],
@@ -165,6 +180,13 @@ pub(super) fn push_file_change_table_with(
     }
 }
 
+// ============================================================================
+// Issue `/changed`: the issue's net change at its change node
+// ============================================================================
+
+/// The top-level node whose branch carries an issue's change. Its
+/// `node_base_tip_diff` is what `/changed` renders, so `/changed`, the node's
+/// `/diff` and the PR artifact's file list are one set of rows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChangeNode {
     job_id: String,
@@ -181,6 +203,7 @@ impl ChangeNode {
         )
     }
 
+    /// ` on branch `B``, or nothing when the node no longer records one.
     fn branch_clause(&self) -> String {
         self.branch
             .as_deref()
@@ -190,19 +213,18 @@ impl ChangeNode {
 }
 
 enum IssueChange {
-    NoChangeNode {
-        executions: Vec<i64>,
-    },
-    Unresolved {
-        node: ChangeNode,
-        reason: String,
-    },
+    /// No top-level node of the issue has a branch. Holds its execution seqs.
+    NoChangeNode { executions: Vec<i64> },
+    /// The change node is known but its range did not resolve.
+    Unresolved { node: ChangeNode, reason: String },
     Resolved {
         node: ChangeNode,
         diff: Arc<NodeDiff>,
     },
 }
 
+/// The first row of a `(job id, execution seq, uri segment, branch)` query as a
+/// [`ChangeNode`].
 async fn query_change_node(
     conn: &cairn_db::storage::TrackedConnection,
     sql: &str,
@@ -228,6 +250,13 @@ async fn query_change_node(
     }))
 }
 
+/// The issue's change node and its execution seqs.
+///
+/// The change node is the job presenting the issue's most recent merge request
+/// (for a legacy row owned by a `pr` action run, the run's parent job, as the
+/// `create-pr` artifact resolves it), whether or not its branch is still
+/// recorded: an archived range resolves through its execution. With no merge
+/// request it is the most recent top-level node with a branch.
 async fn load_change_node_rows(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -286,6 +315,8 @@ async fn load_change_node_rows(
     Ok((node, executions))
 }
 
+/// Resolve what the issue changed. The rows are read in one short read; the
+/// diff itself is computed after it, with no transaction open.
 async fn resolve_issue_change(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -304,7 +335,7 @@ async fn resolve_issue_change(
     let Some(node) = node else {
         return Ok(IssueChange::NoChangeNode { executions });
     };
-    match cairn_core_base::diff::node_cached_diff(
+    match cairn_core::diff::node_cached_diff(
         db,
         &node.job_id,
         &orch.jj_binary_path,
@@ -324,6 +355,8 @@ async fn resolve_issue_change(
     }
 }
 
+/// The sentence that stands in for the rows when there are none to show, or
+/// `None` when the change resolved.
 fn unresolved_note(project_key: &str, number: i32, change: &IssueChange) -> Option<String> {
     match change {
         IssueChange::Resolved { .. } => None,
@@ -379,6 +412,7 @@ fn change_cell(file: &NodeDiffFile) -> String {
     binary_change_cell(file.old_size, file.new_size)
 }
 
+/// The `+/-` cell of a binary change: the marker and its blob sizes.
 pub(super) fn binary_change_cell(old_size: Option<u64>, new_size: Option<u64>) -> String {
     match (old_size, new_size) {
         (Some(old), Some(new)) => {
@@ -433,6 +467,7 @@ fn render_issue_change(project_key: &str, number: i32, change: &IssueChange) -> 
     out
 }
 
+/// The issue's net change: the change node's rows, the same rows as its `/diff`.
 pub(super) async fn read_issue_changed(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -443,6 +478,8 @@ pub(super) async fn read_issue_changed(
     Ok(render_issue_change(project_key, number, &change))
 }
 
+/// The `glob`/`output_mode`/`limit` projection over the same rows as
+/// [`read_issue_changed`].
 pub(super) async fn read_issue_changed_projection(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -584,6 +621,8 @@ mod tests {
 
     #[test]
     fn output_mode_only_lists_all_entries() {
+        // Modifier-only projection (no grep/glob): the default mode must list
+        // every entry rather than erroring on a missing filter.
         let out = project("output_mode=files_with_matches").unwrap();
         assert!(out.contains("src/a.rs"), "{out}");
         assert!(out.contains("src/b.mjs"), "{out}");
@@ -604,6 +643,9 @@ mod tests {
 
     #[test]
     fn grep_is_not_accepted_by_the_projection() {
+        // grep is now a universal view projection applied upstream over the
+        // glob-filtered rendered body, so the projection itself rejects a
+        // leftover grep param rather than filtering on it.
         project("grep=readme").unwrap_err();
     }
 }

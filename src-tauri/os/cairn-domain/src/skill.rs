@@ -1,5 +1,12 @@
+//! Skill configuration types.
+//!
+//! Skills are prompt injections that augment an agent's behavior within the same
+//! conversation context. They can be attached to agents for automatic injection
+//! or invoked dynamically via the skill tool.
+
 use serde::{Deserialize, Serialize};
 
+/// Skill configuration for API responses
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillConfig {
@@ -14,10 +21,11 @@ pub struct SkillConfig {
     pub updated_at: i32,
 }
 
+/// Input for creating a skill config
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateSkillConfig {
-    pub id: Option<String>,
+    pub id: Option<String>, // Auto-generated from name if not provided
     pub name: String,
     pub description: String,
     pub prompt: String,
@@ -26,6 +34,7 @@ pub struct CreateSkillConfig {
     pub project_id: Option<String>,
 }
 
+/// Input for updating a skill config
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateSkillConfig {

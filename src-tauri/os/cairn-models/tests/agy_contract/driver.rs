@@ -1,3 +1,6 @@
+//! Drives the managed, pinned `agy acp` binary through Cairn's real
+//! [`AgyCli`], [`AgyControl`], and [`EventReader`].
+
 use std::collections::BTreeMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::ops::ControlFlow;
@@ -22,6 +25,8 @@ use cairn_models::wire::MessageContent;
 use cairn_platform::services::process::{ChildProcess, SpawnConfig};
 use serde_json::Value;
 
+/// The non-secret run identity a Cairn server entry needs, forwarded by name
+/// from the Cairn run the suite was started in.
 const RUN_SERVER_ENV: [&str; 3] = [
     "CAIRN_CALLBACK_SOCKET",
     "CAIRN_CALLBACK_URL",
@@ -123,6 +128,10 @@ fn python3_path() -> Result<String, String> {
     Ok(path)
 }
 
+// ---------------------------------------------------------------------------
+// Local SessionHost backed by real std::process::Child
+// ---------------------------------------------------------------------------
+
 struct LocalChild {
     child: Child,
     id: u32,
@@ -174,7 +183,8 @@ impl ChildProcess for LocalChild {
     }
 }
 
-// WHY: recording precedes the production mapper, which drops foreign session frames and omits usage.
+// Record before parsing: omitted usage and foreign session frames must survive
+// the production mapper. These local files may contain prompts and tool output.
 struct RecordingOutput {
     inner: std::process::ChildStdout,
     file: std::fs::File,
@@ -240,6 +250,8 @@ impl SessionHost for ContractHost {
 
     fn prepare_agy(&self, home: &str, residence: &str) -> Result<(), SessionError> {
         if self.signed_out {
+            // Clean empty 0700 home with NO Library/Keychains symlink so agy is
+            // genuinely signed out without touching the operator's keychain.
             let home_path = Path::new(home);
             std::fs::create_dir_all(home_path).map_err(|e| SessionError::Setup(e.to_string()))?;
             #[cfg(unix)]
@@ -301,6 +313,10 @@ impl SessionHost for ContractHost {
         Err(SessionError::Setup("unused".to_string()))
     }
 }
+
+// ---------------------------------------------------------------------------
+// Contract harness & MCP tools/list proxy
+// ---------------------------------------------------------------------------
 
 pub struct CairnRun {
     binary: String,
@@ -450,6 +466,10 @@ impl Contract {
     ) -> Result<AcpSession, SessionError> {
         let launch_nonce = uuid::Uuid::new_v4().simple().to_string();
 
+        // Wrap attached stdio MCP servers in a thin transparent proxy that
+        // writes the server's tools-listed readiness file the instant it
+        // answers tools/list, so a test server that is not `cairn-cmd mcp`
+        // still drives the real warm-up.
         let servers = wrap_servers_with_ready_proxy(residence.dir.path(), &residence.raw_servers)
             .map_err(SessionError::Setup)?;
 
@@ -532,6 +552,7 @@ impl Residence {
     }
 }
 
+/// One settled turn read from [`AcpSession`].
 #[derive(Debug)]
 pub struct Turn {
     pub status: TurnStatus,
@@ -624,6 +645,7 @@ impl AcpSession {
             .collect())
     }
 
+    /// Probe-only request on the existing process; production owns its normal ids.
     pub fn probe_request(&mut self, id: u64, method: &str, params: Value) -> Result<Value, String> {
         let frame = serde_json::json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
         let mut input = SharedInput(Arc::clone(&self.input));
@@ -671,6 +693,8 @@ impl AcpSession {
             .unwrap_or_default()
     }
 
+    /// Whether this process's `initialize` advertised image prompt blocks, as
+    /// the session recorded it.
     pub fn prompt_images(&mut self) -> Option<bool> {
         self.control
             .as_any_mut()
@@ -811,6 +835,10 @@ impl Drop for AcpSession {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Prerequisites & fixture MCP servers
+// ---------------------------------------------------------------------------
+
 pub fn assembled_instructions() -> Result<String, String> {
     let path = required("CAIRN_AGY_CONTRACT_INSTRUCTIONS_FILE")?;
     std::fs::read_to_string(&path).map_err(|error| format!("{path}: {error}"))
@@ -820,6 +848,7 @@ pub fn personal_canary() -> Result<String, String> {
     required("CAIRN_AGY_CONTRACT_PERSONAL_CANARY")
 }
 
+/// Strip agy's optional 2-line timestamp header (`Created At: ...\nCompleted At: ...\n`).
 pub fn strip_agy_header(output: &str) -> &str {
     if output.starts_with("Created At: ") {
         let mut lines = output.splitn(3, '\n');
@@ -833,6 +862,9 @@ pub fn strip_agy_header(output: &str) -> &str {
     output
 }
 
+/// Transparent stdio proxy around each attached MCP server that detects the
+/// server's JSON-RPC `tools/list` response and writes the readiness file
+/// agy hands it in `CAIRN_TOOLS_LISTED_FILE`, as `cairn-cmd mcp` does.
 fn wrap_servers_with_ready_proxy(dir: &Path, servers: &[McpServer]) -> Result<McpServers, String> {
     if servers.is_empty() {
         return McpServers::new(Vec::new());
@@ -929,6 +961,8 @@ for line in proc.stdout:
 sys.exit(proc.wait())
 "#;
 
+/// A stdio MCP server named `blob` with one eager tool `blob` returning text of
+/// exactly `bytes` UTF-8 bytes with `MIDDLE <secret>` in the middle.
 pub fn blob_server(dir: &Path, secret: &str) -> Result<McpServer, String> {
     let script = dir.join("blob_mcp.py");
     std::fs::write(&script, BLOB_SERVER).map_err(|error| error.to_string())?;
@@ -975,6 +1009,16 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "no such method"}})
 "#;
 
+/// A stdio MCP server named `media` with one eager tool `image` (no
+/// arguments) returning a PNG whose left half is `left` and right half
+/// `right`, in the result `shape` names:
+/// - `tiny`, `mid`, `large`: an MCP `image` block of an 8×4 (about 70 B), a
+///   noisy 64×48 (about 6 KB, base64 under 10,162 B), or a noisy 200×160
+///   (about 60 KB) PNG;
+/// - `embedded`: an embedded `resource` carrying the mid PNG as a `blob`;
+/// - `link`: a `resource_link` to the mid PNG written in `dir`.
+///
+/// It writes `media_stats.json` (`png_bytes`, `base64_bytes`) to `dir`.
 pub fn media_server(
     dir: &Path,
     shape: &str,
@@ -1062,6 +1106,9 @@ for line in sys.stdin:
         send({"jsonrpc": "2.0", "id": ident, "error": {"code": -32601, "message": "no such method"}})
 "#;
 
+/// A threaded stdio MCP server named `slow` with two eager tools:
+/// - `sleep(seconds)`: sleeps for `seconds` (cancellable via `notifications/cancelled`)
+/// - `ping(msg)`: immediately replies `PONG:<msg>`
 pub fn slow_server(dir: &Path) -> Result<McpServer, String> {
     let script = dir.join("slow_mcp.py");
     std::fs::write(&script, SLOW_SERVER).map_err(|error| error.to_string())?;

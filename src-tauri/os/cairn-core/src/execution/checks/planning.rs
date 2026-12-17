@@ -431,7 +431,7 @@ pub(crate) async fn execute_job_verdict(
     name: &str,
     command: &str,
 ) -> Result<JobVerdictResult, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id_owned = job_id.to_string();
@@ -450,7 +450,7 @@ pub(crate) async fn execute_job_verdict(
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    cairn_core_base::storage::DbError::Row(format!(
+                    crate::storage::DbError::Row(format!(
                         "checkpoint job {job_id} has no resolvable branch coordinate"
                     ))
                 })?;
@@ -466,8 +466,8 @@ pub(crate) async fn execute_job_verdict(
         let config_dir = orch.config_dir.clone();
         let project_repo = repository_path.clone();
         tokio::task::spawn_blocking(move || {
-            let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
-            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+            let jj = crate::jj::environment(&jj_binary_path, &config_dir);
+            crate::jj::coordinate_repository(&jj, &config_dir, &project_repo)
         })
         .await
         .map_err(|error| format!("checkpoint coordinate repository task failed: {error}"))??
@@ -970,7 +970,7 @@ pub(super) async fn refuse_items_under_unreadable_config(
         return HashMap::new();
     }
     let policy = async {
-        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+        let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
             .await
             .map_err(|error| format!("Cannot resolve check project database: {error}"))?;
         let context = crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -1696,7 +1696,7 @@ pub(super) async fn submit_single_planned_check_batch(
     let items = wire.items;
     let consumer = batch.producer.consumer.as_str();
     let consumer_ref = batch.producer.consumer_ref.clone();
-    let adoption_claim = cairn_core_base::storage::check_lane_adoptions::Claim {
+    let adoption_claim = crate::storage::check_lane_adoptions::Claim {
         executor_protocol_version: None,
         request_id: request.request_id.clone(),
         attempt_id: request.attempt_id.clone(),
@@ -1964,7 +1964,7 @@ pub(super) async fn lose_check_claim(
         return;
     };
     loop {
-        let settled = cairn_core_base::storage::check_lane_adoptions::settle_failure(
+        let settled = crate::storage::check_lane_adoptions::settle_failure(
             &orch.db.local,
             &identity.0,
             &identity.1,
@@ -2081,7 +2081,7 @@ pub(crate) async fn cancel_stale_review_on_branch_advance_except(
     advance: BranchAdvance,
     except: Option<&str>,
 ) {
-    let jobs = match cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await {
+    let jobs = match crate::execution::routing::owning_db_for_job(&orch.db, job_id).await {
         Ok(db) => jobs_sharing_branch(&db, job_id).await,
         Err(error) => {
             log::error!("review branch owners for job {job_id} could not be read: {error}");
@@ -2104,7 +2104,7 @@ pub(crate) async fn cancel_stale_review_on_branch_advance_except(
         })
         .collect();
     for (stale, wave) in waves {
-        let recorded = match cairn_core_base::routing::owning_db_for_job(&orch.db, &stale).await {
+        let recorded = match crate::execution::routing::owning_db_for_job(&orch.db, &stale).await {
             Ok(db) => {
                 crate::execution::checks_turn_end::record_branch_advance(
                     &db,
@@ -3912,7 +3912,7 @@ pub(super) async fn submit_review_check(
     recording_plan.result_shape = CheckAdoptionResultShape::Single;
     orch.fleet.register_check_claim(
         (request.request_id.clone(), request.attempt_id.clone()),
-        cairn_core_base::storage::check_lane_adoptions::Claim {
+        crate::storage::check_lane_adoptions::Claim {
             executor_protocol_version: None,
             request_id: request.request_id.clone(),
             attempt_id: request.attempt_id.clone(),
@@ -4113,7 +4113,7 @@ pub(super) async fn run_prospective_tree_checks(
     // The prospective commit may be hidden (built and not installed); the pin
     // indexes it anyway, and the caller's object lease keeps it readable.
     let gate_jj = immutable_read_jj(
-        &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        &crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         &gate_repository,
         &[commit_id, base_commit_id],
     )?;

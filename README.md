@@ -19,7 +19,6 @@ the dependency versions Cairn ships.
 | Crate | Purpose |
 |---|---|
 | `cairn-core` | Orchestration engine: recipe-based DAG execution, agent backend processes, configuration resolution, memory capture, and the business logic, with no Tauri dependency |
-| `cairn-core-base` | Application data and infrastructure below the engine: storage, repository operations, terminal services, and browser persistence |
 | `cairn-resources` | The `cairn://` resource surface: read and write dispatch and every resource renderer, above `cairn-core`, which calls it through its `ResourcePort` |
 | `cairn-workflow` | Durable recipe advancement, effect processing, and workflow persistence |
 | `cairn-session` | Agent session runtime and provider process protocols |
@@ -58,7 +57,7 @@ not published; `cairn-models` defines the `Subscriptions` seam a host implements
 | `cairn-symbols` | Structural code intelligence over ast-grep |
 | `ast-grep-outline` | Code outline model for ast-grep (a vendored subset) |
 | `cairn-tokenize` | Offline Claude token-count estimator derived from ctok |
-| `cairn-vcs` | Repository operations and publication transactions; its public boundary uses paths and hexadecimal object ids, so no jj-lib or gix type reaches `cairn-core`, and it never imports core or its database |
+| `cairn-vcs` | Repository operations and publication transactions |
 | `cairn-cell` | Shared build-cell policy and filesystem primitives |
 | `cairn-sandbox` | OS-level filesystem sandbox applied where commands are spawned |
 | `cairn-platform` | Filesystem and process support shared by Cairn hosts |

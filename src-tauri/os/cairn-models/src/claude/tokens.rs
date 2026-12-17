@@ -1,3 +1,16 @@
+//! The data side of a Cairn-managed Claude subscription credential.
+//!
+//! A managed account's OAuth tokens live in Cairn's credential store, never in
+//! the CLI's home: a Claude CLI is launched with only the access token
+//! (`CLAUDE_CODE_OAUTH_TOKEN`, which the launch hands over on an inherited
+//! descriptor where the platform has one), and the refresh token is spent by
+//! Cairn's single refresh authority alone. Spending it is subscription mechanics and
+//! lives behind [`crate::subscription::Subscriptions`]; this module holds the
+//! values either side needs around that: the stored token shape, which
+//! rotation of it a process was fed, and what a launch receives.
+//!
+//! No HTTP and no endpoints live here.
+
 use serde_json::{Map, Value};
 
 use crate::accounts::sign_in::{
@@ -7,25 +20,48 @@ use crate::accounts::sign_in::{
 use crate::accounts::{ApiProvider, ProviderAccount, ProviderAuth};
 use crate::interface::session::SecretEnv;
 
+/// Cairn-owned field in the stored token object: which rotation of the
+/// account's credential it holds. The first harvest is generation 1, and every
+/// publication by the refresh authority advances it by one. It names a
+/// rotation without comparing secrets to do it.
 pub const GENERATION_FIELD: &str = "cairn_refresh_generation";
 
+/// Cairn-owned field: when this generation was published, in milliseconds
+/// since the epoch. A 401 on a generation this young is a token that is valid
+/// but cannot do what was asked, not an expired one, so it is not renewed.
 pub const PUBLISHED_AT_FIELD: &str = "cairn_published_at";
 
+/// The name a Claude CLI knows its OAuth token by. A launch carries the token
+/// under this name and `ClaudeCli` decides how it travels; a stdin push sets
+/// it in the running process's in-memory environment.
 pub const OAUTH_TOKEN_ENV: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
+/// How long the CLI waits, on an inference 401, for its environment to carry a
+/// different token before failing the turn. Cairn pushes a renewed token into
+/// that wait, so a rotation the process missed costs at most this.
 pub const OAUTH_401_WAIT_ENV: &str = "CLAUDE_CODE_OAUTH_401_WAIT_MS";
 pub const OAUTH_401_WAIT_MS: u64 = 20_000;
 
+/// One stored Claude OAuth credential: the CLI's `claudeAiOauth` object held
+/// verbatim (`accessToken`, `refreshToken`, `expiresAt`, `scopes`,
+/// `subscriptionType`, `rateLimitTier`, and anything a later CLI adds), plus
+/// Cairn's own rotation fields.
+///
+/// `Debug` names the generation and expiry and never a token.
 #[derive(Clone, PartialEq)]
 pub struct ClaudeOAuth(Map<String, Value>);
 
 impl ClaudeOAuth {
+    /// Parse the stored form. An object without an access token is not a
+    /// credential.
     pub fn parse(json: &str) -> Result<Self, String> {
         let value: Value = serde_json::from_str(json)
             .map_err(|e| format!("Claude OAuth credential is not JSON: {e}"))?;
         Self::from_value(value)
     }
 
+    /// Parse what the CLI itself stores — the `.credentials.json` file or its
+    /// Keychain item, both `{"claudeAiOauth": {...}}`.
     pub fn from_cli_credentials(json: &str) -> Result<Self, String> {
         let value: Value = serde_json::from_str(json)
             .map_err(|e| format!("Claude CLI credentials are not JSON: {e}"))?;
@@ -66,6 +102,7 @@ impl ClaudeOAuth {
         self.str_field("refreshToken")
     }
 
+    /// When the access token expires, in milliseconds since the epoch.
     pub fn expires_at_ms(&self) -> Option<i64> {
         self.0.get("expiresAt").and_then(Value::as_i64)
     }
@@ -84,6 +121,7 @@ impl ClaudeOAuth {
             .unwrap_or_default()
     }
 
+    /// Which rotation this is. A credential Cairn has not stamped reads as 0.
     pub fn generation(&self) -> u64 {
         self.0
             .get(GENERATION_FIELD)
@@ -95,6 +133,8 @@ impl ClaudeOAuth {
         self.0.get(PUBLISHED_AT_FIELD).and_then(Value::as_i64)
     }
 
+    /// When the sign-in this credential belongs to stops being renewable.
+    /// Rotating the refresh token does not move it.
     pub fn sign_in_expiry(&self) -> Option<SignInExpiry> {
         SignInExpiry::from_claude_object(&self.0)
     }
@@ -110,6 +150,10 @@ impl ClaudeOAuth {
         );
     }
 
+    /// This credential as Cairn takes it over from a sign-in at `now_ms`, with
+    /// the sign-in's deadline recorded and attributed: the CLI's own record
+    /// where it kept one, or else the 30 days the CLI itself assumes, marked
+    /// as Cairn's inference.
     pub fn with_sign_in_expiry_recorded(mut self, now_ms: i64) -> Self {
         match self
             .0
@@ -127,10 +171,13 @@ impl ClaudeOAuth {
         self
     }
 
+    /// Milliseconds of validity left at `now_ms`. `None` when the credential
+    /// does not say when it expires, which callers treat as "renew".
     pub fn remaining_ms(&self, now_ms: i64) -> Option<i64> {
         self.expires_at_ms().map(|expires| expires - now_ms)
     }
 
+    /// This credential stamped as `generation`, published at `now_ms`.
     pub fn stamped(mut self, generation: u64, now_ms: i64) -> Self {
         self.0
             .insert(GENERATION_FIELD.into(), Value::from(generation));
@@ -139,6 +186,9 @@ impl ClaudeOAuth {
         self
     }
 
+    /// Refresh only the provider's plan metadata, without rotating a token or
+    /// changing its generation. A profile with no tier clears the old tier so
+    /// a downgrade cannot keep resolving to the previous Max plan.
     pub fn with_subscription_plan(&self, subscription_type: &str, tier: Option<&str>) -> Self {
         let mut next = self.clone();
         next.0
@@ -154,6 +204,9 @@ impl ClaudeOAuth {
         next
     }
 
+    /// Keep the latest durable plan when publishing a rotation prepared before
+    /// a profile update. Copy absence too, so cleared tiers stay cleared.
+    /// Tokens and Cairn's rotation fields remain this credential's own.
     pub fn with_subscription_plan_from(&self, current: &Self) -> Self {
         let mut next = self.clone();
         for field in ["subscriptionType", "rateLimitTier"] {
@@ -169,6 +222,12 @@ impl ClaudeOAuth {
         next
     }
 
+    /// The next rotation of this credential: the provider's new tokens laid
+    /// over the durable object, so every field the CLI or an earlier Cairn
+    /// wrote survives. A response without a refresh token keeps the current
+    /// one, because the provider is keeping it alive. A response that declares
+    /// `refresh_token_expires_in` replaces the sign-in deadline with the
+    /// provider's own; one that declares none keeps the deadline already held.
     pub fn rotated(
         &self,
         access_token: &str,
@@ -209,6 +268,8 @@ impl std::fmt::Debug for ClaudeOAuth {
     }
 }
 
+/// A managed Claude account's stored credential, if it is one and has been
+/// harvested. `Some(Err)` is a stored credential that no longer parses.
 pub fn stored_claude_oauth(account: &ProviderAccount) -> Option<Result<ClaudeOAuth, String>> {
     match (&account.api_provider, &account.auth) {
         (ApiProvider::Anthropic, ProviderAuth::ClaudeProfile { oauth: Some(json) }) => {
@@ -218,6 +279,8 @@ pub fn stored_claude_oauth(account: &ProviderAccount) -> Option<Result<ClaudeOAu
     }
 }
 
+/// What a Claude process launched on a managed account receives, and which
+/// rotation that was, so a later push can tell whether the process is behind.
 #[derive(Debug)]
 pub struct ClaudeSessionCredential {
     pub env: SecretEnv,
@@ -225,6 +288,13 @@ pub struct ClaudeSessionCredential {
 }
 
 impl ClaudeSessionCredential {
+    /// What a launch on `oauth` receives, running in the CLI home `home`.
+    ///
+    /// The token is named [`OAUTH_TOKEN_ENV`] here; `ClaudeCli::spawn_config`
+    /// moves it onto an inherited descriptor, so on Unix it never enters the
+    /// launch environment. The home is kept for the CLI's transcripts and
+    /// state; it holds no secret. The 401 wait lets a process that missed a rotation recover the
+    /// same turn when the renewed token is pushed.
     pub fn for_launch(oauth: &ClaudeOAuth, home: &std::path::Path) -> Self {
         Self {
             env: SecretEnv::new()
@@ -235,6 +305,7 @@ impl ClaudeSessionCredential {
         }
     }
 
+    /// Only the token, for pushing into a live process.
     pub fn for_push(oauth: &ClaudeOAuth) -> Self {
         Self {
             env: SecretEnv::new().with(OAUTH_TOKEN_ENV, oauth.access_token()),
@@ -279,6 +350,9 @@ mod tests {
         assert_eq!(next.refresh_token(), Some("rt-3"));
     }
 
+    /// The sign-in deadline is the provider's, not the rotation's: a rotation
+    /// that declares none carries the held one forward unchanged, and one that
+    /// declares it replaces it with the provider's word.
     #[test]
     fn a_rotation_keeps_the_sign_in_deadline_unless_the_provider_restates_it() {
         const CLI_WITH_DEADLINE: &str = r#"{"claudeAiOauth":{"accessToken":"at-1","refreshToken":"rt-1","expiresAt":1000,"refreshTokenExpiresAt":1795050241877}}"#;

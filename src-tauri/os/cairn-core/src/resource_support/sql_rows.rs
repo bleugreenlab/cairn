@@ -8,8 +8,8 @@ use cairn_uri::{reserved_table_segment_refusal, RESERVED_TABLE_SEGMENT};
 
 use super::sql_values::{enter_query_only, render_sql_value};
 use crate::resource_support::paging::ReadLimits;
-use cairn_core_base::storage::{DbResult, LocalDb};
-use cairn_core_base::threads::db_schema::quote_identifier;
+use crate::resource_support::sql_schema::quote_identifier;
+use crate::storage::{DbResult, LocalDb};
 
 /// One column, as `PRAGMA table_info` reports it.
 #[derive(Debug, Clone, PartialEq, Eq)]

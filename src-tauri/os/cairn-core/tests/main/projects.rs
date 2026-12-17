@@ -1,9 +1,9 @@
 use crate::common;
 
+use cairn_core::internal::services::Clock;
 use cairn_core::models::CreateProject;
 use cairn_core::projects::crud;
 use cairn_core::CairnError;
-use cairn_core_base::services::Clock;
 
 struct FixedClock(i64);
 
@@ -61,17 +61,14 @@ async fn create_detects_and_persists_repo_default_branch() {
     // The returned project and the stored row both reflect the real trunk,
     // not the hardcoded "main".
     assert_eq!(project.default_branch.as_deref(), Some("develop"));
-    let stored = cairn_core_base::projects::crud::get_db(&db, "proj-dev")
-        .await
-        .unwrap()
-        .unwrap();
+    let stored = crud::get_db(&db, "proj-dev").await.unwrap().unwrap();
     assert_eq!(stored.default_branch.as_deref(), Some("develop"));
 }
 
 #[tokio::test]
 async fn update_timestamp_and_hidden_mutate_existing_project() {
     let (_temp, db) = common::migrated_db().await;
-    cairn_core_base::projects::crud::create_db(
+    crud::create_db(
         &db,
         &FixedClock(1_700_000_000),
         &create_input("project-1", "Project", "PROJ", "/tmp/project"),
@@ -79,21 +76,12 @@ async fn update_timestamp_and_hidden_mutate_existing_project() {
     .await
     .unwrap();
 
-    cairn_core_base::projects::crud::update_timestamp_db(
-        &db,
-        &FixedClock(1_700_000_500),
-        "project-1",
-    )
-    .await
-    .unwrap();
-    cairn_core_base::projects::crud::set_hidden_db(&db, "project-1", true)
+    crud::update_timestamp_db(&db, &FixedClock(1_700_000_500), "project-1")
         .await
         .unwrap();
+    crud::set_hidden_db(&db, "project-1", true).await.unwrap();
 
-    let project = cairn_core_base::projects::crud::get_db(&db, "project-1")
-        .await
-        .unwrap()
-        .unwrap();
+    let project = crud::get_db(&db, "project-1").await.unwrap().unwrap();
     assert_eq!(project.updated_at, 1_700_000_500);
     assert_eq!(project.hidden, 1);
 }
@@ -101,7 +89,7 @@ async fn update_timestamp_and_hidden_mutate_existing_project() {
 #[tokio::test]
 async fn delete_db_removes_project_and_reports_missing_project() {
     let (_temp, db) = common::migrated_db().await;
-    cairn_core_base::projects::crud::create_db(
+    crud::create_db(
         &db,
         &FixedClock(1_700_000_000),
         &create_input("project-1", "Project", "PROJ", "/tmp/project"),
@@ -112,10 +100,7 @@ async fn delete_db_removes_project_and_reports_missing_project() {
     crud::delete_db(&db, "project-1", "test-device")
         .await
         .unwrap();
-    assert!(cairn_core_base::projects::crud::get_db(&db, "project-1")
-        .await
-        .unwrap()
-        .is_none());
+    assert!(crud::get_db(&db, "project-1").await.unwrap().is_none());
 
     let error = crud::delete_db(&db, "project-1", "test-device")
         .await

@@ -28,7 +28,7 @@ use cairn_models::interface::rewind::{
     DeliveryReceipt, ProviderCheckpoint, ProviderPin, RewindProvider,
 };
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// How many of the job's earlier runs one step of the Claude walk reads.
 const RUN_PAGE: i64 = 32;
@@ -47,7 +47,7 @@ pub(crate) fn bind_delivered_turn(
 ) {
     let db = db.clone();
     let (run, turn) = (run_id.to_string(), turn_id.map(str::to_string));
-    let bound = cairn_core_base::storage::run_db_blocking(move || async move {
+    let bound = crate::storage::run_db_blocking(move || async move {
         bind_delivery(&db, &run, turn.as_deref(), receipt)
             .await
             .map_err(|error| error.to_string())
@@ -365,7 +365,7 @@ mod tests {
     /// event after `e-d` ties its timestamp: only the canonical order picks
     /// `a1`.
     async fn claude_conversation(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(format!(
             "{JOB}
              INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
@@ -567,7 +567,7 @@ mod tests {
         const CONV_EVENTS: usize = 100;
         const OTHER_RUNS: usize = 300;
         const OTHER_EVENTS: usize = 1000;
-        let db = cairn_core_base::storage::migrated_test_db("rewind_binding_cost").await;
+        let db = crate::storage::migrated_test_db("rewind_binding_cost").await;
         db.execute_script(format!(
             "{JOB}
              INSERT INTO jobs(id,project_id,issue_id,status,node_name,uri_segment,current_session_id,model,created_at,updated_at)
@@ -654,7 +654,7 @@ mod tests {
     }
 
     async fn codex_delivery(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(format!(
             "{JOB}
              INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)

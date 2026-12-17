@@ -1,3 +1,19 @@
+//! [`SessionEvent`]: what a live CLI session emits, in one provider-neutral
+//! vocabulary a host can forward to its own UI as is.
+//!
+//! A session's raw stream is provider-shaped: Claude's stream-json on stdout,
+//! or a Codex thread's app-server notifications. [`claude::map`] and
+//! [`codex::EventMapper`] are pure readings of those wires (the parsing itself
+//! is `cairn-llm-wire`'s), and [`EventReader`] drives either one from a
+//! [`SessionEvents`] until a callback stops it, a deadline passes, or the
+//! stream closes. An HTTP turn has no stream of its own; its host emits the
+//! same events from its [`crate::turn::HttpTurnHost`] effects, so every
+//! backend presents one surface.
+//!
+//! Serialized internally tagged (`{"type": "text_delta", ...}`), and
+//! deserialized from the same shape, so a host that persisted the stream can
+//! read it back.
+
 use std::collections::VecDeque;
 use std::io::BufRead;
 use std::ops::ControlFlow;
@@ -13,22 +29,30 @@ use crate::interface::session::SessionEvents;
 use crate::wire::claude_stream::{self, ClaudeEvent, RateLimitInfo, Usage};
 use crate::wire::TurnUsage;
 
+/// One thing a session did.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionEvent {
+    /// The CLI started the conversation (Claude's init). A Codex thread's id is
+    /// already in the session's `SessionFacts`.
     Started {
         backend_session_id: Option<String>,
         model: Option<String>,
     },
+    /// The subscription tier the runtime reported at session open. Absent
+    /// fields mean it reported no tier, not a free subscription.
     SubscriptionTier {
         provider: String,
         id: Option<String>,
         name: Option<String>,
     },
+    /// Streamed assistant text. `parent_tool_use_id` names the sub-agent tool
+    /// call it belongs to, when not the primary conversation.
     TextDelta {
         text: String,
         parent_tool_use_id: Option<String>,
     },
+    /// A complete assistant message.
     Text {
         text: String,
         parent_tool_use_id: Option<String>,
@@ -36,6 +60,9 @@ pub enum SessionEvent {
     ThinkingDelta {
         text: String,
     },
+    /// The model called a tool. An MCP tool is named `mcp__<server>__<tool>` on
+    /// both CLIs; a Codex-native tool is named by its item type
+    /// (`commandExecution`, `fileChange`, or a kind a later Codex adds).
     ToolCall {
         id: String,
         name: String,
@@ -47,17 +74,28 @@ pub enum SessionEvent {
         content: String,
         is_error: bool,
     },
+    /// Codex's image tool finished: the result of the `imageGeneration`
+    /// [`Self::ToolCall`] with the same id. It carries the image itself
+    /// (base64) and where Codex saved it; a reader recording the call as a
+    /// tool result takes the revised prompt as its content, never the image.
     ImageGenerated {
         image: crate::wire::codex_app_server::ImageGenerationItem,
     },
+    /// The app-server asks the host something (an approval, a token refresh).
+    /// The host must answer it, or the turn waits.
     ServerRequest {
         id: Value,
         method: String,
         params: Value,
     },
+    /// Claude's account rate-limit state, pushed mid-session.
     RateLimit {
         info: RateLimitInfo,
     },
+    /// The turn ended. `text` is the final answer, `structured` Claude's
+    /// schema-valid output, `error` what went wrong when it did not complete.
+    /// `usage` is the turn's whole, in the neutral shape (`prompt_tokens` is
+    /// the whole prompt, cached parts included).
     TurnComplete {
         status: TurnStatus,
         text: Option<String>,
@@ -65,21 +103,37 @@ pub enum SessionEvent {
         usage: Option<TurnUsage>,
         cost_usd: Option<f64>,
         error: Option<String>,
+        /// Whether Cairn itself requested this turn's interruption (e.g.
+        /// operator stop, self-suspend, artifact handoff), as opposed to an
+        /// unsolicited provider cancellation.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         host_interrupted: bool,
     },
+    /// A provider error. With `will_retry` the provider is retrying and the
+    /// turn goes on.
     Error {
         message: String,
         will_retry: bool,
     },
+    /// The Claude CLI was refused with a 401. Launched with its 401 wait set,
+    /// it holds the request and waits for a different token to be pushed in.
+    /// Hand it to [`crate::claude::feeds::ClaudeCredentialFeeds::observe`],
+    /// which answers it, blocking on a renewal when one is needed.
     CredentialRejected,
+    /// The Claude CLI confirmed it now holds this generation of its account's
+    /// credential, pushed into it with `SessionControl::update_credential`.
     CredentialAcknowledged {
         generation: u64,
     },
+    /// Exact context occupancy reported by the provider (Antigravity ACP's
+    /// `usage_update { used, size }`).
     ContextUsage {
         used_tokens: u64,
         context_window: Option<u64>,
     },
+    /// Antigravity named an account condition as the cause of the turn's end
+    /// (a quota, or a lapsed sign-in), in its own error text. It precedes that
+    /// turn's [`Self::TurnComplete`]. `evidence` is the text it was read from.
     ProviderRefused {
         refusal: crate::wire::agy_acp::ProviderRefusal,
         evidence: String,
@@ -94,6 +148,8 @@ pub enum TurnStatus {
     Failed,
 }
 
+/// Anthropic's disjoint usage (Codex's counters normalize into it) in the
+/// neutral shape.
 pub fn neutral_usage(usage: &Usage) -> TurnUsage {
     let count = |tokens: u32| i32::try_from(tokens).unwrap_or(i32::MAX);
     let mut neutral = TurnUsage::from_anthropic(
@@ -111,6 +167,8 @@ pub fn neutral_usage(usage: &Usage) -> TurnUsage {
     neutral
 }
 
+/// A tool result's content as text: a string as is, an array of content
+/// blocks as their text joined, anything else as JSON.
 fn content_text(content: &Value) -> String {
     match content {
         Value::String(text) => text.clone(),
@@ -124,12 +182,17 @@ fn content_text(content: &Value) -> String {
     }
 }
 
+/// Claude's stream-json.
 pub mod claude {
     use super::*;
     use crate::wire::claude_stream::{
         ContentBlock, ControlResponseInner, DeltaContent, MessageContentInner, StreamEventInner,
     };
 
+    /// The credential event one stream-json event is, if any: a 401 retry
+    /// is a rejection, and a successful `control_response` to a credential
+    /// push is its acknowledgement. The one rule every reader of a live
+    /// Claude session applies.
     pub fn credential_event(event: &ClaudeEvent) -> Option<SessionEvent> {
         if event.api_retry_status() == Some(401) {
             return Some(SessionEvent::CredentialRejected);
@@ -144,6 +207,7 @@ pub mod claude {
         }
     }
 
+    /// The events one stream-json event carries.
     pub fn map(event: &ClaudeEvent) -> Vec<SessionEvent> {
         if let Some(credential) = credential_event(event) {
             return vec![credential];
@@ -256,6 +320,7 @@ pub mod claude {
     }
 }
 
+/// A Codex thread's app-server notifications.
 pub mod codex {
     use super::*;
     use crate::wire::codex_app_server::{
@@ -263,8 +328,12 @@ pub mod codex {
         ProviderTurnStatus, IMAGE_GENERATION_ITEM,
     };
 
+    /// The items that are conversation, not tools. Every other item kind is
+    /// a tool call, including kinds a later Codex adds.
     pub const MESSAGE_ITEMS: [&str; 3] = ["userMessage", "agentMessage", "reasoning"];
 
+    /// Reads one thread's notifications. Stateful: it sums the turn's usage
+    /// and remembers the last agent message for the turn's end.
     #[derive(Debug, Default)]
     pub struct EventMapper {
         usage: CodexTurnUsageAccumulator,
@@ -300,6 +369,9 @@ pub mod codex {
         }
     }
 
+    /// A non-MCP tool item's output. `result` is not read: the items that
+    /// carry one are MCP calls (read above) and image generations, whose
+    /// `result` is base64.
     fn tool_output(item: &Value) -> String {
         ["aggregatedOutput", "output", "error"]
             .iter()
@@ -313,6 +385,7 @@ pub mod codex {
             Self::default()
         }
 
+        /// The events one raw app-server message carries.
         pub fn map(&mut self, message: &Value) -> Vec<SessionEvent> {
             match Notification::parse(message) {
                 Notification::ServerRequest { id, method } => vec![SessionEvent::ServerRequest {
@@ -441,8 +514,11 @@ pub mod codex {
     }
 }
 
+/// How many trailing stderr lines a Claude failure carries.
 const STDERR_TAIL_LINES: usize = 20;
 
+/// The last lines a process wrote to stderr, collected on their own thread so
+/// a full pipe never stalls the process.
 struct StderrTail(Arc<Mutex<VecDeque<String>>>);
 
 impl StderrTail {
@@ -464,6 +540,7 @@ impl StderrTail {
         Self(lines)
     }
 
+    /// The tail as written, one line per line.
     fn lines(&self) -> String {
         self.0
             .lock()
@@ -471,6 +548,7 @@ impl StderrTail {
             .unwrap_or_default()
     }
 
+    /// `": <tail>"`, or nothing when stderr was silent.
     fn suffix(&self) -> String {
         let tail = self.lines();
         let tail = tail.trim();
@@ -482,10 +560,15 @@ impl StderrTail {
     }
 }
 
+/// Why [`EventReader::read`] returned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReadEnd {
+    /// The callback answered [`ControlFlow::Break`].
     Stopped,
+    /// The deadline passed. The reader stopped nothing; the caller decides
+    /// whether to interrupt the turn or kill the process.
     Timeout,
+    /// The stream ended: the CLI exited, or the app-server closed the channel.
     Closed,
 }
 
@@ -505,12 +588,19 @@ enum Source {
     },
 }
 
+/// Reads a live session's events as [`SessionEvent`]s.
 pub struct EventReader {
     source: Source,
+    /// Events mapped from a raw message that a callback stopped before
+    /// taking. One raw message can carry several (Claude's text plus tool
+    /// calls), so they wait here for the next [`Self::read`].
     pending: VecDeque<SessionEvent>,
 }
 
 impl EventReader {
+    /// Start reading `events`. A Codex thread on a shared app-server has no
+    /// channel of its own; its caller passes the one its pool routes that
+    /// thread's notifications to, or this refuses.
     pub fn new(events: SessionEvents) -> Result<Self, String> {
         let source = match events {
             SessionEvents::ClaudeStream { stdout, stderr } => {
@@ -560,6 +650,8 @@ impl EventReader {
         })
     }
 
+    /// The app-server a Codex thread's [`SessionEvent::ServerRequest`]s are
+    /// answered on.
     pub fn codex_client(&self) -> Option<&Arc<AppServerClient>> {
         match &self.source {
             Source::Codex { client, .. } => Some(client),
@@ -567,6 +659,8 @@ impl EventReader {
         }
     }
 
+    /// `": <the CLI's last stderr lines>"`, or nothing (Codex, or a silent
+    /// CLI).
     pub fn stderr_suffix(&self) -> String {
         match &self.source {
             Source::Claude { stderr, .. } => stderr.suffix(),
@@ -585,6 +679,12 @@ impl EventReader {
         }
     }
 
+    /// Hand each event to `on_event` until it breaks, `deadline` passes, or
+    /// the stream ends. Can be called again to keep reading: an event mapped
+    /// but not yet handed over when the callback broke comes first.
+    ///
+    /// A failed Claude turn that carries no text of its own is reported with
+    /// the CLI's stderr tail in its `error`, which is where the reason is.
     pub fn read(
         &mut self,
         deadline: Instant,
@@ -637,7 +737,9 @@ impl EventReader {
     }
 }
 
-pub(crate) const STDERR_DRAIN_GRACE: Duration = Duration::from_millis(100);
+/// How long a stderr drain is given to catch a CLI's last words after it
+/// closed its stdout.
+pub(crate) const STDERR_SETTLE: Duration = Duration::from_millis(100);
 
 #[cfg(test)]
 mod tests {
@@ -722,6 +824,7 @@ mod tests {
         assert!(error.is_none());
         assert_eq!(*cost_usd, Some(0.01));
         let usage = usage.as_ref().unwrap();
+        // The whole prompt: 16 uncached plus 30 read from cache.
         assert_eq!(usage.prompt_tokens, Some(46));
         assert_eq!(usage.completion_tokens, Some(29));
     }
@@ -772,6 +875,7 @@ mod tests {
         assert_eq!(*status, TurnStatus::Completed);
         assert_eq!(text.as_deref(), Some("The tree is clean."));
         let usage = usage.as_ref().unwrap();
+        // The cumulative total: 160 prompt tokens, 120 of them cached.
         assert_eq!(usage.prompt_tokens, Some(160));
         assert_eq!(usage.completion_tokens, Some(20));
         assert_eq!(usage.reasoning_tokens, Some(7));
@@ -816,6 +920,8 @@ mod tests {
         (content.clone(), *is_error)
     }
 
+    /// An MCP result reads as its text, with a marker for an image and never
+    /// the image's base64 or the result's JSON around it.
     #[test]
     fn codex_mcp_results_read_as_their_text() {
         let data = "UklGRlYAAABXRUJQVlA4".repeat(500);
@@ -857,6 +963,8 @@ mod tests {
         );
     }
 
+    /// An image generation the image reader cannot parse falls back to a
+    /// tool result without its base64 `result`.
     #[test]
     fn an_unparsed_image_generation_does_not_read_its_base64() {
         let (content, _) = codex_mcp_result(json!({
@@ -879,6 +987,8 @@ mod tests {
         assert_eq!(params["command"], "rm -rf /");
     }
 
+    /// A reader paused after the first of two tool calls in one Claude
+    /// message delivers the second on the next read, not the next line.
     #[test]
     fn a_paused_read_delivers_the_rest_of_a_message_next() {
         let stream = concat!(

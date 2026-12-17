@@ -1,3 +1,5 @@
+//! The write callback publishes to synchronized scratch without a checkout.
+
 use cairn_common::executor_protocol::ScratchWriteBackOutcome;
 use cairn_core::internal as engine;
 use cairn_core::surface_testing::surface_ports as resource_port;

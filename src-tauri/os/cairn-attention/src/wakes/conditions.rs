@@ -29,6 +29,8 @@ pub struct WakeCondition {
     pub updated_at: i64,
 }
 
+/// A committed write: the thread whose store it touched, and the row URIs it
+/// knows it touched (empty when the writer cannot name rows).
 type WriteNotice = (String, Vec<String>);
 
 static NOTIFY: OnceLock<Mutex<Option<mpsc::UnboundedSender<WriteNotice>>>> = OnceLock::new();
@@ -37,8 +39,21 @@ fn notifier() -> &'static Mutex<Option<mpsc::UnboundedSender<WriteNotice>>> {
     NOTIFY.get_or_init(|| Mutex::new(None))
 }
 
+/// How many triggering row URIs a fired condition's push names.
 const NAMED_ROW_URIS: usize = 5;
 
+/// Announce that a write to `thread_id`'s store has committed.
+///
+/// Every committed write to a thread database must call this, whatever surface
+/// performed it. A condition is arbitrary read-only SQL over the whole store,
+/// including the app-contract tables a thread never writes with SQL, so the
+/// obligation belongs to the act of committing rather than to any one write
+/// path. A commit that skips the call is indistinguishable from one that never
+/// happened to an armed condition, and nothing at the call site shows it.
+///
+/// `row_uris` names the rows the write touched when the writer knows them (a
+/// structured row write always does); a fired condition's push names them as
+/// the write that tripped it. Writers that cannot name rows pass none.
 pub fn notify_thread_db_written(thread_id: &str, row_uris: &[String]) {
     if let Ok(sender) = notifier().lock() {
         if let Some(sender) = sender.as_ref() {
@@ -55,6 +70,8 @@ pub fn install_evaluator(runtime: AttentionRuntime) {
     cairn_common::task::spawn(async move {
         while let Some(first) = rx.recv().await {
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            // Row URIs accumulate per thread across the debounce window, so a
+            // condition tripped by a burst of writes can name all of them.
             let mut threads: HashMap<String, BTreeSet<String>> = HashMap::new();
             for (thread_id, row_uris) in
                 std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok()))
@@ -80,6 +97,7 @@ pub async fn evaluate_thread_conditions(
     evaluate_thread_conditions_after(runtime, thread_id, &[]).await
 }
 
+/// Evaluate a thread's armed conditions after a write that touched `row_uris`.
 async fn evaluate_thread_conditions_after(
     runtime: &AttentionRuntime,
     thread_id: &str,
@@ -219,6 +237,7 @@ async fn fire_condition(
     }
 }
 
+/// ` after writes to A, B (and 3 more)`, or nothing when no rows were named.
 fn written_rows_line(row_uris: &[String]) -> String {
     if row_uris.is_empty() {
         return String::new();
@@ -265,6 +284,8 @@ impl ConditionOutcome {
     }
 }
 
+/// Decide whether an observed outcome is news relative to the persisted edge
+/// cursor. The cursor is advanced only after a wake is successfully delivered.
 fn should_fire(condition: &WakeCondition, outcome: &ConditionOutcome) -> bool {
     match outcome {
         ConditionOutcome::Matched { .. } => condition.last_outcome.as_deref() != Some("matched"),
@@ -406,6 +427,8 @@ pub async fn mute_wake_condition(db: &LocalDb, thread_id: &str, id: &str) -> Res
     set_condition_state(db, thread_id, id, "muted", false).await
 }
 
+/// Unmuting is a fresh arm: stale edge state from before the mute must not
+/// suppress a condition that became true while nobody was listening.
 pub async fn unmute_wake_condition(
     db: &LocalDb,
     thread_id: &str,

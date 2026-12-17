@@ -1,3 +1,4 @@
+//! Remote-authoritative content with an exclusively owned, disposable local LRU.
 use crate::{
     backend::{verify_bytes, BlobBackend, StorageError},
     keys::{blob_key, normalize_prefix},
@@ -95,6 +96,11 @@ impl Local {
         Ok(())
     }
 
+    /// Rebuilds accounting from disk after a local error (and at open). A single
+    /// failed write or touch costs only that object: admission survives whenever
+    /// the trusted total is within budget or can be trimmed back within it. It is
+    /// disabled only when the bound cannot be maintained, and never re-enabled
+    /// here. An untrusted inventory bypasses the cache entirely.
     fn recover(&mut self) {
         if self.reconcile().is_err() {
             self.store = None;
@@ -167,9 +173,9 @@ impl Local {
         if !self.admission || len > self.budget || self.budget == 0 {
             return;
         }
+        // Remove old accounting only after its file is removed. Corrupt replacements
+        // and duplicate concurrent fills cannot consume the budget twice.
         let result = (|| {
-            // WHY: accounting is removed only after its file, or a corrupt replacement
-            // or a duplicate fill counts against the budget twice.
             if let Some(entry) = self.entries.get(hash) {
                 self.store.as_ref().unwrap().remove(hash)?;
                 self.total -= entry.bytes;
@@ -200,6 +206,14 @@ impl Local {
 }
 
 impl TieredContentStore {
+    /// Invalid policy is an error; unavailable or contended cache is a bypass.
+    ///
+    /// `root`'s parent must already exist as a canonical path. The cache refuses
+    /// a symlink anywhere among the root's ancestors, deliberately, so it never
+    /// maintains a redirected tree; macOS `/tmp`, `/var` and `$TMPDIR` are such
+    /// links. Canonicalize the existing parent and join the cache directory
+    /// name to it, or the cache is bypassed. The same holds for
+    /// [`Self::open_with_prefix`].
     pub async fn open(
         backend: Arc<dyn BlobBackend>,
         root: PathBuf,
@@ -231,10 +245,14 @@ impl TieredContentStore {
         })
     }
 
+    /// The remote key `hash` is stored under: the prefix, then
+    /// `blobs/sha256/<ab>/<hash>`. Anything that writes or checks this store's
+    /// objects directly must use this key, never compose its own.
     pub fn object_key(&self, hash: &str) -> Result<String, crate::keys::KeyError> {
         Ok(format!("{}{}", self.prefix, blob_key(hash)?))
     }
 
+    /// The remote this store is authoritative over.
     pub fn backend(&self) -> &Arc<dyn BlobBackend> {
         &self.backend
     }
@@ -244,13 +262,13 @@ impl TieredContentStore {
             .map_err(|_| remote(StorageError::InvalidInput("sha256")))
     }
 
+    /// The owned task (not its caller) acquires the mutex and transfers it into
+    /// the blocking closure. Cancellation cannot release ownership mid-write.
     async fn local<T: Send + 'static>(
         &self,
         operation: impl FnOnce(&mut Local) -> T + Send + 'static,
     ) -> Option<T> {
         let local = self.local.clone();
-        // WHY: the owned task takes the mutex, so caller cancellation cannot release
-        // it in the middle of a write.
         tokio::spawn(async move {
             let mut guard = local.lock_owned().await;
             tokio::task::spawn_blocking(move || operation(&mut guard))
@@ -371,6 +389,9 @@ mod tests {
 
     const REFUSAL: &str = "This consumer cannot use secret slot s3.cairn. File a secret_slot request naming this consumer and audience; the operator decides.";
 
+    /// A signer's refusal reaches the content store's caller as its own
+    /// sentence, and a warm local copy is still served while the remote
+    /// refuses.
     #[tokio::test]
     async fn a_signing_refusal_keeps_its_sentence_and_spares_the_warm_cache() {
         let dir = tempfile::tempdir().unwrap();
@@ -460,6 +481,7 @@ mod tests {
         assert!(!path(&root, &big).exists());
         assert_eq!(remote.deletes.load(Ordering::SeqCst), 0);
         drop(store);
+        // Equal timestamp restart ordering is stable by hash, not read_dir order.
         let stamp = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);
         for hash in [&a, &c] {
             std::fs::File::options()
@@ -500,6 +522,7 @@ mod tests {
         let hash = content_hash(b"hello");
         bypass.put(&hash, b"hello").await.unwrap();
         assert!(!path(&root, &hash).exists());
+        // Local failures cannot turn durable remote puts into failures.
         std::fs::rename(root.join("objects"), root.join("moved")).unwrap();
         owner.put(&hash, b"hello").await.unwrap();
         assert!(owner.local.lock().await.store.is_none());
@@ -524,6 +547,8 @@ mod tests {
             .unwrap();
         let a = content_hash(b"aaa");
         let b = content_hash(b"bbb");
+        // A directory occupying a's canonical file makes its local write fail
+        // while inventory (regular files only) stays trustworthy.
         std::fs::create_dir_all(path(&root, &a)).unwrap();
         store.put(&a, b"aaa").await.unwrap();
         assert!(path(&root, &a).is_dir());

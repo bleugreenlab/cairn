@@ -1,5 +1,16 @@
-// WHY: stdout is the exact byte stream CI signs, so only the canonical index is printed there
-// and diagnostics go to stderr.
+//! `cairn-library-index`: derive a library source's index.
+//!
+//! Run by the library repository's CI on every push to `main`:
+//!
+//! ```text
+//! cairn-library-index derive --root . \
+//!     --url https://github.com/bleugreenlab/cairn-library --ref main \
+//!     --commit "$GITHUB_SHA" --serial "$GITHUB_RUN_NUMBER" > index.json
+//! ```
+//!
+//! The output is canonical JSON, exactly the bytes CI then signs with
+//! minisign. Upstream repositories the marketplace references are fetched at
+//! their pinned commits only to hash them; nothing from them is written out.
 
 use cairn_packs::library::derive::{derive_index, PolicyFetch};
 use cairn_packs::library::git::GitPolicy;

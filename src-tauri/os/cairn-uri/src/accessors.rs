@@ -1,6 +1,17 @@
+//! Field-projection query methods over `CairnResource`: the project key, issue
+//! number, and node id, plus [`QuestionAddress`], the one projection of a
+//! question at either a node or a task beneath it.
+
 use super::types::{CairnResource, OutputOwner, QuestionAddress};
 
 impl CairnResource {
+    /// The project key this resource is scoped to, if any.
+    ///
+    /// Project-scoped resources route to the database that owns their project
+    /// (see `DbState::for_project`); global/workspace resources (skills, labels,
+    /// settings, the projects collection, dev/db/logs, etc.) return `None` and
+    /// stay on the private database. The rebuild ledger is install-local even
+    /// when a journal describes work requested by a project.
     pub fn project_key(&self) -> Option<&str> {
         use CairnResource::*;
         match self {
@@ -20,7 +31,10 @@ impl CairnResource {
             | ProjectPosts { project, .. }
             | ProjectTenets { project, .. }
             | ProjectTenet { project, .. }
-            | ProjectAll { project, .. }
+            | ProjectCamps { project, .. }
+            | ProjectCamp { project, .. }
+            | ProjectCampMembers { project, .. }
+            | ProjectCampPosts { project, .. }
             | ProjectPages { project, .. }
             | ProjectCodemap { project, .. }
             | ProjectQueue { project, .. }
@@ -165,7 +179,10 @@ impl CairnResource {
             | Self::ProjectPosts { project }
             | Self::ProjectTenets { project }
             | Self::ProjectTenet { project, .. }
-            | Self::ProjectAll { project }
+            | Self::ProjectCamps { project }
+            | Self::ProjectCamp { project, .. }
+            | Self::ProjectCampMembers { project, .. }
+            | Self::ProjectCampPosts { project, .. }
             | Self::ProjectPages { project }
             | Self::ProjectCodemap { project }
             | Self::ProjectQueue { project }
@@ -504,7 +521,10 @@ impl CairnResource {
             | Self::ProjectPosts { .. }
             | Self::ProjectTenets { .. }
             | Self::ProjectTenet { .. }
-            | Self::ProjectAll { .. }
+            | Self::ProjectCamps { .. }
+            | Self::ProjectCamp { .. }
+            | Self::ProjectCampMembers { .. }
+            | Self::ProjectCampPosts { .. }
             | Self::ProjectPages { .. }
             | Self::ProjectCodemap { .. }
             | Self::ProjectQueue { .. }
@@ -725,6 +745,8 @@ impl CairnResource {
         }
     }
 
+    /// The opaque id of the write outcome this resource names, at a node or a
+    /// sub-agent task; `None` for anything that is not one write outcome.
     pub fn write_id(&self) -> Option<&str> {
         match self {
             Self::NodeWrite { write_id, .. } | Self::TaskWrite { write_id, .. } => Some(write_id),
@@ -732,6 +754,8 @@ impl CairnResource {
         }
     }
 
+    /// The question this resource names, whether it was asked by a node or by a
+    /// sub-agent task beneath one; `None` for anything that is not one question.
     pub fn as_question(&self) -> Option<QuestionAddress<'_>> {
         match self {
             Self::NodeQuestion {
@@ -748,6 +772,8 @@ impl CairnResource {
                 task_name: None,
                 segment,
             }),
+            // A thread's session is stored at the reserved coordinate
+            // `crate::NodeAddress` reads back as the thread.
             Self::ThreadQuestion {
                 project,
                 home,

@@ -17,7 +17,7 @@ use crate::security::{RedactionPolicy, Sanitizer};
 use cairn_db::turso::params;
 use serde_json::Value;
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Rows kept per service; older ones are pruned as each new one lands.
 pub const RETAINED_PER_SERVICE: usize = 5_000;
@@ -279,7 +279,7 @@ pub async fn page(
                         owner.as_str(),
                         since,
                         kind,
-                        cairn_core_base::storage::sql_limit(limit),
+                        crate::storage::sql_limit(limit),
                         i64::try_from(offset).unwrap_or(i64::MAX)
                     ],
                 )

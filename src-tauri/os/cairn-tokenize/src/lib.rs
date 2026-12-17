@@ -1,3 +1,4 @@
+//! Offline Claude token counting derived from ctok.
 #![forbid(unsafe_code)]
 
 use serde::Deserialize;
@@ -14,6 +15,13 @@ const BOW: char = '\u{fdd0}';
 const EOW: char = '\u{fdd1}';
 const SHIFT: char = '\u{fdd3}';
 
+/// Scraped text can contain the noncharacters this port uses as its structural
+/// markers. Read as themselves they would tile as marker atoms, so a literal
+/// U+FDD0..U+FDD4 is moved onto a private-use sentinel, out of reach of every
+/// vocabulary edge. Input private use is stripped before this runs, so the
+/// sentinels cannot collide with text; the byte floor and the classification
+/// predicates that read Unicode data restore the original codepoint, and the
+/// substitution is in place, so source offsets are untouched.
 const LITERAL_MARKERS: std::ops::RangeInclusive<char> = '\u{fdd0}'..='\u{fdd4}';
 const LITERAL_SENTINELS: std::ops::RangeInclusive<char> = '\u{e000}'..='\u{e004}';
 
@@ -80,6 +88,7 @@ fn frame_tail(n: usize) -> u32 {
     let run: Vec<Mark> = (0..n + 2).map(|_| Mark { c: '\n', end: 0 }).collect();
     let costs = model().costs(&run);
     let mut best = u32::MAX;
+    // The final vocabulary token belongs to the frame. Minimize the prefix that leaves a suffix piece.
     for cut in 0..run.len() {
         let suffix: String = run[cut..].iter().map(|m| m.c).collect();
         if trie_has(&model().trie, &suffix) {
@@ -99,6 +108,8 @@ fn trie_has(trie: &Trie, s: &str) -> bool {
     node.end
 }
 
+/// Finds the longest source prefix under a content-token budget in one DP pass.
+/// Message framing is deliberately excluded from prefix budgets.
 pub fn cut(text: &str, budget: u32, family: Family) -> Cut {
     let s = marked(text, family);
     let costs = model().costs(&s);
@@ -123,8 +134,10 @@ struct Doc {
     bytes: Vec<String>,
     contractions: Vec<String>,
 }
-// WHY: the vocabulary is compiled into the binary, so SipHash's DoS resistance buys
-// nothing, and nothing iterates these maps, so the hasher cannot move a count.
+/// A multiplicative hash for `char` keys. Every scalar the tiler reads costs a
+/// trie lookup, and SipHash's DoS resistance buys nothing over a vocabulary
+/// compiled into the binary. Nothing iterates these maps, so the hasher cannot
+/// move a count.
 #[derive(Default, Clone, Copy)]
 struct CharHasher(u64);
 impl Hasher for CharHasher {
@@ -161,6 +174,8 @@ struct Model {
     trie: Trie,
     units: CharSet,
     bytes: HashSet<Vec<u8>>,
+    /// [`Model::unit_of`] for every ASCII scalar, which is nearly all of what
+    /// the tiler reads.
     ascii_units: [u32; 128],
 }
 static MODEL: OnceLock<Model> = OnceLock::new();
@@ -172,8 +187,8 @@ fn model() -> &'static Model {
         for p in d.pieces {
             let p = parse(&p);
             let mut cs = p.chars();
-            // WHY: marker atoms are deliberately not unit characters, so a literal marker
-            // restored from its sentinel reaches the byte floor.
+            // Marker atoms are deliberately not unit characters: a literal marker
+            // codepoint restored from its sentinel must reach the byte floor.
             if let (Some(c), None) = (cs.next(), cs.next()) {
                 if !matches!(c, BOW | EOW | SHIFT) {
                     units.insert(c);
@@ -277,6 +292,7 @@ struct Mark {
     end: usize,
 }
 
+/// The whitespace v5's frame absorbs off the end of the content.
 const FRAME_STRIP: [char; 6] = [' ', '\t', '\n', '\r', '\u{c}', '\u{b}'];
 
 #[derive(Clone, Copy, Eq, PartialEq)]
@@ -290,10 +306,13 @@ enum Class {
     Stray,
 }
 
+/// The C0 and C1 controls the model reads as nothing at all. TAB and LF keep
+/// their own cost, and NUL folds to a space rather than vanishing.
 fn is_stripped_control(c: char) -> bool {
     matches!(c,'\u{1}'..='\u{8}'|'\u{b}'..='\u{1f}'|'\u{7f}'..='\u{9f}')
 }
-// WHY: U+3000, TAB and LF are deliberately absent: each has a measured cost of its own.
+/// The space separators the model reads exactly as U+0020. U+3000, TAB and LF
+/// are deliberately absent: each has a cost of its own.
 fn is_funny_space(c: char) -> bool {
     matches!(
         c,
@@ -307,9 +326,14 @@ fn normalize(text: &str) -> Vec<Mark> {
         .char_indices()
         .map(|(i, c)| (c, i + c.len_utf8()))
         .collect();
+    // NFC composes within canonical combining sequences. Normalize each sequence
+    // separately and attach every produced scalar to the sequence's source end;
+    // this keeps offsets monotonic and on original UTF-8 boundaries even when a
+    // decomposed sequence contracts to one scalar.
     let mut out = Vec::with_capacity(text.len());
     let mut cluster: Vec<(char, usize)> = Vec::new();
     let flush = |cluster: &mut Vec<(char, usize)>, out: &mut Vec<Mark>| {
+        // NFC leaves a lone ASCII scalar as it is.
         if let [(c, end)] = cluster.as_slice() {
             if c.is_ascii() {
                 out.push(Mark { c: *c, end: *end });
@@ -324,6 +348,9 @@ fn normalize(text: &str) -> Vec<Mark> {
         }
     };
     for item in raw {
+        // An ASCII scalar is a starter, and no canonical composition takes one as
+        // its second element, so it always ends the cluster before it: the
+        // general test below would answer the same after two NFC passes.
         if item.0.is_ascii() {
             flush(&mut cluster, &mut out);
             cluster.push(item);
@@ -333,6 +360,9 @@ fn normalize(text: &str) -> Vec<Mark> {
             let before: String = cluster.iter().map(|part| part.0).collect();
             let mut with_next = before.clone();
             with_next.push(item.0);
+            // Adjacent Hangul Jamo all have ccc=0 but compose under NFC. Keep
+            // them in one source span when adding this scalar reduces the
+            // normalized scalar count; otherwise a new starter opens a cluster.
             if with_next.nfc().count() > before.nfc().count() {
                 flush(&mut cluster, &mut out);
             }
@@ -340,12 +370,16 @@ fn normalize(text: &str) -> Vec<Mark> {
         cluster.push(item);
     }
     flush(&mut cluster, &mut out);
+    // Everything below runs on normalized text, in the order the oracle reads it.
+    // Removing a control character before NFC would let it compose the two
+    // scalars it stands between, which the oracle keeps apart.
     out.retain(|m| !is_stripped_control(m.c));
     for m in out.iter_mut() {
         if m.c == '\0' {
             m.c = ' ';
         }
     }
+    // NFC deliberately does not compose Thai SARA AM's compatibility decomposition.
     let mut i = 0;
     while i + 1 < out.len() {
         if out[i].c == '\u{e4d}' && out[i + 1].c == '\u{e32}' {
@@ -355,12 +389,13 @@ fn normalize(text: &str) -> Vec<Mark> {
             i += 1;
         }
     }
+    // Private use is read as nothing, and its two neighbours join into one word.
     out.retain(|m| !('\u{e000}'..='\u{f8ff}').contains(&m.c));
     for m in out.iter_mut() {
         if is_funny_space(m.c) {
             m.c = ' ';
         }
-        // WHY: input private use is stripped above, which frees the sentinels for the
+        // Input private use is gone by now, so the sentinels are free for the
         // marker codepoints the text supplied literally.
         m.c = escape_literal(m.c);
     }
@@ -369,6 +404,10 @@ fn normalize(text: &str) -> Vec<Mark> {
 
 fn marked(text: &str, family: Family) -> Vec<Mark> {
     let raw_head_space = text.starts_with(' ');
+    // v5's frame absorbs the raw trailing whitespace run, so that run comes off
+    // before normalization: a folded no-break space is not free at the end, and a
+    // stripped control character inside the run must not take a neighbour's
+    // place. v4.7's frame absorbs a normalized trailing newline run instead.
     let mut cs = if family == Family::V4_7 {
         normalize(text)
     } else {
@@ -387,6 +426,8 @@ fn marked(text: &str, family: Family) -> Vec<Mark> {
         cs.remove(0);
     }
 
+    // A run is a range of `cs`; holding each word, space and punctuation run in
+    // a vector of its own cost an allocation per run.
     let mut runs: Vec<(Class, Range<usize>)> = Vec::new();
     for (index, m) in cs.iter().enumerate() {
         let mut class = classify(m.c);
@@ -403,6 +444,7 @@ fn marked(text: &str, family: Family) -> Vec<Mark> {
             _ => runs.push((class, index..index + 1)),
         }
     }
+    // HARD is our storage class, not a pretoken class: split letters, numbers, and punctuation.
     let mut split: Vec<(Class, Range<usize>)> = Vec::with_capacity(runs.len());
     for (cl, range) in runs {
         if cl != Class::Hard || range.len() == 1 {
@@ -412,6 +454,8 @@ fn marked(text: &str, family: Family) -> Vec<Mark> {
         for index in range {
             let c = cs[index].c;
             let k = hard_kind(c);
+            // A variation selector never opens a sub-run: it rides its base's, or
+            // a symbol would sever at the selector and lose the marker it is due.
             match split.last_mut() {
                 Some((Class::Hard, run)) if is_selector(c) || hard_kind(cs[run.start].c) == k => {
                     run.end = index + 1
@@ -538,6 +582,7 @@ fn marked(text: &str, family: Family) -> Vec<Mark> {
             _ => out.extend_from_slice(body),
         }
     }
+    // eow + one seam space + case markers + bow => eow + case markers + bow
     let mut joined = Vec::with_capacity(out.len());
     let mut i = 0;
     while i < out.len() {
@@ -561,15 +606,20 @@ fn marked(text: &str, family: Family) -> Vec<Mark> {
 fn push(v: &mut Vec<Mark>, c: char, end: usize) {
     v.push(Mark { c, end })
 }
+/// Whether the run spells exactly `text`.
 fn spells(body: &[Mark], text: &str) -> bool {
     let mut chars = text.chars();
     body.iter().all(|m| chars.next() == Some(m.c)) && chars.next().is_none()
 }
 
-// WHY: the host Unicode tables vary with the toolchain, so these pairs are pinned
-// here and a toolchain upgrade cannot move a count.
+/// Case pairs the measured models know that the host Unicode tables need not:
+/// pinned here so a toolchain upgrade cannot move a count.
 const NEW_CASE_PAIRS: [(char, char); 2] = [('\u{1c89}', '\u{1c8a}'), ('\u{a7cb}', '\u{264}')];
 
+/// Uncased for the measured models, though Unicode calls `ϴ` a capital: spelled
+/// bare it costs one token less than ⟨shift⟩ plus `θ` would. This is not ẞ's
+/// blanket block on the whole span — `Θϴ` still takes its ⟨shift⟩ — so the
+/// character leaves the cased set instead.
 const UNCASED: char = '\u{3f4}';
 
 fn new_case_pair(c: char) -> Option<char> {
@@ -583,6 +633,8 @@ fn new_cased(c: char) -> bool {
         .iter()
         .any(|(upper, lower)| *upper == c || *lower == c)
 }
+/// The lowered spelling of the characters the host tables must not decide:
+/// `None` leaves the character to `char::to_lowercase`.
 fn pinned_lower(c: char) -> Option<char> {
     if c == UNCASED {
         Some(c)
@@ -593,6 +645,8 @@ fn pinned_lower(c: char) -> Option<char> {
 fn is_upper(c: char) -> bool {
     c != UNCASED && (new_case_pair(c).is_some() || c.is_uppercase())
 }
+/// Whether lowering the character produces a different spelling. A marker in
+/// front of an unchanged body would over-count.
 fn lowers(c: char) -> bool {
     match pinned_lower(c) {
         Some(lower) => lower != c,
@@ -600,9 +654,17 @@ fn lowers(c: char) -> bool {
     }
 }
 
+/// LATIN CAPITAL LETTER I WITH DOT ABOVE, whose lowered spelling is two scalars.
+/// It is transparent to the title-case test and stays literal in the lowered
+/// body, so it blocks a marker only as the span's own head.
 const DOTTED: char = 'İ';
 
+/// Whether a word span takes a ⟨shift⟩ marker, behind which it is spelled
+/// lowered by [`push_lowered`].
 fn case_fires(body: &[Mark], head_mark: bool) -> bool {
+    // ẞ blocks a marker from anywhere in the span; a caseless or unlowerable
+    // head blocks it too, and an unattached mark that opened the word has taken
+    // the head position already.
     if head_mark || body.iter().any(|m| m.c == 'ẞ') {
         return false;
     }
@@ -677,6 +739,8 @@ fn classify_scalar(c: char) -> Class {
     if "—»«•°„–−£§€…√→（№†└│།·─═█".contains(c) {
         return Class::Punct;
     }
+    // Variation selectors are gc=Mn but take no word model: each costs one more
+    // than its base, where ⟨bow⟩ and ⟨eow⟩ flanks would read three more.
     if is_selector(c) {
         return Class::Hard;
     }
@@ -702,6 +766,10 @@ fn is_letter_or_mark(c: char) -> bool {
     )
 }
 fn hard_cp(o: u32) -> bool {
+    // The ideographic iteration and closing marks, and the kana repeat, iteration
+    // and masu marks, are letters by category but continue the run they follow.
+    // The katakana prolonged sound mark and small `ヶ` measured exact as wordy and
+    // are deliberately absent.
     o >= 0x10000
         || matches!(o,0x4e00..=0x9fff|0x3400..=0x4dbf|0xf900..=0xfaff|0xac00..=0xd7a3|0x3005..=0x3006|0x3031..=0x3035|0x303b..=0x303c|0x6dd..=0x6e0|0x6e9..=0x6ec)
 }
@@ -767,6 +835,8 @@ fn stray_mark(c: char) -> bool {
     let o = c as u32;
     !matches!(o, 0x711 | 0x730..=0x73f) && canonical_combining_class(c) != 0 && !is_killer(c)
 }
+/// The category-`So` members of CJK Symbols and Punctuation. The category test
+/// below misses them, and they read the way the block's punctuation does.
 const IDEOGRAPHIC_SYMBOLS: &str = "〄〒〓〠〶〷〾〿";
 
 fn ideographic_punct(c: char) -> bool {
@@ -788,6 +858,8 @@ fn marks_punct(c: char) -> bool {
     if o >= 0x10000 {
         return false;
     }
+    // A separating mark is punct-kind whatever its category says: it claims the
+    // border markers of the run it terminates.
     if is_killer(c) {
         return true;
     }
@@ -879,6 +951,9 @@ mod tests {
         assert_eq!(count("hello, world", Family::V5), 10)
     }
 
+    /// Counts read from upstream ctok at the commit the README pins, as
+    /// `(text, v4.7, v5)`. Each table is one classification boundary; a probe is
+    /// framed where the marker it earns is visible in the count.
     type Oracle = &'static [(&'static str, u32, u32)];
 
     fn assert_oracle(table: Oracle) {
@@ -888,6 +963,8 @@ mod tests {
         }
     }
 
+    /// The CJK block's own symbols and its kana repeat, iteration and masu marks
+    /// stay inside the run they sit in, where the word model would cost more.
     #[test]
     fn ideographic_symbols_and_iteration_marks_are_markerless() {
         assert_oracle(&[
@@ -936,6 +1013,8 @@ mod tests {
             ("\u{303c}", 14, 8),
             ("\u{6587}\u{303c}\u{6587}", 16, 10),
             ("a \u{303c} b", 17, 12),
+            // The neighbours measured the other way, which the rule must not take:
+            // 々 〆 keep the ideographic reading, ー ヶ 〇 the wordy one.
             ("\u{3005}", 13, 7),
             ("\u{6587}\u{3005}\u{6587}", 15, 9),
             ("\u{3006}", 14, 8),
@@ -949,6 +1028,8 @@ mod tests {
         ]);
     }
 
+    /// ϴ leaves the cased set, the Unicode 16 pairs are pinned into it, and İ
+    /// stays literal in a lowered body.
     #[test]
     fn case_marking_follows_the_measured_cased_set() {
         assert_oracle(&[
@@ -980,6 +1061,8 @@ mod tests {
         ]);
     }
 
+    /// Text can contain the noncharacters this port marks with. Read as markers
+    /// they would cost one token each; they cost their own bytes instead.
     #[test]
     fn literal_marker_codepoints_never_reach_the_vocabulary() {
         assert_oracle(&[
@@ -999,6 +1082,7 @@ mod tests {
             ("\u{fdd4}\u{fdd4}", 18, 12),
             ("a\u{fdd4}b", 16, 11),
         ]);
+        // The same counts as content: three bytes each, never one marker atom.
         for c in '\u{fdd0}'..='\u{fdd4}' {
             let one = c.to_string();
             let two = format!("{c}{c}");
@@ -1014,6 +1098,8 @@ mod tests {
         }
     }
 
+    /// Both populations that take a border marker without being punctuation by
+    /// category: a mark that separates word runs, and a variation selector.
     #[test]
     fn border_markers_reach_separating_marks_and_selectors() {
         assert_oracle(&[
@@ -1030,6 +1116,10 @@ mod tests {
         ]);
     }
 
+    /// The order the oracle reads its own rewrites in: a control character is
+    /// removed after NFC, so it still blocks the composition it stands in; v5's
+    /// frame absorbs the raw trailing whitespace run rather than what survives
+    /// normalization.
     #[test]
     fn normalization_runs_in_the_measured_order() {
         assert_oracle(&[
@@ -1041,6 +1131,8 @@ mod tests {
         ]);
     }
 
+    /// One probe for each piece first witnessed at the pinned commit, so an
+    /// omission in the imported vocabulary reads as a count.
     #[test]
     fn pieces_first_witnessed_at_this_pin_are_present() {
         assert_oracle(&[
@@ -1067,6 +1159,8 @@ mod tests {
         ]);
     }
 
+    /// The recurrence the reverse trie implements, spelled out over every
+    /// segmentation. It holds the tiler still while the vocabulary moves.
     fn exhaustive(s: &[Mark]) -> u32 {
         if s.is_empty() {
             return 0;

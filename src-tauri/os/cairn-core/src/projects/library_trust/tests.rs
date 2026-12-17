@@ -43,9 +43,8 @@ async fn fixture() -> Fixture {
     )
     .await
     .unwrap();
-    let index = Arc::new(
-        cairn_core_base::storage::SearchIndex::open_or_create(temp.path().join("index")).unwrap(),
-    );
+    let index =
+        Arc::new(crate::storage::SearchIndex::open_or_create(temp.path().join("index")).unwrap());
     let dbs = DbState::new(db, index);
     Fixture {
         _temp: temp,
@@ -224,7 +223,7 @@ async fn repointing_a_project_clears_its_trust_and_journals_both_paths() {
 
 #[tokio::test]
 async fn workspace_status_is_trusted_without_granting_checkout_trust() {
-    use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
+    use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
     let fx = fixture().await;
     fx.write_agent("md", "planted");
     let store = ProjectConfigStore::initialize(&fx.workspace, PROJECT, &operator()).unwrap();

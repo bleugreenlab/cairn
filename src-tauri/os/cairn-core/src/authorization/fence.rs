@@ -13,8 +13,8 @@
 //!
 //! Shell `run` crossings are no longer detected by parsing the command string.
 //! Each command Cairn spawns on the agent's behalf runs under a kernel
-//! filesystem sandbox ([`cairn_core_base::services::sandbox`]); a blocked operation is
-//! reported back as a [`cairn_core_base::services::sandbox::SandboxDenial`], and the `run`
+//! filesystem sandbox ([`crate::services::sandbox`]); a blocked operation is
+//! reported back as a [`crate::services::sandbox::SandboxDenial`], and the `run`
 //! handler turns that authoritative kernel denial into a [`Crossing`] and calls
 //! [`raise_fence`]. This replaces the old best-effort `classify_shell_command`
 //! string heuristic (which a subshell, `exec`, or env-indirection could evade)
@@ -32,12 +32,12 @@ use crate::authorization::containment_grants::Grantee;
 use crate::authorization::handoff::Handoff;
 use crate::authorization::normalize::normalize_command;
 use crate::authorization::permission::{self, await_permission_decision, PermissionWait};
+use crate::callback::run_context;
 use crate::callback::types::McpCallbackRequest;
 use crate::models::Fence;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::run_context;
-use cairn_core_base::services::sandbox::{NO_PATH_RECOVERED, NO_POLICY_TO_WIDEN};
-use cairn_core_base::storage::RowExt;
+use crate::services::sandbox::{NO_PATH_RECOVERED, NO_POLICY_TO_WIDEN};
+use crate::storage::RowExt;
 use cairn_db::turso::params;
 
 mod command_refusal;
@@ -508,10 +508,10 @@ impl Crossing {
     /// takes the same write without asking anyone, so an allow would only
     /// restore the root the fence withholds.
     fn route_refusal(&self) -> Option<String> {
-        use cairn_core_base::services::sandbox::host_temp_refusal::{
+        use crate::services::sandbox::host_temp_refusal::{
             host_temp_refusal, is_host_temp_path, reported_host_temp_write,
         };
-        use cairn_core_base::services::sandbox::scratch_refusal;
+        use crate::services::sandbox::scratch_refusal;
         let written_path = matches!(
             self.kind,
             CrossingKind::ShellPathCrossing | CrossingKind::ExternalHostWrite
@@ -966,7 +966,7 @@ pub async fn fence_policy_for_run(orch: &Orchestrator, run_id: &str) -> Result<F
     if orch.project_services.runs.get(run_id).is_some() {
         return Ok(Fence::Deny);
     }
-    let owning_db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+    let owning_db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .map_err(|e| format!("the run's database could not be resolved ({e})"))?;
 
@@ -1217,7 +1217,7 @@ mod tests {
     }
 
     async fn permission_rows(orch: &Orchestrator) -> i64 {
-        use cairn_core_base::storage::RowExt;
+        use crate::storage::RowExt;
         orch.db
             .local
             .query_one("SELECT COUNT(*) FROM permission_requests", (), |row| {
@@ -1339,7 +1339,7 @@ mod tests {
         }
         assert_eq!(permission_rows(&orch).await, 1);
 
-        use cairn_core_base::storage::RowExt;
+        use crate::storage::RowExt;
         let tool_input = orch
             .db
             .local
@@ -1358,7 +1358,7 @@ mod tests {
     /// session grant, and puts nothing on anyone's desk; `allow` is unfenced.
     #[tokio::test]
     async fn a_write_under_the_scratch_root_is_refused_by_name_on_every_surface() {
-        use cairn_core_base::services::sandbox::scratch_refusal::scratch_root_refusal;
+        use crate::services::sandbox::scratch_refusal::scratch_root_refusal;
         let root = cairn_common::scratch::scratch_root();
         let sibling = root.join("triome-45-measure");
         let reported = format!(
@@ -1421,7 +1421,7 @@ mod tests {
     /// puts nothing on anyone's desk.
     #[tokio::test]
     async fn a_write_under_tmp_is_refused_by_name_on_every_surface() {
-        use cairn_core_base::services::sandbox::host_temp_refusal::host_temp_refusal;
+        use crate::services::sandbox::host_temp_refusal::host_temp_refusal;
         let answer = |path: &str| host_temp_refusal(&[PathBuf::from(path)], &[], None);
         type Case = (&'static str, fn() -> Crossing, String);
         let crossings: [Case; 3] = [

@@ -41,7 +41,7 @@ use crate::orchestrator::inference::{
 };
 use crate::orchestrator::inference_verify::{digest, load_verifications};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Ended with its draft verified and kept.
 pub const VERIFIED: &str = "verified";
@@ -601,7 +601,7 @@ pub async fn cancel(orch: &Orchestrator, id: &str) -> Result<String, String> {
 /// A job's status, read from the database its rows live in: `Ok(None)` when
 /// it has no row, an error when that database cannot be read.
 async fn job_status(orch: &Orchestrator, job_id: &str) -> Result<Option<String>, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     db.query_opt(
@@ -632,7 +632,7 @@ async fn starting_for_job(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<Option<GenerationRow>, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let execution = db
@@ -764,7 +764,7 @@ pub fn after_operator_stop(orch: &Orchestrator, job_id: &str) {
 /// Withdraw every question job `job_id` still waits on. A generation's
 /// prompts can outlive its turn, so ending it withdraws them explicitly.
 pub async fn withdraw_questions(orch: &Orchestrator, job_id: &str) {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
         return;
     };
     let job_id = job_id.to_string();
@@ -929,7 +929,7 @@ async fn retire_profileless(orch: &Orchestrator, generation: &GenerationRow) -> 
     ) {
         return Ok(());
     }
-    let owning = cairn_core_base::routing::owning_db_for_project(&orch.db, &generation.project_id)
+    let owning = crate::execution::routing::owning_db_for_project(&orch.db, &generation.project_id)
         .await
         .map_err(|error| error.to_string())?;
     if super::launch::ends_in_profile(&owning, execution_id).await != Some(false) {
@@ -960,7 +960,7 @@ async fn retire_profileless(orch: &Orchestrator, generation: &GenerationRow) -> 
         );
     }
     if let Some(issue_id) = generation.issue_id.as_deref() {
-        let note = cairn_core_base::issues::comments::create(
+        let note = crate::issues::comments::create(
             &owning,
             &*orch.services.clock,
             crate::models::CreateComment {
@@ -1022,7 +1022,7 @@ async fn fence_workflow(orch: &Orchestrator, job_id: &str) -> Result<(), String>
         )
         .await
         .map_err(|error| error.to_string())?;
-    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id = job_id.to_string();
@@ -1103,7 +1103,7 @@ async fn annotate_retired(orch: &Orchestrator, generation: &GenerationRow) -> Re
     let mut annotated = outcome.clone();
     annotated["annotated"] = json!(true);
     if let Some(issue_id) = generation.issue_id.as_deref() {
-        let owning = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, issue_id)
+        let owning = crate::issues::crud::owning_db_for_issue(&orch.db, issue_id)
             .await
             .map_err(|error| error.to_string())?;
         let exists = owning
@@ -1160,7 +1160,7 @@ async fn post_retirement_note(
         model = generation.model,
         pool = generation.pool,
     );
-    cairn_core_base::issues::comments::create(
+    crate::issues::comments::create(
         owning,
         &*orch.services.clock,
         crate::models::CreateComment {
@@ -1183,14 +1183,12 @@ mod tests {
 
     use super::super::{insert_generation, replacement, write_generated};
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::inference::write_inventory;
     use crate::orchestrator::inference_models::tests::FakeHub;
     use crate::orchestrator::inference_models::{register, HUGGING_FACE};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{
-        migrated_test_db, MigrationRunner, SearchIndex, TURSO_MIGRATIONS,
-    };
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{migrated_test_db, MigrationRunner, SearchIndex, TURSO_MIGRATIONS};
 
     const HOME: &str = "cairn://p/prj/7/1/generator";
     const SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1963,7 +1961,7 @@ requirements:
     }
 
     async fn launch_failures(db: &LocalDb) -> usize {
-        cairn_core_base::issues::comments::list(db, "i")
+        crate::issues::comments::list(db, "i")
             .await
             .unwrap()
             .into_iter()
@@ -2139,7 +2137,7 @@ requirements:
         let notes = |issue: &'static str| {
             let db = db.clone();
             async move {
-                cairn_core_base::issues::comments::list(&db, issue)
+                crate::issues::comments::list(&db, issue)
                     .await
                     .unwrap()
                     .into_iter()

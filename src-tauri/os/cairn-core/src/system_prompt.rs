@@ -296,11 +296,9 @@ pub(crate) fn contains_substrate_word(haystack: &str, word: &str) -> bool {
 /// Assert a piece of agent-facing text carries no substrate vocabulary.
 #[cfg(test)]
 pub(crate) fn assert_no_substrate_vocabulary(label: &str, text: &str) {
-    // This skill address names the JavaScript tool form, not an executor cell.
-    let prose = text.replace("(cairn://skills/js-cells)", "");
     for word in SUBSTRATE_VOCABULARY {
         assert!(
-            !contains_substrate_word(&prose, word),
+            !contains_substrate_word(text, word),
             "{label} leaks substrate vocabulary `{word}`: an agent cannot act on it"
         );
     }
@@ -342,13 +340,7 @@ mod tests {
         let question = prompt
             .find("`cairn:~/questions` append")
             .expect("the question");
-        let direct = prompt
-            .find("if your own `run` would run the command, Cairn runs it directly")
-            .expect("requests that need no approval run directly");
-        assert!(
-            request < direct && direct < question,
-            "a run request is the first move"
-        );
+        assert!(request < question, "a run request is the first move");
         assert!(prompt.contains("Never write the operator a list of shell commands"));
     }
 

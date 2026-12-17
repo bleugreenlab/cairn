@@ -1,3 +1,11 @@
+//! cairn/4955: Compact is the operator's cold reset.
+//!
+//! Pressed on a job with live work, Compact ends all of it with a typed
+//! `operator_compact` cause — the process, its executor batches, its turn, its
+//! parked waits, its pending permissions and questions — closes the session with
+//! one boundary written in the same transaction as the close, and continues on a
+//! fresh session seeded from the digest, carrying whatever was queued.
+
 use crate::common;
 use crate::common::{enqueue_steer, pending};
 
@@ -11,17 +19,20 @@ use cairn_core::internal::execution::operator_compact::{
     compact_job, test_hooks, ColdCompact, CompactResult, OperatorCompactOutcome,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
     ExecutionSnapshot, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_models::session::claude::ClaudeControl;
 
+/// An issue node mid-turn: an open Claude session with a native handle, a live
+/// run, a running head turn, and a transcript the digest can render.
 async fn seed_running_job(db: &LocalDb) {
     seed_job(db, "claude", "running").await;
 }
 
+/// An issue node on `backend` whose head turn sits in `turn_state`.
 async fn seed_job(db: &LocalDb, backend: &str, turn_state: &str) {
     let project_id = common::create_project(db, "oc").await;
     let snapshot = ExecutionSnapshot::new(
@@ -117,6 +128,7 @@ async fn seed_job(db: &LocalDb, backend: &str, turn_state: &str) {
     .unwrap();
 }
 
+/// The agent's stdin, standing in for a live provider process.
 struct DiscardingStdin;
 
 impl Write for DiscardingStdin {
@@ -153,6 +165,7 @@ async fn count(db: &LocalDb, sql: &'static str) -> i64 {
     db.query_one(sql, (), |row| row.i64(0)).await.unwrap()
 }
 
+/// Compact with the operator's consent to the cold path.
 fn compact(orch: &Orchestrator) -> Result<OperatorCompactOutcome, String> {
     match compact_job(orch, "job-1", None, ColdCompact::Confirmed)? {
         CompactResult::Compacted(outcome) => Ok(*outcome),
@@ -162,13 +175,16 @@ fn compact(orch: &Orchestrator) -> Result<OperatorCompactOutcome, String> {
     }
 }
 
-// WHY: each teardown hook is one process-wide slot, so tests that install one take turns.
+/// The teardown hooks are one process-wide slot each, so tests that install
+/// one take turns; otherwise one test's install or clear replaces another's.
 static HOOKS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Whether `db` is the database of `orch`, for hooks shared across tests.
 fn owns(orch: &Orchestrator, db: &Arc<LocalDb>) -> bool {
     Arc::ptr_eq(&orch.db.local, db)
 }
 
+/// Run `sql` against `db` from a synchronous caller (a teardown hook).
 fn execute_blocking(db: Arc<LocalDb>, sql: &'static str) {
     std::thread::spawn(move || {
         tokio::runtime::Builder::new_current_thread()
@@ -182,6 +198,10 @@ fn execute_blocking(db: Arc<LocalDb>, sql: &'static str) {
     .unwrap();
 }
 
+/// Acceptance 1: a live run with a running turn. The process is gone, the run
+/// settled, the turn `cancelled/operator_compact`, the session closed with its
+/// reason and exactly one operator boundary, and a new session is open from the
+/// digest.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_compact_kills_settles_and_reseeds() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -285,6 +305,10 @@ async fn cold_compact_kills_settles_and_reseeds() {
     assert!(recorded.contains("turnsCancelled"), "{recorded}");
 }
 
+/// Acceptance 2: a run batch parked on a durable wait. The wait is abandoned
+/// with the typed operator cause (so no resolver can resume it), the parked
+/// call is answered with it, and the executor running the batch is told to
+/// cancel it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_compact_abandons_parked_wait_and_cancels_batch() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -321,6 +345,9 @@ async fn cold_compact_abandons_parked_wait_and_cancels_batch() {
     let resolution: serde_json::Value = serde_json::from_str(&resolution.unwrap()).unwrap();
     assert_eq!(resolution["outcome"], "abandoned");
     assert_eq!(resolution["cause"], "operator_compact");
+    // Compact asks the executor to cancel the batch, but its process ends
+    // only when that lands. Its durable lifecycle survives until settlement,
+    // without branch authority: this batch has no commit_msg.
     assert_eq!(
         text(
             &db,
@@ -366,6 +393,9 @@ async fn cold_compact_abandons_parked_wait_and_cancels_batch() {
     assert_eq!(report.batches_cancelled, 1);
 }
 
+/// Acceptance 3: a pending permission and a pending question are withdrawn
+/// with the operator cause, and a late answer to either is refused: it records
+/// nothing, replays nothing, and starts no turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_compact_withdraws_permission_and_question() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -464,6 +494,8 @@ async fn cold_compact_withdraws_permission_and_question() {
     );
 }
 
+/// Acceptance 4: what the operator sent while the session was stuck lands in
+/// the new session's first turn, each message once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_compact_carries_queued_messages() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -541,6 +573,11 @@ async fn cold_compact_carries_queued_messages() {
     }
 }
 
+/// Acceptance 5: a Codex session compacts onto a new provider thread. The
+/// successor carries no native handle and starts fresh, so no goal (active,
+/// paused, or otherwise) is inherited from the old thread. A goal turn the
+/// app-server admits between the settle and the kill is cut off too, and
+/// counted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_compact_codex_successor_starts_a_fresh_thread() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -602,6 +639,8 @@ async fn cold_compact_codex_successor_starts_a_fresh_thread() {
     );
 }
 
+/// Acceptance 6: Compact on an idle job is the ordinary digest reseed, with no
+/// teardown and no teardown record.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_compact_is_the_ordinary_reseed() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -611,6 +650,7 @@ async fn idle_compact_is_the_ordinary_reseed() {
         .await
         .unwrap();
 
+    // An idle Compact needs no consent: there is nothing to tear down.
     let outcome = match compact_job(&orch, "job-1", None, ColdCompact::Unconfirmed)
         .expect("an idle job compacts")
     {
@@ -640,6 +680,8 @@ async fn idle_compact_is_the_ordinary_reseed() {
     );
 }
 
+/// Without the operator's consent, a Compact that finds live work tears
+/// nothing down: it reports the work for the operator to confirm against.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unconfirmed_compact_of_live_work_asks_and_touches_nothing() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -678,6 +720,8 @@ async fn unconfirmed_compact_of_live_work_asks_and_touches_nothing() {
     );
 }
 
+/// A bookkeeping failure after the kill is reported, and the job still gets
+/// its successor: nothing past the kill may strand a torn-down job.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_compact_reseeds_when_its_teardown_record_fails() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -720,6 +764,13 @@ async fn cold_compact_reseeds_when_its_teardown_record_fails() {
     );
 }
 
+/// A tool boundary delivers only into a running turn of its own run, never
+/// while the job's launch lock is held, and only as many reminders, in order,
+/// as fit its budget. A held lock means a launch (or a Compact) will deliver
+/// instead, and a settled turn means the run is gone. The first reminder that
+/// does not fit stays pending, unstamped and unrecorded, for a later boundary;
+/// one no boundary of the run could carry goes as a reference to its recorded
+/// event, which reads it whole.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_the_running_turn_and_the_budget() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -818,6 +869,9 @@ async fn tool_boundary_delivery_is_fenced_by_the_launch_lock_the_running_turn_an
     assert!(pending(&db, "qm-late").await);
 }
 
+/// A steer whose tool boundary arrives while the Compact is tearing the
+/// session down, or after it finished, is not consumed by the dead run: it
+/// lands in the successor's first turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cold_compact_carries_steers_raised_at_old_tool_boundaries() {
     let (_temp, orch) = common::test_orchestrator().await;

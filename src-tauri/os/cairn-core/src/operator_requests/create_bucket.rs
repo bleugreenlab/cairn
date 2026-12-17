@@ -28,7 +28,7 @@ use serde_json::json;
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
 use super::AcceptedRequestContext;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, RowExt};
+use crate::storage::{DbError, RowExt};
 
 pub(crate) const ACTOR: &str = "buckets.create";
 const KIND: &str = "create_bucket";
@@ -94,14 +94,14 @@ pub async fn request_create(
         .ok_or_else(|| format!("{} is not a thread's address", origin.uri))?;
     let db = orch.db.for_project(&project).await;
     let (project_id, project_key) = super::create_thread::project_by_key(&db, &project).await?;
-    let thread = cairn_core_base::threads::queries::get(&db, &thread_id)
+    let thread = crate::threads::crud::get(&db, &thread_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or("the thread this run acts for no longer exists")?;
     if thread.project_id != project_id {
         return Err("the thread this run acts for moved to another project".into());
     }
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let (requester_principal, requester_appearance) =
         agent.appearance(super::now().saturating_mul(1000))?;
     let act = CreateBucketAct {
@@ -185,7 +185,7 @@ async fn available(orch: &Orchestrator, act: &CreateBucketAct) -> Result<(), Str
             act.project_key
         ));
     }
-    let thread = cairn_core_base::threads::queries::get(&db, &act.thread_id)
+    let thread = crate::threads::crud::get(&db, &act.thread_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("the thread {} no longer exists", act.thread_home))?;
@@ -487,7 +487,7 @@ async fn create(
 async fn fence_conn(
     conn: &cairn_db::storage::TrackedConnection,
     act: &CreateBucketAct,
-) -> cairn_core_base::storage::DbResult<()> {
+) -> crate::storage::DbResult<()> {
     let key = conn
         .query(
             "SELECT key FROM projects WHERE id = ?1",
@@ -504,7 +504,7 @@ async fn fence_conn(
             act.project_key
         )));
     }
-    let thread = cairn_core_base::threads::queries::get_conn(conn, &act.thread_id).await?;
+    let thread = crate::threads::crud::get_conn(conn, &act.thread_id).await?;
     let standing = thread
         .as_ref()
         .is_some_and(|thread| thread.project_id == act.project_id && thread.status.is_active());
@@ -631,11 +631,11 @@ impl RequestConsumer for CreateBucketConsumer {
 mod tests {
     use super::super::create_thread::testing::{accept, decline, drain};
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_common::identity::{AppearanceSnapshot, PrincipalRef, VerificationLevel};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
 
     async fn fixture() -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();

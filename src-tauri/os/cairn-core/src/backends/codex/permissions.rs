@@ -2,7 +2,7 @@ use super::CODEX_BACKEND_NAME;
 use crate::agent_process::toolkits::CORE_VERBS;
 use crate::backends::run_state::run_backend_db;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_models::codex::app_server::AppServerClient;
 use serde_json::Value;

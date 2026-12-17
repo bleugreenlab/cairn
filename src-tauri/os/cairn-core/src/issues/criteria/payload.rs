@@ -260,7 +260,7 @@ fn parse_criterion(
 
 /// `within` as whole seconds, between an hour and 180 days.
 pub fn parse_within(raw: &str) -> Result<i64, String> {
-    let ms = cairn_core_base::duration::parse_duration_ms(raw.trim()).map_err(|error| {
+    let ms = crate::duration::parse_duration_ms(raw.trim()).map_err(|error| {
         format!("within \"{raw}\" is not a duration: {error}; write e.g. \"14d\" or \"36h\"")
     })?;
     let seconds = i64::try_from(ms / 1_000).map_err(|_| format!("within {raw:?} is too long"))?;

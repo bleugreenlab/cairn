@@ -1,3 +1,8 @@
+//! Event emitter service abstraction.
+//!
+//! Abstracts event emission to enable testing without a real Tauri runtime
+//! and to support alternative backends (e.g., WebSocket broadcasting).
+
 use serde_json::Value;
 
 #[cfg(any(test, feature = "test-utils"))]
@@ -6,13 +11,24 @@ use std::sync::Mutex;
 #[cfg(any(test, feature = "test-utils"))]
 use mockall::automock;
 
+/// Trait for emitting events to the frontend.
+///
+/// This abstraction allows tests to capture emitted events
+/// without requiring a real Tauri window.
+///
+/// Note: Uses serde_json::Value instead of generics to be dyn-compatible.
 #[cfg_attr(any(test, feature = "test-utils"), automock)]
 pub trait EventEmitter: Send + Sync {
+    /// Emit an event with a JSON payload.
     fn emit(&self, event: &str, payload: Value) -> Result<(), String>;
 
+    /// Emit an event with no payload (null).
     fn emit_empty(&self, event: &str) -> Result<(), String>;
 }
 
+/// Test helper that captures emitted events.
+///
+/// Use this in tests to verify events were emitted correctly.
 #[cfg(any(test, feature = "test-utils"))]
 pub struct CapturingEmitter {
     events: Mutex<Vec<(String, Value)>>,
@@ -33,14 +49,17 @@ impl CapturingEmitter {
         Self::default()
     }
 
+    /// Get all captured events as (name, payload) tuples.
     pub fn captured(&self) -> Vec<(String, Value)> {
         self.events.lock().unwrap().clone()
     }
 
+    /// Check if an event with the given name was emitted.
     pub fn has_event(&self, name: &str) -> bool {
         self.events.lock().unwrap().iter().any(|(n, _)| n == name)
     }
 
+    /// Get events with a specific name.
     pub fn events_named(&self, name: &str) -> Vec<Value> {
         self.events
             .lock()
@@ -71,6 +90,12 @@ impl EventEmitter for CapturingEmitter {
     }
 }
 
+/// A shared capturing emitter is itself an emitter.
+///
+/// A test that wants to assert on emitted events has to keep a handle to the
+/// emitter after handing one to the orchestrator, which means an `Arc`. Without
+/// this, each test module writes its own newtype to bridge the two, and several
+/// already had.
 #[cfg(any(test, feature = "test-utils"))]
 impl EventEmitter for std::sync::Arc<CapturingEmitter> {
     fn emit(&self, event: &str, payload: Value) -> Result<(), String> {

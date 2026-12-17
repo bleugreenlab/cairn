@@ -15,7 +15,7 @@
 
 use std::path::Path;
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// The one mode a row can hold.
@@ -457,7 +457,7 @@ async fn release_quarantine(
             store_key(store),
             bookmark,
             MERGE_CONFLICT_QUARANTINE,
-            cairn_core_base::jj::MERGE_CATCH_UP_REFUSED
+            crate::jj::MERGE_CATCH_UP_REFUSED
         ],
     )
     .await
@@ -531,7 +531,7 @@ pub(crate) async fn clear_for_issue_conn(
     issue_id: &str,
     resolution: &str,
     now: i64,
-) -> cairn_core_base::storage::DbResult<()> {
+) -> crate::storage::DbResult<()> {
     let detail = format!("its issue resolved ({resolution})");
     conn.execute(
         "INSERT INTO branch_catch_up_events
@@ -553,7 +553,7 @@ pub(crate) async fn clear_for_issue_conn(
         params![
             issue_id,
             MERGE_CONFLICT_QUARANTINE,
-            cairn_core_base::jj::MERGE_CATCH_UP_REFUSED
+            crate::jj::MERGE_CATCH_UP_REFUSED
         ],
     )
     .await?;
@@ -575,7 +575,7 @@ pub async fn end_on_landing(
     repo_path: &str,
     branch: &str,
 ) {
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(repo_path));
+    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(repo_path));
     if let Err(error) = clear(
         db,
         project_id,
@@ -633,20 +633,19 @@ pub async fn mark_reviewed(
 /// `Err` is a refusal reason: the mark is not in the target's history, so
 /// nothing can be measured from it, and the gate fails closed.
 pub fn unreviewed_base_paths(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     mode: &CatchUpMode,
     target_tip: &str,
 ) -> Result<Vec<String>, String> {
-    if !cairn_core_base::jj::revset_descends_from(jj, store, target_tip, &mode.reviewed_through) {
+    if !crate::jj::revset_descends_from(jj, store, target_tip, &mode.reviewed_through) {
         return Err(format!(
             "the owner's review mark {} is not in the history of the target tip {target_tip}, so \
              what the base changed since the review cannot be measured",
             mode.reviewed_through
         ));
     }
-    let changed =
-        cairn_core_base::jj::base_side_paths(jj, store, &mode.reviewed_through, target_tip);
+    let changed = crate::jj::base_side_paths(jj, store, &mode.reviewed_through, target_tip);
     Ok(mode.review_hits(&changed))
 }
 
@@ -658,7 +657,7 @@ pub async fn mode_for_project(
     store: &Path,
     bookmark: &str,
 ) -> Result<Option<CatchUpMode>, String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| {
             format!("resolve the project's database for its catch-up mode: {error}")
@@ -680,7 +679,7 @@ pub async fn mode_for_project(
 pub async fn landing_review_gate(
     orch: &crate::orchestrator::Orchestrator,
     mode: &CatchUpMode,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     target: &str,
     target_tip: &str,
@@ -713,7 +712,7 @@ pub async fn landing_review_gate(
              through:\"{target_tip}\"}}, and merge again. Nothing was merged."
         ),
     };
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &mode.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &mode.project_id)
         .await
         .map_err(|error| format!("{reason}\n(also: resolve the project's database: {error})"))?;
     if let Err(error) = record_event(
@@ -754,7 +753,7 @@ pub async fn record_landing_merged(
     landed: Option<&str>,
 ) {
     let result = async {
-        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &mode.project_id)
+        let db = crate::execution::routing::owning_db_for_project(&orch.db, &mode.project_id)
             .await
             .map_err(|error| error.to_string())?;
         record_event(
@@ -806,7 +805,7 @@ fn list_paths(paths: &[String]) -> String {
 pub fn merge_note(
     branch: &str,
     target: &str,
-    merged: &cairn_core_base::jj::MergedCatchUp,
+    merged: &crate::jj::MergedCatchUp,
     hits: &[String],
     others: &[String],
 ) -> String {
@@ -855,20 +854,20 @@ pub(crate) async fn announce_reconcile_outcome(
     store: &Path,
     branch: &str,
     target: &str,
-    report: &cairn_core_base::jj::ReconcileReport,
+    report: &crate::jj::ReconcileReport,
 ) {
     let result: Result<(), String> = async {
         let Some(mode) = mode_for(db, project_id, store, branch).await? else {
             return Ok(());
         };
         if let Some(merged) = report.merged_clean.get(branch) {
-            let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+            let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
             let read_store = store.to_path_buf();
             let (old_base, new_base) = (merged.old_base.clone(), merged.new_base.clone());
             let paths = tokio::task::spawn_blocking(move || -> Result<Vec<String>, String> {
                 let jj =
                     jj.pin_immutable_read(&read_store, &[old_base.as_str(), new_base.as_str()])?;
-                Ok(cairn_core_base::jj::base_side_paths(
+                Ok(crate::jj::base_side_paths(
                     &jj,
                     &read_store,
                     &old_base,
@@ -998,7 +997,7 @@ mod tests {
 
     #[test]
     fn a_merge_note_names_the_merge_the_range_and_review_hits_first() {
-        let merged = cairn_core_base::jj::MergedCatchUp {
+        let merged = crate::jj::MergedCatchUp {
             merge: "m".into(),
             old_base: "a".into(),
             new_base: "b".into(),
@@ -1045,7 +1044,7 @@ mod tests {
     }
 
     async fn seeded_db(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
                VALUES ('proj-1', 'default', 'Project', 'proj', '/repo', 'main', 1, 1);

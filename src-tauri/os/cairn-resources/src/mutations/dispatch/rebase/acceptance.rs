@@ -4,7 +4,7 @@
 //! recorded here to retire: the hold is read from the session itself
 //! (`preparation::held_by_parent_conflict`), so superseding the session is
 //! what releases every descendant.
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
+use cairn_core::internal::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 use std::path::Path;
 
@@ -173,7 +173,7 @@ impl Snapshot {
     pub(super) async fn accept(
         self,
         db: &LocalDb,
-        jj: &cairn_core_base::jj::JjEnv,
+        jj: &cairn_core::internal::jj::JjEnv,
         store: &Path,
         branch: &str,
         base_branch: &str,
@@ -182,9 +182,9 @@ impl Snapshot {
         base_commit: &str,
     ) -> Result<usize, String> {
         if previous_tip == rebuilt_tip
-            || cairn_core_base::jj::bookmark_commit_checked(jj, store, branch)?.as_deref()
+            || cairn_core::internal::jj::bookmark_commit_checked(jj, store, branch)?.as_deref()
                 != Some(rebuilt_tip)
-            || cairn_core_base::jj::revset_commit_checked(
+            || cairn_core::internal::jj::revset_commit_checked(
                 jj,
                 store,
                 &format!("parents({rebuilt_tip})"),
@@ -194,7 +194,7 @@ impl Snapshot {
         {
             return Err("accepted rebuild no longer has its exact native head and base".into());
         }
-        cairn_core_base::jj::require_clean_tree(
+        cairn_core::internal::jj::require_clean_tree(
             jj,
             store,
             rebuilt_tip,
@@ -205,11 +205,11 @@ impl Snapshot {
         // bound to the rebuilt head cannot inherit that original-tip authority.
         let original = |tip: Option<&str>| {
             tip.is_some_and(|tip| {
-                cairn_core_base::jj::revset_descends_from(jj, store, previous_tip, tip)
+                cairn_core::internal::jj::revset_descends_from(jj, store, previous_tip, tip)
             })
         };
         let carries = |destination: &str| {
-            cairn_core_base::jj::revset_descends_from(jj, store, rebuilt_tip, destination)
+            cairn_core::internal::jj::revset_descends_from(jj, store, rebuilt_tip, destination)
         };
         let mut covered = Vec::new();
         let mut retained = 0;

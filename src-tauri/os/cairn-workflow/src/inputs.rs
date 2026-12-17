@@ -43,6 +43,12 @@ async fn require_execution_snapshot_conn(
         .ok_or_else(|| DbError::Row(format!("Execution has no snapshot: {execution_id}")))
 }
 
+/// The continuity posture this execution was launched with — what it does with
+/// committed work earlier executions of the same issue left behind.
+///
+/// Degrades to the default rather than failing: an execution whose snapshot
+/// cannot be read has bigger problems than continuity, and refusing to prepare
+/// over it would turn a display-layer fault into a dead job.
 pub async fn load_execution_continuity(
     db: Arc<LocalDb>,
     execution_id: String,
@@ -158,6 +164,7 @@ async fn resolve_job_inputs_conn(
         .iter()
         .filter(|edge| edge.target_node_id == node_id && edge.edge_type == "context")
         .collect();
+    // Typed view of the snapshot nodes, for ArtifactNode source resolution.
     let rnode_map: HashMap<&str, &RecipeNode> = snapshot
         .recipe
         .nodes
@@ -194,6 +201,8 @@ async fn resolve_job_inputs_conn(
             continue;
         }
 
+        // The port the edge lands on decides whether the consumer is given the
+        // artifact's content or only its identity.
         let delivery = if edge.target_handle == crate::models::CONTEXT_REF_HANDLE {
             InputDelivery::Reference
         } else {
@@ -201,6 +210,10 @@ async fn resolve_job_inputs_conn(
         };
 
         if source_node.node_type == "artifact" {
+            // Port model: the consumer reads from an ArtifactNode. Load the
+            // PRODUCER's artifact (whoever's context-out targets this node), keyed
+            // by the ArtifactNode's name. A literal-content ArtifactNode with no
+            // producer contributes its static content instead.
             if let Some(input) = load_artifact_node_input_conn(
                 conn,
                 execution_id,
@@ -216,6 +229,11 @@ async fn resolve_job_inputs_conn(
             continue;
         }
 
+        // An Instruction node's content is injected into the running node's
+        // SYSTEM PROMPT (resolve_instruction_prompt_conn), never delivered as a
+        // job input. It runs no job, so skip it explicitly rather than falling
+        // through to a doomed live-job load that would log a spurious "source job
+        // not found" warning on every resolve.
         if source_node.node_type == "instruction" {
             continue;
         }
@@ -234,6 +252,13 @@ async fn resolve_job_inputs_conn(
             continue;
         };
 
+        // Direct agent→consumer context edge (no intermediate ArtifactNode). The
+        // producer stores its terminal artifact under its resolved CONTRACT name
+        // (e.g. `create-pr`), never under the raw edge handle (`context-out`).
+        // Key the load by that name, and pass the producer's context-self
+        // living-doc names so the latest-across-job fallback can never serve a
+        // patched, higher-versioned ctx-self doc as this consumer's terminal
+        // input in place of the real terminal artifact (CAIRN-1953).
         let terminal_name = find_downstream_artifact_schema_with_snapshot_conn(
             conn,
             &snapshot,
@@ -271,6 +296,17 @@ async fn resolve_job_inputs_conn(
     Ok(inputs)
 }
 
+/// Resolve a consumer's input from an ArtifactNode on its `context-in` or
+/// `context-ref` edge.
+///
+/// The producer is whoever's `context-out` or `context-self` edge targets this
+/// ArtifactNode; load that producer's artifact keyed by the ArtifactNode's
+/// `name` (its stored `output_name`). A `context-self` living doc (a Lead's
+/// plan) is loaded by that exact name only: the producer's other artifacts are
+/// never a stand-in for it, so a plan not yet written resolves to nothing
+/// rather than to the producer's `create-pr`. When the ArtifactNode has no
+/// producer but carries inline literal `content`, it is a static input document
+/// (the collapsed Context node).
 async fn load_artifact_node_input_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -288,6 +324,8 @@ async fn load_artifact_node_input_conn(
         .filter(|n| !n.is_empty())
         .unwrap_or_default();
 
+    // Producer = the node whose context-out (terminal) or context-self (living
+    // doc) edge targets this ArtifactNode.
     let producer_edge = |handle: &str| {
         all_edges.iter().find(|edge| {
             edge.edge_type == "context"
@@ -311,6 +349,8 @@ async fn load_artifact_node_input_conn(
         .await?
         {
             let stored = if living_doc {
+                // A resume gate's pending version is not the plan of record
+                // until its gate owner confirms it.
                 let confirmed_only =
                     cfg.is_some_and(|c| c.confirm_policy == crate::models::ConfirmPolicy::User);
                 load_artifact_by_name_conn(conn, &producer_job.id, &name, confirmed_only).await?
@@ -325,6 +365,7 @@ async fn load_artifact_node_input_conn(
         return Ok(None);
     }
 
+    // No producer: a literal-content ArtifactNode is a static input document.
     if let Some(content) = cfg.and_then(|c| c.content.as_ref()) {
         return Ok(Some(ResolvedInput {
             artifact_type: "context".to_string(),
@@ -431,6 +472,7 @@ async fn load_issue_by_project_key_number_conn(
         .transpose()
 }
 
+/// Load an issue title and description for prompt context.
 async fn load_issue_title_description_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -447,6 +489,9 @@ async fn load_issue_title_description_conn(
         .transpose()
 }
 
+/// The producer's `context-self` living-doc artifact names. These are never a
+/// consumer's terminal input, so they are excluded from the latest-across-job
+/// fallback in [`load_artifact_for_edge_conn`].
 fn ctx_self_artifact_names(snapshot: &ExecutionSnapshot, node_id: &str) -> Vec<String> {
     resolve_ctx_self_schemas_with_snapshot(snapshot, node_id)
         .into_iter()
@@ -454,6 +499,9 @@ fn ctx_self_artifact_names(snapshot: &ExecutionSnapshot, node_id: &str) -> Vec<S
         .collect()
 }
 
+/// `context-self` artifact names for a producer node, computed directly from the
+/// snapshot edges and typed node map (used on the ArtifactNode path, where the
+/// full [`ExecutionSnapshot`] isn't threaded through).
 fn ctx_self_names_from_edges(
     rnode_map: &HashMap<&str, &RecipeNode>,
     all_edges: &[DbRecipeEdge],
@@ -473,6 +521,8 @@ fn ctx_self_names_from_edges(
         .collect()
 }
 
+/// The latest stored version of a producer's artifact, as a consumer edge loaded
+/// it.
 #[derive(Debug)]
 struct StoredArtifact {
     artifact_type: String,
@@ -481,6 +531,10 @@ struct StoredArtifact {
     output_name: Option<String>,
 }
 
+/// Build the consumer's input from a loaded artifact version, naming the version
+/// and URI it came from. A by-reference input with no addressable identity (a
+/// legacy unnamed row, or a producer with no home URI) has nothing to point at,
+/// so it contributes nothing rather than a pointer that resolves nowhere.
 async fn artifact_input_conn(
     conn: &cairn_db::storage::TrackedConnection,
     producer_job_id: &str,
@@ -509,6 +563,15 @@ async fn artifact_input_conn(
     }))
 }
 
+/// Load a producer's artifact for a consumer edge.
+///
+/// Match first by the resolved artifact `output_name` (the terminal/ArtifactNode
+/// contract name). If that misses, fall back to the latest artifact across the
+/// job — but never one whose `output_name` is in `exclude_from_fallback`. That
+/// exclusion carries the producer's `context-self` living-doc names so a patched,
+/// higher-versioned ctx-self doc (e.g. `plan`) can never be served as a
+/// consumer's terminal input in place of the real terminal artifact (e.g.
+/// `create-pr`).
 async fn load_artifact_for_edge_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -541,6 +604,9 @@ async fn load_artifact_for_edge_conn(
     Ok(None)
 }
 
+/// The latest stored version of a producer's artifact named exactly
+/// `output_name`, with no fallback to any other name; only a confirmed version
+/// when `confirmed_only`.
 async fn load_artifact_by_name_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -585,6 +651,8 @@ async fn load_last_assistant_message_conn(
         )
         .await?;
     let data_json = crate::storage::next_text(&mut rows, 0).await?;
+    // Workflow context consumes the durable text field; parsing a provider's
+    // complete transcript envelope belongs to cairn-session.
     Ok(data_json.and_then(|data| {
         serde_json::from_str::<serde_json::Value>(&data)
             .ok()
@@ -606,6 +674,22 @@ pub async fn find_downstream_artifact_schema_conn(
     find_downstream_artifact_schema_with_snapshot_conn(conn, &snapshot, node_id).await
 }
 
+/// Resolve a node's effective terminal output contract against an already-loaded
+/// snapshot.
+///
+/// Port model: the contract is the schema of the node's terminal `context-out`
+/// edge target — an [`ArtifactNode`](crate::models::ArtifactNodeConfig) (carrying
+/// `name` + `schema` + `confirm_policy`) or an `action`/`pr` input port. A
+/// `context-out` edge may also fan out directly to agent consumers; those edges
+/// carry the produced artifact as input but do not declare the terminal contract.
+/// `Some` here means "this node was told to produce a terminal artifact"; the
+/// job-completion gate keys on exactly that.
+///
+/// Back-compat: old execution snapshots predate ArtifactNodes and carry an inline
+/// agent/action `outputSchema` plus a direct `context-out` edge to the consumer.
+/// When no ctx-out target carries a schema (for example it points straight at
+/// another agent), the node's own inline `outputSchema` is the contract. Splitting
+/// the snapshot load out lets the recompute sweep reuse its loaded snapshot.
 pub async fn find_downstream_artifact_schema_with_snapshot_conn(
     conn: &cairn_db::storage::TrackedConnection,
     snapshot: &ExecutionSnapshot,
@@ -618,6 +702,9 @@ pub async fn find_downstream_artifact_schema_with_snapshot_conn(
         .map(|node| (node.id.as_str(), node))
         .collect();
 
+    // Port model: follow context-out edges until one declares a terminal schema.
+    // Direct agent consumers are fanout inputs, not terminal contract targets, so
+    // they are skipped rather than making contract resolution depend on edge order.
     for edge in snapshot.recipe.edges.iter().filter(|edge| {
         edge.edge_type.to_string() == "context"
             && edge.source_node_id == node_id
@@ -630,9 +717,16 @@ pub async fn find_downstream_artifact_schema_with_snapshot_conn(
         }
     }
 
+    // Back-compat: a pre-port snapshot carries the contract inline on the node.
     legacy_own_output_schema(&node_map, node_id)
 }
 
+/// Resolve the terminal contract carried by a `context-out` edge's target: an
+/// ArtifactNode's typed schema, or an `action`/`pr` node's input port. A `pr`
+/// target always auto-confirms — the PR lifecycle (open → merge/close) is the
+/// human gate, never a pre-PR artifact confirmation (CAIRN-1219). An ArtifactNode
+/// with no `schema` (a pure literal-content input document) is not a terminal
+/// contract.
 async fn resolve_ctx_out_target_schema(
     conn: &cairn_db::storage::TrackedConnection,
     node_map: &HashMap<&str, &RecipeNode>,
@@ -669,6 +763,7 @@ async fn resolve_ctx_out_target_schema(
                     return Ok(Some(info));
                 }
             }
+            // Legacy `create_pr`-style action referencing an action_config row.
             let action_config_id = action_cfg.action_config_id.clone().or_else(|| {
                 (!action_cfg.action.is_empty()).then(|| format!("builtin:{}", action_cfg.action))
             });
@@ -688,6 +783,9 @@ fn artifact_node_output_schema(schema: &serde_json::Value) -> OutputSchema {
     }
 }
 
+/// Back-compat resolver for pre-port snapshots: the node's own inline output
+/// schema (agent or action). Returns `None` for the new authored model, where
+/// agents carry no inline `outputSchema`.
 fn legacy_own_output_schema(
     node_map: &HashMap<&str, &RecipeNode>,
     node_id: &str,
@@ -712,6 +810,12 @@ fn legacy_own_output_schema(
     }
 }
 
+/// Enumerate a node's `context-self` living-doc targets: the ArtifactNodes the
+/// node owns and patches across its life. Each carries its own name, schema and
+/// confirm policy; they are NOT the terminal contract and never complete the
+/// job. A `user` policy makes the target a resume gate, whose writes park their
+/// producer until the gate owner answers. ArtifactNodes with no schema are
+/// skipped (nothing to validate).
 pub async fn resolve_ctx_self_schemas_conn(
     conn: &cairn_db::storage::TrackedConnection,
     node_id: &str,
@@ -755,23 +859,47 @@ pub fn resolve_ctx_self_schemas_with_snapshot(
         .collect()
 }
 
+/// Derive whether an agent node is "long-running" — settles `Idle` at clean
+/// turn-end instead of `Complete` — from the execution's recipe topology, not
+/// from any node flag. A node is long-running iff ALL hold:
+///   (a) it declares no resolvable output contract (`requires_output == false`,
+///       the caller's already-computed fact — its own schema or one inherited via
+///       a context-out edge);
+///   (b) it has no outgoing control edge (it is a control-terminal); and
+///   (c) the recipe contains no terminal action node — no `pr` node and no
+///       `action` node anywhere — and the execution stewards no upstream PR
+///       (`snapshot.contribution`), whose operator-accepted `update` push is
+///       the terminal action that replaced the pruned PR step.
+///
+/// Intuitively: a standing recipe is one whose shape has no terminal action, so
+/// its final contract-less control-terminal agent keeps taking wakes instead of
+/// completing. This is the single source of the `long_running` fact — both the
+/// completion projection (fact gathering in `execution::advancement::recompute`)
+/// and coordinator prompt-mode resolution call it, so the rule lives in exactly
+/// one place. Non-agent nodes never qualify.
 pub fn is_long_running_node(
     snapshot: &ExecutionSnapshot,
     node_id: &str,
     requires_output: bool,
 ) -> bool {
+    // Only an agent node with no output contract can stand idle; trigger,
+    // artifact, and action/pr nodes always complete to advance the DAG.
     let Some(node) = snapshot.recipe.nodes.iter().find(|n| n.id == node_id) else {
         return false;
     };
     if node.agent_config.is_none() || requires_output {
         return false;
     }
+    // (b) A control-terminal has no outgoing control edge — nothing downstream
+    // depends on it completing.
     let has_outgoing_control = snapshot.recipe.edges.iter().any(|edge| {
         edge.edge_type == crate::models::RecipeEdgeType::Control && edge.source_node_id == node_id
     });
     if has_outgoing_control || snapshot.contribution.is_some() {
         return false;
     }
+    // (c) A recipe with any terminal action node (`pr` or `action`) is a shipping
+    // recipe, not a standing one, so no node in it stands idle.
     !snapshot.recipe.nodes.iter().any(|n| {
         matches!(
             n.node_type,
@@ -780,6 +908,10 @@ pub fn is_long_running_node(
     })
 }
 
+/// Load the execution snapshot and derive whether `node_id` is long-running (see
+/// [`is_long_running_node`]). The prompt assembler uses this to decide whether a
+/// node gets the standing-node framing; the fact itself is derived in exactly one
+/// place.
 pub async fn is_long_running_node_conn(
     conn: &cairn_db::storage::TrackedConnection,
     node_id: &str,
@@ -790,6 +922,25 @@ pub async fn is_long_running_node_conn(
     Ok(is_long_running_node(&snapshot, node_id, requires_output))
 }
 
+/// Derive whether a node's work is destined for a pull request — whether the
+/// context it produces flows into a `pr` node — from the execution's recipe
+/// topology, not from any node flag or agent name. The walk follows the node's
+/// `context-out` edges: a `pr` target answers yes, an `artifact` target carries
+/// its producer's output onward so the walk continues through it, and every
+/// other target (notably another agent, which consumes the context rather than
+/// carrying it) ends that branch of the walk.
+///
+/// This is what separates a node whose branch will actually ship — the builder
+/// of `build`/`chore`, the executor of `task-list`, the setup agent of
+/// `setup`, a coordinator running on its own integration branch — from
+/// every node that merely reads or reviews that work: a planner (whose
+/// `context-out` terminates in a plan artifact consumed by the builder), a
+/// review node (which has no `context-out` at all), and a delegated sub-agent
+/// task (materialized with an inbound context edge and no outbound one). A job
+/// with no recipe node of its own has no topology and therefore no PR.
+///
+/// The turn-end (`when:review`) check cadence is scoped on exactly this fact:
+/// the heavy suites run for the tree a human will review, and nowhere else.
 pub fn node_ships_a_pr(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
     let node_map: HashMap<&str, &RecipeNode> = snapshot
         .recipe
@@ -812,6 +963,9 @@ pub fn node_ships_a_pr(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
             if target.node_type == crate::models::RecipeNodeType::Pr {
                 return true;
             }
+            // An artifact node carries its producer's output onward rather than
+            // consuming it, so the walk continues through it. Every other node
+            // type ends this branch of the walk.
             if target.node_type == crate::models::RecipeNodeType::Artifact
                 && walked.insert(target.id.as_str())
             {
@@ -822,6 +976,8 @@ pub fn node_ships_a_pr(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
     false
 }
 
+/// Load the execution snapshot and derive whether `node_id` ships a PR (see
+/// [`node_ships_a_pr`]).
 pub async fn node_ships_a_pr_conn(
     conn: &cairn_db::storage::TrackedConnection,
     node_id: &str,
@@ -831,6 +987,17 @@ pub async fn node_ships_a_pr_conn(
     Ok(node_ships_a_pr(&snapshot, node_id))
 }
 
+/// Whether `node_id` is a delivery producer: an agent whose PR opens from its
+/// published artifact through a `publish` control edge
+/// ([`crate::models::PUBLISH_HANDLE`]) rather than from its job completing.
+/// Writing that artifact opens or updates the PR mid-session; the job rests
+/// Idle between turns and completes only when its issue resolves.
+///
+/// Read from the snapshot's typed wiring, never from an artifact name, so an
+/// execution keeps the lifecycle its snapshot pinned: an older snapshot's
+/// builder wired by `control-out` still completes on handoff, and a transform
+/// that prunes the PR (the `base` branch target, an upstream contribution)
+/// removes the edge and the lifecycle with it.
 pub fn is_delivery_node(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
     snapshot.recipe.edges.iter().any(|edge| {
         edge.edge_type == crate::models::RecipeEdgeType::Control
@@ -839,6 +1006,8 @@ pub fn is_delivery_node(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
     })
 }
 
+/// Load the execution snapshot and derive whether `node_id` is a delivery
+/// producer (see [`is_delivery_node`]).
 pub async fn is_delivery_node_conn(
     conn: &cairn_db::storage::TrackedConnection,
     node_id: &str,
@@ -848,6 +1017,11 @@ pub async fn is_delivery_node_conn(
     Ok(is_delivery_node(&snapshot, node_id))
 }
 
+/// Assemble the system-prompt instruction text a running node inherits from its
+/// upstream Instruction nodes. Loads the execution snapshot and delegates to
+/// [`instruction_prompt_from_snapshot`] for the selection and ordering rules.
+/// Returns an empty string when the node has no upstream Instruction node, so
+/// injection is purely additive.
 pub async fn resolve_instruction_prompt_conn(
     conn: &cairn_db::storage::TrackedConnection,
     node_id: &str,
@@ -857,6 +1031,14 @@ pub async fn resolve_instruction_prompt_conn(
     Ok(instruction_prompt_from_snapshot(&snapshot, node_id))
 }
 
+/// Join the content of every Instruction node whose `context-out` feeds
+/// `node_id` via a context edge, in a deterministic top-to-bottom layout order
+/// (source `position.y`, then `position.x`, then edge index) so a recipe
+/// author's arrangement composes predictably. Multiple Instruction nodes join
+/// with a blank line. Only `Instruction` sources contribute — a `Context` node,
+/// whose content is a work packet delivered to the initial user message rather
+/// than framing, is deliberately ignored — so the result is empty for any
+/// recipe with no Instruction node.
 fn instruction_prompt_from_snapshot(snapshot: &ExecutionSnapshot, node_id: &str) -> String {
     let mut matched: Vec<(f32, f32, usize, &str)> = Vec::new();
     for (idx, edge) in snapshot.recipe.edges.iter().enumerate() {
@@ -930,6 +1112,8 @@ fn extract_schema_from_slot_config(
     let confirm_policy = schema_config.confirm_policy;
     let artifact_name = Some(schema_config.name.clone()).filter(|n| !n.is_empty());
 
+    // The shape is the node's own self-contained inline JSON Schema. `None` means
+    // it inherits the shape from a downstream context-edge target.
     if let Some(schema_json) = &schema_config.schema {
         return Ok(Some(OutputSchemaInfo {
             schema: OutputSchema::Custom(schema_json.clone()),
@@ -1025,6 +1209,8 @@ mod port_model_tests {
                 input_schema: Some(SchemaConfig {
                     name: name.to_string(),
                     schema: Some(serde_json::json!({"type": "object"})),
+                    // A `user` policy here must be overridden to `auto` by the
+                    // resolver: the PR lifecycle is the gate (CAIRN-1219).
                     confirm_policy: ConfirmPolicy::User,
                     tool_name: None,
                     description: None,
@@ -1056,7 +1242,6 @@ mod port_model_tests {
             branch_target: Default::default(),
             contribution: None,
             cut: None,
-            adopted_branch: None,
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Recipe".to_string(),
@@ -1101,6 +1286,8 @@ mod port_model_tests {
 
     #[test]
     fn instruction_prompt_composes_in_layout_order() {
+        // Two Instruction nodes both feed the agent; they compose top-to-bottom
+        // by source (y, x), joined with a blank line — independent of edge order.
         let snap = snapshot(
             vec![
                 agent("coordinator"),
@@ -1120,6 +1307,8 @@ mod port_model_tests {
 
     #[test]
     fn instruction_prompt_empty_without_instruction_edge() {
+        // A recipe with no Instruction node yields the bare role prompt: a
+        // Context node feeding the agent is deliberately NOT treated as framing.
         let snap = snapshot(
             vec![
                 agent("coordinator"),
@@ -1141,6 +1330,7 @@ mod port_model_tests {
         let db = LocalDb::open_migrated_for_test(temp.path().join("inputs.db"))
             .await
             .unwrap();
+        // Leak the tempdir so the file outlives the test body.
         std::mem::forget(temp);
         db
     }
@@ -1161,6 +1351,8 @@ mod port_model_tests {
         ).await.unwrap();
         let read = || db.read(|conn| Box::pin(load_last_assistant_message_conn(conn, "j")));
         assert_eq!(read().await.unwrap().as_deref(), Some("answer"));
+        // A newer non-text assistant event has no fallback text. Do not invent
+        // text by serializing structured content or silently use an older turn.
         db.execute(
             "UPDATE events SET data = ?1 WHERE id = 'answer'",
             (r#"{"content":[{"text":"structured"}]}"#,),
@@ -1170,6 +1362,8 @@ mod port_model_tests {
         assert_eq!(read().await.unwrap(), None);
     }
 
+    /// planner --context-out--> plan(ArtifactNode) --context-out--> builder,
+    /// builder --context-out--> pr. Plus an optional ctx-self `notes` node.
     fn planned_snapshot(with_ctx_self: bool) -> ExecutionSnapshot {
         let mut nodes = vec![
             agent("planner"),
@@ -1267,6 +1461,7 @@ mod port_model_tests {
             .unwrap()
             .expect("builder feeds the pr");
         assert_eq!(info.artifact_name.as_deref(), Some("create-pr"));
+        // The pr input schema declared `user`, but the PR lifecycle is the gate.
         assert_eq!(info.confirm_policy, ConfirmPolicy::Auto);
     }
 
@@ -1300,10 +1495,12 @@ mod port_model_tests {
     #[tokio::test]
     async fn ctx_self_target_is_not_the_terminal_contract() {
         let snap = planned_snapshot(true);
+        // ctx-self enumeration finds `notes`...
         let selfs = resolve_ctx_self_schemas_with_snapshot(&snap, "planner");
         assert_eq!(selfs.len(), 1);
         assert_eq!(selfs[0].artifact_name.as_deref(), Some("notes"));
 
+        // ...but the terminal contract is still `plan`, never `notes`.
         let db = test_db().await;
         let info = db
             .read(move |conn| {
@@ -1320,6 +1517,8 @@ mod port_model_tests {
 
     #[tokio::test]
     async fn legacy_inline_output_schema_still_resolves() {
+        // Old snapshot: planner carries an inline outputSchema and a direct
+        // context-out edge to the builder (no ArtifactNode).
         let mut planner = agent("planner");
         planner.agent_config = Some(AgentNodeConfig {
             rounds: None,
@@ -1403,6 +1602,8 @@ mod port_model_tests {
             plan_input.data.get("content").and_then(|v| v.as_str()),
             Some("do the thing")
         );
+        // The input names exactly which stored version it embeds, so a later
+        // revision can be delivered against it.
         assert_eq!(
             plan_input.source,
             Some(ArtifactInputSource {
@@ -1415,6 +1616,9 @@ mod port_model_tests {
         );
     }
 
+    /// A context edge landing on an agent's `context-ref` port resolves to the
+    /// artifact's identity and current version; the build review node is
+    /// wired this way so it reads the plan of record rather than a snapshot.
     #[tokio::test]
     async fn a_context_ref_edge_resolves_to_a_reference_at_the_latest_version() {
         let db = test_db().await;
@@ -1475,6 +1679,9 @@ mod port_model_tests {
         );
     }
 
+    /// Seed project, issue and an execution of `snap` with a complete
+    /// `producer` job and a running `consumer` job, then insert `artifacts`
+    /// rows `(id, output_name, version)` on the producer.
     async fn seed_producer_consumer(
         snap: &ExecutionSnapshot,
         producer: &'static str,
@@ -1526,6 +1733,9 @@ mod port_model_tests {
         .unwrap()
     }
 
+    /// A Lead owns its plan as a `context-self` living doc and ships the PR
+    /// itself: `lead@context-self -> plan-node -> reviewer@context-ref`,
+    /// `lead@context-out -> pr`.
     fn lead_snapshot() -> ExecutionSnapshot {
         snapshot(
             vec![
@@ -1548,6 +1758,8 @@ mod port_model_tests {
         )
     }
 
+    /// The reviewer of a Lead reads the Lead's `context-self` plan by
+    /// reference at its latest version, not the PR the Lead also wrote.
     #[tokio::test]
     async fn a_context_self_plan_resolves_to_its_context_ref_reviewer() {
         let db = seed_producer_consumer(
@@ -1575,6 +1787,8 @@ mod port_model_tests {
         );
     }
 
+    /// A pending (unconfirmed) plan revision is never the reviewer's plan: it
+    /// keeps resolving the confirmed version until the gate owner confirms.
     #[tokio::test]
     async fn a_pending_context_self_revision_resolves_to_the_confirmed_version() {
         let db = seed_producer_consumer(
@@ -1601,6 +1815,8 @@ mod port_model_tests {
         assert_eq!(held(consumer_inputs(&db, "reviewer").await), 2);
     }
 
+    /// A plan the Lead has not written resolves to nothing: the reviewer is
+    /// never handed the Lead's `create-pr` in its place.
     #[tokio::test]
     async fn a_missing_context_self_plan_never_falls_back_to_another_artifact() {
         let db = seed_producer_consumer(
@@ -1614,6 +1830,8 @@ mod port_model_tests {
         assert!(inputs.is_empty(), "{inputs:?}");
     }
 
+    /// A `context-out` ArtifactNode keeps its latest-artifact fallback, and that
+    /// fallback still skips the producer's `context-self` docs (CAIRN-1953).
     #[tokio::test]
     async fn a_context_out_artifact_node_still_excludes_context_self_docs() {
         let db = seed_producer_consumer(
@@ -1627,6 +1845,8 @@ mod port_model_tests {
         assert!(inputs.is_empty(), "{inputs:?}");
     }
 
+    /// The latest-across-job fallback must skip a higher-versioned context-self
+    /// living doc and return the real terminal artifact (CAIRN-1953).
     #[tokio::test]
     async fn load_artifact_for_edge_excludes_ctx_self_from_fallback() {
         let db = test_db().await;
@@ -1662,11 +1882,22 @@ mod port_model_tests {
             .await
             .unwrap();
 
+        // Exact match by contract name returns create-pr.
         assert_eq!(by_name.unwrap().artifact_type, "create-pr");
+        // Handle keying misses; the fallback skips the higher-versioned ctx-self
+        // `plan` and returns create-pr.
         assert_eq!(by_handle_excluded.unwrap().artifact_type, "create-pr");
+        // Without the exclusion, the latest-across-job fallback returns `plan`
+        // — the exact pre-fix behavior that opened the PR with the wrong content.
         assert_eq!(by_handle_unfiltered.unwrap().artifact_type, "plan");
     }
 
+    /// A delegated sub-agent task is materialized into the DAG as a trigger +
+    /// context + agent triple wired INBOUND only (see
+    /// `effects::dag::delegation::expand_delegated_packets`): its context-in
+    /// carries the work packet and it has no context-out at all. Nothing it
+    /// commits is destined for a PR of its own, which is why its turn end runs
+    /// no review cadence (CAIRN-3334).
     #[test]
     fn a_delegated_sub_agent_node_ships_nothing() {
         let mut context_node = artifact_node("delegated-1-context", "packet", ConfirmPolicy::Auto);
@@ -1691,9 +1922,14 @@ mod port_model_tests {
         );
         assert!(node_ships_a_pr(&snap, "builder"));
         assert!(!node_ships_a_pr(&snap, "delegated-1-agent"));
+        // A job with no recipe node of its own has no topology and no PR.
         assert!(!node_ships_a_pr(&snap, "no-such-node"));
     }
 
+    /// The builder feeds the PR node AND fans its context out to a review agent
+    /// (the shape of the shipped `build` recipe). The fanout must not hide the
+    /// PR, and the reviewer — which consumes context rather than carrying it —
+    /// must not inherit the builder's answer.
     #[test]
     fn context_fanout_to_an_agent_neither_hides_nor_spreads_the_pr() {
         let snap = snapshot(
@@ -1710,6 +1946,10 @@ mod port_model_tests {
         assert!(node_ships_a_pr(&snap, "builder"));
     }
 
+    /// An artifact node carries its producer's output onward rather than
+    /// consuming it, so a PR reached through one still counts — while a plan
+    /// artifact consumed by a downstream BUILDER does not make its planner a
+    /// shipper.
     #[test]
     fn an_artifact_carries_the_walk_onward_but_an_agent_ends_it() {
         let carried = snapshot(
@@ -1726,6 +1966,9 @@ mod port_model_tests {
         assert!(node_ships_a_pr(&carried, "builder"));
     }
 
+    /// A context-self living doc is the node's own scratch surface, never a
+    /// hand-off. A coordinator's board must not be mistaken for a PR path, and
+    /// a cycle through one must terminate.
     #[test]
     fn a_ctx_self_doc_is_not_a_pr_path() {
         let snap = snapshot(
@@ -1735,6 +1978,7 @@ mod port_model_tests {
             ],
             vec![
                 ctx_edge("e1", "coordinator", "context-self", "board", "context-in"),
+                // A self-referential carrier: the walk must not loop forever.
                 ctx_edge("e2", "board", "context-out", "board", "context-in"),
             ],
         );
@@ -1747,6 +1991,9 @@ mod port_model_tests {
     const COORDINATOR_YAML: &str = include_str!("../../../packs/core/recipes/coordinator.yaml");
     const SETUP_YAML: &str = include_str!("../../../packs/core/recipes/setup.yaml");
 
+    /// The bundled recipes, parsed the way an execution snapshot is built from
+    /// them. `into_recipe` reassigns node ids, so agent nodes are keyed by their
+    /// agent config id.
     fn bundled_snapshot(yaml: &str) -> ExecutionSnapshot {
         let recipe = crate::models::RecipeFile::from_yaml(yaml)
             .expect("bundled recipe parses")
@@ -1769,6 +2016,12 @@ mod port_model_tests {
             .clone()
     }
 
+    /// Read against the recipes Cairn actually ships: in each one exactly the
+    /// agent whose branch becomes the pull request qualifies, and every agent
+    /// that only reads, plans, or reviews that work does not. This is the rule
+    /// the turn-end review cadence is scoped on (CAIRN-3334). Every bundled PR
+    /// recipe also publishes: the shipping agent, and no bystander, is a
+    /// delivery node, so its job is submission-gated.
     #[test]
     fn bundled_recipes_qualify_only_the_agent_whose_branch_ships() {
         let cases: [(&str, &str, &[&str]); 5] = [
@@ -1802,6 +2055,10 @@ mod port_model_tests {
         }
     }
 
+    /// A coordinator on the BASE branch is a standing node: it has no branch and
+    /// no PR of its own, and `apply_branch_target` expresses that by pruning the
+    /// recipe's PR nodes. The cadence scope needs no special case for it — the
+    /// same topology walk simply finds nothing to ship to.
     #[test]
     fn a_standing_coordinator_ships_nothing() {
         let recipe = crate::models::RecipeFile::from_yaml(COORDINATOR_YAML)

@@ -1,3 +1,20 @@
+//! In-process indexing of an untrusted pack: the replacement for
+//! `git index-pack` against an empty object database.
+//!
+//! The pack's bytes are never rewritten. Cairn keeps the received pack as it
+//! arrived and needs an index that describes exactly those bytes, so gix's
+//! bundle writer, which turns ref-deltas into offset-deltas while it resolves
+//! them, is not usable here. Instead entries are streamed once to verify their
+//! zlib streams, CRCs and the trailing checksum, then every object is decoded
+//! from the mapped pack, with a ref-delta's base resolved only from objects in
+//! the same pack. A delta whose base the pack does not carry is a thin pack and
+//! is refused, the property `index-pack` gave by indexing against an empty
+//! object directory.
+//!
+//! The index is written in version 2 format, byte for byte what `git
+//! index-pack --index-version=2` writes for the same pack, because receivers
+//! compare the derived index with the one the producer built.
+
 use std::cell::RefCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
@@ -16,16 +33,22 @@ const HASH_LEN: u64 = 20;
 const PACK_HEADER_LEN: u64 = 12;
 const IDX_V2_MAGIC: [u8; 4] = [0xff, b't', b'O', b'c'];
 const LARGE_OFFSET_THRESHOLD: u64 = 0x7fff_ffff;
-// WHY: Nearby delta bases are reused without repeatedly decoding chains or retaining the whole inflated pack.
+/// Decoded objects kept for delta bases. Bases almost always precede their
+/// deltas closely, so a small window turns chain decoding from quadratic into
+/// linear without holding the whole pack inflated.
 const DELTA_BASE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 
+/// One object of an indexed pack, in pack order.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct IndexedObject {
     pub oid: String,
     pub kind: &'static str,
+    /// The object's own size, resolved through any delta chain.
     pub size: u64,
 }
 
+/// An indexed pack: its trailing checksum, its objects, and the version 2
+/// index describing it.
 #[derive(Debug)]
 pub(crate) struct IndexedPack {
     pub pack_checksum: String,
@@ -33,13 +56,20 @@ pub(crate) struct IndexedPack {
     pub index: Vec<u8>,
 }
 
+/// Why a pack could not be indexed.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum IndexError {
+    /// The pack is malformed, truncated, thin, or otherwise not a complete
+    /// self-contained pack.
     Invalid(String),
+    /// The pack declares more objects than `max_objects`.
     TooManyObjects { actual: u64 },
+    /// Resolving the pack's objects passed `max_inflated_bytes`.
     TooLarge { actual: u64 },
 }
 
+/// The bounds an untrusted pack is held to while it is indexed, enforced as
+/// early as each can be known so a hostile pack cannot spend more than them.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct IndexBounds {
     pub max_objects: u64,
@@ -61,6 +91,8 @@ struct Resolved {
     size: u64,
 }
 
+/// Index the pack at `pack_path`, which must be a complete pack carrying every
+/// delta base it uses.
 pub(crate) fn index_pack(pack_path: &Path, bounds: IndexBounds) -> Result<IndexedPack, IndexError> {
     let file_len = std::fs::metadata(pack_path)
         .map_err(|e| invalid(format!("reading pack: {e}")))?
@@ -106,6 +138,8 @@ pub(crate) fn index_pack(pack_path: &Path, bounds: IndexBounds) -> Result<Indexe
     })
 }
 
+/// Stream every entry once, verifying each zlib stream, computing each CRC and
+/// checking the trailing checksum, and refuse bytes past the trailer.
 fn scan_entries(pack_path: &Path, file_len: u64) -> Result<(Vec<Located>, ObjectId), IndexError> {
     let reader =
         BufReader::new(File::open(pack_path).map_err(|e| invalid(format!("opening pack: {e}")))?);
@@ -139,6 +173,8 @@ fn scan_entries(pack_path: &Path, file_len: u64) -> Result<(Vec<Located>, Object
     Ok((located, checksum))
 }
 
+/// An empty pack yields no entries to carry the verified trailer, so its
+/// checksum is verified here.
 fn empty_pack_checksum(pack_path: &Path, file_len: u64) -> Result<ObjectId, IndexError> {
     if file_len != PACK_HEADER_LEN + HASH_LEN {
         return Err(invalid("truncated empty pack"));
@@ -154,6 +190,9 @@ fn empty_pack_checksum(pack_path: &Path, file_len: u64) -> Result<ObjectId, Inde
     Ok(stored)
 }
 
+/// Decode every object, resolving a ref-delta's base only from objects of
+/// this pack. A ref-delta whose base has not been resolved yet waits on it, so
+/// bases may appear in any order; one the pack never supplies makes it thin.
 fn resolve_objects(
     pack: &gix_pack::data::File,
     located: &[Located],
@@ -179,6 +218,9 @@ fn resolve_objects(
         let entry = pack
             .entry(offset)
             .map_err(|e| invalid(format!("pack entry at {offset}: {e}")))?;
+        // A whole object's size is in its entry header: refuse it before
+        // inflating it. A delta's result size is only known while decoding,
+        // where the allocation cap on the mapped pack refuses it instead.
         if entry.header.as_kind().is_some() {
             let after = inflated.saturating_add(entry.decompressed_size);
             if after > bounds.max_inflated_bytes {
@@ -232,6 +274,7 @@ fn resolve_objects(
         .collect()
 }
 
+/// A bounded window of recently decoded objects, keyed by pack offset.
 #[derive(Default)]
 struct BaseCache {
     objects: HashMap<u64, (ObjectKind, Vec<u8>)>,
@@ -277,6 +320,9 @@ impl DecodeEntry for BaseCache {
     }
 }
 
+/// Encode a version 2 pack index over `sorted` (object id, CRC32, pack offset),
+/// ordered by object id. Offsets past 31 bits go to the large-offset table in
+/// the same order git assigns them.
 fn encode_index_v2(
     sorted: &[(ObjectId, u32, u64)],
     pack_checksum: &ObjectId,
@@ -363,6 +409,8 @@ mod tests {
         output
     }
 
+    /// `git index-pack` of `pack` against an empty object directory: the
+    /// reference this indexer replaces. Returns the index and pack checksum.
     fn git_index(pack: &[u8]) -> Result<(Vec<u8>, String), String> {
         let dir = tempfile::tempdir().unwrap();
         let git_dir = dir.path().join("quarantine.git");
@@ -399,6 +447,8 @@ mod tests {
         index_pack(&path, bounds)
     }
 
+    /// A history whose versions of one text file delta well against each
+    /// other, beside a nested tree.
     fn history() -> (tempfile::TempDir, Vec<String>) {
         let repo = tempfile::tempdir().unwrap();
         init_repo(repo.path());
@@ -444,6 +494,8 @@ mod tests {
         .count()
     }
 
+    /// Hold the in-process index to git's on `pack`: the same index bytes,
+    /// the same checksum, and each object's real kind and size.
     fn assert_indexes_like_git(pack: &[u8], repo: Option<&Path>) -> IndexedPack {
         let (index, checksum) = git_index(pack).expect("git indexes the pack");
         let indexed = index_bytes(pack, UNBOUNDED).expect("the pack indexes in process");
@@ -487,6 +539,8 @@ mod tests {
         );
         assert_indexes_like_git(&whole, Some(repo.path()));
 
+        // Plain `pack-objects`, as the transport and archival builders run
+        // it, names delta bases by object id.
         let by_id = pack_all(repo.path(), &[]);
         assert!(count_entries(&by_id, is_ref) > 0);
         assert_indexes_like_git(&by_id, Some(repo.path()));
@@ -534,6 +588,8 @@ mod tests {
         pack
     }
 
+    /// A ref-delta written before the base it names, which git accepts and
+    /// no Cairn producer writes, but a hostile or foreign one may.
     fn delta_before_base() -> (Vec<u8>, ObjectId) {
         let base = b"the base blob, carried after its delta\n";
         let result = b"the delta result\n";
@@ -594,6 +650,7 @@ mod tests {
         };
         assert!(detail.starts_with("thin pack: delta base "), "{detail}");
 
+        // The hand-built pack without its base is thin in the same way.
         let (_, base_id) = delta_before_base();
         let mut delta = vec![39, 17, 17];
         delta.extend_from_slice(b"the delta result\n");
@@ -641,6 +698,8 @@ mod tests {
         let indexed = assert_indexes_like_git(&pack, Some(repo.path()));
         let inflated: u64 = indexed.objects.iter().map(|object| object.size).sum();
 
+        // `git verify-pack -v` reports a deltified object's delta size, so a
+        // bound summed from it sat far below what the pack expands to.
         let dir = tempfile::tempdir().unwrap();
         let index_path = dir.path().join("p.idx");
         std::fs::write(dir.path().join("p.pack"), &pack).unwrap();

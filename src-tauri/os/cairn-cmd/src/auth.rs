@@ -1,3 +1,12 @@
+//! `cairn auth login`: sign a provider subscription into the runner.
+//!
+//! The sign-in state machine lives entirely on the runner (the Claude CLI's
+//! pseudo-terminal, pasted-code delivery, `claude auth status` confirmation,
+//! account metadata and routing). The desktop's sign-in dialog is one client of
+//! it; this verb is another, for an operator with only a shell — typically on
+//! a headless box, where the CLI's own attempt to open a browser goes nowhere
+//! and the paste-code path is the only way through.
+
 use crate::invoke_client::InvokeClient;
 use serde::Deserialize;
 use serde_json::json;
@@ -32,6 +41,7 @@ pub(crate) enum AuthProvider {
     Claude,
 }
 
+/// The runner's account view, reduced to what the report names.
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct Account {
@@ -71,6 +81,9 @@ enum SubmitResponse {
     InvalidCode { message: String },
 }
 
+/// The four runner commands one sign-in is made of. The desktop dialog drives
+/// the same four; this trait exists so the loop below can be exercised against
+/// scripted answers.
 trait SignInApi {
     async fn connect(
         &self,
@@ -118,7 +131,10 @@ impl SignInApi for InvokeClient {
 enum SignInOutcome {
     Connected(Account),
     Failed(String),
-    Cancelled { interrupted: bool },
+    /// The operator stopped waiting: Ctrl-C (`interrupted`) or end of input.
+    Cancelled {
+        interrupted: bool,
+    },
 }
 
 impl SignInOutcome {
@@ -133,6 +149,13 @@ impl SignInOutcome {
 
 const PROMPT: &str = "Code: ";
 
+/// Drive one sign-in to its end.
+///
+/// While waiting for a pasted code this also polls the session, because the
+/// runner may settle it without one (the CLI's own browser flow finished, or the
+/// session timed out) and an operator staring at `Code: ` must hear about that.
+/// Polling stops while a code is being checked: the runner answers that
+/// submission itself.
 async fn sign_in(
     api: &impl SignInApi,
     request: &LoginRequest,
@@ -150,6 +173,7 @@ async fn sign_in(
     };
     let (login_id, manual_url) = match started {
         Err(error) => return SignInOutcome::Failed(error),
+        // The profile was already signed in; nothing was asked of anyone.
         Ok(ConnectResponse::Connected { account }) => return SignInOutcome::Connected(account),
         Ok(ConnectResponse::Pending {
             login_id,
@@ -174,7 +198,7 @@ async fn sign_in(
 
     let mut ticker = tokio::time::interval(poll_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    // WHY: tokio's first interval tick fires immediately.
+    // The first tick is immediate; the session was just confirmed pending.
     ticker.tick().await;
 
     loop {
@@ -187,6 +211,8 @@ async fn sign_in(
                         let _ = writeln!(err);
                         return SignInOutcome::Connected(account);
                     }
+                    // The session is over on the runner (expired or failed);
+                    // its message says which.
                     Err(error) => {
                         let _ = writeln!(err);
                         return SignInOutcome::Failed(error);
@@ -221,14 +247,19 @@ async fn sign_in(
         };
         match submitted {
             Ok(SubmitResponse::Connected { account }) => return SignInOutcome::Connected(account),
+            // The CLI rejected the paste locally and is still prompting: the
+            // same session takes another try.
             Ok(SubmitResponse::InvalidCode { message }) => {
                 let _ = writeln!(err, "{message}");
                 let _ = writeln!(err, "That wasn't a complete code; paste it again.");
                 let _ = write!(err, "{PROMPT}");
                 let _ = err.flush();
+                // Whatever the poll timer owes accrued while the submit held
+                // the session; start its interval over.
                 ticker.reset();
             }
-            // WHY: the runner already retired the session on a failed exchange, so it is not cancelled.
+            // The token exchange itself failed and the runner has already
+            // retired the session, so there is nothing left to cancel.
             Err(error) => {
                 return SignInOutcome::Failed(format!(
                     "{error}\nSign-in codes are single-use; run `{}` again.",
@@ -246,6 +277,7 @@ struct LoginRequest {
 }
 
 impl LoginRequest {
+    /// The command that would start this same sign-in again.
     fn command_line(&self) -> String {
         let mut command = "cairn auth login claude".to_string();
         if let Some(account) = &self.account {
@@ -273,6 +305,8 @@ fn format_connected(account: &Account, request: &LoginRequest) -> String {
     )
 }
 
+/// Stdin lines, read on a blocking thread so the sign-in loop can wait on a
+/// line, the poll timer, and Ctrl-C at once. The channel closes at EOF.
 fn stdin_lines() -> mpsc::Receiver<String> {
     let (tx, rx) = mpsc::channel(1);
     std::thread::spawn(move || {
@@ -293,6 +327,7 @@ fn stdin_lines() -> mpsc::Receiver<String> {
     rx
 }
 
+/// Run the verb and return the process exit code.
 pub(crate) async fn run(command: AuthCommand) -> i32 {
     let AuthCommand::Login {
         provider: AuthProvider::Claude,
@@ -303,6 +338,7 @@ pub(crate) async fn run(command: AuthCommand) -> i32 {
     let client = InvokeClient::from_environment();
     let interrupt = async {
         if tokio::signal::ctrl_c().await.is_err() {
+            // No signal handler: never report an interrupt that did not happen.
             std::future::pending::<()>().await;
         }
     };
@@ -332,6 +368,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    /// Scripted runner answers, recording every call made against them.
     #[derive(Default)]
     struct ScriptedApi {
         connect: Mutex<Option<Result<ConnectResponse, String>>>,
@@ -426,6 +463,7 @@ mod tests {
         }
     }
 
+    /// Lines the operator types, then EOF unless `hold_open`.
     fn typed(lines: &[&str], hold_open: bool) -> mpsc::Receiver<String> {
         let (tx, rx) = mpsc::channel(lines.len().max(1));
         for line in lines {
@@ -505,6 +543,7 @@ mod tests {
         .await;
 
         assert_eq!(run.outcome, SignInOutcome::Connected(account("acc_1")));
+        // The URL alone is on stdout so it copies cleanly.
         assert_eq!(run.out, format!("{URL}\n"));
         assert!(run.err.contains("Invalid code."), "{}", run.err);
         assert!(run.err.contains("paste it again"), "{}", run.err);

@@ -33,7 +33,7 @@ use cairn_common::buckets::{BucketName, RetentionPolicy};
 use cairn_db::turso::Value;
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt, TrackedConnection};
+use crate::storage::{DbError, LocalDb, RowExt, TrackedConnection};
 
 pub use actor::BucketActor;
 pub use commit::Committed;
@@ -104,21 +104,17 @@ pub struct BucketService<'a> {
 impl Orchestrator {
     /// The bucket service, or why this install has no bucket storage.
     pub fn buckets(&self) -> Result<BucketService<'_>, BucketError> {
-        let store = self.bucket_store.clone().ok_or_else(|| {
+        let store = self.db.bucket_store().cloned().ok_or_else(|| {
             BucketError::Unavailable(
                 "this install has no bucket storage: its storage settings could not be used (see the orchestrator log)"
                     .into(),
             )
         })?;
-        Ok(BucketService::new(self, store))
+        Ok(BucketService { orch: self, store })
     }
 }
 
-impl<'a> BucketService<'a> {
-    pub(crate) fn new(orch: &'a Orchestrator, store: Arc<BucketBlobStore>) -> Self {
-        Self { orch, store }
-    }
-
+impl BucketService<'_> {
     pub fn store(&self) -> &Arc<BucketBlobStore> {
         &self.store
     }

@@ -28,7 +28,7 @@ use serde_json::{json, Value};
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
 use super::AcceptedRequestContext;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, RowExt};
+use crate::storage::{DbError, RowExt};
 
 pub(crate) const ACTOR: &str = "threads.create";
 const KIND: &str = "create_thread";
@@ -102,13 +102,13 @@ pub async fn freeze(
         None => (None, None),
         Some(home) => {
             let parent = match &ask.parent_id {
-                Some(id) => cairn_core_base::threads::queries::get(&db, id)
+                Some(id) => crate::threads::crud::get(&db, id)
                     .await
                     .map_err(|error| error.to_string())?
                     .ok_or("the parent thread no longer exists")?,
-                None => cairn_core_base::threads::queries::by_home(&db, &project_id, home).await?,
+                None => crate::threads::crud::by_home(&db, &project_id, home).await?,
             };
-            let shown = cairn_core_base::threads::queries::home_of(&parent).path();
+            let shown = crate::threads::crud::home_of(&parent).path();
             if parent.project_id != project_id || shown != home.path() {
                 return Err(format!(
                     "the parent thread {} moved to {shown} while this request was filed; ask again at its address",
@@ -163,7 +163,7 @@ pub async fn freeze(
 }
 
 pub(super) async fn project_by_key(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     key: &str,
 ) -> Result<(String, String), String> {
     db.query_opt(
@@ -198,7 +198,7 @@ async fn available(orch: &Orchestrator, act: &CreateThreadAct) -> Result<(), Str
     let home = match (&act.parent_thread_id, &act.parent_home) {
         (None, None) => cairn_uri::ThreadHome::top(act.name.clone()),
         (Some(parent_id), Some(shown)) => {
-            let parent = cairn_core_base::threads::queries::get(&db, parent_id)
+            let parent = crate::threads::crud::get(&db, parent_id)
                 .await
                 .map_err(|error| error.to_string())?
                 .ok_or_else(|| format!("the parent thread {shown} no longer exists"))?;
@@ -215,7 +215,7 @@ async fn available(orch: &Orchestrator, act: &CreateThreadAct) -> Result<(), Str
             if !parent.status.is_active() {
                 return Err(crate::threads::crud::closed_parent_refusal(&parent.name));
             }
-            let now = cairn_core_base::threads::queries::home_of(&parent).path();
+            let now = crate::threads::crud::home_of(&parent).path();
             if &now != shown {
                 return Err(format!(
                     "the parent thread was renamed from {shown} to {now}; the request named {shown}"
@@ -225,10 +225,9 @@ async fn available(orch: &Orchestrator, act: &CreateThreadAct) -> Result<(), Str
         }
         _ => return Err("the frozen act names a parent id without its address".into()),
     };
-    if let Some(resolved) =
-        cairn_core_base::threads::address::resolve_thread_home(&db, &act.project_key, &home)
-            .await
-            .map_err(|error| error.to_string())?
+    if let Some(resolved) = crate::threads::resolve_thread_home(&db, &act.project_key, &home)
+        .await
+        .map_err(|error| error.to_string())?
     {
         let _ = resolved;
         return Err(format!(
@@ -237,7 +236,7 @@ async fn available(orch: &Orchestrator, act: &CreateThreadAct) -> Result<(), Str
         ));
     }
     if let Some(requester) = &act.requester_thread_id {
-        let open = cairn_core_base::threads::queries::get(&db, requester)
+        let open = crate::threads::crud::get(&db, requester)
             .await
             .map_err(|error| error.to_string())?
             .is_some_and(|thread| thread.status.is_active());
@@ -294,7 +293,7 @@ pub async fn file(
     {
         Some((project, home)) => {
             let db = orch.db.for_project(&project).await;
-            cairn_core_base::threads::address::resolve_thread_home(&db, &project, &home)
+            crate::threads::resolve_thread_home(&db, &project, &home)
                 .await
                 .map_err(|error| error.to_string())?
                 .map(|resolved| resolved.thread_id)
@@ -687,7 +686,7 @@ async fn birth(
                 }
                 let thread_uri = cairn_uri::build_thread_uri(
                     &act.project_key,
-                    &cairn_core_base::threads::queries::home_of(&thread),
+                    &crate::threads::crud::home_of(&thread),
                 );
                 let evidence = json!({"thread": {"id": thread.id, "uri": thread_uri}});
                 store::report_request_conn(
@@ -740,7 +739,7 @@ async fn birth(
 async fn fence_conn(
     conn: &cairn_db::storage::TrackedConnection,
     act: &CreateThreadAct,
-) -> cairn_core_base::storage::DbResult<()> {
+) -> crate::storage::DbResult<()> {
     let key = conn
         .query(
             "SELECT key FROM projects WHERE id = ?1",
@@ -758,11 +757,11 @@ async fn fence_conn(
         )));
     }
     if let (Some(parent_id), Some(shown)) = (&act.parent_thread_id, &act.parent_home) {
-        let parent = cairn_core_base::threads::queries::get_conn(conn, parent_id).await?;
+        let parent = crate::threads::crud::get_conn(conn, parent_id).await?;
         let standing = parent.as_ref().is_some_and(|parent| {
             parent.parent_thread_id.is_none()
                 && parent.status.is_active()
-                && cairn_core_base::threads::queries::home_of(parent).path() == *shown
+                && crate::threads::crud::home_of(parent).path() == *shown
         });
         if !standing {
             return Err(DbError::Row(format!(
@@ -771,7 +770,7 @@ async fn fence_conn(
         }
     }
     if let Some(requester) = &act.requester_thread_id {
-        let open = cairn_core_base::threads::queries::get_conn(conn, requester)
+        let open = crate::threads::crud::get_conn(conn, requester)
             .await?
             .is_some_and(|thread| thread.status.is_active());
         if !open {
@@ -798,7 +797,7 @@ pub(crate) async fn deliver_birth(orch: &Orchestrator, payload: &Value) -> Resul
         .and_then(Value::as_str)
         .ok_or("a thread birth names its project")?;
     let db = orch.db.for_project(project_key).await;
-    let Some(thread) = cairn_core_base::threads::queries::get(&db, thread_id)
+    let Some(thread) = crate::threads::crud::get(&db, thread_id)
         .await
         .map_err(|error| error.to_string())?
     else {
@@ -942,10 +941,10 @@ impl RequestConsumer for CreateThreadConsumer {
 mod tests {
     use super::testing::{accept, accept_newest, decline, drain, newest_open};
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use crate::storage::{LocalDb, SearchIndex};
 
     const CHARTER: &str = "Track p95 turn latency and drive it down.\n\n- report decisions to the parent\n- never page the operator\n";
 
@@ -1089,7 +1088,7 @@ mod tests {
             .events_named("db-change")
             .iter()
             .all(|event| event["table"] != "threads"));
-        assert!(cairn_core_base::threads::address::resolve_thread_home(
+        assert!(crate::threads::resolve_thread_home(
             &orch.db.local,
             "project",
             &cairn_uri::ThreadHome::nested("devops", "latency"),

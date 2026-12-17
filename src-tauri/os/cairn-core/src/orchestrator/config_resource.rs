@@ -15,7 +15,7 @@ use cairn_common::identity::PrincipalRef;
 use crate::config::library_roots;
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::config::ConfigResult;
-use cairn_core_base::storage::{run_db_blocking, RowExt};
+use crate::storage::{run_db_blocking, RowExt};
 
 use super::config_store_write::{ProjectWrite, StoreStaging};
 use super::Orchestrator;
@@ -86,7 +86,7 @@ fn workspace_root(orch: &Orchestrator, workspace_id: Option<&str>) -> Result<Pat
 }
 
 async fn project_paths_from_db(
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<crate::storage::LocalDb>,
 ) -> Result<Vec<(String, String, PathBuf)>, String> {
     db.read(|conn| {
         Box::pin(async move {
@@ -1518,7 +1518,7 @@ fn title_case(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::project_paths_from_db;
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
     use std::sync::Arc;
     use tempfile::tempdir;
 
@@ -1564,11 +1564,11 @@ mod tests {
     /// agent file and leaving unrelated dirty state untouched.
     #[tokio::test]
     async fn workspace_agent_lifecycle_commits_only_touched_file() {
+        use crate::db::DbState;
         use crate::models::{CreateAgentConfig, UpdateAgentConfig};
         use crate::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::{LocalDb, SearchIndex};
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::{LocalDb, SearchIndex};
         use std::path::Path;
         use std::sync::Arc;
 
@@ -1663,11 +1663,11 @@ mod tests {
     /// Refusing a move into a versioned project preserves the workspace source.
     #[tokio::test]
     async fn workspace_to_project_move_refuses_without_changing_either_side() {
+        use crate::db::DbState;
         use crate::models::{CreateAgentConfig, UpdateAgentConfig};
         use crate::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::{LocalDb, SearchIndex};
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::{LocalDb, SearchIndex};
         use std::path::Path;
         use std::sync::Arc;
 
@@ -1821,11 +1821,11 @@ mod tests {
     mod context_lists {
         use super::super::{forget_warned, warn_invalid_once};
         use crate::config::library::{test_support, trust, LibraryKind, ProjectTrust};
+        use crate::db::DbState;
         use crate::models::CreateAgentConfig;
         use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::{LocalDb, SearchIndex};
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::{LocalDb, SearchIndex};
         use std::path::{Path, PathBuf};
         use std::sync::atomic::Ordering;
         use std::sync::Arc;

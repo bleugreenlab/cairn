@@ -95,58 +95,7 @@ fn validated(full_name: &str) -> Result<String, String> {
 /// already push to needs no fork, and an ownership check that cannot be
 /// answered refuses with its reason rather than guessing.
 pub async fn fork_repository(full_name: &str, login: &str) -> Result<ForkResult, String> {
-    // The fork itself is a `gh` call, but it exists only to be cloned; making
-    // one on GitHub that this machine then cannot clone helps nobody.
-    require_git().await?;
     fork_with(full_name, login, host_gh, READY_POLL).await
-}
-
-/// Refuse with an installable reason when this machine has no Git that runs.
-async fn require_git() -> Result<(), String> {
-    let missing = tokio::task::spawn_blocking(|| {
-        missing_git(
-            cairn_platform::env::find_binary("git").ok().as_deref(),
-            macos_developer_tools_installed,
-        )
-    })
-    .await
-    .map_err(|error| error.to_string())?;
-    missing.map_or(Ok(()), Err)
-}
-
-/// Why cloning cannot start, given where `git` resolved: `None` when it can.
-/// On macOS `/usr/bin/git` is always present, but until the developer tools
-/// are installed it is a shim that only offers to install them, so it counts
-/// as Git only when `developer_tools_installed` says so.
-fn missing_git(
-    resolved: Option<&str>,
-    developer_tools_installed: impl FnOnce() -> bool,
-) -> Option<String> {
-    let usable = match resolved {
-        None => false,
-        Some("/usr/bin/git") if cfg!(target_os = "macos") => developer_tools_installed(),
-        Some(_) => true,
-    };
-    (!usable).then(|| {
-        if cfg!(target_os = "macos") {
-            "Cloning needs Git, which isn't installed on this Mac. Run `xcode-select --install` or install it from https://git-scm.com/downloads, then try again.".to_string()
-        } else {
-            "Cloning needs Git, which isn't installed on this machine. Install it from https://git-scm.com/downloads, then try again.".to_string()
-        }
-    })
-}
-
-/// Whether the macOS developer tools that back `/usr/bin/git` are installed.
-/// `xcode-select -p` answers without the install prompt that running the shim
-/// would raise.
-fn macos_developer_tools_installed() -> bool {
-    std::process::Command::new("/usr/bin/xcode-select")
-        .arg("-p")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
 }
 
 /// `run` performs one `gh` invocation with explicit arguments within a deadline.
@@ -290,7 +239,6 @@ fn fork_from_response(bytes: &[u8]) -> Option<ForkResult> {
 /// clone never appears at `target`. On any failure, a timeout included, only
 /// that sibling is removed; nothing that existed before is ever deleted.
 pub async fn clone_repository(full_name: &str, target: &Path) -> Result<CloneOutcome, String> {
-    require_git().await?;
     clone_with(full_name, target, host_git, CLONE_DEADLINE).await
 }
 
@@ -720,27 +668,6 @@ mod tests {
         names
     }
 
-    #[test]
-    fn cloning_without_git_names_git_and_where_to_get_it() {
-        let probed = std::cell::Cell::new(false);
-        let reason = missing_git(None, || {
-            probed.set(true);
-            true
-        })
-        .unwrap();
-        assert!(reason.starts_with("Cloning needs Git"), "{reason}");
-        assert!(reason.contains("https://git-scm.com/downloads"), "{reason}");
-        assert!(!probed.get(), "nothing to probe when git does not resolve");
-
-        assert_eq!(missing_git(Some("/opt/homebrew/bin/git"), || false), None);
-        assert_eq!(missing_git(Some("/usr/bin/git"), || true), None);
-        // The macOS shim is Git only once the developer tools are installed.
-        assert_eq!(
-            missing_git(Some("/usr/bin/git"), || false).is_some(),
-            cfg!(target_os = "macos")
-        );
-    }
-
     #[tokio::test]
     async fn clone_lands_whole_or_not_at_all() {
         let temp = tempfile::tempdir().unwrap();
@@ -967,11 +894,11 @@ mod tests {
             std::future::ready(Ok::<_, GhError>(body.as_bytes().to_vec()))
         };
         let upstream = inspection::resolve_upstream_with(target.clone(), lookup).await;
-        let db = cairn_core_base::storage::LocalDb::open_migrated_for_test(root.join("cairn.db"))
+        let db = crate::storage::LocalDb::open_migrated_for_test(root.join("cairn.db"))
             .await
             .unwrap();
         struct Clock;
-        impl cairn_core_base::services::Clock for Clock {
+        impl crate::services::Clock for Clock {
             fn now(&self) -> i64 {
                 1
             }

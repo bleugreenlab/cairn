@@ -4,8 +4,8 @@
 
 use cairn_db::turso::params;
 
+use crate::storage::{LocalDb, RowExt};
 use crate::tenets::TenetView;
-use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The journal kinds that stay open until a `resolution` retires them.
 pub(crate) const OPEN_KINDS: &[&str] = &["watch", "question", "queue"];
@@ -80,7 +80,7 @@ pub struct ThreadRecord {
 /// Read the record of the thread that owns `job_id`.
 pub async fn load(db: &LocalDb, job_id: &str) -> Result<ThreadRecord, String> {
     let owner = record_owner(db, job_id).await?;
-    let store = cairn_core_base::threads::store::open(&owner.thread_id).await?;
+    let store = super::db_store::open(&owner.thread_id).await?;
     let (intent, journal_open, open_total, journal_recent) = read_store(&store).await?;
     let (headlines, headlines_live) = read_headlines(&store).await?;
     let headline_reader = super::headlines::reporting_cursor(db, &owner.thread_id).await?;
@@ -191,7 +191,7 @@ pub async fn read_headlines(store: &LocalDb) -> Result<(Vec<HeadlineRow>, usize)
     Ok((rows, live))
 }
 
-fn journal_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<JournalRow> {
+fn journal_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<JournalRow> {
     let refs: String = row.text(4)?;
     Ok(JournalRow {
         id: row.i64(0)?,
@@ -247,7 +247,7 @@ mod tests {
     #[tokio::test]
     async fn the_store_read_takes_open_rows_newest_first_and_leaves_resolved_ones_out() {
         let dir = tempfile::tempdir().unwrap();
-        let store = cairn_core_base::threads::store::open_path(dir.path().join("record.db"))
+        let store = super::super::db_store::open_path(dir.path().join("record.db"))
             .await
             .unwrap();
         store

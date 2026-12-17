@@ -1,3 +1,7 @@
+//! Public contract of the signing capability, without the test-utils signer.
+//!
+//! The signer here borrows AWS's published example credentials per call, the
+//! way a broker-backed signer would; storage never holds them.
 #[cfg(test)]
 mod tests {
     use cairn_storage::signing::{
@@ -58,6 +62,7 @@ mod tests {
             .await
     }
 
+    /// 2013-05-24T00:00:00Z, the AWS examples' signing time.
     fn may_24_2013() -> SystemTime {
         SystemTime::UNIX_EPOCH + Duration::from_secs(1_369_353_600)
     }
@@ -103,6 +108,7 @@ mod tests {
                 "{ttl:?}"
             );
         }
+        // Expiry arithmetic is checked rather than wrapping or panicking.
         if let Some(late) =
             SystemTime::UNIX_EPOCH.checked_add(Duration::from_secs(i64::MAX as u64 - 10))
         {
@@ -159,6 +165,7 @@ mod tests {
             .unwrap()
             .clone();
         assert!(PresignedUrl::new(url.clone(), now, Duration::from_secs(60)).is_ok());
+        // A broker cannot claim a different lifetime than the one it signed.
         assert!(PresignedUrl::new(url.clone(), now, Duration::from_secs(61)).is_err());
         assert_eq!(
             PresignedUrl::new(url.clone(), now, Duration::from_secs(901)).err(),

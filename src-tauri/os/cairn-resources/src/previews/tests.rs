@@ -1,5 +1,7 @@
 use super::*;
 
+/// A missing preview is not a dead end: the reader is told the exact write
+/// that starts one, at the address they read.
 #[test]
 fn a_missing_preview_names_the_write_that_starts_it() {
     let text = preview_error_text(
@@ -23,6 +25,8 @@ fn a_missing_preview_names_the_write_that_starts_it() {
     );
 }
 
+/// The seed line carries its age and, while the installed runner owes a
+/// refresh, why it has not run.
 #[test]
 fn the_seed_line_shows_its_age_and_a_postponed_refresh() {
     use cairn_core::previews::refresh::OwedBecause;
@@ -44,6 +48,7 @@ fn the_seed_line_shows_its_age_and_a_postponed_refresh() {
         line.contains("postponed: free space 58.9 GiB below the 60 GiB floor; checked every 5 min"),
         "{line}"
     );
+    // Nothing owed: only the age.
     let line = seed_line(Some(built), Some(&SeedRefreshStatus::default()), now).unwrap();
     assert!(!line.contains("refresh"), "{line}");
     assert_eq!(seed_line(None, None, now), None);

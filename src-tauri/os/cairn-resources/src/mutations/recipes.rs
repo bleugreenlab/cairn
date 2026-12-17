@@ -1,3 +1,11 @@
+//! Recipe resource mutations (create / patch / delete via `write`).
+//!
+//! File-backed via `config::recipes`. Payloads carry the recipe YAML body under
+//! `content`, validated through `RecipeFile::from_yaml` + `validate()` — the same
+//! path the file loader and GUI importer use — so malformed recipes are rejected
+//! rather than written. The id is taken from `payload.id` or slugified from the
+//! recipe name, matching the filename = id convention.
+
 use cairn_config::library::{self, LibraryKind, LibraryRoots, Origin};
 use std::path::PathBuf;
 
@@ -7,8 +15,8 @@ use cairn_core::config::recipes::{self as config_recipes, FileRecipe};
 use cairn_core::config::slugify;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::text_edits::text_replacement::TextReplacement;
 use cairn_core::models::RecipeFile;
-use cairn_core_base::text_edits::text_replacement::TextReplacement;
 
 fn recipe_file_exists(roots: &LibraryRoots, id: &str, layer: &Origin) -> bool {
     roots
@@ -20,6 +28,8 @@ fn recipe_file_exists(roots: &LibraryRoots, id: &str, layer: &Origin) -> bool {
         })
 }
 
+/// The recipe a write addresses: the project's own, in force or not, for an
+/// explicit project, else whatever the id resolves to.
 fn addressed_recipe(
     roots: &LibraryRoots,
     recipe_id: &str,
@@ -105,6 +115,8 @@ pub(super) async fn apply_recipe_create(
     ))
 }
 
+/// `ack` for a patch that left recipe `id` in `layer`, read back from disk so
+/// a targeted text edit is judged as it was saved.
 fn recipe_patch_ack(ack: String, roots: &LibraryRoots, layer: &Origin, id: &str) -> String {
     match config_recipes::find_recipe_in(roots, layer, id) {
         Ok(found) => super::library_write_ack(ack, roots, LibraryKind::Recipe, layer, &found.item),
@@ -112,6 +124,15 @@ fn recipe_patch_ack(ack: String, roots: &LibraryRoots, layer: &Origin, id: &str)
     }
 }
 
+/// Patch a recipe. Two forms are accepted:
+///
+/// - Full-content replace: `payload.content` carries the whole recipe YAML body,
+///   re-serialized through the loader (the original, backward-compatible path).
+/// - Targeted text replacement: `payload.old_string`/`new_string` (with optional
+///   `replace_all`) edit the YAML source in place, mirroring the artifact patch
+///   model. The result is re-validated through the SAME loader/validator the
+///   full-content path uses, so an edit that yields invalid YAML or an invalid
+///   recipe is rejected rather than saved.
 pub(super) async fn apply_recipe_patch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -120,6 +141,7 @@ pub(super) async fn apply_recipe_patch(
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
     let roots = super::scope_roots(orch, request, explicit_project).await?;
+    // Confirm the recipe exists in the addressed scope before overwriting.
     let existing = addressed_recipe(&roots, recipe_id, explicit_project)?;
     let target = super::write_layer(payload, &roots, explicit_project)?
         .unwrap_or_else(|| existing.origin.clone());
@@ -130,6 +152,8 @@ pub(super) async fn apply_recipe_patch(
             pack,
         ));
     }
+    // Same layer: the file it was read from. Another layer: a new definition
+    // there, in front of the one it was read from.
     let write_path = if target == existing.origin {
         existing.file_path.clone()
     } else {
@@ -194,8 +218,11 @@ pub(super) async fn apply_recipe_patch(
     ))
 }
 
+/// Apply a targeted text replacement to a recipe's YAML source and re-validate
+/// the whole document, so an edit that yields an invalid recipe is refused.
 fn recipe_text_replacement(source: &str, edit: TextReplacement<'_>) -> Result<String, String> {
     let updated = edit.apply(source)?;
+    // Re-validate through the same loader/validator the full-content path uses.
     parse_and_validate(&updated)?;
     Ok(updated)
 }
@@ -249,14 +276,18 @@ mod tests {
         let updated =
             recipe_text_replacement(VALID_SOURCE, edit("name: Build Flow", "name: Renamed Flow"))
                 .expect("valid edit should succeed");
+        // The targeted field changed.
         assert!(updated.contains("name: Renamed Flow"));
         assert!(!updated.contains("name: Build Flow"));
+        // And it still parses + validates as a real recipe.
         let recipe_file = parse_and_validate(&updated).expect("result is a valid recipe");
         assert_eq!(recipe_file.name, "Renamed Flow");
     }
 
     #[test]
     fn text_replacement_yielding_invalid_yaml_is_rejected() {
+        // Turn `name: Build Flow` into an unterminated flow sequence: still a
+        // text edit, but the resulting document no longer parses as YAML.
         let result =
             recipe_text_replacement(VALID_SOURCE, edit("name: Build Flow", "name: [unclosed"));
         assert!(
@@ -267,6 +298,8 @@ mod tests {
 
     #[test]
     fn text_replacement_yielding_invalid_recipe_is_rejected() {
+        // Valid YAML, but removing the only node leaves a recipe with no
+        // trigger node — the loader's validator must reject it.
         let result = recipe_text_replacement(
             VALID_SOURCE,
             edit(

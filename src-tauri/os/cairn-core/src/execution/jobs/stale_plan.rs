@@ -72,7 +72,7 @@ async fn checked_notice(
         .read(move |conn| {
             let (producer, output) = (producer.clone(), output.clone());
             Box::pin(async move {
-                use cairn_core_base::storage::RowExt;
+                use crate::storage::RowExt;
                 let mut rows = conn
                     .query(
                         "SELECT a.written_at_commit, j.base_commit FROM artifacts a
@@ -82,7 +82,7 @@ async fn checked_notice(
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    cairn_core_base::storage::DbError::internal("Plan artifact version not found")
+                    crate::storage::DbError::internal("Plan artifact version not found")
                 })?;
                 Ok((row.opt_text(0)?, row.opt_text(1)?))
             })
@@ -201,7 +201,7 @@ pub(super) async fn record_pending_notice(db: &LocalDb, turn_id: &str, base: &st
 /// it never fails the delivery that called it.
 pub(super) fn confirm_delivered(orch: &Orchestrator, turn_id: &str, run_id: &str) {
     let confirmed = super::run_db_borrowed(async {
-        let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
             .await
             .map_err(|error| error.to_string())?;
         confirm_delivered_on(&db, turn_id).await
@@ -216,7 +216,7 @@ pub(super) async fn confirm_delivered_on(db: &LocalDb, turn_id: &str) -> Result<
     db.write(move |conn| {
         let turn = turn.clone();
         Box::pin(async move {
-            use cairn_core_base::storage::RowExt;
+            use crate::storage::RowExt;
             let mut rows = conn
                 .query(
                     "SELECT job_id, plan_notice_base_commit FROM turns WHERE id = ?1",
@@ -252,7 +252,7 @@ async fn checked_base_and_base_branch(
     db.read(move |conn| {
         let job = job.clone();
         Box::pin(async move {
-            use cairn_core_base::storage::RowExt;
+            use crate::storage::RowExt;
             let mut rows = conn
                 .query(
                     "SELECT j.plan_checked_base_commit,
@@ -265,7 +265,7 @@ async fn checked_base_and_base_branch(
             let row = rows
                 .next()
                 .await?
-                .ok_or_else(|| cairn_core_base::storage::DbError::internal("Job not found"))?;
+                .ok_or_else(|| crate::storage::DbError::internal("Job not found"))?;
             Ok((row.opt_text(0)?, row.text(1)?))
         })
     })
@@ -322,7 +322,7 @@ pub(super) async fn resume_notice(
         Ok(read) => read,
         Err(error) => return Some(unchecked(&error)),
     };
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repository);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repository);
     let fork = match fork_point(&store, branch, &base_branch).await {
         Ok(fork) => fork,
         Err(error) => return Some(unchecked(&error)),

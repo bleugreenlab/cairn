@@ -1,3 +1,18 @@
+//! GitHub's own data for the GitHub pages agents read most.
+//!
+//! A pull request, issue, listing or release page scraped as HTML is mostly
+//! site chrome: Readability finds no article on it, so the whole page comes
+//! through, menus and all. GitHub publishes the same content through its
+//! public REST API without a credential, so [`read`] answers those addresses
+//! from the API and renders exactly what the page shows: the description,
+//! the conversation, the commits, the table.
+//!
+//! Reads are unauthenticated, always. A private repository answers 404, and
+//! the failure says how to reach it through the operator's own `gh`. When the
+//! API cannot answer (the shared 60-an-hour budget spent, a server error), the
+//! caller falls back to the page, so a reader failure never leaves an agent
+//! with less than the page path gives.
+
 mod address;
 mod api;
 mod render;
@@ -7,16 +22,21 @@ pub use address::{Address, Search};
 use api::{Api, ApiError, MAX_PAGES};
 use render::Timeline;
 
+/// GitHub's API origin; tests pass a local listener instead.
 pub const API_BASE: &str = "https://api.github.com";
 
-const RELEASES_PER_PAGE: usize = 30;
-
+/// Why [`read`] did not answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Failure {
+    /// The address is private or does not exist. Carries the guidance an
+    /// agent reads as the read's error; the page would not help.
     NotFound(String),
+    /// The API could not answer. Carries the line the caller puts above the
+    /// page it fetches instead.
     Unavailable(String),
 }
 
+/// The text an agent reads for `address`, from the API at `api_base`.
 pub async fn read(address: &Address, api_base: &str) -> Result<String, Failure> {
     let api = Api::new(api_base);
     let read = match address {
@@ -83,6 +103,9 @@ async fn read_issue(
     Ok(render::issue(&issue, &timeline))
 }
 
+/// The timeline, and for a pull request its inline review comments. Those
+/// are not timeline events: every one belongs to a review, so they are only
+/// fetched when the timeline has a review to put them under.
 async fn timeline(
     api: &Api<'_>,
     repo_path: &str,
@@ -117,12 +140,14 @@ async fn read_releases(
     repo: &str,
     page: u32,
 ) -> Result<String, ApiError> {
-    let path = format!("/repos/{owner}/{repo}/releases?per_page={RELEASES_PER_PAGE}&page={page}");
+    let path = format!("/repos/{owner}/{repo}/releases?per_page=30&page={page}");
     let releases: Vec<render::ReleaseSummary> = api.one(&path).await?;
-    let more = releases.len() == RELEASES_PER_PAGE;
+    // A full page is the only sign of an older one that costs no request.
+    let more = releases.len() == 30;
     Ok(render::releases(owner, repo, page, &releases, more))
 }
 
+/// The API page that continues a paged `path` past the cap.
 fn continuation(api: &Api<'_>, path: &str) -> String {
     format!("{}{path}&page={}", api.base(), MAX_PAGES + 1)
 }
@@ -130,6 +155,9 @@ fn continuation(api: &Api<'_>, path: &str) -> String {
 fn failure(address: &Address, error: ApiError) -> Failure {
     match error {
         ApiError::NotFound(status) => Failure::NotFound(not_found(address, status)),
+        // Only GitHub's own visibility answer means private or missing; any
+        // other 422 (the 1,000-result window, a qualifier the API refuses)
+        // is a search the page can still show.
         ApiError::Unprocessable(detail)
             if matches!(address, Address::Search(_)) && detail.contains("cannot be searched") =>
         {
@@ -162,6 +190,8 @@ fn fallback(cause: &str) -> String {
     format!("{cause}; this is the page as scraped.")
 }
 
+/// What a private or missing address reads as: the read cannot reach it, and
+/// the operator's own `gh` can, through a run request.
 fn not_found(address: &Address, status: u16) -> String {
     let (what, missing, command) = match address {
         Address::Pull {
@@ -217,6 +247,7 @@ fn not_found(address: &Address, status: u16) -> String {
             (
                 format!("the search `{}`", search.query),
                 "a repository or user it names does not exist".to_string(),
+                // `--` so a negated qualifier (`-label:x`) is not a flag.
                 format!("gh search {verb} -- {}", terms.join(" ")),
             )
         }
@@ -228,6 +259,12 @@ fn not_found(address: &Address, status: u16) -> String {
     )
 }
 
+/// `value` as one literal word in a POSIX shell: as written when every byte is
+/// plainly safe, otherwise single-quoted. The guidance's command is run in the
+/// operator's login shell once approved, and tags and queries come from the
+/// URL, so nothing in them may reach the shell as syntax. A word that starts
+/// with `-` is still a word to the shell; the commands put such values after
+/// `--` so `gh` does not read them as flags.
 fn shell_word(value: &str) -> String {
     let plain = !value.is_empty()
         && value

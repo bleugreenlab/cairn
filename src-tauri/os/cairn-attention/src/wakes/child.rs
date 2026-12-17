@@ -1,9 +1,53 @@
+//! Child attention: which node currently coordinates a child issue.
+//!
+//! A child issue's question, permission, review, resolved, and message facts are
+//! addressed to the node that **spawned** the child — the node that filed it owns
+//! what it filed — falling back to whichever node is currently driving the parent
+//! issue when there is no usable spawner.
+//!
+//! Both layers are resolved live, on every wake. `issues.parent_job_id` is a
+//! durable fact (which node created this child), never a cached route: it names
+//! the recipient only while it is still a valid target — live, sitting on the
+//! child's *current* parent issue, and not stranded on a superseded execution.
+//! That validation is what keeps CAIRN-3293's staleness out. Its two failure
+//! modes are exactly the two checks: a coordinator whose execution has been
+//! superseded stops receiving, and a job that filed a child under someone else's
+//! parent never receives at all.
+//!
+//! Dropping the spawner entirely (CAIRN-3293's fix) traded that staleness for a
+//! worse mis-delivery: `create_jobs_for_execution` mints every node of a graph in
+//! one pass with one shared `created_at`, so on any multi-agent recipe
+//! (plan>coordinator, build) a pure newest-first derivation resolved the tie
+//! to whichever recipe-root sorted first — the upstream planner, not the
+//! coordinator that actually spawned the children.
+//!
+//! A parent issue that is resolved (merged, closed, done), or that is open with
+//! no live node able to act on it, owns none of its children's attention: the
+//! rule is asked again one level up, of the parent's own parent edge, until an
+//! unresolved issue with a live owner or an active thread answers. A resolved
+//! issue's nodes can never run again, so naming one as a child's gate owner
+//! leaves the gate waiting on nobody. When an issue resolves, attention its
+//! nodes still owe for children reached this way moves to the new owner
+//! ([`hand_off_child_attention`]).
+//!
+//! The scope of the watch is fixed (the child issue, plus
+//! [`DEFAULT_CHILD_FACT_KINDS`]); only the recipient varies, so the recipient is
+//! the only thing resolved live. A node that wants to opt out writes an explicit
+//! row (`mute` or `unsubscribe`), and an explicit row always wins over the
+//! derived watch — see the parent edge in [`super::recipients`].
+
 use std::collections::{HashMap, HashSet};
 
 use cairn_db::turso::params;
 
 use crate::storage::{DbResult, LocalDb, RowExt};
 
+/// The node that currently owns `child_issue_uri`'s attention, or `None` when
+/// the issue has no parent edge (a root issue, or one orphaned by a patch) and
+/// no node is driving it.
+///
+/// See [`coordinating_job_for_child`] for the resolution rule; this is its
+/// URI-addressed entry point.
 pub async fn coordinating_job_for_child_issue(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     db: &LocalDb,
@@ -26,6 +70,30 @@ pub async fn coordinating_job_for_child_issue(
     .map_err(|error| format!("Failed to resolve the coordinating job for a child issue: {error}"))
 }
 
+/// The canonical child-attention recipient for `child_issue_id`.
+///
+/// Layer 1 — the **spawning node** recorded in `issues.parent_job_id`, when it is
+/// still a valid target ([`validated_spawning_job`]).
+///
+/// Layer 2 — no spawner recorded (a human-created child, a legacy row, an
+/// adopted issue), or the recorded one is no longer valid: the node currently
+/// driving the parent issue ([`coordinating_job_for_issue`]).
+///
+/// Both layers are asked only of an unresolved parent issue. A resolved one, or
+/// one with neither layer live, passes the question to its own parent edge, and
+/// so on up the ancestry.
+///
+/// A child linked to a thread instead resolves to that thread's canonical live
+/// session, establishing one transactionally when the thread has none. A CLOSED
+/// thread resolves to no coordinator at all: closure makes the thread dormant,
+/// not the child issue, so the child's fact is still generated and still reaches
+/// its explicit and issue-owned watchers — there is simply no derived recipient
+/// on the thread axis until the thread is reopened.
+///
+/// Every child-attention path resolves through here — wake routing, the `/wakes`
+/// projection, and `parent_wake::load_parent_job` — so the rule is stated once,
+/// in [`gate_owner_for_child_conn`]; this only establishes the thread session
+/// that owner names.
 pub async fn coordinating_job_for_child(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     conn: &cairn_db::storage::TrackedConnection,
@@ -33,6 +101,8 @@ pub async fn coordinating_job_for_child(
 ) -> DbResult<Option<String>> {
     match gate_owner_for_child_conn(host.clone(), conn, child_issue_id).await? {
         GateOwner::Job(job_id) => Ok(Some(job_id)),
+        // A child fact carries no model choice; a session established on this
+        // path launches with the thread definition's default.
         GateOwner::Thread(thread_id) => {
             host.ensure_thread_session(conn, &thread_id).await.map(Some)
         }
@@ -40,13 +110,33 @@ pub async fn coordinating_job_for_child(
     }
 }
 
+/// Who a child issue's gates (its question, approval and confirm gates) wait
+/// on: the party [`coordinating_job_for_child`] routes them to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GateOwner {
+    /// An active parent thread, whatever session it currently runs in.
     Thread(String),
+    /// The spawning node, or the node currently driving the nearest unresolved
+    /// ancestor issue that has one.
     Job(String),
+    /// No coordinating party: the ancestry ends without an unresolved issue
+    /// that something drives or an active thread (no parent edge, a closed
+    /// thread, a cycle). The operator answers.
     Operator,
 }
 
+/// The gate owner of `child_issue_id`, resolved without side effects: unlike
+/// [`coordinating_job_for_child`] it never establishes a thread session, so an
+/// evaluator or authorization check may ask it freely.
+///
+/// The gate owner is also who may confirm the child's gated artifact besides
+/// the operator (see `docs/authorization.md`), so it reads the parent edges as
+/// they stand, however they were made.
+///
+/// The walk climbs parent issues only. A thread ends it: thread parentage is
+/// not issue ancestry, so a closed thread answers `Operator` rather than
+/// passing the question on. An ancestry that loops back on itself answers
+/// `Operator` too.
 pub async fn gate_owner_for_child_conn(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     conn: &cairn_db::storage::TrackedConnection,
@@ -66,6 +156,7 @@ pub async fn gate_owner_for_child_conn(
         let Some(parent_issue_id) = parent_issue_id else {
             return thread_gate_owner(conn, parent_thread_id).await;
         };
+        // Resolved first, so a resolved issue's spawner never wins.
         if !issue_is_resolved(conn, &parent_issue_id).await? {
             if let Some(spawning_job_id) = spawning_job_id {
                 if let Some(job_id) =
@@ -88,6 +179,9 @@ async fn thread_gate_owner(
     parent_thread_id: Option<String>,
 ) -> DbResult<GateOwner> {
     match parent_thread_id {
+        // A closed thread is "no derived coordinator", which routing drops
+        // quietly, and not a routing failure, which it would log and treat as
+        // breakage.
         Some(thread_id)
             if cairn_db::lineage::thread_status_conn(conn, &thread_id)
                 .await?
@@ -99,6 +193,10 @@ async fn thread_gate_owner(
     }
 }
 
+/// The home a job's children hang from: the parent issue it runs on, or the
+/// thread it is the session of. Each carries the home's canonical URI: an
+/// issue's read lists every child it has ever had, and a thread's lists its
+/// resolved ones under `?children=resolved`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChildParent {
     Issue(String),
@@ -113,16 +211,23 @@ impl ChildParent {
     }
 }
 
+/// An unresolved child a job coordinates, with its issue status.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoordinatedChild {
     pub uri: String,
     pub status: String,
 }
 
+/// The child attention a job holds, as the `/wakes` read projection shows it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CoordinatedChildren {
+    /// `None` when the job sits on neither an issue nor a thread.
     pub parent: Option<ChildParent>,
+    /// Unresolved children whose facts reach this job, in issue-number order.
     pub open: Vec<CoordinatedChild>,
+    /// Children of the same parent that are resolved (merged, closed, done).
+    /// They are not listed: a resolved issue raises no question, permission,
+    /// review or message fact, so naming one as a live watch would be false.
     pub resolved: u64,
 }
 
@@ -132,6 +237,21 @@ impl CoordinatedChildren {
     }
 }
 
+/// The unresolved child issues `job_id` currently coordinates, plus a count of
+/// its parent's resolved children.
+///
+/// The exact inverse of the resolver's parent edge, for the `/wakes` read
+/// projection: since the derived watch has no row, this is the only way a node
+/// can see the child attention it is subscribed to. The candidates are the
+/// unresolved children of the job's own issue or thread, plus the unresolved
+/// issues beneath its resolved children, whose attention climbs past them
+/// ([`reach_through_resolved_sql`]). It asks the resolver's question of each
+/// candidate ([`gate_owner_for_child_conn`], compared as stable recipients),
+/// so a node sees precisely the live children whose facts would reach it, and
+/// asking never establishes a session. An open intermediate issue with no live
+/// owner is not descended into: the resolver does pass over it, but that state
+/// is transient and rare, and walking open issues would make every read pay for
+/// it.
 pub async fn coordinated_children_for_job(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     db: &LocalDb,
@@ -211,6 +331,7 @@ pub async fn coordinated_children_for_job(
     .map_err(|error| format!("Failed to list coordinated child issues: {error}"))
 }
 
+/// One issue [`reach_through_resolved`] reached.
 struct ReachedIssue {
     id: String,
     status: String,
@@ -219,7 +340,11 @@ struct ReachedIssue {
     number: i32,
 }
 
-// WHY: `UNION`, not `UNION ALL`, is what bounds a cyclic ancestry.
+/// The issues `seed` selects (`id, status` rows, bound to `?1`) and every issue
+/// beneath one of them through a chain of resolved issues: the population
+/// whose child attention may have climbed past the resolved ones. The walk
+/// descends only from resolved members, and `UNION` bounds a cyclic ancestry.
+/// Each step is a seek on `idx_issues_parent_id`.
 fn reach_through_resolved_sql(seed: &str) -> String {
     format!(
         "WITH RECURSIVE reach(id, status) AS (
@@ -258,6 +383,8 @@ async fn reach_through_resolved(
     Ok(reached)
 }
 
+/// Whether `issue_id` is resolved (merged, closed, done). A missing row reads
+/// as resolved: nothing on it can own anything, and the walk moves past it.
 async fn issue_is_resolved(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -278,14 +405,52 @@ async fn issue_is_resolved(
     }
 }
 
+/// Push keys whose obligation a child's coordinator holds until it is met: the
+/// ones a resolved coordinator would strand.
 const OWED_CHILD_PUSH_PREFIXES: [&str; 3] = ["review:", "question:", "permission:"];
 
+/// What [`hand_off_child_attention`] did, and what it leaves to the caller.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ChildAttentionHandoff {
+    /// The new owners a moved question or permission wakes.
     pub woken: Vec<String>,
+    /// Children (by issue id) whose review a resolved issue's node held. The
+    /// caller re-evaluates each child's review readiness, which emits the
+    /// child's current review to its audience as it stands now.
     pub reviews_owed: Vec<String>,
 }
 
+/// Move the child attention `resolved_issue_id`'s nodes still owe to whoever
+/// owns each child now.
+///
+/// Pushes are resolved to a recipient once, when they are raised, so a gate,
+/// question or permission that reached a node before its issue resolved stays
+/// addressed to that node, which can never run again. The resolver alone would
+/// let the new owner confirm the gate; this tells it to.
+///
+/// The children are the unresolved issues beneath the resolved one through
+/// resolved issues, and the pushes considered are those held by any job on one
+/// of those resolved issues: an intermediate that resolved earlier may have
+/// stranded attention that had nowhere better to go until now.
+///
+/// A review is not moved: a `review:` key carries successive generations, one
+/// per reviewed head, and a stored row cannot say whether it is still the
+/// current one. The child is returned in [`ChildAttentionHandoff::reviews_owed`]
+/// instead, so the review path computes the current head and emits it, with
+/// its own fingerprint dedupe, to the audience the resolver now names.
+///
+/// A `question:` or `permission:` key names a single ask, so it has no
+/// generations. A live one moves, delivered or not (an ask a node saw before
+/// it resolved but never answered is still owed), unless the owner already
+/// holds a row for the key, in which case it already holds the ask. It moves at
+/// the level a fresh emission would reach the owner at: the owner's mute
+/// lowers it, and an unsubscribe leaves the push where it is. An undelivered
+/// original is deleted once the owner holds the ask, and a receipt the
+/// original settled is recorded again for the new owner. Running this again
+/// moves nothing, because the owner then holds the key.
+///
+/// A child whose ancestry ends at the operator keeps its pushes where they
+/// are.
 pub async fn hand_off_child_attention(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     db: &LocalDb,
@@ -334,6 +499,7 @@ pub async fn hand_off_child_attention(
     Ok(handoff)
 }
 
+/// A push held on a resolved issue's job about a child that outlived it.
 #[derive(Clone, Debug)]
 struct OwedPush {
     child_issue_id: String,
@@ -436,11 +602,16 @@ async fn move_owed_pushes(
         let Some(owner) = owner.filter(|owner| *owner != push.recipient) else {
             continue;
         };
+        // The owner hears the fact the way the next emission of it would
+        // reach it: its own mute lowers the level, and an unsubscribe leaves
+        // the push where it is.
         let Some(candidate) =
             owner_audience_conn(host.clone(), conn, &owner, child_issue_uri, push).await?
         else {
             continue;
         };
+        // The key names one ask, so any row the owner holds for it, however
+        // it got there, means the owner already holds the ask.
         let moved = if destination_holds_key(conn, &owner, &push.key).await? {
             None
         } else {
@@ -500,6 +671,9 @@ async fn move_owed_pushes(
     Ok(woken)
 }
 
+/// The owner's place in the audience a fresh emission of `push`'s fact about
+/// `child_issue_uri` would reach, resolved by the same policy as normal
+/// delivery; `None` when that audience leaves the owner out.
 async fn owner_audience_conn(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     conn: &cairn_db::storage::TrackedConnection,
@@ -507,8 +681,8 @@ async fn owner_audience_conn(
     child_issue_uri: &str,
     push: &crate::push::Push,
 ) -> DbResult<Option<super::recipients::Candidate>> {
-    // WHY: the emission's defaults, not the stored level, which records what
-    // the old owner's subscriptions made of the fact.
+    // The emission's own defaults, never the stored row's level: that level
+    // is what the old owner's subscriptions made of the fact.
     let fact_kind = crate::push::push_prefix(&push.key);
     let mut audience = super::recipients::FactAudience::new(
         fact_kind,
@@ -526,6 +700,7 @@ async fn owner_audience_conn(
     )
 }
 
+/// Whether `owner` holds any row for `key`, delivered, retired or not.
 async fn destination_holds_key(
     conn: &cairn_db::storage::TrackedConnection,
     owner: &str,
@@ -563,6 +738,8 @@ async fn thread_uri(
     }
 }
 
+/// A child issue's parent edge: `(spawning job, parent issue, parent thread)`.
+/// `None` when the issue row itself is gone.
 async fn parent_edge(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -579,6 +756,24 @@ async fn parent_edge(
     }
 }
 
+/// `spawning_job_id` if it is still a valid recipient for a child now parented
+/// under `parent_issue_id`; otherwise `None`, so resolution falls through to the
+/// live derivation.
+///
+/// Four conditions, each answering a way a recorded spawner goes stale:
+/// - it still exists, is not `failed`/`cancelled`, and has a session to resume —
+///   a dead node cannot receive attention;
+/// - it sits on the child's *current* parent issue — a job that filed the child
+///   somewhere else, or under a parent since re-pointed, is not its owner;
+/// - its execution still owns the parent issue's attempt — a superseded
+///   coordinator is retired, and the parent's children move to whoever drives it
+///   now.
+///
+/// That last condition used to be an inline "does a higher-seq sibling exist"
+/// subquery, written once here for this one purpose. It is now
+/// supplied by [`crate::runtime::RecipientHost::job_is_fenced`], which must use
+/// the application's canonical fence so recipient lookup and turn admission
+/// agree about supersession (CAIRN-4665).
 async fn validated_spawning_job(
     host: std::sync::Arc<dyn crate::runtime::RecipientHost>,
     conn: &cairn_db::storage::TrackedConnection,
@@ -600,8 +795,6 @@ async fn validated_spawning_job(
     let Some(job_id) = crate::storage::next_text(&mut rows, 0).await? else {
         return Ok(None);
     };
-    // WHY: `job_is_fenced` must be the canonical fence turn admission uses, so
-    // recipient lookup and admission agree on supersession.
     if host.job_is_fenced(conn, &job_id).await? {
         return Ok(None);
     }
@@ -624,8 +817,21 @@ async fn job_parent_id(
     }
 }
 
-// WHY: one execution's nodes share created_at, so started_at orders them, and
-// SQLite sorts a NULL started_at (never started) last under DESC.
+/// The node currently driving `issue_id`: the newest live **recipe-root** job on
+/// it. Recipe-root (`jobs.parent_job_id IS NULL`) excludes a coordinator's own
+/// delegated sub-task jobs, which share its `issue_id` and would otherwise win on
+/// recency.
+///
+/// "Newest" is start order first, creation order second. Every node of one
+/// execution is minted in a single pass with one shared `created_at`
+/// (`execution::advancement::job_creation`), so `created_at` alone cannot tell an
+/// upstream planner from the downstream coordinator it feeds. `started_at` can:
+/// it is stamped on Pending→Running, a downstream node starts strictly after its
+/// upstream completes, and a NULL (never started) sorts last in SQLite's DESC —
+/// so a pending coordinator never outranks the running planner, and a started one
+/// always outranks the finished planner. `created_at DESC` then preserves
+/// succession across executions, and `rowid DESC` makes a same-second tie
+/// deterministic rather than insertion-ordered.
 async fn coordinating_job_for_issue(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,

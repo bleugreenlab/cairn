@@ -11,7 +11,7 @@ use crate::models::{
     RecipeTrigger, TriggerContext, TriggerType, TurnEndReason,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 const THREAD: &str = "t-roadmap";
@@ -168,7 +168,6 @@ fn host_snapshot(tasks: &[Task]) -> String {
     serde_json::to_string(&ExecutionSnapshot {
         contribution: None,
         cut: None,
-        adopted_branch: None,
         continuity: Default::default(),
         branch_target: Default::default(),
         recipe: RecipeSnapshot {

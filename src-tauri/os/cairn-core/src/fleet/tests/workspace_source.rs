@@ -11,6 +11,7 @@
 //! prepared config rather than by a second real execution.
 
 use super::*;
+use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
 use crate::config::project_source_context::ProjectSourceContext;
 use crate::execution::checks::{
     checks_contract_at_commit, load_checks_contract_at_commit,
@@ -20,7 +21,6 @@ use crate::project_services::supervisor::{OwnerSources, SourceProvider};
 use crate::project_services::ServiceOwner;
 use cairn_common::identity::PrincipalRef;
 use cairn_config::library::{ListedStatus, Origin};
-use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
 
 fn git(dir: &Path, args: &[&str]) -> String {
     let output = std::process::Command::new("git")
@@ -398,11 +398,11 @@ async fn a_workspace_project_runs_store_policy_and_leaves_its_planted_tree_inert
     // Warm, dispatch re-reads no blob: each source-context load it makes
     // resolves HEAD with one git process, whatever the store holds.
     let census = head.repo_path().to_path_buf();
-    let before = cairn_core_base::project_config_store::spawn_census::count(&census);
+    let before = crate::config::project_config_store::spawn_census::count(&census);
     pool.prepare_execution(&orch, &mut colocated_request("ws", &checkout, &commit))
         .await
         .unwrap_or_else(|outcome| panic!("dispatch refused the store config: {outcome:?}"));
-    let spawned = cairn_core_base::project_config_store::spawn_census::count(&census) - before;
+    let spawned = crate::config::project_config_store::spawn_census::count(&census) - before;
     assert!(
         spawned <= 2,
         "warm dispatch preparation spawned {spawned} store git processes"

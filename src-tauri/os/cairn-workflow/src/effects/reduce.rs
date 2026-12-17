@@ -1,11 +1,25 @@
+//! Effect result reducer.
+//!
+//! Processes `EffectResult` values returned by the host `WorkflowHost`
+//! and produces follow-on `WorkflowEffect`s that feed back into the
+//! effect loop.
+
 use super::types::{EffectResult, WorkflowEffect};
 
+/// Process an effect result from the host, produce follow-on effects.
+///
+/// This is the feedback path: host executor completes an effect and returns
+/// an `EffectResult`, which this function maps to zero or more new effects
+/// that re-enter the effect loop.
 pub fn reduce_effect_result(result: EffectResult) -> Vec<WorkflowEffect> {
     match result {
         EffectResult::CheckpointComplete { job_id, passed, .. } => {
             if passed {
+                // Pass: confirm the artifact -> projection derives Complete.
                 vec![WorkflowEffect::ApplyCheckpointApproval { job_id }]
             } else {
+                // Fail: block the checkpoint job (resumable halt). No DAG-level
+                // rejection/branching — the run can be re-tried after a fix.
                 vec![WorkflowEffect::BlockCheckpointJob { job_id }]
             }
         }

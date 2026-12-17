@@ -18,8 +18,9 @@ use std::collections::HashMap;
 use cairn_db::turso::params;
 use serde_json::Value;
 
-use cairn_core_base::db::DbState;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::db::DbState;
+use crate::storage::{LocalDb, RowExt};
+use crate::threads::db_store;
 
 /// The output name the retired arc artifact was stored under.
 pub(crate) const RETIRED_ARC_NAME: &str = "arc";
@@ -97,7 +98,7 @@ pub async fn import_database(db: &LocalDb, report: &mut IntentImportReport) {
         }
     }
     for thread_id in order {
-        if !cairn_core_base::threads::store::is_valid_thread_id(&thread_id) {
+        if !db_store::is_valid_thread_id(&thread_id) {
             tracing::warn!(thread = %thread_id, "intent import skipped a thread with an invalid id");
             continue;
         }
@@ -149,7 +150,7 @@ async fn import_thread(thread_id: &str, arc: ThreadArc) -> Result<(bool, usize),
     if intent.is_none() && questions.is_empty() {
         return Ok((false, 0));
     }
-    let store = cairn_core_base::threads::store::open(thread_id).await?;
+    let store = db_store::open(thread_id).await?;
     store
         .write(move |conn| {
             let intent = intent.clone();
@@ -196,7 +197,7 @@ async fn import_thread(thread_id: &str, arc: ThreadArc) -> Result<(bool, usize),
             })
         })
         .await
-        .map_err(cairn_core_base::threads::store::sanitize_error)
+        .map_err(db_store::sanitize_error)
 }
 
 /// The intent an arc carried: its `current_intent` and `working`, or, for an
@@ -278,7 +279,7 @@ mod tests {
     }
 
     async fn fixture(name: &str) -> (LocalDb, String) {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         let thread_id = format!("thread-{name}").replace('.', "-");
         db.execute_script(format!(
             "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -293,7 +294,7 @@ mod tests {
         .await
         .unwrap();
         let dir = tempfile::tempdir().unwrap().keep();
-        cairn_core_base::threads::store::use_test_path(&thread_id, dir.join("thread.db"));
+        db_store::use_test_path(&thread_id, dir.join("thread.db"));
         (db, thread_id)
     }
 
@@ -330,9 +331,7 @@ mod tests {
         import_database(&db, &mut report).await;
         assert!(report.errors.is_empty(), "{:?}", report.errors);
         assert_eq!((report.intents, report.questions), (1, 1));
-        let store = cairn_core_base::threads::store::open(&thread_id)
-            .await
-            .unwrap();
+        let store = db_store::open(&thread_id).await.unwrap();
         let intent = store
             .query_one(
                 "SELECT current_intent, working, updated_at FROM intent WHERE id = 1",

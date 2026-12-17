@@ -1,16 +1,31 @@
+//! Range packfile construction for session archival.
+//!
+//! At issue teardown, [`build_execution_pack`] captures the git objects that
+//! exist only on the execution's branch — those reachable from the branch tip
+//! but not from its fork point or the integration target — into a single
+//! packfile plus index. These are exactly the objects at risk of garbage
+//! collection once the branch is deleted; everything else stays resolvable
+//! from the project repository's object database.
+
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
+/// A built execution range pack: packfile bytes and pack index bytes.
 pub type ExecutionPack = (Vec<u8>, Vec<u8>);
 
+/// Build a self-contained pack containing every object reachable from `tip`.
+/// This is the canonical first checkpoint for a repository with no prior cloud
+/// coverage; later sealed roots may publish smaller ranges from a covered parent.
 pub fn build_reachable_pack(git_dir: &Path, tip: &str) -> Result<ExecutionPack, String> {
     let rev_list = run_git(git_dir, &["rev-list", "--objects", tip])?;
     build_pack_from_rev_list(git_dir, &rev_list)?
         .ok_or_else(|| format!("reachable pack for {tip} unexpectedly contained no objects"))
 }
 
-// WHY: Git can finalize a named pack with a hard link, which cannot cross filesystems.
+/// Create pack output next to the repository's object database. Git may finalize
+/// a named pack with a hard link, so process-global temporary storage can fail
+/// with `EXDEV` when it is mounted on another filesystem.
 pub(crate) fn pack_scratch_dir(repository: &Path) -> Result<tempfile::TempDir, String> {
     let common_dir = run_git(repository, &["rev-parse", "--git-common-dir"])?;
     let common_dir = Path::new(common_dir.trim());
@@ -25,6 +40,9 @@ pub(crate) fn pack_scratch_dir(repository: &Path) -> Result<tempfile::TempDir, S
         .map_err(|e| format!("creating same-filesystem pack scratch dir: {e}"))
 }
 
+/// Build all objects reachable from `tip` but not from the already-covered `base`.
+/// Unlike archival ranges, this deliberately does not exclude the default branch:
+/// the base pack plus this range must reconstruct the complete tip in isolation.
 pub fn build_reachable_range_pack(
     git_dir: &Path,
     tip: &str,
@@ -35,6 +53,22 @@ pub fn build_reachable_range_pack(
         .ok_or_else(|| format!("reachable range {base}..{tip} unexpectedly contained no objects"))
 }
 
+/// Build the execution range pack: every object reachable from any of `tips`
+/// but from none of `exclude`.
+///
+/// `git_dir` is the git repository the range is computed and packed in — the
+/// project repository, where the execution's branches' objects live. An
+/// execution can span several branches (one per node), so the pack is the union
+/// of their ranges; `exclude` names the already-durable commits (each branch's
+/// fork point and its integration target's head), so an integration branch
+/// merged into a branch mid-flight never over-packs durable objects.
+///
+/// Returns `Ok(Some((pack, idx)))` with the packfile bytes and its index bytes.
+/// Returns `Ok(None)` when the range is empty — everything reachable from the
+/// tips is already durable (a fast-forward or true merge, or a branch with no
+/// commits of its own) — so reconstruction resolves entirely from the project
+/// repo's object database. Shelling out to git here is intentional: this runs at
+/// teardown where the objects still exist.
 pub fn build_execution_pack(
     git_dir: &Path,
     tips: &[&str],
@@ -56,6 +90,8 @@ fn build_pack_from_rev_list(
     git_dir: &Path,
     rev_list: &str,
 ) -> Result<Option<ExecutionPack>, String> {
+    // `rev-list --objects` emits "<oid> [path]" per line; pack-objects only wants
+    // the object names.
     let mut oids = String::new();
     for line in rev_list.lines() {
         if let Some(oid) = line.split_whitespace().next() {
@@ -82,6 +118,8 @@ fn build_pack_from_rev_list(
     Ok(Some((pack, idx)))
 }
 
+/// Pipe `oids` into `git pack-objects <base>`, which writes `<base>-<hash>.pack`
+/// and `<base>-<hash>.idx` and prints `<hash>` to stdout.
 fn pack_objects(git_dir: &Path, base: &Path, oids: &str) -> Result<String, String> {
     let mut child = Command::new("git")
         .current_dir(git_dir)
@@ -94,7 +132,9 @@ fn pack_objects(git_dir: &Path, base: &Path, oids: &str) -> Result<String, Strin
         .spawn()
         .map_err(|e| format!("spawning git pack-objects: {e}"))?;
 
-    // WHY: Git needs stdin EOF before it finishes. Synchronous input is safe from stdout backpressure because named-pack output is only the hash.
+    // Drop the stdin handle after writing so git sees EOF. Only the short pack
+    // hash flows back over stdout (the pack itself is written to files), so there
+    // is no risk of a stdout-fills-before-we-finish-writing deadlock.
     child
         .stdin
         .take()
@@ -129,6 +169,8 @@ fn run_git(git_dir: &Path, args: &[&str]) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// The set of object ids (40-hex) contained in a pack index. Exposed for archival
+/// tests that assert exactly which range objects a pack captured.
 #[cfg(any(test, feature = "test-utils"))]
 pub fn pack_index_oids(idx: &[u8]) -> std::collections::BTreeSet<String> {
     let index = gix_pack::index::File::from_data(
@@ -249,6 +291,8 @@ mod tests {
             .unwrap()
             .unwrap();
         let oids = pack_index_oids(&idx);
+        // The anchor is on main; the intermediate integration commit and the child
+        // commit on top are both captured by `tip --not anchor main`.
         assert!(oids.contains(&integration));
         assert!(oids.contains(&tip));
     }
@@ -260,6 +304,7 @@ mod tests {
         init_repo(repo);
         write_file(repo, "a.txt", b"A");
         let anchor = commit_all(repo, "base");
+        // tip == anchor == main: nothing is at risk.
         assert!(
             build_execution_pack(repo, &[anchor.as_str()], &[anchor.as_str(), "main"])
                 .unwrap()
@@ -278,6 +323,8 @@ mod tests {
         git(repo, &["checkout", "-q", "-b", "work"]);
         write_file(repo, "a.txt", b"A2");
         let tip = commit_all(repo, "work");
+        // Fast-forward the default branch to the work tip: everything reachable
+        // from tip is now durable on main, so the range is empty.
         git(repo, &["branch", "-f", "main", &tip]);
         assert!(
             build_execution_pack(repo, &[tip.as_str()], &[anchor.as_str(), "main"])

@@ -14,32 +14,32 @@ async fn insert_test_event(db: &LocalDb, id: &str, seq: i64, event_type: &str, d
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(jj)]
 async fn issue_teardown_archives_against_the_live_branch() {
-    use cairn_core_base::storage::event_fixture::{
+    use cairn_core::internal::storage::event_fixture::{
         assistant_read, assistant_write, render_targets, tool_result, write_result,
     };
-    let Some(bin) = cairn_core_base::jj::tests::jj_bin() else {
+    let Some(bin) = cairn_core::internal::jj::tests::jj_bin() else {
         eprintln!("skipping issue_teardown_archives_against_the_live_branch: jj not resolvable");
         return;
     };
     let home = tempfile::tempdir().unwrap();
     let project = tempfile::tempdir().unwrap();
     let workspaces = tempfile::tempdir().unwrap();
-    cairn_core_base::jj::tests::init_project(project.path());
-    let jj = cairn_core_base::jj::environment(&bin, home.path());
-    let store = cairn_core_base::jj::project_store_dir(home.path(), project.path());
-    cairn_core_base::jj::ensure_project_store(&jj, &store, project.path()).unwrap();
+    cairn_core::internal::jj::tests::init_project(project.path());
+    let jj = cairn_core::internal::jj::environment(&bin, home.path());
+    let store = cairn_core::internal::jj::project_store_dir(home.path(), project.path());
+    cairn_core::internal::jj::ensure_project_store(&jj, &store, project.path()).unwrap();
     let branch = "agent/archive-teardown";
     let node = workspaces.path().join("node");
-    cairn_core_base::jj::add_workspace(&jj, &store, &node, branch, "main", None).unwrap();
+    cairn_core::internal::jj::add_workspace(&jj, &store, &node, branch, "main", None).unwrap();
     std::fs::write(node.join("branch.rs"), "branch work\n").unwrap();
     // The files `assistant_write` targets: archival only rewrites a write
     // whose changes the sealed commit's diff can regenerate.
     std::fs::write(node.join("a.txt"), "HEAVYPAYLOADALPHA\n").unwrap();
     std::fs::write(node.join("c.txt"), "HEAVYPAYLOADNEWFILE\n").unwrap();
-    cairn_core_base::jj::seal(&jj, &node, "branch work", None).unwrap();
-    let sealed = cairn_core_base::jj::head_commit(&jj, &node).unwrap();
+    cairn_core::internal::jj::seal(&jj, &node, "branch work", None).unwrap();
+    let sealed = cairn_core::internal::jj::head_commit(&jj, &node).unwrap();
 
-    let db = cairn_core_base::storage::migrated_test_db("teardown-archival.db").await;
+    let db = cairn_core::internal::storage::migrated_test_db("teardown-archival.db").await;
     db.execute_script(format!(
         "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('ws','w',1,1);
          INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
@@ -74,20 +74,21 @@ async fn issue_teardown_archives_against_the_live_branch() {
     insert_test_event(&db, "e-r1", 4, "tool_result", &tool_result("r1", &stored)).await;
 
     let search = std::sync::Arc::new(
-        cairn_core_base::storage::SearchIndex::open_or_create(home.path().join("search")).unwrap(),
+        cairn_core::internal::storage::SearchIndex::open_or_create(home.path().join("search"))
+            .unwrap(),
     );
-    let db_state = std::sync::Arc::new(cairn_core_base::db::DbState::new(
+    let db_state = std::sync::Arc::new(cairn_core::internal::db::DbState::new(
         std::sync::Arc::new(db),
         search,
     ));
     // Archival runs before the discarded branch is deleted; the mock git
     // client reports the branch already gone so deletion is a no-op.
-    let mut git = cairn_core_base::services::testing::MockGitClient::new();
+    let mut git = cairn_core::internal::services::testing::MockGitClient::new();
     git.expect_branch_exists().returning(|_, _| Ok(false));
     let orch = cairn_core::internal::orchestrator::OrchestratorBuilder::new(
         db_state,
         std::sync::Arc::new(
-            cairn_core_base::services::testing::TestServicesBuilder::new()
+            cairn_core::internal::services::testing::TestServicesBuilder::new()
                 .with_git(git)
                 .build(),
         ),

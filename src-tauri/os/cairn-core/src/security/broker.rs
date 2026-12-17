@@ -831,8 +831,8 @@ pub mod github {
     use serde::{Deserialize, Serialize};
 
     use crate::security::lease::{leases, CredentialLease, LeaseAudience, LeaseTerms};
-    use cairn_core_base::services::{HttpClient, HttpMethod, HttpResponse, RedirectTarget};
-    use cairn_core_base::storage::LocalDb;
+    use crate::services::{HttpClient, HttpMethod, HttpResponse, RedirectTarget};
+    use crate::storage::LocalDb;
 
     use super::CredentialSource;
 
@@ -934,7 +934,7 @@ pub mod github {
     /// # Why redirects are handled here
     ///
     /// A redirect is the same hole from the other side. The transport does not
-    /// follow them (see [`cairn_core_base::services::RealHttpClient`]) precisely because
+    /// follow them (see [`crate::services::RealHttpClient`]) precisely because
     /// following one is the decision to resend a credential to a URL that
     /// nothing checked — an audience validated against the URL a caller named
     /// means nothing if the transport then repeats the request somewhere else.
@@ -1395,7 +1395,6 @@ pub mod slot {
         AuthorityRequest, AuthorityScope, SlotConsumer, SlotUse, SlotUseRecord,
     };
     use cairn_common::secret_slot::{HttpOrigin, SlotScope};
-    use cairn_core_base::object_storage::{s3_origin, S3Target};
     use cairn_db::storage::secret_slots;
     use cairn_secret_store::{
         Family, Locator, Provenance, SecretBackend, SecretRef, SlotKind, SlotMeta, SlotValue,
@@ -1405,7 +1404,7 @@ pub mod slot {
 
     use super::{store, BrokeredSecret, CredentialSource, Declared};
     use crate::config::mcp_servers::{McpServerConfig, NotReady};
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
 
     static AUTHORITY: OnceLock<Arc<LocalDb>> = OnceLock::new();
 
@@ -1885,11 +1884,6 @@ pub mod slot {
             .ok_or_else(|| "the slot's grant binds no consumer".to_string())
     }
 
-    /// Why the sealed store cannot answer now, or `None` when it can.
-    pub(crate) fn store_unavailable() -> Option<String> {
-        crate::security::secret_store::unavailable()
-    }
-
     /// The slot `name` in `scope` as its last supply bound it, when that
     /// binding is admitted now. `Err` only when the store cannot answer.
     pub(crate) async fn filled(
@@ -2023,6 +2017,16 @@ pub mod slot {
         }
     }
 
+    /// Where a storage backend sends its S3 requests: the endpoint, bucket
+    /// and region its configuration names, and whether the bucket rides in
+    /// the path or the host.
+    pub struct S3Target {
+        pub endpoint: url::Url,
+        pub bucket: String,
+        pub region: String,
+        pub path_style: bool,
+    }
+
     const S3_ACCESS_KEY: &str = "accessKeyId";
     const S3_SECRET_KEY: &str = "secretAccessKey";
     const S3_SESSION_TOKEN: &str = "sessionToken";
@@ -2095,11 +2099,28 @@ pub mod slot {
         db.query_opt(
             "SELECT id FROM projects WHERE id=?1 OR lower(key)=?1 LIMIT 1".to_string(),
             (project.to_string(),),
-            |row| cairn_core_base::storage::RowExt::text(row, 0),
+            |row| crate::storage::RowExt::text(row, 0),
         )
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| format!("storage credentials name project {project}, which is not known"))
+    }
+
+    /// The one origin a storage backend's requests go to: the endpoint's for
+    /// path-style buckets, the bucket's own host under it for virtual-hosted
+    /// ones. Each is a different audience; neither covers the other.
+    pub fn s3_origin(target: &S3Target) -> Result<HttpOrigin, String> {
+        let mut url = target.endpoint.clone();
+        if !target.path_style {
+            let host = url
+                .host_str()
+                .ok_or("the storage endpoint names no host")?
+                .to_string();
+            url.set_host(Some(&format!("{}.{host}", target.bucket)))
+                .map_err(|_| "the storage bucket does not make a host name".to_string())?;
+        }
+        HttpOrigin::of_url(url.as_str())
+            .map_err(|_| "the storage endpoint is not an http(s) origin".to_string())
     }
 
     /// [`s3_binding`]'s binding. Holds no credential: only where the slot is,
@@ -2389,7 +2410,7 @@ pub mod slot {
         db.query_opt(
             "SELECT id FROM projects WHERE repo_path=?1 LIMIT 1".to_string(),
             (path,),
-            |row| cairn_core_base::storage::RowExt::text(row, 0),
+            |row| crate::storage::RowExt::text(row, 0),
         )
         .await
         .map_err(|e| e.to_string())?
@@ -2531,7 +2552,7 @@ pub mod slot {
         {
             return Ok(Vec::new());
         }
-        cairn_core_base::storage::run_db_blocking(move || async move {
+        crate::storage::run_db_blocking(move || async move {
             Ok(mcp_readiness_async(backend, db.as_ref(), credential_key, authored).await)
         })
         .unwrap_or_else(|error| Err(NotReady::CredentialUnavailable { error }))
@@ -3592,8 +3613,8 @@ mod tests {
     mod github_operations {
         use super::*;
         use crate::security::lease::LeaseAudience;
-        use cairn_core_base::services::testing::MockHttpClient;
-        use cairn_core_base::services::HttpResponse;
+        use crate::services::testing::MockHttpClient;
+        use crate::services::HttpResponse;
 
         const TEST_KEY: &str = include_str!("../../tests/fixtures/test_rsa_key.pem");
 
@@ -3868,7 +3889,7 @@ mod tests {
         /// cleartext. Refused for the same reason and in the same place.
         #[tokio::test]
         async fn an_authority_refuses_to_authenticate_over_plain_http() {
-            use cairn_core_base::services::testing::MockHttpClient;
+            use crate::services::testing::MockHttpClient;
 
             let app = github::app_authority_from_key(424_243, TEST_KEY).unwrap();
             let http = MockHttpClient::new();

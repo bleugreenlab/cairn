@@ -6,7 +6,7 @@ use std::sync::{Arc, Weak};
 use super::{Fleet, FleetConfig};
 use crate::notifications::{ExpectedRelease, Hold, HoldSource};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::services::EventEmitter;
+use crate::services::EventEmitter;
 
 fn announce(emitter: &dyn EventEmitter) {
     let _ = emitter.emit(
@@ -147,14 +147,14 @@ pub(crate) fn register(orch: &Orchestrator) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::services::testing::CapturingEmitter;
+    use crate::services::testing::CapturingEmitter;
 
     #[tokio::test]
     async fn shared_start_retries_without_an_artifact_plane_or_remote_manager() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::LocalDb;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::LocalDb;
+        use crate::storage::SearchIndex;
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(
             LocalDb::open_migrated_for_test(temp.path().join("startup.db"))

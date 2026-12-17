@@ -1,9 +1,17 @@
+//! Tree-sitter-rust CST parser for Arm-0 symbolic analysis.
+//!
+//! Uses `cairn-symbols`'s bundled `ast-grep` Rust grammar (`SupportLang::Rust`)
+//! to extract structs, enums, functions, other items, lexical-scoped `use`
+//! declarations (including aliases and globs), visibility, `#[cfg(test)]`
+//! inheritance, leaf enclosing spans, and non-`use` identifier frequencies.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use ast_grep_language::SupportLang;
 
 use crate::symbols::engine::{parse, SymbolNode};
 
+/// Rust item visibility extracted from a `visibility_modifier` CST node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Visibility {
     Public,
@@ -22,6 +30,8 @@ impl Visibility {
         !matches!(self, Self::Private)
     }
 
+    /// Numeric rank for picking the widest visibility when an item is both
+    /// declared and re-exported in the same module.
     fn rank(&self) -> u8 {
         match self {
             Self::Private => 0,
@@ -108,17 +118,24 @@ pub struct OtherItemInfo {
 
 #[derive(Debug, Clone)]
 pub struct UseInfo {
+    /// Full normalized path (e.g. `crate::foo::Bar`, `super::EventKind`, `crate::foo::*`).
     pub full_path: String,
+    /// Local binding name introduced in scope (`Bar`, `Alias`, or `*`).
     pub local_name: String,
+    /// Unaliased trailing segment (`Bar`, or `*` for glob).
     pub original_leaf: String,
+    /// Explicit alias when written `use path::Orig as Alias;`.
     pub alias: Option<String>,
     pub is_glob: bool,
     pub vis: Visibility,
     pub in_cfg_test: bool,
     pub allows: BTreeSet<String>,
     pub line: usize,
+    /// Byte span of the lexical scope (`declaration_list`, `block`, or whole file)
+    /// in which this `use` declaration is active.
     pub scope_start_byte: usize,
     pub scope_end_byte: usize,
+    /// True when declared inside an inline `mod foo { ... }` block.
     pub in_inline_mod: bool,
 }
 
@@ -139,14 +156,21 @@ pub struct ParsedRustFile {
     pub others: Vec<OtherItemInfo>,
     pub uses: Vec<UseInfo>,
     pub leaf_spans: Vec<LeafSpan>,
+    /// Top-level items and non-private `use` re-exports -> widest declared visibility.
     pub declared_items: BTreeMap<String, Visibility>,
+    /// Top-level `mod <name>` declarations (inline or bodyless).
     pub local_mods: BTreeSet<String>,
+    /// True when the module contains a top-level `pub`/`pub(crate)` glob re-export.
     pub has_pub_glob_reexport: bool,
+    /// `(start_line, end_line)` for top-level `#[cfg(test)] mod ... { ... }` blocks.
     pub cfg_test_mod_lines: Vec<(usize, usize)>,
+    /// `(start_line, kind)` for top-level non-`#[cfg(test)]` items.
     pub non_test_item_lines: Vec<(usize, String)>,
+    /// Identifier counts outside `use_declaration` trees and comments/string literals.
     pub ident_counts_non_use: BTreeMap<String, usize>,
 }
 
+/// Whether `path` belongs solely to tests, benches, or examples by path convention.
 pub fn is_test_only_path(path: &str) -> bool {
     let parts: Vec<&str> = path.split('/').collect();
     for seg in &parts[..parts.len().saturating_sub(1)] {
@@ -159,6 +183,7 @@ pub fn is_test_only_path(path: &str) -> bool {
     stem == "tests" || stem.ends_with("_tests") || stem.ends_with("_test")
 }
 
+/// Parse a Rust source string into a [`ParsedRustFile`].
 pub fn parse_rust_file(src: &str) -> ParsedRustFile {
     let ast = parse(src, SupportLang::Rust);
     let root = ast.root();
@@ -204,6 +229,7 @@ fn walk_item_list(container: &SymbolNode<'_>, src: &str, ctx: WalkCtx, out: &mut
         let ch = &children[i];
         let kind = ch.kind();
 
+        // Collect preceding contiguous attribute_item and /// doc comments for item nodes.
         if is_item_kind(kind.as_ref()) {
             let (attr_start_byte, attr_start_line, flags) =
                 leading_attributes_and_docs(&children, i, src);
@@ -338,6 +364,7 @@ fn walk_item_list(container: &SymbolNode<'_>, src: &str, ctx: WalkCtx, out: &mut
                             start_byte: range.start,
                             end_byte: range.end,
                         });
+                        // Walk function body blocks for function-scoped `use` statements (and nested items).
                         if let Some(body) = ch.field("body") {
                             walk_block_for_scoped_uses(
                                 &body,
@@ -510,6 +537,9 @@ fn walk_item_list(container: &SymbolNode<'_>, src: &str, ctx: WalkCtx, out: &mut
     }
 }
 
+/// Recursively scan a function/block body for block-scoped `use_declaration` nodes,
+/// recording their lexical block byte range so alias resolution (e.g. `use Enum as K;`
+/// inside a function or match arm block) applies accurately.
 fn walk_block_for_scoped_uses(
     block: &SymbolNode<'_>,
     in_cfg_test: bool,
@@ -621,6 +651,8 @@ fn push_leaf_span(
     });
 }
 
+/// Walk backwards from `item_idx` through contiguous `attribute_item` and `///` doc
+/// comments (breaking on plain `//` comments or any other node).
 fn leading_attributes_and_docs(
     siblings: &[SymbolNode<'_>],
     item_idx: usize,
@@ -679,6 +711,7 @@ pub fn parse_attr_flags(attr_text: &str, flags: &mut AttrFlags) {
     if compact.contains("macro_export") {
         flags.macro_export = true;
     }
+    // #[test], #[tokio::test], #[tokio::test(...)], #[rstest::rstest]
     if let Some(inner) = compact.strip_prefix("#[").and_then(|s| s.strip_suffix(']')) {
         let head = inner.split('(').next().unwrap_or(inner);
         if head == "test" || head.ends_with("::test") {
@@ -975,6 +1008,7 @@ fn expand_use_node(node: &SymbolNode<'_>, prefix: &str, out: &mut Vec<ExpandedUs
             }
         }
         "use_wildcard" => {
+            // `use foo::bar::*;` -> child before `*` is the path
             let raw = node.text();
             let base = raw
                 .trim()

@@ -1,3 +1,14 @@
+//! `cairn://operator` and `cairn://operator/messages/{id}`: the operator as a
+//! recipient, read.
+//!
+//! The channels it lists are the same per-provider summaries
+//! `cairn://channels` renders ([`super::channels::provider_summaries`]), so the
+//! two never describe a channel differently. An agent reads its own messages;
+//! the desktop operator, through the channels door, reads all of them. Every
+//! read here is pure: the app marks a message seen with its own write once it
+//! has rendered it (see the `patch {seen}` arm in
+//! `resources/mutations/dispatch/operator.rs`).
+
 use cairn_common::query::QueryParam;
 
 use crate::channels::{at_ms, bounded_limit, provider_summaries, PURPOSE_HOW};
@@ -10,8 +21,11 @@ const OPERATOR_URI: &str = "cairn://operator";
 
 const RUN_LESS_REFUSAL: &str = "Refused: this request speaks for no run and carries no operator credential, so it has no messages to the operator. A live thread or issue node reads its own at cairn://operator; the operator reads them all from the desktop.";
 
+/// Who is reading.
 pub(crate) enum Reader {
+    /// The verified desktop operator: every message, with its sender.
     Operator,
+    /// A live agent: its own messages.
     Agent { home: String },
 }
 
@@ -25,7 +39,7 @@ pub(crate) async fn reader(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err(RUN_LESS_REFUSAL.to_string());
     }
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a live thread or issue node reads its messages to the operator, and this request's run could not be authenticated: {error}")
@@ -33,6 +47,7 @@ pub(crate) async fn reader(
     Ok(Reader::Agent { home: agent.home })
 }
 
+/// The one line a channel gets on `cairn://operator`.
 fn channel_line(summary: &crate::channels::ProviderSummary) -> String {
     let offer = match &summary.purpose {
         Some(purpose) if summary.enabled && summary.configured => purpose.clone(),
@@ -66,6 +81,7 @@ fn message_line(message: &Message, state: &messages::State, now: i64, with_sende
     out
 }
 
+/// `cairn://operator`.
 pub async fn render_operator(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -118,6 +134,8 @@ pub async fn render_operator(
     Ok(out)
 }
 
+/// `cairn://operator/messages/{id}`. A read never marks it seen, the
+/// operator's included; an agent reads only its own.
 pub async fn render_message(
     orch: &Orchestrator,
     request: &McpCallbackRequest,

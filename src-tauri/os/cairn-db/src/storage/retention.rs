@@ -217,8 +217,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("merge_queue_outbox", "projects"),
     owned("merge_queue_project_state", "projects"),
     owned("merge_queue_incidents", "projects"),
-    // One row per ejected entry whose repair opened.
-    owned("merge_queue_fixes", "projects"),
     // Whole-machine leases: a few rows per lease acquired, released or not.
     owned("executor_leases", "projects"),
     // One row per previewed branch, and the preview instrument's events.
@@ -251,6 +249,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     owned("thread_headlines", "threads"),
     owned("thread_grant_writes", "threads"),
     owned("thread_objects", "threads"),
+    keep("camps", SKELETON),
     keep("merge_requests", SKELETON),
     // About 0.15 GB once snapshots name their skills' prompts by sha256
     // (cairn/7805); 1.66 GB on the 11-29 store before the sharing walk.
@@ -877,9 +876,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     // performs by hand on the desktop. The record of who could reach every
     // stored secret, so kept.
     keep("secret_store_escrow_events", IDENTITY),
-    // One row per desktop save of storage settings: who changed where the
-    // installation's data lives, or reduced its backups, and how verified.
-    keep("storage_settings_events", IDENTITY),
     // One row per security key the operator enrolls by hand. Revoked keys are
     // tombstones kept so old acceptances that name them stay explicable.
     keep("security_keys", IDENTITY),
@@ -904,6 +900,7 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("executor_enrollment_grants", IDENTITY),
     keep("executor_enrollments", IDENTITY),
     keep("operator_notification_dismissals", IDENTITY),
+    keep("camp_read_cursors", IDENTITY),
     keep("disclosure_incidents", SECURITY),
     keep("disclosure_actions", SECURITY),
     keep("disclosure_affected_records", SECURITY),
@@ -978,10 +975,6 @@ pub const TABLE_RETENTION: &[TableRetention] = &[
     keep("trigger_accumulator_state", MARKER),
     keep("runtime_admission_cursors", MARKER),
     keep("runtime_admission_host_guard", MARKER),
-    keep(
-        "codex_pool_servers",
-        "bounded by the servers of one boot: startup orphan reconciliation deletes every earlier boot's rows",
-    ),
     keep("channel_cursor", MARKER),
     keep("route_decision_feedback_cursor", MARKER),
     keep(

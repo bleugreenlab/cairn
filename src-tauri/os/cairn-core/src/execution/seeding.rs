@@ -29,7 +29,7 @@ use crate::models::{
     Artifact, ExecutionSnapshot, Job, JobStatus, RecipeNodeType, TurnStartReason, TurnState,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// A node a launch records as already complete, with the output it produced.
 #[derive(Debug, Clone, PartialEq, Deserialize)]
@@ -175,7 +175,7 @@ pub async fn check_seeds_for_launch(
     }
     let snapshot =
         crate::execution::recipe::snapshot_for_launch(orch, project_id, recipe_id).await?;
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
     check_seeds(orch, &db, &snapshot, seeds).await.map(|_| ())
@@ -193,7 +193,7 @@ pub async fn create_jobs_for_execution_seeded(
     if seeds.is_empty() {
         return crate::execution::recipe::create_jobs_for_execution(orch, execution_id).await;
     }
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|e| e.to_string())?;
     let owned_execution_id = execution_id.to_string();
@@ -349,11 +349,11 @@ async fn apply_seed_conn(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
     use crate::models::{RecipeFile, RecipeSnapshot, TriggerContext, TriggerType};
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use std::collections::HashMap;
     use std::sync::Arc;
 
@@ -392,7 +392,6 @@ mod tests {
         ExecutionSnapshot {
             contribution: None,
             cut: None,
-            adopted_branch: None,
             continuity: Default::default(),
             branch_target: Default::default(),
             recipe: RecipeSnapshot {

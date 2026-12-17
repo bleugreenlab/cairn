@@ -4,7 +4,7 @@ use cairn_db::turso::{params, Row};
 use sha2::{Digest, Sha256};
 
 use cairn_core::execution::check_parsers::{VerdictFacts, VERDICT_FACTS_SQL};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
 
 pub const CARD_RENDER_VERSION: u8 = 1;
 
@@ -44,7 +44,7 @@ pub async fn derive_agent_state(
     DERIVED_JOBS.with(|jobs| jobs.borrow_mut().push(job_id.to_string()));
     let job_id = job_id.to_string();
     let checks_sql = format!("SELECT check_name, passed, {VERDICT_FACTS_SQL}, project_id, input_hash, source_observation_id FROM check_result_cache c WHERE job_id=?1 AND NOT EXISTS (SELECT 1 FROM check_result_cache n WHERE n.job_id=c.job_id AND n.check_name=c.check_name AND (n.ran_at>c.ran_at OR (n.ran_at=c.ran_at AND n.tree_hash>c.tree_hash) OR (n.ran_at=c.ran_at AND n.tree_hash=c.tree_hash AND n.input_hash>c.input_hash))) ORDER BY check_name");
-    use cairn_core_base::jobs::queries::JOB_PENDING_PERMISSION_SQL;
+    use cairn_core::jobs::queries::JOB_PENDING_PERMISSION_SQL;
     db.read(|conn| Box::pin(async move {
         let Some(base) = conn.query(&format!("SELECT node_name, status, started_at, completed_at,
              (SELECT COUNT(*) FROM todos WHERE job_id=j.id),
@@ -54,8 +54,8 @@ pub async fn derive_agent_state(
               OR {JOB_PENDING_PERMISSION_SQL})
              FROM jobs j WHERE j.id=?1 AND j.parent_job_id IS NULL AND j.status <> 'pending' AND j.uri_segment IS NOT NULL"),
              params![job_id.as_str()]).await?.next().await? else { return Ok(None); };
-        let subject_uri = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?
-            .ok_or_else(|| cairn_core_base::storage::DbError::Row("cardable job has no home URI".into()))?;
+        let subject_uri = cairn_core::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?
+            .ok_or_else(|| cairn_core::internal::storage::DbError::Row("cardable job has no home URI".into()))?;
         let status = base.text(1)?;
         let waiting = base.i64(7)? != 0;
         let phase = match status.as_str() {
@@ -649,7 +649,7 @@ mod tests {
     }
 
     async fn seeded_reconcile_db(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = cairn_core::internal::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','Workspace',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','Cairn','cairn','/tmp/cairn',1,1);
@@ -840,7 +840,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_pin_failure_is_reported_until_a_later_pin_in_that_channel_succeeds() {
-        let db = cairn_core_base::storage::migrated_test_db("state-card-pin-health.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("state-card-pin-health.db").await;
         // A success that predates the failure, and a success in a different
         // channel, are both irrelevant to whether this channel is repaired.
         db.execute(
@@ -895,7 +895,7 @@ mod tests {
 
     #[tokio::test]
     async fn ledger_canonicalizes_conversations() {
-        let db = cairn_core_base::storage::migrated_test_db("state-card-ledger.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("state-card-ledger.db").await;
         let mut card = NewStateCard {
             provider: "discord",
             conversation: "discord:1/2",
@@ -1125,8 +1125,9 @@ mod tests {
     /// many bindings the ledger holds, and derives nothing.
     #[tokio::test]
     async fn an_idle_discovery_pass_costs_a_constant_number_of_statements() {
-        let ledger = cairn_core_base::storage::migrated_test_db("state-card-idle-ledger.db").await;
-        let team = cairn_core_base::storage::migrated_test_db("state-card-idle-team.db").await;
+        let ledger =
+            cairn_core::internal::storage::migrated_test_db("state-card-idle-ledger.db").await;
+        let team = cairn_core::internal::storage::migrated_test_db("state-card-idle-team.db").await;
         let mut ledger_rows = String::new();
         for (db, key) in [(&ledger, "cairn"), (&team, "team")] {
             let mut rows = format!(
@@ -1181,7 +1182,8 @@ mod tests {
     #[tokio::test]
     async fn a_binding_is_discovered_only_in_the_database_holding_its_project() {
         let ledger = seeded_reconcile_db("state-card-held-ledger.db").await;
-        let other = cairn_core_base::storage::migrated_test_db("state-card-held-other.db").await;
+        let other =
+            cairn_core::internal::storage::migrated_test_db("state-card-held-other.db").await;
         other
             .execute_script(
                 "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);

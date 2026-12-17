@@ -2,8 +2,8 @@ use super::file_mutations::logical_paths_for_changes;
 use cairn_core::internal::callback::target::{target_family, TargetFamily};
 use cairn_core::internal::callback::types::{ChangeMode, ChangePayload, McpCallbackRequest};
 use cairn_core::internal::callback::write_report::{IndexedChange, TargetHash};
+use cairn_core::internal::git::file_targets::resolve_logical_file_target;
 use cairn_core::internal::runs::branch::BranchResolution;
-use cairn_core_base::git::file_targets::resolve_logical_file_target;
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 
@@ -55,7 +55,7 @@ pub(super) fn load(
     let paths =
         logical_paths_for_changes(std::path::Path::new(&request.cwd), &indexed, allow_escape)?;
     let files: Vec<(String, Option<Vec<u8>>)> = if has_rename {
-        cairn_core_base::git::files_at_commit(
+        cairn_core::internal::git::files_at_commit(
             resolution.object_repository_path.clone(),
             resolution.commit_id.clone(),
         )?
@@ -72,7 +72,7 @@ pub(super) fn load(
         paths
             .into_iter()
             .map(|path| {
-                cairn_core_base::git::file_at_commit(
+                cairn_core::internal::git::file_at_commit(
                     resolution.object_repository_path.clone(),
                     resolution.commit_id.clone(),
                     &path,

@@ -28,7 +28,7 @@ use crate::execution::dead_air::{self, Candidate, LadderStep, PauseReason, DEAD_
 use crate::execution::handoff_followup::{self, MissingHandoff};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// A gated node's logical head, cached by the latest work turn it was read
 /// after: the head moves when the node commits, which happens inside a turn,
@@ -64,7 +64,7 @@ pub(crate) fn sweep_dead_air(orch: &Orchestrator) -> usize {
 pub(crate) fn sweep_dead_air_at(orch: &Orchestrator, now: i64) -> usize {
     let dbs = {
         let orch = orch.clone();
-        match cairn_core_base::storage::run_db_blocking(move || async move {
+        match crate::storage::run_db_blocking(move || async move {
             Ok::<_, String>(orch.db.all_dbs().await)
         }) {
             Ok(dbs) => dbs,
@@ -84,9 +84,7 @@ pub(crate) fn sweep_dead_air_at(orch: &Orchestrator, now: i64) -> usize {
 fn sweep_db(orch: &Orchestrator, db: &LocalDb, now: i64) -> usize {
     let decisions = {
         let orch = orch.clone();
-        cairn_core_base::storage::run_db_blocking(
-            move || async move { decide(&orch, db, now).await },
-        )
+        crate::storage::run_db_blocking(move || async move { decide(&orch, db, now).await })
     };
     let (decisions, standing) = match decisions {
         Ok(decided) => decided,
@@ -130,7 +128,7 @@ const OWED_REMINDER_WAKES_SQL: &str = "SELECT DISTINCT p.recipient
 /// Rouse every watcher [`OWED_REMINDER_WAKES_SQL`] finds. Returns the ones
 /// whose wake was accepted.
 pub(crate) fn reconcile_reminder_wakes(orch: &Orchestrator, db: &LocalDb) -> Vec<String> {
-    let owed = cairn_core_base::storage::run_db_blocking(move || async move {
+    let owed = crate::storage::run_db_blocking(move || async move {
         db.query_all(OWED_REMINDER_WAKES_SQL, (), |row| row.text(0))
             .await
             .map_err(|error| error.to_string())
@@ -291,9 +289,9 @@ async fn logical_head(orch: &Orchestrator, candidate: &Candidate) -> Option<Stri
 /// The fingerprint of the first `child-unhanded:` push about this node: the
 /// turn it was marked on.
 async fn first_unhanded_fingerprint(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     node_uri: &str,
-) -> cairn_core_base::storage::DbResult<Option<String>> {
+) -> crate::storage::DbResult<Option<String>> {
     Ok(conn
         .query_first_row(
             "SELECT fingerprint FROM attention_pushes WHERE key = ?1
@@ -357,8 +355,8 @@ fn settle(orch: &Orchestrator, candidate: &Candidate, owed: &str, now: i64) -> u
 
 fn nudges_of(orch: &Orchestrator, job_id: &str) -> i64 {
     let (orch, job_id) = (orch.clone(), job_id.to_string());
-    cairn_core_base::storage::run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
+    crate::storage::run_db_blocking(move || async move {
+        let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         db.query_opt_i64(
@@ -392,7 +390,7 @@ fn climb(
     let pushed = match step.escalate {
         Some(k) => {
             let (child, marked) = (candidate.clone(), marked_turn.to_string());
-            let told = cairn_core_base::storage::run_db_blocking(move || async move {
+            let told = crate::storage::run_db_blocking(move || async move {
                 super::child_unhanded::tell_watchers_again(
                     db,
                     &child.issue_id,
@@ -419,7 +417,7 @@ fn climb(
     };
     let claimed = {
         let (candidate, step) = (candidate.clone(), *step);
-        cairn_core_base::storage::run_db_blocking(move || async move {
+        crate::storage::run_db_blocking(move || async move {
             db.write(move |conn| {
                 let candidate = candidate.clone();
                 Box::pin(async move {
@@ -464,7 +462,7 @@ fn climb(
     if step.operator {
         let opened = {
             let (candidate, anchor) = (candidate.clone(), step.anchor);
-            cairn_core_base::storage::run_db_blocking(move || async move {
+            crate::storage::run_db_blocking(move || async move {
                 db.write(move |conn| {
                     let candidate = candidate.clone();
                     Box::pin(async move {
@@ -499,7 +497,7 @@ fn climb(
 /// `standing`.
 fn close_lapsed(db: &LocalDb, standing: &HashSet<String>, now: i64) {
     let standing = standing.clone();
-    let closed = cairn_core_base::storage::run_db_blocking(move || async move {
+    let closed = crate::storage::run_db_blocking(move || async move {
         let open = db
             .query_all(
                 "SELECT source_id FROM operator_notifications
@@ -561,9 +559,9 @@ fn record(
         "gated": candidate.gated,
     });
     let rung = rung.to_string();
-    let recorded = cairn_core_base::storage::run_db_blocking(move || async move {
+    let recorded = crate::storage::run_db_blocking(move || async move {
         let open_todos = {
-            let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
+            let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
                 .await
                 .map_err(|e| e.to_string())?;
             db.query_opt_i64(

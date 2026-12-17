@@ -27,9 +27,9 @@ use crate::models::{ActionRun, PrCache};
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::testing::ResourceTripwire;
 use crate::security::ObservedSafe;
+use crate::storage::LocalDb;
 use crate::surface_ports::SurfacePorts;
 use crate::transitions::Resolution;
-use cairn_core_base::storage::LocalDb;
 
 static INSTALLED: OnceLock<SurfacePorts> = OnceLock::new();
 

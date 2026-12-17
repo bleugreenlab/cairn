@@ -6,6 +6,8 @@ async fn condition_edge_satisfied_conn(
     execution_id: &str,
     edge: &DbRecipeEdge,
 ) -> DbResult<bool> {
+    // Only a routed row names a port, and after a re-evaluation the latest
+    // routed row decides the route.
     let mut rows = conn
         .query(
             "SELECT result_port
@@ -40,6 +42,8 @@ pub async fn is_action_node_ready_with_snapshot_conn(
     .await
 }
 
+/// [`is_action_node_ready_with_snapshot_conn`], reading an upstream job or
+/// action through statements prepared once for a pass over many nodes.
 pub(super) async fn is_action_node_ready_with(
     cache: &StatementCache<'_>,
     execution_id: &str,
@@ -134,6 +138,10 @@ pub(super) async fn is_action_node_ready_with(
     Ok(true)
 }
 
+/// Whether a `publish` edge's producer has asked for its PR: its live job holds
+/// a confirmed artifact named by the PR node's input schema. The producer's job
+/// status is deliberately not read: it is still running, or resting Idle, when
+/// the PR opens.
 async fn publication_requested(
     cache: &StatementCache<'_>,
     execution_id: &str,
@@ -166,6 +174,8 @@ async fn publication_requested(
         .is_some())
 }
 
+/// The artifact a PR node takes as input (`inputSchema.name`, `create-pr` in
+/// the bundled recipes), read from its snapshot config.
 fn publication_input_name(node: &DbRecipeNode) -> Option<String> {
     let config: serde_json::Value = serde_json::from_str(node.config.as_deref()?).ok()?;
     config
@@ -180,6 +190,8 @@ pub(super) struct DependencyFailureAnalysis {
     pub has_unprojected_failure: bool,
 }
 
+/// Derive dependency failure without treating inherited status projections as
+/// independent failures. The caller owns snapshot validation and the transaction.
 pub(super) async fn dependency_impossible_nodes(
     cache: &StatementCache<'_>,
     execution_id: &str,
@@ -208,6 +220,9 @@ pub(super) async fn dependency_failure_analysis_conn(
     .await
 }
 
+/// A failure fact can commit before its job projection. That unfinished live
+/// transition must never be mistaken for historical work by a repair pass.
+/// Every node's reads go through `cache`, prepared once for the pass.
 async fn dependency_failure_analysis(
     cache: &StatementCache<'_>,
     execution_id: &str,
@@ -222,6 +237,8 @@ async fn dependency_failure_analysis(
     let mut failed = HashSet::new();
     let mut unprojected_failures = HashSet::new();
 
+    // Match readiness's latest non-cancelled attempt, never an arbitrary
+    // historical failed job. Claimed launches protect even the pre-turn gap.
     for node in &nodes {
         let Some(job) =
             crate::db_records::load_live_job_by_execution_node(cache, execution_id, &node.id)
@@ -275,6 +292,9 @@ async fn dependency_failure_analysis(
             )
             .await?
             .is_some();
+        // A clean work turn can still fail its declared output contract.
+        // Reuse projection's resolver rather than treating every Complete
+        // turn as success or duplicating the artifact/abandonment rules.
         let completed_work_failed = if turn.work_state == Some(crate::models::TurnState::Complete) {
             super::recompute::node_failed_on_own_facts(
                 cache,
@@ -307,6 +327,8 @@ async fn dependency_failure_analysis(
         {
             protected.insert(node_id);
         } else if own_failure {
+            // Interrupted/cancelled turns and ordinary process exits are not
+            // evidence of failure. Inherited failed jobs have neither fact.
             failed.insert(node_id.clone());
             if job.status != "failed" {
                 unprojected_failures.insert(node_id);
@@ -325,6 +347,8 @@ async fn dependency_failure_analysis(
     while let Some(row) = rows.next().await? {
         let node_id = row.text(0)?;
         let status = row.text(1)?;
+        // Readiness accepts any completed action. A blocked PR can still fire
+        // merge/close later, so upstream failure must not erase its open gate.
         let latest = latest_actions.insert(node_id.clone());
         if status == "complete"
             || (latest && matches!(status.as_str(), "pending" | "running" | "blocked"))
@@ -332,6 +356,8 @@ async fn dependency_failure_analysis(
             protected.insert(node_id.clone());
         }
         if latest && status == "failed" {
+            // mark_action_run_failed commits this fact and its sweep together;
+            // unlike job/turn facts, it has no unprojected live failure window.
             failed.insert(node_id);
         }
     }
@@ -351,6 +377,8 @@ async fn dependency_failure_analysis(
         }
     }
 
+    // Evaluate each required edge once with the same contract as launch
+    // readiness. A fired port is a boundary, even on an otherwise failed node.
     let mut outgoing: HashMap<String, Vec<String>> = HashMap::new();
     for edge in edges
         .iter()
@@ -359,6 +387,8 @@ async fn dependency_failure_analysis(
         if protected.contains(&edge.target_node_id) {
             continue;
         }
+        // Projection may still say Complete immediately after a continuation
+        // fails. Its fresh failure fact outranks that stale job cache.
         let failed_job_source = failed.contains(&edge.source_node_id)
             && !protected.contains(&edge.source_node_id)
             && !matches!(
@@ -408,6 +438,9 @@ async fn dependency_failure_analysis(
     })
 }
 
+/// Whether `job` is claimable: DAG-ready ([`is_job_dag_ready_conn`]) and not
+/// held for want of supply. A held job waits for its hold to release it, and
+/// claiming it would only launch it into the refusal that held it.
 pub async fn is_job_ready_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job: &DbJob,
@@ -418,8 +451,16 @@ pub async fn is_job_ready_conn(
     is_job_dag_ready_conn(conn, job).await
 }
 
+/// How far back the head walk steps over refused launches.
 const REFUSED_LINKS: usize = 64;
 
+/// Whether `job_id`'s head turn, counting back over launches refused before
+/// they ran, was cut ([`cairn_domain::TurnEndReason::is_cut`], or a watchdog
+/// cut whose recovery's claim boot handed to the resume,
+/// [`cairn_db::watchdog_handover::handed_over_cut_sql`]). The cut-turn
+/// resume is that job's one relauncher and keeps its own bound and ledger, so
+/// advancement never claims it: a sibling's completion re-deriving the job to
+/// `pending` must not start a second, unbounded relaunch path.
 pub async fn job_head_cut_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -459,6 +500,7 @@ pub async fn job_head_cut_conn(
     Ok(false)
 }
 
+/// Whether `job_id` waits on an active supply hold.
 pub async fn job_supply_held_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -475,10 +517,14 @@ pub async fn job_supply_held_conn(
     Ok(rows.next().await?.is_some())
 }
 
+/// Whether `job`'s DAG would let it run now, held or not.
 pub async fn is_job_dag_ready_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job: &DbJob,
 ) -> DbResult<bool> {
+    // A merged or closed issue takes no more work, so nothing on it is ever
+    // claimable — however its DAG reads. Without this a `pending` row left on a
+    // resolved issue is launched by the next advance of its execution.
     if let Some(issue_id) = job.issue_id.as_deref() {
         if super::recompute::issue_is_terminal_conn(conn, issue_id).await? {
             return Ok(false);
@@ -508,6 +554,8 @@ pub async fn is_job_dag_ready_conn(
     Ok(true)
 }
 
+/// A pending row may have been created with the rest of the recipe, long
+/// before its prerequisites release. Only the DAG can say it is actionable.
 pub async fn has_ready_pending_job_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -533,6 +581,8 @@ pub async fn has_ready_pending_job_conn(
     Ok(false)
 }
 
+/// Work before, or during, dispatch of an action node. A blocked PR action
+/// is a human gate rather than a machine obligation.
 pub async fn has_owed_action_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -566,6 +616,25 @@ pub async fn has_owed_action_conn(
     )
 }
 
+/// Whether an issue's executions have gone fully quiescent for review-wake
+/// purposes. This is the structural "nothing is imminently happening" predicate
+/// the review evaluator gates on (CAIRN-2483): a review is pushed to watchers
+/// only once the reviewed child issue has actually settled, never mid-work.
+///
+/// Settled iff, across every job of the issue's executions:
+/// - no job has a live latest turn (Running/Pending/Yielded, *including* a
+///   self-suspended own-work wait — a yielded turn reads live), and
+/// - no job is Pending **and** DAG-ready — a claimable job is imminent work; this
+///   is what covers the builder-end → review-start gap once the pr node fires its
+///   open port and the review job becomes ready. A job held for want of supply is
+///   imminent too: its hold releases it on its own. A Pending job whose
+///   control-deps are unmet counts as settled (it may never run), and
+/// - no `action_run` is in a transient state (`pending`/`running`) — this covers
+///   the pr action itself over its seed → GitHub-open → open-port window.
+///
+/// Idle and Blocked jobs, and Blocked (open-PR gate) / terminal action_runs, all
+/// count as settled: those are exactly the rest states at which watchers must be
+/// woken. Terminal (complete/failed/cancelled) is settled.
 pub async fn issue_settled(db: &LocalDb, issue_id: &str) -> Result<bool, String> {
     let issue_id = issue_id.to_string();
     db.read(|conn| {
@@ -580,6 +649,9 @@ async fn issue_settled_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
 ) -> DbResult<bool> {
+    // A transient action_run (the pr action opening the PR, or any other action
+    // node mid-run) is imminent work. `blocked` (open-PR human gate), `complete`,
+    // and `failed` are settled.
     let mut rows = conn
         .query(
             "SELECT 1 FROM action_runs ar
@@ -593,6 +665,12 @@ async fn issue_settled_conn(
         return Ok(false);
     }
 
+    // A ready-but-not-yet-dispatched action/pr node is imminent work too. This
+    // closes the window at builder completion, before the pr node's action_run is
+    // seeded, where the transient-action_run check above cannot yet see it: the pr
+    // node is DAG-ready (builder complete) but has no action_run row. Snapshot
+    // load errors (e.g. a snapshot-less fixture execution) are skipped rather than
+    // propagated — a real execution always has a snapshot.
     let exec_ids = {
         let mut rows = conn
             .query("SELECT id FROM executions WHERE issue_id = ?1", (issue_id,))
@@ -615,11 +693,7 @@ async fn issue_settled_conn(
 
     let jobs = super::persistence::load_jobs_for_issue_conn(conn, issue_id).await?;
     for job in &jobs {
-        let facts = super::recompute::turn_facts(conn, &job.id).await?;
-        if facts.live()
-            && !(facts.work_state == Some(crate::models::TurnState::Yielded)
-                && cairn_db::artifacts::parked_on_resume_gate_conn(conn, &job.id).await?)
-        {
+        if super::recompute::turn_facts(conn, &job.id).await?.live() {
             return Ok(false);
         }
         if job.status == "pending" && is_job_dag_ready_conn(conn, job).await? {
@@ -645,7 +719,10 @@ async fn find_ready_nodes_conn(
     let node_map = node_map(&all_nodes);
 
     let completed_sql = match completed_table {
+        // Existing rows retain their URI; the PR re-arm pass dispatches retries.
         "action_runs" => "SELECT recipe_node_id FROM action_runs WHERE execution_id = ?1",
+        // Any row parks a condition, blocked ones included: advancing must not
+        // re-spend a model call on every pass. Re-evaluation is explicit.
         "condition_evaluations" => {
             "SELECT recipe_node_id FROM condition_evaluations WHERE execution_id = ?1"
         }
@@ -694,6 +771,8 @@ pub fn find_ready_action_nodes(
         db.read(|conn| {
             let execution_id = execution_id.clone();
             Box::pin(async move {
+                // `pr` nodes dispatch through the same action path as `action`
+                // nodes (they create an action_run, not a job) — see CAIRN-1220.
                 find_ready_nodes_conn(conn, &execution_id, &["action", "pr"], "action_runs").await
             })
         })
@@ -725,6 +804,7 @@ pub fn find_ready_condition_nodes(
     })
 }
 
+/// Check if an action/condition node's dependencies are satisfied.
 pub fn is_action_node_ready(
     db: Arc<LocalDb>,
     execution_id: &str,
@@ -973,6 +1053,8 @@ mod tests {
                     .map(str::to_string)
                     .collect();
                 assert_eq!(dependency_result(conn, &s, &[]).await, expected);
+                // Persisted inherited failures are not independent roots. Stopping
+                // the real failing source must make the entire chain resumable.
                 conn.execute("UPDATE jobs SET status='failed' WHERE id='review-job'", ())
                     .await?;
                 conn.execute(
@@ -1025,6 +1107,8 @@ mod tests {
                 assert_eq!(result.contains(id), impossible, "{id}");
                 assert_eq!(result.contains(&format!("{id}-child")), impossible, "{id} child");
             }
+            // Retrying the failure root successfully removes its old failure,
+            // even though its earlier attempt and failed turn remain persisted.
             dependency_job(conn, "root-retry", "root", "complete", Some("complete"), 2).await;
             assert!(dependency_result(conn, &s, &[]).await.is_empty());
             Ok(())
@@ -1113,6 +1197,8 @@ mod tests {
             }
             for id in ["condition", "decision"] {
                 conn.execute("INSERT INTO condition_evaluations(id,execution_id,recipe_node_id,result_port,outcome,evaluated_at) VALUES(?1,'e-1',?1,'open','routed',1)", params![id]).await?;
+                // The latest routed row is authoritative, but a later blocked
+                // evaluation must not erase the already-fired route.
                 conn.execute("INSERT INTO condition_evaluations(id,execution_id,recipe_node_id,result_port,outcome,evaluated_at) VALUES(?1,'e-1',?2,'other','routed',2)",
                     params![format!("{id}-new"), id]).await?;
                 conn.execute("INSERT INTO condition_evaluations(id,execution_id,recipe_node_id,result_port,outcome,evaluated_at) VALUES(?1,'e-1',?2,'','blocked',3)",
@@ -1120,6 +1206,7 @@ mod tests {
             }
             let result = dependency_result(conn, &s, &[]).await;
             assert_eq!(result, ["pr", "failed-action-child"].into_iter().map(str::to_string).collect());
+            // A different, unsatisfied PR port remains downstream of failure.
             s.recipe.edges.iter_mut().find(|e| e.source_node_id == "pr").unwrap().source_handle = "merge".into();
             assert!(dependency_result(conn, &s, &[]).await.contains("pr-child"));
             Ok(())
@@ -1154,13 +1241,17 @@ mod tests {
             ];
             dependency_job(conn, "builder", "builder", "complete", Some("complete"), 1).await;
             dependency_job(conn, "review", "review", "pending", None, 1).await;
+            // Missing required output is a resumable Blocked gate, not failure.
             assert!(dependency_result(conn, &s, &[]).await.is_empty());
             conn.execute("UPDATE jobs SET return_abandoned_at=2 WHERE id='builder'", ()).await?;
             let expected = ["pr", "review"].into_iter().map(str::to_string).collect();
             assert_eq!(dependency_result(conn, &s, &[]).await, expected);
+            // An unrelated living document cannot satisfy the terminal contract.
             conn.execute("INSERT INTO artifacts(id,job_id,artifact_type,output_name,data,confirmed,created_at,updated_at)
                 VALUES('living','builder','custom','notes','{}',1,3,3)", ()).await?;
             assert!(dependency_result(conn, &s, &[]).await.contains("review"));
+            // The real output arriving late completes the work, even while the
+            // job cache still holds the earlier abandonment's failed projection.
             conn.execute("UPDATE jobs SET status='failed' WHERE id='builder'", ()).await?;
             conn.execute("INSERT INTO artifacts(id,job_id,artifact_type,output_name,data,confirmed,created_at,updated_at)
                 VALUES('result','builder','custom','result','{}',1,4,4)", ()).await?;
@@ -1179,6 +1270,8 @@ mod tests {
                 s.recipe.nodes = vec![node("root", RecipeNodeType::Agent)];
                 s.recipe.edges.clear();
                 dependency_job(conn, "root", "root", "failed", Some("failed"), 1).await;
+                // More than a typical recipe's size and deeper than a recursive SQL
+                // cutoff: every intermediate deliberately has no runtime row.
                 for index in 0..512 {
                     let id = format!("node-{index}");
                     s.recipe.nodes.push(node(&id, RecipeNodeType::Action));
@@ -1200,6 +1293,9 @@ mod tests {
         .unwrap();
     }
 
+    /// Readiness is the DAG's alone. An issue-scoped job is not held by any
+    /// other issue's state: an execution that must wait is filed held through
+    /// its `after:` gates, before it has any job to hold.
     #[tokio::test]
     async fn an_issue_scoped_job_is_ready_on_dag_grounds_alone() {
         let db = test_db().await;
@@ -1263,6 +1359,7 @@ mod tests {
         db.write(|conn| {
             Box::pin(async move {
                 seed(conn).await;
+                // A pending, DAG-ready job is imminent work -> not settled.
                 conn.execute(
                     "INSERT INTO jobs(id, execution_id, recipe_node_id, issue_id, project_id, status, created_at, updated_at)
                      VALUES('j-1','e-1','agent','child','p-1','pending',1,1)",
@@ -1275,11 +1372,13 @@ mod tests {
                     "a pending DAG-ready job is imminent work"
                 );
 
+                // Terminal job, no action work -> settled.
                 conn.execute("UPDATE jobs SET status='complete' WHERE id='j-1'", ())
                     .await
                     .unwrap();
                 assert!(issue_settled_conn(conn, "child").await.unwrap());
 
+                // A transient (running) action_run holds the issue unsettled.
                 conn.execute(
                     "INSERT INTO action_runs(id, execution_id, recipe_node_id, action_config_id, issue_id, project_id, status, created_at)
                      VALUES('ar','e-1','pr','builtin:pr','child','p-1','running',1)",
@@ -1292,6 +1391,7 @@ mod tests {
                     "a transient action_run is imminent work"
                 );
 
+                // Once it blocks (open-PR human gate) the issue settles.
                 conn.execute("UPDATE action_runs SET status='blocked' WHERE id='ar'", ())
                     .await
                     .unwrap();
@@ -1303,6 +1403,10 @@ mod tests {
         .unwrap();
     }
 
+    /// A delivery builder rests Idle between turns with its PR open, and that
+    /// rest is settled: watchers are woken at it. Its PR node is owed work only
+    /// once the builder's `create-pr` is confirmed, never on the builder's
+    /// status, which never reaches Complete while its issue is open.
     #[tokio::test]
     async fn an_idle_delivery_builder_is_settled_and_owes_its_pr_only_once_confirmed() {
         let db = test_db().await;
@@ -1364,71 +1468,6 @@ mod tests {
             conn.execute("UPDATE action_runs SET status='blocked' WHERE id='pr-action'", ()).await?;
             assert!(issue_settled_conn(conn, "child").await?, "the open PR and the Idle builder are at rest");
             assert!(!has_owed_action_conn(conn, "e-1").await?);
-            Ok(())
-        })).await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_resume_gate_park_rests_the_issue_and_other_waits_do_not() {
-        let db = test_db().await;
-        db.write(|conn| Box::pin(async move {
-            seed(conn).await;
-            for sql in [
-                "INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,created_at,updated_at)
-                   VALUES('j-1','e-1','agent','child','p-1','running',1,1)",
-                "INSERT INTO sessions(id,job_id,backend,status,sequence,created_at,updated_at)
-                   VALUES('s-1','j-1','claude','open',1,1,1)",
-                "INSERT INTO runs(id,project_id,job_id,session_id,status,created_at,updated_at)
-                   VALUES('r-1','p-1','j-1','s-1','live',1,1)",
-                "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,yield_reason,start_reason,created_at,updated_at)
-                   VALUES('t-1','s-1','r-1','j-1',1,'yielded','wait','initial',1,1)",
-                "UPDATE jobs SET current_session_id='s-1', current_turn_id='t-1' WHERE id='j-1'",
-                "INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,confirmed,resumes_producer,created_at,updated_at)
-                   VALUES('plan-1','j-1','plan','{}',1,'plan',0,1,1,1)",
-            ] {
-                conn.execute(sql, ()).await?;
-            }
-            let wait = |id: &'static str, kind: &'static str, condition: &'static str| {
-                format!(
-                    "INSERT INTO agent_waits(id,job_id,run_id,session_id,predecessor_turn_id,tool_use_id,condition_json,state,created_at,kind)
-                     VALUES('{id}','j-1','r-1','s-1','t-1','call-{id}','{condition}','pending',1,'{kind}')"
-                )
-            };
-            assert!(
-                !issue_settled_conn(conn, "child").await?,
-                "a yielded wait with no parked gate is work in flight"
-            );
-            conn.execute(
-                &wait("gate", "artifact_gate", r#"{"kind":"artifact_gate","artifact_job_id":"j-1","output_name":"plan","version":1,"artifact_uri":"cairn://p/cairn/2/1/agent/plan"}"#),
-                (),
-            ).await?;
-            assert!(issue_settled_conn(conn, "child").await?, "parked on its gate: at rest");
-
-            conn.execute(
-                &wait("batch", "run_batch", r#"{"kind":"run_batch","request_id":"req"}"#),
-                (),
-            ).await?;
-            assert!(
-                !issue_settled_conn(conn, "child").await?,
-                "a batch parked beside the gate is work in flight"
-            );
-            conn.execute("UPDATE agent_waits SET state='resolving' WHERE id='batch'", ()).await?;
-            assert!(!issue_settled_conn(conn, "child").await?, "and so is one resolving");
-            conn.execute("DELETE FROM agent_waits WHERE id='batch'", ()).await?;
-            assert!(issue_settled_conn(conn, "child").await?);
-
-            conn.execute("UPDATE turns SET yield_reason='provider_limit' WHERE id='t-1'", ()).await?;
-            assert!(
-                !issue_settled_conn(conn, "child").await?,
-                "a provider-limit hold is not a gate park"
-            );
-            conn.execute("UPDATE turns SET yield_reason='wait' WHERE id='t-1'", ()).await?;
-
-            conn.execute("DELETE FROM artifacts WHERE id='plan-1'", ()).await?;
-            assert!(
-                !issue_settled_conn(conn, "child").await?,
-                "a gate whose version was never stored waits on nothing reviewable"
-            );
             Ok(())
         })).await.unwrap();
     }

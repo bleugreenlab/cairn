@@ -4,6 +4,8 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
+/// Mint (append on the collection), rotate (patch on a member), and revoke
+/// (delete on a member) ingress endpoints.
 pub(super) async fn dispatch(
     o: &Orchestrator,
     r: &McpCallbackRequest,

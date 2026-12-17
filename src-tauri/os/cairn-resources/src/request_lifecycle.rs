@@ -1,3 +1,24 @@
+//! `cairn://p/{project}/requests/{id}`: one run batch's lifecycle, by any id
+//! it was called by.
+//!
+//! A batch's life is written across tables keyed by different ids: the
+//! request ledger (`run_batch_requests`, [`cairn_core::internal::runs::batches::ledger`])
+//! by request id, tool call id and run id; the wait a parked call took
+//! (`agent_waits`) by wait id and tool call id; the detached batch
+//! (`run_batch_detached`) and adopted results (`run_batch_adopted_outcomes`)
+//! by request id; the placement journal (`execution_queue`, in the runner's
+//! own store) by request, entry and attempt id; the permission an item
+//! suspended on (`permission_requests`) by run and tool call id; and the run
+//! itself (`runs`).
+//! This resolves whichever id it is given to the request it names, gathers
+//! every row the request has, and reads one lifecycle from them. Every stage
+//! names the table it came from, and nothing is read from the log. Every
+//! lookup leads with an indexed column.
+//!
+//! The end is decided from rows alone ([`derive_end`]). A wait's end is never
+//! a batch's end: a batch whose wait was abandoned while it runs reads as
+//! still running, with the wait's resolution quoted.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_db::turso::params;
@@ -5,8 +26,9 @@ use serde::Serialize;
 
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::detached;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
 
+/// Every id kind this resolves, with the shape each takes.
 const ID_KINDS: &[(&str, &str)] = &[
     (
         "run-batch request id",
@@ -37,6 +59,7 @@ const ID_KINDS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The lifecycle address of a request.
 pub(crate) fn lifecycle_uri(project: &str, request_id: &str) -> String {
     format!(
         "cairn://p/{}/requests/{request_id}",
@@ -44,6 +67,9 @@ pub(crate) fn lifecycle_uri(project: &str, request_id: &str) -> String {
     )
 }
 
+/// What waits for room on one machine, with what closes its room: the
+/// "Parked against this machine" section of its page. `None` when nothing
+/// waits there.
 pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Option<String> {
     let rows = orch.fleet.parked_against(executor_id);
     if rows.is_empty() {
@@ -103,6 +129,7 @@ pub(crate) async fn parked_section(orch: &Orchestrator, executor_id: &str) -> Op
     Some(out)
 }
 
+/// Read one request's lifecycle as Markdown or (`json`) as one JSON object.
 pub async fn read_request(
     orch: &Orchestrator,
     project: &str,
@@ -112,6 +139,8 @@ pub async fn read_request(
     read_request_as(orch, project, id, json, None).await
 }
 
+/// [`read_request`], naming the batch by `handle` (its node's `batches/{n}`)
+/// wherever the page offers a call on it; by its request address otherwise.
 pub(crate) async fn read_request_as(
     orch: &Orchestrator,
     project: &str,
@@ -120,10 +149,11 @@ pub(crate) async fn read_request_as(
     handle: Option<&str>,
 ) -> Result<String, String> {
     let db = orch.db.for_project(project).await;
-    let project_id = match cairn_core_base::run_context::project_id_by_key(&db, project).await {
-        Ok(project_id) => project_id,
-        Err(error) => return Err(error),
-    };
+    let project_id =
+        match cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await {
+            Ok(project_id) => project_id,
+            Err(error) => return Err(error),
+        };
     let local = &orch.db.local;
     let checks_db =
         cairn_core::internal::execution::checks::requests::request_db(orch, &project_id)
@@ -179,6 +209,9 @@ pub(crate) async fn read_request_as(
     })
 }
 
+// --- Commands -------------------------------------------------------------
+
+/// A fence for `body` longer than any backtick run inside it.
 fn fenced(body: &str, language: &str) -> String {
     let longest = body.split(|c| c != '`').map(str::len).max().unwrap_or(0);
     let fence = "`".repeat(longest.max(2) + 1);
@@ -196,6 +229,9 @@ fn fence_language(interpreter: &str) -> &'static str {
     }
 }
 
+/// The batch's `## Commands`: what it ran, item by item and in full, its
+/// options, and for a re-run the batch it came from and the edits applied,
+/// closing with the call that re-runs it by `handle`.
 async fn commands_section(db: &LocalDb, project: &str, request_id: &str, handle: &str) -> String {
     use cairn_core::internal::runs::batches::ledger::{self, StoredPayload};
     let mut out = String::from("\n## Commands\n\n");
@@ -343,11 +379,14 @@ async fn commands_section(db: &LocalDb, project: &str, request_id: &str, handle:
     out
 }
 
+// --- Resolution -----------------------------------------------------------
+
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct CheckRequestRef {
     #[serde(skip)]
     id: String,
+    /// Its address within the project: `check-requests/{number}`.
     number: u64,
     suite: String,
     state: String,
@@ -356,7 +395,10 @@ struct CheckRequestRef {
 
 #[derive(Debug, Default)]
 struct Resolution {
+    /// Each request the id names, with the id kind that reached it, in the
+    /// order they were first found.
     matches: Vec<(String, &'static str)>,
+    /// The wait a request was found through, read back by its key.
     waits: BTreeMap<String, String>,
     check_request: Option<CheckRequestRef>,
 }
@@ -390,6 +432,7 @@ impl Resolution {
     }
 }
 
+/// The request a run-batch wait's condition carries.
 fn run_batch_request_of(condition_json: &str) -> Option<String> {
     let condition: serde_json::Value = serde_json::from_str(condition_json).ok()?;
     if condition.get("kind").and_then(|kind| kind.as_str()) != Some("run_batch") {
@@ -407,6 +450,7 @@ async fn texts(db: &LocalDb, sql: &'static str, id: &str) -> Result<Vec<String>,
         .map_err(|error| error.to_string())
 }
 
+/// `(wait id, condition)` pairs.
 async fn waits(db: &LocalDb, sql: &'static str, id: &str) -> Result<Vec<(String, String)>, String> {
     db.query_all(sql, params![id.to_owned()], |row| {
         Ok((row.text(0)?, row.text(1)?))
@@ -505,6 +549,8 @@ async fn resolve(
             out.add(found, kind);
         }
     }
+    // The 24-hex handle an observation page shows is not the UUID the lane
+    // records; both resolve.
     let observation = db
         .query_opt_text(
             "SELECT id FROM check_result_observations WHERE project_id=?1 AND public_handle=?2",
@@ -524,6 +570,8 @@ async fn resolve(
         }
     }
     if out.matches.is_empty() {
+        // A request only the placement journal knows: a check lane, or a
+        // batch whose rows were never written.
         for found in texts(
             local,
             "SELECT request_id FROM execution_queue INDEXED BY idx_execution_queue_request WHERE request_id=?1 LIMIT 1",
@@ -562,6 +610,9 @@ async fn resolve(
     Ok(out)
 }
 
+// --- Facts ----------------------------------------------------------------
+
+/// The request's ledger row, as the run handler wrote it.
 #[derive(Clone, Debug, Default, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct LedgerRow {
@@ -594,9 +645,8 @@ struct LedgerRow {
     ended_ms: Option<i64>,
     end: Option<String>,
     end_detail: Option<String>,
+    /// Its number within its job: the `batches/{n}` handle.
     number: Option<u64>,
-    #[serde(skip)]
-    progress_json: Option<String>,
 }
 
 const LEDGER_COLUMNS: &str =
@@ -604,7 +654,7 @@ const LEDGER_COLUMNS: &str =
      incarnation, label, item_count, sequential, declared_timeout_ms, verdict_branch, cwd, \
      selector_json, attempt_id, executor_id, machine, generation, cell_id, pid, started_ms, \
      peak_cpu_milli, peak_resident_bytes, last_progress_ms, output_bytes, ended_ms, \"end\", \
-     end_detail, number, progress_json";
+     end_detail, number";
 
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
@@ -689,6 +739,7 @@ struct AdoptedRow {
     settled_ms: Option<i64>,
 }
 
+/// One placement journal event.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct JournalRow {
@@ -710,23 +761,32 @@ struct RunRow {
     id: String,
     status: String,
     exit_reason: Option<String>,
+    /// `runs.exited_at` is unix seconds; this is milliseconds.
     exited_ms: Option<i64>,
 }
 
+/// A permission raised under the request's tool call, with the
+/// `permission_response` turn that continues the turn it was raised in.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct PermissionRow {
     id: String,
     status: String,
+    /// `permission_requests.created_at` and `responded_at` are unix seconds;
+    /// these are milliseconds.
     created_ms: i64,
     responded_ms: Option<i64>,
+    /// Why driving the answer's continuation failed, when it did.
     resume_error: Option<String>,
     successor_turn_id: Option<String>,
     successor_state: Option<String>,
+    /// When the successor actually started (`turns.started_at`, seconds, as
+    /// milliseconds). A successor that ended without one never ran.
     successor_started_ms: Option<i64>,
     successor_end_reason: Option<String>,
 }
 
+/// One check lane attempt, from `check_lane_adoptions` and its waiters.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct LaneRow {
@@ -756,6 +816,7 @@ struct Facts {
     journal: Vec<JournalRow>,
     run: Option<RunRow>,
     permissions: Vec<PermissionRow>,
+    /// The first runner start after the request was received.
     restart_ms: Option<i64>,
 }
 
@@ -795,7 +856,6 @@ async fn ledger_row(db: &LocalDb, request_id: &str) -> Result<Option<LedgerRow>,
                 end: row.opt_text(27)?,
                 end_detail: row.opt_text(28)?,
                 number: row.opt_i64(29)?.and_then(|n| u64::try_from(n).ok()),
-                progress_json: row.opt_text(30)?,
             })
         },
     )
@@ -853,6 +913,9 @@ fn wait_of(row: &cairn_db::turso::Row) -> DbResult<(WaitRow, String)> {
     ))
 }
 
+/// The wait a parked call took for this request: by the wait id the resolver
+/// found it through, else through the ledger's `(run_id, tool_use_id)`, which
+/// `agent_waits` indexes uniquely, else among its run's waits.
 async fn wait_row(
     db: &LocalDb,
     request_id: &str,
@@ -995,6 +1058,8 @@ async fn gather(
     })
 }
 
+/// The permissions raised under one tool call, oldest first, each with the
+/// `permission_response` turn that continues the turn it was raised in.
 async fn permissions(
     db: &LocalDb,
     run_id: &str,
@@ -1055,6 +1120,8 @@ async fn permissions(
     Ok(permissions)
 }
 
+/// The request's check lane attempts, with their waiters and the observation
+/// each recorded, by both its UUID and its public handle.
 async fn lanes(db: &LocalDb, local: &LocalDb, request_id: &str) -> Result<Vec<LaneRow>, String> {
     let mut lanes = local
         .query_all(
@@ -1118,6 +1185,9 @@ async fn lanes(db: &LocalDb, local: &LocalDb, request_id: &str) -> Result<Vec<La
     Ok(lanes)
 }
 
+// --- The lifecycle --------------------------------------------------------
+
+/// What the read knows that is not in a table: this runner's live view.
 #[derive(Debug, Default)]
 struct Context {
     now_ms: i64,
@@ -1164,9 +1234,11 @@ impl Context {
             .or_else(|| facts.detached.as_ref().map(|row| row.run_id.clone()))
             .or_else(|| facts.wait.as_ref().map(|row| row.run_id.clone()));
         let node = match run_id {
-            Some(run_id) => cairn_core_base::run_context::lookup_home_uri_by_run_id(db, &run_id)
-                .await
-                .ok(),
+            Some(run_id) => {
+                cairn_core::internal::callback::run_context::lookup_home_uri_by_run_id(db, &run_id)
+                    .await
+                    .ok()
+            }
             None => None,
         };
         let machines = facts
@@ -1238,13 +1310,17 @@ struct Execution {
     source: &'static str,
 }
 
+/// How the request ended, or that it has not.
 #[derive(Clone, Debug, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct EndFact {
+    /// `delivered`, `lost`, `cancelled`, `refused`, `still_running`, `open`
+    /// (no end yet, and nothing says it is lost), or `unknown`.
     kind: &'static str,
     sentence: String,
     at_ms: Option<i64>,
     source: &'static str,
+    /// A row's own words, verbatim, when the end rests on them.
     quoted: Option<String>,
 }
 
@@ -1260,80 +1336,15 @@ struct RequestLifecycle {
     wait: Option<WaitRow>,
     adopted: Vec<AdoptedRow>,
     placement: Vec<JournalRow>,
+    /// From the first journal event to the first claim, or to now.
     unplaced_ms: Option<i64>,
     lanes: Vec<LaneRow>,
     execution: Option<Execution>,
     live: Option<Live>,
     progress: Option<String>,
-    item_progress: Vec<ItemProgressFact>,
     run: Option<RunRow>,
     permissions: Vec<PermissionRow>,
     actions: Vec<String>,
-}
-
-#[derive(Clone, Debug, Serialize, PartialEq)]
-#[serde(rename_all = "camelCase")]
-struct ItemProgressFact {
-    item: u32,
-    live: bool,
-    stale: bool,
-    progress: cairn_common::batch_progress::ProgressView,
-}
-
-fn item_progress(
-    request_id: &str,
-    ledger: Option<&LedgerRow>,
-    settled: bool,
-    now_ms: i64,
-) -> Vec<ItemProgressFact> {
-    use cairn_core::internal::runs::batches::progress;
-    let now_ms = now_ms.max(0) as u64;
-    progress::current(
-        request_id,
-        ledger.and_then(|row| row.progress_json.as_deref()),
-    )
-    .into_iter()
-    .map(|held| {
-        let live = held.live && !settled;
-        let view = held.view(now_ms);
-        ItemProgressFact {
-            item: held.item + 1,
-            live,
-            stale: live && view.since_sample_ms > progress::STALE_AFTER_MS,
-            progress: view,
-        }
-    })
-    .collect()
-}
-
-fn progress_line(fact: &ItemProgressFact, single_item: bool) -> String {
-    let label = if fact.live {
-        "Progress"
-    } else {
-        "Last progress"
-    };
-    let item = if single_item {
-        String::new()
-    } else {
-        format!(" (item {})", fact.item)
-    };
-    let mut line = format!(
-        "- {label}{item}: {}",
-        fact.progress.snapshot.fields.describe()
-    );
-    if fact.live {
-        line.push_str(&format!(
-            ", written {} ago",
-            span(fact.progress.since_write_ms as i64)
-        ));
-        if fact.stale {
-            line.push_str(&format!(
-                ", no sample for {}; its machine is not reporting",
-                span(fact.progress.since_sample_ms as i64)
-            ));
-        }
-    }
-    line
 }
 
 fn clock(ms: i64) -> String {
@@ -1381,6 +1392,7 @@ fn ended(
     }
 }
 
+/// The sentence for a run that has exited.
 fn run_exit(run: &RunRow) -> Option<String> {
     let exited = run.exited_ms?;
     Some(format!(
@@ -1394,6 +1406,10 @@ fn run_exit(run: &RunRow) -> Option<String> {
     ))
 }
 
+/// Decide the request's end from its rows, from the most definite fact to
+/// the least: an end the call wrote, then the detached row that carries a
+/// batch past its call, then the call's own unfinished record, then the
+/// wait, then adopted results.
 fn derive_end(facts: &Facts, context: &Context) -> EndFact {
     let abandoned_wait = facts
         .wait
@@ -1412,6 +1428,8 @@ fn derive_end(facts: &Facts, context: &Context) -> EndFact {
         source,
         quoted: abandoned_wait.clone(),
     };
+    // Before the recorded end: a row recorded `answered` with the
+    // item-suspension marker reads as its hand-off, never as a result.
     if let Some(end) = handoff_end(facts, context) {
         return end;
     }
@@ -1723,10 +1741,25 @@ fn derive_end(facts: &Facts, context: &Context) -> EndFact {
     )
 }
 
-// WHY: `responded_at` is whole seconds, so an answer in the reply's own second cannot
-// be ordered against it and the recorded `answered` stands.
+/// The end of a call whose item suspended on a permission. Its reply was the
+/// item-suspension marker, which is transport control and never the batch's
+/// result: the permission owns the call, and its answer continuing the turn
+/// is the end. A call that hands off records no end (it ends like a park);
+/// one recorded before that reads `answered`, and is told apart by a
+/// permission under its tool call that was still unanswered when the call
+/// answered. `responded_at` is whole seconds, so an answer in the same second
+/// as the reply reads as having come first and the row keeps `answered`:
+/// that second cannot be split, and a real result is never relabelled.
+///
+/// The continuation is delivered only once its `permission_response` turn
+/// has a `started_at`. A successor that reached any other state without
+/// starting (stopped, refused when its result could not be stored) never
+/// ran, and a recorded `resume_error` says why driving it failed.
 fn handoff_end(facts: &Facts, context: &Context) -> Option<EndFact> {
     let row = facts.ledger.as_ref()?;
+    // Raised by this call: a re-driven call under the same tool call raises
+    // its own card later, and only the first one at or after its receipt is
+    // the one its reply handed off to.
     let raised_by_call =
         |permission: &&PermissionRow| permission.created_ms + 999 >= row.received_ms;
     let (permission, marker_ms) = match row.end.as_deref() {
@@ -1870,12 +1903,6 @@ fn build(
         });
     }
     let ledger = facts.ledger;
-    let item_progress = item_progress(
-        request_id,
-        ledger.as_ref(),
-        !matches!(end.kind, "still_running" | "open"),
-        context.now_ms,
-    );
     let wait = facts.wait;
     let detached = facts.detached.map(DetachedRow::from);
     let ids = Ids {
@@ -1981,12 +2008,13 @@ fn build(
         execution,
         live: context.live.clone(),
         progress: context.progress.clone(),
-        item_progress,
         run: facts.run,
         permissions: facts.permissions,
         actions,
     }
 }
+
+// --- Rendering ------------------------------------------------------------
 
 fn machine_link(name: &str) -> String {
     format!("[{name}](cairn://executors/{name})")
@@ -2287,17 +2315,6 @@ fn render(lifecycle: &RequestLifecycle) -> String {
             live.resident_bytes
                 .map_or_else(|| "unread".to_string(), bytes)
         ));
-    }
-    if !lifecycle.item_progress.is_empty() {
-        let single_item = lifecycle
-            .ledger
-            .as_ref()
-            .and_then(|row| row.item_count)
-            .is_none_or(|count| count <= 1);
-        lines.push(String::new());
-        for fact in &lifecycle.item_progress {
-            lines.push(progress_line(fact, single_item));
-        }
     }
 
     if let Some(progress) = &lifecycle.progress {

@@ -1,3 +1,11 @@
+//! The data-free discriminant of [`crate::CairnResource`].
+//!
+//! `CairnResource::kind()` maps each variant here 1:1, and the resource
+//! contract table in `cairn-common` is keyed by it.
+
+/// Data-free mirror of `CairnResource` used to key the table and to enumerate
+/// resources for the parity test. `CairnResource::kind()` maps each variant
+/// here 1:1.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResourceKind {
     Project,
@@ -8,7 +16,10 @@ pub enum ResourceKind {
     ProjectPosts,
     ProjectTenets,
     ProjectTenet,
-    ProjectAll,
+    ProjectCamps,
+    ProjectCamp,
+    ProjectCampMembers,
+    ProjectCampPosts,
     ProjectCodemap,
     ProjectQueue,
     ProjectMap,
@@ -172,9 +183,13 @@ pub enum ResourceKind {
     InferenceRuns,
     InferenceRun,
     Bug,
+    /// Install-local journal ledger, not a rebuild request endpoint.
     Rebuilds,
+    /// A single ingested rebuild record.
     Rebuild,
+    /// The machine notice senders that wake threads.
     Reporters,
+    /// One machine notice sender.
     Reporter,
     Skills,
     Skill,
@@ -254,6 +269,7 @@ pub enum ResourceKind {
 }
 
 impl ResourceKind {
+    /// Every kind, for exhaustive enumeration (parity test + advertising).
     pub const ALL: &'static [ResourceKind] = &[
         ResourceKind::Project,
         ResourceKind::ProjectIssues,
@@ -263,7 +279,10 @@ impl ResourceKind {
         ResourceKind::ProjectPosts,
         ResourceKind::ProjectTenets,
         ResourceKind::ProjectTenet,
-        ResourceKind::ProjectAll,
+        ResourceKind::ProjectCamps,
+        ResourceKind::ProjectCamp,
+        ResourceKind::ProjectCampMembers,
+        ResourceKind::ProjectCampPosts,
         ResourceKind::ProjectCodemap,
         ResourceKind::ProjectQueue,
         ResourceKind::ProjectMap,
@@ -508,6 +527,10 @@ impl ResourceKind {
         ResourceKind::ProjectSettings,
     ];
 
+    /// Kebab-lowercased variant name (`Issue` -> `issue`, `NodeArtifact` ->
+    /// `node-artifact`). Single-sourced from the `Debug` variant name so it can
+    /// never drift from the enum; used as the `cairn://help?kind=<slug>`
+    /// selector that the session-scoped affordance pointer targets.
     pub fn slug(self) -> String {
         let name = format!("{self:?}");
         let mut out = String::with_capacity(name.len() + 4);
@@ -524,6 +547,7 @@ impl ResourceKind {
         out
     }
 
+    /// Resolve a [`Self::slug`] back to its kind. `None` for an unknown slug.
     pub fn from_slug(slug: &str) -> Option<ResourceKind> {
         ResourceKind::ALL
             .iter()

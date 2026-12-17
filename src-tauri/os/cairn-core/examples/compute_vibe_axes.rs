@@ -31,14 +31,14 @@
 
 use std::sync::{Arc, Mutex};
 
-use cairn_core_base::account::anon_device::stored_anon_jwt;
+use cairn_core::internal::account::anon_device::stored_anon_jwt;
 
 use cairn_core::internal::embeddings::vibe_axes::{axis_agreement, compute_axes, ClassCounts};
 use cairn_core::internal::embeddings::vibe_recompute::{
     embed_sample, learn_until_settled, load_stored_axes, Budget,
 };
 use cairn_core::internal::embeddings::{gateway_embedder, AxisSet, SpaceKeeper, VibeState};
-use cairn_core_base::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
+use cairn_core::internal::storage::{LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS};
 
 fn flag<T: std::str::FromStr>(args: &[String], name: &str) -> Option<T> {
     args.iter()

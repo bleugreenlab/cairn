@@ -1,3 +1,9 @@
+//! First-class remote executor lifecycle commands.
+//!
+//! The CLI verifies key-based SSH authentication and can help an interactive
+//! operator establish it. The runner remains the sole owner of enrollment,
+//! installation, supervision, and teardown.
+
 use crate::invoke_client::InvokeClient;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -180,8 +186,13 @@ fn classify_ssh_probe(output: &Output) -> SshProbeFailure {
     }
 }
 
-// WHY: ssh exits 255 for its own failures; any other status means a shell ran, and Windows
-// OpenSSH's cmd.exe rejects `true` with 1.
+/// Read an authentication probe's outcome from ssh's exit status.
+///
+/// ssh exits 255 for its own failures (connect, host key, authentication) and
+/// otherwise passes through the remote command's status. Any other status means
+/// a shell ran as the user, which is all the probe asks — whether that shell
+/// accepted the probe word is irrelevant, and a Windows host whose OpenSSH
+/// default shell is cmd.exe rejects `true` with status 1.
 fn ssh_probe_verdict(output: &Output) -> Result<(), SshProbeFailure> {
     match output.status.code() {
         Some(255) | None => Err(classify_ssh_probe(output)),
@@ -346,6 +357,8 @@ struct MutationResult {
     os: Option<String>,
     arch: Option<String>,
     attach_state: String,
+    /// What a removed machine's host still holds until its executor next dials
+    /// in and uninstalls itself. Absent means nothing was left there.
     left_on_host: Option<LeftOnHost>,
 }
 
@@ -355,6 +368,9 @@ struct LeftOnHost {
     summary: String,
 }
 
+/// What starting an enrollment answers with. The SSH bootstrap behind it takes
+/// minutes, so the runner hands back the operation to watch rather than holding
+/// the request open.
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EnrollmentStarted {
@@ -383,6 +399,9 @@ impl EnrollmentOperation {
     }
 }
 
+/// Follow an enrollment to its end, printing each phase the runner actually
+/// reaches. This is the same operation record the app renders; the CLI is one
+/// more reader of it, not a second implementation of waiting.
 async fn follow_enrollment(
     client: &InvokeClient,
     started: &EnrollmentStarted,
@@ -431,8 +450,10 @@ async fn follow_enrollment(
     }
 }
 
-// WHY: mirrors EnrollmentPhase::label in cairn-core, which this crate does not depend on; an
-// unknown phase from a newer runner prints as sent.
+/// The runner's phase in the words it uses itself (`EnrollmentPhase::label`
+/// in cairn-core, which this crate does not depend on). A phase this table
+/// does not know is printed as it came: a newer runner's step is not a
+/// failure.
 fn phase_label(phase: &str) -> &str {
     match phase {
         "queued" => "waiting for another enrollment or removal of this machine to finish",
@@ -454,6 +475,9 @@ fn phase_label(phase: &str) -> &str {
     }
 }
 
+/// Only a runner reached through the default local callback shares this shell's
+/// SSH keys and agent; one reached through an explicit callback (an `ssh -L`
+/// forward, an agent shell) may live on another machine entirely.
 fn shares_callers_ssh_environment(explicit_callback: Option<&str>) -> bool {
     explicit_callback.is_none()
 }
@@ -813,6 +837,8 @@ mod tests {
         );
     }
 
+    /// A removal never reaches the host, so its confirmation says what the
+    /// host still holds, in the runner's words, as it decodes from the wire.
     #[test]
     fn a_removal_says_what_its_host_still_holds() {
         let result: MutationResult = serde_json::from_value(serde_json::json!({
@@ -844,7 +870,7 @@ mod tests {
         use std::os::unix::process::ExitStatusExt;
         #[cfg(windows)]
         use std::os::windows::process::ExitStatusExt;
-        // WHY: a Unix raw wait status carries the exit code in its second byte.
+        // A Unix raw wait status carries the exit code in its second byte.
         #[cfg(unix)]
         let raw = i32::from(code) << 8;
         #[cfg(windows)]

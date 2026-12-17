@@ -1,21 +1,20 @@
-//! Persist the runner build seen at boot, and tell each project when it
-//! changed.
+//! Persist the runner build seen at boot, and tell base camp when it changed.
 //!
-//! A rebuild concerns every thread, so it is one project-wide notice per
-//! active project, never a list of threads: the fact log expands it to the
-//! project's open top-level threads (`crate::project_notice`), and each reads
-//! it passively with its next run.
+//! A rebuild concerns every thread, so it is addressed to each active
+//! project's base camp once, never to a list of threads: the fact log expands
+//! base camp to its members, every open thread (`crate::camps`), and each
+//! reads it passively with its next run.
 //!
 //! A project outside the activity window is still told when a rebuild
 //! subscription of one of its threads fires on this boot: the firing
 //! (`orchestrator::wakes::rebuild`) mints that project's notice through
-//! [`announce_project`], so the subscriber's wake rides beside its notice.
+//! [`announce_project`], so the subscriber's wake rides beside its camp fact.
 
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// A project is told about a rebuild when one of its threads took a turn this
 /// recently. A project nobody is working in hears about the next rebuild after
@@ -36,7 +35,7 @@ pub struct BuildChange {
 ///
 /// The obligation is written in the same transaction that advances the build
 /// identity, so the identity can never be acknowledged without the notice it
-/// owes being recorded: a crash before every project is told, or a failed
+/// owes being recorded: a crash before every base camp is told, or a failed
 /// mint, leaves it in place for the next boot to finish. An owed notice keeps
 /// its original starting build across further rebuilds, so one notice spans
 /// them all; a rebuild back to that starting build owes nothing. A first boot
@@ -110,7 +109,7 @@ pub async fn record_boot(
     .await
 }
 
-/// Clear the owed notice once every project was told about `change`. Only
+/// Clear the owed notice once every base camp was told about `change`. Only
 /// the exact obligation clears: one a later boot replaced stays owed.
 pub async fn settle(db: &LocalDb, change: &BuildChange) -> DbResult<()> {
     db.execute(
@@ -168,7 +167,7 @@ pub fn notice_identity(change: &BuildChange, project_id: &str) -> String {
     )
 }
 
-/// Tell one project about `change`: one project-wide notice, however many
+/// Tell one project's base camp about `change`: one fact, however many
 /// threads the project has. Returns the row id, or `None` when the project
 /// was already told. When this build's search index upgrade waits for the
 /// operator, the notice names that request and links it.
@@ -198,15 +197,15 @@ async fn announce_project_linking(
             " Ordinary search stays available. The search index upgrade, {uri}, needs operator approval."
         ));
     }
-    crate::project_notice::notify_project(
+    crate::camps::notify_camp(
         orch,
-        crate::project_notice::ProjectNotice {
+        crate::camps::CampNotice {
             project_id,
             project_key,
-            kind: crate::project_notice::REBUILD_NOTICE_KIND,
+            camp_slug: crate::models::BASE_CAMP_SLUG,
+            kind: "rebuild",
             identity: notice_identity(change, project_id),
             summary,
-            author: None,
             detail_uri: upgrade.map(str::to_string),
             actor_job_id: None,
         },
@@ -214,7 +213,8 @@ async fn announce_project_linking(
     .await
 }
 
-/// Address one rebuild notice to every active project in every open database, and settle the obligation only when nothing failed.
+/// Address one rebuild notice to the base camp of every active project in
+/// every open database, and settle the obligation only when nothing failed.
 /// Each project's notice identity is [`notice_identity`], so an announcement
 /// retried at a later boot mints only what it did not mint before.
 pub async fn announce(orch: &Orchestrator, change: &BuildChange) -> Announced {
@@ -223,7 +223,7 @@ pub async fn announce(orch: &Orchestrator, change: &BuildChange) -> Announced {
     // Filed before any notice is minted, so each one can link it. The request
     // is install-scoped and stands whether or not any project is told. A
     // filing that failed leaves the notice owed, so the next boot asks again
-    // rather than telling projects without the link.
+    // rather than telling base camps without the link.
     let upgrade = match crate::operator_requests::search_upgrade::ensure_filed(orch).await {
         Ok(request) => request.map(|request| request.uri),
         Err(error) => {
@@ -255,7 +255,9 @@ pub async fn announce(orch: &Orchestrator, change: &BuildChange) -> Announced {
                 Ok(None) => {}
                 Err(error) => {
                     failures += 1;
-                    log::warn!("could not tell {project_key} about the rebuild: {error}")
+                    log::warn!(
+                        "could not tell {project_key}'s base camp about the rebuild: {error}"
+                    )
                 }
             }
         }
@@ -278,7 +280,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_owed_notice_survives_reboots_until_it_is_settled() {
-        let db = cairn_core_base::storage::migrated_test_db("build-change.db").await;
+        let db = crate::storage::migrated_test_db("build-change.db").await;
         assert_eq!(record_boot(&db, "1.0.0", "a", 100).await.unwrap(), None);
         assert_eq!(record_boot(&db, "1.0.0", "a", 110).await.unwrap(), None);
         let change = record_boot(&db, "1.0.1", "c", 130).await.unwrap().unwrap();
@@ -303,7 +305,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rebuild_back_to_the_owed_start_owes_nothing() {
-        let db = cairn_core_base::storage::migrated_test_db("build-change-back.db").await;
+        let db = crate::storage::migrated_test_db("build-change-back.db").await;
         record_boot(&db, "1", "a", 1).await.unwrap();
         assert!(record_boot(&db, "2", "b", 2).await.unwrap().is_some());
         assert_eq!(record_boot(&db, "1", "a", 3).await.unwrap(), None);

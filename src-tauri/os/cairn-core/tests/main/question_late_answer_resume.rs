@@ -10,7 +10,7 @@ use crate::question_late_answer_resume_fixtures::{
 
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::host_wait_successor::HostWaitContinuation;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 
 use cairn_db::turso::params;
 use std::sync::Arc;

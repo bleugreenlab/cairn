@@ -1,3 +1,5 @@
+//! Moved from cairn-core `mcp/handlers/run/adopted.rs` (`parked_cancel_tests`).
+
 use cairn_core::internal::runs::batches::adopted::parked_cancel_testing::*;
 use cairn_core::internal::runs::batches::adopted::*;
 use cairn_core::internal::runs::batches::detached;
@@ -36,6 +38,7 @@ async fn a_parked_publication_cancel_is_sealed_with_its_adopted_report() {
         report,
         cairn_core::internal::runs::batches::cancel::CancelReport::AlreadySettling
     );
+    // Another principal must not replace the original cause.
     detached::record_publication_cancel(&db, "parked-note", "second")
         .await
         .unwrap();
@@ -63,6 +66,8 @@ async fn a_parked_publication_cancel_is_sealed_with_its_adopted_report() {
     .await;
     assert!(page.contains(&format!("Cancel: {note}.")), "{page}");
 
+    // The claim predates the cancel; sealing reads the durable note at the
+    // write boundary, not a snapshot captured before publication awaited.
     db.execute(
         "INSERT INTO run_batch_adopted_outcomes(request_id,attempt_id,job_id,executor_id,machine,outcome_json,state,received_ms,claimed_by_incarnation)
          VALUES('parked-note','attempt-1','job-1','executor','machine','{}','publishing',1,'incarnation')",
@@ -86,6 +91,8 @@ async fn a_parked_publication_cancel_is_sealed_with_its_adopted_report() {
         .await
         .unwrap()
         .is_none());
+    // A cancel crossing the report's sealing boundary cannot create a
+    // note the immutable report could no longer carry.
     db.execute("UPDATE agent_waits SET condition_json=json_remove(condition_json,'$.settlement.late_cancel') WHERE id='wait-note'", ()).await.unwrap();
     detached::record_publication_cancel(&db, "parked-note", "after-seal")
         .await

@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
 
+/// Normalized per-turn context occupancy for live token-awareness surfaces.
+///
+/// `used_tokens` is the latest turn's full input prompt plus that turn's output.
+/// It is not cumulative across turns.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextTokenState {
@@ -13,8 +17,9 @@ pub struct ContextTokenState {
     pub reasoning_tokens: Option<i64>,
     pub last_output_tokens: Option<i64>,
     pub captured_at: i64,
-    // WHY: Antigravity reports an estimate and no context window, so there is no
-    // fraction to show.
+    /// `used_tokens` is the provider's estimate of what the model last saw,
+    /// not a measured occupancy, and the window is unknown, so there is no
+    /// fraction to show (Antigravity's last model call).
     #[serde(default)]
     pub estimate: bool,
 }
@@ -24,10 +29,13 @@ pub struct ContextTokenEventSnapshot {
     pub run_id: String,
     pub session_id: String,
     pub backend: String,
+    /// The session's effective model: selected, else what the provider named.
     pub model: Option<String>,
-    // WHY: Claude's system:init names the resolved model, which can be more specific
-    // than the selected alias, and modelUsage carries Claude's per-model report.
+    /// The model the provider itself named the session's model as (Claude's
+    /// `system:init`), which can be more specific than the selected alias.
     pub resolved_model: Option<String>,
+    /// The `modelUsage` object of the session's latest top-level result since
+    /// its latest init: Claude's own per-model report, window included.
     pub model_usage: Option<serde_json::Value>,
     pub input_tokens: Option<i64>,
     pub cache_read_tokens: Option<i64>,
@@ -41,8 +49,7 @@ impl ContextTokenEventSnapshot {
     pub fn into_state(self, context_window: Option<i64>) -> ContextTokenState {
         let input_tokens = self.input_tokens.unwrap_or(0);
         let output_tokens = self.output_tokens.unwrap_or(0);
-        // WHY: every backend persists these components disjointly, so the sum counts
-        // each token once.
+        // Persisted token components are disjoint for every backend.
         let used_tokens = input_tokens
             + self.cache_create_tokens.unwrap_or(0)
             + self.cache_read_tokens.unwrap_or(0)

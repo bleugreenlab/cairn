@@ -1,3 +1,5 @@
+//! Workflow PR publication against a managed branch.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -7,18 +9,26 @@ use cairn_db::turso::params;
 use cairn_core::github::cli::OriginRepo;
 use cairn_core::internal::execution::actions::{extract_pr_details, find_implementation_context};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::services::GitClient;
+use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::merge_requests::port::PrOpened;
 use cairn_core::models::ActionRun;
-use cairn_core_base::services::GitClient;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
+/// Handle a first-class PR node: open the PR with the same mechanics the legacy
+/// `create_pr` action used, link the `merge_requests` row to the producing
+/// builder job, and fire the fixed `open` port. The action_run is left `Running`;
+/// the shared `complete_action_run` flips it to `Blocked` (holding the DAG open
+/// while the PR awaits merge/close). See CAIRN-1220.
 pub async fn handle_pr_node(
     orch: &Orchestrator,
     action_run: &ActionRun,
     inputs: HashMap<String, serde_json::Value>,
 ) -> Result<PrOpened, String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
-        .await?;
+    let db = cairn_core::internal::execution::routing::owning_db_for_execution(
+        &orch.db,
+        &action_run.execution_id,
+    )
+    .await?;
     let implementation = find_implementation_context(orch, action_run).await?;
     let (title, body) = extract_pr_details(&inputs, orch, action_run).await?;
 
@@ -50,11 +60,18 @@ pub async fn handle_pr_node(
     Ok(opened)
 }
 
+/// Where PR-creation `gh` commands run: the user's project checkout, with the
+/// repository pinned to origin's ([`OriginRepo`]), while branch publication and
+/// head resolution operate only on the runner-owned shared store.
 #[derive(Clone)]
 struct PrVcs {
+    /// cwd for `gh`: the project checkout supplies remote configuration only.
     gh_cwd: PathBuf,
-    jj: cairn_core_base::jj::JjEnv,
+    /// The jj driver for the shared store.
+    jj: cairn_core::internal::jj::JjEnv,
+    /// The job's branch / jj bookmark name.
     branch: String,
+    /// Cairn home, for locating the shared jj store of the project.
     config_dir: PathBuf,
 }
 
@@ -62,18 +79,29 @@ impl PrVcs {
     fn resolve(orch: &Orchestrator, repo_path: &str, branch: &str) -> Self {
         Self {
             gh_cwd: PathBuf::from(repo_path),
-            jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+            jj: cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir),
             branch: branch.to_string(),
             config_dir: orch.config_dir.clone(),
         }
     }
 
+    /// Does the PR target have a usable `origin`? Checked in `gh_cwd` (the
+    /// project checkout); the jj workspace itself has no remote.
     fn has_remote(&self) -> bool {
-        cairn_core_base::git::has_remote(&self.gh_cwd)
+        cairn_core::internal::git::has_remote(&self.gh_cwd)
     }
 
+    /// Publish the runner-owned bookmark to origin from the shared store,
+    /// through the same recovering wrapper every other managed push uses.
+    ///
+    /// Fails closed. This push is a precondition of opening a pull request, not
+    /// a best-effort side errand: a swallowed failure here is how a create-pr
+    /// artifact came to describe a pull request over a branch that had never
+    /// reached GitHub. The push itself verifies that origin ended up holding
+    /// what was published, so a success here is a fact rather than an exit code.
+    /// Answers the head it pushed (`None` without an `origin`).
     async fn publish(&self, orch: &Orchestrator) -> Result<Option<String>, String> {
-        let store = cairn_core_base::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
+        let store = cairn_core::internal::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
         cairn_core::internal::orchestrator::base_advance::publish_managed_branch_from_host(
             orch,
             &store,
@@ -88,8 +116,9 @@ impl PrVcs {
         })
     }
 
+    /// Resolve the runner-owned logical bookmark recorded as the merge request head.
     async fn head_sha(&self) -> Result<String, String> {
-        let store = cairn_core_base::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
+        let store = cairn_core::internal::jj::project_store_dir(&self.config_dir, &self.gh_cwd);
         cairn_vcs::resolve_coordinate(&store, &self.branch)
             .await
             .map_err(|error| error.to_string())
@@ -140,8 +169,21 @@ async fn resolve_effective_pr_base(
         });
     }
 
-    let store = cairn_core_base::jj::project_store_dir(&vcs.config_dir, vcs.gh_cwd.as_path());
-    if cairn_core_base::jj::is_jj_dir(&store) {
+    // A coordinator integration branch lives as a bookmark in the shared jj
+    // store, and `open_or_update_github_pr` publishes it to origin on demand
+    // right before opening the PR (see `ensure_base_branch_on_origin`). So a base
+    // that still resolves in the store is live even when it has not been pushed
+    // yet — the case of a brand-new Feature coordinator that has not landed (or
+    // pushed) any commits when its first child opens a PR. The store, not origin,
+    // is the source of truth: probing origin alone would find no ref and wrongly
+    // rewrite the base to the project default branch, collapsing the child onto
+    // `main`. The origin probe below still handles a base that no longer resolves
+    // in the store (the parent coordinator was reclaimed).
+    // Read at the store's one settled operation, so the answer settles
+    // nothing. A store that cannot answer leaves the base unknown, which is
+    // never a reason to substitute the default branch.
+    let store = cairn_core::internal::jj::project_store_dir(&vcs.config_dir, vcs.gh_cwd.as_path());
+    if cairn_core::internal::jj::is_jj_dir(&store) {
         let unknown = |error: String| {
             format!(
                 "whether PR base branch `{recorded_base}` still exists is unknown ({error}); the \
@@ -149,7 +191,7 @@ async fn resolve_effective_pr_base(
             )
         };
         let pinned = vcs.jj.pin_settled_read(&store).map_err(unknown)?;
-        if cairn_core_base::jj::bookmark_commit_checked(&pinned, &store, recorded_base)
+        if cairn_core::internal::jj::bookmark_commit_checked(&pinned, &store, recorded_base)
             .map_err(unknown)?
             .is_some()
         {
@@ -161,8 +203,11 @@ async fn resolve_effective_pr_base(
         }
     }
 
-    match cairn_core_base::git::live_origin_branch_exists(git, vcs.gh_cwd.as_path(), recorded_base)
-    {
+    match cairn_core::internal::git::live_origin_branch_exists(
+        git,
+        vcs.gh_cwd.as_path(),
+        recorded_base,
+    ) {
         Ok(true) => Ok(EffectivePrBase {
             branch: recorded_base.to_string(),
             original: Some(recorded_base.to_string()),
@@ -213,6 +258,26 @@ fn pr_body_with_effective_base_note(
     }
 }
 
+/// Record the branch HEAD as the merge_request's `head_sha` and fire the
+/// in-process PR-open review edge. The single shared tail of both in-process
+/// PR-opening paths — the legacy `create_pr` action and
+/// the first-class PR node ([`handle_pr_node`]) — so the two cannot diverge.
+///
+/// CAIRN-1891: the PR is open in-process right now. The webhook PR-open edge can
+/// be missed (the relay WebSocket can be disconnected when GitHub delivers the
+/// `opened` event, and reconnect fetches 0 missed events), so this is the
+/// reliable, in-process edge. Recording `head_sha` FIRST makes this edge and the
+/// (later) webhook edge compute the SAME review fingerprint — the webhook's
+/// `pull_request.head.sha` is this same commit — and the shared creator's
+/// fingerprint-dedup collapses them to exactly one wake. It also keeps
+/// `merge_requests.head_sha` non-NULL on the PR-node path, so the review
+/// fingerprint uses the precise head-SHA form rather than degrading to the
+/// diffstat. Fires for local PRs too (no webhook ever comes).
+///
+/// CAIRN-2410: `handle_pr_node` (the modern first-class PR node) must call this
+/// too. Without it, a builder's `create-pr` artifact auto-confirms and the PR
+/// opens in a window where the drain/wake liveness predicate reads the review as
+/// dead, so an idle coordinator loses the child-PR review wake entirely.
 async fn fire_pr_open_review(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -222,8 +287,9 @@ async fn fire_pr_open_review(
     branch_name: &str,
     published_head: Option<&str>,
 ) {
-    let store = cairn_core_base::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
-    // WHY: owner commits and replays advance head_sha under this lock; without it a stale read overwrites a newer head.
+    // Serialize the initial projection with later owner commits and replay.
+    // Otherwise a read before an advance could overwrite its newer PR head.
+    let store = cairn_core::internal::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
     let guard = orch
         .acquire_jj_store_lock(
             &store,
@@ -231,6 +297,11 @@ async fn fire_pr_open_review(
             "record opened PR head",
         )
         .await;
+    // The head the push carried is what the PR shows. The bookmark may have
+    // moved since (a delivery producer keeps committing after it publishes),
+    // and labelling the PR with that newer head would start its review on a
+    // commit GitHub does not have. Only a local PR, which pushed nothing,
+    // reads the bookmark.
     let head_sha = match published_head {
         Some(head) => Ok(head.to_string()),
         None => vcs.head_sha().await,
@@ -255,6 +326,13 @@ async fn fire_pr_open_review(
     }
 }
 
+/// Open or update the pull request owned by an existing durable job.
+///
+/// This is the canonical boundary for callers that already own a branch. It
+/// deliberately receives the owning database because execution routing is part
+/// of the caller's sealed context. The merge-request row is seeded before the
+/// potentially slow publication, then promoted with remote metadata only after
+/// the open succeeds.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_pr_for_job(
     orch: &Orchestrator,
@@ -267,7 +345,7 @@ pub async fn open_pr_for_job(
     title: &str,
     body: Option<&str>,
 ) -> Result<PrOpened, String> {
-    let repository = cairn_core_base::projects::crud::resolve_project_repository(
+    let repository = cairn_core::projects::crud::resolve_project_repository(
         &orch.db,
         project_id,
         &orch.config_dir,
@@ -289,7 +367,7 @@ pub async fn open_pr_for_job(
     let body = pr_body_with_effective_base_note(body, &effective_base);
     let now = chrono::Utc::now().timestamp() as i32;
     let store =
-        cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository.local_repo_path);
+        cairn_core::internal::jj::project_store_dir(&orch.config_dir, &repository.local_repo_path);
     let record = MergeRequestRecord {
         producing_job_id,
         project_id,
@@ -335,6 +413,8 @@ pub async fn open_pr_for_job(
             .ok_or_else(|| format!("Could not parse PR number from URL: {pr_url}"))?;
         Some((pr_url, pr_number))
     } else {
+        // Without an origin nothing is pushed: the head the step seals is
+        // the bookmark as it reads now.
         published_head = vcs.head_sha().await.ok();
         None
     };
@@ -415,6 +495,15 @@ pub async fn open_pr_for_job(
     })
 }
 
+/// Publish the branch, then open its pull request or update the one it has.
+/// Answers the PR's URL and the head the push carried.
+///
+/// The existing PR is looked up before anything is created: an earlier attempt
+/// whose creation reached GitHub but whose answer was lost is found and
+/// updated, never duplicated. Only gh's own "no pull requests found" proves
+/// there is none; any other lookup failure stops the attempt with nothing
+/// created. A PR for the branch that was closed or merged is refused rather
+/// than replaced, so a filer's close is never silently undone.
 async fn open_or_update_github_pr(
     orch: &Orchestrator,
     vcs: &PrVcs,
@@ -441,6 +530,8 @@ async fn open_or_update_github_pr(
         {
             return Ok(pr_url);
         }
+        // The PR is opened from the project checkout, which sits on the user's
+        // branch rather than the agent branch, so the head is named explicitly.
         let output = origin
             .pr_create(
                 &vcs.gh_cwd,
@@ -463,6 +554,7 @@ async fn open_or_update_github_pr(
             return Err(format!("gh pr create failed: {}", stderr));
         }
 
+        // Created between the lookup and the create: update it.
         log::info!(
             "PR already exists for branch {}, updating instead",
             branch_name
@@ -476,6 +568,9 @@ async fn open_or_update_github_pr(
     Ok((pr_url, pushed))
 }
 
+/// Update the open pull request whose head is `branch_name` and answer its URL,
+/// or `None` when gh proves the branch has none. From the project checkout the
+/// current branch is not the agent branch, so the PR is found by its head.
 fn update_existing_github_pr(
     origin: &OriginRepo,
     checkout: &std::path::Path,
@@ -530,8 +625,22 @@ fn update_existing_github_pr(
     Ok(Some(pr_url))
 }
 
+/// Ensure a non-default base branch exists on origin before opening a PR against
+/// it. A git worktree shares the project's remotes, so the base ref is pushed
+/// from `gh_cwd`. A jj integration-branch base (e.g. a Coordinator's
+/// `agent/CAIRN-<n>-coordinator-<k>`) lives only as a bookmark in the shared
+/// store — the project checkout has no local ref for it — so it is published
+/// from the store instead.
+/// How many times [`reconcile_github_pr_base`] follows a target that moves
+/// while it is retargeting the remote.
 const PR_BASE_RECONCILE_ATTEMPTS: usize = 3;
 
+/// Bring the remote pull request's base to the target its merge-request row
+/// records. The open asked the remote for `requested`, resolved before the
+/// network I/O; a repoint that landed meanwhile kept the row's target, so the
+/// remote can lag it. Runs with no store guard or reservation held. The row is
+/// re-read after every edit and the newest target wins, so a stale target never
+/// overrides one recorded during the retarget; the follow is bounded.
 async fn reconcile_github_pr_base<R, RF, E, EF>(
     mut read_target: R,
     mut edit_base: E,
@@ -598,6 +707,13 @@ async fn edit_github_pr_base(
     .map_err(|error| format!("pull request retarget task failed: {error}"))?
 }
 
+/// Publish a pull request's base branch to origin when the remote cannot
+/// already hold it, so the pull request can target it.
+///
+/// The push goes through the one managed-branch publication funnel, which
+/// admits the branch's writer and keeps the store's operation log serialized;
+/// a raw `jj git push` records an operation and tracking state, so it is never
+/// run beside it.
 async fn ensure_base_branch_on_origin(
     orch: &Orchestrator,
     vcs: &PrVcs,
@@ -611,15 +727,19 @@ async fn ensure_base_branch_on_origin(
     if !needed {
         return Ok(());
     }
-    let store = cairn_core_base::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
-    if !cairn_core_base::jj::is_jj_dir(&store) {
+    // The base bookmark lives in the shared store, not the project checkout.
+    // A base the store does not hold is one origin already carries (the
+    // effective base keeps only a base the store or origin holds), so there is
+    // nothing to publish; a store that cannot answer is not that case.
+    let store = cairn_core::internal::jj::project_store_dir(&vcs.config_dir, &vcs.gh_cwd);
+    if !cairn_core::internal::jj::is_jj_dir(&store) {
         return Ok(());
     }
     let unknown = |error: String| {
         format!("could not tell whether PR base `{base_branch}` needs publishing: {error}")
     };
     let pinned = vcs.jj.pin_settled_read(&store).map_err(unknown)?;
-    if cairn_core_base::jj::bookmark_commit_checked(&pinned, &store, base_branch)
+    if cairn_core::internal::jj::bookmark_commit_checked(&pinned, &store, base_branch)
         .map_err(unknown)?
         .is_none()
     {
@@ -634,6 +754,9 @@ async fn ensure_base_branch_on_origin(
     .map(|_| ())
 }
 
+/// A fork's upstream is read-only: its branches are never published to origin,
+/// whichever spelling names them (`upstream/<branch>` in Git, `<branch>@upstream`
+/// in jj).
 fn refuse_upstream_base(base_branch: &str) -> Result<(), String> {
     if base_branch.starts_with("upstream/") || base_branch.ends_with("@upstream") {
         return Err(format!(
@@ -644,6 +767,9 @@ fn refuse_upstream_base(base_branch: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether `base_branch` must be pushed for a pull request to target it: not
+/// `HEAD`, not a remote ref, and not origin's own default branch. An upstream
+/// branch is refused, never published.
 fn base_needs_publication(vcs: &PrVcs, base_branch: &str) -> Result<bool, String> {
     refuse_upstream_base(base_branch)?;
     let gh_cwd = vcs.gh_cwd.as_path();
@@ -670,6 +796,8 @@ fn base_needs_publication(vcs: &PrVcs, base_branch: &str) -> Result<bool, String
     Ok(base_branch != default_branch)
 }
 
+/// Authoritative publication revision: the producer's Create-PR artifact and
+/// the implementation branch/head. Missing coordinates never authorize retry.
 pub async fn pr_publish_input_revision(
     orch: &Orchestrator,
     action_run: &ActionRun,
@@ -678,7 +806,11 @@ pub async fn pr_publish_input_revision(
     let Some(parent) = action_run.parent_job_id.as_deref() else {
         return Ok(None);
     };
-    let db = cairn_core_base::routing::owning_db_for_action_run(&orch.db, &action_run.id).await?;
+    let db = cairn_core::internal::execution::routing::owning_db_for_action_run(
+        &orch.db,
+        &action_run.id,
+    )
+    .await?;
     let artifact = db.query_all(
         "SELECT id, version FROM artifacts WHERE job_id = ?1 AND artifact_type = 'create-pr' ORDER BY version DESC, updated_at DESC, id DESC LIMIT 1",
         (parent.to_owned(),),
@@ -712,6 +844,7 @@ pub async fn pr_publish_input_revision(
     )))
 }
 
+/// What a pull-request open records on its merge-request row.
 struct MergeRequestRecord<'a> {
     producing_job_id: &'a str,
     project_id: &'a str,
@@ -719,7 +852,10 @@ struct MergeRequestRecord<'a> {
     title: &'a str,
     body: Option<&'a str>,
     source_branch: &'a str,
+    /// The job's declared base as this open read it, before it resolved
+    /// `target_branch` from it.
     declared_base: Option<&'a str>,
+    /// The target the open resolved and asked the remote for.
     target_branch: &'a str,
     is_local: bool,
 }
@@ -728,6 +864,13 @@ fn declared(base: Option<&str>) -> Option<&str> {
     base.map(str::trim).filter(|base| !base.is_empty())
 }
 
+/// Record a pull-request open on its merge-request row, serialized with the
+/// declared-base relationship: the source branch's reservation (so a landing
+/// that holds it across its push cannot be overtaken), then the store guard
+/// (so a repoint cannot land between the re-read and the write), then a short
+/// SQL-only transaction. Neither is held across the open's network I/O; each of
+/// the open's two writes takes them afresh. `seeded` is the row an earlier
+/// write of this same open created. Returns the row's id.
 async fn record_merge_request(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -758,6 +901,15 @@ async fn record_merge_request(
     write_merge_request_row(db, store, &guard, &reservation, record, seeded, github, now).await
 }
 
+/// The merge-request write itself, under the witnesses
+/// [`record_merge_request`] takes. SQL only: `LocalDb::write` may rerun it.
+///
+/// The target is re-derived from the job's declared base as it stands now. When
+/// that base moved after the open read it, a repoint has already re-targeted the
+/// row, so the row keeps its target (or, new, takes the current declared base or
+/// project default) rather than the stale one the open resolved. A merged row is
+/// a landing record: it is never reopened or re-targeted, only given the
+/// remote's facts, and a fresh open after it gets a row of its own.
 #[allow(clippy::too_many_arguments)]
 async fn write_merge_request_row(
     db: &LocalDb,
@@ -857,6 +1009,9 @@ async fn write_merge_request_row(
                 let existing_id = row.text(0)?;
                 let existing_target = row.opt_text(1)?.unwrap_or_else(|| "main".to_string());
                 let status = row.text(2)?;
+                // A job has one merge-request row, and a merged one is its
+                // landing record. A fresh open must neither reopen it nor add a
+                // second row, so it is refused here, before any network I/O.
                 if status == "merged" && seeded.is_none() {
                     return Err(DbError::internal(format!(
                         "job {producing_job_id}'s pull request already landed (merge request \
@@ -886,7 +1041,12 @@ async fn write_merge_request_row(
                 } else {
                     resolved_target
                 };
-                // WHY: each open runs this twice (seed, then result), so assignment would let the seed erase an earlier open's binding.
+                // COALESCE, not assignment: this write runs twice per open —
+                // once to seed the row before the slow push, once to record the
+                // result. A plain assignment lets the seeding call erase a
+                // binding an earlier open established, so a retry whose open then
+                // fails strands an artifact that used to know its pull request.
+                // Publication facts are promoted here, never withdrawn.
                 conn.execute(
                     "UPDATE merge_requests
                      SET job_id = ?1,
@@ -979,8 +1139,10 @@ async fn write_merge_request_row(
     .map_err(|e| format!("Failed to record merge_request: {}", e))
 }
 
+/// A merge request set open for `job_id` at `now`: its PR entry opens, and the
+/// job's artifact reviews end, the PR's own lifecycle being its approval.
 async fn merge_request_opened_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &cairn_core::internal::storage::TrackedConnection,
     mr_id: &str,
     job_id: &str,
     now: i64,
@@ -992,7 +1154,7 @@ async fn merge_request_opened_conn(
 }
 
 async fn validate_merge_request_job(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &cairn_core::internal::storage::TrackedConnection,
     job_id: &str,
     project_id: &str,
     source_branch: &str,
@@ -1018,6 +1180,9 @@ async fn validate_merge_request_job(
     Ok(())
 }
 
+/// Record the PR head commit SHA on the open merge_request for `job_id`
+/// (CAIRN-1891). Set in-process at PR creation from the builder's worktree HEAD
+/// so the in-process and webhook PR-open review edges share one fingerprint.
 async fn set_mr_head_sha(db: &LocalDb, job_id: &str, head_sha: &str) -> Result<(), String> {
     let job_id = job_id.to_string();
     let head_sha = head_sha.to_string();
@@ -1041,7 +1206,7 @@ async fn set_mr_head_sha(db: &LocalDb, job_id: &str, head_sha: &str) -> Result<(
 mod tests {
     use super::*;
     use cairn_core::internal::execution::actions::testing::{lock_orchestrator, test_db};
-    use cairn_core_base::services::{testing::MockGitClient, GitOutput, RealGitClient};
+    use cairn_core::internal::services::{testing::MockGitClient, GitOutput, RealGitClient};
     use std::process::Command as StdCommand;
 
     #[test]
@@ -1076,6 +1241,8 @@ mod tests {
         }
     }
 
+    /// Write a merge-request row under a real source reservation and store
+    /// guard, the witnesses production takes in `record_merge_request`.
     async fn write_row(
         db: &LocalDb,
         record: &MergeRequestRecord<'_>,
@@ -1103,6 +1270,8 @@ mod tests {
         write_merge_request_row(db, store, &guard, &reservation, record, seeded, github, 10).await
     }
 
+    /// A project `p-race` with a child job on `agent/p-1-builder` whose
+    /// declared base is `agent/parent`.
     async fn seed_child_job(db: &LocalDb) {
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at) VALUES ('p-race','default','P','p','/tmp/p','main',1,1);
@@ -1114,6 +1283,8 @@ mod tests {
         .unwrap();
     }
 
+    /// The parent merged while the child's open was on the network: the
+    /// repoint moved the job and its row to `main` together.
     async fn repoint_child_to_main(db: &LocalDb) {
         db.execute_script(
             "UPDATE jobs SET base_branch = 'main' WHERE id = 'job-race';
@@ -1242,6 +1413,8 @@ mod tests {
             Some("https://g/pr/8")
         );
 
+        // A job has one merge-request row: a fresh open after the landing is
+        // refused, and the landing record is left exactly as it was.
         write_row(&db, &open, None, None).await.unwrap_err();
         assert_eq!(
             row_text(&db, &seeded, "status").await.as_deref(),
@@ -1300,6 +1473,8 @@ mod tests {
         );
     }
 
+    /// A landing that reserves the source across its push holds the row still:
+    /// the open's write waits for the reservation and lands only after release.
     #[tokio::test]
     async fn the_record_waits_for_a_landing_that_holds_the_source_reservation() {
         let db = std::sync::Arc::new(test_db().await);
@@ -1349,6 +1524,8 @@ mod tests {
             .unwrap();
     }
 
+    /// Drive [`reconcile_github_pr_base`] over a scripted sequence of recorded
+    /// targets (one per read; the last repeats) and return the edits it made.
     async fn reconcile_over(
         targets: &[&str],
         requested: &str,
@@ -1387,6 +1564,8 @@ mod tests {
         assert!(edits.is_empty());
     }
 
+    /// A repoint that lands while the remote is being retargeted wins: the
+    /// row is re-read after the edit and the newer target replaces the older.
     #[tokio::test]
     async fn a_newer_target_is_never_overridden_by_the_stale_one() {
         let (result, edits) = reconcile_over(&["main", "release"], "agent/parent").await;
@@ -1401,6 +1580,7 @@ mod tests {
         assert!(result.unwrap_err().contains("kept moving"));
     }
 
+    /// The body of production function `name` in this file.
     fn production_fn<'a>(source: &'a str, name: &str) -> &'a str {
         let start = source
             .find(&format!("fn {name}("))
@@ -1409,11 +1589,15 @@ mod tests {
         &source[start..end]
     }
 
+    /// A pull request's base reaches origin only through the managed-branch
+    /// publication funnel, never through a raw `jj git push` of its own.
     #[test]
     fn the_pull_request_base_is_published_through_the_managed_funnel() {
         let source = include_str!("action_node.rs");
         let body = production_fn(source, "ensure_base_branch_on_origin");
         assert!(body.contains("publish_managed_branch_from_host("), "{body}");
+        // An absent base is decided from a pinned read before the funnel,
+        // which refuses a branch the store does not hold.
         assert!(body.contains(".pin_settled_read(&store)"), "{body}");
         assert!(
             body.find("bookmark_commit_checked(&pinned")
@@ -1422,6 +1606,8 @@ mod tests {
         );
     }
 
+    /// The effective base's store read is pinned to the settled operation and
+    /// an unknown answer is an error, not a fallback to the default.
     #[test]
     fn the_effective_base_reads_a_pinned_view_and_never_guesses() {
         let source = include_str!("action_node.rs");
@@ -1429,7 +1615,7 @@ mod tests {
         assert!(body.contains(".pin_settled_read(&store)"), "{body}");
         assert!(body.contains("bookmark_commit_checked(&pinned"), "{body}");
         assert!(
-            !body.contains("cairn_core_base::jj::bookmark_commit(&vcs.jj"),
+            !body.contains("cairn_core::internal::jj::bookmark_commit(&vcs.jj"),
             "{body}"
         );
     }
@@ -1464,7 +1650,7 @@ mod tests {
     fn test_pr_vcs_with_repo(repo: &Path) -> PrVcs {
         PrVcs {
             gh_cwd: repo.to_path_buf(),
-            jj: cairn_core_base::jj::environment("jj", Path::new("/tmp/cairn")),
+            jj: cairn_core::internal::jj::environment("jj", Path::new("/tmp/cairn")),
             branch: "agent/p-1-builder".to_string(),
             config_dir: PathBuf::from("/tmp/cairn"),
         }
@@ -1483,6 +1669,10 @@ mod tests {
         );
     }
 
+    /// The canonical origin probe (`git::origin_branch_tip`)
+    /// asks for the fully-qualified ref and reads the answer out of stdout:
+    /// absence is a zero exit with no output, which keeps "origin does not have
+    /// this branch" distinct from "the probe could not run".
     fn expect_live_origin_probe(git: &mut MockGitClient, branch: &'static str, exists: bool) {
         let stdout = if exists {
             format!("1111111111111111111111111111111111111111\trefs/heads/{branch}\n")
@@ -1583,9 +1773,16 @@ mod tests {
     #[tokio::test(flavor = "current_thread")]
     #[serial_test::serial(jj)]
     async fn resolve_effective_pr_base_keeps_unpushed_store_bookmark() {
+        // A brand-new Feature coordinator has sealed its integration bookmark in
+        // the shared jj store but has not pushed it to origin. The recorded child
+        // base must be KEPT: the store is the source of truth, and the branch is
+        // published to origin on demand at PR-create time. The origin-only probe
+        // used to find no ref and wrongly rewrite the base to `main`. The
+        // MockGitClient carries no expectations, so if the origin probe were
+        // reached it would panic — the store short-circuit must win.
         use std::path::Path;
 
-        use cairn_core_base::jj::tests::jj_bin;
+        use cairn_core::internal::jj::tests::jj_bin;
         fn git(repo: &Path, args: &[&str]) {
             let ok = cairn_core::internal::env::git()
                 .args(args)
@@ -1605,6 +1802,7 @@ mod tests {
         let config_dir = temp.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
 
+        // A project git repo on `main` with a base commit.
         let project_repo = temp.path().join("project");
         std::fs::create_dir_all(&project_repo).unwrap();
         git(&project_repo, &["init", "-q", "-b", "main"]);
@@ -1614,11 +1812,13 @@ mod tests {
         git(&project_repo, &["add", "-A"]);
         git(&project_repo, &["commit", "-qm", "init"]);
 
-        let jj = cairn_core_base::jj::environment(&bin, &config_dir);
-        let store_dir = cairn_core_base::jj::project_store_dir(&config_dir, &project_repo);
-        cairn_core_base::jj::ensure_project_store(&jj, &store_dir, &project_repo).unwrap();
+        // Shared jj store + a coordinator workspace whose bookmark is sealed in
+        // the store but never pushed to any origin.
+        let jj = cairn_core::internal::jj::environment(&bin, &config_dir);
+        let store_dir = cairn_core::internal::jj::project_store_dir(&config_dir, &project_repo);
+        cairn_core::internal::jj::ensure_project_store(&jj, &store_dir, &project_repo).unwrap();
         let ws_path = temp.path().join("wt");
-        cairn_core_base::jj::add_workspace(
+        cairn_core::internal::jj::add_workspace(
             &jj,
             &store_dir,
             &ws_path,
@@ -1632,7 +1832,7 @@ mod tests {
         seed_project_with_default_branch(&db, "p-store", "main").await;
         let vcs = PrVcs {
             gh_cwd: project_repo.clone(),
-            jj: cairn_core_base::jj::environment(&bin, &config_dir),
+            jj: cairn_core::internal::jj::environment(&bin, &config_dir),
             branch: "agent/coord-integration".to_string(),
             config_dir: config_dir.clone(),
         };
@@ -1732,6 +1932,11 @@ mod tests {
 
     #[tokio::test]
     async fn upsert_merge_request_persists_inherited_integration_target() {
+        // A Feature coordinator child opens its PR against the coordinator's
+        // integration branch (its inherited `base_branch`). PR creation must
+        // persist that as `merge_requests.target_branch`, not the project
+        // default, because `resolve_merge_mr_context_for_job` and
+        // `merge_pr_for_job` trust the stored target for routing.
         let db = test_db().await;
         db.write(|conn| {
             Box::pin(async move {

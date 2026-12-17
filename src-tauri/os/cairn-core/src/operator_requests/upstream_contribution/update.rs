@@ -244,7 +244,7 @@ async fn identifier_rules(
         .await
         .map_err(|error| format!("the project's config could not be read: {error}"))?,
     );
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (store, head) = (repo.store.clone(), head.to_string());
     blocking("landing settings read", move || {
         crate::orchestrator::landing::identifier_rules(
@@ -540,7 +540,7 @@ pub(crate) fn unbound_identifiers(
 }
 
 /// The newest verdict of each check at `head`, shown and not bound.
-async fn checks_at(db: &cairn_core_base::storage::LocalDb, project_id: &str, head: &str) -> Value {
+async fn checks_at(db: &crate::storage::LocalDb, project_id: &str, head: &str) -> Value {
     let rows = db
         .query_all(
             "SELECT a.check_name, COALESCE(o.verdict_platform, ''), o.verdict
@@ -550,7 +550,7 @@ async fn checks_at(db: &cairn_core_base::storage::LocalDb, project_id: &str, hea
               ORDER BY o.id DESC",
             (project_id.to_string(), head.to_string()),
             |row| {
-                use cairn_core_base::storage::RowExt;
+                use crate::storage::RowExt;
                 Ok((row.text(0)?, row.text(1)?, row.text(2)?))
             },
         )

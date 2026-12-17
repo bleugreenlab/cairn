@@ -1,4 +1,10 @@
+//! Commit-addressable check observation resource.
+//!
+//! Persistence is intentionally accessed through `execution::cache`; resource
+//! code owns only coordinate/query validation and presentation.
+
 use cairn_common::query::{encode_query_params, QueryParam};
+use cairn_core::internal::callback::run_context::project_id_by_key;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::execution::cache::{
     get_check_result_observation_at_revision, get_check_result_observation_by_handle,
@@ -10,7 +16,6 @@ use cairn_core::internal::execution::checks_status::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::branch::resolve_for_read;
-use cairn_core_base::run_context::project_id_by_key;
 
 use cairn_core::internal::execution::check_evidence::{
     reconcile_evidence, EvidenceClass, EvidenceInputs, EvidenceReconciliation,
@@ -29,6 +34,7 @@ struct CheckResultsQuery {
     environment_fingerprint: String,
     status: Option<String>,
     name: Option<String>,
+    /// `None`: every matching test past `offset`.
     limit: Option<usize>,
     offset: usize,
 }
@@ -52,6 +58,8 @@ pub(super) async fn read_project_check_observation(
         Ok(project_id) => project_id,
         Err(error) => return Err(error),
     };
+    // The number first; a legacy 24-hex handle or row UUID still opens the
+    // same row, and the page names the mapping on its first line.
     if let Some(number) = number {
         let id =
             match id_for_number(&db, Numbered::CheckObservation, Some(&project_id), number).await {
@@ -95,6 +103,8 @@ pub(super) async fn read_project_check_observation(
             Err(error) => Err(format!("Unable to read check observation: {error}")),
         };
     };
+    // A UUID is either a raw observation row id or a check request id; only a
+    // lookup tells which, and an address naming neither is simply not found.
     match get_check_result_observation_by_id(db.clone(), &project_id, &uuid) {
         Ok(Some(observation)) => return Ok(legacy(&observation)),
         Ok(None) => {}
@@ -132,6 +142,8 @@ async fn missing_numbered_observation(
     }
 }
 
+/// One ledger row as its permalink page, cited by its `check-observations`
+/// handle; a row recorded before handles existed cites its commit coordinate.
 fn render_ledger_row(
     orch: &Orchestrator,
     db: &std::sync::Arc<cairn_db::storage::LocalDb>,
@@ -168,6 +180,11 @@ fn render_ledger_row(
     .body
 }
 
+/// The lowercase hyphenated form of a 36-character UUID, or `None` for any
+/// other shape. A check request id has this shape, but so does a raw
+/// observation row id, so the shape alone never says which one an address
+/// names; only a lookup does.  Ledger handles are 24 hex characters and never
+/// take this shape.
 pub(super) fn request_handle(handle: &str) -> Option<String> {
     if handle.len() != 36 {
         return None;
@@ -177,6 +194,9 @@ pub(super) fn request_handle(handle: &str) -> Option<String> {
         .map(|uuid| uuid.hyphenated().to_string())
 }
 
+/// A check request's answer as resource lines: pending progress, a settled
+/// verdict with its ledger citation when one was recorded, or why it has none.
+/// Shared by the request resource and anything that renders one request.
 pub(super) fn render_answer_lines(value: &serde_json::Value) -> Vec<String> {
     let text = |value: &serde_json::Value| value.as_str().map(str::to_string);
     let state = value["state"].as_str().unwrap_or("unknown");
@@ -444,6 +464,7 @@ pub(super) async fn read_project_check_results(
         .map(|page| page.body)
 }
 
+/// [`read_project_check_results`] as a page the read view continues in tests.
 pub(super) async fn read_project_check_results_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -469,6 +490,7 @@ pub(super) async fn read_project_check_results_page(
         return Err(format!("Requested revision '{revision}' resolved in a different project; refusing to substitute that commit"));
     }
     let mut query = query;
+    // Pin Workspace HEAD once for both environment selection and alias lookup.
     let resolved_config = if context.is_workspace() || query.environment == "current" {
         Some(
             cairn_core::config::project_source::resolve(
@@ -570,11 +592,18 @@ pub(super) async fn read_project_check_results_page(
     }
 }
 
+/// A check observation is a forensic record — it gets read next to app logs and
+/// transcript turns — so its instants render on the host clock with the clock
+/// named. A bare epoch integer told the reader nothing; an unlabelled stamp
+/// would have invited them to read it on the wrong clock.
 fn millis_stamp(millis: i64) -> String {
     cairn_core::internal::clock::stamp_millis_with_seconds(millis)
         .unwrap_or_else(|| millis.to_string())
 }
 
+/// The machine that ran an observation, as `name (os/arch)`, with the platform
+/// this runner knows the machine by rather than the one the row records, so a
+/// row labelled with the wrong platform reads as wrong beside it.
 fn ran_on(orch: &Orchestrator, observation: &CheckResultObservationProjection) -> Option<String> {
     let executor_id = observation.executor_id.as_deref()?;
     let platform = orch.fleet.executor_platform(executor_id).map_or_else(
@@ -605,6 +634,14 @@ fn verdict_platform_line(
     }
 }
 
+/// The runtime the run measured, beside its platform: a check's runtime
+/// instruments are part of its verdict environment, so two rows a Bun release
+/// apart are different verdicts and the page says which one this is. Every
+/// toolchain the run recorded is named, since the page shows what the run
+/// measured rather than which of it the check declared; one the run was never
+/// probed for (node, on a row older than its probe) is left out rather than
+/// called unrecorded on every such row. Where that Node or Bun came from (the
+/// executor's own pinned copy or the host's) is on the executor's page.
 fn verdict_runtime_line(observation: &CheckResultObservationProjection) -> String {
     let runtime = observation
         .toolchain_fingerprint
@@ -643,6 +680,8 @@ fn render_observation(
     .body
 }
 
+/// The plan audit the lane's headline counts, with each non-report-only finding
+/// named by its identity and excerpt. Nothing for a lane that carries no audit.
 fn plan_audit_lines(observation: &CheckResultObservationProjection) -> Vec<String> {
     let Some(state) = observation.plan_audit_state.as_deref() else {
         return Vec::new();
@@ -706,6 +745,8 @@ fn plan_audit_lines(observation: &CheckResultObservationProjection) -> Vec<Strin
     lines
 }
 
+/// An observation as a page of its tests: the observation's facts, then one
+/// line per test on this page, then the retained output tail.
 fn governing_revision_label(
     revision: Option<&cairn_config::project_source::ConfigRevision>,
 ) -> String {
@@ -719,6 +760,9 @@ fn governing_revision_label(
     }
 }
 
+/// An observation's verdict judged as every surface judges it
+/// ([`observation_verdict`]), or as its run declared it when the store cannot
+/// be read to judge it.
 fn judged_verdict(
     db: &std::sync::Arc<cairn_db::storage::LocalDb>,
     observation: &CheckResultObservationProjection,
@@ -734,6 +778,8 @@ fn judged_verdict(
     )
 }
 
+/// `verdict` is the observation's judged verdict; `None` reads it as its run
+/// declared it.
 #[allow(clippy::too_many_arguments)]
 fn render_observation_page(
     project: &str,
@@ -767,6 +813,8 @@ fn render_observation_page(
     ]);
     let coordinate = format!("cairn://p/{project}/check-results/{commit}?{params}");
     let citation = permalink.unwrap_or(&coordinate);
+    // A cached alias answers this commit with an execution at another one; the
+    // populations below are that execution's, never this request's.
     let reused_from = (observation.disposition == "cached").then(|| {
         let source = observation.number.map_or_else(
             || "its source observation has no number".to_string(),
@@ -790,6 +838,8 @@ fn render_observation_page(
         format!("- Project: {project}"),
         format!("- Requested revision: {revision}"),
         format!("- Resolved commit: {commit}"),
+        // Evaluated code, target configuration and source execution are distinct
+        // coordinates. An alias must never relabel the source's configuration.
         format!(
             "- Defined by commit: {}",
             observation.defined_by_commit_sha.as_deref().unwrap_or(
@@ -861,6 +911,8 @@ fn render_observation_page(
                 .unwrap_or("unrecorded (legacy row)")
         ),
     ];
+    // The judged verdict's own lines sit under it: what the run recorded when
+    // the judgement read now differs, and a lint row's findings.
     if let Some(at) = body.iter().position(|line| line.starts_with("- Verdict: ")) {
         let extra = verdict
             .recorded
@@ -877,6 +929,8 @@ fn render_observation_page(
             observation.complete, observation.reusable
         ));
     }
+    // Deferrals are persisted separately from judged outcomes; the page keeps
+    // that distinction even on observations whose enumeration is incomplete.
     if observation.selection.as_deref()
         == Some(cairn_core::internal::execution::check_parsers::FAST_TIER_SELECTION)
     {
@@ -1037,11 +1091,15 @@ fn render_observation_page(
     } else {
         body.push("- Next: none".to_string());
     }
+    // An element may itself hold several lines; count what the join renders.
     let prelude_lines = body.iter().map(|line| line.split('\n').count()).sum();
     for test in &observation.tests {
         let mut line = format!("- [{}] {}", test.status, test.test_id);
+        // The start beside the duration is what dates a test against a host
+        // event: `(663979 ms, started 52 m 10 s into the lane)`.
         let timing: Vec<String> = [
             test.duration_ms.map(|duration| {
+                // A plain pass's duration is kept as a bucket about 10% wide.
                 let about = if test.duration_approximate { "~" } else { "" };
                 format!("{about}{duration} ms")
             }),
@@ -1075,6 +1133,8 @@ fn render_observation_page(
         }
         body.push(line);
     }
+    // The retained output is often the only evidence a red carries: a script that
+    // exits before reporting any test leaves its reason on stderr and nowhere else.
     let output = observation.output_tail.trim_end();
     if !output.is_empty() {
         let fence = output_fence(output);
@@ -1108,6 +1168,11 @@ fn render_observation_page(
     }
 }
 
+/// The observation's count lines and its evidence reconciliation. A result
+/// that carries accounting is reconciled from it, link by link; one recorded
+/// before accounting falls back to comparing a retained nextest Summary with
+/// the stored rows, and that comparison is one more input to the same
+/// classification rather than a verdict of its own.
 fn observation_evidence(
     observation: &CheckResultObservationProjection,
     reused_from: Option<String>,
@@ -1174,11 +1239,17 @@ fn persisted_count_lines(observation: &CheckResultObservationProjection) -> Vec<
     ]
 }
 
+/// Compare a single nextest run with the global manifest, never with a page.
+/// A composed tier's summaries may overlap, so even a retained single pass is
+/// not a witness for the composition. Returns the lines and, on a mismatch,
+/// the sentence that names it.
 fn observation_count_lines(
     observation: &CheckResultObservationProjection,
 ) -> (Vec<String>, Option<String>) {
     let counts = &observation.persisted_counts;
     let mut lines = persisted_count_lines(observation);
+    // Only nextest prints the Summary this compares; another runner's
+    // observation without accounting has no retained tally at all.
     if let Some(parser) = observation
         .verdict_result
         .as_ref()
@@ -1251,6 +1322,8 @@ fn observation_count_lines(
     (lines, Some(mismatch))
 }
 
+/// A backtick fence longer than any backtick run inside the output, so tool
+/// output that itself prints a fenced block cannot close this one early.
 fn output_fence(output: &str) -> String {
     let longest_run = output
         .split(|character| character != '`')
@@ -1272,6 +1345,10 @@ fn render_miss(
     )
 }
 
+/// The lane's nested-Seatbelt state as its executor attested it. A lane
+/// without the capability ran its tests that need it as skips, never passes:
+/// a check that requires it is placed on such a lane only when no capable
+/// machine could take it, which is the fallback cairn/6339 retires.
 fn nested_sandbox_lane_line(lane: &str) -> String {
     if lane.starts_with("unavailable") {
         format!(
@@ -1282,6 +1359,11 @@ fn nested_sandbox_lane_line(lane: &str) -> String {
     }
 }
 
+/// `- Cell: preparedWarmSlot · origin reused (12 files / 3 crates from the
+/// commit) · class here 14 min before`: the executor's warmth, cell origin,
+/// and how long before the lane its class last completed in the cell, under
+/// the executor's own names, so a compile phase is read beside the cell state
+/// that decides it.
 fn cell_line(
     warmth: Option<&str>,
     origin: Option<&cairn_core::internal::execution::cache::ObservedCellOrigin>,
@@ -1305,6 +1387,7 @@ fn cell_line(
     (!parts.is_empty()).then(|| format!("- Cell: {}", parts.join(" · ")))
 }
 
+/// `40 s`, `14 min`, `3 h 5 min`: how long ago, at the precision it is read.
 fn age_span(ms: u64) -> String {
     let seconds = ms / 1_000;
     let minutes = seconds / 60;
@@ -1315,6 +1398,7 @@ fn age_span(ms: u64) -> String {
     }
 }
 
+/// `12 s`, `6 m 48 s`, `450 ms`: a phase's length at the precision it is read.
 fn phase_span(ms: u64) -> String {
     if ms < 1_000 {
         return format!("{ms} ms");
@@ -1327,6 +1411,10 @@ fn phase_span(ms: u64) -> String {
     }
 }
 
+/// `- Phases: setup 12 s · compile 6 m 48 s (37 crates compiled) · test 2 m 25 s
+/// · publish 4 s`, then the passes when the lane ran more than one. Whatever
+/// of `duration_ms` the timeline does not cover is named, so a row whose
+/// phases do not account for its duration says so.
 fn phase_lines(
     phases: &cairn_core::internal::execution::check_parsers::CheckPhases,
     duration_ms: i64,
@@ -1368,6 +1456,7 @@ fn phase_lines(
             .passes
             .iter()
             .map(|pass| {
+                // Passes that run no test to a verdict (see lane-phases.ts).
                 let run = if matches!(pass.name.as_str(), "warmup" | "build") {
                     "run"
                 } else {
@@ -1402,7 +1491,7 @@ mod tests {
     }
 
     async fn request_fixture() -> (tempfile::TempDir, Orchestrator) {
-        let db = cairn_core_base::storage::migrated_test_db("check-request-resource.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("check-request-resource.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -1414,16 +1503,16 @@ mod tests {
         .unwrap();
         let root = tempfile::tempdir().unwrap();
         let search = std::sync::Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search"))
+            cairn_core::internal::storage::SearchIndex::open_or_create(root.path().join("search"))
                 .unwrap(),
         );
         let orch = Orchestrator::builder(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
+            std::sync::Arc::new(cairn_core::internal::db::DbState::new(
                 std::sync::Arc::new(db),
                 search,
             )),
             std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
             ),
             root.path().to_path_buf(),
             crate::test_support::test_surface_ports(),
@@ -1444,6 +1533,8 @@ mod tests {
             .await
             .unwrap();
         assert!(page.starts_with("# Check results: rust-tests"), "{page}");
+        // A legacy 24-hex handle keeps its shape, and one naming no row is
+        // not found.
         let page = read_project_check_observation(&orch, "proj", "0123456789abcdef01234567")
             .await
             .unwrap_err();
@@ -1455,6 +1546,7 @@ mod tests {
             page,
             "Invalid check observation address: expected its number"
         );
+        // A 32-hex UUID spelling is neither shape: request ids are hyphenated.
         let simple = uuid::Uuid::new_v4().simple().to_string();
         let page = read_project_check_observation(&orch, "proj", &simple)
             .await
@@ -1465,6 +1557,11 @@ mod tests {
         );
     }
 
+    /// The observation page leads with the judged verdict: a lint run that
+    /// disowned its green reads `unverified — <reason>`, never `passed`, and
+    /// once its base's set lands it reads the verdict that set gives, naming
+    /// what the run recorded and the finding it adds. Judged from the stored
+    /// result alone: no cache row projects this observation.
     #[tokio::test]
     async fn the_observation_page_leads_with_the_judged_verdict() {
         const REASON: &str = "no baseline for main tree base-tree (no recorded result carries a finding set for its inputs)";
@@ -1548,6 +1645,8 @@ mod tests {
         )
         .await
         .unwrap();
+        // Reservations may leave gaps; the allocated range is intentionally
+        // treated as previously issued without retaining per-row tombstones.
         assert_eq!(
             reserve(&db, Numbered::CheckObservation, "p").await.unwrap(),
             2
@@ -1617,6 +1716,7 @@ mod tests {
     const HELD_OBSERVATION: &str = "1f17d0d7-4fc7-46e6-b789-40b81e7866bf";
     const HELD_HANDLE: &str = "eac28997b54c433ca0f17791";
 
+    /// A failed main-cadence ledger row, which also enqueues its incident source.
     async fn seed_held_observation(orch: &Orchestrator) {
         let db = orch.db.for_project("proj").await;
         db.execute_script(format!(
@@ -1648,6 +1748,8 @@ mod tests {
             .await
             .unwrap();
 
+        // A raw ledger row id renders the row, cited by its number, after the
+        // line that maps the legacy address onto it.
         let adjusted = |legacy: &str| {
             format!(
                 "Adjusted: `address` `cairn://p/proj/check-observations/{legacy}` → `cairn://p/proj/check-observations/1` (addressed by its number; the storage-id link still resolves to the same row).\n\n"
@@ -1673,6 +1775,7 @@ mod tests {
             "{page}"
         );
         assert!(!page.contains("check-requests"), "{page}");
+        // The row is the same one its legacy handle names.
         let by_handle = read_project_check_observation(&orch, "proj", HELD_HANDLE)
             .await
             .unwrap();
@@ -1681,6 +1784,7 @@ mod tests {
             Some(numbered.as_str()),
             "{by_handle}"
         );
+        // Another project's row is not this project's.
         assert_eq!(
             read_project_check_observation(&orch, "other", HELD_OBSERVATION)
                 .await
@@ -1688,6 +1792,7 @@ mod tests {
             "Check observation not found"
         );
 
+        // A check request id points at the request, which opens.
         let page = read_project_check_observation(&orch, "proj", &request)
             .await
             .unwrap_err();
@@ -1698,6 +1803,7 @@ mod tests {
                 .unwrap();
         assert!(!opened.contains("is unknown"), "{opened}");
 
+        // A UUID naming neither is not found, never a redirect to nothing.
         let unknown = uuid::Uuid::new_v4().to_string();
         assert_eq!(
             read_project_check_observation(&orch, "proj", &unknown)
@@ -1757,6 +1863,9 @@ mod tests {
         parse_query(params, ReadLimits::Paged)
     }
 
+    /// Suite and environment are required. A model's page defaults to 100
+    /// tests and names at most 1000; code gets every test unless it asks for
+    /// fewer, and any number it asks for.
     #[test]
     fn query_requires_suite_and_environment() {
         let base = [param("suite", "rust"), param("environment", "fp")];
@@ -1787,6 +1896,9 @@ mod tests {
         .is_ok());
     }
 
+    /// The parser's other tests hand it pre-split params; this one starts from
+    /// the target string an agent writes, so a grammar that folds
+    /// `&environment=` into the suite value fails here as "Missing environment".
     #[test]
     fn query_parses_from_the_raw_target_in_either_order() {
         for target in [
@@ -2007,6 +2119,7 @@ mod tests {
                 "final": {"passed": 3, "failed": 1, "skipped": 0, "deferred": 0, "rows": 4, "duplicateIds": 0}
             }
         })));
+        // The fixture stores 2 passed + 1 failed: one row short of the 4 kept.
         let page = counts_page(&observation);
         assert!(page.contains("- Class: lost evidence"), "{page}");
         assert!(
@@ -2022,6 +2135,7 @@ mod tests {
             page.contains("- Expected inventory: listed: 2 files, 0 unreported"),
             "{page}"
         );
+        // A cached alias says whose execution these populations are.
         assert!(
             page.contains("- Execution: reused from the execution at source-commi (cairn://p/cairn/check-observations/7) (not counted as a fresh execution)"),
             "{page}"
@@ -2103,6 +2217,9 @@ mod tests {
         assert!(render(&workspace).contains("- Source governing configuration: unknown"));
     }
 
+    /// The runtime the row was produced under is named right under its
+    /// platform, so a Bun 1.3.14 red and a Bun 1.4.4 green read as the two
+    /// different verdicts they are.
     #[test]
     fn observation_names_its_runtime_beside_its_platform() {
         let mut observation = cached_observation();
@@ -2183,6 +2300,8 @@ mod tests {
         );
     }
 
+    /// A script that exits before reporting a test leaves its reason only in the
+    /// retained output, so the observation shows it.
     #[test]
     fn observation_renders_its_retained_output() {
         let mut observation = cached_observation();

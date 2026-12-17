@@ -36,13 +36,17 @@ fn span(account: &str, plan: &str, started_at: i64, ended_at: Option<i64>) -> Pl
 
 #[test]
 fn nnls_clips_a_negative_coefficient_and_resolves_the_rest() {
+    // Unconstrained, G⁻¹b = (1, -1); with k ≥ 0 the second is 0 and the first
+    // takes b₁/G₁₁.
     let k = nnls(&[2.0, 1.0, 1.0, 2.0], &[1.0, -1.0], 2);
     assert!((k[0] - 0.5).abs() < 1e-12 && k[1] == 0.0, "{k:?}");
+    // An interior solution is the plain one.
     let k = nnls(&[2.0, 1.0, 1.0, 2.0], &[3.0, 3.0], 2);
     assert!(
         (k[0] - 1.0).abs() < 1e-12 && (k[1] - 1.0).abs() < 1e-12,
         "{k:?}"
     );
+    // A duplicated column is left at zero rather than failing.
     let k = nnls(&[1.0, 1.0, 1.0, 1.0], &[2.0, 2.0], 2);
     assert!((k[0] + k[1] - 2.0).abs() < 1e-9, "{k:?}");
 }
@@ -72,6 +76,7 @@ fn jittered_resets_are_one_instance_and_a_drop_starts_another() {
         reading("a", "Week", 10.0, Some(1_794_689_999), base),
         reading("a", "Week", 11.0, Some(1_794_690_000), base + H),
         reading("a", "Week", 12.0, Some(1_794_689_999), base + 2 * H),
+        // Used falls by more than a point at an unchanged reset: a new window.
         reading("a", "Week", 3.0, Some(1_794_690_000), base + 3 * H),
         reading("a", "Week", 4.0, Some(1_794_690_000), base + 4 * H),
     ];
@@ -143,6 +148,10 @@ fn an_instance_spanning_a_plan_change_is_dropped() {
     assert_eq!(skipped.get("spans a plan change"), Some(&1));
 }
 
+// ---------------------------------------------------------------------------
+// A synthetic world with known drain rates
+// ---------------------------------------------------------------------------
+
 const K_WEEK: [(&str, f64); 4] = [
     ("opus", 0.047),
     ("fable", 0.116),
@@ -151,6 +160,8 @@ const K_WEEK: [(&str, f64); 4] = [
 ];
 const K_FABLE: f64 = 0.231;
 const WEEKS: i64 = 8;
+/// Account b starts on Max 5x and upgrades this long after the data begins,
+/// which resets its windows early.
 const UPGRADE_AFTER: i64 = 20 * H;
 
 fn rates(family: &str) -> Rates {
@@ -169,15 +180,20 @@ fn rates(family: &str) -> Rates {
 }
 
 struct Options {
+    /// Account b's drain relative to the pool.
     scale_b: f64,
+    /// Sonnet's hourly spend relative to its usual.
     sonnet: f64,
 }
 
+/// Hourly token draws per family: (activity probability, max cache read,
+/// max cache write, max output), each uniform.
 fn draw_tokens(rng: &mut SplitMix, family: &str, sonnet: f64) -> Components {
     let (p, cache_read, cache_write, output) = match family {
         "opus" => (0.5, 40e6, 1.0e6, 0.3e6),
         "fable" => (0.4, 6e6, 0.2e6, 0.05e6),
         "sonnet" => (0.4, 20e6 * sonnet, 0.5e6 * sonnet, 0.1e6 * sonnet),
+        // Haiku is a trickle: a few cents a week.
         _ => (0.05, 0.2e6, 0.0, 0.01e6),
     };
     if rng.unit() >= p {
@@ -192,7 +208,7 @@ fn draw_tokens(rng: &mut SplitMix, family: &str, sonnet: f64) -> Components {
 }
 
 fn synthetic(options: &Options) -> DrainInputs {
-    let start = 1_790_006_400;
+    let start = 1_790_006_400; // an hour boundary
     let end = start + WEEKS * 7 * 24 * H - 2 * H;
     let hours = ((end - start) / H) as usize + 1;
     let mut rng = SplitMix(42);
@@ -209,6 +225,7 @@ fn synthetic(options: &Options) -> DrainInputs {
         span("b", "max_20x", start + UPGRADE_AFTER, None),
     ];
     for (account, offset) in [("a", 0), ("b", 37 * H)] {
+        // Per hour, each family's list dollars; then the cumulative sum.
         let mut usd: Vec<[f64; 4]> = vec![[0.0; 4]; hours];
         for (hour, slot) in usd.iter_mut().enumerate() {
             for (f, (family, _)) in K_WEEK.iter().enumerate() {
@@ -235,6 +252,7 @@ fn synthetic(options: &Options) -> DrainInputs {
             }
             sum
         };
+        // Window boundaries and the multiple each instance drains at.
         let mut boundaries: Vec<(i64, f64)> = Vec::new();
         if account == "a" {
             for week in 0..=WEEKS + 1 {
@@ -294,6 +312,8 @@ fn known_drain_rates_are_recovered_with_rounding_jitter_and_resets() {
         .window_fit("claude", "max_20x", "Week")
         .expect("a 20x week fit");
     assert_eq!(week.interval, IntervalKind::Bootstrap);
+    // A 90% interval misses about one time in ten, so of the four measured
+    // here (three on Week, Fable on its own window) at least three cover.
     let mut covered = Vec::new();
     for family in ["opus", "fable", "sonnet"] {
         let rate = week.family(family).unwrap();
@@ -306,6 +326,7 @@ fn known_drain_rates_are_recovered_with_rounding_jitter_and_resets() {
         );
         covered.push((family, k, k.contains(truth)));
     }
+    // A trickle of Haiku cannot be measured and falls back, saying so.
     let haiku = week.family("haiku").unwrap();
     assert!(
         haiku.support.label().starts_with("pooled("),
@@ -313,6 +334,8 @@ fn known_drain_rates_are_recovered_with_rounding_jitter_and_resets() {
         haiku.support
     );
 
+    // The Fable-scoped window counts only Fable, at its own rate, and an
+    // out-of-scope term fitted beside it comes back about zero.
     let scoped = fit.window_fit("claude", "max_20x", "Fable").unwrap();
     assert_eq!(
         scoped
@@ -332,15 +355,19 @@ fn known_drain_rates_are_recovered_with_rounding_jitter_and_resets() {
     let scope = scoped.scope_check.as_ref().unwrap();
     assert!(scope.percent_per_usd.value < 0.003, "{scope:?}");
 
+    // The 5x prefix window is its own plan's, never pooled with 20x.
     let prefix = fit.window_fit("claude", "max_5x", "Week").unwrap();
     assert_eq!(prefix.instances, 1);
     assert_eq!(prefix.interval, IntervalKind::SampleLevel);
     assert!(week.instances >= 14, "{}", week.instances);
 
+    // Held out, the latest instance per account is predicted closely.
     let validation = week.validation.as_ref().unwrap();
     assert_eq!(validation.rows.len(), 2);
     assert!(validation.end_mae < 2.0, "{validation:?}");
+    // Every account drains alike, so none gets a scale.
     assert!(week.account_scales.iter().all(|scale| scale.served == 1.0));
+    // The component check sees list ratios: cache reads count.
     let check = week.component_check.as_ref().unwrap();
     assert_eq!(check.family, "opus");
     let cache_read = check.fitted[1];
@@ -371,6 +398,7 @@ fn an_account_that_drains_faster_is_found_and_served_its_scale() {
     assert!(a.served != 1.0 && b.served != 1.0, "{a:?} {b:?}");
     let ratio = b.served / a.served;
     assert!((ratio - 1.3).abs() < 0.08, "{ratio}");
+    // Per-account rates predict the holdout better than pooled ones.
     let validation = week.validation.as_ref().unwrap();
     assert!(
         validation.end_mae_per_account <= validation.end_mae,
@@ -391,6 +419,7 @@ fn unsupported_families_pool_and_a_plan_without_instances_takes_a_prior() {
     }
     assert_eq!(week.family("opus").unwrap().support, Support::Measured);
 
+    // Claude Pro has no instance: it borrows Max 20x at 1/20 the capacity.
     let pro = AccountRef {
         id: "c",
         provider: "claude",
@@ -437,6 +466,7 @@ fn the_queries_invert_one_another_and_price_a_percent() {
     let tokens = capacity.tokens.unwrap();
     assert!((tokens.value - capacity.usd.value / mix.usd_per_token().unwrap()).abs() < 1e-6);
 
+    // Spending exactly what remains, at the mix, costs what remains.
     let spend = mix.tokens.scaled(tokens.value / mix.tokens.total());
     let usd = |tokens: &Components| rates("opus").cost(tokens);
     let percent = fit
@@ -445,6 +475,7 @@ fn the_queries_invert_one_another_and_price_a_percent() {
     assert!((percent.value - 60.0).abs() < 1e-6, "{percent:?}");
     assert!(percent.low <= 60.0 && 60.0 <= percent.high);
 
+    // Whether it fits: a sliver does, ten windows' worth does not.
     let windows = [latest];
     let small = fit
         .fits(&account, "opus", usd(&mix.tokens.scaled(0.01)), &windows)
@@ -454,6 +485,7 @@ fn the_queries_invert_one_another_and_price_a_percent() {
         .unwrap();
     assert!(small > 0.99 && huge < 0.01, "{small} {huge}");
 
+    // $200 a month on a weekly window is about $0.46 per 1%.
     let per_percent = dollars_per_percent(200.0, 7 * 24 * 60);
     assert!((per_percent - 0.46).abs() < 0.005, "{per_percent}");
     let per_token = fit
@@ -466,6 +498,8 @@ fn the_queries_invert_one_another_and_price_a_percent() {
         .unwrap();
     assert_eq!(per_dollar.value, k);
 
+    // The Fable-scoped window never constrains Opus, and a family spent only
+    // on Claude has no rate on another provider's account.
     assert!(fit.rate(&account, "Fable", "opus").is_none());
     let codex = AccountRef {
         id: "x",

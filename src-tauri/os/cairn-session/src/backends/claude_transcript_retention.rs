@@ -1,23 +1,57 @@
+//! Claude transcript retention, keyed on the lifecycle of the Cairn session
+//! that wrote each record.
+//!
+//! The Claude CLI keeps every conversation it records under its home's
+//! `projects/` ([`cairn_common::claude_stores`]), and every Cairn session on
+//! Claude leaves one there. A record is needed for exactly as long as a
+//! session can replay it: an open session resumes it, a successor that has
+//! not launched yet may fork it, and a session a resolution or cancel closed
+//! can be reopened, which forks it too. Nothing replays the rest. So a record
+//! is kept while any session naming it is open (or failed), while a pending
+//! successor may fork it, or for [`REOPEN_GRACE`] after a reopenable close;
+//! otherwise it goes. A record no session names at all is an orphan and goes
+//! once it has been quiet for [`ORPHAN_MIN_AGE`].
+//!
+//! A record removed anyway (a reopen in the instant after its verdict) is not
+//! lost work: the reopen's fork finds no transcript and reseeds the session
+//! from its digest instead.
+//!
+//! This module is the pure half: the walk, the verdict and the deletes. The
+//! host's half (cairn-core `backends::claude_transcript_retention`) reads the
+//! session facts and schedules the passes.
+
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const DAY_SECS: u64 = 24 * 60 * 60;
 
+/// How long a record outlives a close that a reopen could fork from.
 pub const REOPEN_GRACE: Duration = Duration::from_secs(14 * DAY_SECS);
 
+/// How long a record no session names must have been quiet before it goes, so
+/// a session whose row has not landed yet is never mistaken for an orphan.
 pub const ORPHAN_MIN_AGE: Duration = Duration::from_secs(7 * DAY_SECS);
 
+/// How many failures a pass reports by name.
 const FAILURE_SAMPLES: usize = 3;
 
+/// One place a conversation's record lives: its `<id>.jsonl` and its `<id>/`
+/// side directory, in one project directory of one store.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptLocation {
     pub project_dir: PathBuf,
     pub jsonl: Option<PathBuf>,
     pub dir: Option<PathBuf>,
+    /// Every path under the `.jsonl` and the side directory at the walk, each
+    /// with its length and modification time, in path order. A deletion
+    /// revalidates against all of them, so a write to any one path keeps the
+    /// record even when another path carries a newer time.
     pub stamps: Vec<FileStamp>,
 }
 
+/// One path under a record as the walk saw it: its length (0 for a
+/// directory) and its modification time.
 pub type FileStamp = (PathBuf, u64, Option<SystemTime>);
 
 fn stamp(path: &Path, stamps: &mut Vec<FileStamp>) {
@@ -39,6 +73,8 @@ fn stamp(path: &Path, stamps: &mut Vec<FileStamp>) {
     }
 }
 
+/// What exists of one record in one project directory:
+/// `(jsonl, side directory, stamps)`.
 fn snapshot(project_dir: &Path, id: &str) -> (Option<PathBuf>, Option<PathBuf>, Vec<FileStamp>) {
     let jsonl = project_dir.join(format!("{id}.jsonl"));
     let dir = project_dir.join(id);
@@ -56,21 +92,27 @@ fn snapshot(project_dir: &Path, id: &str) -> (Option<PathBuf>, Option<PathBuf>, 
     (jsonl, dir, stamps)
 }
 
+/// Every location of one conversation id across the stores, judged as one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptEntry {
     pub id: String,
     pub locations: Vec<TranscriptLocation>,
     pub bytes: u64,
+    /// The newest modification time across its files, in unix seconds.
     pub mtime: i64,
 }
 
+/// What a walk of the stores found.
 #[derive(Debug, Default)]
 pub struct Walk {
     pub entries: Vec<TranscriptEntry>,
+    /// Names in a project directory that are not a conversation's record
+    /// (not a uuid stem), counted and never deleted.
     pub ignored: usize,
     pub ignored_bytes: u64,
 }
 
+/// Whether `stem` is the uuid shape the CLI names a conversation by.
 pub fn is_conversation_id(stem: &str) -> bool {
     stem.len() == 36
         && stem.char_indices().all(|(index, c)| match index {
@@ -85,6 +127,7 @@ fn unix_secs(time: SystemTime) -> i64 {
         .unwrap_or(0)
 }
 
+/// The bytes under `path` and the newest modification time among them.
 fn measure(path: &Path) -> (u64, Option<SystemTime>) {
     let Ok(metadata) = std::fs::symlink_metadata(path) else {
         return (0, None);
@@ -104,6 +147,10 @@ fn measure(path: &Path) -> (u64, Option<SystemTime>) {
     (bytes, newest)
 }
 
+/// Every conversation record under `stores`, each a directory of project
+/// directories, grouped by id so an id found in several project directories
+/// or in both stores is judged and removed as one. A store that does not
+/// exist holds nothing.
 pub fn walk(stores: &[PathBuf]) -> Walk {
     let mut found: BTreeMap<String, TranscriptEntry> = BTreeMap::new();
     let mut walk = Walk::default();
@@ -173,12 +220,21 @@ pub fn walk(stores: &[PathBuf]) -> Walk {
     walk
 }
 
+/// What one Cairn session row says about the record its conversation id names.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionFacts {
+    /// `sessions.status`: `open`, `closed`, `failed`, or anything a later
+    /// build writes, which keeps the record.
     pub status: String,
     pub terminal_reason: Option<String>,
+    /// Whether `terminal_reason` is one a reopen forks from (cairn-core
+    /// `sessions::queries::reopenable_close_reason`, the definition the reopen
+    /// itself uses).
     pub reopenable: bool,
+    /// Unix seconds.
     pub closed_at: Option<i64>,
+    /// A successor that has not launched and is not closed: it may still fork
+    /// this conversation.
     pub has_unlaunched_child: bool,
 }
 
@@ -205,12 +261,17 @@ impl Keep {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DeleteReason {
+    /// Closed by a rotation, a provider change, a supersede or a settled turn:
+    /// nothing forks it. Carries the close reason (`None` when unrecorded).
     Rotation(Option<String>),
+    /// Closed by a resolution or cancel longer ago than [`REOPEN_GRACE`].
     ResolutionPastGrace(String),
+    /// Named by no session, and quiet for [`ORPHAN_MIN_AGE`].
     Orphan,
 }
 
 impl DeleteReason {
+    /// The label a report groups by: the close reason, or `orphan`.
     pub fn label(&self) -> String {
         match self {
             Self::Rotation(reason) => reason.clone().unwrap_or_else(|| "unrecorded".to_string()),
@@ -226,6 +287,9 @@ pub enum Verdict {
     Delete(DeleteReason),
 }
 
+/// The verdict on one record, from every session row (across every database)
+/// whose conversation it is. Rows sharing an id (a rewind reuses one) give one
+/// verdict: the record stays while any of them needs it.
 pub fn verdict(facts: &[SessionFacts], mtime: i64, now: i64) -> Verdict {
     if facts.is_empty() {
         return if mtime < now - ORPHAN_MIN_AGE.as_secs() as i64 {
@@ -262,6 +326,7 @@ pub fn verdict(facts: &[SessionFacts], mtime: i64, now: i64) -> Verdict {
     }
 }
 
+/// A count and the bytes it holds.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
 pub struct Tally {
     pub count: usize,
@@ -275,26 +340,35 @@ impl Tally {
     }
 }
 
+/// What one pass found and did.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct RetentionReport {
     pub dry_run: bool,
     pub scanned: Tally,
     pub ignored: Tally,
+    /// Records kept, by why.
     pub kept: BTreeMap<&'static str, Tally>,
+    /// Records judged for deletion, by close reason (or `orphan`).
     pub candidates: BTreeMap<String, Tally>,
+    /// Records removed (none in a dry run).
     pub deleted: Tally,
     pub deleted_files: usize,
     pub orphans_deleted: usize,
+    /// Records already gone when their turn came.
     pub already_gone: usize,
+    /// Records written to since the walk, and kept.
     pub changed_since_walk: usize,
     pub failed: usize,
     pub failure_samples: Vec<String>,
+    /// Candidates the pass's budget did not reach.
     pub remaining: usize,
     pub stopped_on_budget: bool,
     pub elapsed: Duration,
 }
 
 impl RetentionReport {
+    /// The bytes the stores hold after this pass: everything walked less what
+    /// it removed.
     pub fn held_bytes(&self) -> u64 {
         (self.scanned.bytes + self.ignored.bytes).saturating_sub(self.deleted.bytes)
     }
@@ -309,6 +383,7 @@ impl RetentionReport {
     }
 }
 
+/// Every record judged: the report of what is kept, and the deletions owed.
 pub fn judge(
     walk: Walk,
     facts: &HashMap<String, Vec<SessionFacts>>,
@@ -350,6 +425,11 @@ enum Removal {
     Changed,
 }
 
+/// Remove one record from every location, unless any location changed since
+/// the walk: a `.jsonl` or side directory that appeared, or a write anywhere
+/// under either. Every location is revalidated before any is touched, so a
+/// change in one keeps the record everywhere. A location now wholly gone is
+/// no change.
 fn remove(entry: &TranscriptEntry) -> std::io::Result<Removal> {
     for location in &entry.locations {
         let (_, _, stamps) = snapshot(&location.project_dir, &entry.id);
@@ -373,7 +453,8 @@ fn remove(entry: &TranscriptEntry) -> std::io::Result<Removal> {
                 Err(error) => return Err(error),
             }
         }
-        // WHY: `remove_dir` refuses a non-empty directory, so only empty ones go.
+        // Only an empty project directory goes (`remove_dir` refuses any
+        // other); a CLI that writes there again recreates it.
         let _ = std::fs::remove_dir(&location.project_dir);
     }
     Ok(if files == 0 {
@@ -383,6 +464,8 @@ fn remove(entry: &TranscriptEntry) -> std::io::Result<Removal> {
     })
 }
 
+/// Carry out `deletions` until `budget` is spent, recording each outcome in
+/// `report`.
 pub fn apply(
     report: &mut RetentionReport,
     deletions: Vec<(TranscriptEntry, DeleteReason)>,
@@ -474,6 +557,7 @@ mod tests {
                 Keep::Open,
             ),
             (vec![], NOW - 6 * DAY, Keep::RecentOrphan),
+            // An unrecorded close time falls back to the file's own.
             (
                 vec![SessionFacts {
                     closed_at: None,
@@ -554,6 +638,7 @@ mod tests {
         let stores = cairn_common::claude_stores::claude_transcript_stores(temp.path());
         let alone = stores[0].join("-work-alone");
         let shared = stores[0].join("-work-shared");
+        // A in two project directories and in the API-key store; B beside it.
         write(&alone.join(format!("{A}.jsonl")), "a1");
         write(&alone.join(A).join("tool-results").join("x.txt"), "tool");
         write(&shared.join(format!("{A}.jsonl")), "a2");
@@ -625,11 +710,15 @@ mod tests {
         assert!(jsonl.exists());
     }
 
+    /// An orphan judged on its side directory alone (no `.jsonl`), or one whose
+    /// `.jsonl` appears after the walk, or a duplicate id written in one of its
+    /// locations: any change anywhere keeps the whole record.
     #[test]
     fn a_write_to_any_part_of_a_record_since_the_walk_keeps_all_of_it() {
         let later = SystemTime::now() + Duration::from_secs(5);
         let deleting = |stores: &[PathBuf]| judge(walk(stores), &HashMap::new(), NOW + 30 * DAY);
 
+        // A new tool result in a side directory with no `.jsonl`.
         let temp = tempfile::tempdir().unwrap();
         let stores = cairn_common::claude_stores::claude_transcript_stores(temp.path());
         let results = stores[0].join("-w").join(A).join("tool-results");
@@ -647,6 +736,7 @@ mod tests {
         assert_eq!(report.changed_since_walk, 1);
         assert!(results.join("old.txt").exists());
 
+        // A `.jsonl` written beside a side directory after the walk.
         let temp = tempfile::tempdir().unwrap();
         let stores = cairn_common::claude_stores::claude_transcript_stores(temp.path());
         let project = stores[0].join("-w");
@@ -657,6 +747,7 @@ mod tests {
         assert_eq!(report.changed_since_walk, 1);
         assert!(project.join(A).exists());
 
+        // A duplicate id whose second location changes keeps its first.
         let temp = tempfile::tempdir().unwrap();
         let stores = cairn_common::claude_stores::claude_transcript_stores(temp.path());
         let first = stores[0].join("-a").join(format!("{A}.jsonl"));
@@ -679,6 +770,9 @@ mod tests {
         assert!(first.exists() && second.exists());
     }
 
+    /// A tool result stamped in the future (a corrected clock) does not hide
+    /// a later append to the `.jsonl`, or a rewrite of an older tool result:
+    /// each path is revalidated on its own.
     #[test]
     fn a_newer_sibling_does_not_mask_a_write_to_an_older_member() {
         let future = SystemTime::now() + Duration::from_secs(3600);
@@ -709,6 +803,7 @@ mod tests {
             judge(walk(stores), &facts, NOW)
         };
 
+        // An append to the `.jsonl`, stamped before the future sibling.
         let temp = tempfile::tempdir().unwrap();
         let stores = cairn_common::claude_stores::claude_transcript_stores(temp.path());
         let (jsonl, _) = record(&stores);
@@ -720,6 +815,7 @@ mod tests {
         assert_eq!(report.changed_since_walk, 1);
         assert!(jsonl.exists());
 
+        // A rewrite of an older tool result, also stamped before it.
         let temp = tempfile::tempdir().unwrap();
         let stores = cairn_common::claude_stores::claude_transcript_stores(temp.path());
         let (jsonl, results) = record(&stores);

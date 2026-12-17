@@ -18,7 +18,7 @@ use super::{clients, LOCAL_PROVIDER};
 use crate::backends::launch::{relay_route, RelayLaunchError};
 use crate::backends::relay::{RelayRefusal, RelayRequest, RelayWait};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::run_db_blocking;
+use crate::storage::run_db_blocking;
 
 /// A request from an authenticated client.
 pub struct ServedRequest {

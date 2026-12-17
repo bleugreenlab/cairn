@@ -1,8 +1,14 @@
+//! Moved from cairn-core `execution/recipe_resolution.rs` (`tests`).
+
+/// The doors themselves, over the gate-sweep world: a project `prj` whose
+/// workspace has the pack's `build` (planner, builder, review) and `chore`
+/// (builder only) recipes on disk, written to by a live coordinator's run.
 mod doors {
     use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::execution::gates::sweep::testing::{count, Env};
     use serde_json::{json, Value};
 
+    /// The sweep world, numbering new issues past the ones it seeds.
     async fn env(name: &str) -> Env {
         let env = cairn_core::internal::execution::gates::sweep::testing::env(name).await;
         env.db
@@ -62,6 +68,9 @@ mod doors {
         env.db.query_opt_text(sql, ()).await.unwrap().unwrap()
     }
 
+    /// A step that has launched never selects again, so the hint for it
+    /// is a `selection` patch (which moves it from its next turn), never a
+    /// `models` patch that would be recorded and change nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_fix_hint_for_a_launched_step_moves_its_selection() {
         let env = env("resolution-launched-hint.db").await;
@@ -81,6 +90,7 @@ mod doors {
             )
             .await
         };
+        // Store the step's prediction as its launch would.
         let record = preview().await.unwrap()[0].record().cloned().unwrap();
         env.db
             .execute(
@@ -147,11 +157,15 @@ mod doors {
             .await,
             "workspace_default chore defaultRecipe setting agent"
         );
+        // The preview is stored, one entry per agent step.
         let preview: Value =
             serde_json::from_str(&text(&env, "SELECT preview FROM recipe_resolutions").await)
                 .unwrap();
         assert_eq!(preview.as_array().map(Vec::len), Some(1), "{preview}");
+        // Node ids are minted when the recipe loads; the model is the
+        // step's prediction.
         assert!(preview[0]["model"].is_string(), "{preview}");
+        // The option set is stored once, under the row's hash.
         assert_eq!(
             count(
                 &env,
@@ -179,6 +193,8 @@ mod doors {
             filed.starts_with("Filed prj/100 on recipe chore; "),
             "{filed}"
         );
+        // A creator who wanted no PR is pointed at the pack's report recipe by
+        // the execution's own read, where the one-sentence reply sends it.
         let request = McpCallbackRequest {
             answer_bound_ms: None,
             thread_id: None,
@@ -213,6 +229,9 @@ mod doors {
         );
     }
 
+    /// The pack `report` recipe end to end: the filing reply names the
+    /// report it hands off and offers no PR, and once the reporter writes
+    /// its report the `user` policy holds the node for confirmation.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_report_filing_ends_in_a_report_that_waits_for_confirmation() {
         let env = env("resolution-report.db").await;
@@ -222,6 +241,8 @@ mod doors {
             include_str!("../../../../../packs/core/recipes/report.yaml"),
         )
         .unwrap();
+        // The recipe's flow is under test, not the agent's prose, so a
+        // stand-in carries the `report` agent's id and allotment.
         std::fs::write(
             config.join("agents/report.md"),
             "---\nname: Report\ndescription: Hands off a report\nmodels: [md, lg]\n---\n\nReport.\n",
@@ -255,6 +276,8 @@ mod doors {
             &format!("SELECT uri_segment FROM jobs WHERE id = '{job}'"),
         )
         .await;
+        // The reporter's turn, dated past the orchestrator's boot so its
+        // write is served.
         let live = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -309,6 +332,7 @@ mod doors {
         );
     }
 
+    /// The agent steps an issue's latest execution runs, in recipe order.
     async fn agent_steps(env: &Env, number: i64) -> String {
         text(
             env,
@@ -324,6 +348,8 @@ mod doors {
         .await
     }
 
+    /// With no recipe named and no defaultRecipe set, the planned recipe runs;
+    /// `build` runs it by name and `chore` runs the builder alone.
     #[tokio::test(flavor = "multi_thread")]
     async fn an_unnamed_or_build_filing_plans_first_and_chore_does_not() {
         let env = env("resolution-unset.db").await;
@@ -349,6 +375,8 @@ mod doors {
         assert_eq!(agent_steps(&env, 100).await, "planner > build > pr-review");
         assert_eq!(agent_steps(&env, 101).await, "planner > build > pr-review");
         assert_eq!(agent_steps(&env, 102).await, "build");
+        // Chore's builder publishes its PR, so it materializes as a
+        // submission-gated delivery job.
         assert_eq!(
             text(
                 &env,
@@ -371,6 +399,7 @@ mod doors {
              named chore named by creator"
         );
 
+        // `false` is not a way to start.
         failure(
             &write(
                 &env,
@@ -454,6 +483,8 @@ mod doors {
               WHERE i.project_id = 'p' AND i.number = 100 AND j.node_name = 'Builder'",
         )
         .await;
+        // Record a normal ended turn, with no publication artifact, and let
+        // the same status reducer used at turn end settle the builder.
         env.db
             .execute_script(format!(
                 "UPDATE jobs SET status = 'running' WHERE id = '{builder_job}';
@@ -479,6 +510,8 @@ mod doors {
         assert!(review_ready(), "Builder completion alone releases Review");
     }
 
+    /// `planbuild` is the planned recipe's former name: in any case it starts
+    /// `build`, stores `build`, and the reply opens with the mapping.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_former_recipe_name_is_carried_to_build_and_said() {
         let env = env("resolution-former.db").await;
@@ -519,6 +552,7 @@ mod doors {
              build build named `PlanBuild`, the former name of `build`"
         );
 
+        // A stale defaultRecipe gets the same carry, and the reply names the setting.
         default_recipe(&env, Some("planbuild"));
         let filed = summary(
             &write(
@@ -538,6 +572,7 @@ mod doors {
         );
         assert_eq!(agent_steps(&env, 102).await, "planner > build > pr-review");
 
+        // A recipe file of that name answers first, and nothing is carried.
         std::fs::write(
             env._temp.path().join("config/recipes/planbuild.yaml"),
             include_str!("../../../../../packs/core/recipes/chore.yaml"),
@@ -565,6 +600,7 @@ mod doors {
         summary(&write(&env, "cairn://p/prj/1/executions", "append", json!({})).await);
         assert_eq!(agent_steps(&env, 1).await, "planner > build > pr-review");
 
+        // A re-run is linked to the execution it superseded.
         let first = text(&env, "SELECT execution_id FROM recipe_resolutions").await;
         summary(
             &write(
@@ -603,6 +639,7 @@ mod doors {
                 &env,
                 "cairn://p/prj/3/executions/1",
                 "patch",
+                // The Builder's own allotment is [sm, md, lg].
                 json!({ "agent": "build", "snapshot": { "models": ["sm"] } }),
             )
             .await,

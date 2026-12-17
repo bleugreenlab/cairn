@@ -1,3 +1,10 @@
+//! Execution snapshot types for self-contained runtime state.
+//!
+//! When an execution starts, we snapshot the entire configuration so that:
+//! - Recipe/agent/skill file deletion doesn't break running executions
+//! - Execution can be resumed even if config files changed
+//! - Full audit trail of what configuration was used
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -23,6 +30,15 @@ pub struct DelegatedSessionStrategy {
     pub mode: DelegatedSessionMode,
 }
 
+/// Durable record of one delegated task or call.
+///
+/// Stored as a row of the `delegated_packets` table, keyed by execution and
+/// packet id, so a status change rewrites one small row rather than the
+/// execution snapshot (cairn/5597). Packets written by earlier builds still sit
+/// in the snapshot's [`ExecutionSnapshot::inline_delegated_packets`] until the
+/// backfill moves them.
+// No `Eq`: `output_contract` can carry an inline custom JSON Schema
+// (`serde_json::Value`), which is `PartialEq` but not `Eq`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedWorkPacket {
@@ -34,8 +50,15 @@ pub struct DelegatedWorkPacket {
     pub parent_tool_use_id: Option<String>,
     pub origin: DelegationOrigin,
     pub title: String,
+    /// The task's prompt, held only while the packet is `Pending`. Expansion
+    /// copies it into the context node it creates, and a call's prompt goes
+    /// straight to the call's own launch, so no later state needs it here.
+    /// Packets written before the table existed carry it in every state.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub problem_statement: Option<String>,
+    /// SHA-256 of the prompt, hex: what a retried spawn is matched against once
+    /// the prompt itself is gone. Absent on packets written before it existed,
+    /// which still carry the prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_digest: Option<String>,
     pub agent_config_id: String,
@@ -52,10 +75,22 @@ pub struct DelegatedWorkPacket {
     pub result_artifact_job_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub task_index: Option<i32>,
+    /// The allotment the spawn asked for, replacing the agent's own.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<AllotmentEntry>>,
+    /// Whether the spawning agent requested this packet run in the background
+    /// (fire-and-forget). Persisted so the finalize-time resume handler can tell
+    /// an intentional background batch (expected: no successor turn) from a
+    /// genuinely broken blocking parent. `#[serde(default)]` keeps pre-field
+    /// snapshots deserializable as non-background.
     #[serde(default)]
     pub background: bool,
+    /// The spawning call returned without this batch's result: its wait
+    /// parked, or the turn that made the call had already ended. The settled
+    /// result is then owed to the parent by the completion path, through the
+    /// claimed resume of a parked turn or, failing that, a `tasks:` notice.
+    /// Never set for a batch the call answered inline, so a child whose run is
+    /// finalized again never re-delivers what the parent already has.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub owed_by_notice: bool,
     pub created_at: i64,
@@ -67,6 +102,8 @@ pub enum DelegationOrigin {
     TaskTool,
     Manager,
     Planner,
+    /// An ephemeral agent call (CAIRN-2481): a node-less run created directly
+    /// with a pre-materialized packet, never expanded into a recipe node.
     CallTool,
 }
 
@@ -93,11 +130,15 @@ pub struct DelegatedOwnershipScope {
     pub on_escape: Option<LegacyOnEscape>,
 }
 
+// No `Eq`: `schema_type` may carry an inline custom JSON Schema
+// (`serde_json::Value`), which is `PartialEq` but not `Eq`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct DelegatedOutputContract {
-    // WHY: OutputSchema is untagged so snapshots that stored a bare preset string
-    // under schemaType still load.
+    /// The delegated task's output schema: a preset name (serialized as a bare
+    /// string, e.g. `"return"`) or an inline custom JSON Schema (serialized as an
+    /// object). `OutputSchema` is untagged, so the on-disk `schemaType` key stays
+    /// back-compatible with snapshots written before custom schemas existed.
     pub schema_type: OutputSchema,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
@@ -106,6 +147,9 @@ pub struct DelegatedOutputContract {
 }
 
 impl DelegatedOutputContract {
+    /// The artifact name / URI segment the delegated child writes its result to.
+    /// A preset uses its own name (defaulting to `return` when empty); a custom
+    /// inline schema always writes to the canonical `return` artifact.
     pub fn artifact_name(&self) -> String {
         match &self.schema_type {
             OutputSchema::Preset(name) if !name.is_empty() => name.clone(),
@@ -114,6 +158,7 @@ impl DelegatedOutputContract {
     }
 }
 
+/// Snapshot of a recipe at execution time
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeSnapshot {
@@ -125,15 +170,21 @@ pub struct RecipeSnapshot {
     pub edges: Vec<RecipeEdge>,
 }
 
+/// How a provider session chooses among compatible configured accounts.
+///
+/// Serialized as `"automatic"` or `{"account": "<stable account id>"}`. The
+/// policy is read when each provider session is created; it never changes the
+/// account of a process that is already running.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum ProviderAccountPolicy {
+    /// Choose the available account with the most model-relevant headroom.
     Automatic,
+    /// Use exactly this account, failing closed when it is unavailable.
     Account(String),
 }
 
-// WHY: no deny_unknown_fields: frozen snapshots still carry retired keys (tools,
-// disallowedTools, tier, backend, label routing) and must load so their executions resume.
+/// Snapshot of an agent configuration at execution time
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentSnapshot {
@@ -141,34 +192,55 @@ pub struct AgentSnapshot {
     pub name: String,
     pub description: String,
     pub prompt: String,
+    /// The agent's allotment: the pools and models a node running it selects
+    /// within at its own launch. Empty means the workspace's default allotment.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<AllotmentEntry>,
+    /// A launch pin: when set, this agent runs exactly this backend+model and
+    /// no selection is made. Set by an operator's concrete choice at launch or
+    /// in the snapshot editor, and on snapshots frozen before selection moved
+    /// to each node's launch.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<ModelSelection>,
+    /// Account policy for the next provider session; absent means automatic.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_account: Option<ProviderAccountPolicy>,
+    /// Skill IDs attached to this agent (None = inherit all available skills)
     pub skills: Option<Vec<String>>,
+    /// Per-agent override for the thread seed token budget.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_budget_tokens: Option<i32>,
+    /// Per-agent override for the number of visible era summaries.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed_eras: Option<i32>,
+    /// Worktree fence behavior for sandbox escapes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fence: Option<Fence>,
+    /// Legacy permission fields, accepted on read and collapsed into `fence`.
     #[serde(default, skip_serializing)]
     pub sandbox: Option<LegacySandbox>,
     #[serde(default, skip_serializing)]
     pub on_escape: Option<LegacyOnEscape>,
+    /// Backend-specific runtime parameters (effort, thinking) that go with a
+    /// pinned `selection`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extras: Option<RuntimeExtras>,
+    /// Legacy flat resolved model — deserialize-only input consumed by
+    /// `migrate_on_read` to build `selection`; never serialized.
     #[serde(default, skip_serializing)]
     pub model: Option<Model>,
+    /// Legacy flat resolved backend — deserialize-only, see `model`.
     #[serde(default, skip_serializing)]
     pub resolved_backend: Option<String>,
-    // WHY: an empty set must still serialize; its absence marks legacy picker metadata.
+    /// Serialized field names explicitly customized through the snapshot editor.
+    /// Tracking hosts re-resolve their definition and retain only these fields;
+    /// execution-owned snapshots remain frozen regardless of this set.
+    /// An empty set must serialize: absence identifies legacy picker metadata.
     #[serde(default)]
     pub edited_keys: std::collections::BTreeSet<String>,
 }
 
+/// Snapshot of a skill configuration at execution time
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SkillSnapshot {
@@ -180,6 +252,15 @@ pub struct SkillSnapshot {
     pub allowed_tools: Option<Vec<String>>,
 }
 
+/// A snapshotted skill's prompt: its text, or the sha256 of a text the
+/// private database stores once for every snapshot that names it
+/// (`cairn-db` `storage::skill_prompts`).
+///
+/// The same few dozen skill bodies were copied into every execution's
+/// snapshot, about 92% of the column. A snapshot is written with the text and
+/// stored by reference, so the inline form stays valid forever: a snapshot a
+/// writer never shared, or one in a team replica (which has no prompt table),
+/// reads exactly as before.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum SkillPrompt {
@@ -200,97 +281,175 @@ impl SkillPrompt {
     }
 }
 
+/// The key a skill's [`SkillPrompt::Inline`] text is stored under.
 pub const SKILL_PROMPT_KEY: &str = "prompt";
+/// The key a skill's [`SkillPrompt::Shared`] reference is stored under.
 pub const SKILL_PROMPT_SHA256_KEY: &str = "promptSha256";
 
+/// Context about what triggered the execution
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TriggerContext {
+    /// Issue ID if triggered by an issue
     pub issue_id: Option<String>,
+    /// Project ID
     pub project_id: String,
+    /// How the execution was triggered
     pub trigger_type: TriggerType,
+    /// Event payload for event-driven triggers (JobEnded, SkillCalled).
+    /// Flows to downstream agents via context edges from the trigger node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub event_payload: Option<serde_json::Value>,
+    /// Attribution for who initiated this execution: `Some("external")` when
+    /// started by an authenticated external caller (e.g. a driving CLI session),
+    /// `None`/absent for the default user-initiated start. Display and audit
+    /// only — it does not gate anything.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initiated_via: Option<String>,
 }
 
+/// Complete execution snapshot - everything needed to run/display an execution
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ExecutionSnapshot {
+    /// The recipe configuration at execution time
     pub recipe: RecipeSnapshot,
+    /// All agents referenced by the recipe (keyed by agent ID)
     pub agents: HashMap<String, AgentSnapshot>,
+    /// All skills referenced by agents (keyed by skill ID)
     pub skills: HashMap<String, SkillSnapshot>,
+    /// Context about what triggered this execution
     pub trigger_context: TriggerContext,
+    /// Delegated packets as builds before the `delegated_packets` table wrote
+    /// them: inline, where every status change rewrote the whole snapshot
+    /// (cairn/5597). Read-only. Nothing appends here; the packet store reads
+    /// these through until the backfill moves them into the table and strips
+    /// the key. The field stays typed so a whole-snapshot rewrite keeps them and
+    /// a move into a team re-keys them.
     #[serde(
         rename = "delegatedPackets",
         default,
         skip_serializing_if = "Vec::is_empty"
     )]
     pub inline_delegated_packets: Vec<DelegatedWorkPacket>,
-    // WHY: snapshots from before branch targets ran the only behaviour there was, so
-    // the default must stay New: mint a branch and ship a PR.
+    /// Which branch target this execution actually ran under. The graph above is
+    /// already transformed to match; this records the choice for display and
+    /// debugging. Pre-existing snapshots deserialize as `New`.
     #[serde(default)]
     pub branch_target: BranchTarget,
+    /// What this execution does with committed work left by earlier executions
+    /// on the same issue. Read by `execution::continuity` when a branch-minting
+    /// job resolves where to start. Pre-existing snapshots deserialize as
+    /// `Auto`.
     #[serde(default)]
     pub continuity: Continuity,
+    /// The upstream pull request this execution stewards, when it was filed
+    /// with `execution.contribution`. Its branch starts at the PR's fork tip,
+    /// it merges upstream's default branch, and it publishes only through an
+    /// operator-accepted `update` act: the recipe's PR node is pruned. Absent
+    /// for every other execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contribution: Option<ContributionTarget>,
+    /// The fork-main landings this execution ports onto upstream's default
+    /// branch, when it was filed with `execution.cutFrom`. Its branch starts
+    /// at upstream's tip, every commit names the landings it carries in a
+    /// `Cairn-Fork-Commit` trailer, and its PR step files a contribution
+    /// request instead of opening a fork PR. Absent for every other execution.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cut: Option<UpstreamCut>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub adopted_branch: Option<String>,
+    /// When the snapshot was created
     pub created_at: i64,
 }
 
+/// An upstream pull request as an execution names it: the
+/// `upstream_contributions` row and the identity read from GitHub at filing.
+/// The head repository is always the project's origin; filing refuses any
+/// other.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContributionTarget {
     pub contribution_id: String,
+    /// `owner/name` of the upstream repository the PR is open on.
     pub upstream_full_name: String,
     pub pr_number: i64,
+    /// `owner/name` of the PR's head repository: the project's origin.
     pub head_repository: String,
+    /// The PR's head branch on origin. Never a store bookmark.
     pub head_ref: String,
+    /// The PR's base branch on upstream: upstream's followed default branch.
     pub base_ref: String,
 }
 
 impl ContributionTarget {
+    /// `owner/name#N`, how cards and replies name the PR.
     pub fn display(&self) -> String {
         format!("{}#{}", self.upstream_full_name, self.pr_number)
     }
 }
 
+/// What an execution filed with `execution.cutFrom` carries upstream, resolved
+/// and frozen at filing.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpstreamCut {
+    /// Upstream's followed default branch: the job's read-only base and the
+    /// branch the contribution targets.
     pub upstream_branch: String,
+    /// The fork-main landings to port, in the fork's history order.
     pub sources: Vec<ForkSource>,
 }
 
+/// One fork issue's landing on the fork's default branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ForkSource {
+    /// The landing commit on the fork's default branch, 40 hex digits.
     pub commit: String,
     pub issue_id: String,
+    /// `<project-key>/<number>`, as the `Cairn-Fork-Commit` trailer names it.
     pub issue_ref: String,
     pub title: String,
 }
 
+/// Overrides to apply when creating an execution snapshot
+///
+/// Used by start_recipe_execution to customize the snapshot before execution starts.
+/// This allows editing the recipe graph and agent assignments at issue creation time.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SnapshotOverrides {
+    /// Override the recipe (nodes/edges) from the template
     pub recipe: Option<RecipeSnapshot>,
+    /// Override or add agents (keyed by agent ID)
     pub agents: Option<HashMap<String, AgentSnapshot>>,
 }
 
+/// Fields whose change invalidates a pinned `selection`.
+///
+/// A pin outranks the allotment, so a patch that moves `models` while leaving
+/// a pin in place would be accepted, stored, and then ignored at launch: the
+/// caller asking for `[lg]` and running the pinned model, with nothing
+/// reporting a problem. Dropping the pin hands the node back to selection.
 const SELECTION_INPUTS: &[&str] = &["models"];
 
+/// Server-owned customization metadata, which no patch may set.
 const EDITED_KEYS_FIELD: &str = "editedKeys";
 
+/// Shallow-merge a partial agent-snapshot patch over a stored snapshot and
+/// validate the result as a complete [`AgentSnapshot`].
+///
+/// One merge grammar, two doors: the post-create `executions/{seq}` patch edits
+/// an execution that is already running, and a launch delta edits the snapshot
+/// an execution is about to freeze. They differ in when they apply and in what
+/// each door authorizes, not in what a patch means, so they share this.
+///
+/// `base` is `None` for an agent the snapshot does not yet carry, in which case
+/// the patch must itself be a complete snapshot and says so if it is not.
 pub fn merge_agent_patch(
     base: Option<&AgentSnapshot>,
     patch: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<AgentSnapshot, String> {
+    // Customization metadata is derived from the edit, never supplied by it.
     let patch = &patch
         .iter()
         .filter(|(key, _)| key.as_str() != EDITED_KEYS_FIELD && key.as_str() != "editedAt")
@@ -320,6 +479,7 @@ pub fn merge_agent_patch(
 }
 
 impl ExecutionSnapshot {
+    /// Create a new execution snapshot
     pub fn new(
         recipe: RecipeSnapshot,
         agents: HashMap<String, AgentSnapshot>,
@@ -336,11 +496,11 @@ impl ExecutionSnapshot {
             continuity: Continuity::default(),
             contribution: None,
             cut: None,
-            adopted_branch: None,
             created_at: chrono::Utc::now().timestamp(),
         }
     }
 
+    /// Serialize to JSON string for storage
     pub fn to_json(&self) -> Result<String, String> {
         serde_json::to_string(self).map_err(|e| format!("Failed to serialize snapshot: {}", e))
     }
@@ -356,7 +516,6 @@ mod tests {
             continuity: Default::default(),
             contribution: None,
             cut: None,
-            adopted_branch: None,
             recipe: RecipeSnapshot {
                 id: "recipe-1".to_string(),
                 name: "Test Recipe".to_string(),
@@ -456,6 +615,8 @@ mod tests {
         );
     }
 
+    /// A skill's prompt reads in either stored form and writes back in the form
+    /// it was read in; the inline form is the shape every snapshot had before.
     #[test]
     fn a_skill_prompt_round_trips_inline_or_shared() {
         let inline =
@@ -478,21 +639,27 @@ mod tests {
 
     #[test]
     fn output_contract_backcompat_string_and_custom_schema() {
+        // Old snapshots persisted the preset as a bare string under `schemaType`.
         let preset: DelegatedOutputContract =
             serde_json::from_str(r#"{"schemaType":"return"}"#).unwrap();
         assert_eq!(
             preset.schema_type,
             OutputSchema::Preset("return".to_string())
         );
+        // A custom inline schema persists as an object.
         let custom: DelegatedOutputContract =
             serde_json::from_str(r#"{"schemaType":{"type":"object","required":["score"]}}"#)
                 .unwrap();
         assert!(matches!(custom.schema_type, OutputSchema::Custom(_)));
         assert_eq!(custom.artifact_name(), "return");
+        // A preset round-trips back to a bare string.
         let reser = serde_json::to_string(&preset).unwrap();
         assert!(reser.contains(r#""schemaType":"return""#), "{reser}");
     }
 
+    /// A snapshot frozen while agents still carried `tools` and
+    /// `disallowedTools` keeps loading: the retired keys are ignored on read
+    /// and gone from what is written back, so an in-flight execution resumes.
     #[test]
     fn a_snapshot_with_retired_tool_lists_still_loads() {
         let legacy = serde_json::json!({
@@ -541,6 +708,9 @@ mod tests {
         assert_eq!(merged.seed_eras, Some(6));
     }
 
+    /// A snapshot frozen while agents named a tier, a backend preference, and a
+    /// label-routing record still loads: the retired keys are ignored, the pin
+    /// it resolved to stands, and none of them is written back.
     #[test]
     fn a_snapshot_frozen_under_tiers_and_label_routing_still_loads() {
         let json = r#"{
@@ -577,6 +747,8 @@ mod tests {
         snapshot.to_json().unwrap();
     }
 
+    /// A patch that moves the allotment drops a pin it would otherwise be
+    /// ignored behind.
     #[test]
     fn a_patch_to_models_drops_the_pin() {
         let base: AgentSnapshot = serde_json::from_value(serde_json::json!({
@@ -590,6 +762,8 @@ mod tests {
         assert_eq!(merged.models, vec![AllotmentEntry::Pool("lg".to_string())]);
     }
 
+    /// A snapshot serialized before the `background` field deserializes as
+    /// non-background, so old executions resume on the blocking path unchanged.
     #[test]
     fn delegated_packet_defaults_background_to_false() {
         let json = r#"{
@@ -633,6 +807,8 @@ mod tests {
 
         let restored: ExecutionSnapshot = serde_json::from_str(json).unwrap();
         assert!(restored.inline_delegated_packets.is_empty());
+        // Every snapshot written before the branch target existed ran under the
+        // only behaviour there was: mint a branch and ship a PR.
         assert_eq!(restored.branch_target, BranchTarget::New);
     }
 }

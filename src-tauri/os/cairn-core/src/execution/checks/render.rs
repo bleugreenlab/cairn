@@ -1032,25 +1032,20 @@ pub(super) fn tail(s: &str, max_chars: usize) -> String {
 pub(super) async fn live_node_base(orch: &Orchestrator, job_id: &str) -> Option<String> {
     // A team job lives wholly in its team replica; the private database has no
     // row for it and would answer "no range" for every team node.
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| {
             log::debug!("node {job_id} write checks: no owning database ({error})");
         })
         .ok()?;
-    cairn_core_base::diff::live_job_branch_range(
-        &db,
-        job_id,
-        &orch.jj_binary_path,
-        &orch.config_dir,
-    )
-    .await
-    .map_err(|error| {
-        log::debug!("node {job_id} write checks: no live base coordinate ({error})");
-    })
-    .ok()
-    .flatten()
-    .map(|range| range.base)
+    crate::diff::live_job_branch_range(&db, job_id, &orch.jj_binary_path, &orch.config_dir)
+        .await
+        .map_err(|error| {
+            log::debug!("node {job_id} write checks: no live base coordinate ({error})");
+        })
+        .ok()
+        .flatten()
+        .map(|range| range.base)
 }
 
 /// The base attribution of each red test lane a write wave reports, against
@@ -1071,7 +1066,7 @@ pub(super) async fn write_check_attributions(
     let Some(base) = live_node_base(orch, job_id).await else {
         return HashMap::new();
     };
-    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
         return HashMap::new();
     };
     let coords = match crate::execution::checks_turn_end::resolve_job_coords(&db, job_id).await {

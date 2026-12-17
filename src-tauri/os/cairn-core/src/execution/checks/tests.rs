@@ -283,10 +283,10 @@ fn every_producer_records_the_executor_protocol_its_work_was_placed_at() {
 }
 
 use crate::config::project_settings::{CheckPolicy, CheckResourceClass};
+use crate::db::DbState;
 use crate::execution::selection::CheckScope;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, SearchIndex};
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{LocalDb, SearchIndex};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -1408,7 +1408,7 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
         ],
     );
     let sealed_commit = git(&repo, &["rev-parse", "HEAD"]);
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
 
     async fn identity(
         jj: &JjEnv,
@@ -1430,8 +1430,8 @@ async fn dirty_checkout_cannot_change_a_sealed_check_coordinate() {
             commit,
         )
         .unwrap_or_else(|error| panic!("{}", error.manual_diagnostic(commit)));
-        let tree_hash = cairn_core_base::jj::logical_tree_hash(jj, repo, commit).unwrap();
-        let entries = cairn_core_base::jj::tree_entries(jj, repo, commit).ok();
+        let tree_hash = crate::jj::logical_tree_hash(jj, repo, commit).unwrap();
+        let entries = crate::jj::tree_entries(jj, repo, commit).ok();
         let blobs = TreeBlobs {
             jj,
             repository: repo,
@@ -1598,7 +1598,7 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
         ],
     );
     let commit = git(&repo, &["rev-parse", "HEAD"]);
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let CommitChecksContract {
         contract:
             ChecksContract {
@@ -1614,8 +1614,8 @@ async fn manual_selector_check_executes_its_whole_suite_with_nonzero_tests() {
         &commit,
     )
     .expect("the commit declares the selector check");
-    let tree_hash = cairn_core_base::jj::logical_tree_hash(&jj, &repo, &commit).unwrap();
-    let entries = cairn_core_base::jj::tree_entries(&jj, &repo, &commit).ok();
+    let tree_hash = crate::jj::logical_tree_hash(&jj, &repo, &commit).unwrap();
+    let entries = crate::jj::tree_entries(&jj, &repo, &commit).ok();
     let blobs = TreeBlobs {
         jj: &jj,
         repository: &repo,
@@ -6941,7 +6941,7 @@ fn only_capacity_shaped_substrate_failures_gain_the_rearmable_kind() {
 // --- cache hit / miss at the runner seam ------------------------------
 
 async fn cache_db() -> Arc<LocalDb> {
-    let db = cairn_core_base::storage::migrated_test_db("when-write-runner-test.db").await;
+    let db = crate::storage::migrated_test_db("when-write-runner-test.db").await;
     db.execute_script(
         "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('project-a', 'default', 'Project A', 'PA', '/tmp/project-a', 1, 1);",
@@ -11822,8 +11822,8 @@ fn complete_genuine_verdicts_reuse_but_infrastructure_never_does() {
 /// HEAD fails the next load without affecting recovery.
 #[tokio::test]
 async fn workspace_contract_seals_one_snapshot_and_recovery_never_uses_head_or_checkout() {
+    use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
     use cairn_config::project_source::ConfigRevision;
-    use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
     let temp = tempfile::tempdir().unwrap();
     let repo = temp.path().join("planted-checkout");
     std::fs::create_dir_all(&repo).unwrap();

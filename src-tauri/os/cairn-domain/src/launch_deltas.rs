@@ -1,3 +1,36 @@
+//! Ad-hoc launch deltas: the agent-side grammar for adjusting a recipe as it
+//! starts, without editing the recipe everyone else runs.
+//!
+//! The UI composer already customizes a launch by sending a whole replacement
+//! graph ([`SnapshotOverrides`]). That is the right grammar for a direct
+//! manipulation editor and the wrong one for an agent: a caller that has to
+//! author nodes and edges to say "skip review" will sooner or later author a
+//! malformed graph. So an agent says what it wants *changed* and this module
+//! compiles that into the same [`SnapshotOverrides`] the composer produces, and
+//! hands it to the same start path. There is one snapshot-freezing engine; this
+//! is a second door into it.
+//!
+//! Three orthogonal layers, applied in this order:
+//!
+//! 1. `without` — graph surgery. Named nodes are removed and their edges spliced
+//!    through, so a predecessor reconnects to the removed node's successors.
+//! 2. `nodes` — role rebinding. A node's agent reference is repointed and its
+//!    snapshot is re-resolved from the named agent config exactly as a fresh
+//!    launch resolves it. No prompt authoring at launch, ever.
+//! 3. `agents` — snapshot-field merges on top of whatever resolution produced,
+//!    through the same [`merge_agent_patch`] the post-create snapshot patch uses.
+//!
+//! ## Addressing a node
+//!
+//! A recipe's node ids are minted fresh on every load (`RecipeFile::into_recipe`
+//! assigns a new UUID per node), so the `builder-1` in a recipe *file* is not a
+//! name anything can hold onto. The durable handles are the node's **name** and,
+//! for an agent node, the **agent config id** it references — both of which a
+//! caller can read off `cairn://recipes/{id}`. A token is matched against the
+//! runtime id, then the name, then the agent id, and must land on exactly one
+//! node; nothing is silently skipped, because a `without` that quietly matched
+//! nothing would run the review the caller thought it had removed.
+
 use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value};
@@ -9,13 +42,26 @@ use super::snapshot::{
     merge_agent_patch, AgentSnapshot, ExecutionSnapshot, RecipeSnapshot, SnapshotOverrides,
 };
 
+/// How a launch customizes the snapshot it freezes. The two grammars are
+/// alternatives, not layers: the composer sends a finished graph, an agent sends
+/// a delta. Making that a single parameter means no caller can send both and no
+/// code has to decide which wins.
 pub enum LaunchCustomization {
+    /// A replacement graph and agent map, as the UI launch composer sends it.
     Snapshot(SnapshotOverrides),
+    /// An agent caller's delta, compiled against the resolved recipe.
     Deltas(LaunchDeltas),
 }
 
+impl LaunchCustomization {}
+
+/// The delta keys, in application order.
 const DELTA_KEYS: &[&str] = &["without", "nodes", "agents"];
 
+/// Agent-snapshot fields a launch merge may carry. Deliberately a closed list:
+/// an unrecognized key is a typo that would otherwise be dropped in silence, and
+/// a caller who writes `{tier: "lg"}` needs to be told the field is `models`
+/// rather than watch the launch ignore it.
 const AGENT_PATCH_KEYS: &[&str] = &[
     "prompt",
     "models",
@@ -25,6 +71,7 @@ const AGENT_PATCH_KEYS: &[&str] = &[
     "description",
 ];
 
+/// A launch-time delta over a resolved recipe.
 #[derive(Debug, Clone, Default)]
 pub struct LaunchDeltas {
     without: Vec<String>,
@@ -32,12 +79,14 @@ pub struct LaunchDeltas {
     agents: Vec<AgentMerge>,
 }
 
+/// One node's agent reference repointed at a different agent config.
 #[derive(Debug, Clone)]
 struct NodeRebind {
     token: String,
     agent: String,
 }
 
+/// One agent's snapshot-field merge.
 #[derive(Debug, Clone)]
 struct AgentMerge {
     agent_id: String,
@@ -45,6 +94,8 @@ struct AgentMerge {
 }
 
 impl LaunchDeltas {
+    /// Parse the `overrides` object off a launch payload. Every refusal here
+    /// happens at write time, before an execution row or any job exists.
     pub fn parse(value: &Value) -> Result<Self, String> {
         let object = value.as_object().ok_or_else(|| {
             format!(
@@ -127,10 +178,18 @@ impl LaunchDeltas {
         Ok(deltas)
     }
 
+    /// Whether this delta asks for nothing, in which case the launch is an
+    /// ordinary one and never touches the override path at all.
     pub fn is_empty(&self) -> bool {
         self.without.is_empty() && self.nodes.is_empty() && self.agents.is_empty()
     }
 
+    /// Compile against the recipe as it resolved for this launch, producing the
+    /// same [`SnapshotOverrides`] the composer would have sent.
+    ///
+    /// `resolve_agent` loads and resolves an agent config by id exactly as a
+    /// fresh launch does — it is the whole content of a role rebind, and passing
+    /// it in keeps this compiler a pure function of the graph plus the delta.
     pub fn compile(
         &self,
         snapshot: &ExecutionSnapshot,
@@ -157,6 +216,9 @@ impl LaunchDeltas {
         })
     }
 
+    /// Remove the named nodes, splicing each one's edges through so the graph
+    /// stays connected, and refuse the removals that would leave a graph that
+    /// cannot run.
     fn apply_without(
         &self,
         nodes: &mut Vec<RecipeNode>,
@@ -172,6 +234,8 @@ impl LaunchDeltas {
         }
         cascade_dependents(nodes, edges, &mut removing);
 
+        // Refuse before touching the graph, so a rejected launch leaves the
+        // caller's recipe exactly as it found it.
         if let Some(trigger) = nodes
             .iter()
             .find(|node| node.node_type == RecipeNodeType::Trigger && removing.contains(&node.id))
@@ -209,6 +273,8 @@ impl LaunchDeltas {
         Ok(())
     }
 
+    /// Repoint each named node at a different agent config and resolve that
+    /// agent's snapshot the way a fresh launch would.
     fn apply_rebinds(
         &self,
         nodes: &mut [RecipeNode],
@@ -248,6 +314,7 @@ impl LaunchDeltas {
         Ok(())
     }
 
+    /// Merge snapshot fields over the agents the surviving graph actually runs.
     fn apply_agent_merges(
         &self,
         nodes: &[RecipeNode],
@@ -275,6 +342,15 @@ impl LaunchDeltas {
     }
 }
 
+/// Reject a launch agent patch that names a field this door does not grant.
+///
+/// `fence` is refused outright, and that is a deliberate answer rather than an
+/// inherited one. The post-create snapshot patch permits a cross-execution fence
+/// edit, so reusing its rule verbatim would have let any parent hand a child a
+/// wider sandbox than the child's own config authorizes — a permission grant
+/// smuggled in through an ergonomics feature. A fence is set in the agent's
+/// durable config or by a human in the launch composer; the delta grammar exists
+/// to skip a review step and pick a model, not to widen a boundary.
 fn validate_agent_patch(agent_id: &str, patch: &Map<String, Value>) -> Result<(), String> {
     if patch.contains_key("fence") {
         return Err(format!(
@@ -302,6 +378,8 @@ fn validate_agent_patch(agent_id: &str, patch: &Map<String, Value>) -> Result<()
     Ok(())
 }
 
+/// `None` for both an absent key and an explicit `null`, so a caller that always
+/// sends the object shape can null out a layer it does not want.
 fn present(value: Option<&Value>) -> Option<&Value> {
     value.filter(|value| !value.is_null())
 }
@@ -314,6 +392,7 @@ fn quoted_list<S: AsRef<str>>(items: &[S]) -> String {
         .join(", ")
 }
 
+/// The agent config id an agent node references, if it has one.
 fn node_agent_id(node: &RecipeNode) -> Option<&str> {
     node.agent_config
         .as_ref()
@@ -328,8 +407,12 @@ fn graph_agent_ids(nodes: &[RecipeNode]) -> HashSet<String> {
         .collect()
 }
 
+/// One tier of [`resolve_node_id`]'s match cascade.
 type NodeMatcher<'a> = Box<dyn Fn(&RecipeNode) -> bool + 'a>;
 
+/// Match a caller's token against the runtime node id, then the node name, then
+/// the referenced agent config id — each tier case-insensitively and only if the
+/// previous one matched nothing, so an exact id always beats a coincidental name.
 fn resolve_node_id(nodes: &[RecipeNode], token: &str, key: &str) -> Result<String, String> {
     let tiers: [NodeMatcher; 3] = [
         Box::new(|node: &RecipeNode| node.id == token),
@@ -357,6 +440,8 @@ fn resolve_node_id(nodes: &[RecipeNode], token: &str, key: &str) -> Result<Strin
     ))
 }
 
+/// The addressable handles for every node, for a refusal that tells the caller
+/// what it could have written instead.
 fn describe_nodes(nodes: &[RecipeNode]) -> String {
     nodes
         .iter()
@@ -371,6 +456,11 @@ fn describe_nodes(nodes: &[RecipeNode]) -> String {
         .join(", ")
 }
 
+/// Grow the removal set with the nodes that have no meaning once their
+/// principals are gone: slot nodes docked to a removed parent, and artifact
+/// nodes every one of whose producers is being removed. An artifact node is a
+/// typed schema on a producer's context edge — kept behind, it would sit in the
+/// graph waiting on output that can no longer arrive.
 fn cascade_dependents(nodes: &[RecipeNode], edges: &[RecipeEdge], removing: &mut HashSet<String>) {
     loop {
         let mut grew = false;
@@ -401,8 +491,8 @@ fn cascade_dependents(nodes: &[RecipeNode], edges: &[RecipeEdge], removing: &mut
     }
 }
 
-// WHY: removals follow graph order so one delta yields the same graph on every
-// launch, whatever the hash order.
+/// Removals in the graph's own node order, so the same delta produces the same
+/// graph on every launch regardless of hash iteration order.
 fn ordered_removals(nodes: &[RecipeNode], removing: &HashSet<String>) -> Vec<String> {
     nodes
         .iter()
@@ -411,6 +501,10 @@ fn ordered_removals(nodes: &[RecipeNode], removing: &HashSet<String>) -> Vec<Str
         .collect()
 }
 
+/// Drop one node and reconnect around it: every incoming edge is joined to every
+/// outgoing edge of the same type, keeping the successor's target handle.
+/// Publication is specific to the PR being removed; its successor waits for
+/// ordinary completion instead. Other predecessor handles pass through unchanged.
 fn splice_out(nodes: &mut Vec<RecipeNode>, edges: &mut Vec<RecipeEdge>, node_id: &str) {
     let removing_pr = nodes
         .iter()
@@ -457,6 +551,8 @@ fn splice_out(nodes: &mut Vec<RecipeNode>, edges: &mut Vec<RecipeEdge>, node_id:
     nodes.retain(|node| node.id != node_id);
 }
 
+/// Two edges connect the same ports. Edge ids are minted per load, so identity
+/// is the wire, not the id.
 fn same_wire(left: &RecipeEdge, right: &RecipeEdge) -> bool {
     left.edge_type == right.edge_type
         && left.source_node_id == right.source_node_id
@@ -465,6 +561,10 @@ fn same_wire(left: &RecipeEdge, right: &RecipeEdge) -> bool {
         && left.target_handle == right.target_handle
 }
 
+/// The nodes a control path reaches from the trigger. Comparing this before and
+/// after the surgery is what "would this disconnect the graph" means in
+/// practice: a node that the trigger could reach and now cannot would be minted
+/// as a job that never becomes ready.
 fn control_reachable(nodes: &[RecipeNode], edges: &[RecipeEdge]) -> HashSet<String> {
     let Some(trigger) = nodes
         .iter()
@@ -518,6 +618,9 @@ mod tests {
         }
     }
 
+    /// A snapshot as a launch would have just built it: the recipe resolved from
+    /// its file (fresh node ids and all) plus a resolved snapshot for every agent
+    /// the graph references.
     fn snapshot_from_yaml(yaml: &str) -> ExecutionSnapshot {
         let recipe = RecipeFile::from_yaml(yaml)
             .expect("bundled recipe parses")
@@ -549,6 +652,8 @@ mod tests {
         )
     }
 
+    /// Stands in for the config-backed resolver the real launch passes: it knows
+    /// `coordinator` and nothing else, so an unknown agent id is exercised too.
     fn resolver(agent_id: &str) -> Result<Option<AgentSnapshot>, String> {
         Ok(match agent_id {
             "coordinator" => Some(agent_snapshot("coordinator", Model::OPUS)),
@@ -586,6 +691,8 @@ mod tests {
         })
     }
 
+    /// Every graph this compiler emits has to satisfy what the DAG assumes: no
+    /// edge may name a node that is gone, and no edge may be duplicated.
     fn assert_graph_is_sound(recipe: &RecipeSnapshot) {
         let ids: HashSet<&str> = recipe.nodes.iter().map(|node| node.id.as_str()).collect();
         for edge in &recipe.edges {
@@ -605,6 +712,11 @@ mod tests {
         }
     }
 
+    // ---------------------------------------------------------------
+    // `without` — the operator's everyday case
+    // ---------------------------------------------------------------
+
+    /// "I often find myself taking review off tiny fixes when launching."
     #[test]
     fn without_drops_a_terminal_review_node() {
         let snapshot = snapshot_from_yaml(BUILD_YAML);
@@ -614,6 +726,7 @@ mod tests {
         assert!(node_named(recipe, "Review").is_none());
         assert!(node_named(recipe, "Verdict").is_none());
         assert_eq!(recipe.nodes.len(), snapshot.recipe.nodes.len() - 2);
+        // Everything the review hung off is untouched: the PR still ships.
         let pr = node_named(recipe, "PR").unwrap();
         let builder = node_named(recipe, "Builder").unwrap();
         assert!(recipe.edges.iter().any(|edge| {
@@ -625,6 +738,8 @@ mod tests {
         assert_graph_is_sound(recipe);
     }
 
+    /// Removing PR reconnects Builder to Review without carrying either of
+    /// the removed publication hop's `publish` or `open` semantics forward.
     #[test]
     fn without_splices_a_middle_node_through() {
         let snapshot = snapshot_from_yaml(BUILD_YAML);
@@ -649,6 +764,10 @@ mod tests {
         assert_graph_is_sound(recipe);
     }
 
+    /// An artifact node is a typed schema on its producer's context edge. Drop
+    /// the producer and the artifact goes too, rather than being left waiting on
+    /// output that can no longer arrive — and the splice runs to completion, so
+    /// the trigger feeds the builder on both edge types.
     #[test]
     fn without_cascades_to_an_orphaned_artifact() {
         let snapshot = snapshot_from_yaml(BUILD_YAML);
@@ -678,6 +797,8 @@ mod tests {
     #[test]
     fn without_accepts_a_node_by_the_agent_it_runs() {
         let snapshot = snapshot_from_yaml(BUILD_YAML);
+        // `pr-review` is the agent id; `Review` is the node name. Both address
+        // the same node, because a recipe-file node id does not survive loading.
         let by_agent = compile(&snapshot, json!({"without": ["pr-review"]})).unwrap();
         let by_name = compile(&snapshot, json!({"without": ["Review"]})).unwrap();
         assert_eq!(
@@ -687,6 +808,8 @@ mod tests {
         assert!(node_named(recipe_of(&by_agent), "Review").is_none());
     }
 
+    /// The refusal that matters most: a token that matches nothing must not be
+    /// skipped, or the caller launches the review it believed it had removed.
     #[test]
     fn without_refuses_a_node_the_recipe_does_not_have() {
         let snapshot = snapshot_from_yaml(CHORE_YAML);
@@ -699,6 +822,8 @@ mod tests {
         compile(&snapshot, json!({"without": ["builder"]})).unwrap_err();
     }
 
+    /// Removing several nodes at once is order-independent and still splices the
+    /// whole chain: build reduced to trigger → builder → pr.
     #[test]
     fn without_removes_several_nodes_at_once() {
         let snapshot = snapshot_from_yaml(BUILD_YAML);
@@ -718,6 +843,12 @@ mod tests {
         assert_graph_is_sound(recipe);
     }
 
+    // ---------------------------------------------------------------
+    // `nodes` — role rebinding
+    // ---------------------------------------------------------------
+
+    /// The operator's other everyday case: promote a node's role without
+    /// authoring a single line of that role's prompt.
     #[test]
     fn nodes_rebinds_a_role_and_reresolves_its_snapshot() {
         let snapshot = snapshot_from_yaml(CHORE_YAML);
@@ -734,6 +865,7 @@ mod tests {
         );
         let agents = overrides.agents.as_ref().unwrap();
         let coordinator = agents.get("coordinator").expect("resolved from config");
+        // Resolved from the agent config, not hand-authored at launch.
         assert_eq!(coordinator.prompt, "prompt for coordinator");
         assert_eq!(
             coordinator.selection.as_ref().unwrap().model.as_str(),
@@ -761,6 +893,13 @@ mod tests {
         .unwrap_err();
     }
 
+    // ---------------------------------------------------------------
+    // `agents` — snapshot-field merges
+    // ---------------------------------------------------------------
+
+    /// A merge that moves the allotment must drop a pin, or the launch would
+    /// keep running the pinned model and the caller would silently get it
+    /// after asking for `[lg]`.
     #[test]
     fn agents_merge_of_models_drops_the_pin() {
         let snapshot = snapshot_from_yaml(CHORE_YAML);
@@ -778,6 +917,8 @@ mod tests {
         );
     }
 
+    /// A merge that touches nothing selection-related keeps the resolved pair, so
+    /// an ordinary prompt tweak does not send the agent back through resolution.
     #[test]
     fn agents_merge_of_a_prompt_keeps_the_resolved_selection() {
         let snapshot = snapshot_from_yaml(CHORE_YAML);
@@ -790,9 +931,12 @@ mod tests {
 
         assert_eq!(build.prompt, "be brief");
         assert_eq!(build.selection.as_ref().unwrap().model.as_str(), "sonnet");
+        // Untouched fields survive the merge.
         assert_eq!(build.id, "build");
     }
 
+    /// The layers compose in order: a rebind resolves the new role, and a merge
+    /// lands on top of what that resolution produced.
     #[test]
     fn agents_merge_lands_on_top_of_a_rebind() {
         let snapshot = snapshot_from_yaml(CHORE_YAML);
@@ -808,6 +952,8 @@ mod tests {
         assert_eq!(coordinator.prompt, "drive the wave");
     }
 
+    /// Configuring an agent this launch no longer runs is a mistake worth
+    /// naming: it is what "remove review, then set review's model" looks like.
     #[test]
     fn agents_refuses_an_agent_the_launch_does_not_run() {
         let snapshot = snapshot_from_yaml(BUILD_YAML);
@@ -818,12 +964,15 @@ mod tests {
         .unwrap_err();
     }
 
+    /// A fence is a permission boundary, and this door does not grant one.
     #[test]
     fn agents_refuses_a_fence() {
         let snapshot = snapshot_from_yaml(CHORE_YAML);
         compile(&snapshot, json!({"agents": {"build": {"fence": "allow"}}})).unwrap_err();
     }
 
+    /// A field that would be dropped in silence is refused instead, and the
+    /// refusal names the field the caller meant.
     #[test]
     fn agents_refuses_a_field_that_would_be_ignored() {
         let snapshot = snapshot_from_yaml(CHORE_YAML);
@@ -831,6 +980,10 @@ mod tests {
             compile(&snapshot, json!({"agents": {"build": {retired: "lg"}}})).unwrap_err();
         }
     }
+
+    // ---------------------------------------------------------------
+    // Parsing
+    // ---------------------------------------------------------------
 
     #[test]
     fn parse_refuses_an_unknown_delta_key() {
@@ -858,6 +1011,8 @@ mod tests {
         .contains("a node rebind takes only `agent`"));
     }
 
+    /// An absent or explicitly null layer is not an error, and an empty delta is
+    /// simply an ordinary launch.
     #[test]
     fn parse_treats_absent_and_null_layers_as_nothing_asked() {
         assert!(LaunchDeltas::parse(&json!({})).unwrap().is_empty());

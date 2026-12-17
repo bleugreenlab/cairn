@@ -11,10 +11,10 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::db::DbState;
 use crate::messages::side_channel;
 use crate::orchestrator::{attention_push, session, Orchestrator};
-use cairn_core_base::db::DbState;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -70,7 +70,7 @@ pub(crate) async fn rebuild_pending_deliveries(
     dbs: &DbState,
     job_id: &str,
 ) -> Result<Vec<PendingDelivery>, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(dbs, job_id)
+    let db = crate::execution::routing::owning_db_for_job(dbs, job_id)
         .await
         .map_err(|error| error.to_string())?;
     list_pending_deliveries(&db, job_id).await
@@ -92,7 +92,7 @@ pub async fn dismiss_pending_delivery_for_job(
     id: &str,
     source: PendingDeliverySource,
 ) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     dismiss_pending_delivery(&db, job_id, id, source).await?;
@@ -193,7 +193,7 @@ async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<Pendi
     // own (`measure:`, `service-schedule:`...), carries its words in a message
     // row; its `content_ref` is only the recipient's own home.
     let message = cairn_attention::delivery::direct_push_message(db, &push, |id| async move {
-        cairn_core_base::messages::get_message_by_id_async(db, &id)
+        crate::messages::db::get_message_by_id_async(db, &id)
             .await
             .ok()
             .flatten()
@@ -205,11 +205,6 @@ async fn push_delivery(db: &LocalDb, push: attention_push::Push) -> Option<Pendi
         return Some(item);
     };
     let sender = message.sender_name.trim();
-    let sender = if cairn_attention::message_render::is_retired_address(sender) {
-        cairn_attention::message_render::SYSTEM_SENDER
-    } else {
-        sender
-    };
     if sender.starts_with("cairn://") {
         // The chip beside the headline renders the sender's label and links to
         // it, completing the sentence; the URI label grammar lives in one place,
@@ -261,7 +256,7 @@ mod tests {
     /// `wake` push and one side-channel notice, so a refused recipient has both
     /// kinds of row to withhold.
     async fn seeded_recipient(name: &str, status: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(format!(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -386,7 +381,7 @@ mod tests {
     /// same push, under the same id, lists again once the thread reopens.
     #[tokio::test]
     async fn a_closed_threads_list_returns_when_it_reopens() {
-        let db = cairn_core_base::storage::migrated_test_db("pending-thread-reopen.db").await;
+        let db = crate::storage::migrated_test_db("pending-thread-reopen.db").await;
         db.execute_script(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -465,7 +460,7 @@ mod tests {
     }
 
     async fn seeded_direct_db(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -527,43 +522,6 @@ mod tests {
             items[0].detail.as_deref(),
             Some("Rebase onto main before review.")
         );
-    }
-
-    #[tokio::test]
-    async fn a_retired_camp_sender_card_names_system_without_a_link() {
-        let db = seeded_direct_db("pending-direct-retired.db").await;
-        db.execute(
-            "INSERT INTO messages (id, channel_type, channel_id, sender_run_id, sender_name,
-                                   content, created_at, urgency)
-             VALUES ('msg-1', 'direct', NULL, NULL, 'cairn://p/proj/camps/base',
-                     'From camp base: Cairn was rebuilt.', 1, 'queue')",
-            (),
-        )
-        .await
-        .unwrap();
-        db.execute(
-            "INSERT INTO message_recipients (message_id, position, recipient_job_id, recipient_run_id, created_at)
-             VALUES ('msg-1', 0, 'job-1', 'run-1', 1)",
-            (),
-        )
-        .await
-        .unwrap();
-        attention_push::push(
-            &db,
-            "job-1",
-            "cairn://p/proj/1/1/builder",
-            attention_push::Wake::Wake,
-            attention_push::Boundary::Event,
-            &attention_push::direct_push_key("msg-1", None),
-        )
-        .await
-        .unwrap();
-
-        let items = list_pending_deliveries(&db, "job-1").await.unwrap();
-
-        assert_eq!(items.len(), 1, "{items:?}");
-        assert_eq!(items[0].headline, "Message from system");
-        assert_eq!(items[0].uri, None);
     }
 
     /// A coalescing system direct names its message only through the push
@@ -661,7 +619,7 @@ mod tests {
 
     #[tokio::test]
     async fn stale_pending_deliveries_do_not_survive_a_reboot() {
-        let db = cairn_core_base::storage::migrated_test_db("pending-deliveries-reboot.db").await;
+        let db = crate::storage::migrated_test_db("pending-deliveries-reboot.db").await;
         let path = db.path().to_path_buf();
         let stale_created_at = chrono::Utc::now().timestamp() - 24 * 60 * 60 - 60;
         db.execute_script(

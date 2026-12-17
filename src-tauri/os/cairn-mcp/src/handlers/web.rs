@@ -71,10 +71,10 @@ mod tests {
     use super::*;
 
     async fn test_orch() -> Orchestrator {
+        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::{LocalDb, SearchIndex};
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
 
         let local =

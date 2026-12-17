@@ -1,3 +1,11 @@
+//! Agent-economics analytics.
+//!
+//! Tier A surfaces token economics straight off event columns: average tokens
+//! per session over time, token-to-line efficiency on PR-producing jobs, priced
+//! cost trends, and per-model / per-role economics. The backend-shaped billable
+//! rule lives in [`queries`] (the `token_events` CTE); pricing lives in
+//! [`pricing`]; this module joins the two and normalizes roles.
+
 mod attribution;
 mod backfill;
 mod cost;

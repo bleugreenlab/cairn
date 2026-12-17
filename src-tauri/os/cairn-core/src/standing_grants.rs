@@ -212,7 +212,7 @@ pub async fn record_uses(
     surface: &str,
     commands: &[UsedCommand],
 ) {
-    let agent = cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, run_id)
+    let agent = crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id)
         .await
         .ok();
     let principal = agent

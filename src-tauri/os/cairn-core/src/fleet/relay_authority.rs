@@ -14,7 +14,7 @@ use std::sync::{Arc, MutexGuard};
 #[derive(Clone)]
 pub(super) struct RunnerCallbackContext {
     pub(super) request: Option<crate::callback::types::McpCallbackRequest>,
-    pub(super) run_context: Option<cairn_core_base::run_context::RunContext>,
+    pub(super) run_context: Option<crate::callback::run_context::RunContext>,
     pub(super) check_status_board: Option<crate::execution::checks::CheckStatusBoard>,
     /// The request of the agent run batch this context serves, whose live
     /// control hears its per-item start and completion reports

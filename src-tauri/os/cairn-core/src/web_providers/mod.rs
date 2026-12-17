@@ -739,7 +739,7 @@ pub mod testing {
     use cairn_packs::provider::http::PreparedRequest;
     use std::path::PathBuf;
 
-    use cairn_core_base::services::{RealFileSystem, RealGitClient};
+    use crate::services::{RealFileSystem, RealGitClient};
 
     use std::path::Path;
 
@@ -780,20 +780,18 @@ pub mod testing {
     /// An orchestrator over a scratch database whose config dir is `config`.
     pub async fn orchestrator(config: &Path) -> crate::orchestrator::Orchestrator {
         use std::sync::Arc;
-        let local = cairn_core_base::storage::LocalDb::open_migrated_for_test(
+        let local = crate::storage::LocalDb::open_migrated_for_test(
             tempfile::tempdir().unwrap().keep().join("web-providers.db"),
         )
         .await
         .unwrap();
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(
-                tempfile::tempdir().unwrap().keep(),
-            )
-            .unwrap(),
+            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+                .unwrap(),
         );
         crate::orchestrator::OrchestratorBuilder::new(
-            Arc::new(cairn_core_base::db::DbState::new(Arc::new(local), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(Arc::new(local), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             config.to_path_buf(),
             crate::surface_testing::surface_ports(),
         )

@@ -1,8 +1,16 @@
+//! Typed effects produced by the workflow transition layer.
+//!
+//! State transition functions (`apply_step_outcome`, `reduce_dag`) produce
+//! `Vec<WorkflowEffect>` instead of executing side effects inline. An effect
+//! loop in `run.rs` handles workflow effects directly and dispatches
+//! external operations to a `WorkflowHost` trait implementation.
+
 use crate::conditions::ConditionVerdict;
 use crate::models::Job;
 
 pub use cairn_domain::WakeCause;
 
+/// Shared context carried by effects for debugging and correlation.
 #[derive(Debug, Clone)]
 pub struct EffectContext {
     pub job_id: Option<String>,
@@ -11,54 +19,75 @@ pub struct EffectContext {
     pub source: EffectSource,
 }
 
+/// Where an effect originated.
 #[derive(Debug, Clone)]
 pub enum EffectSource {
+    /// From `apply_step_outcome`
+    StepOutcome,
+    /// From `reduce_dag`
     DagAdvancement,
+    /// From `reduce_effect_result` after checkpoint
+    CheckpointResult,
+    /// From `reduce_effect_result` after condition eval
+    ConditionResult,
 }
 
+/// Effects produced by the workflow transition layer.
+///
+/// The engine sequences every effect. Its host supplies workload execution,
+/// completion calls, repository access, and application publication.
 #[derive(Clone)]
 pub enum WorkflowEffect {
+    // ── Workflow effects (handled by the effect loop) ──────────────────────
+    /// Advance the DAG for an execution.
+    /// The effect loop calls `reduce_dag` directly — this never reaches the host.
     AdvanceDag {
         execution_id: String,
+        /// If this effect was persisted in the outbox, the specific entry ID.
+        /// Used for precise row-level acknowledgement after processing.
+        /// `None` for follow-on effects produced by `reduce_dag` / `reduce_effect_result`.
         outbox_entry_id: Option<String>,
     },
 
+    /// Emit a lifecycle system message (job completed/failed/blocked).
     EmitLifecycleMessage {
         job_id: String,
         run_id: Option<String>,
         event: JobEvent,
     },
 
+    /// Store a condition evaluation row; advance only if it routed.
     StoreConditionEvaluation {
         execution_id: String,
         node_id: String,
         verdict: ConditionVerdict,
     },
 
-    ApplyCheckpointApproval {
-        job_id: String,
-    },
+    /// Apply checkpoint approval (DB transition + follow-on effects).
+    ApplyCheckpointApproval { job_id: String },
 
-    BlockCheckpointJob {
-        job_id: String,
-    },
+    /// Block a checkpoint job after its command failed: seed an unconfirmed
+    /// checkpoint artifact and recompute so the projection derives Blocked (a
+    /// resumable halt). Replaces the former DAG-level rejection path.
+    BlockCheckpointJob { job_id: String },
 
-    MarkJobFailed {
-        job_id: String,
-        error: String,
-    },
+    /// Mark a job as failed (transition + error event).
+    MarkJobFailed { job_id: String, error: String },
 
+    /// Mark an action run as failed.
     MarkActionRunFailed {
         action_run_id: String,
+        /// Keys the effect to its execution's lane, so a failure delivered
+        /// through the queue settles before the advance that follows it.
         execution_id: String,
         error: String,
     },
 
-    StartAgentJobs {
-        jobs: Vec<Job>,
-        cause: WakeCause,
-    },
+    // ── Effects requiring external work ─────────────────────────────
+    /// Start ready agent jobs from their durable branch coordinates.
+    StartAgentJobs { jobs: Vec<Job>, cause: WakeCause },
 
+    /// Execute an action node (built-in or shell command).
     ExecuteAction {
         action_run_id: String,
         execution_id: String,
@@ -66,6 +95,7 @@ pub enum WorkflowEffect {
         ctx: EffectContext,
     },
 
+    /// Run a programmatic checkpoint command.
     RunCheckpointCommand {
         job_id: String,
         node_name: String,
@@ -74,6 +104,8 @@ pub enum WorkflowEffect {
         ctx: EffectContext,
     },
 
+    /// Evaluate a condition or decision node. The node's definition is read
+    /// from the execution snapshot when the effect runs.
     EvaluateCondition {
         execution_id: String,
         node_id: String,
@@ -83,6 +115,7 @@ pub enum WorkflowEffect {
 }
 
 impl WorkflowEffect {
+    /// The variant's name, as the `effect_loop` profiler span attributes time to.
     pub fn kind(&self) -> &'static str {
         match self {
             Self::AdvanceDag { .. } => "AdvanceDag",
@@ -99,6 +132,9 @@ impl WorkflowEffect {
         }
     }
 
+    /// Execution lane for a root effect. Job-keyed effects currently occur only
+    /// as follow-ons; the shared serial unkeyed lane is a totality fallback,
+    /// not a live dispatch path.
     pub fn execution_key(&self) -> Option<&str> {
         match self {
             Self::AdvanceDag { execution_id, .. }
@@ -116,28 +152,29 @@ impl WorkflowEffect {
     }
 }
 
+/// Results from effect execution that feed back into the workflow reducer.
 pub enum EffectResult {
+    /// Checkpoint command completed.
     CheckpointComplete {
         job_id: String,
         passed: bool,
         error: Option<String>,
     },
 
+    /// Condition evaluated, routed or blocked.
     ConditionEvaluated {
         execution_id: String,
         node_id: String,
         verdict: ConditionVerdict,
     },
 
-    WorktreeFailed {
-        job_id: String,
-        error: String,
-    },
+    /// Worktree creation failed.
+    WorktreeFailed { job_id: String, error: String },
 
-    ActionComplete {
-        execution_id: String,
-    },
+    /// Action completed successfully.
+    ActionComplete { execution_id: String },
 
+    /// Action failed.
     ActionFailed {
         action_run_id: String,
         execution_id: String,
@@ -258,5 +295,9 @@ pub enum JobEvent {
     Started,
     Completed,
     Failed,
-    Blocked { reason: Option<String> },
+    /// Blocked. `reason` names a specific cause (e.g. missing required output);
+    /// None falls back to the generic "waiting for approval" message.
+    Blocked {
+        reason: Option<String>,
+    },
 }

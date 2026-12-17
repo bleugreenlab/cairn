@@ -11,7 +11,7 @@ use crate::runs::watchdog_ledger::{
     list_watchdog_lifecycle, NewWatchdogLease, NewWatchdogLifecycle, WatchdogIdentity,
     WatchdogLeaseState, WatchdogLifecycleKind, WatchdogPhase,
 };
-use cairn_core_base::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
+use crate::storage::{migrated_test_db, RowExt, TEST_PROJECT_SQL};
 use std::sync::{Arc, Mutex};
 
 /// A post-tool lease whose provider turn the thread has already moved past
@@ -90,7 +90,7 @@ async fn the_watchdog_hears_a_settled_handoff_before_the_warm_tail_runs() {
     /// Disarms the fixture's durable lease when told, as a backend's settler
     /// does, and records what it was told.
     struct Told {
-        db: Arc<cairn_core_base::storage::LocalDb>,
+        db: Arc<crate::storage::LocalDb>,
         lease: WatchdogIdentity,
         told: Mutex<Vec<(String, String)>>,
     }
@@ -101,7 +101,7 @@ async fn the_watchdog_hears_a_settled_handoff_before_the_warm_tail_runs() {
                 .unwrap()
                 .push((cairn_turn_id.into(), reason.into()));
             let (db, lease, reason) = (self.db.clone(), self.lease.clone(), reason.to_string());
-            cairn_core_base::storage::run_db_blocking(move || async move {
+            crate::storage::run_db_blocking(move || async move {
                 crate::runs::watchdog_ledger::disarm_watchdog(&db, &lease, &reason, 200)
                     .await
                     .map_err(|e| e.to_string())
@@ -130,7 +130,7 @@ async fn the_watchdog_hears_a_settled_handoff_before_the_warm_tail_runs() {
             let (db, lease) = (orch.db.local.clone(), lease.clone());
             move || {
                 let (db, lease) = (db.clone(), lease.clone());
-                let state = cairn_core_base::storage::run_db_blocking(move || async move {
+                let state = crate::storage::run_db_blocking(move || async move {
                     get_watchdog_lease(
                         &db,
                         &lease.run_id,
@@ -2310,7 +2310,7 @@ async fn run_claude_post_tool_interrupt(
                         _ => return,
                     };
                     let db = hook_orch.db.local.clone();
-                    let job = cairn_core_base::storage::run_db_blocking(move || async move {
+                    let job = crate::storage::run_db_blocking(move || async move {
                         db.query_opt("SELECT status FROM jobs WHERE id = 'job'", (), |row| {
                             row.text(0)
                         })
@@ -2344,7 +2344,7 @@ async fn run_claude_post_tool_interrupt(
                 // The retry as it would run however long recovery stalls here:
                 // past any age a notice could reach before its settlement.
                 let aged = chrono::Utc::now().timestamp() + 400;
-                let retried = cairn_core_base::storage::run_db_blocking({
+                let retried = crate::storage::run_db_blocking({
                     let orch = orch.clone();
                     move || async move {
                         Ok(super::deliver_owed_filer_notices_at(&orch, &orch.db.local, aged).await)
@@ -2370,7 +2370,7 @@ async fn run_claude_post_tool_interrupt(
                 // recovery has not settled, settles it the way that recovery
                 // would, and only then tells the filer.
                 let swept_now =
-                    cairn_core_base::storage::run_db_blocking({
+                    crate::storage::run_db_blocking({
                         let orch = orch.clone();
                         move || async move {
                             Ok(super::sweep_give_up_notices(&orch, &orch.db.local).await)
@@ -3422,7 +3422,7 @@ fn register_codex_process(
                     CodexInterruptReply::AbortsBeforeReturning => {
                         settle(&provider, turn_id, cause);
                         let db = provider.db.local.clone();
-                        cairn_core_base::storage::run_db_blocking(move || async move {
+                        crate::storage::run_db_blocking(move || async move {
                             db.execute("UPDATE jobs SET status = 'blocked' WHERE id = 'job'", ())
                                 .await
                                 .map(|_| ())
@@ -3728,7 +3728,7 @@ fn pool_the_run(orch: &Orchestrator) -> Arc<Mutex<Vec<serde_json::Value>>> {
         crate::backends::codex::pool::testing::recording_server(&orch.codex_pool);
     std::mem::forget(stream);
     let (attachment, notifications) = server
-        .attach_for_test(
+        .attach(
             "native-thread",
             crate::backends::codex::pool::AttachmentKind::Session,
             Some("run"),
@@ -3775,7 +3775,7 @@ fn recover_racing(
 
 fn settle_turn_for_race(orch: &Orchestrator, sql: &'static str) {
     let db = orch.db.local.clone();
-    cairn_core_base::storage::run_db_blocking(move || async move {
+    crate::storage::run_db_blocking(move || async move {
         db.execute_batch(sql)
             .await
             .map_err(|error| error.to_string())

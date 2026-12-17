@@ -22,14 +22,14 @@ pub use program::{
     ProgramReadRefusal, ProgramReadResult,
 };
 
-use cairn_core_base::git::object_read;
+use cairn_core::internal::git::object_read;
 
 // The shared view/render layer moved down into `storage::render` so `storage`
 // carries no upward edge into the callback surface. Re-export it under the original `view`
 // name, and re-export the non-content segment constructors, so every producer
 // and suppression path uses the same structured states.
-pub(crate) use cairn_core_base::storage::render as view;
-pub(crate) use cairn_core_base::storage::render::error_segment;
+pub(crate) use cairn_core::internal::storage::render as view;
+pub(crate) use cairn_core::internal::storage::render::error_segment;
 
 #[cfg(test)]
 mod archived_reconstruct_tests;
@@ -74,12 +74,12 @@ pub(crate) enum FenceAsk {
 /// re-runs the byte renderers and the in-process ast-grep/outline machinery).
 struct ArchivedReader;
 
-impl cairn_core_base::storage::render::ArchivedFileRenderer for ArchivedReader {
+impl cairn_core::internal::storage::render::ArchivedFileRenderer for ArchivedReader {
     fn produce_archived_file_segment(
         &self,
         target: &str,
         bytes: &[u8],
-        composition: cairn_core_base::storage::render::ReadComposition,
+        composition: cairn_core::internal::storage::render::ReadComposition,
     ) -> Result<ReadSegment, String> {
         file::produce_archived_file_segment(target, bytes, composition)
     }
@@ -90,7 +90,7 @@ impl cairn_core_base::storage::render::ArchivedFileRenderer for ArchivedReader {
 }
 
 pub fn archived_file_renderer(
-) -> &'static dyn cairn_core_base::storage::render::ArchivedFileRenderer {
+) -> &'static dyn cairn_core::internal::storage::render::ArchivedFileRenderer {
     static READER: ArchivedReader = ArchivedReader;
     &READER
 }

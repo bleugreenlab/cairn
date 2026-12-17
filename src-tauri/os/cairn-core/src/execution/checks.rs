@@ -63,7 +63,7 @@
 //! identity. A commit that changed none of a check's inputs — a doc-only commit
 //! landing after a source commit — hits the cache even though the whole-tree hash moved, so the
 //! check is not re-run. A check with no `impact` globs keeps whole-tree keying
-//! ([`cairn_core_base::jj::sealed_tree_hash`]). The row also stores that whole-tree hash and
+//! ([`crate::jj::sealed_tree_hash`]). The row also stores that whole-tree hash and
 //! re-stamps it on every evaluation (run OR hit), so the `/checks` listing — which
 //! looks rows up by whole-tree hash — still surfaces every applicable check at the
 //! current tree. If the sealed tree can't be read, an impact-scoped check falls
@@ -121,8 +121,6 @@ use board::{check_phase_status, wave_status_notify, WaveProgress, WaveStage};
 pub(crate) use board::{BatchProgress, CheckPhaseStatus, CheckStatusBoard, WriteWaveBoards};
 #[cfg(test)]
 use board::{LaneTiming, WavePhases};
-#[cfg(test)]
-pub(crate) use failure::main_compile_evidence;
 pub use failure::CheckFailureKind;
 use failure::{
     active_build_service_failure, append_sandbox_denial_evidence,
@@ -611,7 +609,7 @@ pub(crate) async fn resolve_check_repository(
     job_id: &str,
     _residence: &Path,
 ) -> Result<(String, std::path::PathBuf), String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id = job_id.to_string();
@@ -622,7 +620,7 @@ pub(crate) async fn resolve_check_repository(
                 "SELECT j.project_id, p.repo_path FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?1",
                 (job_id.as_str(),),
             ).await?;
-            let row = rows.next().await?.ok_or_else(|| cairn_core_base::storage::DbError::Row(format!("check job {job_id} was not found")))?;
+            let row = rows.next().await?.ok_or_else(|| crate::storage::DbError::Row(format!("check job {job_id} was not found")))?;
             Ok((row.text(0)?, row.text(1)?))
         })
     }).await.map_err(|error| error.to_string())?;
@@ -630,7 +628,7 @@ pub(crate) async fn resolve_check_repository(
         return Err(format!("check dispatch project mismatch: request names {project_id}, job names {resolved_project}"));
     }
     let repo = std::path::PathBuf::from(repo_path);
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
+    let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
     Ok((repo.to_string_lossy().into_owned(), store))
 }
 
@@ -1002,8 +1000,8 @@ async fn git_check_ref_write(
     let owned_args: Vec<String> = args.iter().map(|arg| arg.to_string()).collect();
     let owned_input = input.map(str::to_string);
     let owned_context = context.to_string();
-    cairn_core_base::jj::with_packed_refs_patience_async(
-        cairn_core_base::jj::PackedRefs::Checkout(repository),
+    crate::jj::with_packed_refs_patience_async(
+        crate::jj::PackedRefs::Checkout(repository),
         context,
         move || {
             let args: Vec<&str> = owned_args.iter().map(String::as_str).collect();
@@ -1488,6 +1486,7 @@ impl PlannedCheckBatchOutcome {
     }
 }
 
+use crate::callback::run_context::RunContext;
 use crate::execution::check_parsers::{
     extract_running_tests, format_failure_excerpt, format_failure_names, is_lint_parser,
     parse_check_output, reported_test, stream_tail, ParsedCheckResult, ReportedTest,
@@ -1497,14 +1496,13 @@ use crate::execution::lane_claims::{ClaimedElsewhere, LaneKey, WaveClaims};
 use crate::execution::selection::{
     plan_checks, whole_suite_command, CheckPlan, CheckScope, RequestedSelection,
 };
+use crate::jj::{
+    logical_changed_files, logical_tree_hash, read_blobs, tree_entries, GraphFileChange, JjEnv,
+};
 use crate::orchestrator::Orchestrator;
 use crate::runs::batches::checks::CheckExecResult;
 use crate::runs::batches::types::{CheckStatusEntry, CheckStatusPayload};
-use cairn_core_base::jj::{
-    logical_changed_files, logical_tree_hash, read_blobs, tree_entries, GraphFileChange, JjEnv,
-};
-use cairn_core_base::run_context::RunContext;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Legacy configured duration value for the mid-turn `when:write` cadence.
 /// Retained while the schema still accepts `timeout`; check batches discard it
@@ -1752,12 +1750,12 @@ pub(crate) async fn seal_workspace_command(
     if !context.is_workspace() {
         return Ok(None);
     }
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let objects = object_repository.to_path_buf();
     let commit = commit.to_string();
     tokio::task::spawn_blocking(move || {
         let jj = manual::immutable_read_jj(&jj, &objects, &[&commit])?;
-        let entries = cairn_core_base::jj::tree_entries(&jj, &objects, &commit).map_err(|error| {
+        let entries = crate::jj::tree_entries(&jj, &objects, &commit).map_err(|error| {
             format!("could not validate sealed Workspace runner support at {commit}: {error}")
         })?;
         let blobs = TreeBlobs {
@@ -3256,7 +3254,7 @@ pub(crate) fn reusable_verdict_for_plan(
 /// It reads on a connection the caller already holds, so a projection asking
 /// it for every check makes all of its reads in one transaction.
 pub(crate) async fn reusable_verdict_for_check_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     governing_revision: &cairn_config::project_source::ConfigRevision,
     name: &str,
@@ -3345,7 +3343,7 @@ fn reusable_verdict(
 /// that fails reads as no reuse, which runs the check rather than trusting a
 /// verdict that could not be read.
 async fn reusable_verdict_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     scope: CheckReuseScope<'_>,
     check_name: &str,
     input_hash: &str,
@@ -3444,11 +3442,11 @@ pub(crate) fn head_verdicts(
 
 /// [`head_verdicts`] on a connection the caller already holds.
 pub(crate) async fn head_verdicts_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     checks: &HashMap<String, CheckCommand>,
     head: crate::execution::cache::HeadVerdictKeys<'_>,
-) -> cairn_core_base::storage::DbResult<Vec<crate::execution::checks_status::LaneRow>> {
+) -> crate::storage::DbResult<Vec<crate::execution::checks_status::LaneRow>> {
     use crate::execution::checks_status::{select_lane_row, LaneRow};
     let mut by_name: HashMap<String, LaneRow> =
         crate::execution::cache::list_check_results_for_inputs_conn(conn, project_id, checks, head)

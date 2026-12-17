@@ -1,3 +1,11 @@
+//! The data key in a private file: Linux's custody, and macOS dev mode's.
+//!
+//! What it protects against, stated plainly: another OS user (the file is
+//! `0600` in a `0700` directory) and an off-machine copy of the Cairn home (the
+//! file sits outside it). What it does not: any process running as this user,
+//! an agent run included. Landlock cannot deny one file inside a readable
+//! tree, so the operator credential floor does not cover it on Linux.
+
 use std::io::Write;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -74,6 +82,8 @@ impl KeyCustody for KeyFileCustody {
             .write_all(dek.to_text().as_bytes())
             .and_then(|()| staged.as_file().sync_all())
             .map_err(|error| format!("cannot write the staged key: {error}"))?;
+        // Never replace a key: one that appeared since `load` belongs to the
+        // store it already sealed.
         staged
             .persist_noclobber(&self.path)
             .map_err(|error| format!("cannot place {}: {}", self.path.display(), error.error))?;
@@ -83,6 +93,8 @@ impl KeyCustody for KeyFileCustody {
         Ok(())
     }
 
+    /// Beside the key, in its private directory, which every home of this
+    /// mode resolves to.
     fn mint_lock(&self) -> Result<(PathBuf, String), String> {
         let dir = self.dir()?;
         std::fs::DirBuilder::new()
@@ -103,6 +115,7 @@ impl KeyFileCustody {
     }
 }
 
+/// Refuse a key file or directory another user owns or can reach.
 fn private(meta: &std::fs::Metadata, what: &str, mode: u32) -> Result<(), String> {
     // SAFETY: geteuid has no preconditions and cannot fail.
     let me = unsafe { libc::geteuid() };

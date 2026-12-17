@@ -1,6 +1,6 @@
 //! Application session establishment supplied to attention recipient lookup.
 pub async fn coordinating_job_for_child_issue(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     child_issue_uri: &str,
 ) -> Result<Option<String>, String> {
     cairn_attention::wakes::coordinating_job_for_child_issue(
@@ -12,9 +12,9 @@ pub async fn coordinating_job_for_child_issue(
 }
 
 pub(crate) async fn coordinating_job_for_child(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     child_issue_id: &str,
-) -> cairn_core_base::storage::DbResult<Option<String>> {
+) -> crate::storage::DbResult<Option<String>> {
     cairn_attention::wakes::coordinating_job_for_child(
         std::sync::Arc::new(crate::attention_host::CoreRecipients),
         conn,
@@ -27,9 +27,9 @@ pub(crate) async fn coordinating_job_for_child(
 /// recipient host: who a child issue's gates wait on, without establishing a
 /// session.
 pub(crate) async fn gate_owner_for_child_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     child_issue_id: &str,
-) -> cairn_core_base::storage::DbResult<cairn_attention::wakes::GateOwner> {
+) -> crate::storage::DbResult<cairn_attention::wakes::GateOwner> {
     cairn_attention::wakes::gate_owner_for_child_conn(
         std::sync::Arc::new(crate::attention_host::CoreRecipients),
         conn,
@@ -43,7 +43,7 @@ pub(crate) async fn gate_owner_for_child_conn(
 /// children to the children's new owners, naming the owners to nudge and the
 /// children whose review to re-evaluate.
 pub(crate) async fn hand_off_child_attention(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     resolved_issue_id: &str,
 ) -> Result<cairn_attention::wakes::ChildAttentionHandoff, String> {
     cairn_attention::wakes::hand_off_child_attention(
@@ -60,7 +60,7 @@ pub(crate) async fn hand_off_child_attention(
 /// this set.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn issue_watchers(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     issue_uri: &str,
 ) -> Result<Vec<String>, String> {
     let mut jobs = Vec::new();
@@ -90,7 +90,7 @@ pub async fn issue_watchers(
 /// derives them for an issue push: the set, the levels and the reasons.
 #[cfg(any(test, feature = "test-utils"))]
 pub async fn issue_recipients(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     issue_uri: &str,
     fact_kind: &str,
 ) -> Result<Vec<cairn_attention::wakes::Candidate>, String> {
@@ -106,7 +106,7 @@ pub async fn issue_recipients(
 }
 
 pub async fn coordinated_children_for_job(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
 ) -> Result<cairn_attention::wakes::CoordinatedChildren, String> {
     cairn_attention::wakes::coordinated_children_for_job(

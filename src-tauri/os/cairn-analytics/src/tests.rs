@@ -11,6 +11,9 @@ async fn fixture_db() -> LocalDb {
     let db = LocalDb::open_migrated_for_test(temp.path().join("analytics-test.db"))
         .await
         .unwrap();
+    // A claude job (sonnet/Builder) and a codex job (gpt-5/Planner-0), each
+    // with billable turn events plus one event the backend rule must skip:
+    // claude skips cumulative `result%`, codex skips `assistant`.
     db.execute_script(
             "
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -71,6 +74,10 @@ async fn fixture_db() -> LocalDb {
         )
         .await
         .unwrap();
+    // These tests seed events via raw SQL, bypassing the per-event insert
+    // seam that keeps the rollup current in production. The read paths no
+    // longer fold on open, so run the one-time backfill once here — exactly
+    // as startup does for pre-seam historical events.
     queries::fold_token_rollup(&db).await.unwrap();
     db
 }
@@ -94,6 +101,12 @@ async fn tool_summary_recovers_next_maximum_after_result_update() {
     assert_eq!(max, Some(8));
 }
 
+/// A tool result's update fires both `tool_analytics_*_update` triggers inside
+/// the transcript writer's transaction, once per tool result, so their bodies
+/// must seek. A `Rewind` over a real table, or the `MAX` recompute served from
+/// the cross-run shape index, walks that table on every tool result: 84 s cold
+/// on a production clone (cairn/5907). `EXPLAIN` inlines trigger subprograms
+/// where `EXPLAIN QUERY PLAN` shows none, so the bytecode is the witness.
 #[tokio::test]
 async fn tool_result_update_seeks_its_buckets() {
     let db = fixture_db().await;
@@ -132,6 +145,9 @@ async fn tool_result_update_seeks_its_buckets() {
     );
 }
 
+/// The zero-count delete is scoped to the bucket the update just decremented.
+/// A lone invocation's bucket reaches zero, is deleted, and is rebuilt from the
+/// updated fact, so the result lands as one bucket with the new measures.
 #[tokio::test]
 async fn tool_result_update_rebuilds_a_lone_bucket() {
     let db = fixture_db().await;
@@ -238,6 +254,7 @@ async fn merged_pr_economics_normalizes_per_pr() {
     let out = merged_pr_economics(&db, &Scope::default(), &TimeRange::default())
         .await
         .unwrap();
+    // Only job-claude shipped a merged PR (mr1); job-codex produced none.
     let m = out
         .by_model
         .iter()
@@ -249,8 +266,11 @@ async fn merged_pr_economics_normalizes_per_pr() {
     assert!((m.tokens_per_pr - 155.0).abs() < 1e-9);
     assert!((m.tokens_per_line - 1.0).abs() < 1e-9);
     assert!(m.cost_usd > 0.0);
+    // One PR, so cost_per_pr equals the total cost.
     assert!((m.cost_per_pr - m.cost_usd).abs() < 1e-9);
+    // Codex model never shipped a PR in the fixture.
     assert!(!out.by_model.iter().any(|r| r.key == "gpt-5"));
+    // Role groups on agent_config_id ("builder" -> "Builder").
     let r = out
         .by_role
         .iter()
@@ -267,6 +287,7 @@ async fn merged_pr_cost_trend_buckets_by_merge_day() {
         .await
         .unwrap();
     assert_eq!(pts.len(), 1);
+    // mr1 merged_at 90100 falls in the day bucket starting at 86400.
     assert_eq!(pts[0].bucket_start, 86400);
     assert_eq!(pts[0].pr_count, 1);
     assert_eq!(pts[0].billable_tokens, 155);
@@ -276,6 +297,9 @@ async fn merged_pr_cost_trend_buckets_by_merge_day() {
 #[tokio::test]
 async fn issue_lead_times_measures_open_to_first_merge() {
     let db = fixture_db().await;
+    // Seed an issue whose PR merges 3600s after it opened. Its own job is
+    // needed because merge_requests.job_id is UNIQUE (one PR per job), and
+    // the fixture's mr1 has a NULL issue_id so it yields no lead-time point.
     db.execute_script(
             "
             INSERT INTO jobs(id, project_id, status, model, node_name, agent_config_id, created_at, updated_at)
@@ -294,7 +318,7 @@ async fn issue_lead_times_measures_open_to_first_merge() {
         .await
         .unwrap();
     assert_eq!(pts.len(), 1);
-    assert_eq!(pts[0].lead_seconds, 3600);
+    assert_eq!(pts[0].lead_seconds, 3600); // 4600 - 1000
     assert_eq!(pts[0].merged_at, 4600);
 }
 
@@ -314,6 +338,8 @@ async fn scope_filter_restricts_to_project() {
 #[tokio::test]
 async fn tool_backfill_extracts_and_breaks_down_shapes() {
     let db = fixture_db().await;
+    // An assistant event with two tool uses (a cairn file read + a shell
+    // run), plus a tool_result marking the read as an error.
     db.execute_script(
             "
             INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
@@ -337,6 +363,7 @@ async fn tool_backfill_extracts_and_breaks_down_shapes() {
     assert_eq!(summary.rows_written, 2);
     assert_eq!(summary.total_indexed, 2);
 
+    // A second pass is a no-op: the run watermark has advanced.
     let again = backfill_tool_invocations(&db).await.unwrap();
     assert_eq!(again.runs_processed, 0);
 
@@ -438,6 +465,7 @@ async fn live_tool_maintenance_sets_result_timestamp() {
     assert_eq!(row, (1, Some(92009)));
 }
 
+/// A `tool_result` event's data as the transcript stores it.
 fn tool_result_data(tool_use_id: &str, text: &str, is_error: bool) -> String {
     serde_json::json!({
         "eventType": "tool_result",
@@ -461,6 +489,9 @@ async fn error_text(db: &LocalDb, tool_use_id: &str) -> (Option<String>, Option<
 const JOURNAL_REFUSAL: &str = r#"`journal.refs` holds a JSON array; got the plain string "cairn://p/a/1 cairn://p/a/2", which is not JSON; send `refs: ["…", "…"]`"#;
 const JOURNAL_SHAPE: &str = r#"`journal.refs` holds a JSON array; got the plain string "…", which is not JSON; send `refs: ["…", "…"]`"#;
 
+/// A failed call records its failure's own message and shape, the same for a
+/// refusal sent alone as for one item of a partly applied batch; a call that
+/// succeeded records neither.
 #[tokio::test]
 async fn live_tool_maintenance_records_what_a_failure_said() {
     let db = fixture_db().await;
@@ -540,6 +571,8 @@ async fn live_tool_maintenance_records_what_a_failure_said() {
     );
 }
 
+/// Failed calls indexed before the columns existed get their text from the
+/// one-time startup pass, which reaches back 30 days.
 #[tokio::test]
 async fn startup_records_the_text_of_recent_failures_indexed_without_it() {
     let db = fixture_db().await;
@@ -675,6 +708,8 @@ async fn startup_reconciles_legacy_null_result_rows_after_historical_marker() {
 #[tokio::test]
 async fn tool_calls_per_session_averages_calls() {
     let db = fixture_db().await;
+    // A run on sess-claude with two tool uses; backfill turns those into two
+    // tool_invocations rows, so the session has 2 tool calls.
     db.execute_script(
             "
             INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
@@ -697,9 +732,14 @@ async fn tool_calls_per_session_averages_calls() {
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].session_count, 1);
     assert!((rows[0].avg_calls - 2.0).abs() < 1e-9);
+    // 90000s falls in the day bucket starting at 86400.
     assert_eq!(rows[0].bucket_start, 86400);
 }
 
+// --- Effective (subscription-normalized) cost ---
+
+/// 2025-01-01 and 2025-02-01 00:00:00 UTC, the month-bucket boundaries used
+/// by the effective-cost tests.
 const JAN_2025: i64 = 1_735_689_600;
 const FEB_2025: i64 = 1_738_368_000;
 
@@ -718,6 +758,7 @@ async fn cost_db() -> LocalDb {
     db
 }
 
+/// Seed a job/session/run triple keyed by `suffix` for one backend+model.
 async fn seed_run(db: &LocalDb, suffix: &str, backend: &str, model: &str) {
     db.execute_script(format!(
             "INSERT INTO jobs(id, project_id, status, model, node_name, agent_config_id, created_at, updated_at)
@@ -734,6 +775,8 @@ async fn seed_run(db: &LocalDb, suffix: &str, backend: &str, model: &str) {
         .unwrap();
 }
 
+/// Insert one event on `run-{suffix}` with the given type, timestamp, input
+/// and output tokens, and optional real `cost_usd`.
 #[allow(clippy::too_many_arguments)]
 async fn add_event(
     db: &LocalDb,
@@ -746,6 +789,8 @@ async fn add_event(
     cost: Option<f64>,
 ) {
     let cost_sql = cost.map_or_else(|| "NULL".to_string(), |c| c.to_string());
+    // `sequence` is allocated here rather than hardcoded so a run can carry more
+    // than one seeded event: `events(run_id, sequence)` is UNIQUE (CAIRN-3290).
     db.execute_script(format!(
         "INSERT INTO events(id, run_id, session_id, sequence, timestamp, event_type, data,
                 parent_tool_use_id, created_at, input_tokens, cache_read_tokens,
@@ -757,9 +802,13 @@ async fn add_event(
     ))
     .await
     .unwrap();
+    // Raw-SQL seed bypasses the per-event insert seam; fold so the rollup
+    // stays current the way the live insert path keeps it.
     queries::fold_token_rollup(db).await.unwrap();
 }
 
+/// Record that `account` held `plan_key` (labelled `plan`) on `backend` from
+/// `from` until `to` (still held when `None`).
 async fn hold(
     db: &LocalDb,
     account: &str,
@@ -869,12 +918,14 @@ fn held(account: &str, plan_key: Option<&str>, plan: &str, created_at: i64) -> H
 #[tokio::test]
 async fn periods_open_close_and_backfill_from_the_credential_lifecycle() {
     let db = cost_db().await;
+    // First sight backfills from when each account was added.
     let now = FEB_2025;
     let both = [
         held("a", Some("plus"), "Plus", JAN_2025),
         held("b", None, "Pro", JAN_2025 + 5),
     ];
     assert!(reconcile_periods(&db, &both, now).await.unwrap());
+    // Nothing changed: nothing written.
     assert!(!reconcile_periods(&db, &both, now + 1).await.unwrap());
     let periods = plan_periods(&db).await.unwrap();
     assert_eq!(
@@ -885,10 +936,13 @@ async fn periods_open_close_and_backfill_from_the_credential_lifecycle() {
         [("a", JAN_2025, None), ("b", JAN_2025 + 5, None)]
     );
 
+    // b's plan is chosen: its period closes and a new one opens now; a
+    // rename updates the open period in place.
     let mut renamed = held("a", Some("plus"), "Plus", JAN_2025);
     renamed.account_label = "ops@example.com".to_string();
     let chosen = [renamed, held("b", Some("pro_200"), "Pro 200", JAN_2025 + 5)];
     assert!(reconcile_periods(&db, &chosen, now + 100).await.unwrap());
+    // a is removed.
     assert!(reconcile_periods(&db, &chosen[1..], now + 200)
         .await
         .unwrap());
@@ -921,6 +975,8 @@ async fn periods_open_close_and_backfill_from_the_credential_lifecycle() {
         ]
     );
 
+    // An account that returns after its periods closed starts now, not at
+    // its creation.
     let back = [
         held("a", Some("plus"), "Plus", JAN_2025),
         held("b", Some("pro_200"), "Pro 200", JAN_2025 + 5),
@@ -976,6 +1032,9 @@ async fn row_grain_cost_keeps_unmetered_rows_in_a_metered_group() {
     assert_row_grain_cost_views(&db, expected, 3300).await;
 }
 
+/// Both token events precede their settlement in the same hourly row; a count
+/// of one metered event does not mean only one token event has been paid for.
+/// Another hour on the same job remains independently list-priced.
 #[tokio::test]
 async fn row_grain_cost_partial_and_zero_metering_stays_exact_only() {
     for exact in [0.0, 0.42] {
@@ -1014,6 +1073,7 @@ async fn row_grain_cost_partial_and_zero_metering_stays_exact_only() {
             Some(exact),
         )
         .await;
+        // One long-prompt request with disjoint cached input and cache writes.
         ins_ev(
             &db,
             "next",
@@ -1061,6 +1121,8 @@ async fn row_grain_cost_partial_and_zero_metering_stays_exact_only() {
     }
 }
 
+/// OpenRouter's cache-write premium belongs to cache_create, not uncached
+/// input. A provider settlement replaces the estimate, including a real zero.
 #[tokio::test]
 async fn openrouter_cache_writes_keep_their_premium_and_exact_cost() {
     let model = "anthropic/claude-haiku-5.5";
@@ -1083,6 +1145,8 @@ async fn openrouter_cache_writes_keep_their_premium_and_exact_cost() {
             None,
         )
         .await;
+        // Result usage repeats the final generation, but must not repeat its
+        // tokens in analytics; its cost is the per-turn provider settlement.
         ins_ev(
             &db,
             "settled",
@@ -1113,6 +1177,8 @@ async fn openrouter_cache_writes_keep_their_premium_and_exact_cost() {
         assert_eq!(row.thinking_tokens, 100);
         assert_eq!(row.billable_tokens, 31_500);
         assert!((row.cache_hit_ratio - 20_000.0 / 31_000.0).abs() < 1e-12);
+        // Per-million rates: input 0.10, read 0.01, write 0.125
+        // (the explicit 1.25x premium), output 0.50. Thinking is inside output.
         let estimated = (1_000.0 * 0.10 + 20_000.0 * 0.01 + 10_000.0 * 0.125 + 500.0 * 0.50) / 1e6;
         let expected = exact.unwrap_or(estimated);
         assert!((row.cost_usd - expected).abs() < 1e-12);
@@ -1164,6 +1230,8 @@ async fn row_grain_cost_oracle_matches_nullable_dimensions() {
     }
 }
 
+/// These fixtures make every job ship a PR, so delivery views should reconcile
+/// too. Production delivery filters and denominators remain their own.
 async fn assert_row_grain_cost_views(db: &LocalDb, expected: f64, tokens: i64) {
     db.execute_script(format!(
         "INSERT INTO merge_requests(id, job_id, project_id, title, source_branch,
@@ -1273,9 +1341,17 @@ async fn assert_row_grain_cost_views(db: &LocalDb, expected: f64, tokens: i64) {
     }
 }
 
+// --- Tier A token/cost rollup: oracle equality, idempotency, concurrency ---
+
+/// Two UTC days used by the rollup oracle seed (day floors 86400 / 172800).
 const DAY1: i64 = 100_000;
 const DAY2: i64 = 180_000;
 
+/// A workspace spanning two projects, two days, and the Claude / codex /
+/// OpenRouter backends, including the two cost-population edge cases the
+/// rollup must reproduce: a metered settlement event that is NOT a billable
+/// token event (OpenRouter), and a (model, backend) group that has cost but
+/// no billable tokens at all (the tok-side guard).
 async fn oracle_db() -> LocalDb {
     let temp = tempdir().unwrap();
     let db = LocalDb::open_migrated_for_test(temp.path().join("rollup-oracle.db"))
@@ -1349,6 +1425,7 @@ async fn oracle_db() -> LocalDb {
         .await
         .unwrap();
 
+    // claude: c1 (day1) billable 160, c2 (day2) billable 240, c3 result skipped.
     ins_ev(
         &db,
         "c1",
@@ -1397,6 +1474,7 @@ async fn oracle_db() -> LocalDb {
         None,
     )
     .await;
+    // codex: x1 (day1) billable 160, x2 (day2) billable 300, x3 assistant skipped.
     ins_ev(
         &db,
         "x1",
@@ -1445,6 +1523,8 @@ async fn oracle_db() -> LocalDb {
         None,
     )
     .await;
+    // openrouter sonnet: o1 (day1) billable 2000; o2 (day1) settlement $0.42 on
+    // a non-billable result; o3 (day2) cost-only $0.10 (no billable that day).
     ins_ev(
         &db,
         "o1",
@@ -1493,6 +1573,7 @@ async fn oracle_db() -> LocalDb {
         Some(0.10),
     )
     .await;
+    // openrouter gemini: cost-only, no billable tokens anywhere.
     ins_ev(
         &db,
         "g1",
@@ -1509,6 +1590,7 @@ async fn oracle_db() -> LocalDb {
         Some(0.05),
     )
     .await;
+    // p2 claude opus: billable 550 on day1.
     ins_ev(
         &db,
         "p1e",
@@ -1525,6 +1607,8 @@ async fn oracle_db() -> LocalDb {
         None,
     )
     .await;
+    // p1 claude haiku 5.5: h1 (day1) a 100,000-token prompt, short; h2 (day2) a
+    // 100,001-token prompt, long.
     ins_ev(
         &db,
         "h1",
@@ -1601,6 +1685,7 @@ async fn oracle_db() -> LocalDb {
     )
     .await;
 
+    // Merge requests for tokens_per_loc: jc opened day1, jo opened day2.
     db.execute_script(
             "
             INSERT INTO merge_requests(id, job_id, project_id, issue_id, title, source_branch,
@@ -1616,6 +1701,8 @@ async fn oracle_db() -> LocalDb {
     db
 }
 
+/// Insert one event with all token columns, a session id, and an optional
+/// real `cost_usd`.
 #[allow(clippy::too_many_arguments)]
 async fn ins_ev(
     db: &LocalDb,
@@ -1706,6 +1793,7 @@ fn assert_provider_eq(
     live: Vec<queries::ProviderModelComponentRow>,
     ctx: &str,
 ) {
+    // One backend per call, so the model alone keys a row.
     let key = |r: &queries::ProviderModelComponentRow| r.model.clone().unwrap_or_default();
     let mut r = rollup;
     let mut l = live;
@@ -1732,6 +1820,8 @@ fn assert_granular_eq(
     live: Vec<queries::GranularRow>,
     ctx: &str,
 ) {
+    // Rows are grouped per backend too, but carry no backend; the fixture's two
+    // (sonnet, builder) groups, on claude and openrouter, differ in billable.
     let key = |r: &queries::GranularRow| {
         (
             r.model.clone().unwrap_or_default(),
@@ -1798,6 +1888,9 @@ fn assert_loc_eq(rollup: Vec<queries::LocRow>, live: Vec<queries::LocRow>, ctx: 
     }
 }
 
+/// A stable snapshot of the rollup table (floats stringified for `Eq`), with
+/// the long-prompt components as one `input/cache_read/cache_create/output`
+/// string.
 async fn dump_rollup(db: &LocalDb) -> Vec<(String, i64, i64, String, i64, String)> {
     db.query_all(
         "SELECT id, billable_tokens, token_event_count, exact_cost, exact_cost_count,
@@ -1829,8 +1922,15 @@ async fn dump_rollup(db: &LocalDb) -> Vec<(String, i64, i64, String, i64, String
 #[tokio::test]
 async fn rollup_matches_live_oracle() {
     let db = oracle_db().await;
+    // oracle_db seeds via raw SQL (ins_ev), leaving the rollup cold so the
+    // idempotency/concurrency tests below can fold it from scratch. Fold here
+    // before asserting rollup == live, as the one-time backfill would.
     queries::fold_token_rollup(&db).await.unwrap();
     let scopes = [Scope::new(None), Scope::new(Some("p1".to_string()))];
+    // Every range start is UTC-hour-aligned (here day-aligned), so the
+    // hour-grain rollup matches the per-event live scan exactly at every
+    // bucket -- including Hour, where bucket_expr on the hour-floored
+    // bucket_start is the identity floor: unbounded, day-1 only, day-2 onward.
     let ranges = [
         TimeRange::new(None, None),
         TimeRange::new(Some(86_400), Some(172_800)),
@@ -1910,6 +2010,8 @@ async fn rollup_matches_live_oracle() {
         }
     }
 
+    // The tok-side guard: the cost-only (gemini, openrouter) group never
+    // appears in any token-driven view, even though it carries real cost.
     let costs =
         queries::cost_components(&db, &Scope::new(None), &TimeRange::default(), Bucket::Day)
             .await
@@ -1934,6 +2036,8 @@ async fn rollup_matches_live_oracle() {
     );
 }
 
+// --- Per-event maintenance equality + sub-day (hourly) read path ---
+
 #[derive(Clone)]
 struct EventInsert {
     id: String,
@@ -1954,6 +2058,8 @@ struct EventInsert {
     cost_usd: Option<f64>,
 }
 
+/// Exercise the same event insert and analytics maintenance transaction as the
+/// production transcript seam without depending upward on cairn-core.
 async fn seam_insert(db: &LocalDb, ev: EventInsert) {
     db.write(|conn| {
         let ev = ev.clone();
@@ -2153,6 +2259,7 @@ async fn agy_results_count_once_and_legacy_zero_rows_refold() {
     queries::fold_token_rollup(&db).await.unwrap();
     assert_eq!(dump_rollup(&db).await, incremental);
 
+    // Simulate a completed old fold that selected only the empty assistant.
     db.execute_script(
         "UPDATE token_rollup SET input_tokens = 0, cache_read_tokens = 0,
         cache_create_tokens = 0, output_tokens = 0, thinking_tokens = 0,
@@ -2202,6 +2309,8 @@ async fn agy_results_count_once_and_legacy_zero_rows_refold() {
 
 #[tokio::test]
 async fn per_event_rollup_matches_refold() {
+    // Seed only dimension rows, then insert events through the real insert
+    // seam so the per-event maintenance (not the fold) populates the rollup.
     let db = cost_db().await;
     seed_run(&db, "a", "claude", "claude-sonnet-4-5").await;
     seed_run(&db, "b", "codex", "gpt-5").await;
@@ -2223,6 +2332,7 @@ async fn per_event_rollup_matches_refold() {
             5,
             None,
         ),
+        // claude skips a cumulative result event.
         ev_insert(
             "a2",
             "run-a",
@@ -2237,6 +2347,7 @@ async fn per_event_rollup_matches_refold() {
             0,
             None,
         ),
+        // codex bills its result event.
         ev_insert(
             "b1",
             "run-b",
@@ -2251,6 +2362,7 @@ async fn per_event_rollup_matches_refold() {
             0,
             None,
         ),
+        // codex skips assistant.
         ev_insert(
             "b2",
             "run-b",
@@ -2279,6 +2391,7 @@ async fn per_event_rollup_matches_refold() {
             0,
             None,
         ),
+        // a metered settlement event: real cost but not a billable token event.
         ev_insert(
             "c2",
             "run-c",
@@ -2293,6 +2406,8 @@ async fn per_event_rollup_matches_refold() {
             0,
             Some(0.42),
         ),
+        // A long-prompt request and a short one in the same hour row: the
+        // per-event increments must split them exactly as the fold does.
         ev_insert(
             "d1",
             "run-d",
@@ -2332,6 +2447,8 @@ async fn per_event_rollup_matches_refold() {
         "per-event maintenance populated the rollup"
     );
 
+    // A full re-fold (delete + reinsert per run) must reproduce identical
+    // rows: summing the per-event increments equals the batch fold.
     queries::fold_token_rollup(&db).await.unwrap();
     assert_eq!(
         incremental,
@@ -2352,6 +2469,8 @@ async fn tokens_by_model_stacks_to_the_bucket_billable_total() {
         .await
         .unwrap();
 
+    // Every bucket's model stack sums to that bucket's blended billable total,
+    // so the main chart's column heights are the same number the stat card is.
     for bucket in &blended {
         let stacked: i64 = points
             .iter()
@@ -2365,6 +2484,7 @@ async fn tokens_by_model_stacks_to_the_bucket_billable_total() {
         );
     }
 
+    // The seeded event timestamps floor onto these day buckets.
     let day1 = (DAY1 / 86_400) * 86_400;
     let day2 = (DAY2 / 86_400) * 86_400;
     let at = |bucket_start: i64, model: &str| -> i64 {
@@ -2374,15 +2494,20 @@ async fn tokens_by_model_stacks_to_the_bucket_billable_total() {
             .map(|p| p.billable_tokens)
             .sum()
     };
+    // `sonnet` runs on both claude (160) and openrouter (2000) on day 1; the
+    // fold is by model alias alone, so the two backends land in one column.
     assert_eq!(at(day1, "sonnet"), 2160);
     assert_eq!(at(day1, "gpt-5"), 160);
     assert_eq!(at(day1, "opus"), 550);
     assert_eq!(at(day2, "sonnet"), 240);
     assert_eq!(at(day2, "gpt-5"), 300);
+    // `gemini` only ever carried a cost settlement, never a billable token, so
+    // it must not appear as a zero-height stratum.
     assert!(
         !points.iter().any(|p| p.model == "gemini"),
         "a cost-only model must not surface in the token-volume view"
     );
+    // Sorted by bucket, then model, for stable client-side series assembly.
     assert!(points
         .windows(2)
         .all(|w| (w[0].bucket_start, &w[0].model) <= (w[1].bucket_start, &w[1].model)));
@@ -2400,6 +2525,7 @@ async fn tokens_by_model_honors_project_scope() {
     )
     .await
     .unwrap();
+    // p2 runs only `opus`; p1's sonnet/gpt-5 usage must be filtered out.
     assert!(p2.iter().all(|p| p.model == "opus"), "scoped models {p2:?}");
     assert_eq!(p2.iter().map(|p| p.billable_tokens).sum::<i64>(), 550);
 }
@@ -2407,6 +2533,8 @@ async fn tokens_by_model_honors_project_scope() {
 #[tokio::test]
 async fn tool_error_rate_is_errors_over_total_per_bucket() {
     let db = fixture_db().await;
+    // One assistant event with two tool uses, plus a tool_result marking one
+    // as an error: total 2, errors 1 in the day-1 bucket.
     db.execute_script(
             "
             INSERT INTO runs(id, project_id, job_id, status, session_id, created_at, updated_at)
@@ -2440,7 +2568,10 @@ async fn tool_error_rate_is_errors_over_total_per_bucket() {
 async fn usage_heatmap_applies_tz_offset_to_local_day() {
     let db = cost_db().await;
     seed_run(&db, "h", "claude", "claude-sonnet-4-5").await;
+    // 1970-01-04 (Sunday) 01:00:00 UTC = epoch 262800 (a whole-hour floor).
+    // A claude assistant turn there: billable = input + output = 10 + 5 = 15.
     add_event(&db, "h1", "h", "assistant", 262800, 10, 5, None).await;
+    // UTC: Sunday (dow 0) at 01:00 (hour 1), summing billable tokens.
     let utc = usage_heatmap(&db, &Scope::default(), &TimeRange::default(), 0)
         .await
         .unwrap();
@@ -2448,6 +2579,7 @@ async fn usage_heatmap_applies_tz_offset_to_local_day() {
     assert_eq!(utc[0].day_of_week, 0);
     assert_eq!(utc[0].hour, 1);
     assert_eq!(utc[0].tokens, 15);
+    // UTC-2 shifts it back across the day boundary to Saturday (dow 6) at 23:00.
     let local = usage_heatmap(&db, &Scope::default(), &TimeRange::default(), -120)
         .await
         .unwrap();
@@ -2461,9 +2593,12 @@ async fn usage_heatmap_applies_tz_offset_to_local_day() {
 async fn usage_heatmap_sums_billable_tokens_per_cell() {
     let db = cost_db().await;
     seed_run(&db, "h", "claude", "claude-sonnet-4-5").await;
+    // Two assistant turns in the same UTC hour (Sunday 01:00): 15 + 25 = 40.
     add_event(&db, "h1", "h", "assistant", 262800, 10, 5, None).await;
     add_event(&db, "h2", "h", "assistant", 262800 + 120, 20, 5, None).await;
+    // A turn one hour later (Sunday 02:00): a separate cell of 30.
     add_event(&db, "h3", "h", "assistant", 262800 + 3600, 25, 5, None).await;
+    // A cost-only settlement in the first hour contributes no billable tokens.
     add_event(
         &db,
         "h4",
@@ -2487,8 +2622,9 @@ async fn usage_heatmap_sums_billable_tokens_per_cell() {
         .iter()
         .find(|c| c.day_of_week == 0 && c.hour == 2)
         .expect("sunday 02:00");
-    assert_eq!(sun_1.tokens, 40);
+    assert_eq!(sun_1.tokens, 40); // 15 + 25
     assert_eq!(sun_2.tokens, 30);
+    // The cost-only settlement produces no zero-token cell.
     assert!(!cells.iter().any(|c| c.tokens == 0));
 }
 
@@ -2502,11 +2638,14 @@ async fn token_composition_sums_components_per_bucket() {
     assert_eq!(rows.len(), 1, "single day bucket");
     let r = &rows[0];
     assert_eq!(r.bucket_start, 86400);
-    assert_eq!(r.input, 322);
-    assert_eq!(r.cache_read, 230);
-    assert_eq!(r.cache_create, 20);
-    assert_eq!(r.output, 43);
-    assert_eq!(r.thinking, 4);
+    // Claude c1 (10/100/20/5/3) + c2 (12/0/0/8/1); codex x1 (100/50/0/10/0)
+    // + x2 (200/80/0/20/0). Columns are input/cache_read/cache_create/output/
+    // thinking. Every backend stores and bills disjoint components.
+    assert_eq!(r.input, 322); // 10 + 12 + 100 + 200
+    assert_eq!(r.cache_read, 230); // 100 + 50 + 80
+    assert_eq!(r.cache_create, 20); // 20 only
+    assert_eq!(r.output, 43); // 5 + 8 + 10 + 20
+    assert_eq!(r.thinking, 4); // 3 + 1
 }
 
 #[test]
@@ -2515,6 +2654,10 @@ fn bucket_parses_hour() {
     assert_eq!(Bucket::parse(Some("week")), Bucket::Week);
 }
 
+// --- Model keys: one key per model, attributed when the job names none ---
+
+/// Seed a job/session/run triple keyed by `suffix` with an explicit (possibly
+/// NULL) model and stored selection, as SQL literals.
 async fn seed_job(db: &LocalDb, suffix: &str, model_sql: &str, selection_sql: &str) {
     db.execute_script(format!(
         "INSERT INTO jobs(id, project_id, status, model, selection, node_name, agent_config_id,
@@ -2530,6 +2673,7 @@ async fn seed_job(db: &LocalDb, suffix: &str, model_sql: &str, selection_sql: &s
     .unwrap();
 }
 
+/// An assistant event on `run-{suffix}` carrying `data` and `tokens` of input.
 fn assistant(id: &str, suffix: &str, seq: i32, ts: i32, tokens: i32, data: &str) -> EventInsert {
     let mut ev = ev_insert(
         id,
@@ -2553,6 +2697,8 @@ fn claude_message(model: &str) -> String {
     format!(r#"{{"eventType":"assistant","raw":{{"message":{{"model":"{model}"}}}}}}"#)
 }
 
+/// `(model, billable_tokens)` per model as the readers group the rollup: each
+/// stored key through [`queries::model_read_key`].
 async fn rollup_models(db: &LocalDb) -> Vec<(Option<String>, i64)> {
     db.query_all(
         format!(
@@ -2566,6 +2712,7 @@ async fn rollup_models(db: &LocalDb) -> Vec<(Option<String>, i64)> {
     .unwrap()
 }
 
+/// Re-derive every run from `events`, as a reopened historical backfill does.
 async fn refold(db: &LocalDb) {
     db.execute("DELETE FROM token_rollup_runs", ())
         .await
@@ -2573,6 +2720,11 @@ async fn refold(db: &LocalDb) {
     queries::fold_token_rollup(db).await.unwrap();
 }
 
+/// One session whose model is named three ways over its life (the concrete id
+/// the CLI reported while the job had no model, then `Opus` from a model edit,
+/// then `opus`), beside another job on `opus[1m]`, is one Opus series: the
+/// rollup keys all four under the catalog id, through the insert seam and
+/// after a full re-fold alike.
 #[tokio::test]
 async fn split_model_labels_roll_up_under_one_key() {
     let db = cost_db().await;
@@ -2613,6 +2765,11 @@ async fn split_model_labels_roll_up_under_one_key() {
     assert_eq!(points.iter().map(|p| p.billable_tokens).sum::<i64>(), 150);
 }
 
+/// A launch that named the `fable` alias keeps the generation each event
+/// reported, whatever `fable` means now. With the alias on 5.2, events that
+/// reported 5.1 store, read and price as 5.1; an event with no report prices
+/// as the alias's current generation; and the current generation's own id
+/// reads as `fable` beside it, so the legend has one entry per generation.
 #[tokio::test]
 async fn alias_launches_price_by_the_generation_the_provider_reported() {
     let (_, current) = pricing::ALIAS_GENERATIONS
@@ -2630,6 +2787,7 @@ async fn alias_launches_price_by_the_generation_the_provider_reported() {
     .await;
     seam_insert(&db, assistant("f3", "f", 3, 120, 4_000, "{}")).await;
 
+    // The stored key names no current generation, so an alias move leaves it true.
     let stored = db
         .query_all("SELECT model FROM token_rollup ORDER BY model", (), |row| {
             row.text(0)
@@ -2675,6 +2833,7 @@ async fn alias_launches_price_by_the_generation_the_provider_reported() {
     assert!((total - expected).abs() < 1e-12, "{total} vs {expected}");
 }
 
+/// `(account_id, billable_tokens)` per rollup account.
 async fn rollup_accounts(db: &LocalDb) -> Vec<(Option<String>, i64)> {
     db.query_all(
         "SELECT account_id, SUM(billable_tokens) FROM token_rollup
@@ -2686,6 +2845,9 @@ async fn rollup_accounts(db: &LocalDb) -> Vec<(Option<String>, i64)> {
     .unwrap()
 }
 
+/// Events with no account (stored before the column existed, or on a run that
+/// recorded none) keep the rollup id they always had and stay unattributed
+/// through a re-fold.
 #[tokio::test]
 async fn unattributed_events_keep_their_rollup_id() {
     let db = cost_db().await;
@@ -2696,8 +2858,14 @@ async fn unattributed_events_keep_their_rollup_id() {
     assert_eq!(rollup_accounts(&db).await, vec![(None, 7)]);
 }
 
+// --- Spend by thread ---
+
+/// An hour boundary (2023-11-14 22:00 UTC) the spend fixture's events sit
+/// after, two hours before a day boundary.
 const SPEND_T: i64 = 1_699_999_200;
 
+/// Seed a job/session/run triple with explicit placement. An empty `project`
+/// leaves the job off the run (a job-less run in `proj`).
 #[allow(clippy::too_many_arguments)]
 async fn seed_placed_run(
     db: &LocalDb,
@@ -2726,6 +2894,12 @@ async fn seed_placed_run(
     .unwrap();
 }
 
+/// Two projects; thread `models` (PRJ) with child #1, grandchild #2 under #1,
+/// a stale sub-agent task under #2's builder, and the thread's own session;
+/// thread `general` (TWO) with child #1; unparented PRJ#3; a one-shot job; a
+/// workflow job; and a job-less run. The hour at `SPEND_T` holds a sonnet group
+/// mixing an unmetered job (#1), a metered one-shot ($0.05), and a cost-only
+/// settlement on #3 ($0.07) with no billable tokens of its own.
 async fn spend_db() -> LocalDb {
     let db = cost_db().await;
     db.execute_script(
@@ -2767,6 +2941,7 @@ async fn spend_db() -> LocalDb {
     .unwrap();
 
     let t = SPEND_T;
+    // Hour 0: the mixed sonnet group, plus opus on the thread session.
     add_event(
         &db,
         "s-child",
@@ -2811,6 +2986,8 @@ async fn spend_db() -> LocalDb {
         None,
     )
     .await;
+    // Hour 1: unmetered sonnet across grandchild and its stale task; haiku on
+    // the other project, the workflow, and the job-less run.
     add_event(
         &db,
         "s-grand",
@@ -2856,6 +3033,7 @@ async fn spend_db() -> LocalDb {
         None,
     )
     .await;
+    // Next UTC day: more thread-session spend, so day buckets differ.
     add_event(
         &db,
         "s-thread2",
@@ -2942,11 +3120,14 @@ async fn spend_by_thread_nests_issues_under_their_threads() {
     let models = root("cairn://p/PRJ/models");
     assert_eq!(models.kind, SpendNodeKind::Thread);
 
+    // The thread's own session is split out beside its child issue.
     let own = spend_child(models, "cairn://p/PRJ/models#own");
     assert_eq!(own.kind, SpendNodeKind::Own);
     assert_eq!(own.models[0].model, "opus");
     let child = spend_child(models, "cairn://p/PRJ/1");
     assert_eq!(child.number, Some(1));
+    // #1 is unmetered, so its own list price survives the neighboring
+    // one-shot's exact cost in the same hour.
     let child_own = spend_child(child, "cairn://p/PRJ/1#own");
     let usage = pricing::TieredUsage {
         all: pricing::Components {
@@ -2960,10 +3141,13 @@ async fn spend_by_thread_nests_issues_under_their_threads() {
         (child_own.cost_usd - pricing::cost_usd("claude", Some("sonnet"), &usage)).abs() < 1e-12
     );
     assert_eq!(child_own.billable_tokens, 42_000);
+    // The grandchild carries its builder plus the stale task that walked
+    // parent_job_id up to it.
     let grand = spend_child(child, "cairn://p/PRJ/2");
     assert!(grand.children.is_empty());
     assert_eq!(grand.billable_tokens, 20_900 + 10_400);
 
+    // The cost-only settlement on an unparented issue survives.
     let loose = spend_child(root("unparented"), "cairn://p/PRJ/3");
     assert!((loose.cost_usd - 0.07).abs() < 1e-12);
     assert_eq!(loose.billable_tokens, 0);
@@ -2973,6 +3157,7 @@ async fn spend_by_thread_nests_issues_under_their_threads() {
     assert!(spend_child(other, "other/workflow").billable_tokens > 0);
     assert!(spend_child(other, "other/no-job").billable_tokens > 0);
 
+    // A project scope drops the other project's thread and its key prefix.
     let scoped = spend_by_thread(
         &db,
         &Scope::new(Some("proj".into())),
@@ -3002,10 +3187,14 @@ fn window_scope_mirrors_the_page_range_selector() {
 
 #[tokio::test]
 async fn fold_token_rollup_concurrent_matches_single() {
+    // A single fold defines the expected rollup contents.
     let single = oracle_db().await;
     queries::fold_token_rollup(&single).await.unwrap();
     let baseline = dump_rollup(&single).await;
 
+    // Several folds racing on a cold rollup (as an analytics page's parallel
+    // queries do) must converge on exactly the same rows -- no double
+    // delete-then-reinsert, no PK conflict, no partial state.
     let concurrent = oracle_db().await;
     let (a, b, c, d) = tokio::join!(
         queries::fold_token_rollup(&concurrent),
@@ -3020,6 +3209,9 @@ async fn fold_token_rollup_concurrent_matches_single() {
     assert_eq!(dump_rollup(&concurrent).await, baseline);
 }
 
+/// Every Claude alias folds its own spellings (upper case, its priced
+/// generation's concrete id, that id date-stamped) and nothing else: an older
+/// generation is another model at another price and keys under its own id.
 #[tokio::test]
 async fn every_claude_alias_keys_its_own_spellings_and_only_its_generation() {
     let db = cost_db().await;
@@ -3067,6 +3259,10 @@ async fn cost_by_backend_sums_to_blended_total() {
         (split_total - blended_total).abs() < 1e-9,
         "provider split {split_total} must sum to blended {blended_total}"
     );
+    // OpenRouter settled $0.42 on a day-1 billable group; the $0.10 day-2
+    // settlement has no billable token that day, so the token-side guard drops
+    // it from this (and the blended) view. The metered $0.42 must still beat
+    // the ~$0 price-table estimate.
     let or: f64 = split
         .iter()
         .filter(|p| p.backend == "openrouter")
@@ -3086,9 +3282,13 @@ async fn cost_by_project_folds_prefers_exact_and_joins_names() {
     let p2 = rows.iter().find(|r| r.project_id == "p2").expect("p2");
     assert_eq!(p1.project_name, "P1");
     assert_eq!(p2.project_name, "P2");
+    // Sorted by cost descending.
     assert!(rows.windows(2).all(|w| w[0].cost_usd >= w[1].cost_usd));
 }
 
+/// `runs` claude runs (`run-cold{i}`), each with `per_run` billable assistant
+/// events in separate hours, stored by raw SQL so the rollup stays cold until a
+/// fold, as history from before the per-event seam is.
 async fn seed_cold_runs(db: &LocalDb, runs: usize, per_run: usize) {
     for i in 0..runs {
         seed_run(db, &format!("cold{i}"), "claude", "claude-sonnet-4-5").await;
@@ -3118,6 +3318,10 @@ async fn count(db: &LocalDb, sql: &str) -> i64 {
     db.query_one(sql, (), |row| row.i64(0)).await.unwrap()
 }
 
+/// The historical fold commits in chunks while live events land through the
+/// insert seam, both on a run the fold never saw and on runs it is folding.
+/// The fold completes, and the rollup it leaves equals the event scan and a
+/// from-scratch re-fold of the same events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fold_under_live_inserts_matches_event_scan_oracle() {
     let db = std::sync::Arc::new(cost_db().await);
@@ -3132,6 +3336,9 @@ async fn fold_under_live_inserts_matches_event_scan_oracle() {
         let db = db.clone();
         async move {
             for k in 0..60i32 {
+                // Even inserts land on a run outside the fold; odd ones on a
+                // cold run the fold is re-deriving, some in a bucket it also
+                // writes (hour 0) and some in a new one.
                 let suffix = if k % 2 == 0 {
                     "live".to_string()
                 } else {
@@ -3183,6 +3390,9 @@ async fn fold_under_live_inserts_matches_event_scan_oracle() {
     assert_eq!(dump_rollup(&db).await, folded);
 }
 
+/// A fold stopped after one chunk leaves each run either wholly folded with
+/// its watermark or untouched, and the next fold takes up exactly the rest,
+/// ending in the rollup an uninterrupted fold produces.
 #[tokio::test]
 async fn interrupted_fold_resumes_to_the_uninterrupted_rollup() {
     let runs = 2 * queries::FOLD_CHUNK_RUNS + 20;
@@ -3219,6 +3429,8 @@ async fn interrupted_fold_resumes_to_the_uninterrupted_rollup() {
     assert_eq!(dump_rollup(&resumed).await, dump_rollup(&whole).await);
 }
 
+/// The reported-model pass skips the runs its cursor says it finished, moves
+/// the cursor past each run it does, and completing the backfill clears it.
 #[tokio::test]
 async fn reported_model_pass_resumes_after_its_cursor() {
     let db = cost_db().await;
@@ -3275,6 +3487,7 @@ async fn reported_model_pass_resumes_after_its_cursor() {
 async fn effective_cost_counts_a_removed_account_for_the_months_it_was_held() {
     let db = cost_db().await;
     max_20x(&db, "kept").await;
+    // Removed on February 10th: it paid for January and February, not March.
     hold(
         &db,
         "removed",
@@ -3320,6 +3533,9 @@ async fn effective_cost_counts_a_removed_account_for_the_months_it_was_held() {
 #[tokio::test]
 async fn by_role_uses_agent_config_not_task_title() {
     let db = fixture_db().await;
+    // A delegated task: node_name is a free-form task title, but the job's
+    // agent_config_id names the real agent. The role breakdown must show the
+    // agent ("Explore"), never the task title.
     db.execute_script(
             "
             INSERT INTO jobs(id, project_id, status, model, node_name, agent_config_id, created_at, updated_at)
@@ -3337,6 +3553,7 @@ async fn by_role_uses_agent_config_not_task_title() {
         )
         .await
         .unwrap();
+    // Fold again so the after-fixture event (run-task) is in the rollup.
     queries::fold_token_rollup(&db).await.unwrap();
 
     let out = model_role_economics(&db, &Scope::default(), &TimeRange::default())
@@ -3360,6 +3577,7 @@ async fn effective_cost_reports_an_unpriced_account_and_leaves_it_out_of_what_wa
         None,
     )
     .await;
+    // A provider whose only subscription has no price shows its list value.
     hold(
         &db,
         "go",
@@ -3414,10 +3632,18 @@ async fn effective_cost_reports_an_unpriced_account_and_leaves_it_out_of_what_wa
     assert_eq!(go.subscription_cost, None);
     assert_eq!(go.ratio, None);
     assert_eq!(go.unpriced_accounts.len(), 1);
+    // Never a fabricated $0: the list value stands.
     assert!(go.effective_cost > 0.0);
     assert!((go.effective_cost - go.scoped_cost).abs() < 1e-9);
 }
 
+/// Events stored before `events.reported_model` existed are attributed by the
+/// reopened historical backfill, archived ones included: their body is only an
+/// envelope in `data`, so the backfill reads them reconstructed. A sub-agent's
+/// event is not a billed turn and gets no column. The archived event is an
+/// older Sonnet, so it keeps its own key (and price) rather than `sonnet`'s.
+/// A job launched on the `fable` alias is attributed the same way, so its
+/// archived 5.1 turn keeps 5.1 rather than the alias's current generation.
 #[tokio::test]
 async fn historical_backfill_attributes_report_keyed_runs_including_archived_events() {
     let db = cost_db().await;
@@ -3550,7 +3776,14 @@ async fn duration_queries_aggregate_tool_and_session_time() {
         .iter()
         .find(|p| p.bucket_start == 86400)
         .expect("first duration bucket");
+    // One active minute (90000) each for run-claude, run-codex (fixture) and
+    // run-duration-a; run-duration-b emitted no model output, so its wall time
+    // counts for nothing.
     assert_eq!(first.active_s, 180);
+    // run-duration-a's two concurrent calls (30s + 40s) overlap its one active
+    // minute; per-minute tool time caps at the minute, so tool time can never
+    // exceed agent time. Per-verb and command-duration queries below still
+    // report raw per-call durations.
     assert_eq!(first.tool_s, 60);
     assert_eq!(first.model_overhead_s, 120);
     assert_eq!(first.run_count, 3);
@@ -3558,6 +3791,7 @@ async fn duration_queries_aggregate_tool_and_session_time() {
         .iter()
         .find(|p| p.bucket_start == 172800)
         .expect("overrun bucket");
+    // Output at 200000 marks minute 199980; the 20s call overlaps 20s of it.
     assert_eq!(overrun.active_s, 60);
     assert_eq!(overrun.tool_s, 20);
     assert_eq!(overrun.model_overhead_s, 40);
@@ -3596,6 +3830,8 @@ async fn duration_queries_aggregate_tool_and_session_time() {
         .iter()
         .find(|p| p.bucket_start == 86400)
         .expect("session duration bucket");
+    // sess-claude, sess-codex and sess-duration-a, one active minute each;
+    // sess-duration-b has no model output.
     assert_eq!(first_sessions.session_count, 3);
     assert!((first_sessions.avg_s - 60.0).abs() < 1e-9);
 }
@@ -3603,6 +3839,9 @@ async fn duration_queries_aggregate_tool_and_session_time() {
 #[tokio::test]
 async fn effective_cost_metered_split_apportions_by_list_fraction() {
     let db = cost_db().await;
+    // OpenRouter sonnet: 1M input + 1M output (list $3 + $15 = $18), settled at
+    // a real $9. The real cost is apportioned by the list-price fraction:
+    // input 3/18, output 15/18.
     seed_run(&db, "or", "openrouter", "sonnet").await;
     add_event(
         &db,
@@ -3653,11 +3892,18 @@ async fn effective_cost_metered_split_apportions_by_list_fraction() {
 async fn hourly_bucket_serves_subday_window_from_rollup() {
     let db = cost_db().await;
     seed_run(&db, "h", "claude", "claude-sonnet-4-5").await;
+    // Three assistant turns one hour apart inside a 24h window. add_event
+    // folds after each insert, so the hour rows are in the rollup. base is
+    // hour-aligned so the rollup's bucket_start range filter includes the
+    // first hour exactly, as the frontend's hour-floored window start does.
     let base: i64 = 1_700_000_000 / 3600 * 3600;
     add_event(&db, "h1", "h", "assistant", base, 1000, 100, None).await;
     add_event(&db, "h2", "h", "assistant", base + 3600, 1000, 100, None).await;
     add_event(&db, "h3", "h", "assistant", base + 7200, 1000, 100, None).await;
 
+    // A 24h window at hour granularity yields one point per populated hour,
+    // served DIRECTLY from the hour-grain rollup (bucket_expr(Hour) on the
+    // hour-floored bucket_start is the identity floor).
     let rows = queries::cost_components(
         &db,
         &Scope::new(None),
@@ -3679,8 +3925,10 @@ async fn effective_cost_buckets_by_calendar_month_and_flags_provisional() {
     use chrono::{Datelike, TimeZone, Utc};
     let db = cost_db().await;
     seed_run(&db, "c", "claude", "claude-sonnet-4-5").await;
+    // One event in January, one in February: two distinct month buckets.
     add_event(&db, "j", "c", "assistant", JAN_2025 + 100, 1000, 1000, None).await;
     add_event(&db, "f", "c", "assistant", FEB_2025 + 100, 1000, 1000, None).await;
+    // One event in the current wall-clock month: must be flagged provisional.
     let now = Utc::now();
     let now_month = Utc
         .with_ymd_and_hms(now.year(), now.month(), 1, 0, 0, 0)
@@ -3712,6 +3960,8 @@ async fn effective_cost_buckets_by_calendar_month_and_flags_provisional() {
 async fn effective_cost_zero_priced_usage_yields_no_ratio() {
     let db = cost_db().await;
     max_20x(&db, "acct-1").await;
+    // An unpriced model: billable tokens exist but list cost is $0, so the
+    // ratio is undefined rather than NaN/Inf.
     seed_run(&db, "m", "claude", "mystery-model").await;
     add_event(&db, "m1", "m", "assistant", JAN_2025 + 5, 1000, 1000, None).await;
 
@@ -3731,11 +3981,14 @@ async fn economics_applies_backend_billable_rule() {
         .await
         .unwrap();
 
+    // Claude assistant billable = input + cache_read + cache_create + output.
     assert_eq!(econ(&out.by_model, "sonnet").billable_tokens, 155);
+    // Codex result rows use the same disjoint component formula.
     assert_eq!(econ(&out.by_model, "gpt-5").billable_tokens, 460);
     assert_eq!(econ(&out.by_role, "Builder").billable_tokens, 155);
     assert_eq!(econ(&out.by_role, "Planner").billable_tokens, 460);
     assert_eq!(econ(&out.by_model, "sonnet").runs, 1);
+    // Both priced models produce a positive cost.
     assert!(econ(&out.by_model, "sonnet").cost_usd > 0.0);
     assert!(econ(&out.by_model, "gpt-5").cost_usd > 0.0);
 }
@@ -3744,6 +3997,8 @@ async fn economics_applies_backend_billable_rule() {
 async fn effective_cost_sums_to_fee_across_models() {
     let db = cost_db().await;
     max_20x(&db, "acct-1").await;
+    // Two claude models in the same month roll up to one (month, backend)
+    // point whose effective cost is exactly the fee.
     seed_run(&db, "son", "claude", "claude-sonnet-4-5").await;
     seed_run(&db, "op", "claude", "opus").await;
     add_event(
@@ -3777,10 +4032,20 @@ async fn effective_cost_sums_to_fee_across_models() {
     assert!((claude[0].effective_cost - 200.0).abs() < 1e-6);
 }
 
+/// §D acceptance guard: a metered settlement event that lands in a DIFFERENT
+/// UTC hour than its turn's billable tokens must still have its cost counted
+/// by the aggregate economics views. This FAILS on a naive hour-grain of the
+/// old co-location gate (the cost-only hour row is dropped) and PASSES under
+/// the independent-cost attribution -- the guard `rollup_matches_live_oracle`
+/// structurally cannot be, since it re-grains both sides together.
 #[tokio::test]
 async fn economics_metered_cost_survives_cross_hour_settlement() {
     let db = cost_db().await;
     seed_run(&db, "or", "openrouter", "glm").await;
+    // A billable turn at hour H, then a SEPARATE metered settlement event two
+    // hours later (same UTC day, same run/session/model/agent). At the hour
+    // grain these land in two distinct rollup rows: one with tokens/no cost,
+    // one with cost/no tokens.
     let h: i64 = JAN_2025 + 100;
     add_event(&db, "or1", "or", "assistant", h, 1000, 500, None).await;
     add_event(
@@ -3798,6 +4063,7 @@ async fn economics_metered_cost_survives_cross_hour_settlement() {
     let out = model_role_economics(&db, &Scope::default(), &TimeRange::default())
         .await
         .unwrap();
+    // The metered $0.50 must appear in BOTH the by-model and by-role views.
     assert!(
         (econ(&out.by_model, "glm").cost_usd - 0.50).abs() < 1e-9,
         "by_model cost {}",
@@ -3808,6 +4074,7 @@ async fn economics_metered_cost_survives_cross_hour_settlement() {
         "by_role cost {}",
         econ(&out.by_role, "Builder").cost_usd
     );
+    // cost_by_project (already independent-cost) must include it too.
     let projects = cost_by_project(&db, &Scope::default(), &TimeRange::default())
         .await
         .unwrap();
@@ -3822,6 +4089,7 @@ async fn economics_metered_cost_survives_cross_hour_settlement() {
     );
 }
 
+/// One Max 20x account on claude since before January 2025.
 async fn max_20x(db: &LocalDb, account: &str) {
     hold(
         db,
@@ -3835,11 +4103,19 @@ async fn max_20x(db: &LocalDb, account: &str) {
     .await;
 }
 
+// --- Archived history (cairn/7801) ---
+//
+// Once an execution is archived its events and tool invocations leave the hot
+// table, a page at a time after the scope is marked. The rollups are kept, so a
+// fold or a reconciliation must never re-derive an archived run from what is
+// left of it.
+
 use cairn_db::storage::history_pack::evict::{page, PackedWalk};
 use cairn_db::storage::history_pack::testing::{
     archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution, ARCHIVE_NOW,
 };
 
+/// The history-pack fixture execution, resolved and packed, not yet archived.
 async fn packed_execution_db(name: &str) -> (tempfile::TempDir, LocalDb) {
     let temp = tempdir().unwrap();
     let db = LocalDb::open_migrated_for_test(temp.path().join(format!("{name}.db")))
@@ -3851,6 +4127,8 @@ async fn packed_execution_db(name: &str) -> (tempfile::TempDir, LocalDb) {
     (temp, db)
 }
 
+/// The evictor's prove-and-mark pass alone: the scope is archived, its rows
+/// are all still hot, and the drain has not started.
 async fn mark_archived(db: &LocalDb) {
     let mut walk = PackedWalk::default();
     while !page(db, ARCHIVE_NOW, ARCHIVE_NOW - 30 * 86_400, &mut walk)
@@ -3895,6 +4173,9 @@ async fn tool_watermark(db: &LocalDb) -> Option<i64> {
     .unwrap()
 }
 
+/// A run archived mid-drain keeps the rollup it had: a re-fold (a reopened
+/// historical backfill clears every watermark) neither re-derives it from the
+/// events the drain has not reached yet nor drops it once they are all gone.
 #[tokio::test]
 async fn an_archived_run_keeps_its_token_rollup_through_a_refold() {
     let (_temp, db) = packed_execution_db("fold-archived").await;
@@ -3906,6 +4187,7 @@ async fn an_archived_run_keeps_its_token_rollup_through_a_refold() {
     );
 
     mark_archived(&db).await;
+    // One drain page has taken the run's token-bearing event; the rest are hot.
     db.execute("DELETE FROM events WHERE id = 'fold-archived-restored'", ())
         .await
         .unwrap();
@@ -3923,9 +4205,15 @@ async fn an_archived_run_keeps_its_token_rollup_through_a_refold() {
     assert_eq!(token_rollup_rows(&db).await, before, "drained re-fold");
 }
 
+/// Reconciliation leaves an archived run alone, whether the candidate read sees
+/// it as archived or the run is marked after being chosen: its watermark never
+/// moves back, no invocation is written into it, and `tool_analytics_hourly`,
+/// which has no delete trigger, is exactly what it was before the drain.
 #[tokio::test]
 async fn an_archived_run_keeps_its_tool_reconciliation_and_hourly_rollup() {
     let (_temp, db) = packed_execution_db("tools-archived").await;
+    // The fixture's one invocation has no result linked, so it is a
+    // reconciliation candidate, and its run has already been processed.
     db.execute(
         "INSERT INTO tool_invocation_runs(run_id, processed_through, updated_at)
          VALUES ('run-1', 13, 1)",
@@ -3937,6 +4225,7 @@ async fn an_archived_run_keeps_its_tool_reconciliation_and_hourly_rollup() {
     assert!(!hourly.is_empty(), "the invocation is counted hourly");
 
     mark_archived(&db).await;
+    // The drain has taken the run's events; it keeps the invocations.
     db.execute("DELETE FROM events WHERE run_id = 'run-1'", ())
         .await
         .unwrap();
@@ -3944,6 +4233,7 @@ async fn an_archived_run_keeps_its_tool_reconciliation_and_hourly_rollup() {
         .await
         .unwrap();
     assert_eq!(reconciled.runs_processed, 0);
+    // Chosen before the mark: the write itself declines.
     let raced = queries::backfill_tool_invocation_runs(&db, vec!["run-1".to_string()])
         .await
         .unwrap();
@@ -3970,6 +4260,9 @@ async fn an_archived_run_keeps_its_tool_reconciliation_and_hourly_rollup() {
 #[tokio::test]
 async fn agy_effective_cost_requires_a_held_plan_and_uses_latest_fractional_price() {
     let db = cost_db().await;
+    // Exercise subscription allocation from its rollup boundary independently
+    // of which wire event carries a backend\'s tokens. Use a priced fixture
+    // model so this also works before Gemini list pricing is installed.
     db.execute(
         "INSERT INTO token_rollup (id, bucket_start, project_id, run_id, model, backend,
             input_tokens, output_tokens, billable_tokens, token_event_count, exact_cost, exact_cost_count)

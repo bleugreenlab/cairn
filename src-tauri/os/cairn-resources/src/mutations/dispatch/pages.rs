@@ -1,3 +1,9 @@
+//! Page writes: `create`, `patch`, and `delete` of `.../pages/<name>`.
+//!
+//! Routed to the page store rather than the generic artifact path: a page has
+//! no terminal contract, so its write gates nothing, interrupts no run, and
+//! advances no DAG.
+
 use super::super::{build_failure, mode_name};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -21,6 +27,10 @@ pub(super) async fn dispatch(
     };
     let address =
         cairn_core::pages::PageAddress::from_resource(resource).expect("a NodePage names a page");
+    // Pages are written by their owning thread, so the writer is always a run
+    // Cairn can resolve. A request with no run identity is refused rather than
+    // read as the operator: it is indistinguishable from an agent shell that
+    // dropped its own.
     if request.run_id.as_deref().is_none_or(str::is_empty) {
         return Err(build_failure(
             index,
@@ -29,7 +39,7 @@ pub(super) async fn dispatch(
              and a run-less write cannot be told apart from an agent that dropped its own.",
         ));
     }
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             build_failure(

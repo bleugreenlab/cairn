@@ -1,17 +1,50 @@
+//! Restart a node: archive its current attempt and create a fresh job for the
+//! same recipe node, applying the node's edited snapshot config.
+//!
+//! A model/prompt edit cannot reach a live (or already-terminal) session in
+//! place: the system prompt is fixed at session spawn and a model change rotates
+//! the session rather than mutating the turn. Restart is the honest bridge — it
+//! starts the node over with its current concrete config.
+//!
+//! The shape composes two already-tested primitives instead of inventing an
+//! in-place reset. Job status is *derived from turn facts* (only `Cancelled` is a
+//! sticky override), so flipping a failed job back to `pending` in place leaves
+//! the failed turn as the latest fact and the projection re-derives `Failed`. A
+//! fresh job starts from a clean fact slate and derives `Pending` deterministically:
+//!
+//! 1. Archive every prior attempt for the node via [`reconcile_removed_nodes_conn`]
+//!    — it rejects running/complete nodes (immutable), flips the rest to
+//!    `Cancelled` with their transcripts preserved. Branch coordinates remain durable.
+//! 2. Materialize a fresh `pending` job for the same node from the (edited)
+//!    snapshot via [`create_jobs_for_new_nodes_conn`]. It reads the concrete
+//!    `selection.model` from the snapshot and inserts a job with a fresh durable
+//!    branch coordinate while the archived attempt's transcript is preserved.
+//!
+//! The caller then re-advances the DAG; once the node's live job is the fresh `pending` one,
+//! downstream cascade-failed descendants derive back to gated/pending and re-run.
+
 use super::*;
 
+/// Outcome of restarting a node: the archival reconcile result (cancelled job
+/// ids) and the freshly created job(s).
 #[derive(Debug)]
 pub struct RestartNodeOutcome {
     pub reconcile: RemovedNodesReconcile,
     pub created_jobs: Vec<Job>,
 }
 
+/// Connection-level restart: validate, archive the prior attempt, create a fresh
+/// job — all in one transaction so a partial restart is never observable.
 async fn restart_node_conn(
     conn: &cairn_db::storage::TrackedConnection,
     defaults: &dyn ProjectDefaultBranches,
     execution_id: &str,
     recipe_node_id: &str,
 ) -> DbResult<RestartNodeOutcome> {
+    // CAIRN-4665: restarting a node of a superseded execution would put a fresh
+    // agent on an attempt the issue no longer owns. Refuse, naming where the
+    // work actually is. (Restart WITHIN the canonical execution is ordinary and
+    // untouched — it is how a failed successor is retried.)
     if let crate::canonical::Fence::Superseded(fact) =
         canonical_fence_for_execution(conn, execution_id).await?
     {
@@ -31,7 +64,10 @@ async fn restart_node_conn(
     }
 
     let target: HashSet<String> = std::iter::once(recipe_node_id.to_string()).collect();
+    // Archive every prior attempt for the node. Reuses the snapshot-edit
+    // machinery, which rejects running/complete jobs before any mutation.
     let reconcile = reconcile_removed_nodes_conn(conn, execution_id, &target).await?;
+    // Materialize one fresh pending job for the same node from the edited snapshot.
     let created_jobs =
         create_jobs_for_new_nodes_conn(conn, defaults, execution_id, &target, &snapshot).await?;
 
@@ -41,6 +77,9 @@ async fn restart_node_conn(
     })
 }
 
+/// The canonical fence for an execution, asked through one of its own jobs so
+/// the single predicate in `execution::canonical` stays the only reader of the
+/// lifecycle columns.
 async fn canonical_fence_for_execution(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -60,6 +99,7 @@ async fn canonical_fence_for_execution(
     }
 }
 
+/// Blocking wrapper over [`restart_node_conn`] for host command paths.
 pub fn restart_node(
     db: Arc<LocalDb>,
     defaults: Arc<dyn ProjectDefaultBranches>,
@@ -256,6 +296,7 @@ mod tests {
                 );
                 seed_project_issue_execution(conn, &snap).await;
                 seed_job(conn, "job-1", "work", "failed", Some("/tmp/wt-1"), true, 10).await;
+                // A transcript row that must survive archival.
                 conn.execute(
                     "INSERT INTO runs (id, job_id, status, created_at, updated_at)
                      VALUES ('run-1', 'job-1', 'exited', 1, 1)",
@@ -267,6 +308,7 @@ mod tests {
                     .await
                     .unwrap();
 
+                // Old attempt archived, its transcript preserved.
                 assert_eq!(
                     outcome.reconcile.cancelled_job_ids,
                     vec!["job-1".to_string()]
@@ -288,18 +330,21 @@ mod tests {
                     .await?;
                 assert!(rrows.next().await?.is_some(), "transcript run preserved");
 
+                // Exactly one fresh pending job created for the same node.
                 assert_eq!(outcome.created_jobs.len(), 1);
                 let fresh = &outcome.created_jobs[0];
                 assert_ne!(fresh.id, "job-1");
                 assert_eq!(fresh.status, JobStatus::Pending);
                 assert!(fresh.branch.is_none(), "fresh branch is prepared on start");
 
+                // The live lookup now resolves to the fresh job, never the archive.
                 let live =
                     crate::db_records::load_live_job_by_execution_node_conn(conn, "exec-1", "work")
                         .await?
                         .unwrap();
                 assert_eq!(live.id, fresh.id);
 
+                // Lineage: two attempts for the node (cancelled + pending).
                 let attempts = jobs_for_node(conn, "work").await;
                 assert_eq!(attempts.len(), 2);
                 Ok(())
@@ -335,6 +380,7 @@ mod tests {
                 restart_node_conn(conn, &*in_tree_defaults(), "exec-1", "busy")
                     .await
                     .unwrap_err();
+                // No fresh job created; the running job is untouched.
                 assert_eq!(jobs_for_node(conn, "busy").await.len(), 1);
                 assert_eq!(
                     job_status(conn, "job-busy").await.as_deref(),
@@ -360,6 +406,7 @@ mod tests {
                     vec![control_edge("e1", "trigger", "work")],
                 );
                 seed_project_issue_execution(conn, &snap).await;
+                // An older cancelled archive and a newer live pending attempt.
                 seed_job(conn, "old", "work", "cancelled", None, false, 10).await;
                 seed_job(conn, "new", "work", "pending", None, false, 20).await;
 
@@ -395,6 +442,7 @@ mod tests {
                 seed_project_issue_execution(conn, &snap).await;
                 seed_job(conn, "job-up", "up", "failed", Some("/tmp/wt-up"), true, 10).await;
                 seed_job(conn, "job-down", "down", "pending", None, false, 11).await;
+                // A failed projection alone is not an independent failure source.
                 conn.execute(
                     "INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason,
                                         created_at, ended_at, updated_at)
@@ -408,6 +456,7 @@ mod tests {
                     "up has its own persisted failed work turn"
                 );
 
+                // Before restart: down cascades to Failed off the failed upstream.
                 let before = recompute_job_status_conn(conn, "job-down").await?;
                 assert_eq!(before, JobStatus::Failed, "down cascades off failed up");
 
@@ -427,6 +476,8 @@ mod tests {
                     "restart preserves the archived attempt's failure history"
                 );
 
+                // After restart: the live up job is fresh pending, so down derives
+                // back to gated/pending and will re-run once up completes.
                 let after = recompute_job_status_conn(conn, "job-down").await?;
                 assert_eq!(after, JobStatus::Pending, "cascade cleared after restart");
                 Ok(())

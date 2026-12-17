@@ -12,7 +12,7 @@
 //! private key around by reference.
 
 use crate::security::broker::github::{AppAuthority, InstallationAuthority, API_BASE};
-use cairn_core_base::services::{HttpClient, HttpResponse};
+use crate::services::{HttpClient, HttpResponse};
 use serde::de::DeserializeOwned;
 use serde::Deserialize;
 use std::process::Command;
@@ -460,6 +460,30 @@ pub struct Step {
 
 // ── URL Parsing ─────────────────────────────────────────────────
 
+/// Extract owner and repo from a GitHub URL or repo path.
+pub(crate) fn parse_repo_from_url(url: &str) -> Result<(String, String), String> {
+    let url = url.trim_end_matches(".git");
+
+    if url.contains("github.com") {
+        let parts: Vec<&str> = url.split('/').collect();
+        if parts.len() >= 2 {
+            let repo = parts[parts.len() - 1];
+            let owner = parts[parts.len() - 2]
+                .split(':')
+                .next_back()
+                .unwrap_or(parts[parts.len() - 2]);
+            return Ok((owner.to_string(), repo.to_string()));
+        }
+    } else if url.contains('/') {
+        let parts: Vec<&str> = url.split('/').collect();
+        if parts.len() == 2 {
+            return Ok((parts[0].to_string(), parts[1].to_string()));
+        }
+    }
+
+    Err(format!("Could not parse owner/repo from: {}", url))
+}
+
 /// Get repo remote URL from git directory.
 pub(crate) fn get_repo_remote(repo_path: &str) -> Result<String, String> {
     let output = Command::new("git")
@@ -843,8 +867,7 @@ pub async fn update_app_webhook_url(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::projects::remote::parse_repo_from_url;
-    use cairn_core_base::services::{testing::MockHttpClient, HttpResponse};
+    use crate::services::{testing::MockHttpClient, HttpResponse};
 
     fn base_merge_ruleset_spec() -> BaseMergeRulesetSpec {
         BaseMergeRulesetSpec {
@@ -969,11 +992,11 @@ mod tests {
         assert_eq!(provider_requests.len(), 2);
         assert_eq!(
             provider_requests[0].method,
-            cairn_core_base::services::HttpMethod::Post
+            crate::services::HttpMethod::Post
         );
         assert_eq!(
             provider_requests[1].method,
-            cairn_core_base::services::HttpMethod::Put
+            crate::services::HttpMethod::Put
         );
         assert!(provider_requests
             .iter()

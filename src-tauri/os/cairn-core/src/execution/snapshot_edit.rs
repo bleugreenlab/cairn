@@ -20,7 +20,7 @@ use cairn_db::turso::params;
 
 use crate::models::AgentSnapshot;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Apply an edited agent snapshot to a stored execution snapshot and propagate
 /// the change. The single source of truth shared by the Tauri command and the
@@ -38,7 +38,7 @@ pub async fn update_execution_agent(
     actor: Option<&str>,
     verified_fence: Option<(crate::models::Fence, crate::models::Fence)>,
 ) -> Result<(), String> {
-    let owning = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
+    let owning = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
     let db: &LocalDb = owning.as_ref();
 
     // Serialize this snapshot read-modify-write with every other writer of the
@@ -178,7 +178,7 @@ pub async fn inspect_fence_edit(
     agent_id: &str,
     agent_patch: &serde_json::Value,
 ) -> Result<(crate::models::Fence, crate::models::Fence), String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
     let snapshot = load_execution_snapshot(&db, execution_id)
         .await?
         .ok_or("Execution has no snapshot")?;
@@ -278,7 +278,7 @@ async fn propagate_agent_changes_to_processes(
         return;
     }
 
-    let owning = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+    let owning = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let job_sessions = match load_agent_job_sessions(&owning, execution_id, agent_id).await {

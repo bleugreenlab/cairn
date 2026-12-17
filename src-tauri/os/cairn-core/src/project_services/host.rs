@@ -532,10 +532,10 @@ mod tests {
         ) {
             return;
         }
+        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
         use crate::project_services::protocol::{CallerFrame, CallerKind};
         use crate::project_services::supervisor::{self, CallRequest, ServiceRef};
         use cairn_common::identity::PrincipalRef;
-        use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
         let (orch, config) = crate::fleet::service_placement::tests::attached_orchestrator().await;
         crate::project_services::testing::seed_project(&orch.db.local).await;
         let checkout = config.path().join("planted-checkout");
@@ -763,21 +763,16 @@ serve({{ methods: {{ ping: (_params, ctx) => ({{ version: "{version}", source: c
     #[tokio::test]
     async fn a_service_with_no_executor_route_is_refused_and_never_launched() {
         let config = tempfile::tempdir().unwrap();
-        let db = cairn_core_base::storage::LocalDb::open_migrated_for_test(
-            config.path().join("cairn.turso.db"),
-        )
-        .await
-        .unwrap();
-        let index = cairn_core_base::storage::SearchIndex::open_or_create(
-            config.path().join("search-index.db"),
-        )
-        .unwrap();
+        let db =
+            crate::storage::LocalDb::open_migrated_for_test(config.path().join("cairn.turso.db"))
+                .await
+                .unwrap();
+        let index =
+            crate::storage::SearchIndex::open_or_create(config.path().join("search-index.db"))
+                .unwrap();
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(
-                Arc::new(db),
-                Arc::new(index),
-            )),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(Arc::new(db), Arc::new(index))),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             config.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )

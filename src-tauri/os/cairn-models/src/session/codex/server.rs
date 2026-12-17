@@ -1,3 +1,9 @@
+//! [`CodexAppServer`]: starting `codex app-server` and opening threads on it.
+//!
+//! One function starts an app-server, one opens a thread, and the thread's
+//! [`CodexControl`] starts its turns. A session's own app-server and a pooled
+//! one differ only in which [`CodexServer`] the thread opens on.
+
 use std::sync::{Arc, Mutex};
 
 use serde_json::Value;
@@ -20,9 +26,13 @@ use crate::interface::session::{
 };
 use crate::wire::codex_app_server::errors::is_missing_thread_error;
 
+/// Opens Codex threads.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct CodexAppServer;
 
+/// Why opening the thread failed. A thread request the server never answered
+/// is a handshake timeout, before any turn was sent; the server itself is the
+/// caller's, so it is not reaped here.
 fn thread_request_failed(error: String) -> SessionError {
     if crate::codex::app_server::is_request_timeout(&error) {
         SessionError::HandshakeTimeout {
@@ -43,6 +53,11 @@ fn thread_id_of(response: &Value, what: &str) -> Result<String, SessionError> {
         .ok_or_else(|| SessionError::Protocol(format!("Codex {what} response missing thread id")))
 }
 
+/// The release an `initialize` answer reports. Its `userAgent` reads
+/// `<clientInfo.name>/<version> (<os>; <arch>) ...` (measured on codex-cli
+/// 0.174.0: `cairn/0.174.0 (Mac OS 26.4.0; arm64) unknown (cairn; 0.0.0)`).
+/// Anything else reports no release, which leaves the server's deliveries
+/// without a rewind checkpoint.
 pub(crate) fn server_version_of(initialized: &Value) -> Option<String> {
     let user_agent = initialized.get("userAgent")?.as_str()?;
     let (_, rest) = user_agent.split_once('/')?;
@@ -139,7 +154,7 @@ impl SessionProvider for CodexAppServer {
         }
         let native_tools = codex.native_tools;
         let tool_scope = codex.tool_scope;
-        let (client, owns_process_servers) = match &codex.server {
+        let (client, dedicated) = match &codex.server {
             CodexServer::Dedicated { router, .. } => (router.client(), true),
             CodexServer::Shared(router) => (router.client(), false),
         };
@@ -173,6 +188,7 @@ impl SessionProvider for CodexAppServer {
         let mut fallback = codex.resume_fallback.take();
         let mut fallback_text = || fallback.as_mut().and_then(|fallback| fallback());
 
+        // The first turn's text, replaced when the thread is rebuilt.
         let mut opening_text = None;
         let resume_mode = match &start {
             SessionStart::Resume { .. } => "resume",
@@ -236,6 +252,10 @@ impl SessionProvider for CodexAppServer {
                     Err(error) => return Err(thread_request_failed(error)),
                 }
             }
+            // Resume the thread and revert it before the replaced message's
+            // turn. Unlike a resume, nothing is rebuilt from a transcript when
+            // the thread is gone: that transcript still holds what the
+            // replacement drops, so the caller replaces the message cold.
             SessionStart::Rewind { session_id, rewind } => {
                 let Some(before_turn) = rewind.codex_before_turn() else {
                     return Err(SessionError::Setup(
@@ -304,6 +324,9 @@ impl SessionProvider for CodexAppServer {
                         );
                         response
                     }
+                    // The source thread was pruned from the Codex home (or
+                    // never reached it): rebuild from the source session's
+                    // transcript, as a stale resume does.
                     Err(error) if is_missing_thread_error(&error, source_backend_id) => {
                         log::warn!(
                             "Codex thread/fork failed for missing source thread {}, starting fresh thread with transcript preload",
@@ -339,6 +362,8 @@ impl SessionProvider for CodexAppServer {
 
         let mut thread_id = thread_id_of(&thread_response, "thread")?;
         let mut history_mode = CodexHistoryMode::from_thread_response(&thread_response);
+        // A rebuilt thread is a deliberate replacement; only a resume that
+        // answered must be the thread the session is bound to.
         if !rebuilt {
             verify_resumed_thread_binding(&start, &thread_id).map_err(SessionError::Protocol)?;
         }
@@ -348,7 +373,10 @@ impl SessionProvider for CodexAppServer {
             start.session_id()
         );
 
-        if let (true, Some(servers)) = (owns_process_servers, mcp.as_ref()) {
+        // A tool-free thread has its process's servers switched off, so there
+        // is no attachment to check. A shared server's set is the pool's, not
+        // this spec's (see `CodexServer::Shared`).
+        if let (true, Some(servers)) = (dedicated, mcp.as_ref()) {
             if let Err(attachment_error) =
                 ensure_mcp_attached(&client, &thread_id, resume_mode, servers)
             {
@@ -441,6 +469,7 @@ mod tests {
 
     type Requests = Arc<Mutex<Vec<Value>>>;
 
+    /// A host whose one app-server answers every request from `respond`.
     struct ScriptedHost {
         spawned: Mutex<Vec<SpawnConfig>>,
         requests: Requests,
@@ -483,6 +512,8 @@ mod tests {
         stdout: Option<Receiver<Vec<u8>>>,
     }
 
+    /// A child's stdin that hands each line the client writes to a fake
+    /// server's inbox, for a server that answers on a thread of its own.
     struct Inbox {
         tx: Sender<Value>,
         buffer: Vec<u8>,
@@ -599,6 +630,8 @@ mod tests {
         .unwrap()
     }
 
+    /// The server start sends what every Codex launch has sent: initialize,
+    /// the initialized notification, then the caller's login, unchanged.
     #[test]
     fn a_server_starts_initialized_and_signed_in_as_before() {
         let host = host(empty_result);
@@ -675,10 +708,12 @@ mod tests {
         (client, requests)
     }
 
+    /// `client` as a shared server, routed by a router its test feeds.
     fn shared(client: Arc<AppServerClient>) -> CodexServer {
         CodexServer::Shared(ThreadRouter::new(client, |_, _| Scoped::Passed))
     }
 
+    /// `client` as a session's own server, whose router answers nothing.
     fn dedicated(client: Arc<AppServerClient>) -> CodexServer {
         let (router, events) = ThreadRouter::start_owned(client, |_, _| Scoped::Passed);
         CodexServer::Dedicated { router, events }
@@ -723,6 +758,9 @@ mod tests {
             "tokenBudget": null, "tokensUsed": 0, "timeUsedSeconds": 0, "createdAt": 1, "updatedAt": 1}})
     }
 
+    /// A new dedicated thread: today's thread params, the attachment check, the
+    /// goal set, and a first turn carrying the normalized output schema but
+    /// not effort or tier.
     #[test]
     fn a_dedicated_thread_opens_and_starts_its_first_turn_as_before() {
         let (client, requests) = scripted_client(|request| {
@@ -797,6 +835,7 @@ mod tests {
                 ),
             })
         );
+        // A later turn is a plain `turn/start` with effort and tier.
         drop(requests);
     }
 
@@ -854,6 +893,8 @@ mod tests {
         rewind
     }
 
+    /// A rewind resumes the same thread and reverts it before the replaced
+    /// turn, sending no turn of its own: opening is the whole preparation.
     #[test]
     fn a_rewind_reverts_the_same_thread_without_starting_a_turn() {
         let (client, requests) = scripted_client(|request| {
@@ -897,6 +938,8 @@ mod tests {
         );
     }
 
+    /// A rewind whose thread is gone fails the open rather than rebuilding
+    /// from a transcript that still holds what the replacement drops.
     #[test]
     fn a_rewind_of_a_missing_thread_fails_without_a_rebuild() {
         let (client, requests) =
@@ -920,6 +963,8 @@ mod tests {
         assert_eq!(methods(&requests), ["thread/resume"]);
     }
 
+    /// A pooled thread opens on the shared server with no attachment check and
+    /// no process of its own.
     #[test]
     fn a_pooled_thread_opens_without_the_attachment_check() {
         let (client, requests) = scripted_client(|request| {
@@ -960,6 +1005,8 @@ mod tests {
         assert_eq!(methods(&requests), ["thread/start", "turn/start"]);
     }
 
+    /// A resume whose thread is gone rebuilds a fresh one, and the first turn
+    /// carries the transcript instead of the bare message.
     #[test]
     fn a_stale_resume_rebuilds_and_the_first_turn_carries_the_transcript() {
         let (client, requests) =
@@ -1014,6 +1061,8 @@ mod tests {
         );
     }
 
+    /// A fork whose source thread is gone (pruned from the Codex home) rebuilds
+    /// a fresh thread whose first turn carries the transcript.
     #[test]
     fn a_fork_of_a_missing_thread_rebuilds_and_the_first_turn_carries_the_transcript() {
         let (client, requests) =
@@ -1068,6 +1117,8 @@ mod tests {
         );
     }
 
+    /// A dedicated thread whose Cairn MCP server never attaches is refused with
+    /// the text the run's transcript has always shown.
     #[test]
     fn a_missing_attachment_is_reported_as_before() {
         let (client, _requests) = scripted_client(|request| {
@@ -1103,6 +1154,8 @@ mod tests {
         );
     }
 
+    /// A Cairn-only thread is held to its scope on every open: the resume, and
+    /// the fresh start a stale resume falls back to.
     #[test]
     fn a_cairn_only_resume_and_its_rebuild_both_carry_the_scope() {
         let (client, requests) =
@@ -1138,6 +1191,8 @@ mod tests {
         }
     }
 
+    /// A tool-free thread is started with the tool-free params and, having no
+    /// `cairn` server, is not checked for one, even on its own server.
     #[test]
     fn a_tool_free_thread_opens_without_its_server_and_skips_the_attachment_check() {
         let (client, requests) = scripted_client(|request| {
@@ -1163,6 +1218,11 @@ mod tests {
         assert_eq!(requests[0]["params"]["sandbox"], "read-only");
     }
 
+    /// A token refresh Codex asks for while `thread/start` is pending is
+    /// answered before the start returns. This server holds its `thread/start`
+    /// answer until the refresh is answered or five seconds pass (Codex itself
+    /// gives up on the refresh after ten), and what the router does not answer
+    /// still reaches the session, in order.
     #[test]
     fn a_dedicated_server_answers_a_refresh_asked_for_while_its_thread_starts() {
         let (inbox_tx, inbox) = unbounded::<Value>();
@@ -1252,6 +1312,8 @@ mod tests {
         );
     }
 
+    /// Only a new thread can be tool-free: a resume or fork would continue a
+    /// conversation that had tools.
     #[test]
     fn a_tool_free_resume_or_fork_is_refused() {
         for start in [
@@ -1277,6 +1339,8 @@ mod tests {
         }
     }
 
+    /// A native tool is given back only on a thread without tools: on one
+    /// with them it would ride beside the host's servers.
     #[test]
     fn a_native_tool_on_a_thread_with_tools_is_refused() {
         let (client, requests) =
@@ -1321,6 +1385,8 @@ mod tests {
             })
             .unwrap();
         let requests = requests.lock().unwrap();
+        // Exactly the keys Codex 0.163.0's `TurnStartParams` declares: the
+        // effort field is `effort`.
         let params = &requests[0]["params"];
         let mut keys: Vec<&str> = params
             .as_object()

@@ -111,6 +111,7 @@ fn part() -> Reply {
 fn completed() -> Reply {
     ok("<CompleteMultipartUploadResult><ETag>\"not-a-hash\"</ETag></CompleteMultipartUploadResult>")
 }
+/// A signer that refuses every request with a fixed error, counting calls.
 struct Refusing {
     error: crate::signing::SignerError,
     calls: std::sync::atomic::AtomicUsize,
@@ -132,6 +133,9 @@ impl S3RequestSigner for Refusing {
     }
 }
 
+/// A refused or unavailable signer ends the operation at its first call with
+/// its own sentence: nothing is sent and nothing is retried, so a refused
+/// grant costs one slot use per operation, not one per attempt.
 #[tokio::test]
 async fn a_signing_refusal_is_returned_at_once_and_never_retried() {
     use crate::signing::SignerError;
@@ -234,6 +238,7 @@ async fn multipart_replays_identical_parts_and_escapes_completion() {
         completed(),
     ])
     .await;
+    // Internal tiny thresholds do not relax production constructor validation.
     backend.options.multipart_threshold = 3;
     backend.options.part_size = 4;
     backend
@@ -530,6 +535,8 @@ async fn get_midbody_error_never_restarts_exposed_stream() {
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
+/// Independently reconstruct the canonical request from HTTP bytes, not the
+/// signer's input. This detects drift in Host, request target and headers.
 fn assert_wire_signature(method: &Method, target: &str, headers: &HeaderMap, body: &[u8]) {
     use hmac::{Hmac, Mac};
     fn hmac(key: &[u8], value: &[u8]) -> Vec<u8> {
@@ -694,8 +701,9 @@ async fn virtual_host_url_and_production_part_validation() {
     .is_err());
 }
 
-// WHY: wall-clock tests keep wide margins: a tick is an eighth of the idle
-// window, and assertions bound only from below.
+// Timing tests use real sockets and wall-clock bounds with wide margins: a
+// trickle tick is an eighth of the idle window, and assertions only require a
+// bound to have been honoured or exceeded, never a tight upper limit.
 const REQUEST: Duration = Duration::from_millis(200);
 const IDLE: Duration = Duration::from_millis(400);
 const TICK: Duration = Duration::from_millis(50);
@@ -708,6 +716,7 @@ async fn timed(app: Router) -> (S3Backend, Server) {
     options.idle_timeout = IDLE;
     serve(app, options).await
 }
+/// One byte every `TICK`, `count` times.
 fn ticks(
     count: usize,
 ) -> impl futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static {
@@ -726,6 +735,8 @@ async fn bulk_download_outlasts_both_bounds_while_progressing() {
         backend.get_bytes("x").await.unwrap().unwrap(),
         "x".repeat(12)
     );
+    // Longer than request_timeout and idle_timeout together, so neither is a
+    // total deadline on an object body.
     assert!(start.elapsed() >= REQUEST + IDLE);
 }
 
@@ -753,11 +764,13 @@ async fn stalled_download_body_and_headers_end_at_idle() {
         backend.get_bytes("x").await,
         Err(StorageError::Offline)
     ));
+    // Object header waits use idle_timeout, not the shorter control deadline.
     assert!(start.elapsed() >= IDLE);
 }
 
 #[tokio::test]
 async fn control_exchanges_end_at_request_timeout() {
+    // A body that never goes idle is still cut at the control deadline.
     let app = Router::new().fallback(|| async { Body::from_stream(ticks(40)) });
     let (backend, _server) = timed(app).await;
     let start = std::time::Instant::now();
@@ -767,6 +780,8 @@ async fn control_exchanges_end_at_request_timeout() {
     ));
     assert!(start.elapsed() >= REQUEST && start.elapsed() < TICK * 40);
 
+    // Headers that arrive inside idle_timeout but after request_timeout fail:
+    // the deadline covers the header wait, not only the body.
     let app = Router::new().fallback(|| async {
         tokio::time::sleep(REQUEST + Duration::from_millis(100)).await;
         EMPTY_LIST
@@ -807,6 +822,8 @@ async fn upload_is_length_framed_and_its_header_wait_ends_at_idle() {
     assert_eq!(received.load(std::sync::atomic::Ordering::SeqCst), length);
 }
 
+/// Upload progress is a body pull by the transport; simulated here so the
+/// result does not depend on socket buffer sizes.
 #[tokio::test(start_paused = true)]
 async fn upload_progress_resets_idle_until_the_body_or_response_stalls() {
     let idle = Duration::from_millis(100);

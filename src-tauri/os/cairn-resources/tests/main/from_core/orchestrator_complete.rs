@@ -1,7 +1,12 @@
+//! Moved from cairn-core `orchestrator/complete.rs` (`tests`).
+
 use cairn_core::internal::orchestrator::complete::testing::*;
 use cairn_core::internal::orchestrator::complete::COMPLETE_RESPONSE_ID;
 use serde_json::json;
 
+/// The door sends exactly what it was given to the named offer, answers
+/// with the tokens and cost, and journals the call where response history
+/// is read.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_prompt_goes_to_the_named_model_and_is_journaled() {
     let (orch, sent, key) = workspace(vec!["four"]).await;

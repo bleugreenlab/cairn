@@ -9,10 +9,10 @@ use std::path::{Path, PathBuf};
 use cairn_db::turso::params;
 use cairn_uri::{parse_uri, CairnResource};
 
+use crate::callback::run_context::{self, RunContext};
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::run_context::{self, RunContext};
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct BranchResolution {
@@ -27,18 +27,6 @@ pub struct BranchResolution {
     /// The project's configured default branch, which `rev` names when the
     /// caller asked for `main`.
     pub default_branch: String,
-}
-
-/// Resolve the runner-owned store lock from authenticated run identity. Process
-/// cwd is deliberately irrelevant: it is only a scratch residence.
-pub async fn resolve_store_lock(
-    orch: &crate::orchestrator::Orchestrator,
-    request: &cairn_common::protocol::CallbackRequest,
-) -> Option<std::path::PathBuf> {
-    resolve_current_for_read(orch, request)
-        .await
-        .ok()
-        .map(|resolution| resolution.repository_path)
 }
 
 /// Resolve the durable logical coordinate owned by the current run. This is the
@@ -59,7 +47,7 @@ pub(crate) async fn resolve_current_for_run(
     orch: &Orchestrator,
     run_id: &str,
 ) -> Result<BranchResolution, String> {
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
     let run = run_context::lookup_run_by_id(&db, run_id).await?;
@@ -69,7 +57,7 @@ pub(crate) async fn resolve_current_for_run(
 async fn resolve_run_coordinate(
     orch: &Orchestrator,
     run: RunContext,
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<crate::storage::LocalDb>,
 ) -> Result<BranchResolution, String> {
     let project = project_context_by_id_in_db(&db, &orch.config_dir, &run.project_id).await?;
     let job_id = run.job_id.clone();
@@ -86,10 +74,7 @@ async fn resolve_run_coordinate(
                 rows.next()
                     .await?
                     .map(|row| {
-                        Ok::<_, cairn_core_base::storage::DbError>((
-                            row.opt_text(0)?,
-                            row.opt_text(1)?,
-                        ))
+                        Ok::<_, crate::storage::DbError>((row.opt_text(0)?, row.opt_text(1)?))
                     })
                     .transpose()
             })
@@ -102,7 +87,7 @@ async fn resolve_run_coordinate(
     let project_path = project
         .project_path
         .ok_or_else(|| format!("project '{}' has no local repository", project.project_id))?;
-    let repository_path = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_path);
+    let repository_path = crate::jj::project_store_dir(&orch.config_dir, &project_path);
     let commit_id = match cairn_vcs::resolve_coordinate(&repository_path, &rev).await {
         Ok(commit_id) => commit_id,
         Err(error) => {
@@ -143,7 +128,7 @@ pub(crate) async fn project_repository_path(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<PathBuf, String> {
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, project_id)
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     let project = project_context_by_id_in_db(&db, &orch.config_dir, project_id).await?;
@@ -172,7 +157,7 @@ pub async fn current_base_branch(
                         params![job_id],
                     )
                     .await?;
-                Ok::<_, cairn_core_base::storage::DbError>(match rows.next().await? {
+                Ok::<_, crate::storage::DbError>(match rows.next().await? {
                     Some(row) => row.opt_text(0)?,
                     None => None,
                 })
@@ -240,7 +225,7 @@ pub async fn capture_publication_base(
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    cairn_core_base::storage::DbError::Row("publication job is missing".to_string())
+                    crate::storage::DbError::Row("publication job is missing".to_string())
                 })?;
                 row.opt_text(0)
             })
@@ -292,7 +277,7 @@ fn map_own_coordinate_error(
 /// name while the branch name itself does not resolve. `None` when no open
 /// pull request tracks the branch or the lookup fails.
 async fn last_accepted_head(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     project_id: &str,
     branch: &str,
 ) -> Option<String> {
@@ -548,7 +533,7 @@ async fn live_branch_owner(
     project_id: &str,
     branch: &str,
 ) -> Result<Option<String>, String> {
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, project_id)
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     crate::orchestrator::base_advance::preparation::live_branch_owner(&db, project_id, branch).await
@@ -1003,8 +988,8 @@ pub(crate) async fn capture_revision(
 /// The store a branch-scoped run resolves in: the managed store when one
 /// exists, otherwise the project checkout.
 pub(crate) fn run_revision_store(orch: &Orchestrator, project_path: &Path) -> PathBuf {
-    let managed_store = cairn_core_base::jj::project_store_dir(&orch.config_dir, project_path);
-    if cairn_core_base::jj::is_jj_dir(&managed_store) {
+    let managed_store = crate::jj::project_store_dir(&orch.config_dir, project_path);
+    if crate::jj::is_jj_dir(&managed_store) {
         managed_store
     } else {
         project_path.to_path_buf()
@@ -1092,55 +1077,11 @@ impl std::fmt::Display for BranchRetired {
     }
 }
 
-/// The stable code a merge-queue freeze refusal leads with.
-pub(crate) const BRANCH_IN_MERGE_QUEUE: &str = "BRANCH_IN_MERGE_QUEUE";
-
-/// The merge queue holds a job's issue, so its branch takes no commits
-/// (tenet 1547). Unlike [`BranchRetired`] it ends: when the head lands, is
-/// escalated, or is withdrawn.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BranchFrozen {
-    pub branch: String,
-    /// The active entry, or the ejected entry whose repair is open.
-    pub entry_id: String,
-    /// The entry's state, or `repair` while another execution repairs it.
-    pub state: String,
-}
-
-impl std::fmt::Display for BranchFrozen {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.state == "repair" {
-            return write!(
-                f,
-                "{BRANCH_IN_MERGE_QUEUE}: branch `{branch}` was ejected from the merge queue \
-                 (entry `{entry}`) and its queue-fix repair is the only work that commits to it \
-                 until the repair checks back in or is escalated. Nothing was committed. \
-                 Reading, running commands without commit_msg, and scratch files are \
-                 unaffected.",
-                branch = self.branch,
-                entry = self.entry_id,
-            );
-        }
-        write!(
-            f,
-            "{BRANCH_IN_MERGE_QUEUE}: branch `{branch}` is checked in to the merge queue as \
-             entry `{entry}` ({state}) and is frozen until it lands or is escalated. Nothing was \
-             committed. Reading, running commands without commit_msg, and scratch files are \
-             unaffected. To change the code, ask the filer to withdraw it.",
-            branch = self.branch,
-            entry = self.entry_id,
-            state = self.state,
-        )
-    }
-}
-
 /// Whether a job may still publish to its managed branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationAuthority {
     Authorized,
     Retired(BranchRetired),
-    /// The merge queue holds the job's issue: not now, but not for good.
-    Frozen(BranchFrozen),
     /// The job's lifecycle could not be read. Publication must not proceed on
     /// an unknown answer, but nothing is retired either: the caller fails the
     /// way it fails any retryable publication.
@@ -1173,19 +1114,19 @@ pub enum PublicationAuthority {
 /// this with a job its authenticated run already resolved. `branch` names the
 /// branch in the refusal; `None` uses the job's own.
 pub(crate) async fn publication_authority(
-    dbs: &cairn_core_base::db::DbState,
+    dbs: &crate::db::DbState,
     job_id: &str,
     run_id: Option<&str>,
     branch: Option<&str>,
 ) -> PublicationAuthority {
-    match cairn_core_base::routing::routing_db_for_id(dbs, job_id).await {
+    match crate::execution::routing::routing_db_for_id(dbs, job_id).await {
         Ok(db) => publication_authority_in(&db, job_id, run_id, branch).await,
         Err(error) => PublicationAuthority::Unknown(error.to_string()),
     }
 }
 
 pub async fn publication_authority_in(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
     run_id: Option<&str>,
     branch: Option<&str>,
@@ -1266,51 +1207,18 @@ pub async fn publication_authority_in(
             Err(error) => return PublicationAuthority::Unknown(error.to_string()),
         }
     }
-    let branch = branch
-        .map(str::to_string)
-        .or(job_branch)
-        .unwrap_or_else(|| "this session's branch".to_string());
-    if let Some(cause) = cause {
-        return PublicationAuthority::Retired(BranchRetired {
-            branch,
+    match cause {
+        None => PublicationAuthority::Authorized,
+        Some(cause) => PublicationAuthority::Retired(BranchRetired {
+            branch: branch
+                .map(str::to_string)
+                .or(job_branch)
+                .unwrap_or_else(|| "this session's branch".to_string()),
             job_id: job_id.to_string(),
             issue: issue_number.map(|number| format!("{project_key}/{number}")),
             cause,
-        });
-    }
-    match merge_queue_hold(db, job_id).await {
-        Ok(None) => PublicationAuthority::Authorized,
-        Ok(Some((entry_id, state))) => PublicationAuthority::Frozen(BranchFrozen {
-            branch,
-            entry_id,
-            state,
         }),
-        Err(error) => PublicationAuthority::Unknown(error.to_string()),
     }
-}
-
-/// The merge queue's hold on `job_id`'s issue: its active entry, which
-/// freezes every writer, or an open queue fix, which freezes every writer but
-/// the repair's own execution. One predicate for every commit path, the
-/// commit gate, the seal, run publication and the base-advance preparer.
-pub(crate) async fn merge_queue_hold(
-    db: &cairn_core_base::storage::LocalDb,
-    job_id: &str,
-) -> cairn_core_base::storage::DbResult<Option<(String, String)>> {
-    db.query_opt(
-        "SELECT q.id, q.state FROM jobs j
-           JOIN merge_queue_entries q ON q.issue_id = j.issue_id
-          WHERE j.id = ?1 AND q.state IN ('queued', 'batched')
-         UNION ALL
-         SELECT f.entry_id, 'repair' FROM jobs j
-           JOIN merge_queue_fixes f ON f.issue_id = j.issue_id
-          WHERE j.id = ?1 AND f.state = 'open'
-            AND f.execution_id <> COALESCE(j.execution_id, '')
-         LIMIT 1",
-        params![job_id.to_string()],
-        |row| Ok((row.text(0)?, row.text(1)?)),
-    )
-    .await
 }
 
 /// The authority for a held delta that does not name the run that sealed it
@@ -1326,11 +1234,11 @@ pub(crate) async fn merge_queue_hold(
 /// the work stays reachable by hand. Asked in addition to
 /// [`publication_authority`], which still judges job and issue.
 pub(crate) async fn unattributed_held_authority(
-    dbs: &cairn_core_base::db::DbState,
+    dbs: &crate::db::DbState,
     job_id: &str,
     branch: &str,
 ) -> PublicationAuthority {
-    let db = match cairn_core_base::routing::routing_db_for_id(dbs, job_id).await {
+    let db = match crate::execution::routing::routing_db_for_id(dbs, job_id).await {
         Ok(db) => db,
         Err(error) => return PublicationAuthority::Unknown(error.to_string()),
     };
@@ -1719,7 +1627,7 @@ async fn resolve_read_in_project(
     let project_path = project
         .project_path
         .ok_or_else(|| format!("project '{}' has no local repository", project.project_id))?;
-    let repository_path = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_path);
+    let repository_path = crate::jj::project_store_dir(&orch.config_dir, &project_path);
     let requested = branch.to_string();
     let commit_id = cairn_vcs::resolve_coordinate(&repository_path, &rev)
         .await
@@ -1772,7 +1680,7 @@ async fn project_context_by_id(
 /// with a checkout whose source cannot be resolved is an error rather than a
 /// read of that checkout's `.cairn/` in its place.
 async fn project_context_by_id_in_db(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     home: &Path,
     project_id: &str,
 ) -> Result<ProjectBranchContext, String> {
@@ -1788,7 +1696,7 @@ async fn project_context_by_id_in_db(
                     )
                     .await?;
                 let Some(row) = rows.next().await? else {
-                    return Err(cairn_core_base::storage::DbError::Row(format!(
+                    return Err(crate::storage::DbError::Row(format!(
                         "No project found with id '{project_id}'"
                     )));
                 };
@@ -1868,7 +1776,7 @@ async fn job_by_node_uri(
                 let mut rows = if let Some(task_name) = task_name {
                     // A task path resolves one generation at a time, however
                     // deep the task sits beneath its node.
-                    let job_id = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
+                    let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
                         conn,
                         &project,
                         number,
@@ -1906,7 +1814,7 @@ async fn job_by_node_uri(
                     .map(|row| job_context_from_row(&row))
                     .transpose()?
                     .ok_or_else(|| {
-                        cairn_core_base::storage::DbError::Row(format!(
+                        crate::storage::DbError::Row(format!(
                             "No job found for branch node URI '{project}/{number}/{exec_seq}/{node_id}'"
                         ))
                     })
@@ -1916,9 +1824,7 @@ async fn job_by_node_uri(
         .map_err(|e| e.to_string())
 }
 
-fn job_context_from_row(
-    row: &cairn_db::turso::Row,
-) -> cairn_core_base::storage::DbResult<JobBranchContext> {
+fn job_context_from_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<JobBranchContext> {
     Ok(JobBranchContext {
         branch: row.opt_text(0)?,
         project_id: row.text(1)?,
@@ -1975,11 +1881,8 @@ mod tests {
         assert!(untold.contains("Nobody was told"), "{untold}");
     }
 
-    async fn authority_db(
-        issue_status: &str,
-        job_status: &str,
-    ) -> cairn_core_base::storage::LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db("publication-authority.db").await;
+    async fn authority_db(issue_status: &str, job_status: &str) -> crate::storage::LocalDb {
+        let db = crate::storage::migrated_test_db("publication-authority.db").await;
         db.execute_script(format!(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);

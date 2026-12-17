@@ -1,6 +1,6 @@
 use crate::models::{AgentConfig, DelegatedStatus};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_workflow::delegated_packets as packets;
 use cairn_workflow::runtime::Workload;
 
@@ -24,7 +24,7 @@ pub(super) fn block_on<T>(
 where
     T: Send + 'static,
 {
-    cairn_core_base::storage::run_db_blocking(move || fut)
+    crate::storage::run_db_blocking(move || fut)
 }
 
 /// Resolve the turn a new delegated packet should anchor its resume on.
@@ -53,7 +53,7 @@ async fn resolve_delegated_wait_anchor(db: &LocalDb, current_turn_id: &str) -> O
                         rows.next()
                             .await?
                             .map(|row| {
-                                Ok::<_, cairn_core_base::storage::DbError>((
+                                Ok::<_, crate::storage::DbError>((
                                     row.text(0)?,
                                     row.text(1)?,
                                     row.opt_text(2)?,
@@ -115,10 +115,7 @@ pub(super) async fn lookup_run_context(
             lookup_run_context_by_id(conn, &run_id)
                 .await?
                 .ok_or_else(|| {
-                    cairn_core_base::storage::DbError::Row(format!(
-                        "No run found with id '{}'",
-                        run_id
-                    ))
+                    crate::storage::DbError::Row(format!("No run found with id '{}'", run_id))
                 })
         })
     })
@@ -127,7 +124,7 @@ pub(super) async fn lookup_run_context(
 }
 
 async fn lookup_run_context_by_id(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     run_id: &str,
 ) -> DbResult<Option<ParentRunContext>> {
     // The parent's own identity and project, nothing about an issue coordinate:
@@ -170,7 +167,7 @@ pub(super) async fn ensure_task_execution_context(
         return Ok(execution_id.clone());
     }
 
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id).await?;
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &parent_ctx.job_id).await?;
     let job = db
         .read({
             let job_id = parent_ctx.job_id.clone();
@@ -216,7 +213,7 @@ pub(super) async fn persist_task_packet(
     parent_tool_use_id: Option<&str>,
     background: bool,
 ) -> Result<crate::models::DelegatedWorkPacket, String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
     // Serialize packet creation per execution, so two spawns of the same retried
     // task cannot both miss each other's packet and create two, and so
     // advancement's DAG reduction (which holds this lock) never expands a packet
@@ -297,7 +294,7 @@ pub(super) async fn persist_call_packet(
     task_index: Option<i32>,
     background: bool,
 ) -> Result<crate::models::DelegatedWorkPacket, String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id).await?;
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id).await?;
     // Serialize packet creation per execution, as `persist_task_packet` does.
     let lock = orch.execution_lock(execution_id);
     let _guard = lock.lock().await;

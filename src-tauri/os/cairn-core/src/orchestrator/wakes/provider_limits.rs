@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::execution::jobs::ResumeContext;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// How a hold met its want of supply, and so what releasing it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,7 +248,7 @@ fn from_row(row: &Row) -> DbResult<ProviderLimitHold> {
 }
 
 async fn load_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     id: &str,
 ) -> DbResult<Option<ProviderLimitHold>> {
     let mut rows = conn
@@ -683,7 +683,7 @@ async fn arm_queue_yield(
 /// displacement handoff is left alone: the tool boundary parks it and settles
 /// again.
 pub async fn resume_queue_held(orch: &Orchestrator, execution_id: &str) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
     let columns = qualified_columns("h");
@@ -779,7 +779,7 @@ async fn queue_yield_in_handoff(
 /// supply hold already did, or the run queue gives its execution no seat and
 /// a queue hold now does.
 pub async fn admit_thread_launch(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     if active_supply_hold(&db, job_id).await?.is_some() {
@@ -945,7 +945,7 @@ async fn recover_undriven_resumes(
             continue;
         }
         let task_orch = orch.clone();
-        let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
+        let owning = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
             .await
             .map_err(|error| error.to_string())?;
         tokio::task::spawn_blocking(move || {
@@ -953,7 +953,7 @@ async fn recover_undriven_resumes(
             let _job = mutex
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            cairn_core_base::storage::run_db_blocking(|| async move {
+            crate::storage::run_db_blocking(|| async move {
                 let head = owning
                     .query_opt(
                         "SELECT t.id,t.state,t.run_id,r.started_at FROM jobs j
@@ -1035,7 +1035,7 @@ pub async fn active_supply_hold(
 }
 
 pub async fn active_supply_hold_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<ProviderLimitHold>> {
     let columns = COLUMNS
@@ -1125,7 +1125,7 @@ pub(crate) struct RefusedLaunch<'a> {
 /// latest run takes the record (one is inserted when none exists) and its head
 /// turn is the one cancelled. Hold `hold_id` records the run.
 pub(crate) async fn record_supply_held_start_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job: &str,
     launch: Option<RefusedLaunch<'_>>,
     hold_id: &str,
@@ -1373,7 +1373,7 @@ pub async fn cancel_provider_limit_holds_for_job(db: &LocalDb, job_id: &str) -> 
 /// [`cancel_provider_limit_holds_for_job`] for every job in `job_ids_json` (a
 /// JSON array), inside the caller's transaction.
 pub(crate) async fn cancel_provider_limit_holds_for_jobs_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_ids_json: &str,
     now: i64,
 ) -> DbResult<()> {
@@ -1414,7 +1414,7 @@ pub(crate) async fn cancel_stale_queue_yield(
 }
 
 async fn set_state_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     id: &str,
     state: &str,
     now: i64,
@@ -1437,7 +1437,7 @@ async fn set_state_conn(
 /// Whether `job_id` can take no more work: cancelled, on a resolved issue, or
 /// owned by a thread that is no longer active.
 async fn job_ineligible_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<bool> {
     let mut rows = conn
@@ -1463,7 +1463,7 @@ async fn job_ineligible_conn(
 /// Store `hold`'s standing on its job: the caller just wrote it active and
 /// read it back, so its columns are the ones this write left.
 async fn store_active_standing(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     hold: &ProviderLimitHold,
 ) -> DbResult<()> {
     use cairn_db::stored_status::jobs::{set_hold_standing, HoldStanding};
@@ -1477,10 +1477,7 @@ async fn store_active_standing(
 }
 
 /// Store that `job_id` has no active hold: the caller just retired its one.
-async fn store_no_hold(
-    conn: &cairn_core_base::storage::TrackedConnection,
-    job_id: &str,
-) -> DbResult<()> {
+async fn store_no_hold(conn: &crate::storage::TrackedConnection, job_id: &str) -> DbResult<()> {
     use cairn_db::stored_status::jobs::{set_hold_standing, HoldStanding};
     let _ = set_hold_standing(conn, job_id, HoldStanding::None).await?;
     Ok(())
@@ -1489,8 +1486,8 @@ async fn store_no_hold(
 /// Store the standing a hold `UPDATE ... RETURNING job_id, boundary_source,
 /// retry_not_before, resume_gate` left active, for each row it returned.
 async fn store_returned_standing(
-    conn: &cairn_core_base::storage::TrackedConnection,
-    mut rows: cairn_core_base::storage::TrackedRows,
+    conn: &crate::storage::TrackedConnection,
+    mut rows: crate::storage::TrackedRows,
 ) -> DbResult<()> {
     use cairn_db::stored_status::jobs::{set_hold_standing, HoldStanding};
     let mut left = Vec::new();
@@ -1702,7 +1699,7 @@ async fn restore_after_launch_failure(
 /// transient condition needs an operator. Only durable terminal session state
 /// establishes that another automatic launch cannot succeed.
 async fn restore_failed_hold_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     hold_id: &str,
     now: i64,
     error: &str,
@@ -1785,7 +1782,7 @@ pub(crate) async fn restore_resume_hold_after_launch_failure(
 /// Restore a refused resume claim. Each write below stores the job fact it
 /// changes, beside it.
 async fn restore_resume_claim_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     hold_id: &str,
     now: i64,
     error: &str,
@@ -1794,7 +1791,7 @@ async fn restore_resume_claim_conn(
 }
 
 async fn restore_resume_claim_inner(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     hold_id: &str,
     now: i64,
     error: &str,
@@ -2157,14 +2154,6 @@ async fn hold_can_launch(
         .await
         .map_err(|error| format!("supply probe for hold {} failed: {error}", hold.id))??;
         return match probe.supply {
-            None if match probe.backend.as_deref() {
-                Some(backend) => provider_left_empty(orch, db, hold, backend).await?,
-                None => false,
-            } =>
-            {
-                rearm(db, hold, None, None, None, now).await?;
-                Ok(false)
-            }
             None => Ok(true),
             Some(refusal) => {
                 rearm(
@@ -2184,10 +2173,6 @@ async fn hold_can_launch(
     let Some(provider) = RoutedProvider::for_backend(&hold.backend) else {
         return Ok(true);
     };
-    if provider_left_empty(orch, db, hold, &hold.backend).await? {
-        rearm(db, hold, None, None, None, now).await?;
-        return Ok(false);
-    }
     let job = hold.job_id.clone();
     let Some((project_id, model, pinned)) = db
         .query_opt(
@@ -2236,47 +2221,6 @@ async fn hold_can_launch(
     let account = account.filter(|account| hold.account_id.as_deref() != Some(account.as_str()));
     rearm(db, hold, at, account, None, now).await?;
     Ok(false)
-}
-
-async fn provider_left_empty(
-    orch: &Orchestrator,
-    db: &LocalDb,
-    hold: &ProviderLimitHold,
-    backend: &str,
-) -> Result<bool, String> {
-    let Some(provider) = crate::credentials::RoutedProvider::for_backend(backend) else {
-        return Ok(false);
-    };
-    let Some(store) = orch.get_credential_store() else {
-        return Ok(false);
-    };
-    let project_id = db
-        .query_opt(
-            "SELECT COALESCE(j.project_id, i.project_id) FROM jobs j
-               LEFT JOIN issues i ON i.id = j.issue_id
-              WHERE j.id = ?1",
-            (hold.job_id.clone(),),
-            |row| row.opt_text(0),
-        )
-        .await
-        .map_err(|error| error.to_string())?
-        .flatten();
-    let snapshot =
-        crate::orchestrator::session::snapshot_account_override_for_job(orch, &hold.job_id)?;
-    let policy = crate::orchestrator::session::AccountPolicy::resolve(
-        orch,
-        provider,
-        project_id.as_deref(),
-        snapshot.as_deref(),
-    );
-    Ok(
-        crate::orchestrator::session::provider_has_no_account_in_scope(
-            &store,
-            provider,
-            project_id.as_deref(),
-            policy.explicit_id(),
-        ),
-    )
 }
 
 /// What asked a hold whether its work can run.
@@ -2337,7 +2281,7 @@ async fn resolve(
     now: i64,
     trigger: Trigger,
 ) -> Result<bool, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &hold.job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &hold.job_id)
         .await
         .map_err(|error| error.to_string())?;
     if !owns_held_job(orch, &db, &hold.job_id).await? {
@@ -2898,7 +2842,7 @@ mod tests {
             RESUME_GATE_UNDECLARED_RESET,
             RESUME_GATE_TOOL_IN_FLIGHT,
         ] {
-            let db = cairn_core_base::storage::migrated_test_db(&format!("gate-{gate}.db")).await;
+            let db = crate::storage::migrated_test_db(&format!("gate-{gate}.db")).await;
             seed_project(&db).await;
             seed_turn_job(&db, 1, "running", "running").await;
             let armed = yield_and_arm_provider_limit_hold(
@@ -2949,7 +2893,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_launch_failed_gate_turns_a_working_hold_into_a_wait_on_the_operator() {
         use crate::execution::queue::tests::{seed_project, seed_turn_job};
-        let db = cairn_core_base::storage::migrated_test_db("gate-launch_failed.db").await;
+        let db = crate::storage::migrated_test_db("gate-launch_failed.db").await;
         seed_project(&db).await;
         seed_turn_job(&db, 1, "running", "complete").await;
         db.execute_script("UPDATE jobs SET current_session_id='s-j1' WHERE id='j1';")
@@ -3010,7 +2954,7 @@ mod tests {
     /// Job `a` running on a stored selection that chose `claude/opus`; job `b`
     /// pinned to `claude/opus`; job `r` resting on its head turn `head`.
     async fn seeded(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(
             r#"INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','P','p','/tmp/p',1,1);
@@ -3283,9 +3227,9 @@ mod tests {
 
     #[tokio::test]
     async fn finished_waits_never_become_failed_launches() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
         use std::sync::Arc;
 
         for (wait_state, successor) in [

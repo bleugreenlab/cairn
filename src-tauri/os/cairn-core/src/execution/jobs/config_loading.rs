@@ -17,7 +17,7 @@ pub(super) fn load_launch_agent_config(
     run_db_borrowed(async {
         let lock = orch.execution_lock(&execution_id);
         let _guard = lock.lock().await;
-        let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, &job.id)
+        let owning = crate::execution::routing::owning_db_for_job(&orch.db, &job.id)
             .await
             .map_err(|error| error.to_string())?;
         job.model = load_job(owning, job.id.clone(), "Job not found at launch")
@@ -83,7 +83,7 @@ fn load_agent_definition(orch: &Orchestrator, job: &DbJob) -> Result<Option<Agen
             let dbs = orch.db.clone();
             let exec_id = exec_id.clone();
             async move {
-                cairn_core_base::routing::owning_db_for_execution(&dbs, &exec_id)
+                crate::execution::routing::owning_db_for_execution(&dbs, &exec_id)
                     .await
                     .map_err(|e| e.to_string())
             }

@@ -618,8 +618,8 @@ impl ResourceStorePlan {
 
     /// Every planned effect in item order, as one store transaction applies it:
     /// a later item's bytes for a path supersede an earlier one's.
-    pub fn store_effects(&self) -> Vec<cairn_core_base::project_config_store::StoreEffect> {
-        use cairn_core_base::project_config_store::StoreEffect;
+    pub fn store_effects(&self) -> Vec<crate::config::project_config_store::StoreEffect> {
+        use crate::config::project_config_store::StoreEffect;
         self.mutations
             .values()
             .flatten()

@@ -70,10 +70,10 @@ mod tests {
     use cairn_models::wire::MessageContent;
     use cairn_session::agent_process::process::{ControlHandle, RunHandle};
 
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
 
     const RUN: &str = "run-live";
     const HOUR_MS: i64 = 60 * 60 * 1000;

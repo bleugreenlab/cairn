@@ -314,7 +314,7 @@ fn citation_for(
 ) -> String {
     let mut components = Vec::new();
     if let Some((_, probability)) = probabilities.iter().find(|(value, _)| value == pick) {
-        components.push(cairn_core_base::text_template::format_number(*probability));
+        components.push(crate::text_template::format_number(*probability));
     }
     components.push(measured_by.to_owned());
     if let Some(revision) = choice_options(question)
@@ -536,7 +536,7 @@ pub fn chartered_options(
                 description: Some(charter.to_string()),
                 address: Some(cairn_uri::build_thread_uri(
                     project_key,
-                    &cairn_core_base::threads::queries::home_of(thread),
+                    &crate::threads::crud::home_of(thread),
                 )),
                 revision: Some(revision(charter)),
             })
@@ -609,7 +609,7 @@ async fn chartered_threads(
             ))
         })?;
     let db = orch.db.for_project(&key).await;
-    let threads = cairn_core_base::threads::queries::list(&db, project_id)
+    let threads = crate::threads::crud::list(&db, project_id)
         .await
         .map_err(|error| DecisionFailure::Failed(format!("listing the threads failed: {error}")))?;
     Ok(chartered_options(&key, &threads))

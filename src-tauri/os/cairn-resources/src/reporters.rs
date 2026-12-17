@@ -1,3 +1,5 @@
+//! Read-only descriptions of the known system message reporters.
+
 use cairn_core::messages::reporters::{Reporter, ALL};
 
 pub(super) fn collection() -> String {

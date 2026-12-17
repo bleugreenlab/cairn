@@ -24,7 +24,7 @@ use crate::config::pack;
 use crate::db_records::DbJob;
 use crate::execution::jobs::liveness::WorkObserver;
 use crate::orchestrator::{JjStoreGuard, Orchestrator};
-use cairn_core_base::storage::{AdHocRead, DbResult, LocalDb};
+use crate::storage::{AdHocRead, DbResult, LocalDb};
 
 pub(crate) struct ResourceTripwire;
 

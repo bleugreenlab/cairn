@@ -11,8 +11,8 @@ use crate::execution::triggers::{
 use crate::execution::Initiator;
 use crate::models::{JobEndedEvent, SkillCalledEvent, TriggerEvent, TriggerType};
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::ids;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::future::Future;
 use std::sync::Arc;
@@ -75,11 +75,11 @@ fn process_job_ended(
     issue_id: Option<String>,
     project_id: &str,
 ) {
-    let owning = match cairn_core_base::storage::run_db_blocking({
+    let owning = match crate::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         move || async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -203,11 +203,11 @@ fn process_skill_called(
 ) {
     let execution_context = match execution_id.as_ref() {
         Some(exec_id) => {
-            let owning = match cairn_core_base::storage::run_db_blocking({
+            let owning = match crate::storage::run_db_blocking({
                 let dbs = orch.db.clone();
                 let exec_id = exec_id.to_string();
                 move || async move {
-                    cairn_core_base::routing::owning_db_for_execution(&dbs, &exec_id)
+                    crate::execution::routing::owning_db_for_execution(&dbs, &exec_id)
                         .await
                         .map_err(|e| e.to_string())
                 }
@@ -384,7 +384,7 @@ fn load_job_ended_dispatch_context(
                     None => None,
                 };
 
-                let project_key = match cairn_core_base::storage::query_opt_text_conn(
+                let project_key = match crate::storage::query_opt_text_conn(
                     conn,
                     "SELECT key FROM projects WHERE id = ?1",
                     (project_id.as_str(),),
@@ -400,7 +400,7 @@ fn load_job_ended_dispatch_context(
                     .unwrap_or((None, None));
 
                 let issue_number = match issue_id.as_deref() {
-                    Some(issue_id) => cairn_core_base::storage::query_opt_i64_conn(
+                    Some(issue_id) => crate::storage::query_opt_i64_conn(
                         conn,
                         "SELECT number FROM issues WHERE id = ?1",
                         (issue_id,),
@@ -446,7 +446,7 @@ fn load_execution_dispatch_context(
 }
 
 async fn load_execution_dispatch_context_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     execution_id: &str,
 ) -> DbResult<ExecutionDispatchContext> {
     let mut rows = conn
@@ -486,7 +486,7 @@ async fn load_execution_dispatch_context_conn(
 }
 
 async fn load_job_event_context_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<(Option<String>, Option<String>)>> {
     let mut rows = conn
@@ -508,5 +508,5 @@ where
     T: Send + 'static,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
-    cairn_core_base::storage::run_db_blocking(move || future)
+    crate::storage::run_db_blocking(move || future)
 }

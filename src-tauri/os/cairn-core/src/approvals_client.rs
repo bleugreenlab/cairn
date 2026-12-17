@@ -23,8 +23,8 @@ use cairn_common::identity::ProofAlgorithm;
 use reqwest::header::{HeaderMap, HeaderValue, AUTHORIZATION};
 use serde::{Deserialize, Serialize};
 
-use cairn_core_base::api::{ApiConfig, RunnerCredential};
-use cairn_core_base::services::{HttpClient, HttpResponse};
+use crate::api::{ApiConfig, RunnerCredential};
+use crate::services::{HttpClient, HttpResponse};
 
 /// The `typ` header every Human approval assertion carries.
 pub const ASSERTION_TYP: &str = "cairn-approval+jwt";
@@ -759,7 +759,7 @@ pub fn verify_service_assertion(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::services::testing::MockHttpClient;
+    use crate::services::testing::MockHttpClient;
     use jsonwebtoken::{encode, Algorithm, EncodingKey, Header};
 
     const FIXTURE: &str = include_str!("../../../../fixtures/approvals/runner-routes-v1.json");

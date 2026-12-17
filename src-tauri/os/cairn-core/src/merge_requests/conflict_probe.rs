@@ -1,6 +1,6 @@
 //! Exact-head, observation-only conflict evidence. No branch preparation or install.
 use super::conflict::{SourceConflictReport, SourceConflicts, StoreView};
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -111,7 +111,7 @@ impl CachedProbe {
             commits: self
                 .native
                 .iter()
-                .map(|c| cairn_core_base::jj::ConflictedCommit {
+                .map(|c| crate::jj::ConflictedCommit {
                     commit_id: c.commit_id.clone(),
                     change_id: c.change_id.clone(),
                     description: c.description.clone(),
@@ -307,13 +307,13 @@ fn compute_native(view: &StoreView, source: &str, base: &str) -> CachedProbe {
     let native = (|| {
         let (jj, store) = view.pinned()?;
         let jj = jj.with_operation_budget(Duration::from_secs(5));
-        result.base_conflicted = !cairn_core_base::jj::conflicted_commits_checked(&jj, store, base)?.is_empty();
+        result.base_conflicted = !crate::jj::conflicted_commits_checked(&jj, store, base)?.is_empty();
         if result.base_conflicted {
             result.detail = Some("The base tip is conflicted; this pair is excluded from source conflict observation.".into());
         }
         let commits =
-            cairn_core_base::jj::conflicted_commits_checked(&jj, store, &format!("{base}..{source}"))?;
-        let tip = cairn_core_base::jj::conflicted_commits_checked(&jj, store, source)?;
+            crate::jj::conflicted_commits_checked(&jj, store, &format!("{base}..{source}"))?;
+        let tip = crate::jj::conflicted_commits_checked(&jj, store, source)?;
         Ok(if commits.is_empty() {
             SourceConflicts::Clean
         } else {
@@ -372,9 +372,9 @@ fn compute_probe(view: &StoreView, source: &str, base: &str) -> CachedProbe {
         let (_, store) = view.pinned()?;
         // An object lease protects immutable inputs from GC, not the project
         // store writer lock. No operation, bookmark, session or checkout is changed.
-        let _lease = cairn_core_base::jj::StoreObjectLease::for_store(store)?;
-        let git_dir = cairn_core_base::jj::store_git_dir(store)
-            .ok_or("store has no backing Git repository")?;
+        let _lease = crate::jj::StoreObjectLease::for_store(store)?;
+        let git_dir =
+            crate::jj::store_git_dir(store).ok_or("store has no backing Git repository")?;
         let output = cairn_platform::process::bounded_command_output(
             cairn_platform::env::git()
                 .arg("--git-dir")
@@ -390,12 +390,11 @@ fn compute_probe(view: &StoreView, source: &str, base: &str) -> CachedProbe {
             Duration::from_secs(5),
             "prospective PR conflict probe",
         )?;
-        let mergeable =
-            super::helpers::compute_local_mergeable(Ok(cairn_core_base::services::GitOutput {
-                success: output.status.success(),
-                stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
-                stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
-            }));
+        let mergeable = super::helpers::compute_local_mergeable(Ok(crate::services::GitOutput {
+            success: output.status.success(),
+            stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+        }));
         match (output.status.code(), mergeable) {
             (Some(0), crate::models::MergeableState::Mergeable) => {
                 Ok((ProbeOutcome::Clean, Vec::new()))

@@ -1,3 +1,10 @@
+//! Rendering journaled authority grants and the authorization journal.
+//!
+//! A grant list has to answer two questions at a glance: what authority is
+//! currently live in this workspace, and what did that authority actually
+//! authorize. So a grant renders its normalized scope (never a paraphrase) and
+//! its status, and drilling into one shows the decisions that cited it.
+
 use cairn_core::internal::resource_support::grants::stored_grant_id;
 use std::collections::HashMap;
 
@@ -10,7 +17,7 @@ use cairn_uri::{parse_uri, LabelContext};
 
 use cairn_core::authorization;
 use cairn_core::authorization::revoke::{describe_principal, GrantHolder, OPERATOR_REVOKE_SURFACE};
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 
 fn render_uuid_id(id: &str) -> String {
     uuid::Uuid::parse_str(id)
@@ -35,6 +42,9 @@ fn lifetime_label(lifetime: &AuthorityLifetime) -> String {
     }
 }
 
+/// The names of the threads the grants' `ActingThread` constraints bind, by
+/// id, for display only: matching compares ids. A thread this database does
+/// not hold (a team replica's) is shown by its id.
 async fn thread_names(db: &LocalDb, grants: &[&AuthorityGrant]) -> HashMap<String, String> {
     let mut names = HashMap::new();
     for grant in grants {
@@ -61,6 +71,7 @@ async fn thread_names(db: &LocalDb, grants: &[&AuthorityGrant]) -> HashMap<Strin
     names
 }
 
+/// `for thread judgment`, when the grant is bound to a thread.
 fn bound_thread(grant: &AuthorityGrant, names: &HashMap<String, String>) -> Option<String> {
     grant
         .constraints
@@ -82,6 +93,7 @@ fn constraint_labels(grant: &AuthorityGrant, names: &HashMap<String, String>) ->
     lines.join("; ")
 }
 
+/// Each constraint narrowing `grant`, as one human line.
 fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> Vec<String> {
     grant
         .constraints
@@ -99,12 +111,18 @@ fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> 
                     .collect::<Vec<_>>()
                     .join(", ")
             ),
+            // The digest, never the configuration. Rendering the command or the
+            // env wiring here would put a server's credential references in a
+            // listing anyone can read, and the digest is what matching uses
+            // anyway.
             cairn_common::authorization::AuthorityConstraint::McpConfig { fingerprint } => {
                 format!("exact MCP configuration {}", fingerprint.short())
             }
             cairn_common::authorization::AuthorityConstraint::ActingThread { thread_id } => {
                 format!("for thread {}", names.get(thread_id).unwrap_or(thread_id))
             }
+            // The digest, never the act's content: a settings value can carry
+            // a credential.
             cairn_common::authorization::AuthorityConstraint::ExactAct { digest } => {
                 format!("exactly the approved act {}", digest.short())
             }
@@ -157,6 +175,7 @@ fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> 
                     None => format!("held by the runs of issue {issue_id} until it resolves"),
                 },
             },
+            // The digest, never the widening: it names accounts and hosts.
             cairn_common::authorization::AuthorityConstraint::Widening { fingerprint } => {
                 format!(
                     "exactly the signed widening {}",
@@ -167,6 +186,10 @@ fn constraint_lines(grant: &AuthorityGrant, names: &HashMap<String, String>) -> 
         .collect()
 }
 
+/// What a scope allows, in words, for display only: decisions compare the
+/// structured scope, and the shorthand stays the exact name beside this.
+/// The workspace id is left out because a grant can only be read inside the
+/// workspace it names.
 fn scope_label(scope: &AuthorityScope) -> String {
     let verb = match scope.action {
         AuthorityAction::Read => "Read",
@@ -257,12 +280,17 @@ fn scope_label(scope: &AuthorityScope) -> String {
     }
 }
 
+/// A job's address as a reader recognizes it (`cairn/42 / builder`), or the
+/// address itself when it does not parse as one.
 fn node_label(uri: &str) -> String {
     parse_uri(uri)
         .map(|resource| resource.label(&LabelContext::default()))
         .unwrap_or_else(|| uri.to_string())
 }
 
+/// Who holds a grant, in words: the thread by its name, a run by the job it
+/// belongs to, an agent principal by its job. `GrantHolder::describe` stays
+/// the exact form a refusal names.
 fn holder_label(holder: &GrantHolder, names: &HashMap<String, String>) -> String {
     match holder {
         GrantHolder::Thread { thread_id, .. } => {
@@ -319,6 +347,8 @@ fn render_decision(event: &AuthorizationEventRecord) -> String {
     )
 }
 
+/// What a storage backend's slot use recorded beside its decision: an
+/// operation opening, one window of its uses, or a single act.
 fn render_slot_use(record: &cairn_common::authorization::SlotUseRecord) -> String {
     use cairn_common::authorization::{PresignRecipient, SlotUsePhase};
     let purpose = record.purpose.as_str();
@@ -363,18 +393,29 @@ fn render_slot_use(record: &cairn_common::authorization::SlotUseRecord) -> Strin
     }
 }
 
+/// One grant as the operator's Settings → Grants page lists it. Every field
+/// is derived from the stored grant; the page decides nothing from it except
+/// whether to offer Revoke, and the runner re-reads the grant before acting.
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct GrantSummary {
+    /// The stored id, which `revoke_authority_grant` takes.
     pub id: String,
+    /// The id as `cairn://grants` renders it.
     pub display_id: String,
     pub uri: String,
+    /// The exact scope shorthand.
     pub scope: String,
+    /// What the scope allows, in words.
     pub scope_label: String,
     pub status: &'static str,
     pub lifetime: String,
+    /// The holder as a refusal names it, exactly.
     pub holder: String,
+    /// The holder as a reader recognizes it: a thread by name, a run by job.
     pub holder_label: String,
+    /// Each constraint narrowing the scope, as one line; empty when the grant
+    /// covers the whole scope.
     pub constraints: Vec<String>,
     pub issued_by: String,
     pub approved_by: Option<String>,
@@ -404,11 +445,13 @@ fn grant_summary(grant: &AuthorityGrant, at: i64, names: &HashMap<String, String
     }
 }
 
+/// One grant as the Settings page lists it, with its thread named.
 pub async fn summarize_grant(db: &LocalDb, grant: &AuthorityGrant) -> GrantSummary {
     let names = thread_names(db, &[grant]).await;
     grant_summary(grant, now(), &names)
 }
 
+/// Every grant in the workspace, newest first, as the Settings page lists it.
 pub async fn list_grant_summaries(db: &LocalDb) -> Result<Vec<GrantSummary>, String> {
     let at = now();
     let grants = authorization::list_grants(db, 200).await?;
@@ -419,6 +462,7 @@ pub async fn list_grant_summaries(db: &LocalDb) -> Result<Vec<GrantSummary>, Str
         .collect())
 }
 
+/// `cairn://grants` — every grant in the workspace.
 pub async fn read_grants(db: &LocalDb) -> Result<String, String> {
     let at = now();
     let grants = authorization::list_grants(db, 200)
@@ -458,6 +502,8 @@ pub async fn read_grants(db: &LocalDb) -> Result<String, String> {
     Ok(out)
 }
 
+/// `cairn://grants?view=reach` — the standing grants of reach (tenet 1531)
+/// the calling run's project holds, each with the label to cite.
 pub async fn read_reach(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     run_id: Option<&str>,
@@ -488,6 +534,8 @@ pub async fn read_reach(
     Ok(out)
 }
 
+/// `cairn://grants?view=uses` — the runs made under the calling run's
+/// project's grants, newest first: evidence of use, never approvals.
 pub async fn read_uses(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     run_id: Option<&str>,
@@ -520,6 +568,7 @@ pub async fn read_uses(
     Ok(out)
 }
 
+/// `cairn://grants?view=decisions` — the authorization journal.
 pub async fn read_decisions(db: &LocalDb) -> Result<String, String> {
     let decisions = authorization::recent_decisions(db, 100)
         .await
@@ -539,6 +588,9 @@ pub async fn read_decisions(db: &LocalDb) -> Result<String, String> {
     Ok(out)
 }
 
+/// How long a lease has left, which is what an operator wants from an expiry
+/// here: an absolute timestamp answers "when" but not "is this about to stop
+/// working".
 fn time_remaining(expires_at: i64, at: i64) -> String {
     let remaining = expires_at - at;
     if remaining <= 0 {
@@ -553,6 +605,15 @@ fn time_remaining(expires_at: i64, at: i64) -> String {
     format!("in {}h{}m", remaining / 3600, (remaining % 3600) / 60)
 }
 
+/// `cairn://grants?view=leases` — the live credential leases.
+///
+/// Deliberately alongside the grants rather than on a URI of its own: a grant
+/// says an authority was approved, and a lease says a credential exercising one
+/// is currently out. Reading them in one place is how an operator answers "what
+/// can act right now, and with what".
+///
+/// Process-local by construction, so this reports what *this* runner holds. It
+/// is not persisted and a restart correctly shows an empty book.
 pub fn read_leases() -> String {
     let at = now();
     let leases = cairn_core::security::leases().inventory();
@@ -585,6 +646,13 @@ pub fn read_leases() -> String {
     out
 }
 
+/// `cairn://grants?view=incidents` — disclosures and what was done about them.
+///
+/// Beside the grants and the leases because the three answer one question in
+/// sequence: what authority was approved, what is currently out exercising it,
+/// and what of that has leaked. An operator reading this is usually asking
+/// "what do I still have to do myself", so the rotation column is the point of
+/// the table and an unrotated incident stays visible however much was contained.
 pub async fn read_incidents(db: &LocalDb) -> Result<String, String> {
     use cairn_core::security::remediation::store;
 
@@ -707,6 +775,7 @@ pub async fn read_incidents(db: &LocalDb) -> Result<String, String> {
     Ok(out)
 }
 
+/// `cairn://grants/{id}` — one grant and everything it authorized.
 pub async fn read_grant(db: &LocalDb, id: &str) -> Result<String, String> {
     let at = now();
     let stored_id = stored_grant_id(id);
@@ -750,10 +819,16 @@ pub async fn read_grant(db: &LocalDb, id: &str) -> Result<String, String> {
         ),
     });
     out.push_str(&format!("- Issued by: {}\n", grant.provenance.issuer));
+    // The approver is the authenticated operator the mint recorded, and it is
+    // rendered only when there is one. A grant with an issuer but no approver is
+    // shown as exactly that rather than being attributed to whoever seems
+    // likely: an audit trail that guesses is worse than one that admits a gap.
     match grant.provenance.approver.as_deref() {
         Some(approver) => out.push_str(&format!("- Approved by: {approver}\n")),
         None => out.push_str("- Approved by: not recorded\n"),
     }
+    // An expiry is the case that makes a bare epoch worst: it is the one
+    // timestamp a reader is deciding something against, and it reads forward.
     if let Some(expiry) = grant.expires_at {
         out.push_str(&format!(
             "- Expires: {}\n",
@@ -861,6 +936,7 @@ mod tests {
         assert_eq!(summary.constraints, vec!["for thread judgment".to_string()]);
         assert_eq!(summary.scope_label, "Start held work past the queue's caps");
 
+        // A thread this database does not hold is named by its id.
         let unnamed = grant_summary(&queue, 2, &HashMap::new());
         assert_eq!(unnamed.holder_label, "thread thr-1");
         assert_eq!(unnamed.constraints, vec!["for thread thr-1".to_string()]);

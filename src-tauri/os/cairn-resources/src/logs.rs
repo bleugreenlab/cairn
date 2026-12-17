@@ -1,37 +1,81 @@
+//! `cairn://logs`: a read-only projection of Cairn's daily JSONL log files.
+//!
+//! Two shapes of read share one renderer. With neither a time window nor grep,
+//! a read takes the tail of the newest (or `date=`) file, as Settings → Logs
+//! shows it. With `since=`/`until=` or `grep=`, a read seeks into the daily
+//! files by timestamp and streams forward, so a window in the middle of a 1 GB
+//! orchestrator log costs what the window costs rather than what the file does.
+//!
+//! Every entry a reader sees, including every line grep searches, has been
+//! rendered and then scrubbed against the current secret registry. Grep never
+//! runs over raw bytes, so a guessed credential cannot be tested against a
+//! match count.
+//!
+//! Nothing here touches the database except the owner check, which runs before
+//! any file work. All file work runs on a blocking thread.
+
 use std::collections::VecDeque;
 use std::fs::File;
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cairn_common::query::{QueryParam, GREP_MODIFIER_KEYS};
+use cairn_common::query::QueryParam;
 use cairn_common::security::{Detections, RegistrySnapshot};
-use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::callback::{run_context, types::McpCallbackRequest};
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::ReadLimits;
 use cairn_core::internal::resource_support::values::GrepWindow;
-use cairn_core_base::db::DbState;
-use cairn_core_base::run_context;
 use cairn_mcp::handlers::search::{grep_reader, GrepPayload};
 use cairn_uri::CairnResource;
 use chrono::{DateTime, NaiveDate, NaiveTime, SecondsFormat, TimeDelta, Utc};
 
+/// The model-facing tail window of a daily log file. Code reads start at the
+/// beginning; the shared view applies any line window the caller requested.
 const LOGS_TAIL_MAX_BYTES: u64 = 4 * 1024 * 1024;
 
+/// Entries a model's read returns: the tail read's window within the byte
+/// tail, and a window read's page before it offers `continue:`.
 const LOGS_MAX_ENTRIES: usize = 2_000;
 
+/// Raw bytes one windowed read or grep scans before it stops and offers
+/// `continue:`. Sized so a read over the orchestrator's 1 GB day answers in a
+/// few seconds; the reply says which span the budget covered.
 const LOGS_SCAN_BUDGET_BYTES: u64 = 256 * 1024 * 1024;
 
-// WHY: concurrent writers interleave lines; the largest measured inversion in a
-// 2 M-line day was 0.652 s.
+/// How far a line's timestamp may precede the line before it. Lines are
+/// written by concurrent threads, so the file is not strictly ordered: 33,872
+/// inversions in a 2 M-line day, the largest 0.652 s. Every seek and stop
+/// allows this slack, and a page boundary is drawn on a timestamp with it.
 const LOGS_ORDER_SLACK: TimeDelta = TimeDelta::seconds(2);
 
+/// Daily files one window may span.
 const LOGS_MAX_DAYS: i64 = 7;
 
+/// Below this many bytes the timestamp seek stops bisecting and streams.
 const SEEK_GRANULARITY: u64 = 64 * 1024;
 
-const VIEW_KEYS: &[&str] = &["offset", "limit", "char_offset"];
+/// The query keys the shared view consumes before or around this renderer.
+const VIEW_KEYS: &[&str] = &[
+    "offset",
+    "limit",
+    "char_offset",
+    "grep",
+    "-i",
+    "-n",
+    "-A",
+    "-B",
+    "-C",
+    "context",
+    "head_limit",
+    "head_offset",
+    "multiline",
+    "output_mode",
+    "only_matching",
+];
 
+/// Which family of daily files a read selects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogProcess {
     App,
@@ -42,8 +86,6 @@ enum LogProcess {
 }
 
 impl LogProcess {
-    const ALL: [Self; 5] = [Self::App, Self::Mcp, Self::Server, Self::Orch, Self::Exec];
-
     fn parse(value: &str) -> Result<Self, String> {
         match value {
             "app" => Ok(Self::App),
@@ -52,23 +94,9 @@ impl LogProcess {
             "orch" => Ok(Self::Orch),
             "exec" => Ok(Self::Exec),
             other => Err(format!(
-                "Unknown process '{other}' for cairn://logs (expected app, mcp, server, orch, exec, a comma list of them, or all)"
+                "Unknown process '{other}' for cairn://logs (expected app, mcp, server, orch, or exec)"
             )),
         }
-    }
-
-    fn parse_list(value: &str) -> Result<Vec<Self>, String> {
-        if value.trim() == "all" {
-            return Ok(Self::ALL.to_vec());
-        }
-        let mut processes = Vec::new();
-        for item in value.split(',') {
-            let process = Self::parse(item.trim())?;
-            if !processes.contains(&process) {
-                processes.push(process);
-            }
-        }
-        Ok(processes)
     }
 
     fn name(self) -> &'static str {
@@ -81,7 +109,9 @@ impl LogProcess {
         }
     }
 
-    // WHY: `mcp` keeps reading the `cairn-mcp` prefix written before the binary became `cairn-cmd`.
+    /// The file prefixes written by `cairn_common::logging` (`ProcessTag`).
+    /// The `mcp` source keeps the older `cairn-mcp` prefix readable after the
+    /// binary was renamed to `cairn-cmd`.
     fn prefixes(self) -> &'static [&'static str] {
         match self {
             Self::App => &["cairn-app"],
@@ -92,11 +122,15 @@ impl LogProcess {
         }
     }
 
+    /// The orchestrator and executor logs carry every project's calls,
+    /// commands and paths: the install owner's cross-project record.
     fn owner_only(self) -> bool {
         matches!(self, Self::Orch | Self::Exec)
     }
 }
 
+/// A window bound as written: an instant, or a UTC clock time on the read's
+/// date.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Bound {
     Instant(DateTime<Utc>),
@@ -133,9 +167,10 @@ impl Bound {
     }
 }
 
+/// A parsed `cairn://logs` query.
 #[derive(Debug, Clone)]
 struct LogsQuery {
-    processes: Vec<LogProcess>,
+    process: LogProcess,
     date: Option<NaiveDate>,
     since: Option<Bound>,
     until: Option<Bound>,
@@ -143,13 +178,13 @@ struct LogsQuery {
 
 impl LogsQuery {
     fn parse(params: &[QueryParam]) -> Result<Self, String> {
-        let mut processes = None;
+        let mut process = None;
         let mut date = None;
         let mut since = None;
         let mut until = None;
         for param in params {
             match param.key.as_str() {
-                "process" => processes = Some(LogProcess::parse_list(&param.value)?),
+                "process" => process = Some(LogProcess::parse(&param.value)?),
                 "date" => {
                     date = Some(
                         NaiveDate::parse_from_str(&param.value, "%Y-%m-%d").map_err(|_| {
@@ -162,7 +197,7 @@ impl LogsQuery {
                 }
                 "since" => since = Some(Bound::parse("since", &param.value)?),
                 "until" => until = Some(Bound::parse("until", &param.value)?),
-                key if VIEW_KEYS.contains(&key) || GREP_MODIFIER_KEYS.contains(&key) => {}
+                key if VIEW_KEYS.contains(&key) => {}
                 key => {
                     return Err(format!(
                         "Unsupported query parameter '{key}' for cairn://logs (supported: process, date, since, until)"
@@ -171,7 +206,7 @@ impl LogsQuery {
             }
         }
         Ok(Self {
-            processes: processes.unwrap_or_else(|| vec![LogProcess::App]),
+            process: process.unwrap_or(LogProcess::App),
             date,
             since,
             until,
@@ -181,48 +216,24 @@ impl LogsQuery {
     fn windowed(&self) -> bool {
         self.since.is_some() || self.until.is_some()
     }
-
-    fn owner_only(&self) -> bool {
-        self.processes.iter().any(|process| process.owner_only())
-    }
-
-    fn tagged(&self) -> bool {
-        self.processes.len() > 1
-    }
-
-    fn prefixes(&self) -> Vec<&'static str> {
-        self.processes
-            .iter()
-            .flat_map(|process| process.prefixes().iter().copied())
-            .collect()
-    }
 }
 
-fn tag_entry(process: LogProcess, entry: String) -> String {
-    format!("[{}] {entry}", process.name())
-}
+// ============================================================================
+// Who may read the orchestrator and executor logs
+// ============================================================================
 
-fn earliest_head(heads: impl Iterator<Item = Option<Option<DateTime<Utc>>>>) -> Option<usize> {
-    let mut earliest: Option<(usize, DateTime<Utc>)> = None;
-    for (index, head) in heads.enumerate() {
-        match head {
-            None => {}
-            Some(None) => return Some(index),
-            Some(Some(stamp)) if earliest.is_none_or(|(_, at)| stamp < at) => {
-                earliest = Some((index, stamp));
-            }
-            Some(Some(_)) => {}
-        }
-    }
-    earliest.map(|(index, _)| index)
-}
-
+/// Who a log read's request speaks for, as far as the owner rule cares.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LogReader {
+    /// The verified desktop operator: the install owner in person.
     DesktopOperator,
+    /// A verified job run, whose project decides whether it acts for the owner.
     JobRun,
+    /// An enrolled outside agent.
     ApiClient,
+    /// A local process that speaks for no run.
     UnverifiedLocal,
+    /// A request carrying no run at all.
     RunLess,
 }
 
@@ -242,10 +253,13 @@ fn classify_log_reader(request: &McpCallbackRequest) -> LogReader {
     }
 }
 
+/// The personal workspace's id: every project on a solo install lives in it.
 const PERSONAL_WORKSPACE_ID: &str = "default";
 
 const OWNER_RECORD: &str = "The orchestrator and executor logs (process=orch|exec) are the install owner's cross-project record, served only to a run acting for the install owner; a project-scoped log read does not exist yet.";
 
+/// The owner rule's decision, given who is reading and, for a job run, the
+/// workspace its project belongs to.
 fn owner_rule(reader: LogReader, run_workspace: Option<&str>) -> Result<(), String> {
     let why = match reader {
         LogReader::DesktopOperator => return Ok(()),
@@ -261,6 +275,16 @@ fn owner_rule(reader: LogReader, run_workspace: Option<&str>) -> Result<(), Stri
     Err(format!("{OWNER_RECORD} {why}"))
 }
 
+/// Whether `request` may read the orchestrator and executor logs: whether it
+/// acts for the install owner.
+///
+/// No resolver yet answers which person a job run acts for, so this fails
+/// closed on what the request does show. The desktop operator is served, and
+/// so is a verified job run whose project is in the personal workspace, which
+/// on today's installs is exactly a run acting for the owner. A run in a team
+/// workspace is refused, even one that does act for the owner, as are API
+/// clients, run-less callers and unverified local processes. When identity's
+/// run-to-person resolver exists, it replaces this body.
 pub(crate) async fn log_reader_acts_for_install_owner(
     dbs: &DbState,
     request: &McpCallbackRequest,
@@ -282,19 +306,26 @@ pub(crate) async fn log_reader_acts_for_install_owner(
     owner_rule(reader, workspace.as_deref())
 }
 
+// ============================================================================
+// Entry points
+// ============================================================================
+
+/// The body of a `cairn://logs` read without grep.
 pub(crate) async fn read_logs_body(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     params: &[QueryParam],
 ) -> Result<String, String> {
     let query = LogsQuery::parse(params)?;
-    if query.owner_only() {
+    if query.process.owner_only() {
         log_reader_acts_for_install_owner(&orch.db, request).await?;
     }
     let dir = cairn_common::paths::cairn_log_dir();
     let limits = ReadLimits::for_request(request);
     let params = params.to_vec();
     let scrub = cairn_common::security::registry().snapshot();
+    // Log files run to a gigabyte a day: every byte of file work stays off
+    // the async runtime, and none of it holds a database connection.
     tokio::task::spawn_blocking(move || {
         logs_body(&dir, &query, &params, ScanLimits::for_read(limits), &scrub)
     })
@@ -302,6 +333,9 @@ pub(crate) async fn read_logs_body(
     .map_err(|error| format!("Log read failed: {error}"))?
 }
 
+/// A grep of `cairn://logs`, streamed over the scrubbed rendered entries of
+/// the window rather than over a materialized body. `None` for any other
+/// resource.
 pub(crate) async fn grep_logs(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -322,7 +356,7 @@ async fn grep_logs_inner(
     payload: &GrepPayload,
 ) -> Result<GrepWindow, String> {
     let query = LogsQuery::parse(params)?;
-    if query.owner_only() {
+    if query.process.owner_only() {
         log_reader_acts_for_install_owner(&orch.db, request).await?;
     }
     let dir = cairn_common::paths::cairn_log_dir();
@@ -336,6 +370,11 @@ async fn grep_logs_inner(
     .map_err(|error| format!("Log grep failed: {error}"))?
 }
 
+// ============================================================================
+// Producers (synchronous; called on a blocking thread)
+// ============================================================================
+
+/// How much one windowed read may do before it offers `continue:`.
 #[derive(Debug, Clone, Copy)]
 struct ScanLimits {
     bytes: u64,
@@ -375,7 +414,7 @@ fn logs_body(
         return tail_body(dir, query, scan, scrub);
     }
     let plan = plan_window(dir, query)?;
-    if plan.is_empty() {
+    if plan.files.is_empty() {
         return Ok(no_files_message(dir, query));
     }
     let mut stream = WindowStream::new(&plan, scan, Arc::clone(scrub));
@@ -414,7 +453,7 @@ fn grep_logs_window(
         ));
     }
     let plan = plan_window(dir, query)?;
-    if plan.is_empty() {
+    if plan.files.is_empty() {
         return Err(no_files_message(dir, query));
     }
     let stream = WindowStream::new(&plan, scan, Arc::clone(scrub));
@@ -431,12 +470,7 @@ fn grep_logs_window(
 }
 
 fn no_files_message(dir: &Path, query: &LogsQuery) -> String {
-    let process = query
-        .processes
-        .iter()
-        .map(|process| process.name())
-        .collect::<Vec<_>>()
-        .join(", ");
+    let process = query.process.name();
     match query.date {
         Some(date) => format!("No {process} log file for {date} in {}", dir.display()),
         None => format!("No {process} log files in {}", dir.display()),
@@ -451,12 +485,20 @@ fn scrub_entry(scrub: &RegistrySnapshot, entry: String) -> String {
     scrub.scrub_str(&entry, &mut found).unwrap_or(entry)
 }
 
+// ============================================================================
+// The tail read
+// ============================================================================
+
 fn date_from_log_filename(name: &str) -> Option<&str> {
     name.strip_suffix(".jsonl")?
         .rsplit_once('.')
         .map(|(_, date)| date)
 }
 
+/// Resolve log files for `prefixes`, optionally pinned to `date` (`YYYY-MM-DD`).
+/// Without a date, all files for the newest available date in the selected
+/// source are returned so same-day `cairn-mcp` and `cairn-cmd` logs remain visible
+/// across an upgrade.
 fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<PathBuf> {
     let mut matches: Vec<(String, PathBuf)> = Vec::new();
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -470,6 +512,8 @@ fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<P
         let Some(entry_date) = date_from_log_filename(&name) else {
             continue;
         };
+        // The prefix is the whole stem before the date, so `cairn-orch` never
+        // also selects a file such as `cairn-orch-sample`.
         let stem = &name[..name.len() - ".jsonl".len() - entry_date.len() - 1];
         if !prefixes.contains(&stem) {
             continue;
@@ -490,6 +534,10 @@ fn resolve_log_files(dir: &Path, prefixes: &[&str], date: Option<&str>) -> Vec<P
     matches.into_iter().map(|(_, path)| path).collect()
 }
 
+/// Read a daily log whole for code, or for a model up to [`LOGS_MAX_ENTRIES`]
+/// trailing lines bounded to the last [`LOGS_TAIL_MAX_BYTES`], and whether
+/// earlier lines were left unread. A mid-file seek can land inside a line, so
+/// the first (possibly partial) line of a seeked read is dropped.
 fn read_log_tail_lines(path: &Path, limits: ScanLimits) -> io::Result<(Vec<String>, bool)> {
     let mut file = File::open(path)?;
     let size = file.metadata()?.len();
@@ -523,66 +571,32 @@ fn tail_body(
     scan: ScanLimits,
     scrub: &RegistrySnapshot,
 ) -> Result<String, String> {
-    let date = query
-        .date
-        .or_else(|| newest_log_date(dir, &query.prefixes()))
-        .map(|date| date.to_string());
-    let sources: Vec<(LogProcess, Vec<PathBuf>)> = query
-        .processes
-        .iter()
-        .map(|process| {
-            let paths = match date.as_deref() {
-                Some(date) => resolve_log_files(dir, process.prefixes(), Some(date)),
-                None => Vec::new(),
-            };
-            (*process, paths)
-        })
-        .collect();
-    if sources.iter().all(|(_, paths)| paths.is_empty()) {
+    let date = query.date.map(|date| date.to_string());
+    let paths = resolve_log_files(dir, query.process.prefixes(), date.as_deref());
+    if paths.is_empty() {
         return Ok(no_files_message(dir, query));
     }
 
-    let tagged = query.tagged();
     let mut rendered = Vec::new();
-    let mut merging: Vec<(Option<DateTime<Utc>>, String)> = Vec::new();
-    for (process, paths) in &sources {
-        let mut last = None;
-        for path in paths {
-            let (lines, earlier_unread) = read_log_tail_lines(path, scan)
-                .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
-            if earlier_unread {
-                rendered.push(format!(
-                    "(earlier entries of {} are not shown: a read takes at most the last {LOGS_MAX_ENTRIES} entries within the file's final {} MiB; set since= and until= to read a window anywhere in the day)",
-                    path.display(),
-                    LOGS_TAIL_MAX_BYTES / (1024 * 1024)
-                ));
-            }
-            for line in &lines {
-                let Some(entry) = render_log_entry(line) else {
-                    continue;
-                };
-                let entry = scrub_entry(scrub, entry);
-                if tagged {
-                    last = line_timestamp(line.as_bytes()).or(last);
-                    merging.push((last, tag_entry(*process, entry)));
-                } else {
-                    rendered.push(entry);
-                }
-            }
-        }
-    }
-    if tagged {
-        merging.sort_by_key(|(stamped, _)| *stamped);
-        let mut merged: Vec<String> = merging.into_iter().map(|(_, entry)| entry).collect();
-        if let Some(max) = scan.entries.filter(|max| merged.len() > *max) {
-            merged.drain(..merged.len() - max);
+    for path in &paths {
+        let (lines, earlier_unread) = read_log_tail_lines(path, scan)
+            .map_err(|error| format!("Failed to read {}: {error}", path.display()))?;
+        // The read pages within the tail it took; say so where a reader
+        // starting at the top would otherwise take this for the file's start.
+        if earlier_unread {
             rendered.push(format!(
-                "(earlier merged entries are not shown: a read of several processes keeps the last {max} entries across them; set since= and until= to read a window anywhere in the day)"
+                "(earlier entries of {} are not shown: a read takes at most the last {LOGS_MAX_ENTRIES} entries within the file's final {} MiB; set since= and until= to read a window anywhere in the day)",
+                path.display(),
+                LOGS_TAIL_MAX_BYTES / (1024 * 1024)
             ));
         }
-        rendered.extend(merged);
+        rendered.extend(
+            lines
+                .iter()
+                .filter_map(|line| render_log_entry(line))
+                .map(|entry| scrub_entry(scrub, entry)),
+        );
     }
-    let paths: Vec<&PathBuf> = sources.iter().flat_map(|(_, paths)| paths).collect();
 
     if rendered.is_empty() {
         let file_list = paths
@@ -596,6 +610,8 @@ fn tail_body(
     }
 }
 
+/// Escape control characters so each rendered entry stays a single greppable
+/// line (the universal grep path treats one entry as one line).
 fn escape_log_text(value: &str) -> String {
     value
         .replace('\\', "\\\\")
@@ -603,6 +619,7 @@ fn escape_log_text(value: &str) -> String {
         .replace('\n', "\\n")
 }
 
+/// Render a non-string structured field value compactly for `key=value` tails.
 fn log_field_value(value: &serde_json::Value) -> String {
     match value {
         serde_json::Value::String(s) => s.clone(),
@@ -610,6 +627,10 @@ fn log_field_value(value: &serde_json::Value) -> String {
     }
 }
 
+/// Render one JSONL log line as a single plain text line:
+/// `TIMESTAMP LEVEL target: message [key=value ...]`. Returns `None` for blank
+/// or unparseable lines. Extra structured fields beyond `message` are appended
+/// in sorted-key order for determinism.
 fn render_log_entry(line: &str) -> Option<String> {
     let line = line.trim();
     if line.is_empty() {
@@ -650,6 +671,9 @@ fn render_log_entry(line: &str) -> Option<String> {
         }
     }
 
+    // The span chain the event ran in, outermost first, as tracing's text
+    // format writes it: a run id or a duration is often a span field, and grep
+    // can only find what the line shows.
     let spans: Vec<&serde_json::Value> = match value.get("spans") {
         Some(serde_json::Value::Array(spans)) if !spans.is_empty() => spans.iter().collect(),
         _ => value.get("span").into_iter().collect(),
@@ -662,6 +686,7 @@ fn render_log_entry(line: &str) -> Option<String> {
     Some(rendered)
 }
 
+/// One span as `name{key=value ...}`, its fields in sorted-key order.
 fn render_span(span: &serde_json::Value) -> Option<String> {
     let serde_json::Value::Object(map) = span else {
         return None;
@@ -682,19 +707,21 @@ fn render_span(span: &serde_json::Value) -> Option<String> {
     Some(format!("{}{{{}}}", escape_log_text(name), fields.join(" ")))
 }
 
+// ============================================================================
+// The window read
+// ============================================================================
+
+/// The files and exact bounds one windowed read covers.
 #[derive(Debug)]
 struct WindowPlan {
-    sources: Vec<(LogProcess, Vec<PathBuf>)>,
+    files: Vec<PathBuf>,
     since: Option<DateTime<Utc>>,
     until: Option<DateTime<Utc>>,
+    /// Whether `date=` pinned the read to one day, which a continuation keeps.
     dated: bool,
 }
 
 impl WindowPlan {
-    fn is_empty(&self) -> bool {
-        self.sources.iter().all(|(_, files)| files.is_empty())
-    }
-
     fn describe_window(&self) -> String {
         let since = self.since.map_or("the start".to_string(), stamp);
         let until = self.until.map_or("the end".to_string(), stamp);
@@ -715,15 +742,22 @@ fn newest_log_date(dir: &Path, prefixes: &[&str]) -> Option<NaiveDate> {
         .and_then(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d").ok())
 }
 
+/// Resolve a query to the daily files it spans and its exact bounds.
+///
+/// A clock-time bound reads on `date=`, else on the date of the other bound's
+/// instant, else on the newest day with a file. Without `date=`, an instant
+/// window spans each daily file from its start's date to its end's (or the
+/// newest file's), at most [`LOGS_MAX_DAYS`].
 fn plan_window(dir: &Path, query: &LogsQuery) -> Result<WindowPlan, String> {
+    let prefixes = query.process.prefixes();
     let instant_date = query
         .since
         .and_then(Bound::instant_date)
         .or_else(|| query.until.and_then(Bound::instant_date));
-    let newest = newest_log_date(dir, &query.prefixes());
+    let newest = newest_log_date(dir, prefixes);
     let Some(base) = query.date.or(instant_date).or(newest) else {
         return Ok(WindowPlan {
-            sources: Vec::new(),
+            files: Vec::new(),
             since: None,
             until: None,
             dated: query.date.is_some(),
@@ -768,27 +802,20 @@ fn plan_window(dir: &Path, query: &LogsQuery) -> Result<WindowPlan, String> {
             first.iter_days().take(days as usize).collect()
         }
     };
-    let sources = query
-        .processes
+    let files = dates
         .iter()
-        .map(|process| {
-            let files = dates
-                .iter()
-                .flat_map(|date| {
-                    resolve_log_files(dir, process.prefixes(), Some(&date.to_string()))
-                })
-                .collect();
-            (*process, files)
-        })
+        .flat_map(|date| resolve_log_files(dir, prefixes, Some(&date.to_string())))
         .collect();
     Ok(WindowPlan {
-        sources,
+        files,
         since,
         until,
         dated: query.date.is_some(),
     })
 }
 
+/// The timestamp of a log line, read from the fixed `{"timestamp":"…"` prefix
+/// the JSON writer puts first, with no JSON parse.
 fn line_timestamp(line: &[u8]) -> Option<DateTime<Utc>> {
     let rest = line.strip_prefix(b"{\"timestamp\":\"")?;
     let end = rest.iter().position(|byte| *byte == b'"')?;
@@ -798,6 +825,8 @@ fn line_timestamp(line: &[u8]) -> Option<DateTime<Utc>> {
         .map(|instant| instant.with_timezone(&Utc))
 }
 
+/// The first timestamp on a line starting after byte `pos`, looking a few
+/// lines ahead past any that carry none.
 fn timestamp_after(file: &mut File, pos: u64) -> io::Result<Option<DateTime<Utc>>> {
     file.seek(SeekFrom::Start(pos))?;
     let mut reader = BufReader::new(file);
@@ -817,6 +846,7 @@ fn timestamp_after(file: &mut File, pos: u64) -> io::Result<Option<DateTime<Utc>
     Ok(None)
 }
 
+/// The offset of the first line that starts at or after byte `pos`.
 fn line_start_at_or_after(file: &mut File, pos: u64) -> io::Result<u64> {
     if pos == 0 {
         return Ok(0);
@@ -828,6 +858,9 @@ fn line_start_at_or_after(file: &mut File, pos: u64) -> io::Result<u64> {
     Ok(pos - 1 + read as u64)
 }
 
+/// Bisect `file` for a line start at or before the first line stamped at or
+/// after `target`. A probe that finds no timestamp moves left, which can only
+/// make the read start earlier.
 fn seek_to(file: &mut File, target: DateTime<Utc>) -> io::Result<u64> {
     let size = file.metadata()?.len();
     let (mut lo, mut hi) = (0u64, size);
@@ -841,153 +874,71 @@ fn seek_to(file: &mut File, target: DateTime<Utc>) -> io::Result<u64> {
     line_start_at_or_after(file, lo)
 }
 
-struct LogSource {
-    process: LogProcess,
+/// The windowed entries of a [`WindowPlan`], streamed in file order.
+///
+/// Lines are only roughly ordered by time, so a page boundary is drawn on a
+/// timestamp, not a byte offset. When the scan budget or the entry cap runs
+/// out, the next in-window line's timestamp becomes the cut: this page keeps
+/// every in-window entry stamped before it (reading [`LOGS_ORDER_SLACK`] past
+/// it to catch late writers) and the continuation starts at it. Entries are
+/// held until no later line can still precede them, so an entry stamped at or
+/// after the cut that was read before the cut was found is withheld rather
+/// than shown twice.
+struct WindowStream {
     files: VecDeque<PathBuf>,
     current: Option<BufReader<File>>,
-    peeked: Option<PeekedLine>,
-    held: VecDeque<HeldEntry>,
-    last_stamp: Option<DateTime<Utc>>,
-    newest_seen: Option<DateTime<Utc>>,
-    done: bool,
-}
-
-type HeldEntry = (Option<DateTime<Utc>>, Option<DateTime<Utc>>, String);
-
-struct PeekedLine {
-    bytes: Vec<u8>,
-    stamped: Option<DateTime<Utc>>,
-}
-
-impl LogSource {
-    fn open_next(&mut self, since: Option<DateTime<Utc>>) -> io::Result<bool> {
-        let Some(path) = self.files.pop_front() else {
-            return Ok(false);
-        };
-        let mut file = File::open(&path)?;
-        let start = match since {
-            Some(since) => seek_to(&mut file, since - LOGS_ORDER_SLACK)?,
-            None => 0,
-        };
-        file.seek(SeekFrom::Start(start))?;
-        self.current = Some(BufReader::with_capacity(256 * 1024, file));
-        Ok(true)
-    }
-
-    fn fill(&mut self, since: Option<DateTime<Utc>>) -> io::Result<()> {
-        while self.peeked.is_none() && !self.done {
-            if self.current.is_none() && !self.open_next(since)? {
-                self.done = true;
-                break;
-            }
-            let reader = self.current.as_mut().expect("a file is open");
-            let mut bytes = Vec::new();
-            if reader.read_until(b'\n', &mut bytes)? == 0 {
-                self.current = None;
-                continue;
-            }
-            let stamped = line_timestamp(&bytes);
-            if let Some(stamped) = stamped {
-                if self.newest_seen.is_none_or(|newest| stamped > newest) {
-                    self.newest_seen = Some(stamped);
-                }
-            }
-            self.peeked = Some(PeekedLine { bytes, stamped });
-        }
-        Ok(())
-    }
-
-    fn finish(&mut self) {
-        self.done = true;
-        self.current = None;
-        self.peeked = None;
-        self.files.clear();
-    }
-}
-
-struct WindowStream {
-    sources: Vec<LogSource>,
     since: Option<DateTime<Utc>>,
     until: Option<DateTime<Utc>>,
     scan: ScanLimits,
     scanned: u64,
     accepted: usize,
+    held: VecDeque<(Option<DateTime<Utc>>, String)>,
+    newest_seen: Option<DateTime<Utc>>,
     first_entry: Option<DateTime<Utc>>,
     cut: Option<DateTime<Utc>>,
+    reading_done: bool,
     scrub: Arc<RegistrySnapshot>,
-    tagged: bool,
+    line: Vec<u8>,
 }
 
 impl WindowStream {
     fn new(plan: &WindowPlan, scan: ScanLimits, scrub: Arc<RegistrySnapshot>) -> Self {
         Self {
-            sources: plan
-                .sources
-                .iter()
-                .map(|(process, files)| LogSource {
-                    process: *process,
-                    files: files.iter().cloned().collect(),
-                    current: None,
-                    peeked: None,
-                    held: VecDeque::new(),
-                    last_stamp: None,
-                    newest_seen: None,
-                    done: false,
-                })
-                .collect(),
+            files: plan.files.iter().cloned().collect(),
+            current: None,
             since: plan.since,
             until: plan.until,
             scan,
             scanned: 0,
             accepted: 0,
+            held: VecDeque::new(),
+            newest_seen: None,
             first_entry: None,
             cut: None,
+            reading_done: false,
             scrub,
-            tagged: plan.sources.len() > 1,
+            line: Vec::new(),
         }
     }
 
-    fn reading_done(&self) -> bool {
-        self.sources.iter().all(|source| source.done)
-    }
-
+    /// The next scrubbed, rendered entry, or `None` once the page is done.
     fn next_entry(&mut self) -> io::Result<Option<String>> {
         loop {
-            let heads = self
-                .sources
-                .iter()
-                .map(|source| source.held.front().map(|(key, _, _)| *key));
-            if let Some(index) = earliest_head(heads) {
-                let key = self.sources[index]
-                    .held
-                    .front()
-                    .expect("head was present")
-                    .0;
-                // WHY: a log writer lands lines out of order within its slack, so an entry is
-                // released only once no source still reading can produce an earlier one.
-                let settled = self.reading_done()
-                    || key.is_none_or(|stamped| {
-                        self.sources
-                            .iter()
-                            .filter(|source| !source.done)
-                            .all(|source| {
-                                source
-                                    .newest_seen
-                                    .is_some_and(|newest| newest > stamped + LOGS_ORDER_SLACK)
-                            })
-                    });
+            if let Some((stamped, _)) = self.held.front() {
+                let settled = self.reading_done
+                    || match (stamped, self.newest_seen) {
+                        (Some(stamped), Some(newest)) => newest > *stamped + LOGS_ORDER_SLACK,
+                        _ => true,
+                    };
                 if settled {
-                    let (_, stamped, entry) = self.sources[index]
-                        .held
-                        .pop_front()
-                        .expect("head was present");
+                    let (stamped, entry) = self.held.pop_front().expect("front was present");
                     if self.past_cut(stamped) {
                         continue;
                     }
                     return Ok(Some(entry));
                 }
             }
-            if self.reading_done() {
+            if self.reading_done {
                 return Ok(None);
             }
             self.read_line()?;
@@ -1002,34 +953,56 @@ impl WindowStream {
         }
     }
 
-    fn read_line(&mut self) -> io::Result<()> {
-        for source in &mut self.sources {
-            source.fill(self.since)?;
-        }
-        let peeks = self
-            .sources
-            .iter()
-            .map(|source| source.peeked.as_ref().map(|line| line.stamped));
-        let Some(index) = earliest_head(peeks) else {
-            return Ok(());
+    fn open_next(&mut self) -> io::Result<bool> {
+        let Some(path) = self.files.pop_front() else {
+            return Ok(false);
         };
-        let PeekedLine { bytes, stamped } =
-            self.sources[index].peeked.take().expect("peek was present");
+        let mut file = File::open(&path)?;
+        let start = match self.since {
+            Some(since) => seek_to(&mut file, since - LOGS_ORDER_SLACK)?,
+            None => 0,
+        };
+        file.seek(SeekFrom::Start(start))?;
+        self.current = Some(BufReader::with_capacity(256 * 1024, file));
+        Ok(true)
+    }
+
+    fn read_line(&mut self) -> io::Result<()> {
+        if self.current.is_none() && !self.open_next()? {
+            self.reading_done = true;
+            return Ok(());
+        }
+        let reader = self.current.as_mut().expect("a file is open");
+        self.line.clear();
+        let read = reader.read_until(b'\n', &mut self.line)?;
+        if read == 0 {
+            self.current = None;
+            return Ok(());
+        }
+        let stamped = line_timestamp(&self.line);
+        // The seek lands up to one bisection step before the window; those
+        // bytes are the seek's cost, not the window's, so they are not
+        // charged to the budget.
         let before_window = match (stamped, self.since) {
             (Some(stamped), Some(since)) => stamped < since - LOGS_ORDER_SLACK,
             _ => false,
         };
         if !before_window {
-            self.scanned += bytes.len() as u64;
+            self.scanned += read as u64;
         }
         if let Some(stamped) = stamped {
+            if self.newest_seen.is_none_or(|newest| stamped > newest) {
+                self.newest_seen = Some(stamped);
+            }
             let stop_after = match (self.until, self.cut) {
                 (_, Some(cut)) => Some(cut),
                 (Some(until), None) => Some(until),
                 (None, None) => None,
             };
             if stop_after.is_some_and(|stop| stamped > stop + LOGS_ORDER_SLACK) {
-                self.sources[index].finish();
+                // Every later file is later still.
+                self.reading_done = true;
+                self.current = None;
                 return Ok(());
             }
             let in_window = self.since.is_none_or(|since| stamped >= since)
@@ -1037,6 +1010,8 @@ impl WindowStream {
             if !in_window {
                 return Ok(());
             }
+            // A cut falls after the page's first entry, so every page moves
+            // the window forward and a continuation never repeats its read.
             if self.cut.is_none()
                 && self.first_entry.is_some_and(|first| stamped > first)
                 && (self.scanned > self.scan.bytes
@@ -1051,7 +1026,7 @@ impl WindowStream {
         if self.past_cut(stamped) {
             return Ok(());
         }
-        let text = String::from_utf8_lossy(&bytes);
+        let text = String::from_utf8_lossy(&self.line);
         let Some(rendered) = render_log_entry(&text) else {
             return Ok(());
         };
@@ -1059,21 +1034,13 @@ impl WindowStream {
             self.first_entry = stamped;
         }
         self.accepted += 1;
-        let source = &mut self.sources[index];
         let entry = scrub_entry(&self.scrub, rendered);
-        if self.tagged {
-            source.last_stamp = stamped.or(source.last_stamp);
-            let key = source.last_stamp;
-            let at = source.held.partition_point(|(held, _, _)| *held <= key);
-            source
-                .held
-                .insert(at, (key, stamped, tag_entry(source.process, entry)));
-        } else {
-            source.held.push_back((stamped, stamped, entry));
-        }
+        self.held.push_back((stamped, entry));
         Ok(())
     }
 
+    /// The sentence a page ends with when it stopped before its window did:
+    /// which span it covered and the read that resumes after it.
     fn page_note(&self, plan: &WindowPlan, params: &[QueryParam], noun: &str) -> Option<String> {
         let cut = self.cut?;
         let from = plan
@@ -1099,22 +1066,17 @@ impl WindowStream {
     }
 }
 
-// WHY: query values arrive decoded, and `%` and `&` are the only bytes the read
-// grammar splits on, so both are escaped again.
+/// The read that resumes a cut window at `cut`: the same query with `since`
+/// moved to the cut and any match offset dropped.
 fn continuation_uri(params: &[QueryParam], cut: DateTime<Utc>, dated: bool) -> String {
     let mut parts: Vec<String> = params
         .iter()
         .filter(|param| !matches!(param.key.as_str(), "since" | "head_offset"))
         .filter(|param| dated || param.key != "date")
-        .map(|param| {
-            format!(
-                "{}={}",
-                param.key,
-                param.value.replace('%', "%25").replace('&', "%26")
-            )
-        })
+        .map(|param| format!("{}={}", param.key, param.value))
         .collect();
-    // WHY: full precision; a rounded `since` would repeat entries and could stop advancing.
+    // Full precision: the cut excludes its own instant from this page, so a
+    // `since` rounded below it would repeat entries, and could stop advancing.
     parts.push(format!(
         "since={}",
         cut.to_rfc3339_opts(SecondsFormat::AutoSi, true)
@@ -1122,6 +1084,8 @@ fn continuation_uri(params: &[QueryParam], cut: DateTime<Utc>, dated: bool) -> S
     format!("cairn://logs?{}", parts.join("&"))
 }
 
+/// A [`WindowStream`] as a byte reader: each entry followed by a newline, so
+/// grep counts and numbers rendered entries.
 struct EntryReader {
     stream: WindowStream,
     pending: Vec<u8>,
@@ -1152,6 +1116,8 @@ impl Read for EntryReader {
                 }
                 Ok(None) => return Ok(0),
                 Err(error) => {
+                    // Kept so the caller reports the read failure itself
+                    // rather than a grep error about it.
                     let reported = io::Error::new(error.kind(), error.to_string());
                     self.error = Some(error);
                     return Err(reported);

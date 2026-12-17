@@ -1,3 +1,9 @@
+//! Role normalization: derive a display role from a raw `jobs.node_name` or
+//! `agent_config_id`. Shared by the token and economics analytics.
+
+/// Normalize a raw `jobs.node_name` into a display role: strip a trailing
+/// `-<digits>` instance suffix, replace separators with spaces, title-case
+/// each word. Empty / missing names become `Other`.
 pub(super) fn normalize_role(node_name: Option<&str>) -> String {
     let raw = node_name.unwrap_or("").trim();
     if raw.is_empty() {
@@ -16,6 +22,7 @@ pub(super) fn normalize_role(node_name: Option<&str>) -> String {
     }
 }
 
+/// Drop a trailing `-<digits>` segment (e.g. `planner-0` -> `planner`).
 fn strip_instance_suffix(name: &str) -> &str {
     if let Some(idx) = name.rfind('-') {
         let suffix = &name[idx + 1..];

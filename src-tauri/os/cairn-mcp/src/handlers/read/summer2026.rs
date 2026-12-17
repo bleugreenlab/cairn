@@ -20,7 +20,7 @@
 //! The fair-share estimate of the same era lives with the composer, in
 //! `storage::render`. Delete this module with `ReadComposition::Summer2026`.
 //!
-//! [`ReadComposition::Summer2026`]: cairn_core_base::storage::render::ReadComposition::Summer2026
+//! [`ReadComposition::Summer2026`]: cairn_core::internal::storage::render::ReadComposition::Summer2026
 
 use std::collections::HashSet;
 use std::sync::LazyLock;
@@ -115,7 +115,7 @@ fn slice_output_lines(
     head_limit: Option<u32>,
 ) -> String {
     if output.is_empty() {
-        return search::grep_no_matches_body(pattern, None);
+        return search::grep_no_matches_body(pattern);
     }
     let lines: Vec<&str> = output.lines().collect();
     if offset >= lines.len() {
@@ -132,7 +132,7 @@ fn slice_output_lines(
 /// `(match_count, file_count)` read off a sliced body in the shape its output
 /// mode wrote; `match_count` is `None` under `files_with_matches`.
 fn body_counts(body: &str, output_mode: &str, pattern: &str) -> (Option<usize>, usize) {
-    if body == search::grep_no_matches_body(pattern, None) {
+    if body == search::grep_no_matches_body(pattern) {
         return match output_mode {
             "files_with_matches" => (None, 0),
             _ => (Some(0), 0),
@@ -212,7 +212,6 @@ mod tests {
             multiline: None,
             line_window: None,
             only_matching: None,
-            exclude: None,
             lines_unaddressable: false,
             whole_lines: false,
         }

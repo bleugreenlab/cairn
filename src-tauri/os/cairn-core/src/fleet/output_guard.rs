@@ -37,8 +37,8 @@ use cairn_common::executor_protocol::{
 };
 use cairn_uri::OutputOwner;
 
+use crate::execution_outputs::{self, CaptureEnd, CaptureSummary};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::execution_outputs::{self, CaptureEnd, CaptureSummary};
 
 use crate::security::StreamingScrubber;
 
@@ -164,31 +164,24 @@ impl BatchCapture {
     /// capture gate until it knows whether the send succeeded.
     pub(super) async fn prepare_grant(&mut self, orch: &Orchestrator) {
         for item in self.items.values_mut() {
-            item.accepted = match execution_outputs::accept_batch_attempt(
-                orch.output_access(),
-                &item.owner,
-                &self.attempt,
-            )
-            .await
-            {
-                Ok(accepted) => accepted,
-                Err(_) => {
-                    log::warn!("Could not register executor batch output writer at grant");
-                    false
-                }
-            };
+            item.accepted =
+                match execution_outputs::accept_batch_attempt(orch, &item.owner, &self.attempt)
+                    .await
+                {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        log::warn!("Could not register executor batch output writer at grant");
+                        false
+                    }
+                };
         }
     }
 
     pub(super) async fn discard_unsent_grant(&mut self, orch: &Orchestrator) {
         for item in self.items.values_mut().filter(|item| item.accepted) {
-            if execution_outputs::release_batch_attempt(
-                orch.output_access(),
-                &item.owner,
-                &self.attempt,
-            )
-            .await
-            .is_err()
+            if execution_outputs::release_batch_attempt(orch, &item.owner, &self.attempt)
+                .await
+                .is_err()
             {
                 log::warn!("Could not release executor batch output writer for an unsent grant");
             }
@@ -279,7 +272,7 @@ impl BatchCapture {
                     .is_some_and(|exits| item.index >= exits.len());
                 let summary = item.summary(framing_observed, skipped);
                 if execution_outputs::finish_batch(
-                    orch.output_access(),
+                    orch,
                     &item.owner,
                     Some(&self.attempt),
                     CaptureEnd {
@@ -344,9 +337,7 @@ impl ItemCapture {
             self.failed = true;
             return;
         }
-        match execution_outputs::append_batch(orch.output_access(), &self.owner, attempt, bytes)
-            .await
-        {
+        match execution_outputs::append_batch(orch, &self.owner, attempt, bytes).await {
             Ok(Some((generation, committed_offset))) => {
                 let _ = orch.services.emitter.emit(
                     "execution-output-progress",
@@ -613,7 +604,7 @@ pub(crate) fn finish_resident_process(
 pub(crate) fn flush_batch_output(
     orch: &crate::orchestrator::Orchestrator,
     output: &SharedRelayedOutput,
-    run_context: Option<&cairn_core_base::run_context::RunContext>,
+    run_context: Option<&crate::callback::run_context::RunContext>,
 ) {
     let residue = output.lock().unwrap().finish_all_text();
     let Some(run_context) = run_context else {

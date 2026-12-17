@@ -1,5 +1,9 @@
+//! Single-process and system memory probes for warm-pool garbage collection.
+//!
+//! Tree measurement belongs to cairn-procmem and registry-owned shared watches.
 pub use cairn_common::memory::SystemMemory;
 
+/// GC policy input, independently stubbed without spawning a process.
 pub trait MemoryProbe: Send + Sync {
     fn process_rss_bytes(&self, pid: u32) -> Option<u64>;
     fn system_memory(&self) -> Option<SystemMemory>;

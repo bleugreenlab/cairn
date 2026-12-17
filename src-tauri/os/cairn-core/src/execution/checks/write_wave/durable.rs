@@ -98,7 +98,7 @@ pub(super) async fn load(db: &Arc<LocalDb>, id: &str) -> Result<Option<Snapshot>
     let mut snapshot: Snapshot = serde_json::from_str(&json).map_err(|e| e.to_string())?;
     // Scalar row references are rekeyed with the project. Serialized identity is
     // historical context, never routing authority after that move.
-    snapshot.run = cairn_core_base::run_context::lookup_run_by_id(db, &run_id).await?;
+    snapshot.run = crate::callback::run_context::lookup_run_by_id(db, &run_id).await?;
     snapshot.logical.project_id = snapshot.run.project_id.clone();
     Ok(Some(snapshot))
 }
@@ -821,7 +821,7 @@ mod tests {
     /// releases what no other owner holds.
     #[tokio::test]
     async fn a_waves_transport_is_held_by_reference_until_it_is_delivered() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("wave-transport.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("wave-transport.db").await);
         seed(&db).await;
         save(&db, "older", &snapshot(bundle(""), 1)).await.unwrap();
         save(&db, "newer", &snapshot(bundle(""), 2)).await.unwrap();
@@ -898,8 +898,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_rekey_whose_payload_is_gone_fails_closed() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("wave-rekey-missing.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("wave-rekey-missing.db").await);
         seed(&db).await;
         save(&db, "w", &snapshot(bundle(""), 1)).await.unwrap();
         save_rekey(&db, "w", 0, &fixed(bundle("folded")))
@@ -920,7 +919,7 @@ mod tests {
     /// and not before.
     #[tokio::test]
     async fn a_delivered_wave_stores_kilobytes_and_retires_its_jobs_settled_requests() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("delivered-waves.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("delivered-waves.db").await);
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)

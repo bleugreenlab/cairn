@@ -5,7 +5,7 @@ use cairn_db::turso::params;
 use serde::Serialize;
 
 use crate::execution::queue::{self, ExecutionFact, QueueState, StoredRow};
-use cairn_core_base::storage::{DbResult, RowExt, TrackedConnection};
+use crate::storage::{DbResult, RowExt, TrackedConnection};
 
 #[derive(Debug, Clone)]
 pub struct Actor {

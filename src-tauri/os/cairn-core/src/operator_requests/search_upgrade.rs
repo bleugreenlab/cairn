@@ -2,7 +2,7 @@
 //! search index onto the schema the running build serves.
 //!
 //! The request is install-scoped and filed by Cairn itself
-//! ([`RequestKind::filed_by_cairn`]): at boot, and when projects are told
+//! ([`RequestKind::filed_by_cairn`]): at boot, and when base camps are told
 //! about a rebuild, only while [`DbState::search_upgrade_pending`] holds. Its
 //! target is [`DbState::SEARCH_UPGRADE_TARGET`], which is also its coalescing
 //! key, so every filing for one target is one card. Ordinary search keeps
@@ -38,8 +38,8 @@ use serde_json::{json, Value};
 
 use super::registry::{ActorFacts, ConsumerReport, ExecutorTarget, RequestConsumer};
 use super::AcceptedRequestContext;
+use crate::db::DbState;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
 
 pub(crate) const ACTOR: &str = "search.upgrade";
 const KIND: &str = "search_upgrade";
@@ -479,9 +479,9 @@ impl RequestConsumer for SearchUpgradeConsumer {
 mod tests {
     use super::*;
     use crate::orchestrator::OrchestratorBuilder;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_common::protocol::CallbackRequest;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
 
     /// An orchestrator whose search index serves the current schema, so no
     /// upgrade is pending.

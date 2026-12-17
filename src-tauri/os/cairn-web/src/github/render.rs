@@ -1,11 +1,17 @@
+//! The API's answers as the text an agent reads: only the fields rendered are
+//! decoded, and bodies are other people's markdown, kept verbatim.
+
 use std::fmt::Write as _;
 
 use serde::Deserialize;
 
 use super::address::Search;
 
+/// The `Fetched:` line every GitHub read carries.
 pub(super) const FETCHED: &str = "GitHub API (unauthenticated); add ?full for the page";
 
+/// A release document lists at most this many assets; a release can carry
+/// hundreds of build artifacts.
 const MAX_ASSETS: usize = 40;
 
 #[derive(Debug, Deserialize)]
@@ -52,6 +58,7 @@ pub(super) struct Pull {
     pub requested_reviewers: Vec<User>,
 }
 
+/// An issue, or a search hit (which may be a pull request).
 #[derive(Debug, Deserialize)]
 pub(super) struct Issue {
     pub number: u64,
@@ -86,6 +93,8 @@ pub(super) struct SearchResult {
     pub items: Vec<Issue>,
 }
 
+/// One timeline entry. Its shape depends on `event`, so every field but that
+/// one is optional.
 #[derive(Debug, Deserialize)]
 pub(super) struct Event {
     pub event: Option<String>,
@@ -97,9 +106,11 @@ pub(super) struct Event {
     pub state_reason: Option<String>,
     pub created_at: Option<String>,
     pub submitted_at: Option<String>,
+    /// A commit's.
     pub sha: Option<String>,
     pub message: Option<String>,
     pub author: Option<GitAuthor>,
+    /// A cross-reference's.
     pub source: Option<Source>,
 }
 
@@ -119,6 +130,7 @@ pub(super) struct SourceIssue {
     pub html_url: String,
 }
 
+/// An inline review comment, rendered under the review it belongs to.
 #[derive(Debug, Deserialize)]
 pub(super) struct ReviewComment {
     pub pull_request_review_id: Option<u64>,
@@ -156,6 +168,8 @@ pub(super) struct Release {
     pub assets: Vec<Asset>,
 }
 
+/// A release in a list, without its assets (a list of 30 carries megabytes
+/// of them).
 #[derive(Debug, Deserialize)]
 pub(super) struct ReleaseSummary {
     pub tag_name: String,
@@ -175,10 +189,13 @@ pub(super) struct Asset {
     pub download_count: u64,
 }
 
+/// A pull request's or issue's timeline, with its inline review comments.
 pub(super) struct Timeline {
     pub events: Vec<Event>,
     pub comments: Vec<ReviewComment>,
+    /// The API page that continues a timeline the page cap cut.
     pub more: Option<String>,
+    /// The API page that continues inline review comments the page cap cut.
     pub comments_more: Option<String>,
 }
 
@@ -186,10 +203,12 @@ fn login(user: &Option<User>) -> &str {
     user.as_ref().map_or("ghost", |user| user.login.as_str())
 }
 
+/// The date of an ISO 8601 timestamp.
 fn day(stamp: &str) -> &str {
     stamp.get(..10).unwrap_or(stamp)
 }
 
+/// A body as written, with Windows line endings made plain.
 fn verbatim(body: Option<&str>) -> String {
     match body.map(str::trim) {
         Some(body) if !body.is_empty() => body.replace("\r\n", "\n"),
@@ -197,6 +216,7 @@ fn verbatim(body: Option<&str>) -> String {
     }
 }
 
+/// A table cell: one line, with its pipes escaped.
 fn cell(text: &str) -> String {
     text.replace('|', "\\|").replace(['\n', '\r'], " ")
 }
@@ -223,6 +243,7 @@ fn pull_state(pull: &Pull) -> &str {
     }
 }
 
+/// An issue's state, with why it closed when GitHub says.
 fn issue_state(issue: &Issue) -> String {
     match (issue.state.as_str(), issue.state_reason.as_deref()) {
         ("closed", Some("not_planned")) => "closed (not planned)".to_string(),
@@ -231,6 +252,7 @@ fn issue_state(issue: &Issue) -> String {
     }
 }
 
+/// A pull request's title block and the lines that describe it.
 fn pull_head(out: &mut String, pull: &Pull, url: &str) {
     header(out, &format!("{} (#{})", pull.title, pull.number), url);
     let _ = writeln!(
@@ -283,6 +305,7 @@ fn pull_head(out: &mut String, pull: &Pull, url: &str) {
     }
 }
 
+/// A pull request: its description, conversation and commits.
 pub(super) fn pull(pull: &Pull, timeline: &Timeline) -> String {
     let mut out = String::new();
     pull_head(&mut out, pull, &pull.html_url);
@@ -314,6 +337,7 @@ pub(super) fn pull(pull: &Pull, timeline: &Timeline) -> String {
     out
 }
 
+/// A pull request's changed files.
 pub(super) fn pull_files(pull: &Pull, files: &[PullFile], more: Option<&str>) -> String {
     let mut out = String::new();
     pull_head(&mut out, pull, &format!("{}/files", pull.html_url));
@@ -339,6 +363,7 @@ pub(super) fn pull_files(pull: &Pull, files: &[PullFile], more: Option<&str>) ->
     out
 }
 
+/// An issue: its description and conversation.
 pub(super) fn issue(issue: &Issue, timeline: &Timeline) -> String {
     let mut out = String::new();
     header(
@@ -381,10 +406,8 @@ pub(super) fn issue(issue: &Issue, timeline: &Timeline) -> String {
     out
 }
 
-fn is_bare_thread_reply(state: &str, body: &str, comments: &[&ReviewComment]) -> bool {
-    state == "commented" && body.is_empty() && comments.is_empty()
-}
-
+/// The comments and reviews in full, the state changes one line each, and
+/// nothing else from the timeline.
 fn conversation(out: &mut String, timeline: &Timeline) {
     let mut section = String::new();
     let mut entries = 0;
@@ -417,7 +440,9 @@ fn conversation(out: &mut String, timeline: &Timeline) {
                     .collect();
                 let body = event.body.as_deref().map(str::trim).unwrap_or_default();
                 let state = event.state.as_deref().unwrap_or("commented");
-                if is_bare_thread_reply(state, body, &comments) {
+                // A reply to an inline thread is a review of its own with no
+                // body; one with no comments either says nothing.
+                if state == "commented" && body.is_empty() && comments.is_empty() {
                     continue;
                 }
                 entries += 1;
@@ -488,6 +513,7 @@ fn conversation(out: &mut String, timeline: &Timeline) {
     }
 }
 
+/// The closing line of a timeline the page cap cut.
 fn timeline_cut(out: &mut String, timeline: &Timeline) {
     if let Some(more) = &timeline.more {
         let _ = write!(
@@ -505,6 +531,7 @@ fn timeline_cut(out: &mut String, timeline: &Timeline) {
     }
 }
 
+/// `o/r#n` for a GitHub issue or pull request address.
 fn short_ref(html_url: &str) -> String {
     let path = html_url.trim_start_matches("https://github.com/");
     let parts: Vec<&str> = path.split('/').collect();
@@ -514,6 +541,7 @@ fn short_ref(html_url: &str) -> String {
     }
 }
 
+/// A listing as a table, one row per hit.
 pub(super) fn search(search: &Search, result: &SearchResult) -> String {
     let mut out = String::new();
     let what = if search.pulls {
@@ -579,6 +607,7 @@ pub(super) fn search(search: &Search, result: &SearchResult) -> String {
     out
 }
 
+/// A repository's releases as a table.
 pub(super) fn releases(
     owner: &str,
     repo: &str,
@@ -624,6 +653,7 @@ pub(super) fn releases(
     out
 }
 
+/// One release: its notes and assets.
 pub(super) fn release(release: &Release) -> String {
     let mut out = String::new();
     let name = release

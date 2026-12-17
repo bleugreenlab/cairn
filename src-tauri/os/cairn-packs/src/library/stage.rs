@@ -1,3 +1,12 @@
+//! Staging: turning one entry's origin tree into a flat pack root.
+//!
+//! The same function stages for CI's derivation and for the app's install, so
+//! the two produce byte-identical roots and therefore identical hashes. A
+//! [`StagePlan::Tree`] copies the origin directory as it is, which is how a
+//! connector moved out of the app bundle keeps exactly the hash it had there. A
+//! [`StagePlan::Select`] copies listed paths and writes a native manifest built
+//! from the entry's metadata. Symbolic links anywhere are refused.
+
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
@@ -11,15 +20,17 @@ use crate::manifest::{PackAuthor, PackManifest, MANIFEST_FILE};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum StagePlan {
+    /// Copy the origin directory as it is (without `.git`).
     Tree,
+    /// Copy each `(from, to)` and write `manifest` as `cairn-pack.yaml`.
     Select {
         files: Vec<(String, String)>,
         manifest: Box<SynthesizedManifest>,
     },
 }
 
-// WHY: field order is serialized into the staged `cairn-pack.yaml`, so reordering changes
-// every selection entry's content hash; the derive golden pins it.
+/// The native manifest a selection entry is given. Field order is fixed by the
+/// struct, so the same metadata always yields the same bytes.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SynthesizedManifest {
@@ -38,6 +49,7 @@ pub struct SynthesizedManifest {
     pub keywords: Vec<String>,
 }
 
+/// The plan that reproduces the root an index entry was derived from.
 pub fn plan_for_entry(entry: &IndexEntry) -> StagePlan {
     if !entry.is_selection() {
         return StagePlan::Tree;
@@ -61,6 +73,7 @@ pub fn plan_for_entry(entry: &IndexEntry) -> StagePlan {
     }
 }
 
+/// Build the pack root `dest` (which must not exist) from `origin_root`.
 pub fn stage(plan: &StagePlan, origin_root: &Path, dest: &Path) -> Result<(), String> {
     if dest.exists() {
         return Err(format!("refusing to stage into existing {dest:?}"));
@@ -70,6 +83,8 @@ pub fn stage(plan: &StagePlan, origin_root: &Path, dest: &Path) -> Result<(), St
         return Err(format!("{} is not a directory", origin_root.display()));
     }
     match plan {
+        // A bare `SKILL.md` root is one skill; it lands in the conventional
+        // layout the install sync copies from, named after the entry.
         StagePlan::Tree if is_bare_skill(origin_root) => {
             let name = dest
                 .file_name()
@@ -102,12 +117,18 @@ pub fn stage(plan: &StagePlan, origin_root: &Path, dest: &Path) -> Result<(), St
     }
 }
 
+/// A pack root staged from a verified index and checked against it, ready to
+/// hand to the ordinary install machinery.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StagedEntry {
+    /// Rooted at the staged directory.
     pub manifest: PackManifest,
+    /// The provenance the install lock records.
     pub source: PackSource,
 }
 
+/// Fetch the origin of `entry_id` at the commit the index pins, stage it under
+/// `stage_parent`, and verify every byte against the index.
 pub fn stage_verified_entry(
     library: &LibrarySource,
     verified: &VerifiedIndex,

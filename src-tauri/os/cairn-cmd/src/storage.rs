@@ -1,3 +1,7 @@
+//! `cairn storage`: continuous backups and verified restores, driven through
+//! the runner's invoke commands. The runner owns every pass and restore; this
+//! verb only asks and, with `--wait`, polls until the work settles.
+
 use std::path::PathBuf;
 use std::time::Duration;
 
@@ -5,6 +9,7 @@ use serde_json::{json, Value};
 
 use crate::invoke_client::InvokeClient;
 
+/// How often `--wait` asks the runner how the work is going.
 const POLL: Duration = Duration::from_secs(2);
 
 #[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
@@ -119,6 +124,8 @@ async fn status(client: &InvokeClient, run_ids: &[i64]) -> Result<Value, String>
         .await
 }
 
+/// Poll until every pass in `ids` has finished; true when all ended ok or
+/// skipped.
 async fn wait_for_runs(client: &InvokeClient, ids: &[i64]) -> Result<bool, String> {
     loop {
         let answer = status(client, ids).await?;
@@ -152,6 +159,7 @@ async fn wait_for_runs(client: &InvokeClient, ids: &[i64]) -> Result<bool, Strin
     }
 }
 
+/// Poll until the restore or verify `id` settles, printing its report.
 async fn wait_for_restore(client: &InvokeClient, id: &str) -> Result<bool, String> {
     loop {
         let answer = status(client, &[]).await?;
@@ -351,6 +359,7 @@ async fn execute(command: StorageCommand) -> Result<bool, String> {
     }
 }
 
+/// Run the verb; the process exit code.
 pub(crate) async fn run(command: StorageCommand) -> i32 {
     match execute(command).await {
         Ok(true) => 0,

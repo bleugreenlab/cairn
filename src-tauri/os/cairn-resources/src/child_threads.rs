@@ -1,8 +1,21 @@
+//! A thread's place in the thread tree (tenet 1510), as its root read and its
+//! seed show it: a parent's bounded Child threads section, and a child's
+//! Reporting to your parent section.
+//!
+//! Both are read from live state when composed. Nothing here wakes anyone: a
+//! child's headlines and questions are passive on its parent, which sees them
+//! the next time it reads its root or composes its seed.
+
 use cairn_db::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
+/// A child's charter as one line in its parent's section.
 const CHARTER_CHARS: usize = 160;
+/// Unread live headlines shown per child, oldest first; the rest are one link
+/// away. Oldest first, so acknowledging through the last one shown never
+/// passes over an unread line that was not shown.
 const HEADLINES_PER_CHILD: usize = 3;
+/// Pending questions shown per child; the rest are one link away.
 const QUESTIONS_PER_CHILD: usize = 3;
 
 struct Child {
@@ -11,9 +24,11 @@ struct Child {
     jurisdiction: Option<String>,
     open_issues: i64,
     questions: Vec<String>,
+    /// How far the parent has read the child's headlines (0: never).
     seen_through: i64,
 }
 
+/// `text` cut to `max` characters on one line, with an ellipsis when cut.
 fn one_line(text: &str, max: usize) -> String {
     let flat = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if flat.chars().count() <= max {
@@ -24,6 +39,8 @@ fn one_line(text: &str, max: usize) -> String {
     cut
 }
 
+/// The section a thread's root read and seed carry for its place in the
+/// tree, or empty for a top-level thread with no child threads.
 pub(crate) async fn section(db: &LocalDb, thread_id: &str) -> String {
     let id = thread_id.to_string();
     let loaded = db
@@ -52,6 +69,9 @@ pub(crate) async fn section(db: &LocalDb, thread_id: &str) -> String {
     }
 }
 
+/// The threads this thread has asked the operator for that do not exist yet
+/// (tenet 1527): a section beside the child list, never inside it, read from
+/// the request records themselves. Empty when there are none.
 pub(crate) async fn requested_section(db: &LocalDb, thread_id: &str) -> String {
     use cairn_common::requests::{RequestFilter, RequestKind, RequestState};
     let id = thread_id.to_string();
@@ -196,6 +216,7 @@ async fn load(
     if open.is_empty() && closed == 0 {
         return Ok(None);
     }
+    // The parent's own cursor on each child; the operator's never counts here.
     let mut cursors = conn
         .query(
             "SELECT child_thread_id, seen_through_id FROM parent_headline_cursors
@@ -211,6 +232,8 @@ async fn load(
     }
     drop(cursors);
     for child in &mut open {
+        // A child's open questions, asked by its session or its tasks: each
+        // is answered at its own address, so the address is what is listed.
         let mut asked = conn
             .query(
                 "SELECT j.id, p.uri_segment FROM prompts p
@@ -303,12 +326,15 @@ async fn parent_section(uri: &str, open: Vec<Child>, closed: i64) -> String {
     out
 }
 
+/// A child's oldest live headlines its parent has not read (id past
+/// `seen_through`), at most [`HEADLINES_PER_CHILD`], and how many more unread
+/// are live. A child whose store is not created yet has none.
 async fn unread_headlines(
     thread_id: &str,
     seen_through: i64,
     now: &str,
 ) -> (Vec<(i64, String, String)>, usize) {
-    let Ok(Some(store)) = cairn_core_base::threads::store::open_existing(thread_id).await else {
+    let Ok(Some(store)) = cairn_core::threads::db_store::open_existing(thread_id).await else {
         return (Vec::new(), 0);
     };
     let rows = store

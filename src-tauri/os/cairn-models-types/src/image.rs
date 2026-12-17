@@ -1,8 +1,20 @@
+//! What an image offer can do: the capability type the `image` verb carries.
+//!
+//! A request feature (an exact size, labelled references, a mask) is either
+//! honoured natively, honoured by a declared [`Lowering`] onto something the
+//! offer does take, or refused. Nothing is lowered unless the offer declares
+//! it, and every lowering applied to a call is recorded with its result, so
+//! a caller can always see how its request was carried out.
+//!
+//! Everything here is `Eq` (ratios are integer pairs, never floats), because
+//! a capability rides on [`crate::catalog::Verb`], which is.
+
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+/// An aspect ratio, `w:h`, as integers. Serialized as `"2:3"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Ratio {
@@ -23,6 +35,8 @@ impl Ratio {
         }
     }
 
+    /// Whether `width:height` is no more elongated than this ratio, in either
+    /// direction. `3:1` admits 3:1 and 1:3 but not 4:1.
     pub fn bounds(self, width: u32, height: u32) -> bool {
         let (long, short) = (width.max(height) as u64, width.min(height) as u64);
         let (limit_long, limit_short) = (self.w.max(self.h) as u64, self.w.min(self.h) as u64);
@@ -68,6 +82,7 @@ impl From<Ratio> for String {
     }
 }
 
+/// An exact size in pixels. Serialized as `"1024x1536"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
 pub struct Pixels {
@@ -127,6 +142,7 @@ impl From<Pixels> for String {
     }
 }
 
+/// Which way an image is long, without saying how long.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Orientation {
@@ -151,12 +167,18 @@ impl fmt::Display for Orientation {
     }
 }
 
-// WHY: the credential store is YAML, which cannot read back an externally
-// tagged variant (`!tag`), so these enums are internally tagged.
+/// How an offer honours one request feature.
+///
+/// Every enum here is tagged by a field (`support`, `kind`, `rule`), never
+/// externally: these values persist in the YAML credential store inside an
+/// internally tagged account, and YAML writes an externally tagged variant as
+/// a `!tag` that such a container cannot read back.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "support", rename_all = "camelCase")]
 pub enum Support {
     Native,
+    /// Honoured by rewriting it onto something the offer does take. Only a
+    /// lowering declared here is ever applied.
     Lowered(Lowering),
     Unsupported,
 }
@@ -167,30 +189,39 @@ impl Support {
     }
 }
 
+/// A declared rewrite of a request feature onto what an offer takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "camelCase")]
 pub enum Lowering {
+    /// Reference labels composed into the prompt as `Image N: {label}` lines.
     LabelsInPrompt,
+    /// The orientation said in one sentence of the prompt.
     OrientationInPrompt,
+    /// The orientation sent as the offer's native aspect ratio.
     OrientationAsAspect {
         portrait: Ratio,
         landscape: Ratio,
         square: Ratio,
     },
+    /// The orientation sent as an exact size.
     OrientationAsPixels {
         portrait: Pixels,
         landscape: Pixels,
         square: Pixels,
     },
+    /// The edit base sent as reference 1, with a sentence asking that
+    /// everything the prompt does not change is kept.
     EditAsReference,
 }
 
+/// Which exact sizes an offer takes.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "rule", rename_all = "camelCase")]
 pub enum PixelRule {
-    Sizes {
-        sizes: Vec<Pixels>,
-    },
+    /// Only these sizes.
+    Sizes { sizes: Vec<Pixels> },
+    /// Any size whose edges are multiples of `multiple_of` within
+    /// `[min_edge, max_edge]`, no more elongated than `max_ratio`.
     #[serde(rename_all = "camelCase")]
     Free {
         multiple_of: u32,
@@ -201,6 +232,7 @@ pub enum PixelRule {
 }
 
 impl PixelRule {
+    /// Why `size` is refused, or `None` when it is admitted.
     pub fn refuses(&self, size: Pixels) -> Option<String> {
         match self {
             Self::Sizes { sizes } => (!sizes.contains(&size)).then(|| {
@@ -257,24 +289,33 @@ impl fmt::Display for PixelRule {
     }
 }
 
+/// The ways an offer lets a caller shape its output.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ShapeSupport {
+    /// Whether the provider may be left to pick.
     pub auto: bool,
+    /// Exact sizes. `None` means an exact request is refused.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pixels: Option<PixelRule>,
+    /// The native aspect parameter's values. Empty means it has none.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub aspect: Vec<Ratio>,
+    /// How an orientation is honoured. There is no native orientation
+    /// parameter anywhere, so this is a lowering or unsupported.
     pub orientation: Support,
 }
 
+/// How many reference images an offer takes, and whether they can be named.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReferenceSupport {
+    /// The most input images one call takes, an edit's base included.
     pub max: u32,
     pub labels: Support,
 }
 
+/// Whether an offer edits an image, and whether a mask can say where.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EditSupport {
@@ -282,24 +323,36 @@ pub struct EditSupport {
     pub mask: Support,
 }
 
+/// What an image offer can do.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ImageCapabilities {
+    /// The most images one call returns.
     pub max_count: u32,
     pub shape: ShapeSupport,
+    /// `None` means it takes no reference images.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub references: Option<ReferenceSupport>,
+    /// `None` means it does not edit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub edit: Option<EditSupport>,
 }
 
+/// The three sizes every GPT Image model takes, and the orientation each one
+/// is.
 const GPT_IMAGE_PORTRAIT: Pixels = Pixels::new(1024, 1536);
 const GPT_IMAGE_LANDSCAPE: Pixels = Pixels::new(1536, 1024);
 const GPT_IMAGE_SQUARE: Pixels = Pixels::new(1024, 1024);
 
 impl ImageCapabilities {
-    // WHY: compatible servers may clamp a size they do not take, so only the
-    // standard three sizes are assumed.
+    /// What any server answering the OpenAI Images contract is assumed to
+    /// do when its operator declared nothing: one image per call, sized
+    /// automatically or as one of GPT Image's three standard sizes (the same
+    /// three an orientation is sent as), and no references or edits.
+    /// Compatible servers vary in what else they accept and may clamp a size
+    /// they do not take, so nothing wider is assumed; a host that knows its
+    /// server declares more. The default for a custom `openai-images`
+    /// provider.
     pub fn openai_images_minimal() -> Self {
         Self {
             max_count: 1,
@@ -316,6 +369,13 @@ impl ImageCapabilities {
         }
     }
 
+    /// OpenAI's GPT Image models over its own Images API, as its reference
+    /// documents them (developers.openai.com, Images › Create image and
+    /// Create image edit): up to 10 images per call; arbitrary `WIDTHxHEIGHT`
+    /// sizes with both edges divisible by 16, a ratio between 1:3 and 3:1, and
+    /// at most 3840 on an edge; up to 16 input images on an edit; and a mask,
+    /// applied to the first image. Reference labels have no field, so they
+    /// ride in the prompt.
     pub fn openai_gpt_image() -> Self {
         Self {
             max_count: 10,
@@ -341,9 +401,13 @@ impl ImageCapabilities {
         }
     }
 
-    // WHY: codex-cli's image tool takes only a prompt and the conversation's last
-    // images, with no size, mask or label and at most five images (measured on
-    // codex-cli 0.153.3).
+    /// Codex's built-in image generation (`image_gen.imagegen`) under a
+    /// ChatGPT sign-in, as measured live on codex-cli 0.153.3 (cairn/4905's
+    /// probe): the tool takes a prompt and the conversation's last images
+    /// only, so the size is always the provider's (`auto`), the orientation
+    /// and reference labels ride in the prompt, an edit is sent as reference
+    /// 1, there is no mask, and at most five images go in. Each image is its
+    /// own worker thread, so four are drawn in parallel.
     pub fn codex_image_gen() -> Self {
         Self {
             max_count: 4,
@@ -372,6 +436,7 @@ impl ImageCapabilities {
         }
     }
 
+    /// A compact description: `≤4 · refs ≤16 · aspect 1:1|2:3 · no mask`.
     pub fn summary(&self) -> String {
         let mut parts = vec![format!("≤{}", self.max_count)];
         if let Some(references) = &self.references {
@@ -517,6 +582,7 @@ mod tests {
         ] {
             assert_eq!(rule.refuses(size), None, "{size}");
         }
+        // A multiple of 16 a compatible server may well clamp.
         assert!(rule.refuses(Pixels::new(2048, 2048)).is_some());
     }
 }

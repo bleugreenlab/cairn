@@ -198,7 +198,7 @@ async fn augment_with_checks_poll_nudge(
     else {
         return;
     };
-    let home = cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, &job_id)
+    let home = crate::jobs::queries::home_uri_for_job(&orch.db.local, &job_id)
         .await
         .ok()
         .flatten();
@@ -570,7 +570,7 @@ pub fn deliver_at_tool_boundary(
         Err(std::sync::TryLockError::Poisoned(poisoned)) => poisoned.into_inner(),
         Err(std::sync::TryLockError::WouldBlock) => return Vec::new(),
     };
-    cairn_core_base::storage::run_db_blocking(|| async move {
+    crate::storage::run_db_blocking(|| async move {
         if !run_has_running_turn(orch, run_id).await? {
             return Ok(Vec::new());
         }
@@ -586,8 +586,8 @@ async fn run_has_running_turn(
     orch: &crate::orchestrator::Orchestrator,
     run_id: &str,
 ) -> Result<bool, String> {
-    use cairn_core_base::storage::RowExt;
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    use crate::storage::RowExt;
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
     db.query_one(
@@ -879,13 +879,13 @@ pub mod testing {
         run_id: &str,
         turn_id: &str,
     ) -> crate::orchestrator::Orchestrator {
+        use crate::db::DbState;
         use crate::orchestrator::Orchestrator;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
         use std::sync::Arc;
 
-        let db = cairn_core_base::storage::migrated_test_db("dispatch_terminal_nudge.db").await;
+        let db = crate::storage::migrated_test_db("dispatch_terminal_nudge.db").await;
         let dir = tempfile::tempdir().unwrap().keep();
         let index = Arc::new(SearchIndex::open_or_create(dir.join("idx.db")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), index));

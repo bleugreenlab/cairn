@@ -35,7 +35,7 @@ use std::collections::HashMap;
 use cairn_db::turso::params;
 
 use crate::models::Continuity;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Whether a prior execution's committed head is still work the successor could
 /// take, or something that has already been answered.
@@ -723,23 +723,21 @@ pub async fn explicit_cross_issue_job(
 /// held cannot be carried, and reporting it as inheritable would be the same
 /// class of lie as claiming uncommitted work survived.
 pub fn resolve_heads(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &std::path::Path,
     candidates: Vec<PriorCandidate>,
 ) -> Vec<PriorWork> {
     candidates
         .into_iter()
         .filter_map(|candidate| {
-            let head = cairn_core_base::jj::bookmark_commit(jj, store, &candidate.branch).or_else(
-                || {
-                    log::info!(
+            let head = crate::jj::bookmark_commit(jj, store, &candidate.branch).or_else(|| {
+                log::info!(
                     "[continuity] prior branch {} does not resolve in the store; nothing of it can \
                      be carried forward",
                     candidate.branch
                 );
-                    None
-                },
-            )?;
+                None
+            })?;
             Some(PriorWork {
                 job_id: candidate.job_id,
                 node_uri: candidate.node_uri,
@@ -927,7 +925,7 @@ mod enumeration_tests {
     /// continuity, branch)` — a `None` branch is an execution that minted
     /// nothing. Execution ids are `exec-{seq}`.
     async fn seed(series: &[(i64, i64, Continuity, Option<&str>)]) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db("continuity-enumeration.db").await;
+        let db = crate::storage::migrated_test_db("continuity-enumeration.db").await;
         let series: Vec<(i64, i64, String, Option<String>)> = series
             .iter()
             .map(|(seq, started, continuity, branch)| {

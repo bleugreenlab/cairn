@@ -36,8 +36,8 @@ use cairn_common::executor_protocol::{
 };
 
 use super::owner::{self, NodeScratch};
+use super::{merge, store};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::node_scratch::{merge, store};
 
 /// An upload begun and not completed within this long is abandoned.
 const UPLOAD_TTL_MS: i64 = 60 * 60 * 1000;
@@ -315,7 +315,7 @@ async fn blocking<T: Send + 'static>(
 }
 
 fn pack_response(pack: Vec<u8>, served: Option<usize>) -> Response {
-    let hash = cairn_codec::transfer::content_sha256(&pack);
+    let hash = crate::orchestrator::object_plane::content_sha256(&pack);
     let mut response = Response::new(axum::body::Body::from(pack));
     let headers = response.headers_mut();
     headers.insert(

@@ -62,24 +62,6 @@ pub async fn pending_resume_gate_conn(
     }
 }
 
-/// Whether job `job_id` has stopped on its own resume gate and waits on its
-/// gate owner ([`crate::parked_on_resume_gate_sql!`]).
-pub async fn parked_on_resume_gate_conn(
-    conn: &crate::storage::TrackedConnection,
-    job_id: &str,
-) -> Result<bool, DbError> {
-    let mut rows = conn
-        .query(
-            concat!(
-                "SELECT 1 FROM jobs j WHERE j.id = ?1 AND ",
-                crate::parked_on_resume_gate_sql!()
-            ),
-            params![job_id],
-        )
-        .await?;
-    Ok(rows.next().await?.is_some())
-}
-
 pub async fn get(db: &LocalDb, artifact_id: &str) -> Result<Artifact, String> {
     let artifact_id = artifact_id.to_string();
     db.query_opt(

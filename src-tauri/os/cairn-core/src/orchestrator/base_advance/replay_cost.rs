@@ -5,7 +5,7 @@
 //!
 //! Every preparation that reaches detached computation records one versioned
 //! [`ReplayCostEvidence`]: the coordinate it computed at, the native engine's
-//! own observation of where its time went ([`cairn_core_base::jj::ReplayCostObservation`]),
+//! own observation of where its time went ([`crate::jj::ReplayCostObservation`]),
 //! the preparation's phase timings, the budget it ran under, the host and its
 //! load, and how it ended. Fields that could not be measured stay `None` and are
 //! rendered as unknown, never invented. Samples are kept per project with
@@ -52,8 +52,8 @@ use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use cairn_core_base::jj::{ComputePhase, ReplayCostObservation, REPLAY_ENGINE_VERSION};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::jj::{ComputePhase, ReplayCostObservation, REPLAY_ENGINE_VERSION};
+use crate::storage::{LocalDb, RowExt};
 
 /// The shape of a stored [`ReplayCostEvidence`]. A row of another version is
 /// shown as unreadable rather than guessed at.
@@ -344,7 +344,7 @@ impl TimeoutBlocker {
 pub(crate) fn resolution_fingerprint(
     take_committed_tip: bool,
     drop_incoming: bool,
-    carry: Option<&cairn_core_base::jj::ResolutionCarry>,
+    carry: Option<&crate::jj::ResolutionCarry>,
 ) -> String {
     let Some(carry) = carry else {
         return match (take_committed_tip, drop_incoming) {
@@ -359,8 +359,8 @@ pub(crate) fn resolution_fingerprint(
         hash.update(path.as_bytes());
         hash.update([0]);
         match content {
-            cairn_core_base::jj::CarriedContent::FromTip => hash.update(b"tip"),
-            cairn_core_base::jj::CarriedContent::Text(text) => {
+            crate::jj::CarriedContent::FromTip => hash.update(b"tip"),
+            crate::jj::CarriedContent::Text(text) => {
                 hash.update(b"text");
                 hash.update([0]);
                 hash.update(text.as_bytes());
@@ -790,7 +790,7 @@ pub(crate) fn budgets_line() -> String {
          the lock keep the automatic bound. A caller-supplied absolute deadline also bounds \
          acquisition and cooperative operations. None is widened for a large branch.",
         seconds(millis(super::replay_requests::EXPLICIT_REPLAY_BUDGET)),
-        seconds(millis(cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET)),
+        seconds(millis(crate::jj::BACKGROUND_RECONCILE_BUDGET)),
         seconds(millis(super::preparation::CHECK_REQUEST_COMPUTE_BUDGET)),
     )
 }

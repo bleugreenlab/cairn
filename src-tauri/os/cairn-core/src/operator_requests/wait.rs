@@ -36,7 +36,7 @@ use tokio::sync::broadcast;
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend::{self, Condition, Record};
 use crate::runs::tool_use_correlation::{claim_tool_use_id, Claim};
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// What a waiting filer reads when its request outlived the inline budget. The
 /// transcript mirrors this phrase (`suspensionHandoff.ts`) to keep the call in
@@ -372,7 +372,7 @@ pub(crate) async fn hand_back(
     baseline: &[String],
 ) -> Result<Option<String>, String> {
     let legacy_home = if contribution_id.is_none() {
-        Some(cairn_core_base::run_context::lookup_home_uri_by_run_id(&orch.db.local, run_id).await?)
+        Some(crate::callback::run_context::lookup_home_uri_by_run_id(&orch.db.local, run_id).await?)
     } else {
         None
     };
@@ -505,7 +505,7 @@ async fn legacy_parked_contribution(
     let request = store::get_request(&orch.db.local, request_id)
         .await
         .ok()??;
-    let home = cairn_core_base::run_context::lookup_home_uri_by_run_id(wait_db, &record.run_id)
+    let home = crate::callback::run_context::lookup_home_uri_by_run_id(wait_db, &record.run_id)
         .await
         .ok();
     let mut candidates = request.requesters.into_iter().filter(|c| {
@@ -539,7 +539,7 @@ async fn park(
     filed: &FiledOperatorRequest,
     baseline: Vec<String>,
 ) -> Result<String, String> {
-    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
+    let (ctx, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request).await?;
     let turn_id = orch
         .process_state
         .get_current_turn_id(&ctx.run_id)
@@ -1485,16 +1485,11 @@ mod tests {
             .await
             .unwrap();
         let search = std::sync::Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
         );
         Orchestrator::builder(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
-                std::sync::Arc::new(local),
-                search,
-            )),
-            std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
-            ),
+            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(local), search)),
+            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
             crate::surface_testing::surface_ports(),
         )

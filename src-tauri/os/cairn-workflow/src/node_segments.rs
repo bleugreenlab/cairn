@@ -76,8 +76,12 @@ where
     }
 }
 
-// WHY: no unique index spans `jobs.uri_segment` and `action_runs.uri_segment`,
-// so this dedupe holds only inside the caller's insert transaction.
+/// Allocate a top-level node segment for an execution, deduped across **both**
+/// `jobs.uri_segment` and `action_runs.uri_segment`. Agent nodes (jobs) and
+/// action nodes (action_runs, e.g. a `pr` node) share one URI namespace under
+/// `cairn://p/proj/N/EXEC/<segment>`, so a same-named agent and action can't
+/// both claim `pr` — the second gets `pr-2`. Used by both job creation and
+/// action_run creation so the namespace stays single-owner.
 pub async fn allocate_top_level_segment(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -123,11 +127,29 @@ pub async fn allocate_top_level_segment(
     Ok(next_available_segment(base_segment, &reserved))
 }
 
+/// Allocate a sub-agent task's segment, deduped across everything its ADDRESS
+/// could collide with.
+///
+/// For a task under an issue node that is its parent job: the address is
+/// `.../{exec}/{node}/task/{segment}`, and the node is in it, so siblings under
+/// one parent are the whole namespace.
+///
+/// For a task under a THREAD the address is `.../{thread}/task/{segment}` — it
+/// names the thread, never the session job that spawned the task. A thread mints
+/// a fresh session whenever its previous one goes terminal
+/// (`ensure_thread_session_conn`), so deduping per parent would let two sessions
+/// of one thread each hand out the same segment from a description they both
+/// slugify the same way, and two distinct jobs would answer to one URI. Whichever
+/// resolved would take the other's artifact writes, todos, and messages.
+/// Uniqueness therefore has to be scoped the way the address is: across every
+/// task of every session of that thread.
 pub async fn allocate_child_task_segment(
     conn: &cairn_db::storage::TrackedConnection,
     parent_job_id: &str,
     base_segment: &str,
 ) -> DbResult<String> {
+    // The thread arm contributes nothing when the parent is an ordinary node:
+    // its `thread_id` is NULL, and `session.thread_id = NULL` is never true.
     let reserved = existing_segments(
         conn,
         "SELECT task.uri_segment
@@ -209,6 +231,9 @@ mod tests {
         assert_eq!(node_segment_base(Some("🧪"), None, None), "node");
     }
 
+    /// A top-level job and a top-level action node sharing a base name must get
+    /// distinct segments: the allocator reserves across both `jobs.uri_segment`
+    /// and `action_runs.uri_segment` for the execution (CAIRN-1222).
     #[tokio::test]
     async fn top_level_segment_dedupes_across_jobs_and_action_runs() {
         use crate::storage::{DbError, LocalDb};
@@ -245,6 +270,7 @@ mod tests {
                     )
                     .await?;
 
+                    // A top-level job already claims "pr".
                     conn.execute(
                         "INSERT INTO jobs (id, execution_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at)
                          VALUES ('j', 'e', 'i', 'p', 'pending', 'pr', 'pr', 1, 1)",
@@ -252,8 +278,10 @@ mod tests {
                     )
                     .await?;
 
+                    // An action node with the same base must not collide.
                     let seg = allocate_top_level_segment(conn, "i", "e", "pr").await?;
 
+                    // Persist it, then a further allocation must avoid both tables.
                     conn.execute(
                         "INSERT INTO action_runs (id, execution_id, recipe_node_id, action_config_id, project_id, status, created_at, uri_segment)
                          VALUES ('ar', 'e', 'pr-1', 'builtin:pr', 'p', 'pending', 1, ?1)",
@@ -272,6 +300,18 @@ mod tests {
         assert_eq!(seg2, "pr-3");
     }
 
+    /// Two sessions of one thread cannot hand out the same task segment.
+    ///
+    /// A thread task is addressed `.../{thread}/task/{segment}` — the session it
+    /// hangs off is not in the URI. A thread mints a fresh session whenever its
+    /// previous one goes terminal, so deduping per parent job would let the
+    /// second session reissue a segment the first already used (recurring thread
+    /// work reuses descriptions, and segments are description slugs). Two jobs
+    /// would then answer to one address, and whichever resolved would take the
+    /// other's artifact writes, todos, and messages.
+    ///
+    /// An issue node's tasks are unaffected: the node IS in their address, so
+    /// their namespace stays the parent job.
     #[tokio::test]
     async fn a_thread_task_segment_is_unique_across_every_session_of_the_thread() {
         use crate::storage::{DbError, LocalDb};
@@ -301,6 +341,8 @@ mod tests {
                         (),
                     )
                     .await?;
+                    // The thread's first session went terminal, so a second was
+                    // minted alongside it — the shape `general` is in today.
                     conn.execute(
                         "INSERT INTO jobs (id, thread_id, project_id, status, uri_segment, node_name, created_at, updated_at)
                          VALUES ('s1', 'th', 'p', 'complete', 'thread', 'Thread', 1, 1)",
@@ -313,6 +355,8 @@ mod tests {
                         (),
                     )
                     .await?;
+                    // The first session already spawned `survey`, which now owns
+                    // cairn://p/K/general/task/survey.
                     conn.execute(
                         "INSERT INTO jobs (id, parent_job_id, project_id, status, uri_segment, node_name, created_at, updated_at)
                          VALUES ('t1', 's1', 'p', 'complete', 'survey', 'Explore', 3, 3)",
@@ -320,8 +364,11 @@ mod tests {
                     )
                     .await?;
 
+                    // The SECOND session spawns a task from the same description.
                     let across_sessions = allocate_child_task_segment(conn, "s2", "survey").await?;
 
+                    // An ordinary issue node with a `survey` task of its own must
+                    // not be pulled into the thread's namespace.
                     conn.execute(
                         "INSERT INTO jobs (id, project_id, status, uri_segment, node_name, created_at, updated_at)
                          VALUES ('node', 'p', 'running', 'builder', 'Builder', 4, 4)",

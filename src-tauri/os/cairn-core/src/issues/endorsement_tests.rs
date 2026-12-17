@@ -1,7 +1,6 @@
 use super::*;
 use crate::execution::placement::endorsement::{self, Support};
-use cairn_core_base::storage::{LocalDb, SearchIndex};
-use cairn_db::storage::RowExt;
+use crate::storage::{LocalDb, SearchIndex};
 use std::sync::Arc;
 
 async fn fixture() -> (tempfile::TempDir, Orchestrator) {
@@ -32,8 +31,8 @@ async fn fixture() -> (tempfile::TempDir, Orchestrator) {
     ").await.unwrap();
     let search = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let orch = Orchestrator::builder(
-        Arc::new(cairn_core_base::db::DbState::new(db, search)),
-        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+        Arc::new(crate::db::DbState::new(db, search)),
+        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
         temp.path().join("config"),
         crate::surface_testing::surface_ports(),
     )

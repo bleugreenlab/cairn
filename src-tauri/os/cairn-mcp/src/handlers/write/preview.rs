@@ -13,7 +13,7 @@ use cairn_core::internal::callback::write_report::{
 use cairn_core::internal::messages::transcript::build_current_event_uri;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::tool_use_correlation::Claim;
-use cairn_core_base::storage::RowExt;
+use cairn_core::internal::storage::RowExt;
 use cairn_db::turso::params;
 use cairn_uri::{parse_transcript_event_uri, CairnResource};
 
@@ -222,7 +222,7 @@ async fn correlate_preview_call(
     };
     let run_id = request.run_id.as_deref().ok_or("Preview has no run")?;
     let db = &orch.db.local;
-    let home = cairn_core_base::run_context::lookup_home_uri(db, request).await?;
+    let home = cairn_core::internal::callback::run_context::lookup_home_uri(db, request).await?;
     let expected = super::replay::delivery_identity(request, &home)
         .ok_or("Preview input cannot be correlated")?;
     let closed = answered_or_actively_owned_ids(db, run_id)
@@ -258,7 +258,10 @@ async fn correlate_preview_call(
     }))
 }
 
-async fn run_has_open_message_stream(db: &cairn_core_base::storage::LocalDb, run_id: &str) -> bool {
+async fn run_has_open_message_stream(
+    db: &cairn_core::internal::storage::LocalDb,
+    run_id: &str,
+) -> bool {
     let run_id = run_id.to_string();
     db.read(|conn| {
         let run_id = run_id.clone();
@@ -416,7 +419,7 @@ async fn load_tool_result_for_event(
 /// The sequence of the assistant event in `run_id` that carries the tool use
 /// `tool_use_id`: the transcript event a write call answers.
 pub(super) async fn tool_use_event_sequence(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     run_id: &str,
     tool_use_id: &str,
 ) -> Option<i32> {
@@ -886,7 +889,7 @@ pub(super) async fn handle_apply_change(
                 let data = row.text(0)?;
                 let status = row.opt_text(1)?;
                 let value = serde_json::from_str::<serde_json::Value>(&data)
-                    .map_err(|e| cairn_core_base::storage::DbError::Row(e.to_string()))?;
+                    .map_err(|e| cairn_core::internal::storage::DbError::Row(e.to_string()))?;
                 let calls = preview_calls(&value)
                     .map(|(call, _)| call)
                     .collect::<Vec<_>>();

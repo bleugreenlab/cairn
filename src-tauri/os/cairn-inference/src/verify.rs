@@ -1,3 +1,8 @@
+//! The pure half of verifying a profile on a pool: what a benchmark's samples
+//! measure, what a failed start says about the KV cache, how a profile's
+//! context is clamped to it, and the canonical form a verification pins a
+//! profile by. The host runs the load, the health check and the requests.
+
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -7,6 +12,7 @@ use cairn_models_types::catalog::VerbKind;
 
 use crate::profile::{DecideWire, Engine, InferenceProfile, Native};
 
+/// How far a verification got.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Stage {
@@ -47,43 +53,60 @@ impl fmt::Display for Stage {
     }
 }
 
+/// One streamed chat request, timed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChatSample {
+    /// Until the first generated token arrived.
     pub ttft_ms: f64,
+    /// Until the response ended.
     pub total_ms: f64,
     pub prompt_tokens: u64,
     pub completion_tokens: u64,
 }
 
+/// One embeddings request, timed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EmbedSample {
     pub total_ms: f64,
     pub tokens: u64,
 }
 
+/// One decision request, timed.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DecideSample {
     pub total_ms: f64,
+    /// How many questions it asked.
     pub asked: usize,
+    /// How many of them came back answered, not refused or unrecognised.
     pub answered: usize,
 }
 
+/// What a benchmark measured: medians over its samples.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct Speeds {
     pub ttft_ms: Option<f64>,
     pub decode_tps: Option<f64>,
     pub prefill_tps: Option<f64>,
     pub embed_tps: Option<f64>,
+    /// How long a whole decision took to come back.
     pub decide_ms: Option<f64>,
 }
 
+/// The request a verification benchmarks a profile with, chosen from what
+/// it serves: an engine is only asked over a wire it answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Benchmark {
+    /// Streamed chat completions. A profile that serves conversation, or
+    /// decides over chat logprobs, or declares nothing a benchmark reads.
     Chat,
     Embed,
+    /// A System One decision, for a profile that decides and serves no chat.
     SystemOne,
 }
 
+/// The benchmark for `profile`, by the verbs it serves
+/// ([`crate::served::resolve_capabilities`]): chat when it serves conversation,
+/// else embeddings when it embeds, else its decision wire when it decides.
 pub fn benchmark(profile: &InferenceProfile, verbs: &BTreeSet<VerbKind>) -> Benchmark {
     if verbs.contains(&VerbKind::Complete) || verbs.contains(&VerbKind::Session) {
         Benchmark::Chat
@@ -112,6 +135,8 @@ pub fn median(values: &mut [f64]) -> Option<f64> {
     })
 }
 
+/// The chat speeds, or why the samples measure nothing: an engine that
+/// generated no tokens has not passed.
 pub fn chat_speeds(samples: &[ChatSample]) -> Result<Speeds, String> {
     if samples.is_empty() {
         return Err("no chat request completed".into());
@@ -142,6 +167,8 @@ pub fn chat_speeds(samples: &[ChatSample]) -> Result<Speeds, String> {
     })
 }
 
+/// The decision latency, or why the samples measure nothing: an engine whose
+/// reply answered none of its questions has not passed.
 pub fn decide_speeds(samples: &[DecideSample]) -> Result<Speeds, String> {
     if samples.is_empty() {
         return Err("no decision request completed".into());
@@ -174,7 +201,8 @@ pub fn embed_speeds(samples: &[EmbedSample]) -> Result<Speeds, String> {
     })
 }
 
-// WHY: parses vLLM's failure text, "... that can be stored in KV cache (N) ...".
+/// The KV cache size a failed vLLM start names: "... is larger than the
+/// maximum number of tokens that can be stored in KV cache (N) ...".
 pub fn kv_limit_from_failure(reason: &str) -> Option<u64> {
     let at = reason.find("KV cache (")? + "KV cache (".len();
     let digits: String = reason[at..]
@@ -184,8 +212,12 @@ pub fn kv_limit_from_failure(reason: &str) -> Option<u64> {
     digits.parse().ok()
 }
 
+/// The flags that set an engine's context: vLLM's, then llama.cpp's two.
 pub(crate) const CONTEXT_FLAGS: &[&str] = &["--max-model-len", "-c", "--ctx-size"];
 
+/// The context a profile's engine is told to hold: a native engine's
+/// [`Native::context`](crate::profile::Native::context) when it sets one,
+/// else the value of a context flag in its args.
 pub fn context_of(profile: &InferenceProfile) -> Option<u64> {
     if let Engine::Native(Native {
         context: Some(context),
@@ -197,6 +229,9 @@ pub fn context_of(profile: &InferenceProfile) -> Option<u64> {
     flag_value(profile.engine.args(), CONTEXT_FLAGS)
 }
 
+/// The flags that bound how many tokens one forward pass takes: llama.cpp's
+/// physical and logical batch (it clamps the first to the second), and
+/// vLLM's per-step token budget.
 const BATCH_FLAGS: &[&str] = &[
     "-ub",
     "--ubatch-size",
@@ -205,6 +240,11 @@ const BATCH_FLAGS: &[&str] = &[
     "--max-num-batched-tokens",
 ];
 
+/// The longest single input, in tokens, `profile`'s engine embeds: its
+/// context, and on an engine that embeds a whole input in one pass, never
+/// more than its batch. llama.cpp refuses an embedding input over its
+/// physical batch however long its context, and vLLM a pooling input over
+/// its batched-token budget. `None` when the profile states neither.
 pub fn embed_input_limit(profile: &InferenceProfile) -> Option<u64> {
     let args = profile.engine.args();
     BATCH_FLAGS
@@ -214,6 +254,8 @@ pub fn embed_input_limit(profile: &InferenceProfile) -> Option<u64> {
         .min()
 }
 
+/// The value given to the first of `flags` found in `args`: as the next
+/// argument, or as the next word of an argument that is a whole command line.
 fn flag_value(args: &[String], flags: &[&str]) -> Option<u64> {
     args.iter().enumerate().find_map(|(i, arg)| {
         if flags.contains(&arg.as_str()) {
@@ -227,6 +269,8 @@ fn flag_value(args: &[String], flags: &[&str]) -> Option<u64> {
     })
 }
 
+/// `profile` with its context clamped to `tokens`, floored to a multiple of
+/// 1024, or `None` when it states no context to clamp or already fits.
 pub fn clamp_context(profile: &InferenceProfile, tokens: u64) -> Option<InferenceProfile> {
     let current = context_of(profile)?;
     let clamped = tokens / 1024 * 1024;
@@ -266,10 +310,15 @@ pub fn clamp_context(profile: &InferenceProfile, tokens: u64) -> Option<Inferenc
     changed.then_some(revised)
 }
 
+/// The profile as a verification pins it: its canonical JSON, whose sha256 a
+/// verification row records. A row whose digest no longer matches its profile
+/// measured a profile that has since changed.
 pub fn canonical(profile: &InferenceProfile) -> String {
     serde_json::to_string(profile).expect("profiles serialize")
 }
 
+/// The fixed prompt of the chat benchmark: about a thousand tokens of plain
+/// prose, the same every run so runs compare.
 pub fn chat_prompt() -> String {
     let paragraph = "A cairn is a pile of stones raised to mark a path across open ground, where nothing else would show the way. Each traveller who passes adds a stone, so the marks that are used the most grow the tallest and are the easiest to find in fog. ";
     let mut prompt = String::from("Read the passage, then summarise it in one sentence.\n\n");
@@ -279,10 +328,13 @@ pub fn chat_prompt() -> String {
     prompt
 }
 
+/// What the decision benchmark's questions are asked about: a short, fixed
+/// passage, so runs compare.
 pub fn decide_state() -> String {
     "A cairn is a pile of stones raised to mark a path across open ground. Each traveller who passes adds a stone, so the most used marks grow the tallest.".into()
 }
 
+/// The fixed texts of the embeddings benchmark: one batch.
 pub fn embed_batch() -> Vec<String> {
     (0..32)
         .map(|i| {
@@ -468,6 +520,7 @@ mod tests {
 
     #[test]
     fn an_embedding_input_is_bounded_by_the_context_and_the_batch() {
+        // llama.cpp embeds an input in one physical batch, whatever its context.
         let llama = profile(vec![
             "llama-server",
             "--embeddings",

@@ -146,7 +146,7 @@ mod tests {
     #[tokio::test]
     async fn the_query_reads_only_read_sends_it_asked_about() {
         let dir = tempfile::tempdir().unwrap();
-        let db = cairn_core_base::storage::LocalDb::open(dir.path().join("chat.db"))
+        let db = cairn_core::internal::storage::LocalDb::open(dir.path().join("chat.db"))
             .await
             .unwrap();
         db.execute_batch(
@@ -170,7 +170,7 @@ mod tests {
             receipt_query(&[GUID.to_string(), other.to_string(), inbound.to_string()]).unwrap();
         let rows = db
             .query_all(sql, (), |row| {
-                use cairn_core_base::storage::RowExt;
+                use cairn_core::internal::storage::RowExt;
                 Ok((row.text(0)?, row.i64(1)?))
             })
             .await

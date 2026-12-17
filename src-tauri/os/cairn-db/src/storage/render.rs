@@ -2460,24 +2460,6 @@ mod tests {
         // A partial read is a truncated read, for consumers that read metadata
         // rather than text.
         assert!(r.meta.truncated);
-
-        let mut meta = SegmentMeta::new(
-            "file:src?grep=needle&exclude=noise&-i&head_limit=8",
-            SegmentKind::Grep,
-            NaturalUnit::Match,
-            cairn_common::read::BodyFormat::Matches,
-        );
-        meta.match_count = Some(23);
-        meta.total_units = Some(23);
-        meta.unit_noun = Some("matches".to_string());
-        meta.grep_shown = Some(8);
-        let r = render_segment(ReadSegment::text("src/a.rs:1:needle", meta), 10_000);
-        let next = r.text.rsplit("continue: ").next().unwrap();
-        assert!(
-            next.contains("exclude=noise") && next.contains("head_offset=8"),
-            "{}",
-            r.text
-        );
     }
 
     /// The same segment with nothing elided keeps the plain header and grows no

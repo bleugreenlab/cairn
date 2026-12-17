@@ -87,7 +87,8 @@ pub(super) async fn resolve(
         return HomeTargets::default();
     }
 
-    let home = cairn_core_base::run_context::deictic_home_uri(&orch.db, request).await;
+    let home =
+        cairn_core::internal::callback::run_context::deictic_home_uri(&orch.db, request).await;
     let mut home_uri = home.clone().unwrap_or_default();
     let mut rename: Option<HomeRename> = None;
     let mut origins = Vec::with_capacity(changes.len());

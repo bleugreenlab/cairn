@@ -1,3 +1,21 @@
+//! Regression coverage for the worktree-fence suspend/resume path (CAIRN-2123).
+//!
+//! The bug: a fenced `run()` whose shell command the kernel sandbox blocks
+//! raised a permission crossing, and if it was raised during the warm-reuse
+//! `Busy`-without-turn window the `permission_requests` row was stored with
+//! `turn_id = NULL`. On the durable-suspend (slow) path the answer handler then
+//! read a NULL predecessor, skipped successor-turn creation, and the run parked
+//! forever — allow and deny both no-ops.
+//!
+//! These tests pin the three independent fixes:
+//!  1. `record_permission_response` recovers a NULL predecessor from the job's
+//!     persisted `jobs.current_turn_id` (job-owned only), so the successor turn
+//!     is created and the run can resume.
+//!  2. The project-chat case (no owning job) keeps its NULL turn and is never
+//!     force-resumed.
+//!  3. A fence-driven self-suspend leaves the run's sibling inline commands
+//!     alive, while an external stop still reaps them.
+
 use crate::common;
 
 use std::sync::{Arc, Mutex};
@@ -10,16 +28,22 @@ use cairn_core::internal::authorization::permission::{
     await_permission_for_test, record_permission_response,
 };
 use cairn_core::internal::orchestrator::lifecycle::{stop_session, suspend_run_for_durable_wait};
-use cairn_core_base::services::testing::MockChildProcess;
-use cairn_core_base::services::ChildProcess;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::services::testing::MockChildProcess;
+use cairn_core::internal::services::ChildProcess;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
+/// Options for the suspend/resume fixture.
 struct Fixture {
+    /// Whether the run is owned by a job (false models a project-chat run).
     job_owned: bool,
+    /// Whether the owning job has a persisted `current_turn_id` to recover.
     job_has_current_turn: bool,
 }
 
+/// Insert project/issue/execution/job/session/run plus one terminal predecessor
+/// turn and a single job-owned fence `permission_requests` row stored with
+/// `turn_id = NULL` (the warm-reuse race signature).
 async fn insert_fixture(db: &LocalDb, opts: &Fixture) {
     let project_id = common::create_project(db, "trs").await;
     let job_id_for_run: Option<&str> = if opts.job_owned { Some("job-1") } else { None };
@@ -39,6 +63,8 @@ async fn insert_fixture(db: &LocalDb, opts: &Fixture) {
                 params![project_id.as_str()],
             )
             .await?;
+            // jobs.current_turn_id references turns.id, so insert the job with a
+            // NULL turn first and set it after the predecessor turn exists.
             conn.execute(
                 "INSERT INTO jobs(id, execution_id, issue_id, project_id, node_name, status, current_session_id, uri_segment, created_at, updated_at)
                  VALUES ('job-1', 'exec-1', 'issue-1', ?1, 'builder', 'running', 'session-1', 'builder', 1, 1)",
@@ -57,12 +83,17 @@ async fn insert_fixture(db: &LocalDb, opts: &Fixture) {
                 params![project_id.as_str(), job_id_for_run],
             )
             .await?;
+            // The predecessor work turn, interrupted to a terminal state by the
+            // durable suspend — exactly the state the recovered predecessor is in
+            // by answer time.
             conn.execute(
                 "INSERT INTO turns(id, session_id, run_id, job_id, sequence, state, start_reason, created_at, updated_at)
                  VALUES ('turn-pred', 'session-1', 'run-1', 'job-1', 1, 'interrupted', 'user_message', 1, 1)",
                 (),
             )
             .await?;
+            // Now the turn exists, point the job at it (the persisted
+            // jobs.current_turn_id the resume-time fallback recovers).
             if job_has_current_turn {
                 conn.execute(
                     "UPDATE jobs SET current_turn_id = 'turn-pred' WHERE id = 'job-1'",
@@ -70,6 +101,7 @@ async fn insert_fixture(db: &LocalDb, opts: &Fixture) {
                 )
                 .await?;
             }
+            // The fence crossing, stored with turn_id = NULL (the bug signature).
             conn.execute(
                 "INSERT INTO permission_requests(id, run_id, job_id, tool_use_id, tool_name, tool_input, status, created_at, turn_id, uri_segment)
                  VALUES ('perm-row-1', 'run-1', ?1, 'toolu-perm', 'run', '{\"kind\":\"shell\",\"verb\":\"run\",\"descriptor\":\"x\",\"summary\":\"s\",\"request\":{\"cwd\":\"/wt\",\"tool\":\"run\",\"payload\":{},\"tool_use_id\":\"toolu-perm\"}}', 'pending', 1, NULL, 'perm-1')",
@@ -83,6 +115,7 @@ async fn insert_fixture(db: &LocalDb, opts: &Fixture) {
     .unwrap();
 }
 
+/// Persist the answering run as a strict ancestor, not the requesting job itself.
 async fn seed_answering_parent(db: &LocalDb) {
     let project_id = db
         .query_text("SELECT project_id FROM jobs WHERE id = 'job-1'", ())
@@ -182,6 +215,9 @@ fn parent_answer(
         .unwrap()
 }
 
+/// The production permission suspension establishes the inner owner and retires
+/// the correlated outer run-batch owner without manufacturing a continuation or
+/// model-facing result. The eventual answer remains the sole continuation owner.
 #[tokio::test(start_paused = true)]
 async fn permission_suspension_atomically_takes_ownership_without_a_result() {
     let (temp, db) = common::migrated_db().await;
@@ -345,6 +381,7 @@ async fn permission_handoff_refuses_an_outer_resolver_and_rolls_back_insertion()
     assert_eq!(state, "resolving");
 }
 
+/// State of the turn whose predecessor is `predecessor`, if a successor exists.
 async fn successor_turn_state(db: &LocalDb, predecessor: &str) -> Option<String> {
     let predecessor = predecessor.to_string();
     db.read(|conn| {
@@ -364,6 +401,11 @@ async fn successor_turn_state(db: &LocalDb, predecessor: &str) -> Option<String>
     .flatten()
 }
 
+/// The core regression: a NULL-turn, job-owned fence request whose job has a
+/// persisted `current_turn_id` recovers that turn as the predecessor and mints
+/// its successor turn -- pending, because recording an answer never starts it.
+/// Exactly one caller starts it afterwards: the inline waiter, or the slow-path
+/// driver continuing the job into it (cairn/4936).
 #[tokio::test]
 async fn null_turn_request_recovers_predecessor_and_mints_pending_successor() {
     let (temp, db) = common::migrated_db().await;
@@ -400,6 +442,13 @@ async fn null_turn_request_recovers_predecessor_and_mints_pending_successor() {
     );
 }
 
+/// A Codex approval never yields its turn: `request_codex_permission` stores the
+/// still-running turn and polls the broadcast with no time limit. Answering it
+/// must deliver the broadcast, mint no successor (the provider turn is still
+/// open and the Codex poll owns it), and run no slow-path resume.
+///
+/// On `main` the answer failed before the broadcast: minting a successor of a
+/// `running` predecessor errored, so every job-owned Codex approval hung.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn codex_answer_with_open_provider_turn_broadcasts_and_mints_nothing() {
     use cairn_core::internal::authorization::permission::{
@@ -434,6 +483,8 @@ async fn codex_answer_with_open_provider_turn_broadcasts_and_mints_nothing() {
     let (orch, responses) = common::orchestrator_with_permission_responses(&temp, db.clone());
     let mut responses = responses.subscribe();
 
+    // A native Codex approval names no fence crossing, so it is the operator's
+    // to answer; no ancestor may allow it.
     resolve_permission_request(
         &orch,
         "perm-row-1",
@@ -472,6 +523,18 @@ async fn codex_answer_with_open_provider_turn_broadcasts_and_mints_nothing() {
     );
 }
 
+// ── Late answers (cairn/4936) ──────────────────────────────────────────────────────
+//
+// A permission answered after its inline budget minted its successor already
+// `running`, then asked `continue_job_impl` to resume the job, which refused
+// because the job had an active turn -- the one just minted. The warm process
+// was never driven and the turn sat `running` with no events until an operator
+// typed into the composer. These drive the real answer path against the state
+// the durable suspend leaves behind.
+
+/// A fence crossing of `kind` as `raise_fence` stores it. Allowing a
+/// path-scoped one re-dispatches a `read` with an empty payload, which is
+/// harmless here.
 fn late_crossing_input(tool_use_id: &str, kind: &str) -> String {
     serde_json::json!({
         "kind": kind,
@@ -489,6 +552,10 @@ fn late_crossing_input(tool_use_id: &str, kind: &str) -> String {
     .to_string()
 }
 
+/// The state a fence crossing leaves once its inline budget expired and the run
+/// durably suspended: the predecessor turn `yielded` for the permission, each
+/// request still pending against it, the session open, and the warm process
+/// parked with no turn. `requests` are `(id, tool_use_id, uri_segment)`.
 async fn seed_suspended_at_budget(db: &LocalDb, requests: &[(&str, &str, &str)]) {
     let project_id = common::create_project(db, "late").await;
     for sql in [
@@ -535,6 +602,7 @@ async fn seed_suspended_at_budget(db: &LocalDb, requests: &[(&str, &str, &str)])
     }
 }
 
+/// The orchestrator over a seeded database, with the job's warm process parked.
 fn late_answer_host(
     temp: &tempfile::TempDir,
     db: Arc<LocalDb>,
@@ -568,6 +636,7 @@ async fn answer_late(
             .await
             .unwrap()
             .unwrap();
+        // The answering parent's own session holds the crossing it delegates.
         orch.containment_grants
             .grant_crossing("session-parent", &format!("/host/secret-{tool_use_id}"));
     }
@@ -580,6 +649,7 @@ async fn answer_late(
     .expect("a late answer resolves");
 }
 
+/// `(id, state, run_id, end_reason)` of every `permission_response` turn.
 async fn permission_response_turns(
     db: &LocalDb,
 ) -> Vec<(String, String, Option<String>, Option<String>)> {
@@ -612,6 +682,9 @@ async fn count(db: &LocalDb, sql: &'static str) -> i64 {
     db.query_one(sql, (), |row| row.i64(0)).await.unwrap()
 }
 
+/// One late answer resumes the job: exactly one `permission_response` turn,
+/// running on the warm run and served by its process, the synthetic result
+/// stored, no visible user event, and the process actually prompted.
 async fn assert_late_answer_resumes(
     decision: cairn_core::internal::authorization::permission::PermissionDecision,
     scope: cairn_core::internal::authorization::permission::PermissionScope,
@@ -667,12 +740,18 @@ async fn assert_late_answer_resumes(
     );
 }
 
+/// Acceptance 1: a fence permission denied after the inline budget resumes the
+/// job. On `main` the successor sat `running` with zero events and the process
+/// was never prompted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_fence_deny_once_resumes_the_job_into_its_successor() {
     use cairn_core::internal::authorization::permission::{PermissionDecision, PermissionScope};
     assert_late_answer_resumes(PermissionDecision::Deny, PermissionScope::Once).await;
 }
 
+/// cairn/5529: a parent thread denies its child's command escape with a
+/// workaround. The child resumes once, its refusal names the parent and carries
+/// the workaround, and the row records who denied it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_parents_deny_with_a_message_resumes_the_child_once_with_the_workaround() {
     use cairn_core::internal::authorization::permission::{
@@ -751,6 +830,9 @@ async fn a_parents_deny_with_a_message_resumes_the_child_once_with_the_workaroun
     );
 }
 
+/// Acceptance 3, the specimen's shape: two permissions raised by one turn,
+/// answered back to back. The first drives the successor; the second finds it
+/// served and queues its result rather than minting or stranding a turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_late_answers_for_one_turn_share_one_successor_and_queue_the_second() {
     use cairn_core::internal::authorization::permission::{PermissionDecision, PermissionScope};
@@ -820,6 +902,10 @@ async fn two_late_answers_for_one_turn_share_one_successor_and_queue_the_second(
     );
 }
 
+/// A sibling answer's launch delivered the successor, and then its process
+/// stopped reading as serving it: `end_turn()` ran but finalize has not yet
+/// written the turn `complete`, or the process is `Busy`. A second answer that
+/// lands in that window must queue its result, never cancel a turn that ran.
 async fn assert_second_answer_queues_after_sibling_delivered(
     window: &str,
     leave_serving: fn(&cairn_core::internal::orchestrator::Orchestrator),
@@ -906,6 +992,8 @@ async fn a_second_answer_queues_rather_than_cancel_a_successor_its_sibling_deliv
         orch.process_state.end_turn("run-1");
     })
     .await;
+    // `Busy` is entered only from `Idle`: the process ended the turn and is
+    // being activated again before finalize wrote it `complete`.
     assert_second_answer_queues_after_sibling_delivered("process busy", |orch| {
         orch.process_state.end_turn("run-1");
         orch.process_state.transition_to_active("run-1");
@@ -913,6 +1001,10 @@ async fn a_second_answer_queues_rather_than_cancel_a_successor_its_sibling_deliv
     .await;
 }
 
+/// A launch that starts the successor and then fails to deliver its prompt
+/// (here, a warm process whose stdin is broken) settles the successor itself,
+/// before releasing the job's launch lock: no lock holder ever sees a started
+/// but undelivered `permission_response` turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_that_starts_the_successor_and_fails_to_deliver_settles_it() {
     use cairn_core::internal::authorization::permission::{PermissionDecision, PermissionScope};
@@ -977,6 +1069,9 @@ async fn a_launch_that_starts_the_successor_and_fails_to_deliver_settles_it() {
     );
 }
 
+/// Acceptance 4: when the job refuses to continue, the minted successor is
+/// settled with a named end reason and the refusal is recorded on the
+/// permission row, rather than a `running` turn nothing will ever drive.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_refused_late_resume_settles_the_successor_and_records_why() {
     use cairn_core::internal::authorization::permission::{PermissionDecision, PermissionScope};
@@ -1041,6 +1136,8 @@ async fn a_refused_late_resume_settles_the_successor_and_records_why() {
     );
 }
 
+/// A project-chat request (no owning job) legitimately has no turn: the NULL
+/// stays NULL, no successor is fabricated, and the run is not force-resumed.
 #[tokio::test]
 async fn project_chat_null_turn_request_is_not_force_resumed() {
     let (temp, db) = common::migrated_db().await;
@@ -1074,6 +1171,8 @@ async fn project_chat_null_turn_request_is_not_force_resumed() {
     );
 }
 
+/// A job-owned request whose job has no persisted `current_turn_id` has nothing
+/// to recover: predecessor stays None and no successor is fabricated.
 #[tokio::test]
 async fn job_without_current_turn_recovers_nothing() {
     let (temp, db) = common::migrated_db().await;
@@ -1116,6 +1215,10 @@ fn inline_count(orch: &cairn_core::internal::orchestrator::Orchestrator, run_id:
         .unwrap_or(0)
 }
 
+/// A fence-driven self-suspend must leave the run's still-executing sibling
+/// inline commands alone, so a parallel `run()` batch can collect their outcomes
+/// before returning the suspend marker. On `main` `suspend_run_for_durable_wait`
+/// reaped them.
 #[tokio::test]
 async fn self_suspend_leaves_sibling_inline_commands_alive() {
     let (temp, db) = common::migrated_db().await;
@@ -1164,6 +1267,7 @@ async fn self_suspend_leaves_sibling_inline_commands_alive() {
     );
 }
 
+/// An external stop (user Stop / cascade) still reaps the run's inline commands.
 #[tokio::test]
 async fn external_stop_still_reaps_inline_commands() {
     let (temp, db) = common::migrated_db().await;
@@ -1185,6 +1289,7 @@ async fn external_stop_still_reaps_inline_commands() {
     );
 }
 
+/// Acceptance 2: the same for every decision and scope.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn late_fence_answer_resumes_for_every_decision_and_scope() {
     use cairn_core::internal::authorization::permission::{PermissionDecision, PermissionScope};
@@ -1196,6 +1301,14 @@ async fn late_fence_answer_resumes_for_every_decision_and_scope() {
     }
 }
 
+// ── A JavaScript cell's child calls (cairn/9635) ───────────────────────────────
+//
+// A call made from inside a `run({js})` cell is answered to the cell, never to
+// a resumed turn. Its prompt is its own, waited on inline until the cell's
+// deadline, and withdrawn (never parked) when the cell can wait no longer.
+
+/// The job-owned run the child calls run under, with no turn to rotate, and no
+/// pending request of its own.
 async fn inline_child_fixture() -> (
     tempfile::TempDir,
     Arc<LocalDb>,
@@ -1218,6 +1331,7 @@ async fn inline_child_fixture() -> (
     (temp, db, orch)
 }
 
+/// A child call's prompt wait, served as the cell serves it.
 fn spawn_inline_child(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     callback_id: &'static str,
@@ -1251,6 +1365,7 @@ async fn child_request(db: &LocalDb, callback_id: &str) -> Option<(String, Strin
     .ok()
 }
 
+/// Polls until the child's request row exists and satisfies `settled`.
 async fn await_child_request(
     db: &LocalDb,
     callback_id: &str,
@@ -1270,6 +1385,9 @@ async fn await_child_request(
     );
 }
 
+/// Two children raise prompts at once. Each answer, given in the opposite
+/// order, reaches only its own child's wait; neither parks the run or answers
+/// the outer call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn simultaneous_inline_child_prompts_each_take_their_own_answer() {
     use cairn_core::internal::authorization::permission::{
@@ -1334,11 +1452,14 @@ async fn simultaneous_inline_child_prompts_each_take_their_own_answer() {
     );
 }
 
+/// A child whose cell can wait no longer withdraws its prompt rather than
+/// parking the run, and a child with no room left files none at all.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_inline_child_prompt_is_withdrawn_at_its_deadline_and_never_parks() {
     use cairn_core::internal::authorization::permission::{withdrawn_cause, WithdrawalCause};
     let (_temp, db, orch) = inline_child_fixture().await;
 
+    // One second is the withdrawal reserve; the prompt waits the rest.
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1300);
     let outcome = spawn_inline_child(&orch, "cb-child-late", deadline)
         .await
@@ -1376,6 +1497,9 @@ async fn an_inline_child_prompt_is_withdrawn_at_its_deadline_and_never_parks() {
     );
 }
 
+/// A cell that stops waiting (cancelled, exited, out of fuel) drops its
+/// child's wait; the request is withdrawn rather than left for a late answer
+/// to resume the run with.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dropped_inline_child_wait_withdraws_its_prompt() {
     use cairn_core::internal::authorization::permission::{withdrawn_cause, WithdrawalCause};

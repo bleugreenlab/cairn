@@ -1,3 +1,6 @@
+//! Workflow-progress resource mutation dispatch: the typed append that the
+//! harness `phase()` / `log()` verbs land on `cairn://.../{node}/progress`.
+
 use super::super::{build_failure, payload_non_empty_str};
 use super::append_payload;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -41,6 +44,9 @@ pub(super) async fn dispatch(
                     text.len()
                 )
             } else {
+                // Progress is durable per-project state (like todos): route to
+                // the owning project's database and resolve the workflow node's
+                // job the same way.
                 let db = orch.db.for_project(project).await;
                 let job_id = cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id(
                     &db, project, *number, *exec_seq, node_id, None,

@@ -6,7 +6,7 @@ use cairn_common::buckets::BucketPath;
 use super::authorize::{authorize, Ask};
 use super::events::GrantScope;
 use super::{int, load_bucket, text, BucketActor, BucketError, BucketService};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// The most entries one listing page returns.
 pub const MAX_PAGE: u32 = 1000;
@@ -58,7 +58,7 @@ pub struct HistoryEntry {
 const ENTRY_COLUMNS: &str = "id, path, sha256, size_bytes, content_type, creator_principal_json, \
      run_id, job_id, issue_uri, commit_sha, created_at";
 
-fn entry(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<BucketEntry> {
+fn entry(row: &cairn_db::turso::Row) -> crate::storage::DbResult<BucketEntry> {
     Ok(BucketEntry {
         object_id: row.text(0)?,
         path: row.text(1)?,

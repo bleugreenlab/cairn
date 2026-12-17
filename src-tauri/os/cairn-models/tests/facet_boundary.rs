@@ -1,3 +1,4 @@
+//! The public cairn-models facet reaches neither the runtime nor the private crate.
 #[path = "support/facet_graph.rs"]
 mod facet_graph;
 
@@ -6,6 +7,8 @@ fn the_public_models_facet_keeps_its_boundary() {
     facet_graph::assert_public_facet(env!("CARGO_MANIFEST_DIR"));
 }
 
+/// Synthetic `cargo metadata` for a workspace: `(name, manifest dir)` members
+/// and `(from, to, kind)` edges, where kind is `None` for normal or `"dev"`.
 fn metadata(
     workspace_root: &str,
     members: &[(&str, &str)],
@@ -73,6 +76,11 @@ fn violations(
         .public_violations()
 }
 
+/// The public mirror preserves the repository's paths: its workspace root is
+/// `src-tauri/Cargo.toml` and every crate sits under `src-tauri/os/`, with no
+/// runtime crate beside them. Ordinary facet edges must pass there, and the
+/// root above `os/` is not mistaken for the public source root: a crate placed
+/// beside `os/` is outside it.
 #[test]
 fn the_mirror_layout_is_public_and_confined_to_os() {
     let mut members = members_under("/mirror/src-tauri/os");
@@ -92,6 +100,8 @@ fn the_mirror_layout_is_public_and_confined_to_os() {
     );
 }
 
+/// In the mirror, rule 4 still has members to check: an `os/` crate (here
+/// `cairn-core`, by a dev edge) reaching the private crate is refused.
 #[test]
 fn the_mirror_layout_still_guards_the_private_crate() {
     let mut members = members_under("/mirror/src-tauri/os");
@@ -110,6 +120,11 @@ fn the_mirror_layout_still_guards_the_private_crate() {
     );
 }
 
+/// The CLI stream wires live in `cairn-llm-wire` only because it stays a leaf:
+/// the Claude and Codex readers must never pull in the session runtime that
+/// consumes them, nor the database, not even from a test fixture. A root dev
+/// edge counts, so a fixture that reaches for `cairn-db` is refused like a
+/// normal dependency would be.
 #[test]
 fn a_wire_leaf_reaching_the_session_runtime_is_refused() {
     let mut members = members_under("/repo/src-tauri/os");
@@ -146,6 +161,9 @@ fn a_wire_leaf_reaching_the_session_runtime_is_refused() {
     );
 }
 
+/// A wire leaf may reach the shared TLS crate (the ordinary edges above pass),
+/// but only while that crate is a leaf itself: once it reaches a workspace
+/// crate, the leaf reaching it is refused through it too.
 #[test]
 fn leaf_infrastructure_must_stay_a_leaf() {
     let mut members = members_under("/repo/src-tauri/os");

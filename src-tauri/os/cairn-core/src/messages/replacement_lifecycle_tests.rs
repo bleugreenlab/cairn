@@ -32,8 +32,8 @@ use crate::runs::queries::restart_resume_tests::{
     host_recording, reboot, reboot_recording, resume, seed_node_job, seed_turn,
 };
 use crate::runs::queries::RestartResumeSummary;
-use cairn_core_base::services::testing::CapturingEmitter;
-use cairn_core_base::storage::LocalDb;
+use crate::services::testing::CapturingEmitter;
+use crate::storage::LocalDb;
 
 pub const TYPO: &str = "fix teh bug";
 pub const CORRECTED: &str = "fix the bug";
@@ -408,7 +408,7 @@ pub async fn assert_opening_batch_shares_run_stamp(
     run_id: &str,
     trigger: Option<&str>,
 ) {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     let created = db
         .query_opt_i64("SELECT created_at FROM runs WHERE id = ?1", params![run_id])
         .await
@@ -628,7 +628,7 @@ async fn finish_running_launch(orch: &Orchestrator, db: &LocalDb, run: &str) {
         .await
         .unwrap();
     assert!(
-        !cairn_core_base::storage::pending_launch_run_ids(db)
+        !crate::storage::pending_launch_run_ids(db)
             .await
             .unwrap()
             .contains(run),
@@ -1739,7 +1739,7 @@ pub async fn opening_delivered(
         comment_ranges: None,
     };
     let principal = actor();
-    let message = cairn_core_base::messages::insert_operator_thread_message(
+    let message = crate::messages::db::insert_operator_thread_message(
         db,
         &thread,
         job,

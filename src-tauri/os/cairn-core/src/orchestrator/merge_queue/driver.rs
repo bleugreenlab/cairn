@@ -44,7 +44,7 @@ use crate::execution::checks::requests::{
 };
 use crate::orchestrator::landing::transaction::{self as landing, BatchPublication};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing;
@@ -457,24 +457,6 @@ async fn read_settings(git_dir: PathBuf, tip: String) -> Result<MergeQueueSettin
     .map_err(|error| format!("read the queue's settings: {error}"))?
 }
 
-/// The project's queue settings and checks contract at its default tip: what
-/// the harness's check-in reads to decide whether the queue is open and which
-/// gate lanes the queue runs itself.
-pub(crate) async fn config_at_tip(
-    orch: &Orchestrator,
-    project_id: &str,
-) -> Result<ScopeConfig, String> {
-    let context = ProjectContext::read(orch, project_id).await?;
-    let tip = default_tip(orch, project_id).await?;
-    let git_dir = context.git_dir.clone();
-    tokio::task::spawn_blocking(move || {
-        let tree = GitTree::read(&git_dir, &tip)?;
-        Ok(ScopeConfig::in_tree(&tree).unwrap_or_default())
-    })
-    .await
-    .map_err(|error| format!("read the queue's settings: {error}"))?
-}
-
 struct ProjectContext {
     db: Arc<LocalDb>,
     repo_path: String,
@@ -484,7 +466,7 @@ struct ProjectContext {
 
 impl ProjectContext {
     async fn read(orch: &Orchestrator, project_id: &str) -> Result<Self, String> {
-        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+        let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
             .await
             .map_err(|error| format!("the project's database is unavailable: {error}"))?;
         let (repo_path, default_branch) = db
@@ -2837,7 +2819,7 @@ impl<'a> Driver<'a> {
             Some(rest) => rest.split_once('/').map_or(rest, |(_, slug)| slug),
             None => thread,
         };
-        let thread_id = cairn_core_base::threads::address::thread_id_in_project(
+        let thread_id = crate::threads::thread_id_in_project(
             &self.db,
             self.project_id,
             &cairn_uri::ThreadHome::top(slug),

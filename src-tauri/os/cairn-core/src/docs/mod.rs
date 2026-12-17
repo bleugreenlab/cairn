@@ -6,7 +6,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::models::{DocContent, DocFile, DocReference};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Validate that a path is within the repo and doesn't contain path traversal
 fn validate_doc_path(repo_path: &Path, doc_path: &str) -> Result<std::path::PathBuf, String> {

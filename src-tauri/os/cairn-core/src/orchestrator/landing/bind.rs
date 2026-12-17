@@ -61,13 +61,13 @@ pub enum FileEdit {
 
 impl FileEdit {
     /// The edit as the store applies it to a landing tree.
-    pub(crate) fn landing_tree_edit(&self) -> cairn_core_base::jj::LandingTreeEdit {
+    pub(crate) fn landing_tree_edit(&self) -> crate::jj::LandingTreeEdit {
         match self {
-            FileEdit::Rename { from, to } => cairn_core_base::jj::LandingTreeEdit::Rename {
+            FileEdit::Rename { from, to } => crate::jj::LandingTreeEdit::Rename {
                 from: from.clone(),
                 to: to.clone(),
             },
-            FileEdit::Rewrite { path, content } => cairn_core_base::jj::LandingTreeEdit::Rewrite {
+            FileEdit::Rewrite { path, content } => crate::jj::LandingTreeEdit::Rewrite {
                 path: path.clone(),
                 content: content.clone(),
             },
@@ -478,27 +478,25 @@ pub(crate) fn numbered_invariant(
 
 /// The names directly inside `directory` at `rev`.
 fn names_in(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     rev: &str,
     directory: &str,
 ) -> Result<BTreeSet<String>, String> {
     let prefix = format!("{directory}/");
-    Ok(
-        cairn_core_base::jj::paths_under_at(jj, store, rev, directory)?
-            .into_iter()
-            .filter_map(|path| {
-                path.strip_prefix(&prefix)
-                    .filter(|name| !name.contains('/'))
-                    .map(ToOwned::to_owned)
-            })
-            .collect(),
-    )
+    Ok(crate::jj::paths_under_at(jj, store, rev, directory)?
+        .into_iter()
+        .filter_map(|path| {
+            path.strip_prefix(&prefix)
+                .filter(|name| !name.contains('/'))
+                .map(ToOwned::to_owned)
+        })
+        .collect())
 }
 
 /// Every path whose content differs between two revisions, by its name at `to`.
 fn changed_paths(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     from: &str,
     to: &str,
@@ -553,7 +551,7 @@ pub(crate) fn rules_touched<'a>(
 /// left `target`. A branch that did not lands exactly as it would without a
 /// binder: it is not replayed or rewritten.
 pub(crate) fn touches_identifiers(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     source: &str,
     target: &str,
@@ -562,7 +560,7 @@ pub(crate) fn touches_identifiers(
     if rules.is_empty() {
         return Ok(false);
     }
-    let changed = cairn_core_base::jj::logical_changed_files(jj, store, target, source)?;
+    let changed = crate::jj::logical_changed_files(jj, store, target, source)?;
     Ok(!rules_touched(
         changed.iter().flat_map(|change| {
             std::iter::once(change.path.as_str()).chain(change.previous_path.as_deref())
@@ -583,7 +581,7 @@ pub(crate) trait BindTrees {
 
 /// [`BindTrees`] over a jj store.
 pub(crate) struct JjBindTrees<'a> {
-    pub jj: &'a cairn_core_base::jj::JjEnv,
+    pub jj: &'a crate::jj::JjEnv,
     pub store: &'a Path,
 }
 
@@ -593,7 +591,7 @@ impl BindTrees for JjBindTrees<'_> {
     }
 
     fn text_at(&self, rev: &str, path: &str) -> Result<Option<String>, String> {
-        cairn_core_base::jj::text_at_revision(self.jj, self.store, rev, path)
+        crate::jj::text_at_revision(self.jj, self.store, rev, path)
     }
 
     fn changed_texts(&self, target: &str, tip: &str) -> Result<PathTexts, String> {
@@ -765,7 +763,7 @@ pub(crate) fn plan_between(
 /// Plan identifier binding at the exact prepared coordinate without installing
 /// a commit or changing any bookmark. The caller holds the store lock.
 pub(crate) fn plan_onto(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     branch: &str,
     expected_head: &str,
@@ -791,17 +789,17 @@ pub(crate) fn plan_onto(
 
 /// Every text file `head` changed against `target`, with its content at `head`.
 fn changed_texts(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     target: &str,
     head: &str,
 ) -> Result<Vec<(String, String)>, String> {
     let paths = changed_paths(jj, store, target, head)?;
-    let present = cairn_core_base::jj::paths_present_at(jj, store, head, &paths)?;
+    let present = crate::jj::paths_present_at(jj, store, head, &paths)?;
     let mut texts = Vec::new();
     for path in paths {
-        if let cairn_core_base::jj::FileContent::Text(text) =
-            cairn_core_base::jj::file_at_revision(jj, store, head, &path, &present)?
+        if let crate::jj::FileContent::Text(text) =
+            crate::jj::file_at_revision(jj, store, head, &path, &present)?
         {
             if text.len() <= REWRITE_SIZE_LIMIT {
                 texts.push((path, text));
@@ -928,7 +926,7 @@ pub(crate) fn plan_repair_of(
 /// content, found by the backing repository's `git grep` (a word there is
 /// `[A-Za-z0-9_]`, the same boundary [`replace_tokens`] keeps).
 fn texts_naming(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     rev: &str,
     tokens: &[String],
@@ -936,7 +934,7 @@ fn texts_naming(
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
-    let git_dir = cairn_core_base::jj::store_git_dir(store)
+    let git_dir = crate::jj::store_git_dir(store)
         .ok_or_else(|| format!("resolve the backing repository of {}", store.display()))?;
     let mut command = crate::env::git();
     command
@@ -960,7 +958,7 @@ fn texts_naming(
     let mut texts = Vec::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let path = line.strip_prefix(&prefix).unwrap_or(line);
-        if let Some(text) = cairn_core_base::jj::text_at_revision(jj, store, rev, path)? {
+        if let Some(text) = crate::jj::text_at_revision(jj, store, rev, path)? {
             if text.len() <= REWRITE_SIZE_LIMIT {
                 texts.push((path.to_string(), text));
             }
@@ -972,14 +970,14 @@ fn texts_naming(
 /// [`TipReader`] over the store at `rev`, for [`provisional_of`] and
 /// [`plan_repair_of`].
 pub(crate) fn with_tip_reader<T>(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     rev: &str,
     read: impl FnOnce(&TipReader<'_>) -> Result<T, String>,
 ) -> Result<T, String> {
     read(&TipReader {
         names: &|directory| names_in(jj, store, rev, directory),
-        text: &|path| cairn_core_base::jj::text_at_revision(jj, store, rev, path),
+        text: &|path| crate::jj::text_at_revision(jj, store, rev, path),
         naming: &|tokens| texts_naming(jj, store, rev, tokens),
     })
 }
@@ -987,7 +985,7 @@ pub(crate) fn with_tip_reader<T>(
 /// [`plan_repair_of`] over the store at `tip`. The caller holds the store lock
 /// when it seals the plan, so nothing lands between the plan and the seal.
 pub(crate) fn plan_repair(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     tip: &str,
     rules: &[(String, IdentifierRule)],
@@ -1000,7 +998,7 @@ pub(crate) fn plan_repair(
 /// declared identifier holds its invariant. Read-only over immutable commits,
 /// so the lock is held only for the recheck that the tips have not moved.
 pub fn validate_landing(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     head: &str,
     target: &str,
@@ -1009,10 +1007,9 @@ pub fn validate_landing(
     rules: &[(String, IdentifierRule)],
 ) -> Result<(), String> {
     let changed = changed_paths(jj, store, target, head)?;
-    let failures =
-        cairn_core_base::jj::introduced_parse_failures(jj, store, head, &[target], &changed);
+    let failures = crate::jj::introduced_parse_failures(jj, store, head, &[target], &changed);
     if !failures.is_empty() {
-        return Err(cairn_core_base::jj::unparseable_landing_refusal(
+        return Err(crate::jj::unparseable_landing_refusal(
             target_branch,
             source_branch,
             &failures,
@@ -1028,8 +1025,8 @@ pub fn validate_landing(
                 &names_in(jj, store, target, directory)?,
             ),
             IdentifierRule::VersionHeading { file, anchor } => match (
-                cairn_core_base::jj::text_at_revision(jj, store, head, file)?,
-                cairn_core_base::jj::text_at_revision(jj, store, target, file)?,
+                crate::jj::text_at_revision(jj, store, head, file)?,
+                crate::jj::text_at_revision(jj, store, target, file)?,
             ) {
                 (Some(landed), Some(destination)) => {
                     ledger::landed_invariant(&landed, &destination, anchor)
@@ -1513,8 +1510,8 @@ mod tests {
     /// read both ways plans the same edits and allocations.
     #[test]
     fn the_git_reader_plans_what_the_jj_reader_plans() {
-        use cairn_core_base::jj::testing::{git, git_stdout, init_project};
-        let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+        use crate::jj::testing::{git, git_stdout, init_project};
+        let Some(bin) = crate::jj::testing::jj_bin() else {
             return;
         };
         let root = tempfile::tempdir().unwrap();
@@ -1548,9 +1545,9 @@ mod tests {
 
         let config_dir = root.path().join("config");
         std::fs::create_dir_all(&config_dir).unwrap();
-        let jj = cairn_core_base::jj::environment(&bin, &config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&config_dir, &repo);
-        cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        let jj = crate::jj::environment(&bin, &config_dir);
+        let store = crate::jj::project_store_dir(&config_dir, &repo);
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
 
         let rules = vec![
             (

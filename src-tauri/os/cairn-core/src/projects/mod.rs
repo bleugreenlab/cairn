@@ -2,9 +2,11 @@ pub mod acquire;
 pub mod codemap;
 pub mod crud;
 pub mod default_branch;
+pub mod export;
 pub mod human_base_merge_policy;
 pub mod inspection;
 pub mod library_trust;
+pub mod migrate;
 pub mod remote;
 pub mod subprocess;
 
@@ -49,10 +51,10 @@ pub async fn declared_checks_at_branch(
 ) -> Result<DeclaredProjectChecks, String> {
     use crate::execution::checks::CommitChecksContractError;
 
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo);
     let commit = cairn_vcs::resolve_coordinate(&store, branch)
         .await
         .map_err(|error| format!("Unavailable: `{branch}` did not resolve: {error}"))?;
@@ -99,14 +101,10 @@ pub async fn declared_checks(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<DeclaredProjectChecks, String> {
-    let project = cairn_core_base::projects::crud::resolve_project_repository(
-        &orch.db,
-        project_id,
-        &orch.config_dir,
-    )
-    .await
-    .map_err(|error| error.to_string())?;
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let project = crud::resolve_project_repository(&orch.db, project_id, &orch.config_dir)
+        .await
+        .map_err(|error| error.to_string())?;
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
     let context = crate::config::project_source_context::ProjectSourceContext::load_in(

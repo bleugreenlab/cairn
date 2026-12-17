@@ -1,13 +1,22 @@
+//! Reading a durable attachment, through the real resource read path.
+//!
+//! The unit tests in `attachments.rs` prove the record and the addressing. What
+//! these prove is the half an agent actually experiences: that one address
+//! routes on the media type MEASURED from the object's own bytes, and that each
+//! route lands where a reader would expect — an image as a native block, a PDF
+//! as extracted text, text as text, anything else as a described object with the
+//! action that would give it a path.
+
 use crate::callback_fixtures::read_resource;
 use crate::common;
-use cairn_core_base::attachments::{
+use cairn_core::attachments::{
     store_attachment_bytes, AttachmentAnchor, AttachmentProvenance, AttachmentScope,
 };
 
 const PNG: &[u8] = b"\x89PNG\r\n\x1a\nfixture-bytes";
 
 async fn attach(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     project_id: &str,
     bytes: &[u8],
     file_name: &str,
@@ -30,20 +39,22 @@ async fn attach(
     .uri
 }
 
+/// A removed image reads as its tombstone through the agent's read path, and
+/// the collection keeps it listed as removed rather than dropping its ordinal.
 #[tokio::test]
 async fn a_removed_image_reads_as_its_tombstone() {
     let (_temp, db, orch) = common::resource_orchestrator_fixture().await;
     let project_id = common::create_project(&db, "att").await;
     let uri = attach(&db, &project_id, PNG, "screen.png").await;
 
-    cairn_core_base::attachments::remove_attachment(
+    cairn_core::attachments::remove_attachment(
         &db,
         &db,
         &project_id,
         "att",
         &cairn_uri::AttachmentScopeRef::Issue(7),
         1,
-        &cairn_core_base::attachments::RemovalRequest {
+        &cairn_core::attachments::RemovalRequest {
             removed_by: "the desktop operator".into(),
             reason: "captured private data by mistake".into(),
             decision_id: None,

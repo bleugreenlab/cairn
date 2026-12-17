@@ -22,6 +22,7 @@ use crate::interface::{Catalog, CatalogProvider};
 use crate::wire::embeddings::gateway::GatewayEmbedResponse;
 use crate::wire::embeddings::openai::EmbeddingsResponse;
 
+/// A `Complete` that answers from a script and records every request.
 #[derive(Default)]
 struct Scripted {
     replies: Mutex<VecDeque<Result<CompletionReply, CompletionError>>>,
@@ -73,6 +74,8 @@ fn gateway() -> EmbedRoute {
     super::gateway::route_for("https://api.example/", "device-jwt")
 }
 
+/// An OpenAI-wire reply with one `width`-wide vector per index, each filled
+/// with its index so order can be read back.
 fn openai_reply(indices: &[u32], width: usize, usage: Value) -> CompletionReply {
     let data: Vec<Value> = indices
         .iter()
@@ -102,6 +105,8 @@ fn gateway_reply(count: usize, model: &str) -> CompletionReply {
     })
 }
 
+/// A request for `texts`; `dims` asks for exactly that width, unset for the
+/// native one.
 fn request(texts: &[&str], purpose: Purpose, dims: Option<u32>) -> EmbedRequest {
     EmbedRequest {
         texts: texts.iter().map(|text| text.to_string()).collect(),
@@ -148,6 +153,8 @@ fn sent_texts(body: &Value, field: &str) -> Vec<String> {
         .collect()
 }
 
+// Purpose
+
 #[test]
 fn the_gateway_carries_purpose_in_its_field_and_leaves_texts_alone() {
     let complete = Scripted::answering(vec![Ok(gateway_reply(2, "cohere-embed-v4"))]);
@@ -168,6 +175,7 @@ fn the_gateway_carries_purpose_in_its_field_and_leaves_texts_alone() {
         (result.provider.as_str(), result.model.as_str(), result.dims),
         ("cairn", "cohere-embed-v4", 1536)
     );
+    // The gateway's estimate is reported as input tokens; it reports no cost.
     assert_eq!(
         result.usage.quantity(Charge::Input, BillingUnit::Tokens),
         Some(3)
@@ -198,6 +206,7 @@ fn nomic_prefixes_documents_and_queries_differently() {
         .unwrap();
         let body = &complete.requests()[0].1;
         assert_eq!(sent_texts(body, "input"), [expected]);
+        // A prefix model is not sent a purpose field.
         assert!(body.get("input_type").is_none());
     }
 }
@@ -229,6 +238,9 @@ fn qwen3_instructs_only_its_queries() {
     );
 }
 
+/// The prefixes cairn/8235 and 8504's benchmark applied by hand to measure
+/// the 8B and the 1B (`bench/embeddings/models.json`), so production embeds
+/// them as measured.
 #[test]
 fn nemotron_prefixes_queries_and_passages_as_it_was_benchmarked() {
     for (model, native) in [
@@ -296,6 +308,8 @@ fn a_native_purpose_on_the_openai_wire_rides_its_input_type_field() {
     .unwrap();
     assert_eq!(complete.requests()[0].1["input_type"], "search_document");
 }
+
+// Width
 
 #[test]
 fn asking_for_the_native_width_sends_no_dimensions() {
@@ -373,6 +387,7 @@ fn a_width_outside_the_offer_is_refused_naming_what_it_offers_before_any_post() 
 
 #[test]
 fn a_server_ignoring_dimensions_is_a_width_mismatch_never_truncated() {
+    // The local hub answers 200 with 2560 floats whatever `dimensions` says.
     let complete = Scripted::answering(vec![Ok(in_order(1, 2560))]);
     let error = run(
         &complete,
@@ -432,6 +447,8 @@ fn an_unknown_native_width_is_measured_and_held_across_sub_batches() {
 
 #[test]
 fn an_empty_vector_is_refused_even_when_the_width_is_unknown() {
+    // An unknown-width offer measures its width on the first reply, so an
+    // empty vector would otherwise set the width to zero.
     let capabilities = EmbeddingCapabilities {
         limits: BatchLimits {
             max_texts: Some(1),
@@ -473,10 +490,14 @@ fn an_empty_vector_is_refused_even_when_the_width_is_unknown() {
     );
 }
 
+// Batches
+
 fn texts(count: usize) -> Vec<String> {
     (0..count).map(|index| format!("t{index}")).collect()
 }
 
+/// A `Scripted` that cancels its caller as it answers the first request, as
+/// a caller that timed out mid-call does.
 struct CancelledAfterFirst {
     inner: Scripted,
     cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -526,6 +547,7 @@ fn a_cancelled_call_sends_no_further_sub_batch() {
         "the second sub-batch is never sent"
     );
 
+    // A cancelled call is not retried either.
     let flaky = CancelledAfterFirst {
         inner: Scripted::answering(vec![Err(http(503, None))]),
         cancel: Default::default(),
@@ -590,6 +612,7 @@ fn an_oversized_request_is_split_in_order_and_joined_in_input_order() {
         [32, 32, 6]
     );
     assert_eq!(result.vectors.len(), 70);
+    // Each sub-batch's vectors are filled with their in-batch index.
     assert_eq!(result.vectors[33][0], 1.0);
     assert_eq!(result.vectors[69][0], 5.0);
     assert_eq!(
@@ -668,6 +691,8 @@ fn token_limited(max_input_tokens: Option<u32>) -> EmbeddingCapabilities {
     }
 }
 
+/// llama.cpp's refusal of a text over its physical batch, as the wire
+/// classifies it.
 fn too_large(batch: u32) -> CompletionError {
     CompletionError::ContextExceeded(format!(
         "Hub embeddings returned HTTP 500: input (900 tokens) is too large to process. increase the physical batch size (current batch size: {batch})"
@@ -688,6 +713,8 @@ fn a_text_over_the_declared_token_limit_is_cut_before_dispatch_and_reported() {
     .unwrap();
     let sent = sent_texts(&complete.requests()[0].1, "input");
     assert_eq!(sent[0], "short");
+    // 100 tokens less the 16 held back for special tokens, at the estimate
+    // of three bytes each; the head is kept.
     assert_eq!(sent[1], "x".repeat(252));
     assert_eq!(result.truncated, [1]);
     assert_eq!(result.vectors.len(), 2);
@@ -695,6 +722,8 @@ fn a_text_over_the_declared_token_limit_is_cut_before_dispatch_and_reported() {
 
 #[test]
 fn a_too_long_refusal_refits_the_batch_to_the_stated_limit_and_sends_it_once_more() {
+    // No limit declared: the refusal's own is used, and every text over the
+    // length that must fit it is cut.
     let complete = Scripted::answering(vec![Err(too_large(64)), Ok(in_order(2, 2))]);
     let long = "y".repeat(500);
     let result = run(
@@ -714,6 +743,8 @@ fn a_too_long_refusal_refits_the_batch_to_the_stated_limit_and_sends_it_once_mor
     );
     assert_eq!(result.truncated, [0]);
 
+    // Refused again even so: a refusal of the input, never an outage, so
+    // nothing is retried and the gate in front of the facet stays open.
     let complete = Scripted::answering(vec![Err(too_large(64)), Err(too_large(64))]);
     let error = run(
         &complete,
@@ -730,6 +761,7 @@ fn a_too_long_refusal_refits_the_batch_to_the_stated_limit_and_sends_it_once_mor
     assert!(!error.is_transient());
     assert_eq!(complete.requests().len(), 2);
 
+    // A refusal naming no limit, with none declared, has nothing to cut to.
     let complete = Scripted::answering(vec![Err(CompletionError::ContextExceeded(
         "Hub embeddings returned HTTP 500: the input length exceeds the context length".into(),
     ))]);
@@ -856,6 +888,9 @@ fn no_texts_or_an_empty_text_is_refused_before_any_post() {
     }
 }
 
+// Retry
+
+/// A non-2xx as the wire reports it.
 fn http(status: u16, retry_after: Option<u64>) -> CompletionError {
     CompletionError::Http {
         status,
@@ -864,6 +899,8 @@ fn http(status: u16, retry_after: Option<u64>) -> CompletionError {
     }
 }
 
+/// Embed one text on the gateway with a sleep that only records, answering
+/// what happened and every wait.
 fn on_gateway_recording_sleeps(
     complete: &Scripted,
     request: &EmbedRequest,
@@ -935,6 +972,8 @@ fn a_short_retry_after_is_waited_out_when_longer_than_the_backoff() {
 
 #[test]
 fn a_long_retry_after_returns_at_once_carrying_the_wait() {
+    // The gateway's throttle (cairn/5344) asks for 60 s: the caller's pause
+    // honours it, not a blocking thread inside the call.
     for asked in [60, 120] {
         let complete = Scripted::answering(vec![Err(http(429, Some(asked)))]);
         let (result, slept) =
@@ -958,6 +997,8 @@ fn a_refusal_is_never_retried() {
         assert!(slept.is_empty(), "{status}");
         assert_eq!(complete.requests().len(), 1, "{status}");
     }
+    // Errors of the request or the reply, rather than the provider, are
+    // never transient either.
     assert!(!EmbedError::InvalidRequest("x".into()).is_transient());
     assert!(!EmbedError::WidthMismatch {
         admitted: None,
@@ -965,6 +1006,8 @@ fn a_refusal_is_never_retried() {
     }
     .is_transient());
 }
+
+// Preferred widths
 
 #[test]
 fn a_preferred_width_the_gateway_cannot_return_falls_back_to_native() {
@@ -984,6 +1027,7 @@ fn a_preferred_width_the_gateway_cannot_return_falls_back_to_native() {
     assert!(complete.requests()[0].1.get("dims").is_none());
     assert_eq!(result.dims, 1536);
 
+    // The same on an OpenAI-wire native-only model: nothing is sent.
     let complete = Scripted::answering(vec![Ok(in_order(1, 2560))]);
     let result = run(
         &complete,
@@ -1037,6 +1081,7 @@ fn a_preferred_width_never_keeps_an_offer_from_being_selected() {
 
 #[test]
 fn the_gateway_bounds_every_request_at_48000_characters() {
+    // 100,000 characters in ten texts.
     let texts: Vec<String> = (0..10)
         .map(|index| format!("{index}").repeat(10_000))
         .collect();
@@ -1070,6 +1115,8 @@ fn the_gateway_bounds_every_request_at_48000_characters() {
         .collect();
     assert_eq!(sizes, [40_000, 40_000, 20_000]);
 }
+
+// Order and identity
 
 #[test]
 fn a_shuffled_reply_is_restored_to_input_order() {
@@ -1116,6 +1163,7 @@ fn a_missing_or_duplicate_index_is_an_invalid_reply() {
 
 #[test]
 fn the_result_is_keyed_by_the_offer_not_the_served_name() {
+    // bgllm answers `qwen3-embedding-4b` for `qwen/qwen3-embedding-4b`.
     let complete = Scripted::answering(vec![Ok(in_order(1, 4))]);
     let result = run(
         &complete,
@@ -1164,6 +1212,8 @@ fn routes_place_their_urls_and_keys() {
     assert_eq!(endpoint.backend_key, "cairn");
     assert_eq!(gateway().wire(), Wire::CairnEmbed);
 }
+
+// Selection
 
 fn embedding_model(id: &str, capabilities: EmbeddingCapabilities) -> DiscoveredModel {
     let mut model = claude_models().remove(0);
@@ -1231,6 +1281,8 @@ fn an_unset_model_takes_the_first_offer_that_admits_the_width() {
         .unwrap();
     assert_eq!(offer.model, "nomic-embed-text:latest");
     assert_eq!(capabilities.native_dims, Some(768));
+    // The declared embedding model no longer inherits its provider's chat
+    // claim.
     assert!(catalog
         .offers_serving(VerbKind::Complete)
         .iter()
@@ -1261,6 +1313,8 @@ fn an_empty_catalog_refuses_naming_the_fixes() {
         .unwrap_err();
 }
 
+// The family table
+
 #[test]
 fn the_family_table_matches_every_id_form_and_knows_nothing_else() {
     let width = |id: &str| families::family(id).and_then(|family| family.native_dims);
@@ -1279,9 +1333,11 @@ fn the_family_table_matches_every_id_form_and_knows_nothing_else() {
         width("mradermacher/Nemotron-3-Embed-1B-BF16-GGUF"),
         Some(2048)
     );
+    // Prefix families whose width varies by size.
     assert!(families::family("intfloat/e5-large-v2").is_some());
     assert!(families::family("intfloat/multilingual-e5-large").is_some());
     assert!(families::family("baai/bge-base-en-v1.5").is_some());
+    // Unknown, or deliberately not claimed.
     for unknown in [
         "baai/bge-m3",
         "nomic-embed-text-v2-moe",
@@ -1299,8 +1355,11 @@ fn capabilities_take_matryoshka_only_where_the_provider_honours_it_at_the_family
     let limits = BatchLimits::default;
     let ollama = families::capabilities("nomic-embed-text:latest", Some(768), true, limits());
     assert_eq!(ollama.widths, EmbeddingWidths::UpTo { min: 64 });
+    // A provider width that is not the family's: native only.
     let odd = families::capabilities("nomic-embed-text:latest", Some(512), true, limits());
     assert_eq!(odd.widths, EmbeddingWidths::NativeOnly);
+    // A provider that does not honour `dimensions`: native only, at the
+    // family's width.
     let openrouter = families::capabilities("qwen/qwen3-embedding-4b", None, false, limits());
     assert_eq!(openrouter.native_dims, Some(2560));
     assert_eq!(openrouter.widths, EmbeddingWidths::NativeOnly);

@@ -30,6 +30,7 @@ fn a_bare_capacity_key_and_the_inverse_keys_parse_from_a_raw_query() {
     assert_eq!(spend.input, 0.0);
     let one = query("capacity&account=acc_1234").unwrap();
     assert_eq!(one.account.as_deref(), Some("acc_1234"));
+    // Not a capacity read at all.
     assert!(capacity_query(&parse_query_params("history=acct").unwrap()).is_none());
 }
 
@@ -91,6 +92,8 @@ fn plan(account: &str, plan: &str) -> AccountPlan {
     }
 }
 
+/// Account `a` on Max 20x has 60% of its week left; `b` is on Max 5x, which
+/// has no instances, and its week reset an hour ago; `c` is blocked.
 fn fixture() -> (DrainFit, Vec<CurrentWindow>, Vec<LiveAccount>) {
     let opus_mix = Mix {
         tokens: Components {
@@ -244,6 +247,7 @@ fn the_json_form_carries_the_same_numbers_for_programs() {
 #[test]
 fn the_inverse_prices_a_spend_against_every_window_it_counts_against() {
     let (fit, current, accounts) = fixture();
+    // 100M cache reads of Opus: $20 at list, 1% of a 20x week.
     let raw = "capacity&model=claude-opus-5-5&cacheRead=100000000";
     let body = render(
         &query(&format!("{raw}&format=json")).unwrap(),
@@ -284,6 +288,8 @@ fn the_inverse_prices_each_generation_of_a_family_at_its_own_list_price() {
         legacy_usd,
         list_price("claude-opus-4-1").unwrap().rates.cost(&spend)
     );
+    // One family's drain rate, but each generation's own dollars.
     assert!(legacy_usd > current_usd, "{legacy_usd} vs {current_usd}");
+    // The bare alias is the generation it runs.
     assert_eq!(list_usd("opus"), current_usd);
 }

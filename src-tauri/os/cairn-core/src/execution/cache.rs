@@ -6,8 +6,8 @@
 use crate::authorization::normalize::normalize_command;
 use crate::execution::check_parsers::CheckPhases;
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_config::project_source::ConfigRevision;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::{params, Value};
 use std::sync::Arc;
 
@@ -105,7 +105,7 @@ pub(crate) struct CheckResultIdentity {
 /// [`CHECK_RESULT_CACHE_KEY_INDEX`]. It reads on a connection the caller
 /// already holds, so a projection's lookups share one transaction.
 pub(crate) async fn list_check_results_for_inputs_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     checks: &std::collections::HashMap<String, crate::config::project_settings::CheckCommand>,
     head: HeadVerdictKeys<'_>,
@@ -183,7 +183,7 @@ impl OwnLaneScope<'_> {
 
 /// The lane rows `head` holds at its own tree under one `(check, input hash)`.
 async fn own_lane_rows(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     sql: &str,
     project_id: &str,
     check_name: &str,
@@ -267,7 +267,7 @@ async fn own_lane_rows(
 /// evaluated on these inputs, measured against this change, on this platform
 /// and toolchain; only the build differs.
 async fn earlier_build_lane(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     sql: &str,
     project_id: &str,
     check_name: &str,
@@ -367,7 +367,7 @@ pub(crate) fn earlier_semantics_at_tree(
                 }
                 builds.sort_by(|left, right| right.1.cmp(&left.1).then(left.0.cmp(&right.0)));
                 builds.truncate(EARLIER_SEMANTICS_LIMIT);
-                Ok::<_, cairn_core_base::storage::DbError>(
+                Ok::<_, crate::storage::DbError>(
                     builds.into_iter().map(|(build, _)| build).collect(),
                 )
             })
@@ -413,7 +413,7 @@ fn passing_row_sql() -> String {
 /// at `input_hash`, while the cache still holds it: a later run at the same
 /// key replaces it.
 pub(crate) async fn check_result_for_observation_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
@@ -552,7 +552,7 @@ pub(crate) fn latest_lint_tree_findings(
 /// a projection judging its lint lanes reads their bases in its own
 /// transaction.
 pub(crate) async fn latest_lint_tree_findings_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     parser: &str,
@@ -855,19 +855,19 @@ fn revision_source(revision: &ConfigRevision) -> &'static str {
 
 fn read_revision(row: &cairn_db::turso::Row, column: usize) -> DbResult<Option<ConfigRevision>> {
     let value: serde_json::Value = serde_json::from_str(&row.text(column)?)
-        .map_err(|e| cairn_core_base::storage::DbError::internal(e.to_string()))?;
+        .map_err(|e| crate::storage::DbError::internal(e.to_string()))?;
     ConfigRevision::from_storage(
         value["source"].as_str(),
         value["commit"].as_str(),
         value["project"].as_str(),
         value["store"].as_str(),
     )
-    .map_err(cairn_core_base::storage::DbError::internal)
+    .map_err(crate::storage::DbError::internal)
 }
 
 fn row_to_check_result(
     row: &cairn_db::turso::Row,
-) -> Result<CheckResultCacheEntry, cairn_core_base::storage::DbError> {
+) -> Result<CheckResultCacheEntry, crate::storage::DbError> {
     Ok(CheckResultCacheEntry {
         project_id: row.text(0)?,
         tree_hash: row.text(1)?,
@@ -1167,7 +1167,7 @@ fn reusable_check_result_sql(
 
 /// [`get_reusable_check_result`] on a connection the caller already holds.
 pub(crate) async fn get_reusable_check_result_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     lookup: ReusableCheckLookup<'_>,
 ) -> DbResult<Option<ReusableCheckResult>> {
     if !lookup.is_answerable()
@@ -1573,12 +1573,12 @@ impl CheckResultCacheWrite {
 /// One read for every live counter, so a decision that spans several repair
 /// domains is taken from a single snapshot rather than assembled from several.
 async fn read_infra_scope_rows(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
     scopes: &[&str],
-) -> Result<Vec<(String, CheckResultCacheEntry)>, cairn_core_base::storage::DbError> {
+) -> Result<Vec<(String, CheckResultCacheEntry)>, crate::storage::DbError> {
     if scopes.is_empty() {
         return Ok(Vec::new());
     }
@@ -1657,13 +1657,13 @@ impl SuppressedCheck {
 /// The suppression bounding a triple: a spent counter in some repair domain,
 /// else, for a review lane, a tripped lane breaker.
 async fn bounding_suppression(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     check_name: &str,
     input_hash: &str,
     scopes: &InfraScopes,
     rows: &[(String, CheckResultCacheEntry)],
-) -> Result<Option<SuppressedCheck>, cairn_core_base::storage::DbError> {
+) -> Result<Option<SuppressedCheck>, crate::storage::DbError> {
     if let Some(suppressed) = bounding_domain(scopes, rows) {
         return Ok(Some(suppressed));
     }
@@ -2201,7 +2201,7 @@ pub(crate) fn list_check_results(
                 while let Some(row) = rows.next().await? {
                     out.push(row_to_check_result(&row)?);
                 }
-                Ok::<_, cairn_core_base::storage::DbError>(out)
+                Ok::<_, crate::storage::DbError>(out)
             })
         })
         .await
@@ -2274,7 +2274,7 @@ pub fn list_latest_check_results_for_project(
                 while let Some(row) = rows.next().await? {
                     out.push(row_to_check_result(&row)?);
                 }
-                Ok::<_, cairn_core_base::storage::DbError>(out)
+                Ok::<_, crate::storage::DbError>(out)
             })
         })
         .await
@@ -2343,7 +2343,7 @@ pub(crate) fn list_latest_passing_check_results_for_job(
                 while let Some(row) = rows.next().await? {
                     out.push(row_to_check_result(&row)?);
                 }
-                Ok::<_, cairn_core_base::storage::DbError>(out)
+                Ok::<_, crate::storage::DbError>(out)
             })
         })
         .await
@@ -2387,7 +2387,7 @@ pub fn list_check_results_for_executor_generation(
                 while let Some(row) = rows.next().await? {
                     out.push(row_to_check_result(&row)?);
                 }
-                Ok::<_, cairn_core_base::storage::DbError>(out)
+                Ok::<_, crate::storage::DbError>(out)
             })
         })
         .await
@@ -3069,7 +3069,7 @@ fn observation_tests_sql() -> String {
 /// An observation's whole test manifest, in test order: its stored rows and its
 /// plain passes. The two never name one test.
 async fn observation_outcomes(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     id: &str,
 ) -> DbResult<Vec<CheckTestResultRow>> {
     let mut rows = conn.query(observation_tests_sql(), params![id]).await?;
@@ -3093,7 +3093,7 @@ async fn observation_outcomes(
 /// One page of an observation's manifest after the page's filters (an exact
 /// status, a test-id substring), and how many tests passed the filters.
 async fn observation_test_page(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     id: &str,
     status: Option<&str>,
     name: Option<&str>,
@@ -3118,7 +3118,7 @@ async fn observation_test_page(
 /// An observation's gating and allowlisted findings, and how many report-only
 /// ones it has.
 async fn observation_audit_findings(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     id: &str,
 ) -> DbResult<(Vec<CheckAuditFindingRow>, usize)> {
     let mut rows = conn
@@ -3163,7 +3163,7 @@ fn observation_test_totals_sql() -> String {
 }
 
 async fn observation_test_totals(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     id: &str,
 ) -> DbResult<ObservationTestCounts> {
     let mut rows = conn
@@ -3292,7 +3292,7 @@ struct ProjectedVerdict {
 }
 
 async fn projected_verdict(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     observation: &FreshCheckObservationWrite,
     input_hash: &str,
 ) -> DbResult<Option<ProjectedVerdict>> {
@@ -3321,7 +3321,7 @@ async fn projected_verdict(
 
 /// Whether the hot projection row `observation` would replace holds an answer.
 async fn projection_holds_an_answer(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     observation: &FreshCheckObservationWrite,
 ) -> DbResult<bool> {
     Ok(
@@ -3342,7 +3342,7 @@ async fn projection_holds_an_answer(
 /// still projects it; one a later observation has since displaced there is
 /// classified by its exit verdict and failure kind alone.
 async fn alias_names_an_answer(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     observation: &FreshCheckObservationWrite,
 ) -> DbResult<bool> {
     let mut rows = conn
@@ -3572,7 +3572,7 @@ async fn write_fresh_check_observation(
                 let id_exists = any_existing.next().await?.expect("COUNT returns a row").i64(0)? == 1;
                 if id_exists {
                     if !exact_existing {
-                        return Err(cairn_core_base::storage::DbError::internal(format!(
+                        return Err(crate::storage::DbError::internal(format!(
                             "observation id {} already exists with different immutable fields",
                             observation.id
                         )));
@@ -3587,7 +3587,7 @@ async fn write_fresh_check_observation(
                         .stored_rows().into_iter().map(CheckTestResultRow::as_stored).collect();
                     expected.sort_by(|a, b| a.test_id.cmp(&b.test_id));
                     if stored != expected {
-                        return Err(cairn_core_base::storage::DbError::internal(format!(
+                        return Err(crate::storage::DbError::internal(format!(
                             "observation id {} already exists with a different test manifest",
                             observation.id
                         )));
@@ -3687,7 +3687,7 @@ async fn write_fresh_check_observation(
                 for test in observation.stored_rows() {
                     if test.is_plain_pass() {
                         if deferred.contains(test.test_id.as_str()) {
-                            return Err(cairn_core_base::storage::DbError::internal(format!(
+                            return Err(crate::storage::DbError::internal(format!(
                                 "observation {}: a deferred test cannot also have a result row: {}",
                                 observation.id, test.test_id
                             )));
@@ -3758,7 +3758,7 @@ async fn write_fresh_check_observation(
                     source_observation_id: observation.id.clone(), evaluated_at: observation.ran_at,
                 }, "fresh").await?;
                 if alias_inserted != 1 {
-                    return Err(cairn_core_base::storage::DbError::internal(
+                    return Err(crate::storage::DbError::internal(
                         "fresh observation could not establish its commit alias",
                     ));
                 }
@@ -3881,7 +3881,7 @@ pub enum HandleAttachment {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ObservationWriteError {
     /// The store lost a race or ran out of time
-    /// ([`DbError::is_transient`](cairn_core_base::storage::DbError::is_transient)), so
+    /// ([`DbError::is_transient`](crate::storage::DbError::is_transient)), so
     /// the same write may still succeed.
     Transient(String),
     /// The write was refused: it contradicts what is already stored (an
@@ -3892,7 +3892,7 @@ pub enum ObservationWriteError {
 }
 
 impl ObservationWriteError {
-    pub(crate) fn from_store(context: &str, error: cairn_core_base::storage::DbError) -> Self {
+    pub(crate) fn from_store(context: &str, error: crate::storage::DbError) -> Self {
         let message = format!("{context}: {error}");
         if error.is_transient() {
             Self::Transient(message)
@@ -3902,8 +3902,8 @@ impl ObservationWriteError {
     }
 }
 
-impl From<cairn_core_base::storage::DbError> for ObservationWriteError {
-    fn from(error: cairn_core_base::storage::DbError) -> Self {
+impl From<crate::storage::DbError> for ObservationWriteError {
+    fn from(error: crate::storage::DbError) -> Self {
         Self::from_store("check store", error)
     }
 }
@@ -3924,7 +3924,7 @@ impl From<ObservationWriteError> for String {
 
 #[allow(clippy::too_many_arguments)]
 async fn attach_manual_check_observation_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     handle: Option<&str>,
     observation_id: &str,
@@ -3976,7 +3976,7 @@ async fn attach_manual_check_observation_conn(
         )
         .await?;
     if source.next().await?.is_none() {
-        return Err(cairn_core_base::storage::DbError::internal(format!(
+        return Err(crate::storage::DbError::internal(format!(
             "persist manual check source for {handle}: observation {observation_id} is not in project {project_id}"
         )));
     }
@@ -4136,7 +4136,7 @@ fn compact_result(
 }
 
 async fn write_check_alias(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     observation: &CachedCheckObservationWrite,
     disposition: &str,
 ) -> DbResult<u64> {
@@ -4217,7 +4217,7 @@ pub(crate) fn record_cached_check_observation(
                         )
                         .await?;
                     if source.next().await?.is_none() {
-                        return Err(cairn_core_base::storage::DbError::internal(
+                        return Err(crate::storage::DbError::internal(
                             "cached alias requires eligible source provenance",
                         ));
                     }
@@ -4543,7 +4543,7 @@ fn load_observation_row(
 /// The number a verdict citation names, read on a connection the caller
 /// already holds.
 pub(crate) async fn get_check_observation_number_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     project_id: &str,
     observation_id: &str,
 ) -> DbResult<Option<u64>> {
@@ -4759,7 +4759,7 @@ pub async fn resolve_job_logical_head(
     orch: &Orchestrator,
     job_id: &str,
 ) -> Result<String, JobLogicalHeadError> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| JobLogicalHeadError::Failed(error.to_string()))?;
     let JobBranchCoordinate { branch, repository } = job_branch_coordinate(&db, job_id).await?;
@@ -4769,8 +4769,8 @@ pub async fn resolve_job_logical_head(
         let config_dir = orch.config_dir.clone();
         let project_repo = repository.clone();
         tokio::task::spawn_blocking(move || {
-            let jj = cairn_core_base::jj::environment(&jj_binary_path, &config_dir);
-            cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &project_repo)
+            let jj = crate::jj::environment(&jj_binary_path, &config_dir);
+            crate::jj::coordinate_repository(&jj, &config_dir, &project_repo)
         })
         .await
         .map_err(|error| {
@@ -4810,7 +4810,7 @@ pub fn get_checkpoint_cache_result_impl(
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -4869,7 +4869,7 @@ pub fn get_checkpoint_cache_result_impl(
 }
 
 /// Run a cache read from synchronous code through
-/// [`cairn_core_base::storage::run_db_blocking`]. One call is one thread and one
+/// [`crate::storage::run_db_blocking`]. One call is one thread and one
 /// current-thread runtime, so a caller with several reads makes them all inside
 /// a single call rather than one call each; async callers await the underlying
 /// futures (such as [`resolve_job_logical_head`]) instead.
@@ -4879,7 +4879,7 @@ pub(crate) fn run_checkpoint_cache_db<T>(
 where
     T: Send + 'static,
 {
-    cairn_core_base::storage::run_db_blocking(move || future)
+    crate::storage::run_db_blocking(move || future)
 }
 
 /// Fixtures this module's tests share with other modules' and crates' tests.
@@ -5046,7 +5046,7 @@ pub mod testing {
     }
 
     pub async fn cache_db() -> Arc<LocalDb> {
-        let db = cairn_core_base::storage::migrated_test_db("check-result-cache-test.db").await;
+        let db = crate::storage::migrated_test_db("check-result-cache-test.db").await;
         db.execute_script(
             "
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -5302,7 +5302,7 @@ async fn get_job_checkpoint_command(db: &LocalDb, job_id: &str) -> Option<String
             };
             let snapshot: crate::models::ExecutionSnapshot =
                 serde_json::from_str(&snapshot_json)
-                    .map_err(|e| cairn_core_base::storage::DbError::Row(e.to_string()))?;
+                    .map_err(|e| crate::storage::DbError::Row(e.to_string()))?;
 
             // Find a standalone checkpoint node docked to this agent (parent_id)
             // and return its command for the CI lookback cache. Embedded
@@ -5335,7 +5335,7 @@ pub(crate) mod tests {
     /// empty schema plans exactly as production does.
     #[tokio::test]
     async fn check_lookups_seek_the_primary_key() {
-        let db = cairn_core_base::storage::migrated_test_db("check-lookup-plan.db").await;
+        let db = crate::storage::migrated_test_db("check-lookup-plan.db").await;
         for (label, sql, binds) in [
             ("head rows", head_rows_sql(), 5),
             (
@@ -5371,7 +5371,7 @@ pub(crate) mod tests {
     /// 3.3M rows against 75 ms through each table's key (cairn/5304).
     #[tokio::test]
     async fn observation_lookups_seek_their_index() {
-        let db = cairn_core_base::storage::migrated_test_db("observation-lookup-plan.db").await;
+        let db = crate::storage::migrated_test_db("observation-lookup-plan.db").await;
         let handle = query_plan(&db, observation_by_handle_sql(), 2).await;
         assert!(
             handle
@@ -6020,7 +6020,7 @@ pub(crate) mod tests {
     /// One project with three jobs: an issue-owned job that owns a branch, a
     /// thread session that owns none, and (by omission) an id no job carries.
     async fn coordinate_db() -> Arc<LocalDb> {
-        let db = cairn_core_base::storage::migrated_test_db("job-branch-coordinate-test.db").await;
+        let db = crate::storage::migrated_test_db("job-branch-coordinate-test.db").await;
         db.execute_script(
             "
             INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -7519,7 +7519,7 @@ pub(crate) mod tests {
                     while let Some(row) = rows.next().await? {
                         values.push((row.text(0)?, row.i64(1)?, row.text(2)?));
                     }
-                    Ok::<_, cairn_core_base::storage::DbError>(values)
+                    Ok::<_, crate::storage::DbError>(values)
                 })
             })
             .await
@@ -8131,7 +8131,7 @@ pub(crate) mod tests {
     }
     #[tokio::test]
     async fn manual_handle_migration_compacts_valid_legacy_parses_and_skips_malformed_json() {
-        use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let root = tempfile::tempdir().unwrap();
         let db = LocalDb::open(root.path().join("manual-migration.db"))
             .await
@@ -8883,7 +8883,7 @@ pub(crate) mod tests {
                         )
                         .await?;
                     let row = rows.next().await?.expect("durable observation");
-                    Ok::<_, cairn_core_base::storage::DbError>((
+                    Ok::<_, crate::storage::DbError>((
                         row.text(0)?,
                         row.text(1)?,
                         row.text(2)?,
@@ -8962,7 +8962,7 @@ pub(crate) mod tests {
                     while let Some(row) = rows.next().await? {
                         values.push((row.text(0)?, row.i64(1)?, row.opt_i64(2)?));
                     }
-                    Ok::<_, cairn_core_base::storage::DbError>(values)
+                    Ok::<_, crate::storage::DbError>(values)
                 })
             })
             .await

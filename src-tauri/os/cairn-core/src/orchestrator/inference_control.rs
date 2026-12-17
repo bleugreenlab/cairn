@@ -48,7 +48,7 @@ use super::Orchestrator;
 use crate::fleet::inference::{BlobAck, Holdings, PeerHolder, Preemption};
 use crate::fleet::models::room::{deployment_held, gpu_allocated_bytes, Attributed, RunningBatch};
 use crate::fleet::{DeploymentReportReceived, Fleet};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// How often the task looks at every deployment it controls.
 pub const TICK: Duration = Duration::from_secs(5);
@@ -2043,7 +2043,7 @@ pub mod testing {
     /// sp1 and sp2 with their addresses: `dsv4f-tp2` spans both and
     /// `qwen36-fast` is on sp1. Each profile's model is named by its id.
     pub async fn sparks_db(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         let mut inventory = Inventory::default();
         inventory.insert_model(cairn_inference::Model::named(DSV4F));
         inventory.insert_model(cairn_inference::Model::named(QWEN));

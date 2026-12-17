@@ -1,8 +1,13 @@
+//! `cairn://p/{project}/headlines`: the merged live headlines of a project's
+//! active threads, each marked new or seen against the operator's cursor.
+//! The projection is [`cairn_core::threads::headlines::merged`], which the desktop's
+//! invoke command also returns, so the app and an agent's read agree.
+
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::resource_support::paging::ReadLimits;
+use cairn_core::internal::storage::LocalDb;
 use cairn_core::threads::headlines::{self, HeadlineFilter, MergedHeadline, MergedHeadlines};
-use cairn_core_base::storage::LocalDb;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 500;
@@ -49,11 +54,14 @@ fn parse_params(project: &str, params: &[QueryParam], limits: ReadLimits) -> Res
     Ok(Query { filter, json })
 }
 
+/// A thread named bare or by its canonical URI in `project`.
 pub(crate) fn thread_name(project: &str, value: &str) -> Result<String, String> {
     let value = value.trim();
     if !value.starts_with("cairn:") {
         return Ok(value.to_string());
     }
+    // The merged headlines are the operator's, so they name top-level
+    // threads: a child's headlines report to its parent (tenet 1510).
     match cairn_uri::parse_uri(value)
         .as_ref()
         .and_then(cairn_uri::thread_root)
@@ -80,7 +88,8 @@ pub(crate) async fn read_project_headlines(
     limits: ReadLimits,
 ) -> Result<String, String> {
     let query = parse_params(project, params, limits)?;
-    let project_id = cairn_core_base::run_context::project_id_by_key(db, project).await?;
+    let project_id =
+        cairn_core::internal::callback::run_context::project_id_by_key(db, project).await?;
     let project = cairn_uri::canonical_project(project);
     let merged = headlines::merged(db, &project_id, &query.filter).await?;
     if query.json {
@@ -119,6 +128,7 @@ fn render(project: &str, merged: &MergedHeadlines) -> String {
     out
 }
 
+/// `- [alpha #3](row) — line (ref) · ts`, on one line.
 fn line_row(project: &str, line: &MergedHeadline) -> String {
     let root = format!(
         "{}/db",

@@ -1,3 +1,6 @@
+//! Offline tests over the generated fixtures (`fixtures/generate.py`): three
+//! tiny self-trained tokenizers, one per family shape Cairn pins (byte-level
+//! BPE, the same under NFC, SentencePiece-style BPE), and a refusal fixture.
 #![cfg(toks_native)]
 
 use std::path::PathBuf;
@@ -44,6 +47,7 @@ fn tokenizers() -> Vec<(String, Tokenizer)> {
         .collect()
 }
 
+/// A small deterministic generator, so failures reproduce from the seed.
 struct Rng(u64);
 
 impl Rng {
@@ -59,6 +63,9 @@ impl Rng {
     }
 }
 
+/// Fragments chosen to stress pre-tokenizers, normalizers and added-token
+/// matching: words, code, CJK, combining marks (NFC rewrites them), long
+/// whitespace runs, emoji, digits, and the fixtures' added tokens themselves.
 const FRAGMENTS: &[&str] = &[
     "the",
     " quick",
@@ -121,6 +128,7 @@ fn random_text(rng: &mut Rng, fragments: usize) -> String {
         .collect()
 }
 
+/// The oracle: one encode of the exact prefix, no splitting anywhere.
 fn exact_count(tokenizer: &Tokenizer, text: &str) -> u32 {
     tokenizer.encode_whole(text).unwrap().len() as u32
 }
@@ -176,6 +184,7 @@ fn cut_contract_holds_on_both_strategies() {
     for (name, tokenizer) in tokenizers() {
         let mut rng = Rng(0x5eed_0000 ^ name.len() as u64);
         for round in 0..60 {
+            // Short texts bisect one region; longer ones span many coarse parts.
             let fragments = if round % 4 == 0 {
                 600
             } else {
@@ -216,6 +225,8 @@ fn cut_contract_holds_on_both_strategies() {
     }
 }
 
+/// The certified cut should land on the longest fitting prefix almost always;
+/// a cut far short of it would mean the bisection or the part sums are off.
 #[test]
 fn certified_cut_is_near_maximal() {
     for (name, tokenizer) in tokenizers() {
@@ -241,6 +252,8 @@ fn certified_cut_is_near_maximal() {
     }
 }
 
+/// Texts past the pooled scratch size are counted as sums over certified
+/// parts; the sum must equal one whole-text encode exactly.
 #[test]
 fn long_text_part_sums_are_exact() {
     for (name, tokenizer) in tokenizers() {
@@ -268,6 +281,8 @@ fn long_text_part_sums_are_exact() {
     }
 }
 
+/// Cheap in-house fuzzing of the encode surface: random code points from
+/// ranges that exercise every byte-length class and the normalizers.
 #[test]
 fn randomized_encode_never_errors() {
     const RANGES: &[(u32, u32)] = &[

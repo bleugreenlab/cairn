@@ -8,7 +8,7 @@ use crate::config::mcp_servers::McpServerConfig;
 use crate::config::mcp_servers::McpServerConfigExt;
 use crate::gateway::McpCallOutcome;
 use crate::models::question::{PromptAnswers, StoredAnswer};
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -801,7 +801,7 @@ fn validate(state: &McpContinuationState) -> Result<(), String> {
 mod tests {
     use super::*;
     use crate::runs::durable_suspend::{store_columns_conn, Condition, ConditionColumns};
-    use cairn_core_base::storage::{DbError, DbResult, LocalDb};
+    use crate::storage::{DbError, DbResult, LocalDb};
     use cairn_db::storage::TrackedConnection;
 
     /// The row JSON the writer stores for `state`.
@@ -1487,7 +1487,7 @@ mod tests {
     /// same columns the writer derives from the same condition.
     #[tokio::test]
     async fn the_backfill_derives_what_the_writer_derives() {
-        use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
+        use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
         let dir = tempfile::tempdir().unwrap();
         let db = LocalDb::open(dir.path().join("backfill.db")).await.unwrap();
         let before = TURSO_MIGRATIONS

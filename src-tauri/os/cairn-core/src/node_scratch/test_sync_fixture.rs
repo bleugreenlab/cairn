@@ -8,18 +8,15 @@ use cairn_common::executor_protocol::{
 };
 use cairn_exec::node_scratch::{self as replica, Replicas, ScratchTransport};
 
-use cairn_core_base::{
-    db::DbState,
-    services::testing::TestServicesBuilder,
-    storage::{LocalDb, SearchIndex},
-};
-
 use super::engine::{
+    db::DbState,
     node_scratch::{
         owner::{self, NodeScratch, ScratchOwner},
         plane,
     },
     orchestrator::Orchestrator,
+    services::testing::TestServicesBuilder,
+    storage::{LocalDb, SearchIndex},
 };
 
 pub(super) struct Machine {

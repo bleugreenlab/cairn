@@ -1,3 +1,5 @@
+//! Todo models for database records
+
 #[derive(Debug)]
 pub struct DbTodo {
     pub id: String,

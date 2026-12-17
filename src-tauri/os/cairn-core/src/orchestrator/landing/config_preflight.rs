@@ -53,7 +53,7 @@ pub async fn preflight_landing_config(
     target_tip: &str,
     landing: &str,
 ) -> Result<Option<String>, String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
         .map_err(|error| error.to_string())?;
     let config = ProjectSourceContext::load_in(&db, &orch.config_dir, &merge_context.project_id)

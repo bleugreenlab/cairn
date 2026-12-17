@@ -394,11 +394,6 @@ checks:
     - scripts/third-party-texts/**
     - src-tauri/os/cairn-toks/build.rs
     - src-tauri/os/cairn-models-types/data/benchmarks/**
-    # The license texts read from vendored crates and from workspace members
-    # under a license other than the workspace's.
-    - src-tauri/vendor/**
-    - src-tauri/**/LICENSE*
-    - src-tauri/**/NOTICE*
     - web/src/pages/docs/acknowledgments-credits.ts
     - src-tauri/THIRD-PARTY-NOTICES.md
     - web/src/pages/docs/third-party-inventory.json
@@ -834,14 +829,10 @@ checks:
       platforms:
       - linux
       notify: testing
-  # eslint over LINT_TARGETS (scripts/lib/adapters/eslint.ts): src/ and
-  # packages/ui/src/. eslint also reads eslint-suppressions.json and every
-  # eslint.config.* from a linted file's directory up to the root, so those
-  # are inputs; input-reads.test.ts holds this list to the adapter. On a branch
-  # the verdict is what the branch adds over its merge base's recorded
-  # findings, so a red main no longer makes every branch red (cairn/5851); on
-  # main it is the whole tree. The harness scripts are inputs because they
-  # decide the verdict.
+  # eslint over src/. On a branch the verdict is what the branch adds over its
+  # merge base's recorded findings, so a red main no longer makes every branch
+  # red (cairn/5851); on main it is the whole tree. The harness scripts are
+  # inputs because they decide the verdict.
   lint:
     command: bun run check:lint
     executor:
@@ -853,9 +844,7 @@ checks:
     when: review
     impact:
     - src/**
-    - packages/ui/src/**
-    - "**/eslint.config.*"
-    - eslint-suppressions.json
+    - eslint.config.*
     - tsconfig*.json
     - package.json
     - bun.lock
@@ -889,15 +878,10 @@ checks:
     - linux
     - macos
     when: review
-    # knip reads knip.json on its own; the packages are its workspaces.
     impact:
     - src/**
-    - knip.json
     - packages/ui/**
     - packages/sdk/**
-    - packages/chat-stream/**
-    - packages/tokens/**
-    - packages/page-kit/**
     - scripts/check-dead.ts
     - scripts/lib/adapters/knip.ts
     - scripts/lib/check-base.ts
@@ -941,11 +925,6 @@ checks:
     - src-tauri/**/Cargo.toml
     - src-tauri/Cargo.lock
     - src-tauri/.cargo/**
-    # cargo also reads the repository root's, an ancestor of src-tauri.
-    - .cargo/**
-    # clippy's per-crate configuration, which can change its findings.
-    - src-tauri/**/clippy.toml
-    - src-tauri/**/.clippy.toml
     - src-tauri/rust-toolchain*
     - rust-toolchain*
     - src-tauri/turso_migrations/**
@@ -1017,9 +996,6 @@ checks:
     - src-tauri/**/Cargo.toml
     - src-tauri/Cargo.lock
     - src-tauri/.cargo/**
-    - .cargo/**
-    - src-tauri/**/clippy.toml
-    - src-tauri/**/.clippy.toml
     - src-tauri/rust-toolchain*
     - rust-toolchain*
     - src-tauri/turso_migrations/**
@@ -1228,7 +1204,7 @@ checks:
   # three crates' closures, dev-dependencies included (cairn/5268).
   # `cairn check run macos-compile --branch <ref>` answers a branch.
   macos-compile:
-    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-core-base -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-core-base/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils
+    command: cargo check --manifest-path src-tauri/Cargo.toml --locked --all-targets -p cairn-exec -p cairn-exec-bin -p cairn-common -p cairn-core -p cairn-mcp -p cairn-pr --features cairn-core/test-utils,cairn-mcp/test-utils,cairn-pr/test-utils
     executor:
       requiredToolchains:
       - rust
@@ -1241,7 +1217,6 @@ checks:
     - rust:cairn-exec-bin
     - rust:cairn-common
     - rust:cairn-core
-    - rust:cairn-core-base
     - rust:cairn-mcp
     - rust:cairn-pr
     mainCadence:
@@ -1425,8 +1400,7 @@ checks:
     # An `impact` entry outside src-tauri/ is one of three things, and the
     # selection has to agree with each:
     #  - an input a crate declares under extraInputs, which selects that crate;
-    #  - the repo-root toolchain pin or cargo configuration (.cargo/), which
-    #    cargo and rustup find by searching upward, and which selects everything;
+    #  - the repo-root toolchain pin, which selects everything;
     #  - a file of the bun runner's own closure, named one by one (package.json,
     #    the skip manifest, and rustRunnerInputs in scripts/lib/rust-related.ts:
     #    the entry scripts and every module they import). It keys the lane so an
@@ -1452,9 +1426,6 @@ checks:
     # Already under src-tauri/** for globset; named so the input-reads audit's
     # path.matchesGlob, which skips dot-directories, sees the runner's read.
     - src-tauri/.config/nextest.toml
-    # cargo reads the repository root's configuration as an ancestor of
-    # src-tauri; its [env] reaches every build.
-    - .cargo/**
     - bench/execution-placement/preregistration.json
     - rust-toolchain*
     - .cairn/config.yaml
@@ -1662,9 +1633,12 @@ checks:
   # 4.8 s, peaking at 262 MiB building and 142 MiB testing. It still runs at
   # review, not write: a write cell holds no build of the crate, and the
   # lane's first write rows took 14 to 20 s, half the write cadence's 30 s
-  # budget. The Rust boundary audits share one read of their corpus.
+  # budget. The audits share one read of the sources.
   # Never rerun: every audit is a whole-surface guard (tenet 1505), and the
-  # script hands off libtest's rows as a `cargo-test` result.
+  # script hands off libtest's rows as a `cargo-test` result. Its first
+  # placement stands on the cold-start prior until the lane has measured its
+  # own peak. It keys on every Rust source (the corpus), the manifests and
+  # frontend files some audits read, and its script's closure.
   source-audits:
     command: bun run check:source-audits
     executor:
@@ -1677,17 +1651,20 @@ checks:
     when: review
     timeout: 120
     impact:
-    # The comments audit reads every first-party source file.
-    - "**/*.rs"
-    - "**/*.ts"
-    - "**/*.tsx"
+    - src-tauri/**/*.rs
     - src-tauri/**/Cargo.toml
     - src-tauri/source-audits/Cargo.lock
     - src/lib/tauri/**
+    - src/**/*.ts
+    - src/**/*.tsx
     - src/**/*.css
     - src/**/*.json
+    - packages/**/*.ts
+    - packages/**/*.tsx
     - packages/**/*.css
     - packages/**/*.json
+    - web/src/**/*.ts
+    - web/src/**/*.tsx
     - web/src/**/*.css
     - web/src/**/*.json
     - web/package.json
@@ -1934,8 +1911,6 @@ extraInputs:
   - src-tauri/os/cairn-resources/src/**
   - src-tauri/cairn-transport/src/**
   rust:cairn-core:
-  # Handoff audits compare the stored projections with the engine's transition sites.
-  - src-tauri/os/cairn-core-base/src/jobs/queries.rs
   # Permission reply census inspects the callback dispatcher's handler call sites.
   - src-tauri/os/cairn-mcp/src/**
   - src-tauri/os/cairn-pr/src/action_node.rs
@@ -1962,6 +1937,8 @@ extraInputs:
   - .cairn/services/echo/**
   - .cairn/services/judge/**
   - fixtures/approvals/runner-routes-v1.json
+  # The text-template contract cases the frontend's renderer shares.
+  - src/test/fixtures/text-template.json
   # The iOS wire generator example embeds the companion protocol it renders.
   - src-tauri/os/cairn-common/src/companion_protocol.rs
   # orchestrator/build_services.rs ships and installs the cache wrapper.
@@ -1979,13 +1956,6 @@ extraInputs:
   # fleet/tests/workspace_source.rs runs the shared runner helper against a
   # sealed Workspace payload and a planted checkout declaration.
   - scripts/lib/extra-inputs.ts
-  rust:cairn-core-base:
-  # The text-template contract cases the frontend's renderer shares.
-  - src/test/fixtures/text-template.json
-  # Adoption tests exercise the journal migrations in isolation.
-  - src-tauri/turso_migrations/0422_check_lane_adoptions.sql
-  - src-tauri/turso_migrations/0489_check_request_consumer_cadence.sql
-  - src-tauri/turso_migrations/0490_requested_check_adoptions.sql
   rust:cairn-pr:
   # The PR integration binary shares the repository fixtures and forge key.
   - src-tauri/os/cairn-core/tests/main/common/repo.rs

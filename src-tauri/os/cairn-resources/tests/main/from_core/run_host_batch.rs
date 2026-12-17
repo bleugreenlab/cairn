@@ -1,3 +1,5 @@
+//! Moved from cairn-core `mcp/handlers/run/mod.rs` (`host_batch_tests`).
+
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::testing::{carried_by_codex, env};
@@ -7,6 +9,12 @@ use cairn_mcp::handlers::run::*;
 use serde_json::json;
 use std::time::Duration;
 
+/// cairn/6426 (b), the specimens' shape: a Codex nested batch with a
+/// `commit_msg` is still waiting for its job's home, which another batch
+/// occupies, when its call must answer. Its row is parked, names the batch
+/// it waits behind and the machine, and holds no branch: only a machine grant
+/// binds an execution base (the grant itself is `run_slot_publication`'s
+/// concern). Its result settles the parked row as usual.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committing_batch_waiting_for_its_home_detaches_parked_naming_its_predecessor() {
     let orch = env().await;
@@ -110,6 +118,14 @@ async fn cancel_through_write_with_reason(
     .map_err(|failure| failure.error)
 }
 
+/// cairn/5457's acceptance. Batch A, commit-capable, is parked on its
+/// branch and holds it at the base-advance boundary; batch B of the same
+/// node runs detached. The owning node cancels A at A's own address. Only
+/// A's fleet request is cancelled; A's call resumes its turn once, with a
+/// result naming who cancelled it; the hold is released; and B is
+/// untouched. (That a released hold is replayed by the next sweep is
+/// `base_advance`'s
+/// `a_pass_left_with_only_held_branches_completes_and_replays_them_once_released`.)
 #[tokio::test(flavor = "multi_thread")]
 async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
     let orch = env().await;
@@ -130,6 +146,7 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
     let _finish_a = park_simulated_batch(&orch, "tool-1", &a).await;
     a.item_started(0, chrono::Utc::now().timestamp_millis());
 
+    // B: the same node's batch, running detached on a cell of its own.
     let b = BatchControl::new(false);
     b.set_owner(detached::BatchOwner {
         job_id: "job-1".into(),
@@ -209,6 +226,7 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
         resumed.is_some(),
         "A's call resumes saying who cancelled it"
     );
+    // The result is stored before the successor turn is built.
     eventually(Duration::from_secs(10), || async {
         (successor_turns(&orch).await == 1).then_some(())
     })
@@ -236,6 +254,9 @@ async fn the_owner_cancels_one_parked_batch_and_releases_its_branch() {
     assert_eq!(run_batch_notices(&orch).await, 0);
 }
 
+/// An issue parented to a thread is still an issue, not a thread session.
+/// Its unrelated nodes are refused by name; owner, branch sharer and
+/// operator remain allowed. Misaddressing still names the right address.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unrelated_issue_node_is_refused_but_owner_branch_sharer_and_operator_can_cancel() {
     let orch = env().await;
@@ -349,6 +370,7 @@ async fn a_thread_or_its_task_cancels_another_threads_child_batch_across_project
         })
         .await
         .expect("owner resumes with the cancelling thread and reason");
+        // The result is stored before the successor turn is built.
         eventually(Duration::from_secs(10), || async {
             (successor_turns(&orch).await == 1).then_some(())
         })
@@ -397,6 +419,14 @@ async fn an_inline_cancel_retains_its_batch_page_without_a_wait_or_a_notice() {
     assert_eq!(run_batch_notices(&orch).await, 0);
 }
 
+/// cairn/9137: a batch a service call starts is numbered within the service's
+/// job, whose home has no batches collection, while the error reaches the
+/// thread that called the service. The call's answer names it by its project
+/// request address, which reads that batch from the thread; the thread's own
+/// `cairn:~/batches/1` still reads the thread's own batch of the same number.
+/// The owner is resolved as `handle_run` resolves it; a routed placement
+/// refusal needs a checkout this fixture lacks, so the batch's answer here is
+/// its detach, which names it through the same `BatchControl::handle`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
     use cairn_core::internal::project_services::{rows, ServiceOwner};
@@ -436,9 +466,11 @@ async fn a_service_calls_batch_links_its_own_lifecycle_not_the_callers() {
     let control = BatchControl::new(false);
     control.set_owner(detached::BatchOwner {
         job_id: job.clone(),
-        home: cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, &request)
-            .await
-            .ok(),
+        home: cairn_core::internal::callback::run_context::lookup_home_uri_routed(
+            &orch.db, &request,
+        )
+        .await
+        .ok(),
     });
     let deadlines = CallDeadlines::new(
         tokio::time::Instant::now(),

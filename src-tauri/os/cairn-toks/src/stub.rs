@@ -1,9 +1,13 @@
+//! The build for targets without a toks bundle: nothing loads, so no value of
+//! [`Tokenizer`] can exist and every method is unreachable.
+
 use std::path::Path;
 
 use crate::{AddedTokens, Cut, CutStrategy, EncodeError, LoadError};
 
 pub(crate) enum Tokenizer {}
 
+/// The o200k file is compiled in only where toks can load it.
 pub(crate) fn o200k_json() -> Result<Vec<u8>, LoadError> {
     Err(LoadError::UnsupportedTarget)
 }

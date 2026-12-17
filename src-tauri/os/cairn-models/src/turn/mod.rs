@@ -1,3 +1,25 @@
+//! The provider-neutral HTTP agent turn: one user turn's loop of generation,
+//! tool dispatch, and the next generation, until the model answers without a
+//! tool call.
+//!
+//! The driver decides only *when* to request another generation. Everything
+//! with an effect is the host's, through [`HttpTurnHost`]: building and posting
+//! the request (with whatever tools the host advertises in
+//! [`crate::wire::GenerationConfig::tools`]), keeping the native conversation,
+//! persisting assistant output, and executing each tool call. So a host outside
+//! Cairn runs the same loop Cairn's own HTTP backends do, with its own tools
+//! and its own storage.
+//!
+//! The driver reports how the loop ended as a [`TurnExit`]. Whether a
+//! transport error or a panic fails a run is host policy, so neither is a
+//! variant: an error is the `Err` of [`run_turn`], and a host that wants panic
+//! containment wraps the call itself.
+//!
+//! Most hosts do not implement [`HttpTurnHost`] at all. [`FamilyTurn`] is the
+//! standard one: it pairs a [`ProtocolFamily`] (chat completions, Anthropic
+//! Messages, or OpenAI Responses), which owns the request and the native
+//! conversation, with the host's [`TurnEffects`], which own the stream, the
+//! tools, and persistence.
 mod family;
 mod host;
 
@@ -8,39 +30,68 @@ use crate::wire::{Generation, TurnToolCall, TurnUsage};
 use serde_json::Value;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Runaway guard, not a turn-length limit: a real agent turn can legitimately
+/// exceed dozens of tool round-trips, so the cap is set high and the turn
+/// finalizes gracefully on reaching it rather than failing.
 pub const MAX_TOOL_ITERATIONS: usize = 200;
 
+/// Why a turn yields to the host instead of issuing another request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SuspendKind {
+    /// A foreground question was asked; resume when the user answers.
     Prompt,
+    /// An inline (non-background) delegated task was spawned; resume when the
+    /// child task(s) complete.
     DelegatedTask,
 }
 
+/// How [`run_turn`] ended. Distinct from a provider's own result: a durable
+/// wait can end the loop with neither a success nor a failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TurnExit {
+    /// The model answered without a tool call (or a terminal tool armed, or the
+    /// iteration budget ran out), and the host's `success_result` was recorded.
     Completed,
+    /// The cancel flag was observed between steps.
     Cancelled,
+    /// A tool call asked to wait; the host resumes the conversation later.
     Suspended(SuspendKind),
 }
 
+/// Provider-neutral facts about one generation, passed to the host's
+/// persistence effects.
 #[derive(Clone, Copy, Default)]
 pub struct GenerationMeta<'a> {
     pub usage: Option<&'a TurnUsage>,
     pub generation_id: Option<&'a str>,
     pub model: Option<&'a str>,
+    /// The exact cost summed over this turn's generations so far, when the
+    /// provider reports one.
     pub total_cost: Option<f64>,
 }
 
 pub struct HttpTurnConfig<'a> {
+    /// Names the backend in diagnostics only.
     pub backend_name: &'a str,
     pub model: &'a str,
+    /// Whether the final answer is structured output the host captures.
     pub has_output_schema: bool,
 }
 
+/// Host effects for one turn. The host's request builder retains the native
+/// replay messages; the driver receives only provider-neutral turn facts.
+///
+/// Every effect takes `&mut self`, so a host that keeps its conversation or
+/// event log in plain fields needs no interior mutability.
 pub trait HttpTurnHost {
+    /// Fit, build, and post one generation request, appending the assistant's
+    /// native message to the host's conversation.
     fn post_generation(&mut self) -> Result<Generation<()>, String>;
+    /// The generation's usage, as soon as it is known (a live context gauge).
     fn context_snapshot(&mut self, usage: &TurnUsage);
+    /// Persist a final assistant message that was not already streamed.
     fn assistant_message(&mut self, text: &str, meta: GenerationMeta<'_>) -> Result<(), String>;
+    /// Persist an assistant message that carries tool calls.
     fn assistant_tool_calls(
         &mut self,
         text: &str,
@@ -48,14 +99,23 @@ pub trait HttpTurnHost {
         meta: GenerationMeta<'_>,
         reasoning: Option<&Value>,
     ) -> Result<(), String>;
+    /// Record that the turn succeeded.
     fn success_result(&mut self, meta: GenerationMeta<'_>) -> Result<(), String>;
+    /// Execute, then persist and append the native tool result unless dispatch
+    /// suspended. A suspended call's real result is supplied when it resumes.
+    /// `truncated` marks the last call of a generation cut off by its output
+    /// cap, whose arguments may be incomplete.
     fn execute_tool(
         &mut self,
         call: &TurnToolCall,
         truncated: bool,
     ) -> Result<Option<SuspendKind>, String>;
+    /// Pair a call left unexecuted by a suspension, so a resumed
+    /// OpenAI-style replay stays valid.
     fn skipped_tool_result(&mut self, call_id: &str) -> Result<(), String>;
+    /// Whether an executed tool ended the turn (a final-answer tool).
     fn terminal_tool_armed(&self) -> bool;
+    /// Capture the final answer as structured output.
     fn capture_final_output(&mut self, text: &str);
 }
 
@@ -71,9 +131,14 @@ pub fn run_turn(
         }
         let generation = match host.post_generation() {
             Ok(generation) => generation,
+            // A request that failed because the turn was interrupted (its
+            // wait for a model, or a stream the interrupt broke) ends the
+            // turn as interrupted, as an interrupted model wait does before
+            // the turn starts.
             Err(_) if cancel.load(Ordering::SeqCst) => return Ok(TurnExit::Cancelled),
             Err(error) => return Err(error),
         };
+        // A cancelled SSE request may have returned a partial generation.
         if cancel.load(Ordering::SeqCst) {
             return Ok(TurnExit::Cancelled);
         }
@@ -135,6 +200,7 @@ pub fn run_turn(
             if let Some(kind) =
                 host.execute_tool(call, truncated && index + 1 == tool_calls.len())?
             {
+                // Pair the unexecuted calls so resumed OpenAI-style replay is valid.
                 for skipped in tool_calls.iter().skip(index + 1) {
                     host.skipped_tool_result(&skipped.id)?;
                 }
@@ -158,7 +224,9 @@ pub fn run_turn(
     Ok(TurnExit::Completed)
 }
 
-// WHY: a streamed generation's usage is already on its finalized streamed message; attaching it here double-counts.
+/// The usage to attach to a tool-call assistant event. A streamed generation's
+/// usage is already recorded on its finalized streamed message, so attaching it
+/// again would double-count.
 pub fn tool_call_usage(streamed_text: bool, usage: Option<&TurnUsage>) -> Option<&TurnUsage> {
     if streamed_text {
         None

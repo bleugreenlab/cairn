@@ -1,22 +1,35 @@
+//! Unauthenticated requests to GitHub's REST API, and what an answer means.
+
 use std::time::Duration;
 
 use reqwest::header::{HeaderMap, ACCEPT};
 use serde::de::DeserializeOwned;
 
+/// How long one request may take before the read falls back to the page.
 const TIMEOUT: Duration = Duration::from_secs(20);
 
+/// How many pages of 100 a paged request follows.
 pub(super) const MAX_PAGES: u32 = 3;
 
+/// Why the API did not answer.
 #[derive(Debug)]
 pub(super) enum ApiError {
+    /// 404 or 410: private, missing, or deleted.
     NotFound(u16),
+    /// 422, with GitHub's own explanation: a search naming a repository or
+    /// user it cannot see, past the 1,000-result window, or a query the API
+    /// does not accept.
     Unprocessable(String),
+    /// The unauthenticated budget is spent; `reset` is when, in Unix seconds.
     RateLimited { reset: Option<i64> },
+    /// Anything else, as a cause the fallback line names.
     Other(String),
 }
 
+/// Items gathered from up to [`MAX_PAGES`] pages.
 pub(super) struct Pages<T> {
     pub items: Vec<T>,
+    /// Whether a further page exists past the cap.
     pub more: bool,
 }
 
@@ -35,11 +48,13 @@ impl<'a> Api<'a> {
         self.base
     }
 
+    /// One decoded answer for `path` (which starts with `/`).
     pub async fn one<T: DeserializeOwned>(&self, path: &str) -> Result<T, ApiError> {
         let url = format!("{}{path}", self.base);
         self.page(&url).await.map(|(value, _)| value)
     }
 
+    /// A paged list, following `Link: rel="next"` up to [`MAX_PAGES`].
     pub async fn pages<T: DeserializeOwned>(&self, path: &str) -> Result<Pages<T>, ApiError> {
         let mut url = format!("{}{path}", self.base);
         let mut items = Vec::new();
@@ -54,8 +69,11 @@ impl<'a> Api<'a> {
         Ok(Pages { items, more: true })
     }
 
+    /// One request: the decoded body and the next page's address, when the
+    /// answer names one on this API's own origin.
     async fn page<T: DeserializeOwned>(&self, url: &str) -> Result<(T, Option<String>), ApiError> {
-        // WHY: GitHub refuses requests without a User-Agent; cairn_tls::client() supplies Cairn's.
+        // The shared client sends Cairn's User-Agent, which GitHub requires.
+        // No Authorization header, ever: web reads carry no sign-in.
         let resp = cairn_tls::client()
             .get(url)
             .header(ACCEPT, "application/vnd.github+json")
@@ -83,11 +101,13 @@ impl<'a> Api<'a> {
         }
         let value = serde_json::from_slice(&body)
             .map_err(|e| ApiError::Other(format!("an answer that did not decode: {e}")))?;
-        let same_origin_next = next_link(&headers).filter(|next| next.starts_with(self.base));
-        Ok((value, same_origin_next))
+        let next = next_link(&headers).filter(|next| next.starts_with(self.base));
+        Ok((value, next))
     }
 }
 
+/// A 422's `message` and each of its `errors[].message`, or the start of the
+/// body when it is not GitHub's error shape.
 fn explanation(body: &[u8]) -> String {
     let value: serde_json::Value = serde_json::from_slice(body).unwrap_or_default();
     let messages: Vec<&str> = std::iter::once(&value["message"])
@@ -107,16 +127,16 @@ fn explanation(body: &[u8]) -> String {
     }
 }
 
+/// A 403 or 429 is a rate limit when the budget header reads zero, or when the
+/// message says so (the secondary limits send no budget header).
 fn rate_limited(headers: &HeaderMap, body: &[u8]) -> bool {
-    header(headers, "x-ratelimit-remaining") == Some("0") || secondary_limit_message(body)
+    header(headers, "x-ratelimit-remaining") == Some("0")
+        || String::from_utf8_lossy(body)
+            .to_ascii_lowercase()
+            .contains("rate limit")
 }
 
-fn secondary_limit_message(body: &[u8]) -> bool {
-    String::from_utf8_lossy(body)
-        .to_ascii_lowercase()
-        .contains("rate limit")
-}
-
+/// When the budget comes back: the reset header, else `Retry-After` from now.
 fn reset_at(headers: &HeaderMap) -> Option<i64> {
     if let Some(reset) = header(headers, "x-ratelimit-reset").and_then(|v| v.parse().ok()) {
         return Some(reset);
@@ -129,6 +149,7 @@ fn header<'h>(headers: &'h HeaderMap, name: &str) -> Option<&'h str> {
     headers.get(name).and_then(|value| value.to_str().ok())
 }
 
+/// The `rel="next"` address of a `Link` header.
 fn next_link(headers: &HeaderMap) -> Option<String> {
     header(headers, "link")?.split(',').find_map(|part| {
         let (target, params) = part.split_once(';')?;

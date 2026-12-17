@@ -1,3 +1,17 @@
+//! Store-served source control: `cairn://p/{project}/vcs/{diff,ancestry,log,blame}`.
+//!
+//! Every answer comes from the project's jj store (the commit graph, through
+//! `cairn_vcs::history` and `cairn_vcs::merge_base`) and its Git object database
+//! (trees, blobs and diffs, through `cairn_codec`'s gix `ObjectStore`), so a
+//! builder can ask what its branch changed, where it forked, or who wrote a
+//! line without a checkout. No operation spawns a subprocess or takes the store
+//! lock; refs resolve through the same resolver `?branch=` uses.
+//!
+//! Answers are cached by resolved commit id, never by ref name: the inputs are
+//! immutable commits, so nothing is ever invalidated, and a ref that moves
+//! resolves to a new id and misses. Revision labels (age, STALE) are not part of
+//! the cached answer; they are rendered fresh on every read.
+
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::future::Future;
@@ -18,23 +32,30 @@ use tracing::Instrument;
 
 use super::diff::{diff_data_between, escape_table, filter_patch, short, RangeDiff};
 use super::files::{dedupe_file_changes_by_path, push_file_change_table, FileChangeRow};
+use cairn_core::internal::callback::run_context::project_id_by_key;
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::git::overlay::ByteLru;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 use cairn_core::internal::runs::branch::{
     resolve_current_for_read, resolve_for_project_read, BranchResolution,
 };
-use cairn_core_base::git::overlay::ByteLru;
-use cairn_core_base::run_context::project_id_by_key;
 
+/// Rendered answers held across reads, by bytes.
 const ANSWER_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// The longest any one operation may run; the same bound object reads use.
 const QUERY_LIMIT: Duration = Duration::from_secs(30);
+/// A model-facing read's ahead/behind walks stop here and render as `≥N`.
 const COUNT_CAP: usize = 10_000;
+/// The largest file a model-facing blame serves.
 const BLAME_MAX_BYTES: usize = 1024 * 1024;
 const LOG_DEFAULT_LIMIT: usize = 30;
 const LOG_MAX_LIMIT: usize = 500;
+/// How many commits a model-facing diff's `view=commits` lists.
 const DIFF_COMMITS_LIMIT: usize = 500;
 
+/// A model-facing bound, or no bound at all for a read from code. The store
+/// walks take a plain count, so "no bound" is the largest one.
 fn bound(limits: ReadLimits, model_facing: usize) -> usize {
     limits.limit(None, model_facing, None).unwrap_or(usize::MAX)
 }
@@ -73,6 +94,10 @@ impl VcsOp {
         }
     }
 
+    /// A key this operation does not read under that name but means exactly
+    /// one key it does, with why. A key with no single meaning here (`path` on
+    /// ancestry, which compares whole revisions) has none and is refused, so
+    /// the read layer reports it ignored.
     fn alias(self, key: &str) -> Option<(&'static str, &'static str)> {
         match (self, key) {
             (Self::Diff | Self::Ancestry | Self::Log, "branch") => Some(("to", BRANCH_MEANS_TO)),
@@ -90,6 +115,9 @@ const BRANCH_MEANS_REV: &str = "vcs/blame names the revision it reads `rev`";
 const PATH_MEANS_FILE: &str = "vcs/diff narrows to one path with `file`";
 const FILE_MEANS_PATH: &str = "this resource narrows to one path with `path`";
 
+/// `params` with every alias renamed to the key it means, and one adjustment
+/// per rename. An alias given beside the key it means could be either value,
+/// so that is refused naming both.
 fn resolve_aliases(
     op: VcsOp,
     params: &[QueryParam],
@@ -126,6 +154,9 @@ fn resolve_aliases(
     Ok((resolved, adjustments))
 }
 
+/// `body` with the query's adjustments reported first: as `Adjusted:` lines
+/// above Markdown, or as an `adjusted` array in a JSON object, so a
+/// `format=json` answer still parses.
 fn with_adjustments(body: String, query: &VcsQuery) -> String {
     if query.adjustments.is_empty() {
         return body;
@@ -150,6 +181,7 @@ fn with_adjustments(body: String, query: &VcsQuery) -> String {
     }
 }
 
+/// One query's parameters, validated before anything is resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct VcsQuery {
     from: Option<String>,
@@ -162,17 +194,22 @@ struct VcsQuery {
     path: Option<String>,
     rev: Option<String>,
     lines: Option<(usize, usize)>,
+    /// The page size: commits on log, source lines on blame; `None` is every
+    /// one.
     limit: Option<usize>,
     offset: usize,
     json: bool,
     limits: ReadLimits,
+    /// Aliased keys read as the key they mean, reported with the answer.
     adjustments: Vec<Adjustment>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 enum DiffBase {
+    /// From the merge-base of `from` and `to` (git's `from...to`).
     #[default]
     Fork,
+    /// Tree to tree (git's `from to`).
     From,
 }
 
@@ -253,6 +290,8 @@ fn parse_query(op: VcsOp, params: &[QueryParam], limits: ReadLimits) -> Result<V
                     .parse()
                     .map_err(|_| format!("Invalid limit '{value}'"))?;
                 match limits {
+                    // A blame page is source lines, and the whole file is its
+                    // default, so it has no page maximum to clamp to.
                     _ if op == VcsOp::Blame && limit == 0 => {
                         return Err("limit must be at least 1".to_string());
                     }
@@ -325,6 +364,7 @@ fn parse_lines(value: &str) -> Result<(usize, usize), String> {
     Ok((start, end))
 }
 
+/// A requested revision, resolved and labelled.
 struct Endpoint {
     requested: String,
     resolution: BranchResolution,
@@ -375,6 +415,7 @@ async fn resolve_named(
     })
 }
 
+/// The calling node's own branch, the default for `to` and `rev`.
 async fn resolve_caller(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -403,6 +444,11 @@ async fn resolve_caller(
     })
 }
 
+/// `from` as asked, or by default the base the calling node's work merges into
+/// (a stacked child's parent branch, else the project default), so a bare
+/// `vcs/diff` and `vcs/ancestry` measure a branch against the same base node
+/// `/diff` does. A read with no calling node in this project falls back to the
+/// project's default branch.
 async fn resolve_from(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -444,6 +490,13 @@ async fn resolve_or_default(
     }
 }
 
+/// Refuse a comparison whose endpoints were both defaulted onto one revision.
+///
+/// With neither named, `from` is the caller's base and `to` its own branch. A
+/// caller with no branch of its own (a thread works on the default branch)
+/// defaults both to the same revision, and the answer would be a confident
+/// "no changes" to a question nobody asked. Naming either endpoint makes the
+/// request complete.
 fn refuse_unnamed_self_range(
     op: VcsOp,
     project: &str,
@@ -479,6 +532,8 @@ pub(super) async fn read_vcs(
         VcsOp::Diff => read_diff(orch, request, project, &project_id, &query).await?,
         VcsOp::Ancestry => read_ancestry(orch, request, project, &project_id, &query).await?,
         VcsOp::Log => read_log(orch, request, project, &project_id, &query).await?,
+        // A blame page reports its own adjustments, the path it resolved
+        // among them.
         VcsOp::Blame => {
             return blame_record_page(orch, request, project, &project_id, &query)
                 .await
@@ -488,6 +543,8 @@ pub(super) async fn read_vcs(
     Ok(with_adjustments(body, &query))
 }
 
+/// A computation in progress for one answer key, shared by every read that
+/// asks the same question while it runs.
 type Flight = Shared<BoxFuture<'static, Result<Arc<[u8]>, String>>>;
 
 fn flights() -> &'static Mutex<HashMap<String, Flight>> {
@@ -499,8 +556,19 @@ fn lock_flights() -> MutexGuard<'static, HashMap<String, Flight>> {
     flights().lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-// WHY: a computation outlives a reader's timeout and caches its answer for the retry;
-// cancelling it would never converge on a large input.
+/// Serve `key` from the answer cache, or from the one computation answering it.
+///
+/// At most one computation per key is ever live. A read that arrives while one
+/// runs joins it rather than starting another, and the query limit bounds only
+/// how long a READER waits: a computation that outlives it keeps running,
+/// caches its answer when it completes, and so serves the retry that always
+/// follows a timeout. Cancelling it instead would make every retry pay the
+/// full cost again and never converge on a large input, while starting a fresh
+/// one per read stacked identical multi-gigabyte computations. What bounds an
+/// orphaned computation is its own work budget, not the reader's patience.
+///
+/// An answer that fails is not cached, so a transient store error is retried
+/// by the next read.
 async fn cached<T, Fut>(what: &'static str, key: &str, compute: Fut) -> Result<T, String>
 where
     T: StoreAnswer,
@@ -519,6 +587,10 @@ where
     T: StoreAnswer,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
+    // One record per read, saying how it was served: from the cache, by
+    // joining a computation already in flight, or by launching one. Read with
+    // `vcs_compute`, a retry after a timeout shows as a `launched` read that
+    // timed out, a `joined` or `cache` read, and a single computation.
     let span = tracing::info_span!(
         target: "profiler",
         "vcs_answer",
@@ -533,6 +605,9 @@ where
     }
     let (flight, served) = {
         let mut flights = lock_flights();
+        // A flight caches its answer before it leaves the table, so checking
+        // again under the lock closes the window in which one finished between
+        // the miss above and taking the lock.
         if let Some(answer) = cached_answer(key) {
             span.record("served", "cache");
             return Ok(answer);
@@ -558,6 +633,8 @@ where
     }
 }
 
+/// What [`cached`] stores and serves: a serializable answer that can say how
+/// many files it covers, so the computation's profiler record carries its size.
 trait StoreAnswer: Serialize + DeserializeOwned + Send + 'static {
     fn files(&self) -> Option<usize> {
         None
@@ -569,11 +646,15 @@ fn cached_answer<T: DeserializeOwned>(key: &str) -> Option<T> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// Start the one computation for `key` as its own task, so it runs to
+/// completion whether or not any reader is still waiting.
 fn launch<T, Fut>(what: &'static str, key: String, compute: Fut) -> Flight
 where
     T: StoreAnswer,
     Fut: Future<Output = Result<T, String>> + Send + 'static,
 {
+    // One record per computation, spanning it whole even after every reader
+    // has stopped waiting.
     let span = tracing::info_span!(
         target: "profiler",
         "vcs_compute",
@@ -584,6 +665,8 @@ where
     let recorded = span.clone();
     let task = cairn_common::task::spawn(
         async move {
+            // Leaves the table however the task ends, a panic included, so a
+            // key can never be stranded behind a flight that will not land.
             let _landing = Landing(key.clone());
             let answer = compute.await?;
             if let Some(files) = answer.files() {
@@ -627,6 +710,9 @@ fn history_error(what: &str, error: HistoryError) -> String {
     }
 }
 
+/// Run a synchronous object-store computation on the blocking pool. It is not
+/// timed here: [`cached`] applies the query limit to the reader's wait, so the
+/// work finishes, is cached, and answers the retry.
 async fn blocking<T, F>(what: &'static str, compute: F) -> Result<T, String>
 where
     T: Send + 'static,
@@ -638,8 +724,13 @@ where
     }
 }
 
+// ---------------------------------------------------------------------------
+// diff
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct DiffAnswer {
+    /// The commit the patch is rendered against.
     base: String,
     tip: String,
     rows: Vec<FileChangeRow>,
@@ -774,6 +865,9 @@ async fn read_diff(
         query.file.as_deref().unwrap_or(""),
         query.glob.as_deref().unwrap_or(""),
     );
+    // Narrowing happens before any file is aligned: a range can touch thousands
+    // of files, and diffing them all to keep one is what made a one-file read of
+    // a wide range outlive the query limit.
     let include = {
         let file = query.file.clone();
         let glob = glob.clone();
@@ -833,6 +927,7 @@ struct DiffHeader<'a> {
     project: &'a str,
     from: Option<&'a Endpoint>,
     to: &'a Endpoint,
+    /// What the patch is rendered against, in words.
     base: Option<&'a str>,
     commit_form: bool,
 }
@@ -963,6 +1058,10 @@ fn render_diff(
     out
 }
 
+// ---------------------------------------------------------------------------
+// log
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct LogEntry {
     commit: String,
@@ -1039,6 +1138,8 @@ async fn log_page(
     .await
 }
 
+/// `vcs/log` as a page the read view continues in commits. The store answers
+/// whether more commits match but not how many, so the page carries no total.
 pub(super) async fn read_log_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1066,6 +1167,7 @@ async fn read_log(
 ) -> Result<String, String> {
     let page = log_record_page(orch, request, project, project_id, query).await?;
     let mut out = page.body;
+    // A read with no limit takes the whole range, so only a page has a next one.
     if let (true, false, Some(limit)) = (page.more, query.json, query.limit) {
         let mut next = format!("cairn://p/{project}/vcs/log?");
         let mut keys = Vec::new();
@@ -1086,6 +1188,8 @@ async fn read_log(
     Ok(out)
 }
 
+/// One page of the log: a header, then one table row per commit in Markdown,
+/// or one JSON document.
 async fn log_record_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1130,6 +1234,9 @@ async fn log_record_page(
             "commits": commits_json(&page),
         }))
         .unwrap_or_default();
+        // One document has no per-commit lines, so a page the budget cuts
+        // delivers none of its commits and continues as a smaller page from
+        // the same start, rather than as a prefix of unparseable JSON.
         return Ok(record_page(body, None));
     }
     let mut out = format!("# Store log - {project}\n\n- To: `{}`\n", to.label);
@@ -1143,11 +1250,13 @@ async fn log_record_page(
         out.push_str(&format!("- Path: `{path}`\n"));
     }
     out.push('\n');
+    // The table's header and separator rows precede the first commit row.
     let prelude_lines = out.lines().count() + COMMIT_TABLE_HEADER_LINES;
     push_commit_table(&mut out, &page);
     Ok(record_page(out, Some(prelude_lines)))
 }
 
+/// Lines [`push_commit_table`] writes before its first commit row.
 const COMMIT_TABLE_HEADER_LINES: usize = 2;
 
 fn commits_json(page: &LogAnswer) -> serde_json::Value {
@@ -1199,6 +1308,10 @@ fn push_commit_table(out: &mut String, page: &LogAnswer) {
         ));
     }
 }
+
+// ---------------------------------------------------------------------------
+// ancestry
+// ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct AncestryAnswer {
@@ -1308,6 +1421,10 @@ fn render_ancestry(
     ))
 }
 
+// ---------------------------------------------------------------------------
+// blame
+// ---------------------------------------------------------------------------
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct BlameLine {
     commit: String,
@@ -1317,6 +1434,8 @@ struct BlameLine {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 struct BlameAnswer {
+    /// The file blamed: the requested path, or the one tracked file whose path
+    /// ends in it.
     path: String,
     lines: Vec<BlameLine>,
     commits: std::collections::BTreeMap<String, LogEntry>,
@@ -1327,6 +1446,9 @@ impl StoreAnswer for BlameAnswer {}
 const PATH_ENDS_ONE_FILE: &str =
     "the path names no file at this revision, and exactly one tracked file's path ends in it";
 
+/// `vcs/blame` as a page the read view continues in source lines: `offset`
+/// and `limit` count the file's lines, so `offset=N&limit=M` is lines
+/// N+1..N+M and a continuation resumes at the next unread line.
 pub(super) async fn read_blame_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1403,6 +1525,9 @@ async fn blame_record_page(
     Ok(page)
 }
 
+/// One page of a blame: the lines `lines=A-B` bounds and `offset`/`limit`
+/// page within. Both name source lines, so they compose: a continuation's
+/// `offset` beside the range it continues reads the rest of that range.
 fn render_blame(
     project: &str,
     query: &VcsQuery,
@@ -1431,6 +1556,8 @@ fn render_blame(
         offset: start,
         limit: query.limit,
         shown: window.len(),
+        // A `lines=A-B` read is the range it names, complete as asked; only
+        // an open read counts toward the end of the file.
         total: query.lines.is_none().then_some(total),
         more: false,
         prelude_lines,
@@ -1495,6 +1622,7 @@ fn render_blame(
     }
     let width = total.to_string().len();
     out.push_str("```\n");
+    // Every row is one source line, after the lines written so far.
     let prelude_lines = out.lines().count();
     for (index, line) in &window {
         let entry = answer.commits.get(&line.commit);

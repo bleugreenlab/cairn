@@ -428,21 +428,6 @@ pub async fn after_recorded(orch: &crate::orchestrator::Orchestrator, submission
     );
     file_handoff_lanes(orch, submission).await;
     if !head.issue_id.is_empty() {
-        // A checked-in branch is frozen, so a new head of it came from
-        // outside Cairn (a push to the forge): the queued head is no longer
-        // the PR's.
-        use crate::orchestrator::merge_queue::ingress;
-        ingress::withdraw_issue_logged(
-            orch,
-            &head.project_id,
-            &head.issue_id,
-            ingress::EntryMatch::MovedOff {
-                branch: &head.branch,
-                head: &head.head_oid,
-            },
-            cairn_db::storage::merge_queue::WithdrawReason::HeadMoved,
-        )
-        .await;
         crate::orchestrator::lifecycle::evaluate_review_readiness(orch, &head.issue_id).await;
     }
 }
@@ -553,7 +538,7 @@ mod tests {
     /// A delivery producer with an open PR #7 and a `create-pr` written at
     /// `written_at`. `gated` stamps the submission contract.
     async fn producer(name: &str, gated: bool, written_at: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(format!(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'P', 'p', '/tmp/p', 1, 1);

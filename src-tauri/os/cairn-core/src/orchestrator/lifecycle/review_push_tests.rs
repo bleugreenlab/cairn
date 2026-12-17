@@ -3,19 +3,18 @@
 use super::create_review_push_for_pr_open;
 use super::record_bounded_rearm_lookup_failure;
 use super::review_push::{
-    bounded_rearm_candidates, parked_gate_ref_sql, rearm_candidate_jobs_sql,
-    rearm_one_bounded_failed_review, resolve_producing_job_sql, review_artifact_ref_sql,
-    spawn_turn_end_checks, BOUNDED_REARM_CANDIDATES_SQL, DORMANT_INFRA_RETRY_COOLDOWN_SECONDS,
-    REPLAY_PREDECESSOR_SQL,
+    bounded_rearm_candidates, rearm_candidate_jobs_sql, rearm_one_bounded_failed_review,
+    resolve_producing_job_sql, review_artifact_ref_sql, spawn_turn_end_checks,
+    BOUNDED_REARM_CANDIDATES_SQL, DORMANT_INFRA_RETRY_COOLDOWN_SECONDS, REPLAY_PREDECESSOR_SQL,
 };
 use super::review_push_testing::*;
+use crate::db::DbState;
 use crate::orchestrator::attention_push::{
     latest_push_fingerprint, list_pending, stamp_delivered, Push, Wake,
 };
 use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::Value;
 use std::sync::Arc;
 
@@ -179,11 +178,7 @@ async fn bounded_rearm_lookup_failure_becomes_visible_infrastructure_evidence() 
                     )
                     .await?;
                 let row = rows.next().await?.expect("check result");
-                Ok::<_, cairn_core_base::storage::DbError>((
-                    row.text(0)?,
-                    row.text(1)?,
-                    row.i64(2)?,
-                ))
+                Ok::<_, crate::storage::DbError>((row.text(0)?, row.text(1)?, row.i64(2)?))
             })
         })
         .await
@@ -246,7 +241,7 @@ async fn bounded_rearm_lookup_failure_leaves_a_recorded_verdict_alone() {
                 while let Some(row) = rows.next().await? {
                     out.push((row.text(0)?, row.i64(1)?, row.text(2)?, row.i64(3)?));
                 }
-                Ok::<_, cairn_core_base::storage::DbError>(out)
+                Ok::<_, crate::storage::DbError>(out)
             })
         })
         .await
@@ -505,7 +500,7 @@ async fn query_plan(db: &LocalDb, sql: &str, binds: Vec<Value>) -> String {
                 plan.push_str(&row.text(3)?);
                 plan.push('\n');
             }
-            Ok::<_, cairn_core_base::storage::DbError>(plan)
+            Ok::<_, crate::storage::DbError>(plan)
         })
     })
     .await
@@ -542,12 +537,6 @@ async fn review_readiness_statements_seek_by_job() {
         (
             "review_artifact_ref",
             review_artifact_ref_sql(),
-            vec![Value::Text("j-prod".to_string())],
-            "SEARCH a USING INDEX idx_artifacts_job_review",
-        ),
-        (
-            "parked_gate_ref",
-            parked_gate_ref_sql(),
             vec![Value::Text("j-prod".to_string())],
             "SEARCH a USING INDEX idx_artifacts_job_review",
         ),
@@ -840,7 +829,7 @@ pub(super) async fn attach_build_topology(db: &LocalDb, job_id: &str, role: Node
                 (node_id.as_str(), job_id.as_str()),
             )
             .await?;
-            Ok::<_, cairn_core_base::storage::DbError>(())
+            Ok::<_, crate::storage::DbError>(())
         })
     })
     .await
@@ -2340,7 +2329,7 @@ async fn repeated_turn_ends_preserve_attempt_history_and_current_ordering() {
         ).await?;
         let mut found=Vec::new();
         while let Some(row)=rows.next().await? { found.push((row.text(0)?,row.text(1)?)); }
-        Ok::<_,cairn_core_base::storage::DbError>(found)
+        Ok::<_,crate::storage::DbError>(found)
     })).await.unwrap();
     assert_eq!(rows.len(), 2);
     assert!(rows.contains(&(owner.clone(), "claimed".to_string())));
@@ -2385,7 +2374,7 @@ async fn startup_reconciliation_terminalizes_every_moving_attempt_with_named_rea
                 while let Some(row) = rows.next().await? {
                     found.push((row.text(0)?, row.text(1)?));
                 }
-                Ok::<_, cairn_core_base::storage::DbError>(found)
+                Ok::<_, crate::storage::DbError>(found)
             })
         })
         .await
@@ -2415,7 +2404,7 @@ async fn attempts(db: &LocalDb, job_id: &str) -> Vec<(String, String, Option<Str
             while let Some(row) = rows.next().await? {
                 found.push((row.text(0)?, row.text(1)?, row.opt_text(2)?));
             }
-            Ok::<_, cairn_core_base::storage::DbError>(found)
+            Ok::<_, crate::storage::DbError>(found)
         })
     })
     .await
@@ -2659,7 +2648,7 @@ struct ChangeSink {
     events: Arc<std::sync::Mutex<Vec<(String, serde_json::Value)>>>,
 }
 
-impl cairn_core_base::services::EventEmitter for ChangeSink {
+impl crate::services::EventEmitter for ChangeSink {
     fn emit(&self, event: &str, payload: serde_json::Value) -> Result<(), String> {
         self.events
             .lock()

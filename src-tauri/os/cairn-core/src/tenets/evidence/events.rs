@@ -7,8 +7,8 @@
 use cairn_db::turso::params;
 
 use super::{cap_chars, stable_id, BACKOFF_SECS, EVENT_TEXT_CHARS, MAX_ATTEMPTS};
+use crate::storage::{DbResult, LocalDb, RowExt};
 use crate::transitions::Resolution;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 pub const KIND_ISSUE: &str = "issue_resolution";
 pub const KIND_ERA: &str = "era";

@@ -1,3 +1,8 @@
+//! Core unit tests that observe cairn-core through the resource surface. They
+//! lived beside the code they exercise until the surface left cairn-core; each
+//! module is named for the core module it tests. They reach this crate's
+//! internals through `cairn_resources::testing`.
+
 mod attention_delivery;
 mod base_advance_dismissal;
 mod check_requests;

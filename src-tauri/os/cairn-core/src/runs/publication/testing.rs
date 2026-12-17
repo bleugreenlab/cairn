@@ -1,11 +1,11 @@
 use super::*;
 use crate::callback::types::McpCallbackRequest;
+use crate::db::DbState;
+use crate::jj::tests::{git, git_stdout, jj_bin};
+use crate::jj::JjEnv;
 use crate::runs::batches::{detached, BatchControl, PersistedSettlement};
-use cairn_core_base::db::DbState;
-use cairn_core_base::jj::tests::{git, git_stdout, jj_bin};
-use cairn_core_base::jj::JjEnv;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::SearchIndex;
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::SearchIndex;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -83,7 +83,7 @@ pub async fn straddle(
     let bin = jj_bin()?;
     let home = tempfile::tempdir().unwrap();
     let repo = tempfile::tempdir().unwrap();
-    let jj = cairn_core_base::jj::environment(&bin, home.path());
+    let jj = crate::jj::environment(&bin, home.path());
     let repository = std::fs::canonicalize(repo.path()).unwrap();
     let path = repository.as_path();
 
@@ -112,8 +112,8 @@ pub async fn straddle(
     // The store production resolves for this project: keyed by the same
     // repository path the project row carries, under the orchestrator's
     // config directory.
-    let store = cairn_core_base::jj::project_store_dir(home.path(), &repository);
-    cairn_core_base::jj::ensure_project_store(&jj, &store, &repository).unwrap();
+    let store = crate::jj::project_store_dir(home.path(), &repository);
+    crate::jj::ensure_project_store(&jj, &store, &repository).unwrap();
     jj.run(
         &store,
         &[
@@ -139,12 +139,12 @@ pub async fn straddle(
             // Through the same sanctioned barrier the runner uses, so the
             // sibling's advance reaches the branch ref exactly as a real
             // landing would.
-            cairn_core_base::jj::publish_logical_head_exported(
+            crate::jj::publish_logical_head_exported(
                 &jj,
                 &store,
                 "feature",
                 &base,
-                cairn_core_base::jj::ProposedPublication::DeltaCommit(sibling.into()),
+                crate::jj::ProposedPublication::DeltaCommit(sibling.into()),
                 None,
                 cairn_vcs::PublicationMode::Child {
                     description: "a sibling lands".into(),
@@ -254,9 +254,9 @@ pub async fn orchestrator_with_ports(
 pub async fn orchestrator_with_services(
     fx: &Straddle,
     ports: crate::surface_ports::SurfacePorts,
-    services: cairn_core_base::services::Services,
+    services: crate::services::Services,
 ) -> Orchestrator {
-    let db = cairn_core_base::storage::migrated_test_db("run-slot-publication-test.db").await;
+    let db = crate::storage::migrated_test_db("run-slot-publication-test.db").await;
     let repo_sql = fx.repository.to_string_lossy().replace('\'', "''");
     db.execute_script(format!(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
@@ -527,7 +527,7 @@ pub fn stage_upload(
         },
         base_commit: fx.base.clone(),
         delta_commit: fx.delta.delta_commit.clone(),
-        content_hash: cairn_codec::transfer::content_sha256(&pack),
+        content_hash: crate::orchestrator::object_plane::content_sha256(&pack),
         pack_checksum: validated.manifest.pack_checksum.clone(),
     };
     let now = std::time::SystemTime::now()

@@ -1,3 +1,20 @@
+//! Job-status recompute: the single writer of `job.status`.
+//!
+//! Job status is a projection (see [`crate::transitions::projection`]). This
+//! module gathers the facts a job's status derives from and writes the derived
+//! value as a cache, exactly as execution/issue status are recomputed beneath it.
+//!
+//! - [`recompute_job_status_conn`] gathers facts for one job and derives its
+//!   status without writing. Standalone jobs derive directly from live turns
+//!   and runs; execution-attached jobs additionally derive from DAG facts.
+//! - [`recompute_execution_jobs_conn`] sweeps every job in an execution in
+//!   topological order, writes the changed caches, recomputes execution + issue
+//!   status, and returns the diffs.
+//! - [`recompute_execution_jobs`] runs the sweep in a write transaction and
+//!   emits the follow-on effects (lifecycle messages, wakes, JobEnded, DAG
+//!   advancement) keyed by each derived edge. This is the single entry
+//!   point every former decider now calls.
+
 use super::*;
 use crate::models::{RecipeNode, RecipeNodeType, TurnState};
 use crate::transitions::outcome::{recompute_execution_status_conn, recompute_issue_status_conn};
@@ -9,14 +26,30 @@ use cairn_db::storage::StatementCache;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::LazyLock;
 
+/// Why a job's cached status moved.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ChangeCause {
+    /// The job's own facts moved: a turn ended, an artifact landed, an upstream
+    /// settled. These edges drive lifecycle messages, wakes, `JobEnded`, review
+    /// re-evaluation, and DAG advancement.
     Derived,
+    /// This unstarted node cannot run because a required dependency failed.
+    /// Its status is real, but it is not another independent failure event.
     InheritedFailure,
+    /// The job's issue is merged or closed, and the job settled to the outcome
+    /// it had already recorded (see [`settle_for_terminal_issue`]). Nothing new
+    /// happened to the work, so the change is published as a db-change only:
+    /// announcing it would replay completions on long-finished issues, and
+    /// advancing a resolved issue's DAG would launch work nobody can use.
     IssueResolved,
+    /// A boot repair settled a projection that a defective release left stale.
+    /// The work ended long ago, so the change is published as a db-change only:
+    /// announcing it would replay a completion nobody is waiting on, and
+    /// advancing on it would launch work the repair was never asked to start.
     Repaired,
 }
 
+/// A job whose derived status differs from its cached status.
 #[derive(Debug, Clone)]
 pub struct JobStatusChange {
     pub job_id: String,
@@ -25,11 +58,21 @@ pub struct JobStatusChange {
     pub issue_id: Option<String>,
     pub project_id: String,
     pub parent_job_id: Option<String>,
+    /// Carried so the scoped `jobs` db-change can invalidate the parent batch's
+    /// child-job query (`["child-jobs", parentToolUseId]`) without a cache scan.
     pub parent_tool_use_id: Option<String>,
+    /// When `to == Blocked` because the node ended its turn without its declared
+    /// output, a human-readable reason naming the missing artifact. None for
+    /// other Blocked causes (approval gate) and for non-Blocked changes.
     pub blocked_reason: Option<String>,
+    /// What moved the status. Only [`ChangeCause::Derived`] changes carry
+    /// follow-on effects beyond the db-change.
     pub cause: ChangeCause,
 }
 
+// A retained live run is not work after its own latest turn was stopped.
+// A newly admitted run still witnesses the resume gap, and a newer live turn
+// supplies liveness independently through TurnFacts::live.
 async fn has_active_run(cache: &StatementCache<'_>, job_id: &str) -> DbResult<bool> {
     static SQL: LazyLock<String> = LazyLock::new(|| {
         format!(
@@ -55,6 +98,7 @@ async fn has_active_run(cache: &StatementCache<'_>, job_id: &str) -> DbResult<bo
     Ok(cache.first(&SQL, (job_id,)).await?.is_some())
 }
 
+/// A committing call can record a batch while it still owns inline delivery.
 pub const INLINE_CAPTURE: &str = "its committing call is still waiting inline";
 
 async fn has_live_detached_batch(cache: &StatementCache<'_>, job_id: &str) -> DbResult<bool> {
@@ -99,10 +143,16 @@ impl JobStatusChange {
         }
     }
 
+    /// Whether this change carries effects beyond its db-change: lifecycle
+    /// messages, wakes, `JobEnded`, review re-evaluation, and DAG advancement.
+    /// A settlement onto a resolved issue never does.
     pub fn is_announced(&self) -> bool {
         self.cause == ChangeCause::Derived
     }
 
+    /// How a parent parked on this job should hear of it, when this change
+    /// settles a child terminally. A settlement onto a resolved issue wakes
+    /// nobody: the parent's issue is settling in the same sweep.
     pub fn parent_resume(&self) -> Option<crate::runtime::ParentResume> {
         self.parent_job_id.as_ref()?;
         if !self.to.is_terminal() {
@@ -117,14 +167,51 @@ impl JobStatusChange {
         }
     }
 
+    /// JobEnded fires for a top-level job reaching a terminal status.
+    /// Delegated children stay silent because they have a parent job.
     pub fn fires_job_ended(&self) -> bool {
         matches!(self.to, JobStatus::Complete | JobStatus::Failed) && self.parent_job_id.is_none()
     }
 
+    /// Missing required output is an internal Blocked gate, not a user-facing
+    /// lifecycle event. Other Blocked causes (approval/checkpoint gates) still
+    /// emit the normal blocked message.
+    ///
+    /// The missing-output cause is surfaced passively instead, read from the
+    /// same rule ([`blocked_on_missing_output`]) by `execution::missing_output`
+    /// in cairn-core for the census, the notification center and the node
+    /// summary. It is never sent as a message.
     pub fn emits_blocked_lifecycle_message(&self) -> bool {
         self.to == JobStatus::Blocked && self.blocked_reason.is_none()
     }
 
+    /// Whether this transition is one after which the issue may have gone
+    /// quiescent, and so should re-evaluate the parent's review wake
+    /// (CAIRN-2483). Every status this sweep can DERIVE in which a job has
+    /// stopped working qualifies; `Running` and `Pending` do not.
+    ///
+    /// `Blocked` is a full member of that set, not an afterthought (CAIRN-3347).
+    /// It is the status of a job parked at a confirmation gate — an agent that
+    /// wrote its declared artifact under a `User` confirm policy derives Blocked
+    /// rather than Complete — and a child stopping to ask for judgment is the
+    /// single most review-worthy thing it can do. `issue_settled` already counts
+    /// a blocked job as settled, so excluding it here contradicted the gate the
+    /// evaluator itself applies.
+    ///
+    /// `Cancelled` is a stopped status too, and is absent on purpose. Its derived
+    /// edges are settlements — of a job onto a merged or closed issue
+    /// ([`ChangeCause::IssueResolved`]) or of stranded work by a boot repair
+    /// ([`ChangeCause::Repaired`]) — and those changes are never announced (see
+    /// [`Self::is_announced`]): nothing new happened to the work. Archiving, the other way to Cancelled, is
+    /// an explicit sticky override written by `cancel_job_conn`, and the sweep
+    /// skips cancelled jobs before deriving anything.
+    ///
+    /// Archival is therefore covered elsewhere, and only partly: the startup
+    /// re-arm's candidate query filters stored status and so recovers archived
+    /// work at restart, but there is no live edge at the moment of archival.
+    /// Cancelling a `pending` DAG-ready job (the one state holding an issue
+    /// unsettled) can settle an issue with reviewable output and evaluate
+    /// nothing until the next status change — tracked in CAIRN-3349.
     pub fn settles_for_review(&self) -> bool {
         matches!(
             self.to,
@@ -141,9 +228,18 @@ struct SweepJob {
     issue_id: Option<String>,
     project_id: String,
     parent_tool_use_id: Option<String>,
+    /// Whether this is a thread's session job (see [`thread_session_sql`]).
     thread_session: bool,
 }
 
+/// SQL for "this row is a thread's session job", over a `jobs j` alias.
+///
+/// A thread's session is the one job whose status is liveness-only: it is a
+/// standing conversation, not work that completes. Tasks the thread spawns carry
+/// its `thread_id` too, but they are ordinary jobs and complete like any other,
+/// so ownership alone must not select this projection. The shape is
+/// [`cairn_db::lineage::SESSION_JOB_SHAPE`], the canonical session identity; the
+/// `CASE` folds its NULL (`uri_segment IS NULL`) into a plain 0.
 fn thread_session_sql() -> String {
     format!(
         "CASE WHEN j.thread_id IS NOT NULL AND {} THEN 1 ELSE 0 END",
@@ -151,6 +247,12 @@ fn thread_session_sql() -> String {
     )
 }
 
+/// The checkpoint gate for a node. A standalone checkpoint node runs a command
+/// gate; every other node's gate is its terminal (`context-out`) target's confirm
+/// policy — `User` blocks once the turn completes until the artifact is confirmed,
+/// `Auto` (or no contract) never blocks. The PR auto-confirm override (CAIRN-1219)
+/// is already baked into the resolver: a `pr` target forces `Auto`, so a
+/// PR-feeding node resolves to `None` here.
 fn gate_for(
     node: Option<&RecipeNode>,
     confirm_policy: Option<crate::models::ConfirmPolicy>,
@@ -164,17 +266,49 @@ fn gate_for(
     }
 }
 
+/// The turn truths a job's status derives from, read from the `turns` table in
+/// a single query so every answer comes from one snapshot. Confirmation is
+/// decoupled from run state: it keys off the unconfirmed artifact, not the job
+/// status. CAIRN-1576.
 #[derive(Debug, Clone, Default)]
 pub struct TurnFacts {
+    /// State of the job's work head (its pointer, past launches refused before
+    /// any process received them), or `None` when it has none.
+    /// Every liveness question is asked of this one state rather than of a
+    /// pre-reduced flag, so the questions below can never disagree about which
+    /// turn they are describing.
     pub work_state: Option<TurnState>,
+    /// State of the latest work turn that reached an outcome (`Complete` or
+    /// `Failed`), skipping later interrupted, cancelled, or yielded turns.
+    ///
+    /// Only a resolved issue reads this. A builder that completed and wrote its
+    /// `create-pr`, then had a post-merge launch refused, carries a later
+    /// cancelled turn; its recorded outcome is still the completion, and the
+    /// settlement must say Complete rather than Cancelled.
     pub outcome_state: Option<TurnState>,
+    /// End reason of the latest work turn (the turn `work_state` describes).
     pub work_end_reason: Option<crate::models::TurnEndReason>,
+    /// When the latest work turn (the turn `work_state` describes) ended, or
+    /// last moved if it never recorded an end. For a job blocked on a missing
+    /// output this is the moment the turn that owed it stopped.
     pub work_ended_at: Option<i64>,
+    /// The latest work turn was cut off by the watchdog's exact interrupt,
+    /// and the recovery that sent it still holds its claim on that turn
+    /// ([`WatchdogCut::Held`]).
     pub awaiting_watchdog_recovery: bool,
+    /// The latest work turn was cut off by the watchdog's exact interrupt,
+    /// and its recovery's claim was handed to the restart resume because the
+    /// runner that held it restarted ([`WatchdogCut::HandedToRestartResume`]).
+    /// The turn then reads as a restart cut: neither settled nor truncated, so
+    /// a node rests Pending and a thread session Idle until the resume
+    /// continues it.
     pub restart_resume_owed: bool,
 }
 
 impl TurnFacts {
+    /// Whether the latest work turn was cut off mid-work by the watchdog or
+    /// the provider rather than by an operator
+    /// ([`crate::models::TurnEndReason::truncates_work`]).
     pub fn work_truncated(&self) -> bool {
         !self.restart_resume_owed
             && self.work_state == Some(TurnState::Interrupted)
@@ -184,6 +318,21 @@ impl TurnFacts {
                 .is_some_and(crate::models::TurnEndReason::truncates_work)
     }
 
+    /// Whether the latest work turn is live (Running/Pending/Yielded). Host
+    /// waits (Yielded) read live, so a job waiting on one stays Running.
+    ///
+    /// So does a turn the watchdog's interrupt cut off while its recovery
+    /// still holds the claim on it, whether or not its run is still up. That
+    /// recovery decides what follows: it continues the job in a successor
+    /// turn, whose own end settles the job, or it releases the claim and
+    /// recomputes the job then. A claim whose runner restarted is handed to
+    /// the restart resume at boot instead, and the turn then reads as a
+    /// restart cut (`restart_resume_owed`), not as live. Until it decides,
+    /// no recompute may read the cut turn as the end of the job's work: the
+    /// session reader's turn-end runs concurrently with the recovery, and one
+    /// that won the race used to complete a node whose output was already
+    /// written (advancing its DAG), or rest a session idle, on a turn cut off
+    /// mid-work.
     pub fn live(&self) -> bool {
         matches!(
             self.work_state,
@@ -191,6 +340,15 @@ impl TurnFacts {
         ) || self.awaiting_watchdog_recovery
     }
 
+    /// Whether the latest work turn ended in an authoritative outcome — the
+    /// two states after which nothing is owed until something new starts.
+    /// `Yielded` is live work, and `Interrupted`/`Cancelled` are user-initiated
+    /// pauses that leave the job resumable, so neither settles it (deliberately
+    /// narrower than `TurnState::is_terminal`). A turn the watchdog or the
+    /// provider cut off settles it as the completion it used to be recorded
+    /// as: otherwise a warm process would pin the job Running over it, and a
+    /// task owing its `return` would never be asked for it. A watchdog cut
+    /// handed to the restart resume is owed a continuation, so it does not.
     fn latest_turn_settled(&self) -> bool {
         if self.restart_resume_owed {
             return false;
@@ -205,14 +363,35 @@ impl TurnFacts {
                 .is_some_and(crate::models::TurnEndReason::truncates_work))
     }
 
+    /// Whether the job has work in flight, given whether a run row is
+    /// `starting`/`live`.
+    ///
+    /// An active run is **session availability, not work**. A provider process
+    /// stays warm past a terminal artifact handoff on purpose — the session is
+    /// held open for a reply — so a warm run must never stand in for a turn that
+    /// already reached its outcome. Letting it pins an artifact producer Running
+    /// forever and the DAG never advances past a confirmed Plan or create-PR
+    /// (CAIRN-4742).
+    ///
+    /// It therefore supplies liveness only where there is no outcome to mask:
+    /// the real start/resume gap, where a run is admitted before its turn row
+    /// exists, or resumes past an interrupted/cancelled turn.
     pub fn work_live(&self, active_run: bool) -> bool {
         self.live() || (active_run && !self.latest_turn_settled())
     }
 }
 
+/// A turn a launch created and then cancelled before any process received it
+/// (`end_reason = 'launch_refused'`). Nothing ran in it, so it is an audit row,
+/// not the job's latest work: reading it as a cancelled work turn turned a
+/// refused resume of a Blocked or Complete node into a DAG-ready Pending one,
+/// which advancement claimed and cold-started (cairn/5387).
 const UNSERVED_LAUNCH: &str =
     "(state = 'cancelled' AND COALESCE(end_reason, '') = 'launch_refused')";
 
+/// The job's latest authoritative outcome (0) and whether a provider hold owns
+/// its current turn (1). The work turn is read separately, from the job's own
+/// pointer ([`cairn_db::job_head::work_head_turn_conn`]).
 const TURN_FACTS_SQL: &str = "SELECT o.state,
            EXISTS (
              SELECT 1 FROM jobs j JOIN turns t ON t.id=j.current_turn_id AND t.job_id=j.id
@@ -232,6 +411,8 @@ pub async fn turn_facts(
     turn_facts_with(&StatementCache::new(conn), job_id).await
 }
 
+/// [`turn_facts`], reading through statements prepared once for a pass over
+/// many jobs.
 pub(super) async fn turn_facts_with(
     cache: &StatementCache<'_>,
     job_id: &str,
@@ -257,13 +438,38 @@ pub(super) async fn turn_facts_with(
     Ok(turn_facts_from(work, outcome, provider_held, cut))
 }
 
+/// Who decides what follows a turn the watchdog's exact interrupt cut off,
+/// read from the turn's lease.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WatchdogCut {
+    /// A recovery holds its claim on the turn (`recovery_claimed`).
     Held,
+    /// The claim's runner restarted, and boot handed the cut to the restart
+    /// resume (`cairn_db::watchdog_handover`).
     HandedToRestartResume,
+    /// The recovery decided and released its claim, or there is none.
     Released,
 }
 
+/// The [`WatchdogCut`] of Cairn turn `turn_id`, the job's watchdog-cut work
+/// head.
+///
+/// Matched on the turn's run and session, not on the turn the lease names: a
+/// Claude or Antigravity lease names Cairn's turn, a Codex lease the
+/// provider's own, and every provider's job is continued by the recovery's
+/// successor turn. The only caller asks about a head the watchdog cut, so the
+/// claim on its run and session is the recovery that cut it; a newer turn
+/// there would be the head instead.
+///
+/// Whatever the run does meanwhile: a run that exits while the claim is held
+/// (a process that dies, or a runner restart) must not let its finalize
+/// settle the job before the recovery decides, which may be to resume the
+/// session in a new process. Every claim taken during this runner's boot is
+/// released by a recovery (`recover_provider_watchdog` in cairn-core), whose
+/// every exit recomputes the job, and a claim left by a recovery that died is
+/// taken again by the periodic watchdog reconciler once it is 300 seconds old.
+/// A claim taken before this runner booted is handed to the restart resume at
+/// boot instead, and the boot's re-derivation reads it here.
 async fn watchdog_cut_of(cache: &StatementCache<'_>, turn_id: &str) -> DbResult<WatchdogCut> {
     static SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
@@ -294,6 +500,8 @@ fn turn_facts_from(
     cut: WatchdogCut,
 ) -> TurnFacts {
     let state = |raw: Option<String>| raw.and_then(|s| s.parse::<TurnState>().ok());
+    // A provider hold owns the job's head explicitly. Whatever turn rows came
+    // after it, the held head is the live work.
     let work_state = if provider_held {
         Some(TurnState::Yielded)
     } else {
@@ -316,6 +524,9 @@ fn turn_facts_from(
     }
 }
 
+/// Stored status of the latest run for a job (newest by `created_at`, `rowid`),
+/// or `None` when no run exists yet. The turn-less completion path for an
+/// ephemeral call derives from this (a call establishes no DB turn).
 async fn latest_run_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -329,6 +540,8 @@ async fn latest_run_status_conn(
     rows.next().await?.map(|r| r.text(0)).transpose()
 }
 
+/// Terminal stored run statuses (the process has exited). Mirrors
+/// `RunStatus::is_terminal` plus the legacy stored spellings.
 fn is_terminal_run_status_str(status: &str) -> bool {
     matches!(
         status,
@@ -336,6 +549,23 @@ fn is_terminal_run_status_str(status: &str) -> bool {
     )
 }
 
+/// The job's required output artifact as one fact: `None` when the job has
+/// produced no such artifact, `Some(confirmed)` when it has.
+///
+/// Presence and confirmation are the same row's two truths, so they are read
+/// together: a separate presence probe could answer from a different snapshot
+/// than the confirm flag it is paired with. Keeping "absent" distinct from
+/// "present but awaiting confirmation" is what the `Option` carries — a bare
+/// `confirmed` bool conflates the two.
+///
+/// When the output contract names an artifact, only that name counts: a stray
+/// checkpoint artifact for the same job must not satisfy the gate, and a
+/// `context-self` living doc writing under its own name must never resolve the
+/// terminal one. The agent writes to `cairn:~/<name>`, stored as the artifact's
+/// `output_name` (see `store_artifact`), so `output_name` is the contract's
+/// `artifact_name`. Falls back to the job-scoped latest only when the contract
+/// is unnamed (a command checkpoint, whose seeded artifact has a NULL
+/// `output_name`).
 async fn artifact_fact(
     cache: &StatementCache<'_>,
     job_id: &str,
@@ -362,6 +592,9 @@ async fn artifact_fact(
     Ok(row.map(|r| r.i64(0)).transpose()?.map(|v| v != 0))
 }
 
+/// Whether the job was given up on for its missing output
+/// (`jobs.return_abandoned_at`): re-prompted once, it ended a later work turn
+/// that had seen the re-prompt without producing the output either.
 async fn output_abandoned_fact(cache: &StatementCache<'_>, job_id: &str) -> DbResult<bool> {
     Ok(
         match cache
@@ -377,6 +610,13 @@ async fn output_abandoned_fact(cache: &StatementCache<'_>, job_id: &str) -> DbRe
     )
 }
 
+/// Record a job's failure as a turn fact so the projection derives `Failed`.
+///
+/// Failure is a *turn* truth, not a job-status truth (the two-axis split). If the
+/// latest turn is still live it is failed in place; if it is already terminal
+/// (or absent), a synthetic terminal `failed` turn is appended so the projection
+/// reads `turn_failed`. Used by `mark_job_failed` and the no-recovery checkpoint
+/// rejection path — cases where the job has no recovery edge and must go terminal.
 pub async fn force_fail_job_turn_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -403,6 +643,7 @@ pub async fn force_fail_job_turn_conn(
                 .map(|s| s.is_terminal())
                 .unwrap_or(false) =>
         {
+            // Live turn: fail it in place.
             conn.execute(
                 "UPDATE turns SET state = 'failed', ended_at = ?1, updated_at = ?2 WHERE id = ?3",
                 params![now, now, turn_id.as_str()],
@@ -423,6 +664,8 @@ pub async fn force_fail_job_turn_conn(
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
         }
         other => {
+            // Terminal or absent: append a synthetic failed turn so the latest
+            // turn outcome is Failed. Carries the job's session if it has one.
             let (session_id, predecessor_id, sequence) = match other {
                 Some((turn_id, _state, session, seq)) => (session, Some(turn_id), seq + 1),
                 None => {
@@ -456,6 +699,8 @@ pub async fn force_fail_job_turn_conn(
                 ],
             )
             .await?;
+            // The synthetic turn does not head the job, so it opens no failure
+            // of its own; as a later turn it resolves the earlier ones.
             let _ = cairn_db::stored_status::notifications::turn_created(conn, job_id, now).await?;
             conn.on_commit(cairn_db::admission_hint::evidence_changed);
         }
@@ -463,6 +708,7 @@ pub async fn force_fail_job_turn_conn(
     Ok(())
 }
 
+/// Whether an issue is merged or closed: resolved, and so taking no more work.
 pub async fn issue_is_terminal_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -480,6 +726,9 @@ pub async fn issue_is_terminal_conn(
     Ok(rows.next().await?.is_some())
 }
 
+/// A node-backed job's derivation facts, gathered once for both the single-job
+/// derivation and the execution sweep so the two can never drift, plus what a
+/// missing-output Blocked reason names.
 struct NodeJobFacts {
     facts: JobFacts,
     turn: TurnFacts,
@@ -487,6 +736,10 @@ struct NodeJobFacts {
 }
 
 impl NodeJobFacts {
+    /// The same facts as a merged or closed issue reads them: nothing is live,
+    /// the outcome is the latest work turn that reached one, and no node keeps
+    /// standing (`long_running` rests Idle "until the issue is closed", and
+    /// this is that moment).
     fn at_terminal_issue(&self) -> JobFacts {
         let mut facts = self.facts.clone();
         facts.live_turn = false;
@@ -498,6 +751,8 @@ impl NodeJobFacts {
     }
 }
 
+/// Every per-job read goes through `cache`, so a sweep over many jobs prepares
+/// each of these questions once rather than once per job.
 #[allow(clippy::too_many_arguments)]
 async fn node_job_facts(
     cache: &StatementCache<'_>,
@@ -514,6 +769,11 @@ async fn node_job_facts(
     let node = snapshot.recipe.nodes.iter().find(|node| node.id == node_id);
     let dag_ready =
         is_action_node_ready_with(cache, execution_id, node_id, all_edges_db, node_map_db).await?;
+    // A node "requires output" when it has an effective output contract: the
+    // schema of its single context-out edge target (an ArtifactNode, or a
+    // downstream `pr`/action input port). This reuses the exact resolver that
+    // tells the agent what to write, so the completion gate and the instruction
+    // never drift.
     let downstream_schema =
         crate::inputs::find_downstream_artifact_schema_with_snapshot_conn(conn, snapshot, node_id)
             .await?;
@@ -524,8 +784,16 @@ async fn node_job_facts(
     let required_artifact_name = downstream_schema
         .as_ref()
         .and_then(|schema| schema.artifact_name.clone());
+    // The artifact fact is scoped to the terminal artifact name: a ctx-self
+    // living doc's confirm flag must never resolve the job's gate.
     let artifact = artifact_fact(cache, job_id, required_artifact_name.as_deref()).await?;
     let output_abandoned = output_abandoned_fact(cache, job_id).await?;
+    // Only a job that never had a turn row at all: a job whose only turn was
+    // a refused launch has no work state either, and its launch's run ended
+    // without attaching, which is not the job failing. Nor is a launch held
+    // for want of supply (`supply_held`) or until another operation's branch
+    // reservation is released (`reservation_held`): nothing has been decided
+    // about it.
     let run_failed_without_turn = if turn.work_state.is_none() {
         cache
             .first(
@@ -551,6 +819,9 @@ async fn node_job_facts(
         dag_ready,
         upstream_failed,
         live_turn: job_work_live(cache, job_id, &turn).await?,
+        // Interrupt/cancel is a user-initiated pause, NOT a failure: the job
+        // rests resumable (derives Pending) and never cascades to downstream.
+        // Only a genuine agent/process failure terminalizes.
         turn_failed: matches!(turn.work_state, Some(TurnState::Failed))
             || run_failed_without_turn
             || terminal_retry_without_output,
@@ -575,6 +846,9 @@ async fn node_job_facts(
     })
 }
 
+/// Own failure is the ordinary projection with dependency failure disabled.
+/// This includes an abandoned output contract, but never an inherited failure
+/// or a missing-output Blocked gate.
 pub(super) async fn node_failed_on_own_facts(
     cache: &StatementCache<'_>,
     job_id: &str,
@@ -598,6 +872,14 @@ pub(super) async fn node_failed_on_own_facts(
     Ok(derive_job_status(&gathered.facts) == JobStatus::Failed)
 }
 
+/// The artifact a node-less job owes, read from the contract that owns it — the
+/// same contracts [`reduce_delegated_child_job_conn`] completes against:
+/// - a delegated child that is a packet's result target owes its packet's
+///   artifact (an ephemeral call or a workflow);
+/// - any other delegated child (a `create_child_task` sub-agent) owes the fixed
+///   `result` artifact;
+/// - a standalone workflow owes its own persisted `output_contract`'s artifact;
+/// - anything else (a legacy node-less top-level job) owes nothing.
 async fn node_less_required_artifact_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -649,6 +931,15 @@ async fn node_less_required_artifact_conn(
     ))
 }
 
+/// The settled status of a job with no recipe node to read a contract from (a
+/// node-less delegated child or workflow, or a node no longer in its snapshot)
+/// on a resolved issue.
+///
+/// A job that owes an artifact settles exactly as the node-less reducer would
+/// complete it, read as the resolution reads facts: a completed outcome turn
+/// without the artifact is not Complete, and a turn-less ephemeral call
+/// completes on its artifact alone. A job that owes nothing settles from its
+/// turn outcome, keeping a Complete or Failed it already holds.
 async fn node_less_terminal_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -668,6 +959,8 @@ async fn node_less_terminal_status_conn(
         .await?
         .is_some();
     let (turn_complete, turn_failed) = if turn.work_state.is_none() {
+        // A turn-less call: its return artifact is its result, and a terminal
+        // run without one is its failure.
         let run_terminal = latest_run_status_conn(conn, job_id)
             .await?
             .map(|s| is_terminal_run_status_str(&s))
@@ -697,6 +990,22 @@ async fn node_less_terminal_status_conn(
     Ok(settle_for_terminal_issue(derive_job_status(&facts)))
 }
 
+/// Whether a `cancelled` job's cancel can only have come from a terminal
+/// resolution's stop, so the resolution's settlement and a later reopen may
+/// re-derive it.
+///
+/// `cancelled` is written four ways, and the job's own facts tell them apart
+/// without a marker column:
+/// - **supersession** freezes a whole execution, which the canonical fence
+///   then reports;
+/// - **node removal** archives a job whose node has left the snapshot;
+/// - **restart** archives prior attempts of a node that stays in the snapshot,
+///   beside a newer job for the same node;
+/// - the **resolution stop** cancels what was live or queued on the issue.
+///
+/// So a cancel is the resolution's when the job is not thread-owned, its
+/// execution is not superseded, and it is either node-less or the newest job
+/// of a node still in its snapshot.
 pub async fn is_resolution_cancel_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -720,6 +1029,7 @@ pub async fn is_resolution_cancel_conn(
         return Ok(false);
     }
     let Some(execution_id) = execution_id else {
+        // Neither archival nor supersession touches an execution-less job.
         return Ok(true);
     };
     if crate::canonical::fence_for_job_conn(conn, job_id)
@@ -731,6 +1041,8 @@ pub async fn is_resolution_cancel_conn(
     let Some(node_id) = recipe_node_id else {
         return Ok(true);
     };
+    // An execution with no readable snapshot cannot say whether the node was
+    // removed, so its cancel is not claimed for the resolution.
     let Ok(snapshot) = load_execution_snapshot_conn(conn, &execution_id).await else {
         return Ok(false);
     };
@@ -748,6 +1060,12 @@ pub async fn is_resolution_cancel_conn(
     Ok(newest.as_deref() == Some(job_id))
 }
 
+/// Derive the status a job settles to on a merged or closed issue.
+///
+/// A node-backed job derives from its normal facts as the resolution reads them
+/// ([`NodeJobFacts::at_terminal_issue`]), then [`settle_for_terminal_issue`]
+/// keeps Complete and Failed and cancels everything else. That keeps today's
+/// Complete rule exactly, output contract and User confirm gate included.
 pub async fn derive_terminal_issue_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -780,6 +1098,8 @@ pub async fn derive_terminal_issue_status_conn(
     node_less_terminal_status_conn(conn, job_id, current).await
 }
 
+/// An execution's snapshot with its nodes and edges in the shape readiness
+/// reads, prepared once for a single job's derivation.
 struct SnapshotGraph {
     snapshot: crate::models::ExecutionSnapshot,
     nodes: Vec<DbRecipeNode>,
@@ -823,6 +1143,8 @@ impl SnapshotGraph {
     }
 }
 
+/// Derive a node-backed job's status from its facts, ignoring the sticky
+/// overrides (`Cancelled`) that [`recompute_job_status_conn`] applies first.
 pub async fn derive_node_job_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -841,12 +1163,22 @@ pub async fn derive_node_job_status_conn(
     Ok(derive_job_status(&gathered.facts))
 }
 
+/// A job held Blocked because its turn ended without the output it owes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingOutput {
+    /// The artifact it owes (`plan`, `create-pr`), when its contract names one.
     pub output_name: Option<String>,
+    /// When the work turn that should have produced it ended.
     pub since: Option<i64>,
 }
 
+/// Whether a node-backed job is blocked on a missing output, read through the
+/// same facts and the same rule ([`blocked_on_missing_output`]) the sweep
+/// derives its status from, so the passive mark can never disagree with it.
+///
+/// Dependency failure is passed as `false`, as [`node_failed_on_own_facts_conn`]
+/// does: the missing-output gate is rung 3 of the projection and outranks the
+/// upstream cascade, so the answer does not depend on it.
 pub async fn missing_output_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -871,6 +1203,9 @@ pub async fn missing_output_conn(
     )
 }
 
+/// The log line a missing-output Blocked change carries, or `None` for every
+/// other change. Never a message: see
+/// [`JobStatusChange::emits_blocked_lifecycle_message`].
 fn missing_output_reason(
     derived: &JobStatus,
     facts: &JobFacts,
@@ -886,6 +1221,20 @@ fn missing_output_reason(
     })
 }
 
+/// Lift the jobs a terminal resolution cancelled back onto their facts, once
+/// their issue has reopened.
+///
+/// A job is lifted only when [`is_resolution_cancel_conn`] attributes its
+/// cancel to the resolution — not a node removal, a restart archive, or a
+/// supersession — and it is node-backed (a node-less child's status belongs
+/// to its reducer, not to this derivation). A lifted job takes the status
+/// its facts derive without any terminal input — an interrupted builder rests
+/// Pending exactly as it would on an active issue, and the next advance of its
+/// execution claims it. Each touched execution is then swept so its dependents
+/// re-derive against the lifted statuses.
+///
+/// Call this after the issue's own status has been recomputed off its
+/// resolution, or the sweep would still read the issue as resolved.
 pub async fn rederive_after_reopen_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,
@@ -990,6 +1339,14 @@ async fn load_sweep_jobs(
     Ok(jobs)
 }
 
+/// Write a derived job status, with the side effects its edge carries.
+///
+/// A derived edge into Cancelled closes the job's open sessions too, in the
+/// same write: every derived cancel comes through here (settling onto a
+/// resolved issue, the node-less default, the boot settlement of stranded
+/// jobs), and a cancelled job left holding an open session would take turns
+/// the cancel was meant to end and give the operator no reason when refused.
+/// The reason is the issue's resolution when it has one.
 pub async fn write_job_status(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -998,6 +1355,7 @@ pub async fn write_job_status(
 ) -> DbResult<()> {
     let now = chrono::Utc::now().timestamp();
     match to {
+        // Entering Running from Pending is a start — stamp started_at.
         JobStatus::Running if *from == JobStatus::Pending => {
             conn.execute(
                 "UPDATE jobs SET status = ?1, started_at = ?2, updated_at = ?3 WHERE id = ?4",
@@ -1050,11 +1408,19 @@ pub async fn write_job_status(
     Ok(())
 }
 
+/// Whether a job moving `from` -> `to` may release an execution the queue
+/// holds. Leaving `pending`/`running` may free an activity slot; ending from
+/// any nonterminal status also changes the execution's admission evidence.
+/// Head-turn transitions signal separately because job status can remain
+/// `running` while the head becomes parked or stopped.
 pub(crate) fn frees_capacity(from: &JobStatus, to: &JobStatus) -> bool {
     let working = |status: &JobStatus| matches!(status, JobStatus::Pending | JobStatus::Running);
     (working(from) && !working(to)) || (!from.is_terminal() && to.is_terminal())
 }
 
+/// Soft invariant check. Derivation is truth, so a surprising edge is logged for
+/// observability rather than blocking the write. Deliberately distinct text from
+/// the legacy "Invalid job transition" assertion.
 pub fn check_reachable(from: &JobStatus, to: &JobStatus, job_id: &str) {
     use JobStatus::*;
     let reachable = matches!(
@@ -1065,11 +1431,10 @@ pub fn check_reachable(from: &JobStatus, to: &JobStatus, job_id: &str) {
             | (Complete, Running | Pending)
             | (Failed, Running | Pending)
             | (Idle, Running | Pending | Complete | Failed | Blocked)
+            // Settling onto a merged or closed issue, and lifting off it again
+            // when the issue reopens.
             | (Pending | Running | Blocked | Idle, Cancelled)
-            | (
-                Cancelled,
-                Pending | Running | Blocked | Idle | Complete | Failed
-            )
+            | (Cancelled, Pending | Running | Blocked | Idle | Complete | Failed)
     );
     if !reachable {
         log::warn!("job-status projection: unexpected transition {from} -> {to} for {job_id}");
@@ -1103,6 +1468,7 @@ fn topo_order(node_ids: &[&str], control: &[(String, String)]) -> Vec<String> {
             }
         }
     }
+    // Cycle/disconnected safety: append any node the topo walk did not emit.
     for id in node_ids {
         if !order.iter().any(|o| o == id) {
             order.push((*id).to_string());
@@ -1111,6 +1477,8 @@ fn topo_order(node_ids: &[&str], control: &[(String, String)]) -> Vec<String> {
     order
 }
 
+/// Recompute one job's status from its facts without writing. The execution
+/// sweep computes the recipe-backed branch's same facts in bulk.
 pub async fn recompute_job_status_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1158,6 +1526,12 @@ pub async fn recompute_job_status_conn(
         .parse::<JobStatus>()
         .map_err(DbError::internal)?;
 
+    // Cancelled remains the explicit sticky override for every job, with one
+    // exception: on a merged or closed issue, a cancel the resolution's own stop
+    // wrote is re-derived, so a job that had already recorded its outcome (an
+    // idle coordinator whose work completed) settles to that outcome rather than
+    // to the stop's archive. Complete and Failed remain derivable for recipe
+    // jobs so a delayed retry can make them live again.
     if current_status == JobStatus::Cancelled {
         if let Some(issue_id) = issue_id.as_deref() {
             if issue_is_terminal_conn(conn, issue_id).await?
@@ -1176,14 +1550,26 @@ pub async fn recompute_job_status_conn(
         return Ok(current_status);
     }
 
+    // A closed thread's terminal outcome is durable. Being a thread's session
+    // changes how a resumable session rests, but it must not erase Complete or
+    // Failed merely because no process is currently live.
     if thread_session && current_status.is_terminal() {
         return Ok(current_status);
     }
 
+    // Execution-less terminal outcomes are explicit, sticky decisions. In
+    // particular, delegated parents resolve from the child job's terminal
+    // status, so recomputation must never turn that durable result into Idle.
     if execution_id.is_none() && current_status.is_terminal() {
         return Ok(current_status);
     }
 
+    // A merged or closed issue takes no more work: every job on it settles to
+    // the outcome it recorded, or to Cancelled. This precedes the delegated
+    // child and workflow early return below, so node-less children settle too
+    // rather than keeping whatever status they held at resolution. A thread's
+    // session job is excluded: dormancy governs it. Its tasks are ordinary jobs
+    // and settle like any other.
     if !thread_session {
         if let Some(issue_id) = issue_id.as_deref() {
             if issue_is_terminal_conn(conn, issue_id).await? {
@@ -1199,6 +1585,9 @@ pub async fn recompute_job_status_conn(
         }
     }
 
+    // Node-less delegated children and workflow jobs are reduced by
+    // reduce_delegated_child_job_conn; their status represents an outcome
+    // rather than the liveness-only projection used by true standalone jobs.
     if execution_id.is_none()
         && (parent_job_id.is_some() || agent_config_id.as_deref() == Some("workflow"))
     {
@@ -1208,6 +1597,10 @@ pub async fn recompute_job_status_conn(
     let cache = StatementCache::new(conn);
     let turn = turn_facts_with(&cache, job_id).await?;
 
+    // A thread's session job remains a session after it acquires a passive host
+    // execution. Its status is liveness-only in both shapes: live work runs,
+    // otherwise the warm session rests Idle. The thread's tasks carry its
+    // `thread_id` too, but they are ordinary jobs and derive from their facts.
     if thread_session {
         return Ok(if job_work_live(&cache, job_id, &turn).await? {
             JobStatus::Running
@@ -1216,6 +1609,10 @@ pub async fn recompute_job_status_conn(
         });
     }
 
+    // Other true standalone jobs have no DAG outcome to derive.
+    // Their status is only the cached answer to whether work is currently alive:
+    // a live head turn, admitted run, or detached batch means Running;
+    // otherwise the warm, resumable session is Idle.
     if execution_id.is_none() {
         return Ok(if job_work_live(&cache, job_id, &turn).await? {
             JobStatus::Running
@@ -1232,14 +1629,35 @@ pub async fn recompute_job_status_conn(
     derive_node_job_status_conn(conn, job_id, &execution_id, &recipe_node_id).await
 }
 
+/// Everything one execution sweep observed, for the effect emission that
+/// follows it.
+///
+/// The job diffs and the terminal edges are gathered together because they are
+/// the same transaction's findings. An edge cannot be recovered afterwards: by
+/// the time the write commits, "is this issue terminal" reads true forever, and
+/// only the sweep that crossed the boundary can say that it did.
 #[derive(Debug, Default)]
 pub struct RecomputeOutcome {
+    /// Job statuses this sweep rewrote.
     pub changes: Vec<JobStatusChange>,
+    /// Issues this sweep moved from non-terminal to terminal.
     pub newly_terminal_issue_ids: Vec<String>,
+    /// The swept execution's issue, if it has one.
     pub issue_id: Option<String>,
+    /// The swept execution's project, so the execution and issue changes it
+    /// announces can be scoped to one project's projections.
     pub project_id: Option<String>,
 }
 
+/// Sweep every job in an execution in topological order, writing changed caches
+/// and recomputing execution + issue status. Returns the diffs and the terminal
+/// edges for effect emission.
+///
+/// On a merged or closed issue the sweep settles instead of deriving: every
+/// non-cancelled job other than a thread's session — node-backed or not —
+/// takes the status [`derive_terminal_issue_status_conn`] would give it, with no
+/// DAG claim guard (no launch on a resolved issue is real work), and each change
+/// carries [`ChangeCause::IssueResolved`] so it is published quietly.
 pub async fn recompute_execution_jobs_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -1248,6 +1666,17 @@ pub async fn recompute_execution_jobs_conn(
     sweep_execution_jobs_conn(conn, execution_id, claimed_launch_job_ids, &HashSet::new()).await
 }
 
+/// [`recompute_execution_jobs_conn`] with a set of jobs to settle rather than
+/// derive, as a resolved issue settles all of its jobs.
+///
+/// A job in `settle_job_ids` is stranded work a defective release left cached
+/// non-terminal. It takes the settled status — its recorded Complete or Failed
+/// outcome, otherwise Cancelled — and its change carries
+/// [`ChangeCause::Repaired`]. Settling rather than re-deriving is what keeps a
+/// stranded job whose last turn was interrupted from deriving Pending and being
+/// relaunched by the next advance of its execution. A thread's session job and
+/// a cancelled job are never settled. Every other job in the execution derives
+/// exactly as [`recompute_execution_jobs_conn`] derives it.
 pub async fn sweep_execution_jobs_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -1269,12 +1698,18 @@ pub async fn sweep_execution_jobs_conn(
 enum ProjectionCause {
     Live,
     QuietRepair,
+    // Explicit unresolve already advanced the issue identity before lifting jobs.
     ExplicitReopen,
 }
 
+/// Whether a sweep is the whole of its write transaction.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum TransactionShare {
+    /// Nothing else writes in this transaction, so a sweep that changes no
+    /// job writes nothing at all and need not fence the execution row (see
+    /// [`crate::transitions::outcome::recompute_execution_status_if_changed_conn`]).
     Alone,
+    /// The caller may have changed status inputs in this transaction already.
     Shared,
 }
 
@@ -1303,6 +1738,8 @@ async fn project_execution_jobs_conn(
         .map(|e| (e.source_node_id.clone(), e.target_node_id.clone()))
         .collect();
 
+    // One statement cache for the whole sweep: the dependency analysis and the
+    // job walk below ask the same questions of every job.
     let cache = StatementCache::new(conn);
     let jobs = load_sweep_jobs(conn, execution_id).await?;
     let impossible =
@@ -1335,6 +1772,12 @@ async fn project_execution_jobs_conn(
 
     let mut changes = Vec::new();
 
+    // A thread's host execution is passive machinery, not a workflow that must
+    // complete. Thread session jobs are intentionally node-less in the modern
+    // empty-host recipe, so project every session job independently of the
+    // recipe's node order. This also covers historical hosts that did retain a
+    // recipe node id. The tasks a thread spawns live in the same execution but
+    // are ordinary delegated jobs: they derive through the DAG walk below.
     for j in jobs.iter().filter(|job| job.thread_session) {
         if j.status.is_terminal() {
             continue;
@@ -1373,9 +1816,16 @@ async fn project_execution_jobs_conn(
         for i in idxs {
             visited.insert(i);
             let j = &jobs[i];
+            // Thread sessions were projected above because modern hosts have no
+            // recipe node at all and session identity, not DAG position,
+            // defines them.
             if j.thread_session {
                 continue;
             }
+            // Cancelled jobs are archived (node removed or restarted, or the
+            // execution superseded): leave their status untouched and never let
+            // the projection re-derive them. The one exception is the cancel a
+            // resolution's stop wrote, which settles on the resolved issue.
             if j.status == JobStatus::Cancelled
                 && !(issue_terminal && is_resolution_cancel_conn(conn, &j.id).await?)
             {
@@ -1410,6 +1860,11 @@ async fn project_execution_jobs_conn(
                 )
             } else {
                 let derived = derive_job_status(&gathered.facts);
+                // Preserve Running only during the real start-gap. A pending
+                // turn or starting/live run already derives Running above; the
+                // remaining evidence is the orchestrator's in-memory launch
+                // claim. Once none of those facts exists, Running is stale and
+                // Pending must be written.
                 if current == JobStatus::Running
                     && derived == JobStatus::Pending
                     && claimed_launch_job_ids.contains(&j.id)
@@ -1427,6 +1882,9 @@ async fn project_execution_jobs_conn(
                 (derived, cause)
             };
             if derived != current {
+                // C4: distinguish Blocked-on-missing-output from Blocked-for-
+                // approval so the surfaced reason is actionable. The process is
+                // warm/idle; writing the artifact recomputes it to Complete.
                 let blocked_reason = missing_output_reason(
                     &derived,
                     &gathered.facts,
@@ -1446,6 +1904,10 @@ async fn project_execution_jobs_conn(
         }
     }
 
+    // The DAG walk above reaches only jobs whose node is in the snapshot. On a
+    // resolved issue every other job settles too — node-less delegated children,
+    // and nodes no longer in the snapshot — from its turn outcome alone, and so
+    // does any such job a repair asked to settle.
     if issue_terminal || !settle_job_ids.is_empty() {
         for (i, j) in jobs.iter().enumerate() {
             if visited.contains(&i) || j.thread_session {
@@ -1506,6 +1968,8 @@ async fn project_execution_jobs_conn(
         for change in &mut changes {
             change.cause = ChangeCause::Repaired;
         }
+        // Suppress the resolution edge as well as job-level effects, durably:
+        // a later boot must not interpret this repair as a missed live notice.
         if let Some(issue_id) = issue_id.as_deref() {
             conn.execute(
                 "UPDATE issues SET quiet_failure_generation = resolution_generation
@@ -1524,6 +1988,12 @@ async fn project_execution_jobs_conn(
     })
 }
 
+/// An execution's snapshot for a sweep, or `None` when the snapshot itself
+/// cannot be projected: absent, or a stored value that no longer parses
+/// (both are [`DbError::Row`]). The sweep leaves such an execution as it is,
+/// since no later attempt could do better. Every other error, a failed or
+/// interrupted read among them, fails the sweep, so its waiting callers and
+/// its execution's repair debt see that it covered nothing.
 async fn load_projectable_snapshot_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -1538,6 +2008,8 @@ async fn load_projectable_snapshot_conn(
     }
 }
 
+/// An execution's issue and project. `executions.project_id` is nullable on
+/// older rows, so the issue supplies it.
 async fn execution_placement_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -1556,6 +2028,28 @@ async fn execution_placement_conn(
     }
 }
 
+/// Terminalize a node-less delegated child job (an ephemeral call, a workflow,
+/// or a packet-less `create_child_task` sub-agent such as a cross-node task)
+/// directly from its turn + artifact facts.
+///
+/// The execution sweep ([`recompute_execution_jobs_conn`]) only reduces jobs
+/// bound to a recipe node; it iterates the snapshot's recipe nodes and touches a
+/// job only through its `recipe_node_id`. A delegated child that carries a
+/// *pre-materialized* packet (`create_call_packet` — an ephemeral call or a
+/// workflow) has `recipe_node_id IS NULL` and is never lowered into a synthetic
+/// node, so it never appears in the sweep and [`recompute_job`] is a silent
+/// no-op for it. Without this its job status stays `running` after its run
+/// finalizes; its delegated packet (which resolves off the child's JOB status in
+/// `refresh_packet_state`) then never reaches a terminal state, and a durably
+/// suspended caller blocked on the resume gate hangs forever (CAIRN-2559).
+///
+/// This closes that gap: run it at the same turn-end sites as `recompute_job`,
+/// immediately before `try_resume_delegated_parent`, so the resolved packet
+/// wakes the caller in the same finalize pass. Returns the terminal status it
+/// wrote, or `None` when there was nothing to do — a node-backed job (the
+/// sweep's responsibility), a top-level job, an already-terminal child, or a
+/// non-terminal outcome (a live turn, or a crash whose interrupted turn must
+/// stay resumable so re-dispatch can replay).
 pub async fn reduce_delegated_child_job_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1563,6 +2057,9 @@ pub async fn reduce_delegated_child_job_conn(
     reduce_delegated_child_job_with_caller_gone_conn(conn, job_id, false).await
 }
 
+/// Reduce a delegated child after the caller's liveness has been established.
+/// `caller_gone` is positive proof supplied by the host, never an age heuristic.
+/// It permits settlement of packet-backed calls that never acquired a run.
 pub async fn reduce_delegated_child_job_with_caller_gone_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1593,6 +2090,13 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
     else {
         return Ok(None);
     };
+    // Node-backed jobs (including the synthetic `delegated-*-agent` nodes the DAG
+    // expander mints for Task-tool delegations) are the execution sweep's
+    // responsibility. A pre-materialized node-less delegated CHILD needs this
+    // direct reduction; so does a **standalone workflow** — a top-level node-less
+    // workflow job (`parent_job_id IS NULL`, agent_config_id 'workflow') launched
+    // from the UI with no caller (CAIRN-2651), which the sweep skips just the
+    // same. A parent-less non-workflow top-level job stays the sweep's job.
     if recipe_node_id.is_some() {
         return Ok(None);
     }
@@ -1609,6 +2113,12 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
         return Ok(None);
     }
 
+    // The artifact this job owes, from the contract that owns it: a packet's
+    // result target owes its packet's artifact, a packet-less child (a
+    // `create_child_task` sub-agent) owes the fixed `result`, and a standalone
+    // workflow owes its own persisted contract's artifact. The completion gate
+    // below requires that artifact, so a child that never wrote it derives
+    // Blocked, which this reducer never writes.
     let Some(required_name) = node_less_required_artifact_conn(conn, job_id).await? else {
         return Ok(None);
     };
@@ -1624,6 +2134,8 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
         }
         None => None,
     };
+    // Work-turn filtering excludes refused launches, which do not make a job
+    // turnless: this rule requires the absence of every turn row.
     let no_turn = {
         let mut rows = conn
             .query("SELECT 1 FROM turns WHERE job_id = ?1 LIMIT 1", (job_id,))
@@ -1637,6 +2149,8 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
         return Ok(None);
     }
     let output_abandoned = output_abandoned_fact(&cache, job_id).await?;
+    // Turnless calls settle by their owed artifact, but only once every run is
+    // inactive. An older live run must not be hidden by a newer terminal run.
     let detached = has_live_detached_batch(&cache, job_id).await?;
     let facts = if no_turn {
         if detached || has_active_run(&cache, job_id).await? {
@@ -1683,6 +2197,12 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
         }
     };
     let derived = derive_job_status(&facts);
+    // Only write a packet-resolving terminal. A live turn (still running) or a
+    // crash whose turn is interrupted derives non-terminal — leave the job
+    // resumable so re-dispatch can replay, exactly as the sweep leaves a
+    // node-backed crash resumable. `Blocked` (a completed turn owing an
+    // unwritten output) is likewise left in place: the run had no artifact, so
+    // the failure branches route through `fail_run` (turn Failed) instead.
     if !matches!(derived, JobStatus::Complete | JobStatus::Failed) || derived == current {
         return Ok(None);
     }
@@ -1699,6 +2219,7 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
                 .transpose()?
         };
         if let Some((run_id, status)) = run {
+            // Only fixed stored statuses enter this prose, never provider text.
             let cause = if status == "crashed" {
                 "never started a turn; its run crashed"
             } else {
@@ -1724,6 +2245,11 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
         )
         .await?;
     }
+    // A standalone workflow's terminal status must roll up into its OWN execution
+    // + issue anchor. A delegated child's execution is recomputed by the resuming
+    // caller's turn-end sweep instead; a standalone workflow has no caller, so
+    // without this its anchor issue/execution would stay `running` forever after
+    // the node terminalizes.
     if let (true, Some(execution_id)) = (is_standalone_workflow, execution_id.as_deref()) {
         recompute_execution_status_conn(conn, execution_id).await?;
         if let Some(issue_id) = execution_issue_id_conn(conn, execution_id).await? {
@@ -1733,6 +2259,9 @@ pub async fn reduce_delegated_child_job_with_caller_gone_conn(
     Ok(Some(derived))
 }
 
+/// Recompute one job by id. Recipe-backed jobs route through their execution
+/// sweep; standalone jobs write the direct liveness projection through this same
+/// entry point so every caller has one answer to "what is this job's status?".
 pub fn recompute_job(runtime: &WorkflowRuntime, job_id: &str) -> Result<(), String> {
     let owning_db = runtime.database(WorkflowOwner::Job(job_id))?;
     let db = owning_db.clone();
@@ -1797,6 +2326,10 @@ pub fn recompute_job(runtime: &WorkflowRuntime, job_id: &str) -> Result<(), Stri
     Ok(())
 }
 
+/// Owning-db wrapper around [`reduce_delegated_child_job_conn`] for the turn-end
+/// callers that hold an `Orchestrator` + `job_id`. Emits a coarse `jobs`/
+/// `executions` change on a write so the workflow monitoring panel's spinner
+/// clears. Node-backed / non-terminal cases are a cheap no-op.
 pub fn reduce_delegated_child_job(
     runtime: &WorkflowRuntime,
     job_id: &str,
@@ -1834,12 +2367,44 @@ pub fn reduce_delegated_child_job(
     Ok(derived)
 }
 
+/// Startup safety net for the CAIRN-2559 stuck shape: a node-less delegated
+/// child with a turn that finalized its run but whose job status was never
+/// terminalized — run terminal, job `running`, caller `blocked`. The forward fix
+/// (reduce at finalize) prevents this going forward, but a host that crashed
+/// under the old code is left holding it, and `redispatch_crashed_workflows`
+/// only re-spawns workflows whose latest run is NON-terminal, so it never
+/// revisits this shape. For each stuck child, reduce its status from its
+/// turn+artifact and — if that terminalized it — fire the resume gate so the
+/// durably suspended caller wakes. Idempotent and self-gating: reduce no-ops
+/// once terminal, and resume no-ops when there is no suspended parent to wake.
+/// Best-effort over EVERY open database (local + team replicas): a team-owned
+/// workflow/call writes its job, run, turns, artifacts, and execution snapshot
+/// into the team's replica (the forward paths route through
+/// `owning_db_for_job(parent_job_id)`), so a local-only scan would miss a stuck
+/// team child entirely. `reduce`/`resume` already route by job id, so only the
+/// candidate discovery has to fan out across databases. Errors are logged, never
+/// fatal. Turnless packet calls belong to the host's liveness-guarded sweep
+/// and restart reduction, not this parked-parent recovery path.
 pub async fn heal_stuck_delegated_children(runtime: &WorkflowRuntime) {
+    // A job lives in exactly one database, so fan the candidate scan out across
+    // every open replica and route the repair per job id.
     let mut stuck: Vec<String> = Vec::new();
     for db in runtime.host.databases().await {
         match db
             .read(|conn| {
                 Box::pin(async move {
+                    // Scope to the genuine hang: a node-less child whose latest
+                    // run is terminal and either
+                    // - whose parent is durably suspended on the resume gate —
+                    //   its `current_turn_id` is the yielded dependency anchor
+                    //   (current shape) or a pending successor written by an
+                    //   older build; or
+                    // - that is packet-less (a `create_child_task` sub-agent):
+                    //   nobody waits on it, but with its run over no later turn
+                    //   end will ever settle it.
+                    // This deliberately excludes a packet-backed child whose
+                    // caller already moved on (e.g. a fast call resolved inline),
+                    // which needs no wake.
                     let mut rows = conn
                         .query(
                             "SELECT j.id, j.execution_id, EXISTS (
@@ -1931,12 +2496,26 @@ pub async fn heal_stuck_delegated_children(runtime: &WorkflowRuntime) {
     }
 }
 
+/// Release parents left parked on delegated children that have all finished.
+///
+/// The backstop for every resume edge: a parent whose head turn is yielded on
+/// `dependency_wait`, whose blocking packets of one origin anchored to that turn
+/// all name a child job that is terminal, has nothing left to wait for, yet a parked parent declines
+/// steering, so nothing else can wake it. Each is resumed in Repair mode
+/// through one of its children; the resume's sibling gate and exact-anchor
+/// claim make a repeat, or a race with a live resume, deliver once. Fans out
+/// over every open database. Returns how many parents it asked to resume.
 pub async fn heal_parked_parents(runtime: &WorkflowRuntime) -> usize {
     let mut parked: Vec<(String, String)> = Vec::new();
     for db in runtime.host.databases().await {
         let scan = db
             .read(|conn| {
                 Box::pin(async move {
+                    // Grouped as the resume gate groups siblings: the parent,
+                    // its anchor, and the packet's origin, over blocking
+                    // packets only. A background packet shares the anchor but
+                    // nobody is parked on it, and a Repair resume through one
+                    // returns at once, so it must be neither chosen nor waited on.
                     let mut rows = conn
                         .query(
                             "SELECT pj.id, MIN(p.result_artifact_job_id)
@@ -1982,6 +2561,10 @@ pub async fn heal_parked_parents(runtime: &WorkflowRuntime) -> usize {
     parked.len()
 }
 
+/// Settle only canonical, started work with positively impossible pending
+/// descendants. Already-projected failures are historical repair; failure facts
+/// not yet projected stay live so neither a sweep nor a restart can silence them.
+/// Eligibility and projection share the owning write transaction.
 pub async fn heal_failed_dependencies_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -2035,6 +2618,9 @@ pub async fn heal_failed_dependencies_conn(
     .await
 }
 
+/// A bounded jobs-index scan on each owning database. Snapshot reads happen
+/// only after candidate discovery, and each candidate is rechecked under write.
+/// Keyset pages let stale conservative candidates coexist with later repairs.
 pub async fn heal_failed_dependencies(runtime: &WorkflowRuntime) {
     const PAGE_SIZE: u32 = 32;
     const MAX_PAGES: usize = 8;
@@ -2067,8 +2653,9 @@ pub async fn heal_failed_dependencies(runtime: &WorkflowRuntime) {
             let full_page = candidates.len() == PAGE_SIZE as usize;
             for execution_id in candidates {
                 after = execution_id.clone();
-                // WHY: Serialize, so this repair queues behind the execution's live sweeps
-                // instead of racing them.
+                // A repair sweep with its own projection cause: it waits its
+                // turn behind the execution's live sweeps rather than racing
+                // them, and is released before it publishes.
                 let turn = runtime
                     .sweeps
                     .enter(db.path(), &execution_id, super::Admission::Serialize)
@@ -2085,6 +2672,8 @@ pub async fn heal_failed_dependencies(runtime: &WorkflowRuntime) {
                 drop(turn);
                 match result {
                     Ok(outcome) => {
+                        // Historical repairs carry only invalidation. A live
+                        // failure caught before projection needs normal delivery.
                         if let Err(error) =
                             publish_recompute_outcome(runtime, &execution_id, outcome)
                         {
@@ -2106,6 +2695,13 @@ pub async fn heal_failed_dependencies(runtime: &WorkflowRuntime) {
     }
 }
 
+/// The single entry point every former decider calls: run the execution sweep in
+/// a write transaction, then emit the follow-on effects keyed by each derived edge.
+///
+/// Concurrent callers for one execution are admitted by
+/// [`super::ExecutionSweeps`]: at most one sweep runs and one waits, and every
+/// other caller returns once the waiting sweep, which began after it arrived,
+/// has committed and been published.
 pub fn recompute_execution_jobs(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -2113,6 +2709,17 @@ pub fn recompute_execution_jobs(
     sweep_execution_jobs(runtime, execution_id, HashSet::new()).map(|_| ())
 }
 
+/// Sweep every execution whose last sweep failed or was cancelled. A failed
+/// sweep rolls back and publishes nothing, so when it was its execution's last
+/// event nothing else would sweep that execution again before a restart.
+///
+/// The debt is listed, not taken: only a sweep that commits after the debt's
+/// newest caller clears it, so a repair that fails anywhere, before reaching
+/// the gate included, leaves it for the next pass. Run by the repair loop
+/// beside the process sweep, one pass at a time, which also logs the gate's
+/// activity. A pass repairs its owed executions one after another, so one
+/// whose repair waits behind a long queue at its gate, or on write retries,
+/// delays the repair of the others past the loop's 30 seconds.
 pub fn repair_owed_sweeps(runtime: &WorkflowRuntime) -> usize {
     runtime.sweeps.report();
     let owed = runtime.sweeps.owed_executions();
@@ -2124,6 +2731,8 @@ pub fn repair_owed_sweeps(runtime: &WorkflowRuntime) -> usize {
     owed.len()
 }
 
+/// Take a turn at `execution_id`'s sweep on `db` from synchronous code. See
+/// [`super::ExecutionSweeps::enter`].
 pub(super) fn enter_sweep(
     runtime: &WorkflowRuntime,
     db: &LocalDb,
@@ -2136,13 +2745,22 @@ pub(super) fn enter_sweep(
     run_advancement_db(async move { Ok(sweeps.enter(&path, &execution_id, admission).await) })
 }
 
+/// Boot repair for stranded work: sweep `execution_id` once, settling the jobs
+/// in `settle_job_ids` (see [`sweep_execution_jobs_conn`]) while every other job
+/// derives as usual, and return the status changes. Settled changes carry
+/// [`ChangeCause::Repaired`]: they announce nothing and advance nothing.
+///
+/// A parent still parked on a settled job is woken here, in
+/// [`crate::runtime::ParentResume::Repair`] mode, on the caller's thread, and
+/// publishing does not also dispatch that resume. Boot repair holds no launch
+/// lock, so the resume can run inline, and every repaired result has reached its
+/// parent, led by its delayed-delivery notice, before this returns. The caller
+/// does not resume the parent itself.
 pub fn settle_stranded_jobs(
     runtime: &WorkflowRuntime,
     execution_id: &str,
     settle_job_ids: &HashSet<String>,
 ) -> Result<Vec<JobStatusChange>, String> {
-    // WHY: boot repair holds no launch lock, so these parents resume inline
-    // before this returns; publishing leaves them to this caller.
     let changes = sweep_execution_jobs(runtime, execution_id, settle_job_ids.clone())?;
     for change in changes
         .iter()
@@ -2160,6 +2778,10 @@ pub fn settle_stranded_jobs(
     Ok(changes)
 }
 
+/// The one effect path for an execution sweep: write the projection in a
+/// transaction, publish it, and advance the DAG on an announced completion.
+/// Jobs in `settle_job_ids` are settled, and their parents are resumed by
+/// [`settle_stranded_jobs`], not by the publish.
 fn sweep_execution_jobs(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -2167,15 +2789,19 @@ fn sweep_execution_jobs(
 ) -> Result<Vec<JobStatusChange>, String> {
     let execution_id_owned = execution_id.to_string();
     let db = runtime.database(WorkflowOwner::Execution(&execution_id_owned))?;
+    // A settle set is this caller's own parameter, so its sweep cannot be
+    // answered by anyone else's.
     let admission = if settle_job_ids.is_empty() {
         super::Admission::Coalesce
     } else {
         super::Admission::Serialize
     };
     let Some(turn) = enter_sweep(runtime, &db, execution_id, admission)? else {
+        // Covered: a sweep that began after this call arrived has committed
+        // and published every change this caller's facts imply.
         return Ok(Vec::new());
     };
-    // WHY: read after admission so the launch claims are current when the sweep begins.
+    // Read once admitted, so the claims are current when the sweep begins.
     let claimed_launch_job_ids = runtime.host.claimed_launch_job_ids();
     let settling = settle_job_ids.clone();
     let outcome = run_advancement_db(async move {
@@ -2199,8 +2825,8 @@ fn sweep_execution_jobs(
         .map_err(|e| e.to_string())
     })?;
 
-    // WHY: released before publishing, which can recompute this execution again
-    // and would otherwise wait on its own turn.
+    // Released before publishing: publishing can recompute this execution
+    // again, and must not wait on its own turn.
     let completion = turn.committed();
     let changes = publish_outcome(runtime, execution_id, outcome, &settle_job_ids);
     runtime.host.execution_swept(execution_id);
@@ -2208,6 +2834,8 @@ fn sweep_execution_jobs(
     changes
 }
 
+/// Publish only after the owning transaction has committed all projections.
+/// Failure writers use this same path without opening a second write window.
 pub(super) fn publish_recompute_outcome(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -2216,6 +2844,8 @@ pub(super) fn publish_recompute_outcome(
     publish_outcome(runtime, execution_id, outcome, &HashSet::new())
 }
 
+/// [`publish_recompute_outcome`], leaving the parent resume of each job in
+/// `resumed_by_caller` to the caller.
 fn publish_outcome(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -2240,6 +2870,10 @@ fn publish_outcome(
         .iter()
         .any(|change| change.is_announced() && change.to == JobStatus::Complete);
 
+    // Any terminal job in the sweep can unblock downstream DAG work; fire one
+    // AdvanceDag for the execution (reduce_dag is idempotent). A settlement
+    // onto a resolved issue never does: its downstream is settling in the same
+    // sweep, and nothing on a resolved issue may be claimed.
     if advance {
         let runtime = runtime.clone();
         let execution_id = execution_id.to_owned();
@@ -2253,6 +2887,14 @@ fn publish_outcome(
     Ok(outcome.changes)
 }
 
+/// Wake the parent of a delegated child this sweep settled, on its own thread.
+///
+/// Every settlement passes through here, not only the turn ends that also
+/// resume explicitly: a boot reproject, a sweep. A stranded-job repair is the
+/// one exception: [`settle_stranded_jobs`] resumes inline instead. Off the
+/// caller's thread because the resume may launch the parent's next turn, and a
+/// recompute can run under locks that launch would also take. The resume's
+/// anchor claim makes a race with an explicit resume deliver once.
 fn dispatch_parent_resume(
     runtime: &WorkflowRuntime,
     job_id: &str,
@@ -2260,9 +2902,6 @@ fn dispatch_parent_resume(
 ) {
     let runtime = runtime.clone();
     let thread_job_id = job_id.to_string();
-    // WHY: the resume may launch the parent's next turn, and a recompute can run
-    // under locks that launch also takes. The resume's anchor claim makes a race
-    // with an explicit resume deliver once.
     let spawned = std::thread::Builder::new()
         .name("settled-child-resume".to_string())
         .spawn(move || {
@@ -2331,6 +2970,10 @@ mod gate_tests {
         );
     }
 
+    /// cairn/4634: a warm process is session availability, not work, past a
+    /// turn the watchdog or the provider cut off, exactly as past a completed
+    /// one. An operator's interrupt still reads as resumable, so a warm run
+    /// keeps it Running through the resume gap.
     #[test]
     fn a_truncated_turn_is_settled_so_a_warm_run_does_not_pin_it_running() {
         for reason in [
@@ -2346,6 +2989,8 @@ mod gate_tests {
             assert!(!turn.work_live(true));
             assert!(turn.work_truncated());
         }
+        // Until the recovery that cut it off decides, the cut turn is the
+        // job's live work, whatever its run.
         let claimed = TurnFacts {
             work_state: Some(TurnState::Interrupted),
             work_end_reason: Some(crate::models::TurnEndReason::WatchdogRecovery),
@@ -2354,6 +2999,9 @@ mod gate_tests {
         };
         assert!(claimed.live());
         assert!(claimed.work_live(false));
+        // A claim whose runner restarted, handed to the restart resume, reads
+        // as a restart cut: owed a continuation, so neither settled nor
+        // truncated, and not live work either.
         let handed_over = TurnFacts {
             work_state: Some(TurnState::Interrupted),
             work_end_reason: Some(crate::models::TurnEndReason::WatchdogRecovery),
@@ -2434,6 +3082,10 @@ mod gate_tests {
         assert!(!change.fires_job_ended());
     }
 
+    /// A completed turn and a watchdog- or provider-truncated one owe their
+    /// output alike, and neither announces the block. The truncated case once
+    /// fell outside a hand-written copy of the rule and emitted "blocked
+    /// waiting for approval" for a job nobody could approve.
     #[test]
     fn missing_output_block_does_not_emit_lifecycle_message() {
         let owed = |turn_complete: bool, turn_truncated: bool| JobFacts {
@@ -2490,6 +3142,9 @@ mod gate_tests {
         assert!(change.emits_blocked_lifecycle_message());
     }
 
+    // The gate is now driven by the resolved terminal (context-out) target's
+    // confirm policy, not an inline node schema. A `pr` target is already forced
+    // to Auto by the resolver, so a PR-feeding node arrives here as `Auto`.
     #[test]
     fn user_policy_is_confirm_gate() {
         let node = agent_node(None);
@@ -2528,6 +3183,7 @@ mod gate_tests {
             decision_config: None,
             context_config: None,
         };
+        // A checkpoint node is a command gate regardless of confirm policy.
         assert_eq!(gate_for(Some(&node), None), CheckpointGate::Command);
     }
 }
@@ -2553,6 +3209,8 @@ mod turnless_settlement_tests {
         )
         .await
         .unwrap();
+        // One migrated DB, no repository or process fixture. Each case gets its
+        // own child and packet so the assertions also exercise replay.
         for (index, runs, turn, artifact, caller_gone, expected) in [
             (
                 0,
@@ -2671,6 +3329,9 @@ mod turn_facts_tests {
     use super::*;
     use cairn_db::job_head::{WorkHead, WORK_HEAD_WALK_LIMIT};
 
+    /// The timestamp-ordered form the facts were read with before the job's
+    /// pointer became their authority. A job whose pointer was never set must
+    /// still read identically.
     fn per_column_sql() -> String {
         format!(
             "SELECT
@@ -2693,6 +3354,8 @@ mod turn_facts_tests {
         )
     }
 
+    /// What the pre-pointer form read for `job`, with the work turn either as
+    /// it chose it or replaced by `head`.
     async fn expected_facts(
         conn: &cairn_db::storage::TrackedConnection,
         job: &str,
@@ -2769,6 +3432,8 @@ mod turn_facts_tests {
         Ok(())
     }
 
+    /// (suffix, state, start_reason, sequence, created_at, end_reason,
+    /// ended_at, yield_reason, predecessor suffix).
     type Turn = (
         &'static str,
         &'static str,
@@ -2782,8 +3447,11 @@ mod turn_facts_tests {
     );
 
     enum Expect {
+        /// The pointer was never set: identical to the pre-pointer form.
         Legacy,
+        /// The work turn is this suffix's turn, or none.
         Head(Option<&'static str>),
+        /// The read fails visibly, naming this.
         Error(&'static str),
     }
 
@@ -2942,6 +3610,8 @@ mod turn_facts_tests {
                 )],
                 Expect::Head(Some("a")),
             ),
+            // Whole-second ties across a rotation, the old session's turn
+            // carrying the higher sequence: the pointer still decides.
             (
                 "tie-with-higher-old-sequence",
                 Some("b"),
@@ -2971,6 +3641,8 @@ mod turn_facts_tests {
                 ],
                 Expect::Head(Some("b")),
             ),
+            // A head refused before any process received it is passed over
+            // through its explicit predecessor, not by timestamp.
             (
                 "refused-head-steps-back",
                 Some("c"),
@@ -3134,6 +3806,9 @@ mod turn_facts_tests {
         }
     }
 
+    /// A claimed recovery holds a watchdog-cut head live whatever turn its
+    /// lease names: a Codex lease names the provider's turn, which no `turns`
+    /// row carries. Released, the cut turn settles.
     #[tokio::test]
     async fn a_claim_on_the_cut_turns_run_holds_it_whatever_turn_the_lease_names() {
         let db = facts_db().await;
@@ -3176,6 +3851,8 @@ mod turn_facts_tests {
         .unwrap();
     }
 
+    /// A pointer naming another job's turn and a chain of refused launches
+    /// past the bound fail visibly; neither falls back to a guessed turn.
     #[tokio::test]
     async fn a_broken_pointer_or_an_overlong_refused_chain_fails_visibly() {
         let db = facts_db().await;
@@ -3195,6 +3872,8 @@ mod turn_facts_tests {
                 let error = turn_facts(conn, "foreign").await.expect_err("foreign").to_string();
                 assert!(error.contains("another job"), "{error}");
 
+                // Exactly the bound of refused launches is walked to its end
+                // (no turn a process received); one more is past it.
                 let mut predecessor: Option<String> = None;
                 for link in 0..=WORK_HEAD_WALK_LIMIT {
                     if link == WORK_HEAD_WALK_LIMIT {

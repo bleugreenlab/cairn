@@ -185,8 +185,6 @@ mod dead_air_tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod handoff_followup_tests;
 #[cfg(test)]
-mod operator_command_handoff_tests;
-#[cfg(test)]
 mod watchdog_recovery_tests;
 
 /// CAIRN-3104: the decide-and-record half of the crashed-resume digest-reseed
@@ -223,15 +221,15 @@ mod review_push_tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod review_push_testing {
     use super::evaluate_review_readiness;
+    use crate::db::DbState;
     use crate::orchestrator::attention_push::list_pending;
     use crate::orchestrator::attention_push::Push;
     use crate::orchestrator::attention_push::Wake;
     use crate::orchestrator::Orchestrator;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::LocalDb;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::LocalDb;
+    use crate::storage::SearchIndex;
     use std::sync::Arc;
 
     pub const ISSUE_URI: &str = "cairn://p/prj/7";
@@ -239,7 +237,7 @@ pub mod review_push_testing {
     pub const REVIEW_KEY: &str = "review:cairn://p/prj/7";
 
     pub async fn test_db() -> LocalDb {
-        cairn_core_base::storage::migrated_test_db("review-push.db").await
+        crate::storage::migrated_test_db("review-push.db").await
     }
 
     pub fn test_orchestrator(db: LocalDb) -> Orchestrator {

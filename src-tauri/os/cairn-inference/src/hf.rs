@@ -1,3 +1,32 @@
+//! Reading a Hugging Face repository: its model API answer
+//! (`api/models/<repo>/revision/<sha>?blobs=true`) and its `config.json`,
+//! parsed into a model's facts and its pinned weight files. Pure: the host
+//! fetches, this reads.
+//!
+//! A quantized repository (`nvidia/Qwen3.6-35B-A3B-NVFP4`, a `-GGUF` repo) is
+//! not a model of its own but weights for one of its base model's profiles.
+//! [`HfRepo::base_candidates`] names which model it quantizes, best guess
+//! first: the repository's own name without its quantization suffix (the GGUF
+//! repo of `Qwen/Qwen3-Embedding-4B` declares `Qwen/Qwen3-4B-Base` as its
+//! base, which is the embedder's own base, not the embedder), then whatever it
+//! tags as `base_model:quantized:`. The host takes the first that exists.
+//!
+//! [`classify`] sorts the files of a model's repositories into what can run
+//! it: weight sources (every safetensors file of a repository, which is MLX
+//! weights when the repository says it is an MLX one; each GGUF
+//! quantization, its split shards `-NNNNN-of-MMMMM` grouped into one source),
+//! vision projectors (`mmproj-*`, which llama.cpp loads with `--mmproj`), and
+//! speculative-decoding draft heads (`mtp-*`, `dflash-*`, `*draft*`). A
+//! projector or draft head is never a source on its own: `mtp-*.gguf` is a few
+//! gigabytes of draft head beside a model ten times its size. Draft heads are
+//! listed and deliberately left unused.
+//!
+//! An MLX source also says which of its shards hold only lookup tables
+//! ([`lookup_table_shards`], read from the repository's safetensors index):
+//! DeepSeek V4.1's Engram n-gram embeddings, which oMLX maps from disk and
+//! reads a few rows of per token rather than keeping resident. Its
+//! [`WeightSource::resident_bytes`] is what the fit counts against memory.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_models_types::catalog::{Modalities, Modality, VerbKind};
@@ -7,11 +36,14 @@ use serde_json::Value;
 use crate::model::ModelFacts;
 use crate::profile::{is_commit_sha, is_sha256_hex, ConfigFile};
 
+/// What a weight source holds, which decides the servers that read it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum WeightFormat {
     Safetensors,
     Gguf,
+    /// Safetensors files in MLX's own layout and quantization (an
+    /// `mlx-community` repository), which only MLX reads.
     Mlx,
 }
 
@@ -25,6 +57,7 @@ impl WeightFormat {
     }
 }
 
+/// One file Hugging Face stores in LFS, with its content hash.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HfFile {
     pub path: String,
@@ -33,6 +66,8 @@ pub struct HfFile {
 }
 
 impl HfFile {
+    /// The file's format by its name; an MLX repository's safetensors files
+    /// are MLX weights, which only [`HfRepo::mlx`] says.
     pub fn format(&self) -> Option<WeightFormat> {
         if self.path.ends_with(".safetensors") {
             Some(WeightFormat::Safetensors)
@@ -43,16 +78,20 @@ impl HfFile {
         }
     }
 
+    /// A GGUF file's quantization, from its name (`…-Q8_0.gguf` and
+    /// `…-BF16-00001-of-00002.gguf` are `q8_0` and `bf16`).
     pub fn gguf_quantization(&self) -> Option<String> {
         let stem = self.name().strip_suffix(".gguf")?;
         let (stem, _) = split_shard(stem);
         quant_label(stem)
     }
 
+    /// The file's name without its directory.
     pub fn name(&self) -> &str {
         self.path.rsplit('/').next().unwrap_or(&self.path)
     }
 
+    /// What the file is to a model, from its name.
     pub fn role(&self) -> FileRole {
         let name = self.name().to_ascii_lowercase();
         if name.starts_with("mmproj") {
@@ -71,15 +110,24 @@ impl HfFile {
     }
 }
 
+/// What a file in a model's repository is to the model.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum FileRole {
+    /// The model's weights, or one shard of them.
     Weights,
+    /// A vision (or audio) projector a multimodal GGUF model loads beside its
+    /// weights.
     Projector,
+    /// A speculative-decoding draft head (multi-token prediction, DFlash,
+    /// EAGLE). Never the model.
     DraftHead,
+    /// Anything else, such as an importance matrix.
     Other,
 }
 
+/// `stem` without a split-shard suffix, and the shard's index and count when
+/// it has one (`…-BF16-00001-of-00002` is `…-BF16`, 1 of 2).
 fn split_shard(stem: &str) -> (&str, Option<(u32, u32)>) {
     let digits = |s: &str| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit());
     let Some((rest, count)) = stem.rsplit_once("-of-") else {
@@ -97,6 +145,8 @@ fn split_shard(stem: &str) -> (&str, Option<(u32, u32)>) {
     }
 }
 
+/// A quantization label from a GGUF file's stem: its last `-` or `.`
+/// segment, when it reads as one.
 fn quant_label(stem: &str) -> Option<String> {
     let tail = stem.rsplit(['-', '.']).next()?;
     let lower = tail.to_ascii_lowercase();
@@ -108,25 +158,41 @@ fn quant_label(stem: &str) -> Option<String> {
     known.then_some(lower)
 }
 
+/// One way to get a model's weights: the files of one format and quantization
+/// in one repository, shards in order.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WeightSource {
+    /// `<repo>@<quantization>`, unique among a model's sources; a
+    /// quantization a repository holds twice is keyed by its file stem
+    /// instead.
     pub key: String,
     pub repo: String,
     pub revision: String,
     pub format: WeightFormat,
     pub quantization: String,
     pub files: Vec<HfFile>,
+    /// The repository's configuration, tokenizer and chat-template files,
+    /// which a safetensors or MLX server reads beside the weights. None for
+    /// GGUF.
     pub config_files: Vec<ConfigFile>,
+    /// The paths of [`Self::files`] that hold only lookup tables the engine
+    /// maps from disk rather than keeping resident. Only an MLX source has
+    /// any: oMLX serves Engram tables from SSD (jundot/omlx#3574), while
+    /// llama.cpp converts them to a tensor it gathers on the GPU and vLLM
+    /// loads every tensor, so their sources keep the tables resident. The
+    /// files are still pinned and downloaded; they need disk, not memory.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub mapped: Vec<String>,
 }
 
 impl WeightSource {
+    /// The weights' size on disk: every file's, summed.
     pub fn bytes(&self) -> u64 {
         self.files.iter().map(|f| f.size).sum()
     }
 
+    /// What the engine maps from disk: the files holding only lookup tables.
     pub fn mapped_bytes(&self) -> u64 {
         self.files
             .iter()
@@ -135,11 +201,13 @@ impl WeightSource {
             .sum()
     }
 
+    /// What the engine keeps resident: every file but the mapped ones.
     pub fn resident_bytes(&self) -> u64 {
         self.bytes() - self.mapped_bytes()
     }
 }
 
+/// A projector, draft head or other file beside a model's weights.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AuxiliaryFile {
@@ -150,12 +218,15 @@ pub struct AuxiliaryFile {
     pub file: HfFile,
 }
 
+/// A model's repositories' files, sorted by what they are to it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepoFiles {
     pub sources: Vec<WeightSource>,
     pub projectors: Vec<AuxiliaryFile>,
+    /// Listed so they are seen to exist, and deliberately unused.
     pub draft_heads: Vec<AuxiliaryFile>,
+    /// Incomplete shard sets, importance matrices and the like.
     pub other: Vec<AuxiliaryFile>,
 }
 
@@ -164,6 +235,8 @@ impl RepoFiles {
         self.sources.iter().find(|source| source.key == key)
     }
 
+    /// The projector to load beside `source`: one from the same repository
+    /// at the weights' precision, else at bf16, f16 or f32, else any.
     pub fn projector_for(&self, source: &WeightSource) -> Option<&AuxiliaryFile> {
         let beside: Vec<&AuxiliaryFile> = self
             .projectors
@@ -184,6 +257,10 @@ impl RepoFiles {
     }
 }
 
+/// Sort `repos` (a model's own repository and its quantized derivatives) into
+/// weight sources and the files beside them. A safetensors source's
+/// quantization is its repository's quantization config, else its dtype, else
+/// `model_dtype`; it is an MLX source when its repository is an MLX one.
 pub fn classify(repos: &[HfRepo], model_dtype: Option<&str>) -> RepoFiles {
     let mut files = RepoFiles::default();
     for repo in repos {
@@ -231,6 +308,8 @@ pub fn classify(repos: &[HfRepo], model_dtype: Option<&str>) -> RepoFiles {
                 mapped,
             });
         }
+        // GGUF weights, grouped by directory and stem without the shard
+        // suffix.
         let mut groups: BTreeMap<String, Vec<(u32, u32, &HfFile)>> = BTreeMap::new();
         for file in repo.weights_of(WeightFormat::Gguf) {
             match file.role() {
@@ -300,16 +379,28 @@ pub fn classify(repos: &[HfRepo], model_dtype: Option<&str>) -> RepoFiles {
     files
 }
 
+/// One repository at one revision, read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HfRepo {
     pub repo: String,
+    /// The full revision sha the answer is for.
     pub revision: String,
     pub facts: ModelFacts,
+    /// Whether downloading needs an accepted licence (Hugging Face's gate).
     pub gated: bool,
+    /// The checkpoint's weight files, safetensors and GGUF, with their hashes.
     pub weights: Vec<HfFile>,
+    /// The files a server reads beside the weights, by [`is_config_file`].
     pub config_files: Vec<ConfigFile>,
+    /// Set when this repository is a quantized derivative of another model:
+    /// the models it may quantize, best guess first.
     pub base_candidates: Vec<String>,
+    /// Whether the repository says it holds MLX weights (its library is
+    /// `mlx`, or it is tagged so), whose safetensors only MLX reads.
     pub mlx: bool,
+    /// The weight files holding only lookup tables ([`lookup_table_shards`]),
+    /// which the host reads from an MLX repository's safetensors index;
+    /// empty when it read none.
     pub lookup_tables: BTreeSet<String>,
 }
 
@@ -318,6 +409,7 @@ impl HfRepo {
         !self.base_candidates.is_empty()
     }
 
+    /// The weight files of one format.
     pub fn weights_of(&self, format: WeightFormat) -> impl Iterator<Item = &HfFile> {
         self.weights
             .iter()
@@ -325,18 +417,31 @@ impl HfRepo {
     }
 }
 
+/// Whether a server reads `path` beside a repository's weights: its JSON
+/// configuration (`config.json`, `tokenizer_config.json`, the safetensors
+/// index, a sentence-transformers `1_Pooling/config.json`), its tokenizer
+/// (`merges.txt`, a SentencePiece `.model`, a `.tiktoken`) and its chat
+/// template (`.jinja`). Never code: a repository's Python is not run.
 pub fn is_config_file(path: &str) -> bool {
     [".json", ".txt", ".model", ".tiktoken", ".jinja"]
         .iter()
         .any(|extension| path.ends_with(extension))
 }
 
+/// The safetensors index: which shard each tensor is stored in.
 pub const SAFETENSORS_INDEX: &str = "model.safetensors.index.json";
 
+/// Whether a tensor is a hashed n-gram lookup table: DeepSeek V4.1's Engram
+/// embeddings (`language_model.layers.<n>.engram.embed.{weight,scales,biases}`),
+/// of which each token touches only the rows its n-grams hash to.
 pub fn is_lookup_table(tensor: &str) -> bool {
     tensor.contains(".engram.embed.")
 }
 
+/// The shards a safetensors index stores only lookup tables in. A shard
+/// holding a lookup table beside any other tensor is not among them, so its
+/// bytes stay counted resident: the split never understates what an engine
+/// keeps in memory.
 pub fn lookup_table_shards(index: &str) -> Result<BTreeSet<String>, String> {
     let index: Value = serde_json::from_str(index)
         .map_err(|error| format!("{SAFETENSORS_INDEX} is not JSON: {error}"))?;
@@ -376,6 +481,11 @@ const QUANT_SUFFIXES: &[&str] = &[
     "-8bit",
 ];
 
+/// The base model a search listing's entry is a build of, read from its id
+/// and tags alone (a listing carries no files): the model it tags as
+/// `base_model:quantized:`, else, for a repository named with a quantization
+/// suffix, its name without it. `None` when the entry is a model of its own,
+/// which a fine-tune, merge or adapter of another model is, even as a GGUF.
 pub fn listed_base(repo: &str, tags: &[&str]) -> Option<String> {
     if let Some(base) = tags
         .iter()
@@ -383,6 +493,7 @@ pub fn listed_base(repo: &str, tags: &[&str]) -> Option<String> {
     {
         return Some(base.to_string());
     }
+    // `base_model:<relation>:<repo>` with any other relation.
     if tags.iter().any(|tag| {
         tag.strip_prefix("base_model:")
             .is_some_and(|rest| rest.split_once(':').is_some())
@@ -395,6 +506,9 @@ pub fn listed_base(repo: &str, tags: &[&str]) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What a build's repository name says it holds: its quantization and, for
+/// GGUF and MLX, its format (`4bit MLX`, `q4_k_m GGUF`, `nvfp4`, `GGUF`).
+/// `None` when the name says neither.
 pub fn build_label(repo: &str) -> Option<String> {
     let name = repo.rsplit('/').next().unwrap_or(repo);
     let mut quantization: Option<String> = None;
@@ -416,7 +530,10 @@ pub fn build_label(repo: &str) -> Option<String> {
     }
 }
 
-// WHY: a GGUF type token must carry a digit, because model names start with q too (Qwen3).
+/// Whether one `-`-separated token of a repository name is a quantization:
+/// a GGUF type (`Q4_K_M`, `IQ3_XS`, `TQ1_0`), MLX's `4bit`, or a named
+/// scheme. Model names start with `q` too (`Qwen3`), so a GGUF type needs a
+/// digit after its letters.
 fn is_quant_token(lower: &str) -> bool {
     let gguf = ["iq", "tq", "q"].iter().any(|prefix| {
         lower
@@ -444,10 +561,14 @@ fn is_quant_token(lower: &str) -> bool {
         )
 }
 
+/// The modalities a Hugging Face pipeline tag says a model takes and gives,
+/// as a search listing names it.
 pub fn pipeline_modalities(pipeline: &str) -> Option<Modalities> {
     serves(pipeline, false).map(|(_, modalities)| modalities)
 }
 
+/// Parse the model API answer and, when the repository has one, its
+/// `config.json`.
 pub fn parse(api: &str, config: Option<&str>) -> Result<HfRepo, String> {
     let api: Value = serde_json::from_str(api)
         .map_err(|error| format!("the Hugging Face answer is not JSON: {error}"))?;
@@ -544,8 +665,6 @@ pub fn parse(api: &str, config: Option<&str>) -> Result<HfRepo, String> {
         }
     });
 
-    // WHY: the stripped name comes first because a GGUF embedder's repo tags its base's
-    // base (Qwen3-Embedding's GGUF names Qwen3-4B-Base), not the embedder.
     let mut base_candidates = Vec::new();
     let quantized = is_gguf || !quantized_tags.is_empty();
     if quantized {
@@ -606,6 +725,8 @@ pub fn parse(api: &str, config: Option<&str>) -> Result<HfRepo, String> {
     })
 }
 
+/// An MLX config's `quantization` as a label: `4bit` for MLX's affine
+/// quantization at 4 bits, else its mode (`mxfp4`, `nvfp4`, `mxfp8`).
 fn mlx_quantization_label(quantization: &Value) -> Option<String> {
     match quantization.get("mode").and_then(Value::as_str) {
         None | Some("affine") => {
@@ -616,6 +737,7 @@ fn mlx_quantization_label(quantization: &Value) -> Option<String> {
     }
 }
 
+/// The verbs and modalities a pipeline tag says a model serves.
 fn serves(pipeline: &str, has_vision: bool) -> Option<(BTreeSet<VerbKind>, Modalities)> {
     match pipeline {
         "text-generation" | "image-text-to-text" => {
@@ -649,6 +771,8 @@ fn uint(config: &Value, key: &str) -> Option<u32> {
         .and_then(|value| u32::try_from(value).ok())
 }
 
+/// The facts a `config.json` states. A multimodal config keeps the language
+/// model's in `text_config`.
 fn facts_of_config(config: &Value) -> ModelFacts {
     let text = config.get("text_config").unwrap_or(config);
     let architecture = config
@@ -680,8 +804,10 @@ fn facts_of_config(config: &Value) -> ModelFacts {
         attention_heads,
         ..ModelFacts::default()
     };
-    // WHY: compressed or sparse attention has no cache formula; the engine's measured cache
-    // decides the context.
+    // Compressed or sparse attention (DeepSeek V4's compress ratios and
+    // indexer) caches neither a key and value per head nor one latent per
+    // layer, so no formula here predicts its cache: it stays unknown and the
+    // engine's measured cache decides the context.
     let compressed = text.get("compress_ratios").is_some() || text.get("index_topk").is_some();
     if compressed {
         return facts;
@@ -711,6 +837,8 @@ fn facts_of_config(config: &Value) -> ModelFacts {
     facts
 }
 
+/// A quantization config as a label: `nvfp4`, `fp8`, `awq`, `gptq`, or the
+/// method's own name.
 fn quantization_label(config: &Value) -> Option<String> {
     let method = config.get("quant_method").and_then(Value::as_str)?;
     let text = config.to_string().to_ascii_uppercase();

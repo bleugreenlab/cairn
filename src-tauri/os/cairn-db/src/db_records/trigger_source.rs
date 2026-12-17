@@ -1,3 +1,6 @@
+//! database models for the execution_trigger_sources junction table.
+
+/// A record linking a source job to the execution it triggered.
 #[derive(Debug, Clone)]
 pub struct DbTriggerSource {
     pub id: String,
@@ -6,6 +9,7 @@ pub struct DbTriggerSource {
     pub created_at: i32,
 }
 
+/// record for execution_trigger_sources.
 #[derive(Debug)]
 pub struct NewTriggerSource<'a> {
     pub id: &'a str,

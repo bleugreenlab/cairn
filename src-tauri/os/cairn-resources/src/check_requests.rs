@@ -1,6 +1,14 @@
+//! `cairn://p/{project}/check-requests/{id}` and the check requests section of a
+//! node's `/checks`: check requests rendered from their durable rows
+//! ([`cairn_core::internal::execution::checks::requests`]).
+//!
+//! A queued request explains itself wherever it is read: since when it has
+//! waited, the machine it is pinned to, and that machine's latest refusal in
+//! the machine's own words, which names the running commands it waits behind.
+
+use cairn_core::internal::callback::run_context::project_id_by_key;
 use cairn_core::internal::execution::checks::requests::{self, CheckRequestRow};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::run_context::project_id_by_key;
 
 pub(super) async fn dated_lifecycle_rows(
     conn: &cairn_db::storage::TrackedConnection,
@@ -29,6 +37,8 @@ pub(super) async fn dated_lifecycle_rows(
         .collect())
 }
 
+/// Read one request, as Markdown or (`json`) as the object `cairn check
+/// watch` renders.
 pub(super) async fn read_check_request(
     orch: &Orchestrator,
     project: &str,
@@ -103,6 +113,9 @@ fn consumer_label(consumer: &str) -> &str {
     }
 }
 
+/// How the judged commit was captured, when the request recorded it: for a
+/// managed revision the head before its carry and the Git tree after, so a
+/// reader never takes the carried commit for the head it was filed at.
 fn capture_lines(capture: &serde_json::Value) -> Vec<String> {
     let text = |key: &str| capture[key].as_str().filter(|value| !value.is_empty());
     let mut lines = Vec::new();
@@ -192,6 +205,9 @@ fn render(project: &str, row: &CheckRequestRow, value: &serde_json::Value) -> St
     lines.join("\n")
 }
 
+/// The check requests section of a node's `/checks`: the requests it filed that
+/// are still open, then the few most recently settled. `None` when it filed
+/// none.
 pub(super) async fn requested_section(
     orch: &Orchestrator,
     project_key: &str,
@@ -228,6 +244,9 @@ pub(super) async fn requested_section(
     Some(out)
 }
 
+/// `<job>/checks/requests`: the requests a node or task filed that are still
+/// open, read from [`requests::open_requests_of_requester`], the same query a
+/// `checks` wait `on:"settled"` at this address arms on.
 pub(super) async fn read_open_check_requests(
     orch: &Orchestrator,
     project: &str,
@@ -319,6 +338,8 @@ fn render_open(
     out
 }
 
+/// Requests queued on the runner and pinned to `executor_name`: what waits
+/// for this machine that its own queue does not hold.
 pub(crate) async fn pinned_section(orch: &Orchestrator, executor_name: &str) -> Option<String> {
     let rows = requests::requests_pinned_to(orch, executor_name)
         .await

@@ -629,11 +629,10 @@ pub struct WakeWindow {
     pub max_window_ms: i64,
 }
 
-/// The clause-ref namespace of a project-wide notice's delivery. A wake's
-/// level, not this prefix, decides how it is delivered; the prefix is identity
-/// only, distinct from direct addressing so a node can mute project-wide
-/// notices apart from it.
-pub const PASSIVE_PROJECT_FACT_REF_PREFIX: &str = "project-passive:";
+/// The clause-ref namespace of a base camp delivery. A wake's level, not this
+/// prefix, decides how it is delivered; the prefix is identity only, distinct
+/// from direct addressing so a node can mute base camp apart from it.
+pub const PASSIVE_CAMP_FACT_REF_PREFIX: &str = "camp-passive:";
 
 /// Rank of a stored wake level, for `level = max(level, new)` in SQL.
 const LEVEL_RANK_SQL: &str = "CASE {} WHEN 'interrupt' THEN 2 WHEN 'wake' THEN 1 ELSE 0 END";
@@ -1271,7 +1270,7 @@ mod tests {
         let db = crate::storage::migrated_test_db("fact-log-coalesce-level.db").await;
         let passive = |job: &str, row: i64, at: i64| {
             let mut m = matched(job, "s", row, at);
-            m.clause_ref = format!("{PASSIVE_PROJECT_FACT_REF_PREFIX}s.project");
+            m.clause_ref = format!("{PASSIVE_CAMP_FACT_REF_PREFIX}s.camp");
             m.level = "passive".into();
             m
         };

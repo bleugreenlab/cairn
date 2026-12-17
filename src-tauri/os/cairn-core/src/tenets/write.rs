@@ -19,8 +19,8 @@ use super::{
     MAX_STATEMENT_CHARS, OVER_LENGTH_REFUSAL, RATIONALE_OVER_LENGTH_REFUSAL,
 };
 use crate::execution::gates::sweep::notify_gate_evidence_changed;
-use cairn_core_base::services::EventEmitter;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::services::EventEmitter;
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// What a thread proposes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -54,7 +54,7 @@ impl Proposer {
     /// when a thread filed the issue: it is not the thread.
     pub async fn for_agent(
         db: &LocalDb,
-        agent: &cairn_core_base::run_context::AuthenticatedAgent,
+        agent: &crate::callback::run_context::AuthenticatedAgent,
         principal: PrincipalRef,
     ) -> Result<Self, String> {
         let job_id = agent.job_id.clone();
@@ -782,7 +782,7 @@ async fn answer_rewording_conn(
         )
         .await?;
         // The stored vector embeds the statement it replaced.
-        if let Some(key) = cairn_core_base::storage::query_opt_text_conn(
+        if let Some(key) = crate::storage::query_opt_text_conn(
             conn,
             "SELECT key FROM projects WHERE id = ?1",
             params![row.project_id.as_str()],

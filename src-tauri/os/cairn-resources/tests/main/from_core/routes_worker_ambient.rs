@@ -1,14 +1,18 @@
+//! Moved from cairn-core `routes/worker_ambient_tests.rs`.
+
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::RowExt;
 use cairn_core::routes::decision::revision;
 use cairn_core::routes::worker::ambient_tests::*;
 use cairn_core::routes::worker::*;
-use cairn_core_base::storage::RowExt;
 use cairn_uri::build_thread_uri;
 use serde_json::json;
 use serde_json::Value;
 
 const HINT: &str = "Start with @thread or #channel to route it.";
 
+/// Each acknowledgement sink's ordinal among the route's sinks, which numbers
+/// its delivery key; `deliver` is ordinal 0.
 const ACK_ROUTED: usize = 1;
 
 const ACK_BELOW_THRESHOLD: usize = 2;
@@ -19,17 +23,21 @@ const ACK_UNAVAILABLE: usize = 4;
 
 const ACK_FAILED: usize = 5;
 
+/// A closed thread with a charter and an active one without: never options.
 const UNCHARTERED: &str =
     "INSERT INTO threads(id, project_id, name, jurisdiction, status, attention, created_at, updated_at) VALUES
        ('t-old', 'p', 'old', 'Retired.', 'closed', 'none', 1, 1),
        ('t-scratch', 'p', 'scratch', NULL, 'active', 'none', 1, 1);";
 
+/// A running session for the chartered `devops` thread, so its delivery wakes.
 const DEVOPS_SESSION: &str =
     "INSERT INTO jobs(id, thread_id, project_id, status, uri_segment, created_at, updated_at)
        VALUES('j-devops', 't-devops', 'p', 'running', 'thread', 1, 1);
      INSERT INTO runs(id, job_id, status, created_at, updated_at)
        VALUES('r-devops', 'j-devops', 'running', 1, 1);";
 
+/// Every chartered thread's probability: `named` as given, the remaining mass
+/// spread evenly over the rest.
 fn distribution(named: &[(&str, f64)]) -> Vec<(&'static str, f64)> {
     let rest =
         (1.0 - named.iter().map(|(_, p)| p).sum::<f64>()) / (CHARTERS.len() - named.len()) as f64;
@@ -42,6 +50,7 @@ fn distribution(named: &[(&str, f64)]) -> Vec<(&'static str, f64)> {
         .collect()
 }
 
+/// A Decisions reply picking `choice` over [`distribution`]`(named)`.
 fn choice_reply(choice: &str, named: &[(&str, f64)]) -> Value {
     json!({
         "model": "typesafe-ai/jev",
@@ -53,6 +62,8 @@ fn choice_reply(choice: &str, named: &[(&str, f64)]) -> Value {
     })
 }
 
+/// A chat reply whose first token's logprobs put [`distribution`]`(named)`
+/// on the option labels (`A` for the first chartered thread, and so on).
 fn logprobs_reply(named: &[(&str, f64)]) -> Value {
     let labelled: Vec<(String, f64)> = distribution(named)
         .iter()
@@ -72,6 +83,8 @@ fn logprobs_reply(named: &[(&str, f64)]) -> Value {
     }]})
 }
 
+/// `(recipient job, urgency)` of every direct message the route wrote: the
+/// wake its thread delivery persists for a running session.
 async fn route_wakes(orch: &Orchestrator) -> Vec<(String, Option<String>)> {
     orch.db
         .local
@@ -85,6 +98,7 @@ async fn route_wakes(orch: &Orchestrator) -> Vec<(String, Option<String>)> {
         .unwrap()
 }
 
+/// How many pushes marked their turn as the operator's own.
 async fn operator_pushes(orch: &Orchestrator) -> i64 {
     orch.db
         .local
@@ -97,6 +111,7 @@ async fn operator_pushes(orch: &Orchestrator) -> i64 {
         .unwrap_or_default()
 }
 
+/// The one decision record a firing's journal carries.
 fn decision_record(transforms_json: Option<&str>) -> Value {
     let history: Vec<Value> =
         serde_json::from_str(transforms_json.expect("a journaled decision")).unwrap();
@@ -107,6 +122,7 @@ fn decision_record(transforms_json: Option<&str>) -> Value {
     entry.clone()
 }
 
+/// `(value, address, revision)` of each option the decision was asked over.
 fn asked_options(record: &Value) -> Vec<(String, String, String)> {
     let question = &record["asked"]["questions"][0];
     assert_eq!(question["name"], "thread");
@@ -126,6 +142,8 @@ fn asked_options(record: &Value) -> Vec<(String, String, String)> {
         .collect()
 }
 
+/// The options the fixture resolves to: active threads with a charter, by
+/// name, never `old` (closed) or `scratch` (no charter).
 fn chartered_options() -> Vec<(String, String, String)> {
     CHARTERS
         .iter()
@@ -146,10 +164,13 @@ fn citation(name: &str, probability: &str, method: &str) -> String {
     )
 }
 
+/// The URI of the fact a routed message came from, as its body cites it.
 fn event_of(routed: &Routed) -> String {
     fact_row_uri(Some(PROJECT), routed.row.id)
 }
 
+/// Exactly one acknowledgement, from the sink at `position`, to the message's
+/// own conversation, reading `text`; returns its decision record.
 fn one_acknowledgement(
     routed: &Routed,
     inbound: &Inbound<'_>,
@@ -183,6 +204,13 @@ fn one_acknowledgement(
     decision_record(ack.transforms_json.as_deref())
 }
 
+/// The acknowledgement's persisted channel firing. A FIXTURE RECEIPT, not live
+/// delivery: no transport runs here, so the captured submission is journaled
+/// through the production [`cairn_core::routes::record_channel_outcome`] exactly as
+/// the Discord router does after a successful send, and the row it writes is
+/// read back. It must carry the payload, the origin conversation, the fact,
+/// and the same decision answers and asked options as `record`; every firing
+/// the route left is `fired`.
 async fn assert_ack_journal(
     orch: &Orchestrator,
     routed: &Routed,
@@ -235,7 +263,7 @@ async fn assert_ack_journal(
         (
             "fired",
             Some(inbound.conversation),
-            cairn_core_base::storage::firing_snapshot(&ack.text),
+            cairn_core::internal::storage::firing_snapshot(&ack.text),
             "channel_message",
             Some(routed.row.id),
             Some("p"),
@@ -251,6 +279,7 @@ async fn assert_ack_journal(
     );
 }
 
+/// The route's own floors, as journaled with every decision it asks.
 fn assert_route_floors(record: &Value) {
     assert_eq!(
         record["asked"]["thresholds"],
@@ -341,7 +370,8 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
                 PROJECT,
                 &cairn_uri::ThreadHome::top("devops")
             )),
-            cairn_core_base::storage::firing_snapshot(&body).as_deref(),
+            // The journal keeps the trimmed snapshot of what was delivered.
+            cairn_core::internal::storage::firing_snapshot(&body).as_deref(),
             Some(routed.row.id),
         )
     );
@@ -353,6 +383,9 @@ async fn one_admitted_thread_hears_the_message_and_the_conversation_hears_where_
     assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
+/// An honest near tie over ten threads: devops 0.48 and docs 0.47 normalize
+/// to 0.42 and 0.41, both over the native floor of 0.4; the other eight share
+/// the remaining 0.05 and are far below it.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in_rank_order() {
     let (orch, server) = ambient_workspace(
@@ -452,7 +485,7 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
                     PROJECT,
                     &cairn_uri::ThreadHome::top("devops")
                 )),
-                cairn_core_base::storage::firing_snapshot(&body)
+                cairn_core::internal::storage::firing_snapshot(&body)
             ),
             (
                 "fired".to_string(),
@@ -461,19 +494,21 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
                     PROJECT,
                     &cairn_uri::ThreadHome::top("docs")
                 )),
-                cairn_core_base::storage::firing_snapshot(&body)
+                cairn_core::internal::storage::firing_snapshot(&body)
             ),
         ]
     );
     assert_ack_journal(&orch, &routed, &inbound, &record).await;
 
+    // The label set's sweep reads this journal: one row per delivered thread,
+    // each snapshotting the decision.
     let now = orch.services.clock.now();
     let report = cairn_core::routes::feedback::sweep_once(&orch, now)
         .await
         .unwrap();
     assert_eq!((report.inserted, report.unrecorded), (2, 0));
     for name in ["devops", "docs"] {
-        let row = cairn_core_base::storage::route_feedback::find(
+        let row = cairn_core::internal::storage::route_feedback::find(
             &orch.db.local,
             PROJECT,
             routed.row.id,
@@ -511,6 +546,7 @@ async fn two_admitted_threads_each_hear_it_and_one_acknowledgement_cites_both_in
     }
 }
 
+/// devops at 0.4 over ten threads normalizes to 0.33, under the native 0.4.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_pick_below_threshold_is_acknowledged_with_the_closest_thread_and_delivered_nowhere() {
     let (orch, server) = ambient_workspace(
@@ -586,6 +622,8 @@ async fn a_pick_without_reported_confidence_is_acknowledged_and_delivered_nowher
     assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
+/// The logprobs floor is the route's own 0.6, not the native 0.4: devops at
+/// 0.5 normalizes to 0.44, which a native answer would have cleared.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_logprobs_pick_under_its_own_floor_is_below_threshold_though_it_would_clear_native() {
     let (orch, server, _) =
@@ -663,10 +701,13 @@ async fn a_refusal_is_acknowledged_as_an_abstention_and_delivered_nowhere() {
     assert_eq!(answers["outcome"], "refused");
     assert_eq!(answers["measuredBy"], "native");
     assert_eq!(answers["picks"], json!([]));
+    // The wire's refusal carries no reason, so the domain's own message stands.
     assert_eq!(answers["reason"], "the model refused to answer 'thread'");
     assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
+/// Unanswerable two real ways: the project has no chartered thread to choose
+/// among, and the workspace has no offer that can decide at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unanswerable_decision_is_acknowledged_with_its_reason_and_delivered_nowhere() {
     let (orch, server) = ambient_workspace(vec![], &[UNCHARTERED]).await;
@@ -757,6 +798,8 @@ async fn a_provider_failure_is_acknowledged_with_its_error_and_delivered_nowhere
     assert_ack_journal(&orch, &routed, &inbound, &record).await;
 }
 
+/// The acknowledgement and the delivered preamble follow each message to its
+/// own conversation: the destination is the fact's, not a fixture constant.
 #[tokio::test(flavor = "multi_thread")]
 async fn each_conversation_hears_about_its_own_message() {
     let (orch, server) = ambient_workspace(

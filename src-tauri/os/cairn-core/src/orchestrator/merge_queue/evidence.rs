@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use crate::execution::check_parsers::is_test_runner_parser;
 use crate::execution::checks::StoredCompileEvidence;
 use crate::execution::checks_main::{self, CadenceRow, CadenceVerdict, TestOutcome};
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 use cairn_db::storage::RowExt;
 
 /// One failure a lane observed.

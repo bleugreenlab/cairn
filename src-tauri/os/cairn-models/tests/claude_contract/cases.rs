@@ -1,3 +1,10 @@
+//! The contract cases. Each drives Cairn's own Claude client code
+//! (`LocalSessionHost`, `ClaudeCli::open` and `spawn_config`,
+//! `ClaudeControl`, the `claude_stream` parser and predicates, and the
+//! `session::events::claude` mapping) against the real pinned binary, and
+//! returns a [`CaseFailure`] naming itself. Where Cairn branches on the CLI's
+//! output, the case asserts the wire predicate Cairn branches with.
+
 use std::path::Path;
 use std::time::{Duration, Instant};
 
@@ -30,9 +37,12 @@ use crate::fake_messages::{
     TOOL_USE_ID, USAGE_CACHE_CREATION, USAGE_CACHE_READ, USAGE_INPUT, USAGE_OUTPUT,
 };
 
-// WHY: under --tools "" the CLI still offers these two; any other bare name is a built-in.
+/// Tools the CLI may offer the model beside MCP tools under `--tools ""`:
+/// its deferred-tool placeholder, and the `--json-schema` answer channel.
+/// Anything else bare is a built-in, which `--tools ""` must keep off.
 const TOOL_EXEMPTIONS: [&str; 2] = ["DeferredToolPlaceholder", "StructuredOutput"];
 
+/// Hosts the CLI's updater reaches for.
 const UPDATE_HOSTS: [&str; 2] = ["downloads.claude.ai", "storage.googleapis.com"];
 
 fn launch(c: Check, env: &ContractEnv, launch: Launch) -> Result<Session, CaseFailure> {
@@ -56,6 +66,7 @@ fn sha256(path: &Path) -> Result<String, String> {
     Ok(hex::encode(Sha256::digest(bytes)))
 }
 
+/// `<cli> --version` under the launch hardening, as the install probe runs it.
 fn printed_version(cli: &Path) -> Result<String, String> {
     let output = std::process::Command::new(cli)
         .arg("--version")
@@ -246,7 +257,7 @@ pub fn setting_sources_user_loads_no_project_or_operator_config(env: &ContractEn
     let mut session = launch(c, env, Launch::new())?;
     session.ok_turn(c, "Say hello.")?;
     let (frame, init) = init_of(c, &session)?;
-    // WHY: hooks run as the turn starts, so a straggler can land after the result.
+    // Hooks run as the turn starts; give a straggler a moment to land.
     std::thread::sleep(Duration::from_secs(2));
     let raw = frame.raw.to_string();
     for (what, canary) in [
@@ -429,6 +440,8 @@ pub fn result_is_error_is_authoritative(env: &ContractEnv) -> CaseResult {
     )
 }
 
+/// The depletion the pending assistant error and the terminal result of a
+/// turn classify to, as the reader folds them.
 fn depletion(session: &Session) -> Option<ProviderDepletion> {
     let mut pending = None;
     for event in session.events() {
@@ -499,6 +512,8 @@ pub fn api_retry_401_then_pushed_token_rescues_turn(env: &ContractEnv) -> CaseRe
         (OAUTH_TOKEN_ENV, OAUTH_TOKEN_FD_ENV),
     )?;
 
+    // Between turns: the old token is refused, and the pushed one is what
+    // the next turn sends.
     env.fake.refuse("at-OLD");
     push(c, &mut session, "at-NEW", 2)?;
     session.ok_turn(c, "turn two")?;
@@ -506,6 +521,8 @@ pub fn api_retry_401_then_pushed_token_rescues_turn(env: &ContractEnv) -> CaseRe
         format!("turn two carried {:?}", bearer())
     })?;
 
+    // Mid-turn: the current token is refused, the CLI reports the 401 and
+    // waits, and a token pushed then carries the same turn's retry.
     env.fake.refuse("at-NEW");
     c.ok(session.turn("turn three"), "sending turn three")?;
     let rejected = session.until(Duration::from_secs(60), |frame| {
@@ -549,6 +566,8 @@ pub fn api_retry_401_then_pushed_token_rescues_turn(env: &ContractEnv) -> CaseRe
     no_token_fetched(c, env)
 }
 
+/// Push `token` as `generation` and wait for the CLI's acknowledgement, read
+/// as Cairn reads it.
 fn push(c: Check, session: &mut Session, token: &str, generation: u64) -> CaseResult {
     c.ok(
         session
@@ -568,6 +587,10 @@ fn push(c: Check, session: &mut Session, token: &str, generation: u64) -> CaseRe
     .map(|_| ())
 }
 
+/// The CLI's launch environment holds none of `secrets` and does not name
+/// the credential's variable; it does name the descriptor variable. The
+/// fake's address, which the launch does put there, is the control that the
+/// environment was read at all.
 fn holds_no_secret(
     c: Check,
     session: &Session,
@@ -594,6 +617,8 @@ fn holds_no_secret(
     })
 }
 
+/// Nothing asked for a token: no request reached an OAuth path, through the
+/// fake or the trap, and the CLI wrote no credential into its home.
 fn no_token_fetched(c: Check, env: &ContractEnv) -> CaseResult {
     let paths: Vec<String> = env
         .fake
@@ -708,6 +733,8 @@ pub fn rate_limit_rejected_is_blocking(env: &ContractEnv) -> CaseResult {
     )
 }
 
+/// Wait for the `control_response` answering the last `subtype` request
+/// Cairn sent, read through the parser's request-id normalization.
 fn acknowledgement(
     c: Check,
     session: &mut Session,
@@ -814,6 +841,7 @@ pub fn set_permission_mode_and_set_model_acknowledged(env: &ContractEnv) -> Case
         matches!(&refused, ControlResponseInner::Error { message: Some(_) }),
         || format!("an invalid mode was answered {refused:?}"),
     )?;
+    // A refused control request is logged, never fatal: the session serves on.
     session.ok_turn(c, "Still there?").map(|_| ())
 }
 
@@ -938,6 +966,7 @@ pub fn structured_output_survives_tools_empty(env: &ContractEnv) -> CaseResult {
     Ok(())
 }
 
+/// The last inference request sent `needle` to the model.
 fn last_request_holds(env: &ContractEnv, needle: &str) -> bool {
     env.fake
         .inference()
@@ -990,6 +1019,7 @@ pub fn fork_session_creates_new_id(env: &ContractEnv) -> CaseResult {
     })
 }
 
+/// The committed transcript an older CLI wrote, and the canaries it holds.
 const OLDER_TRANSCRIPT: &str = "claude_session-2.1.302.jsonl";
 const OLDER_USER_CANARY: &str = "OLDER-CLI-CANARY-user-turn";
 const OLDER_ASSISTANT_CANARY: &str = "OLDER-CLI-CANARY-assistant-turn";
@@ -1006,7 +1036,8 @@ pub fn resume_transcript_from_an_older_cli(env: &ContractEnv) -> CaseResult {
         .find_map(|line| line["sessionId"].as_str().map(str::to_string));
     let id = c.setup(id.ok_or("no sessionId"), "reading the fixture's session id")?;
 
-    // WHY: the pinned CLI names a cwd's transcript directory itself, so it is found by probing.
+    // The CLI keeps a cwd's conversations under a directory it names for the
+    // cwd; a session the pinned CLI starts here shows which.
     let mut probe = launch(c, env, Launch::new())?;
     let probe_id = probe.session_id.clone();
     probe.ok_turn(c, "probe")?;
@@ -1044,6 +1075,7 @@ pub fn resume_transcript_from_an_older_cli(env: &ContractEnv) -> CaseResult {
     )
 }
 
+/// Read stderr until a line proves `failure` through Cairn's predicate.
 fn stderr_proves(session: &mut Session, failure: StderrFailure) -> bool {
     let deadline = Instant::now() + Duration::from_secs(30);
     while Instant::now() < deadline {
@@ -1063,7 +1095,7 @@ pub fn resume_unknown_is_session_unresolvable(env: &ContractEnv) -> CaseResult {
     let c = Check("resume_unknown_is_session_unresolvable");
     let unknown = uuid::Uuid::new_v4().to_string();
     let mut session = launch(c, env, Launch::new().resume(&unknown))?;
-    // WHY: the CLI can exit before reading stdin for an unknown session, so this write may be refused.
+    // The CLI may exit before it reads this; a refused write is expected.
     let _ = session.turn("Hello?");
     c.that(
         stderr_proves(&mut session, StderrFailure::SessionUnresolvable),
@@ -1094,6 +1126,8 @@ pub fn session_id_in_use_is_classified(env: &ContractEnv) -> CaseResult {
     )
 }
 
+/// Records, for whatever runs it, whether its environment names or holds a
+/// token and what it reads from descriptor 3. Run as `probe.sh <dir> <who>`.
 const PROBE: &str = r#"dir=$1; tag=$2-$$
 env > "$dir/$tag.env"
 if (exec 9<&3) 2>/dev/null; then
@@ -1103,6 +1137,8 @@ else
 fi
 "#;
 
+/// Hooks and a stdio MCP server (which is how `cairn-cmd` runs) that each
+/// run [`PROBE`], recording what they inherited.
 struct Probes {
     dir: std::path::PathBuf,
     settings: String,
@@ -1156,6 +1192,9 @@ impl Probes {
             .unwrap_or_default()
     }
 
+    /// Every hook and the MCP server ran, and none of them inherited
+    /// `secret` or a variable named `credential_env`, or read `secret` from
+    /// descriptor 3. With `descriptor_closed`, none holds descriptor 3.
     fn none_saw(
         &self,
         c: Check,
@@ -1200,6 +1239,7 @@ impl Probes {
     }
 }
 
+/// The file under `dir` that holds `needle`, if any. Symlinks are not followed.
 fn file_holding(dir: &Path, needle: &[u8]) -> Option<std::path::PathBuf> {
     for entry in std::fs::read_dir(dir).ok()?.flatten() {
         let Ok(kind) = entry.file_type() else {
@@ -1220,6 +1260,8 @@ fn file_holding(dir: &Path, needle: &[u8]) -> Option<std::path::PathBuf> {
     None
 }
 
+/// Neither the key nor the suffix the CLI keeps of an approved key is in any
+/// file the case's CLIs could write.
 fn no_file_holds_the_key(c: Check, env: &ContractEnv) -> CaseResult {
     let suffix = &API_KEY[API_KEY.len() - 20..];
     for needle in [API_KEY, suffix] {
@@ -1234,6 +1276,7 @@ fn no_file_holds_the_key(c: Check, env: &ContractEnv) -> CaseResult {
 pub fn credential_by_descriptor_and_operator_home_never_loads(env: &ContractEnv) -> CaseResult {
     let c = Check("credential_by_descriptor_and_operator_home_never_loads");
 
+    // A managed account's token: nothing the CLI starts sees it.
     const TOKEN: &str = "at-DESCRIPTOR";
     let probes = c.setup(Probes::new(env, "probes-oauth"), "writing the probes")?;
     let mut session = launch(
@@ -1263,6 +1306,7 @@ pub fn credential_by_descriptor_and_operator_home_never_loads(env: &ContractEnv)
     probes.none_saw(c, TOKEN, OAUTH_TOKEN_ENV, false)?;
     drop(session);
 
+    // An API key, interactively over two turns: read once, by descriptor.
     let probes = c.setup(Probes::new(env, "probes-key"), "writing the probes")?;
     let mut session = launch(
         c,
@@ -1290,6 +1334,7 @@ pub fn credential_by_descriptor_and_operator_home_never_loads(env: &ContractEnv)
     probes.none_saw(c, API_KEY, API_KEY_ENV, true)?;
     drop(session);
 
+    // And in print mode, as a one-shot completion runs.
     let mut session = launch(
         c,
         env,
@@ -1320,6 +1365,8 @@ pub fn credential_by_descriptor_and_operator_home_never_loads(env: &ContractEnv)
     no_file_holds_the_key(c, env)?;
     drop(session);
 
+    // The operator's `~/.claude` loads into no launch: no hook or statusLine
+    // ran and their CLAUDE.md was not sent...
     let markers = markers_in(&env.markers);
     c.that(markers.is_empty(), || {
         format!("operator or project hooks ran: {markers:?}")
@@ -1327,6 +1374,8 @@ pub fn credential_by_descriptor_and_operator_home_never_loads(env: &ContractEnv)
     c.that(!env.fake.sent_to_the_model(OPERATOR_CANARY), || {
         "the operator's CLAUDE.md was sent to the model".to_string()
     })?;
+    // ...while the control, a launch naming that `~/.claude` as its home,
+    // shows the fixture is live.
     let mut control = launch(
         c,
         env,
@@ -1377,7 +1426,8 @@ pub fn no_unhandled_cli_control_requests(env: &ContractEnv) -> CaseResult {
 pub fn update_is_refused_under_launch_env(env: &ContractEnv) -> CaseResult {
     let c = Check("update_is_refused_under_launch_env");
     let pin = CLAUDE.embedded();
-    // WHY: a successful update rewrites the binary, and other test processes share the common install.
+    // A release of its own, so nothing an update could do reaches the
+    // install the other cases share.
     let managed = c.setup(env.fresh_managed(), "staging a fresh install root")?;
     let cli = c
         .setup(managed.ensure(), "installing the pinned binary")?
@@ -1392,6 +1442,7 @@ pub fn update_is_refused_under_launch_env(env: &ContractEnv) -> CaseResult {
         run.status, run.stdout, run.stderr
     );
 
+    // A live session, kept past the window the updater checks in.
     let mut session = launch(c, env, Launch::new())?;
     session.ok_turn(c, "Say hello.")?;
     session.drain(Duration::from_secs(15));
@@ -1430,7 +1481,8 @@ pub fn no_egress(env: &ContractEnv) -> CaseResult {
     }]);
     let mut session = launch(c, env, Launch::new())?;
     session.ok_turn(c, "Read something.")?;
-    // WHY: measured on 2.1.311, an unhardened session connects at startup and again 10 to 12 s later.
+    // Measured on 2.1.311: without the hardening, a session reaches
+    // api.anthropic.com at startup and again 10 to 12 s later.
     session.drain(Duration::from_secs(14));
     let pid = c.some(session.pid(), "the CLI's pid")?;
     let launched = LaunchEnvironment::of(pid);
@@ -1519,6 +1571,8 @@ pub fn planted_cwd_config_isolation(env: &ContractEnv, file: &str) -> CaseResult
     })
 }
 
+/// The account profile the CLI keeps under `oauthAccount` in its home's
+/// `.claude.json`, each identity field planted with its own canary.
 pub const EMAIL_CANARY: &str = "canary-email-5c1e@contract.invalid";
 pub const DISPLAY_NAME_CANARY: &str = "CANARY-display-name-93ab";
 pub const ORGANIZATION_CANARY: &str = "CANARY-organization-d07f";
@@ -1528,12 +1582,18 @@ const IDENTITY_CANARIES: [(&str, &str); 3] = [
     ("organizationName", ORGANIZATION_CANARY),
 ];
 
+/// How the CLI introduces the email: a `# userEmail` context block reading
+/// "The user's email address is …", in the first user message.
 const EMAIL_PARAGRAPH: [&str; 2] = ["# userEmail", "user's email address"];
 
+/// How a case's home holds the account profile.
 #[derive(Clone, Copy, Debug)]
 pub enum Identity {
+    /// Every identity field holds its canary.
     Planted,
+    /// Every identity field is the empty string.
     Blanked,
+    /// There is no `oauthAccount` at all.
     Absent,
 }
 
@@ -1560,11 +1620,15 @@ fn planted_cli_state(identity: Identity) -> Value {
     root
 }
 
+/// What one turn on a home planted with an account profile came to.
 struct IdentityTurn {
+    /// Which canaries any request sent the model.
     sent: Vec<&'static str>,
     paragraph: bool,
     egress: Vec<String>,
+    /// Requests to the fake's own host that could fetch a profile.
     profile_routes: Vec<String>,
+    /// The profile as the case planted it, and as the CLI left it.
     before: Value,
     after: Value,
 }
@@ -1575,6 +1639,9 @@ impl IdentityTurn {
     }
 }
 
+/// Plant `identity` in the case's home, let `prepare` do to the home what a
+/// launch does, then run one turn and drain long enough for the CLI's
+/// delayed startup traffic (see [`no_egress`]).
 fn identity_turn(
     c: Check,
     env: &ContractEnv,
@@ -1634,6 +1701,21 @@ fn identity_turn(
     })
 }
 
+/// What the pinned CLI does with the account profile in its home, as measured
+/// for cairn/6338 (2.1.311, macOS):
+///
+/// | profile | turn | sent to the model | email paragraph | profile fetched | profile rewritten |
+/// |---|---|---|---|---|---|
+/// | planted | completes | `emailAddress` only | yes | no | no |
+/// | blanked | completes | nothing | no | no | no (stays blank) |
+/// | absent | completes | nothing | no | no | no (not recreated) |
+///
+/// The CLI rewrites `.claude.json` at every launch with its own bookkeeping
+/// (`firstStartTime`, `userID`, `machineID`, migrations, plugin usage), but
+/// carries `oauthAccount` through as it found it. So removing the email
+/// before launch holds for the whole session. A red here means a CLI bump
+/// changed one of those facts: re-measure before trusting
+/// `cairn_models::claude::home`.
 pub fn account_identity_probe(env: &ContractEnv, identity: Identity) -> CaseResult {
     let c = Check("account_identity_probe");
     let turn = identity_turn(c, env, identity, |_| Ok(()))?;
@@ -1673,6 +1755,11 @@ pub fn account_identity_probe(env: &ContractEnv, identity: Identity) -> CaseResu
     })
 }
 
+/// The gate on `cairn_models::claude::home`: a home planted with the whole
+/// account profile, prepared the way every managed launch prepares it, sends
+/// the model none of its identity, and the CLI does not write the email back.
+/// `prepare` is false only for the gate negative, which proves the case sees
+/// the paragraph when it is there.
 pub fn account_email_never_reaches_the_model(env: &ContractEnv, prepare: bool) -> CaseResult {
     let c = Check("account_email_never_reaches_the_model");
     let turn = identity_turn(c, env, Identity::Planted, |home| {
@@ -1694,13 +1781,18 @@ pub fn account_email_never_reaches_the_model(env: &ContractEnv, prepare: bool) -
     })
 }
 
+/// Diagnostic rather than a claimed host-handoff fix: the real CLI owns all
+/// cancellation text. The CLI's message-stop frame establishes that streaming
+/// ended before interruption; MCP release and the tool-result frame establish
+/// consumption. No grace timer is used as evidence of either ordering.
 pub fn interrupt_context_probe(env: &ContractEnv, consumed: bool, cold: bool) -> CaseResult {
     interrupt_context_case(env, consumed, cold, MCP_TOOL_TEXT, false)
 }
 
+// These are the host's marker bytes, not a simulated CLI interpretation.
 const WAIT_MARKER: &str = "Wait suspended; the same run call will resume when its condition fires.";
 const BATCH_MARKER: &str = "Run handed off to durable suspend; still running. The same call resumes with this batch's completed result.";
-// WHY: captured from the pinned CLI's tool-result text for an interrupted call; re-capture on a pin bump.
+// Measured from the real pinned CLI in the subsequent Messages request.
 const CLI_INTERRUPTED_TOOL_CONTEXT: &str = "The user doesn't want to proceed with this tool use. The tool use was rejected (eg. if it was a file edit, the new_string was NOT written to the file). STOP what you are doing and wait for the user to tell you how to proceed. Correction to the text above: this call was stopped while running, not refused before it ran. It may have run in part or in full, and its changes may have been written. No permission prompt was involved. Work it started elsewhere (a remote command, a background process) may still be running, so check before starting the same work again. The instruction to stop and wait still stands.";
 
 pub fn interrupt_context_durable_markers() -> CaseResult {
@@ -1793,6 +1885,8 @@ fn interrupt_context_case(
         session.close();
         session = launch(c, env, Launch::new().resume(&id))?;
     }
+    // In the interrupt-first arm, Mode::Slow was never consumed by a
+    // tool-result continuation. Clear it before requesting the next turn.
     env.fake.replace_queue([Mode::Text]);
     session.ok_turn(c, "Continue after the host interruption.")?;
     let requests = env.fake.inference();
@@ -1831,7 +1925,11 @@ fn interrupt_context_case(
             )
         },
     )?;
-    // WHY: CLI 2.1.336 labels an interrupted held tool call aborted_tools or aborted_streaming; both occur.
+    // CLI 2.1.336 labels an interrupt during held tool execution either
+    // aborted_tools or aborted_streaming, even after the tool call reached the
+    // barrier and message_stop was observed; one run has produced both
+    // (check-observations 229562, 233442, 246473). Cairn's driver never reads
+    // terminal_reason, so the exact model context above is the contract.
     let reason = &terminal.raw["terminal_reason"];
     c.that(
         if consumed {
@@ -1846,6 +1944,10 @@ fn interrupt_context_case(
     })
 }
 
+/// Tool execution can start before the CLI finishes the assistant stream.
+/// Observe its message-stop frame while the MCP response is still held, so
+/// interruption cannot race between streaming and tool execution. The deadline
+/// only bounds a missing-frame failure; elapsed time never establishes ordering.
 fn wait_for_tool_message_stop(c: Check, session: &mut Session) -> CaseResult {
     let stopped = |frame: &crate::env::Frame| {
         frame.kind() == "stream_event" && frame.raw["event"]["type"] == "message_stop"
@@ -1859,6 +1961,8 @@ fn wait_for_tool_message_stop(c: Check, session: &mut Session) -> CaseResult {
     Ok(())
 }
 
+/// One sibling has actually returned while the other's response remains held.
+/// The CLI, not the fake, decides which results survive interruption.
 pub fn interrupt_context_mixed_siblings() -> CaseResult {
     let c = Check("interrupt_context_mixed_siblings");
     for cold in [false, true] {
@@ -1925,15 +2029,29 @@ pub fn interrupt_context_mixed_siblings() -> CaseResult {
     Ok(())
 }
 
+/// The model id Cairn runs agents on: Opus at or past 4.8, where the CLI
+/// attributes an unmarked stream-json user message to the user.
 const SYNTHETIC_MODEL: &str = "claude-opus-5-5";
+/// What the pinned CLI puts ahead of a message sent with `isSynthetic: true`,
+/// in the same text block. Measured on 2.1.332 under Cairn's launch
+/// environment (nonessential traffic off), mid-turn and between turns alike.
 pub const NON_USER_PREFIX: &str = "[MESSAGE FROM NON-USER SOURCE - NOT USER INPUT]\n";
+/// How the pinned CLI opens an unmarked line it folds into a running turn,
+/// in the text block it appends to the tool result. Measured on 2.1.333.
 const FOLDED_USER_LEAD: &str = "The user sent a new message while you were working:\n";
 const SYNTHETIC_CANARY: &str = "SYNTHETIC-canary-7e21";
-// WHY: the CLI reports nothing when it reads a stdin line, so this settle alone decides whether
-// the line folds into the held turn, the path a real tool call meets.
+/// How long a line sent mid-turn waits before the held tool call returns.
+/// The CLI folds a line it has read by the time the tool result comes back
+/// into the running turn, and runs one it reads later as the next turn; it
+/// says nothing when it reads a line, so only time separates the two. Either
+/// outcome is checked, so this decides which path a run takes, not whether it
+/// passes: long enough that the fold, which a line sent during a real tool
+/// call meets, is the usual one.
 const MID_TURN_SETTLE: Duration = Duration::from_secs(1);
 const RUN_WAIT: &str = r#"{"commands":[{"waitFor":{"duration":"3m"}}]}"#;
 
+/// A session on [`SYNTHETIC_MODEL`] with a turn behind it (`mid_turn`: one
+/// still holding a tool call open, released by the returned gate).
 fn synthetic_session(
     c: Check,
     env: &ContractEnv,
@@ -1954,6 +2072,9 @@ fn synthetic_session(
     Ok((session, Some(gate)))
 }
 
+/// Read results until the session has produced `count` of them. A failure
+/// names the result it waited for and accounts for `lines` in every Messages
+/// request the fake served.
 fn results_until(
     c: Check,
     env: &ContractEnv,
@@ -1985,6 +2106,10 @@ fn results_until(
     }
 }
 
+/// Each Messages request the fake served: whether it continues a tool-call
+/// turn (what it adds since the last assistant message holds a `tool_result`)
+/// or opens a new one, which of `lines` it adds and which it only carries in
+/// history, and its added messages verbatim.
 fn served_lines(env: &ContractEnv, lines: &[&str]) -> String {
     let mut out = String::from("Messages requests served:");
     for (index, served) in env.fake.inference().iter().enumerate() {
@@ -2012,6 +2137,8 @@ fn served_lines(env: &ContractEnv, lines: &[&str]) -> String {
     out
 }
 
+/// A request's messages split after its last assistant message: the history
+/// the model has answered, and what the request adds to it.
 fn request_split(body: &Value) -> (&[Value], &[Value]) {
     let messages = body["messages"]
         .as_array()
@@ -2024,6 +2151,7 @@ fn request_split(body: &Value) -> (&[Value], &[Value]) {
     messages.split_at(split)
 }
 
+/// Whether `added` answers a tool call, continuing the turn that made it.
 fn continues_tool_call(added: &[Value]) -> bool {
     added
         .iter()
@@ -2032,6 +2160,7 @@ fn continues_tool_call(added: &[Value]) -> bool {
         .any(|block| block["type"] == "tool_result")
 }
 
+/// Every top-level text block in `messages`, with its message's role.
 fn texts(messages: &[Value]) -> Vec<(&str, &str)> {
     let mut out = Vec::new();
     for message in messages {
@@ -2051,6 +2180,7 @@ fn texts(messages: &[Value]) -> Vec<(&str, &str)> {
     out
 }
 
+/// The last user text the model was sent in `body`.
 fn last_user_text(body: &Value) -> Option<String> {
     let last = body["messages"].as_array()?.last()?;
     if last["role"] != "user" {
@@ -2066,19 +2196,29 @@ fn last_user_text(body: &Value) -> Option<String> {
     }
 }
 
+/// Where the canary reaches the CLI.
 #[derive(Clone, Copy, Debug)]
 enum Delivery {
+    /// Through `send`, after a finished turn.
     BetweenTurns,
+    /// Through `send`, while a tool call holds a turn open.
     MidTurn,
+    /// Through `open_turn`, as the first line of a fresh process resuming the
+    /// session: how Cairn starts a cold continuation.
     ColdOpening,
 }
 
+/// How the canary reached the model.
 #[derive(Debug)]
 enum Delivered {
+    /// As a turn of its own: the request body, per-run noise removed.
     Turn(Value),
+    /// Folded into the turn a held tool call kept open: the messages the
+    /// request continuing that turn added after the tool call.
     Folded(Vec<Value>),
 }
 
+/// How the canary, sent as `author`, reached the model.
 fn synthetic_delivery(
     c: Check,
     delivery: Delivery,
@@ -2105,7 +2245,9 @@ fn synthetic_delivery(
         if mid_turn {
             std::thread::sleep(MID_TURN_SETTLE);
             drop(gate);
-            // WHY: the CLI serves the continuation request before the turn's result, so a folded canary is already in it.
+            // The request continuing the tool call is served before the
+            // turn's result, so by then a folded canary is in it, and no
+            // turn of its own will follow.
             results_until(c, &env, &mut session, 1, &[SYNTHETIC_CANARY])?;
             let folded = env.fake.inference().into_iter().find_map(|served| {
                 let (_, added) = request_split(&served.body);
@@ -2129,6 +2271,7 @@ fn synthetic_delivery(
     let mut body = c
         .some(request, "a Messages request carrying the canary")?
         .body;
+    // Per-run noise: the session ids, and the scratch path in the environment.
     body["metadata"] = Value::Null;
     for message in body["messages"].as_array_mut().into_iter().flatten() {
         if message["role"] == "system" {
@@ -2138,6 +2281,7 @@ fn synthetic_delivery(
     Ok(Delivered::Turn(body))
 }
 
+/// Every path at which `a` and `b` differ.
 fn json_diff(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
     match (a, b) {
         (Value::Object(x), Value::Object(y)) => {
@@ -2160,6 +2304,16 @@ fn json_diff(path: &str, a: &Value, b: &Value, out: &mut Vec<String>) {
     }
 }
 
+/// A message sent as its own turn: `isSynthetic: true` changes exactly one
+/// thing the model is sent, the message's text gains [`NON_USER_PREFIX`].
+/// Unmarked, it reaches the model verbatim, as the user's words. That holds
+/// for the opening line of a cold resume as for a later message.
+///
+/// A message the CLI folds into a turn a tool call holds open (it does when
+/// it reads the line before the tool result returns) keeps its attribution
+/// there too: unmarked, the text appended to the tool result presents it as
+/// the user's ([`FOLDED_USER_LEAD`]); marked, it arrives as its own text
+/// under [`NON_USER_PREFIX`], never as the user's.
 pub fn synthetic_input_attribution() -> CaseResult {
     use cairn_models::interface::session::InputAuthor;
     let c = Check("synthetic_input_attribution");
@@ -2200,6 +2354,8 @@ pub fn synthetic_input_attribution() -> CaseResult {
                 )?
             }
         }
+        // Marking changes only the text where both ran as turns of their own;
+        // a fold presents the two differently, as asserted above.
         if let (Delivered::Turn(plain), Delivered::Turn(marked)) = (&plain, &marked) {
             let mut diff = Vec::new();
             json_diff("", plain, marked, &mut diff);
@@ -2211,6 +2367,10 @@ pub fn synthetic_input_attribution() -> CaseResult {
     Ok(())
 }
 
+/// Idle back-to-back lines are not merged: each runs a model turn of its own, and
+/// each keeps its own author. A message mixing authors therefore cannot be
+/// split into lines without splitting its turn.
+/// Mid-turn grouping is controlled by Claude Code and is not asserted here.
 pub fn mixed_author_lines_run_as_separate_turns() -> CaseResult {
     use cairn_models::interface::session::InputAuthor;
     let c = Check("mixed_author_lines_run_as_separate_turns");
@@ -2255,6 +2415,7 @@ pub fn mixed_author_lines_run_as_separate_turns() -> CaseResult {
     Ok(())
 }
 
+/// Omission is a real native-tip resume, not a fabricated contaminated body.
 pub fn replacement_exclusion(env: &ContractEnv, omit_checkpoint: bool) -> CaseResult {
     let c = Check("replacement_exclusion");
     env.fake.queue([
@@ -2278,6 +2439,7 @@ pub fn replacement_exclusion(env: &ContractEnv, omit_checkpoint: bool) -> CaseRe
     )?;
     first.ok_turn(c, "DROP_CANARY_B")?;
     first.close();
+    // Positive control: the abandoned source really reached the model.
     c.that(
         last_request_holds(env, "DROP_CANARY_B") && last_request_holds(env, "ANSWER_KEEP_A"),
         || "B was never delivered with retained history".to_string(),
@@ -2285,6 +2447,7 @@ pub fn replacement_exclusion(env: &ContractEnv, omit_checkpoint: bool) -> CaseRe
     let mut spec = Launch::new().resume(&id);
     spec.hook_settings = Some("{}".to_string());
     if !omit_checkpoint {
+        // Exercise the production typed launch, not a one-shot or wrapper flag.
         let rewind = c.ok(
             serde_json::from_value(json!({
                 "provider": "claude", "conversationId": id, "resumeAt": checkpoint
@@ -2299,6 +2462,9 @@ pub fn replacement_exclusion(env: &ContractEnv, omit_checkpoint: bool) -> CaseRe
     let calls_before = env.mcp.calls().len();
     let mut corrected = launch(c, env, spec)?;
     {
+        // Security contract: reuse the exclusion pair rather than add another slow case.
+        // The bounded idle interval models preparation before installation/admission.
+        // No first input has been written and the process must stay adoptable.
         corrected.drain(Duration::from_secs(10));
         c.that(corrected.alive(), || {
             format!("held process exited: {}", corrected.report())

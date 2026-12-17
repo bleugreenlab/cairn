@@ -1,5 +1,7 @@
+//! Database record conversion into domain values.
 use cairn_domain::*;
 
+/// Convert DbArtifact to Artifact
 impl TryFrom<crate::db_records::DbArtifact> for Artifact {
     type Error = String;
 

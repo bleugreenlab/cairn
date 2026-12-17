@@ -4,7 +4,7 @@
 use crate::common;
 
 use cairn_core::internal::embeddings::{queries, vector, EmbedJob};
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
 
 async fn create_test_run(db: &LocalDb) -> String {
@@ -339,7 +339,7 @@ async fn get_event_vibes_for_events_returns_only_requested_ids() {
 /// engine and ranks the nearest vector first.
 #[tokio::test]
 async fn vector_distance_cos_executes_and_ranks() {
-    use cairn_core_base::storage::{DbError, RowExt};
+    use cairn_core::internal::storage::{DbError, RowExt};
 
     let (_temp, db) = common::migrated_db().await;
     queries::upsert_resource_embedding_async(

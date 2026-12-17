@@ -1,5 +1,6 @@
-// WHY: the facet-boundary check lives in cairn-models; running it here re-checks
-// it when this crate's manifest changes.
+//! The public cairn-models facet reaches neither the runtime nor the private crate.
+//! The check lives with the facet; it runs here too so a manifest change to
+//! this crate re-runs it.
 #[path = "../../cairn-models/tests/support/facet_graph.rs"]
 mod facet_graph;
 

@@ -208,7 +208,7 @@ pub(crate) async fn recorded(
     orch: &Orchestrator,
     service_key: &str,
 ) -> Vec<(String, String, String, Option<String>)> {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     orch.db
         .local
         .query_all(

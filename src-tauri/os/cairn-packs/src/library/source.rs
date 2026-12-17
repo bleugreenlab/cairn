@@ -1,33 +1,53 @@
+//! Which library sources this build reads, and how each one is trusted.
+
+/// How a source's entries come to be believed.
+///
+/// Slice B adds a variant for third-party sources (an index derived at a pinned
+/// commit, behind the operator-only setting of tenet 1370). This slice has no
+/// such variant and no constructor that could build one, so a third-party
+/// source is absent by construction rather than switched off.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SourceTrust {
+    /// The source publishes `index.json` with a minisign signature on
+    /// `index_ref`, and the signature must verify against one of `keys`.
     SignedIndex {
         index_ref: String,
         keys: Vec<TrustedKey>,
     },
 }
 
+/// One key a signed index may be signed with. Rotation ships a release carrying
+/// the old and new keys before CI switches which one signs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TrustedKey {
+    /// Recorded on the lock as the install's `signer`.
     pub id: String,
+    /// The base64 line of a minisign public key file.
     pub minisign_public_key: String,
 }
 
+/// A git repository the Library reads entries from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LibrarySource {
+    /// Stable, filesystem-safe: the cache lives at `library/<id>/`.
     pub id: String,
+    /// What the Library calls this source ("Cairn library").
     pub label: String,
     pub url: String,
+    /// The branch whose tree entries are installed from.
     pub git_ref: String,
     pub trust: SourceTrust,
 }
 
 impl LibrarySource {
+    /// The ref the signed index is published on.
     pub fn index_ref(&self) -> &str {
         match &self.trust {
             SourceTrust::SignedIndex { index_ref, .. } => index_ref,
         }
     }
 
+    /// Whether `url` names this source's repository.
     pub fn is_url(&self, url: &str) -> bool {
         same_repository(&self.url, url)
     }
@@ -36,8 +56,16 @@ impl LibrarySource {
 pub const CAIRN_LIBRARY_ID: &str = "cairn-library";
 pub const CAIRN_LIBRARY_URL: &str = "https://github.com/bleugreenlab/cairn-library";
 
+/// Production keys for the hosted library, `(id, minisign public key)`.
+///
+/// Created by the operator's key ceremony (see `docs/resource-packs.md`,
+/// Signing). With no key compiled in, every index is refused as unverifiable,
+/// which is the safe failure: the Library shows the bundled core and names why
+/// the hosted entries are missing.
 const CAIRN_LIBRARY_KEYS: &[(&str, &str)] = &[];
 
+/// Cairn's hosted library: entries live on `main`; CI publishes the signed
+/// index on the orphan `cairn-index` branch.
 pub fn cairn_library() -> LibrarySource {
     LibrarySource {
         id: CAIRN_LIBRARY_ID.to_string(),
@@ -57,14 +85,23 @@ pub fn cairn_library() -> LibrarySource {
     }
 }
 
+/// Every source this build reads. The only place a source is named.
 pub fn configured_sources() -> Vec<LibrarySource> {
     vec![cairn_library()]
 }
 
+/// The configured source a lock's `source.url` came from, if it is still
+/// configured. A URL lock with no match keeps working but cannot update.
 pub fn source_for_url<'a>(sources: &'a [LibrarySource], url: &str) -> Option<&'a LibrarySource> {
     sources.iter().find(|source| source.is_url(url))
 }
 
+/// Packs that used to ship in the app bundle and now live in the hosted
+/// library. A bundled lock for one of these flips to the library's provenance
+/// once the library's verified index carries it.
+///
+/// `matlab` is not among them: it ships a machine service, and a library
+/// source never carries one, so it stays bundled.
 pub const MOVED_TO_LIBRARY: &[&str] = &[
     "linear",
     "sentry",
@@ -77,6 +114,8 @@ pub const MOVED_TO_LIBRARY: &[&str] = &[
     "wolfram",
 ];
 
+/// Two repository URLs name the same repository, ignoring a trailing `/` or
+/// `.git` and the host's case.
 pub fn same_repository(left: &str, right: &str) -> bool {
     normalize_repository(left) == normalize_repository(right)
 }

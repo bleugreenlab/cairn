@@ -4,8 +4,21 @@ use crate::storage::{DbResult, LocalDb};
 
 use super::types::*;
 
-// WHY: a restart crashes every run, stranding their notices. Measured: 2,789 of
-// 3,418 pending rows were over a week old, so one day bounds the stack.
+/// How long a passive side-channel notice stays deliverable.
+///
+/// A notice has no wake power of its own — `collect_pending_for_flush` refuses
+/// to resume an idle job for one — so the only thing that can carry it to the
+/// agent is a run that is already going: the tool-boundary claim in `dispatch`,
+/// or the next resume. When the app restarts, every live run becomes `crashed`
+/// and its undelivered notices lose that vehicle for good. Without a horizon
+/// they stay pending forever and the composer's pending-item stack gains a crop
+/// every reboot (3,418 rows across 1,937 jobs when this was measured, 2,789 of
+/// them over a week old, against 48 behind a still-live run).
+///
+/// A day is long enough that a crash and restart still delivers the notice the
+/// agent was meant to see, and short enough that a job resumed later opens on
+/// the user's actual reply instead of a fortnight of replayed issue comments.
+/// Nothing is lost: every notice names a canonical URI that is still readable.
 pub const NOTICE_DELIVERY_HORIZON_SECS: i64 = 24 * 60 * 60;
 
 pub async fn record_live_comment_side_channel_message(
@@ -58,14 +71,24 @@ pub async fn record_live_issue_message_side_channel_message(
     .await
 }
 
+/// The notice row a detached run batch's result is queued under, so a second
+/// report of the same batch queues nothing new. The row itself is written in
+/// the transaction that settles the batch (cairn-core `runs::batches::detached`).
 pub fn run_batch_notice_id(request_id: &str) -> String {
     format!("run-batch:{request_id}")
 }
 
+/// The notice row a durable wait's result is queued under when the turn that
+/// made the call has already ended, so a replayed resolution queues nothing
+/// new. Written in the transaction that resolves the wait (cairn-core
+/// `durable_suspend`).
 pub fn durable_wait_notice_id(wait_id: &str) -> String {
     format!("durable-wait:{wait_id}")
 }
 
+/// The notice row a late write outcome is queued under, keyed by the call
+/// (`run_id` and its callback id or ledger key), so finishing, draining or
+/// restarting again queues nothing new.
 pub fn write_outcome_notice_id(run_id: &str, call: &str) -> String {
     format!("write-outcome:{run_id}:{call}")
 }
@@ -118,6 +141,9 @@ pub async fn claim_pending_live_side_channel_for_job_async(
     .map_err(|error| format!("Failed to claim pending side-channel wake messages: {error}"))
 }
 
+/// Claim one pending live side-channel notice of `job_id` by id, stamping it
+/// delivered. `false` when another claim took it first or it aged past the
+/// delivery horizon.
 pub async fn claim_pending_live_side_channel_by_id_async(
     db: &LocalDb,
     job_id: &str,
@@ -147,6 +173,8 @@ pub async fn claim_pending_live_side_channel_by_id_async(
     .map_err(|error| format!("Failed to claim side-channel wake message: {error}"))
 }
 
+/// Return one claimed side-channel notice to pending, for a claim whose
+/// delivery could not be recorded.
 pub async fn unclaim_live_side_channel_by_id_async(db: &LocalDb, id: &str) -> Result<(), String> {
     let id = id.to_string();
     db.write(|conn| {

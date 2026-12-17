@@ -81,7 +81,7 @@ pub(super) async fn run(
         audit.refusal = Some("principal");
         return Err("Web search needs an authenticated agent run".into());
     }
-    let Ok(agent) = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await
+    let Ok(agent) = crate::callback::run_context::authenticated_agent(&orch.db, request).await
     else {
         audit.status = Some("refused");
         audit.refusal = Some("principal");
@@ -478,10 +478,10 @@ fn http_error_message(label: &str, status: u16, body: &str) -> String {
 mod tests {
     use super::*;
     use crate::search::resource;
+    use crate::storage::RowExt;
     use crate::web_providers::{store_credential, testing};
     use cairn_common::query::QueryParam;
     use cairn_common::read::{BodyFormat, NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
-    use cairn_core_base::storage::RowExt;
     use cairn_uri::CairnResource;
     use std::sync::{Arc, Mutex};
 

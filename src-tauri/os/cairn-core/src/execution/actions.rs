@@ -13,7 +13,7 @@ use crate::models::{
     RecipeEdge, RecipeNode,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::collections::HashMap;
 
@@ -42,7 +42,7 @@ pub async fn complete_action_run(
     node: &RecipeNode,
     result: Option<serde_json::Value>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let db = cairn_core_base::routing::owning_db_for_action_run(&orch.db, action_run_id).await?;
+    let db = crate::execution::routing::owning_db_for_action_run(&orch.db, action_run_id).await?;
     let now = chrono::Utc::now().timestamp() as i32;
     let output_json = result.as_ref().map(|v| v.to_string());
 
@@ -223,7 +223,7 @@ pub async fn execute_action_node(
             .as_deref()
             .and_then(cairn_common::upstream_base::UpstreamBase::parse)
         {
-            let db = cairn_core_base::routing::owning_db_for_execution(
+            let db = crate::execution::routing::owning_db_for_execution(
                 &orch.db,
                 &action_run.execution_id,
             )
@@ -268,7 +268,7 @@ pub async fn execute_action_node(
 
     // Look up the ActionConfig (a team project's action_configs live in its replica).
     let action_db =
-        cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+        crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
             .await?;
     let action_config = get_action_config_for_node(&action_db, &node_config).await?;
 
@@ -293,7 +293,7 @@ pub async fn get_action_run_for_orchestrator(
     orch: &Orchestrator,
     action_run_id: &str,
 ) -> Result<ActionRun, String> {
-    let db = cairn_core_base::routing::owning_db_for_action_run(&orch.db, action_run_id).await?;
+    let db = crate::execution::routing::owning_db_for_action_run(&orch.db, action_run_id).await?;
     get_action_run(&db, action_run_id).await
 }
 
@@ -358,7 +358,7 @@ async fn execute_shell_action(
     log::info!("Executing shell action: {}", command);
 
     let implementation = find_implementation_context(orch, action_run).await?;
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
     let job_id = implementation.job_id.clone();
     let run_id = db
@@ -465,7 +465,7 @@ async fn resolve_action_inputs(
     action_run: &ActionRun,
 ) -> Result<HashMap<String, serde_json::Value>, String> {
     let mut inputs = HashMap::new();
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
 
     // Load recipe data from execution snapshot
@@ -585,7 +585,7 @@ async fn handle_create_pr(
     action_run: &ActionRun,
     inputs: HashMap<String, serde_json::Value>,
 ) -> Result<Option<serde_json::Value>, String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
     let implementation = find_implementation_context(orch, action_run).await?;
     if let Some(upstream) = implementation
@@ -710,7 +710,7 @@ async fn handle_close_issue(
 
     ensure_resolution_not_blocked(orch, issue_id, "closed").await?;
 
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
     // The same terminal cascade every other resolution door runs: the guard above
     // has already refused a close over live work, so this normally has nothing to
@@ -742,7 +742,7 @@ async fn find_mr_job_id_for_action(
     orch: &Orchestrator,
     action_run: &ActionRun,
 ) -> Result<String, String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
     find_mr_job_id_for_execution(&db, &action_run.execution_id).await
 }
@@ -792,7 +792,7 @@ pub async fn extract_pr_details(
     // Fall back to issue title/description
     if let Some(issue_id) = &action_run.issue_id {
         let db =
-            cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+            crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
                 .await?;
         let (title, description) = issue_title_description(&db, issue_id).await?;
 
@@ -815,7 +815,7 @@ pub async fn find_implementation_context(
     orch: &Orchestrator,
     action_run: &ActionRun,
 ) -> Result<ImplementationContext, String> {
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, &action_run.execution_id)
         .await?;
     // Load recipe data from execution snapshot
     let snapshot = load_execution_snapshot(&db, &action_run.execution_id).await?;
@@ -1279,16 +1279,14 @@ pub mod testing {
     pub async fn lock_orchestrator() -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();
         let search = std::sync::Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
+            crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
         );
         Orchestrator::builder(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
+            std::sync::Arc::new(crate::db::DbState::new(
                 std::sync::Arc::new(test_db().await),
                 search,
             )),
-            std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
-            ),
+            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
             crate::surface_testing::surface_ports(),
         )
@@ -1418,13 +1416,13 @@ mod tests {
 
     #[tokio::test]
     async fn completing_a_pr_node_never_executes_a_declared_merge() {
+        use crate::db::DbState;
         use crate::models::{
             ExecutionSnapshot, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
         };
         use crate::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
         use std::collections::HashMap;
         use std::sync::Arc;
 

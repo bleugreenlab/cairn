@@ -1,14 +1,28 @@
+//! Symbol-navigation resource reads: node-scoped and project-scoped structural
+//! code navigation, backed by the in-process ast-grep engine (`cairn_core::symbols`).
+//!
+//! The node-scoped resource (`cairn://p/proj/N/EXEC/NODE/symbols[/<symbol>]`)
+//! resolves the same coordinate the node's `file:` reads do (its own branch,
+//! else the base branch a branchless node such as a thread runs on, stamped
+//! with the commit that answered); the project-scoped
+//! fallback (`cairn://p/proj/symbols[/<symbol>]`) roots at the user's explicit
+//! live checkout. Both parse files on demand with no language-server index.
+
 use std::path::{Path, PathBuf};
 
 use cairn_common::query::QueryParam;
 
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::RowExt;
 use cairn_core::symbols::nav::{query as symbol_query, NavProjection, SymbolOp};
-use cairn_core_base::storage::RowExt;
 
 use super::common::{load_node_job, parse_optional_usize_param, read_resource, NodeCoordinate};
 use cairn_core::internal::resource_support::query::find_query_value;
 
+/// Query parameters the symbol resources accept (the path segment carries the
+/// symbol name). `op` selects the navigation op; `in` scopes to a glob subtree.
+/// The grep modifier vocabulary (`-A`/`-B`/`-C`/`context` for context lines,
+/// `head_limit`/`limit` for a row cap) shapes the location-list ops.
 const SYMBOL_KEYS: &[&str] = &[
     "op",
     "in",
@@ -38,7 +52,7 @@ pub(crate) async fn read_node_symbols(
         Ok(job) => job,
         Err(error) => return Err(error),
     };
-    let job = match cairn_core_base::jobs::queries::get_job(&db, &job.id).await {
+    let job = match cairn_core::jobs::queries::get_job(&db, &job.id).await {
         Ok(job) => job,
         Err(error) => return Err(format!("Error loading node job: {error}")),
     };
@@ -57,12 +71,16 @@ pub(crate) async fn read_node_symbols(
         origin: None,
         callback_id: None,
     };
+    // The same coordinate the node's own `file:` reads resolve: its branch, else
+    // the base branch it runs on (a thread), else the project default.
     let resolution =
         match cairn_core::internal::runs::branch::resolve_current_for_read(orch, &request).await {
             Ok(resolution) => resolution,
             Err(error) => return Err(format!("instance unavailable — {error}")),
         };
-    let service = match cairn_core_base::git::object_read::ObjectReadService::for_request(
+    // The node's synthetic request above resolves the coordinate; the object
+    // limits follow the audience the read itself is for.
+    let service = match cairn_core::internal::git::object_read::ObjectReadService::for_request(
         resolution.object_repository_path.clone(),
         resolution.commit_id.clone(),
         String::new(),
@@ -120,6 +138,8 @@ pub(crate) async fn read_node_symbols(
     ))
 }
 
+/// The line that tells a branchless node's reader which tree answered: the
+/// base branch it runs on, not a worktree of its own.
 fn base_provenance(rev: &str, commit_id: &str) -> String {
     let short = commit_id
         .get(..commit_id.len().min(12))
@@ -157,7 +177,7 @@ pub(crate) async fn read_project_symbols(
 }
 
 async fn latest_run_id_for_job(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
 ) -> Result<String, String> {
     let job_id = job_id.to_string();
@@ -172,7 +192,7 @@ async fn latest_run_id_for_job(
                 .map(|row| row.text(0))
                 .transpose()?
                 .ok_or_else(|| {
-                    cairn_core_base::storage::DbError::internal("run for node job not found")
+                    cairn_core::internal::storage::DbError::internal("run for node job not found")
                 })
         })
     })
@@ -240,6 +260,11 @@ fn dispatch(
     Ok(symbol_query(worktree, worktree, op, symbol, glob.as_deref(), &projection).body)
 }
 
+/// Build the context/limit projection from query params, mirroring the grep
+/// grammar's precedence: `-C`/`context` set both sides (`-C` wins), then
+/// `-A`/`-B` override one side each; `head_limit` wins over its `limit` alias.
+/// Returns the existing `Invalid integer for query parameter` message on a bad
+/// value.
 fn build_projection(params: &[QueryParam]) -> Result<NavProjection, String> {
     let u = |key: &str| parse_optional_usize_param(params, key);
     let ctx = match (u("-C")?, u("context")?) {

@@ -1,10 +1,10 @@
 //! The runner's database volume is observable without an attached executor or a database write.
 use super::Orchestrator;
+use crate::services::EventEmitter;
 use cairn_common::{
     executor_protocol::{StorageGuardReport, StorageWriteOrigin, LOCAL_EXECUTOR_NAME},
     volume,
 };
-use cairn_core_base::services::EventEmitter;
 use serde::Serialize;
 use std::{
     io,
@@ -216,7 +216,7 @@ pub(crate) fn spawn(orch: &Orchestrator) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::services::testing::CapturingEmitter;
+    use crate::services::testing::CapturingEmitter;
 
     #[test]
     fn scripted_database_pressure_publishes_without_a_db_or_executor() {

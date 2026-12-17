@@ -103,7 +103,7 @@ impl StderrTail {
 /// Preserve stack-trace line breaks but remove terminal control sequences from
 /// the diagnostic, and apply the shared credential-shaped redaction as well.
 pub(crate) fn sanitize_workflow_diagnostic(text: &str) -> String {
-    use cairn_common::security::sanitize::{RedactionPolicy, Sanitizer};
+    use crate::security::sanitize::{RedactionPolicy, Sanitizer};
     let policy = RedactionPolicy::default();
     let mut scrubber = Sanitizer::structural(&policy);
     let safe = scrubber.text(text);
@@ -345,7 +345,7 @@ pub async fn spawn_workflow_process(
     // carries the operator credential boundary.
     let sandbox_mode =
         match crate::authorization::fence::resolve_fence_policy(orch, Some(&params.run_id)).await {
-            Some(fence) if cairn_core_base::services::sandbox::sandbox_applies(fence) => {
+            Some(fence) if crate::services::sandbox::sandbox_applies(fence) => {
                 ProcessSandboxMode::Confined
             }
             _ => ProcessSandboxMode::CredentialFloor,
@@ -540,7 +540,7 @@ fn workflow_runtime_assets(package: &Path) -> Result<Vec<ResidentRuntimeAsset>, 
 /// it reaches a non-recoverable terminal outcome, so startup re-dispatch never
 /// re-runs a finished or deterministically-failed workflow. Best-effort.
 fn clear_workflow_run_record(orch: &Orchestrator, run_id: &str) {
-    let result = cairn_core_base::storage::run_db_blocking({
+    let result = crate::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let run_id = run_id.to_string();
         move || async move { crate::execution::jobs::delete_workflow_run_row(&db, &run_id).await }
@@ -553,7 +553,7 @@ fn clear_workflow_run_record(orch: &Orchestrator, run_id: &str) {
 /// The job a run belongs to, read from the run's owning database. `None` for a
 /// run with no job.
 async fn run_job_id(
-    run_db: &cairn_core_base::storage::LocalDb,
+    run_db: &crate::storage::LocalDb,
     run_id: &str,
 ) -> Result<Option<String>, String> {
     run_db
@@ -573,18 +573,18 @@ async fn run_job_id(
 /// database reads as not written, which fails the run (Restart can retry it)
 /// rather than completing one whose output nobody can see.
 fn workflow_output_written(orch: &Orchestrator, run_id: &str, output_name: &str) -> bool {
-    let result = cairn_core_base::storage::run_db_blocking({
+    let result = crate::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         let output_name = output_name.to_string();
         move || async move {
-            let run_db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let run_db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
             let Some(job_id) = run_job_id(&run_db, &run_id).await? else {
                 return Ok(false);
             };
-            let job_db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            let job_db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             let latest = job_db
@@ -714,10 +714,10 @@ fn record_workflow_failure(
 #[cfg(test)]
 mod finalize_tests {
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
 
     async fn orchestrator() -> (Orchestrator, Arc<LocalDb>) {
         let local = Arc::new(
@@ -913,9 +913,9 @@ mod launch_env_tests {
         std::fs::write(repo.join("README.md"), "probe\n").unwrap();
         git(&repo, &["add", "."]);
         git(&repo, &["commit", "-qm", "base"]);
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
-        cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
         let repo_path = repo.to_string_lossy().into_owned();
         orch.db
             .local

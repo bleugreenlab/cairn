@@ -2,8 +2,8 @@ use crate::agent_process::process::{GoalPause, GoalPauseOwner, PauseIntent};
 use crate::execution::jobs::GoalReactivation;
 use crate::models::DelegatedStatus;
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::ids;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 
 use super::common::{block_on, refresh_packet_state, select_optional_text, ParentRunContext};
 use super::operator_park::{
@@ -54,7 +54,7 @@ pub(super) fn prepare_parent_for_delegated_wait(
         let dbs = orch.db.clone();
         let job_id = parent_ctx.job_id.clone();
         block_on(async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         })?
@@ -197,7 +197,7 @@ async fn prepare_parent_for_delegated_wait_db(
 }
 
 async fn next_turn_sequence(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     session_id: &str,
 ) -> DbResult<i64> {
     let mut rows = conn
@@ -206,14 +206,15 @@ async fn next_turn_sequence(
             (session_id,),
         )
         .await?;
-    let row = rows.next().await?.ok_or_else(|| {
-        cairn_core_base::storage::DbError::Row("missing turn sequence".to_string())
-    })?;
+    let row = rows
+        .next()
+        .await?
+        .ok_or_else(|| crate::storage::DbError::Row("missing turn sequence".to_string()))?;
     Ok(row.opt_i64(0)?.unwrap_or(0) + 1)
 }
 
 async fn query_successor_turn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     predecessor_id: &str,
 ) -> DbResult<Option<String>> {
     let mut rows = conn
@@ -228,7 +229,7 @@ async fn query_successor_turn(
             (predecessor_id,),
         )
         .await?;
-    cairn_core_base::storage::next_text(&mut rows, 0).await
+    crate::storage::next_text(&mut rows, 0).await
 }
 
 /// Park the parent on the shared durable-wait primitive, then re-check whether
@@ -379,7 +380,7 @@ async fn delegated_result_text(
         Ok(result) => result,
         Err(error) => return format!("Cannot read result for task '{}': {error}", packet.title),
     };
-    let home = cairn_core_base::jobs::queries::home_uri_for_job(db, job_id)
+    let home = crate::jobs::queries::home_uri_for_job(db, job_id)
         .await
         .ok()
         .flatten();
@@ -913,7 +914,7 @@ pub(super) fn try_mark_owed_by_notice(
         let dbs = orch.db.clone();
         let child = child_job_id.clone();
         let marked = block_on(async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &child)
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &child)
                 .await
                 .map_err(|e| e.to_string())?;
             let Some(execution_id) =
@@ -1036,9 +1037,7 @@ pub(crate) fn release_task_wait_for_message(
         async move {
             let mut addresses = Vec::with_capacity(children.len());
             for child in &children {
-                if let Ok(Some(home)) =
-                    cairn_core_base::jobs::queries::home_uri_for_job(&db, child).await
-                {
+                if let Ok(Some(home)) = crate::jobs::queries::home_uri_for_job(&db, child).await {
                     addresses.push(home);
                 }
             }
@@ -1177,7 +1176,7 @@ async fn release_task_wait_db(
             };
             drop(rows);
             let execution_id = execution_id.ok_or_else(|| {
-                cairn_core_base::storage::DbError::internal(format!(
+                crate::storage::DbError::internal(format!(
                     "job {job} has no execution, so its tasks' results cannot be owed by notice"
                 ))
             })?;
@@ -1419,7 +1418,7 @@ async fn claim_dependency_unblock(
                 )
                 .await?;
             if affected != 1 {
-                return Err(cairn_core_base::storage::DbError::internal(
+                return Err(crate::storage::DbError::internal(
                     "dependency-unblock ownership changed during atomic claim".to_string(),
                 ));
             }
@@ -1502,7 +1501,7 @@ pub fn is_call_child(orch: &Orchestrator, job_id: &str) -> bool {
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     block_on(async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         let Some(execution_id) =
@@ -1742,7 +1741,7 @@ fn resume_parent_after_task_settled(
         let dbs = orch.db.clone();
         let cjid = child_job_id.to_string();
         block_on(async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &cjid)
+            crate::execution::routing::owning_db_for_job(&dbs, &cjid)
                 .await
                 .map_err(|e| e.to_string())
         })?
@@ -2454,11 +2453,11 @@ mod tests {
 #[cfg(any(test, feature = "test-utils"))]
 pub mod background_completion_testing {
 
-    use cairn_core_base::db::DbState;
+    use crate::db::DbState;
 
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     pub const ANCHOR: &str = "T1";
@@ -2469,9 +2468,9 @@ pub mod background_completion_testing {
         let config_dir = root.join("config");
         std::fs::create_dir_all(config_dir.join("agents")).unwrap();
         std::fs::create_dir_all(config_dir.join("recipes")).unwrap();
-        cairn_core_base::identity::local::save_local_identity(
+        crate::identity::local::save_local_identity(
             &config_dir,
-            &cairn_core_base::identity::UserIdentity {
+            &crate::identity::UserIdentity {
                 user_id: "test-user".into(),
                 email: "test@example.com".into(),
                 name: "Test User".into(),
@@ -2615,7 +2614,7 @@ pub(super) mod background_completion_tests {
     use crate::orchestrator::attention_push::{list_pending, stamp_delivered, Push, Wake};
     use crate::orchestrator::Orchestrator;
 
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
     use std::sync::{Arc, Mutex};
     const TASKS_KEY: &str = "tasks:T1";
     async fn set_job_status(db: &LocalDb, job_id: &str, status: &str) {
@@ -2668,7 +2667,7 @@ pub(super) mod background_completion_tests {
         child_artifact: Option<&str>,
         fail_goal_event: bool,
     ) {
-        let db = cairn_core_base::storage::migrated_test_db("delegated-wait-launcher.db").await;
+        let db = crate::storage::migrated_test_db("delegated-wait-launcher.db").await;
         // The production specimen that escaped the prior regression: parking
         // happens while the blocking child is genuinely still running.
         let mut children = vec![("pkt-1", "j-c1", false, "running")];
@@ -2993,7 +2992,7 @@ pub(super) mod background_completion_tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn a_set_aside_release_owns_the_sole_successor_while_a_child_settles() {
         use crate::orchestrator::attention_push::{push, Boundary};
-        let db = cairn_core_base::storage::migrated_test_db("set-aside-release-launch.db").await;
+        let db = crate::storage::migrated_test_db("set-aside-release-launch.db").await;
         seed(&db, &[("pkt-1", "j-c1", false, "running")]).await;
         db.execute_script(
             "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
@@ -3184,8 +3183,7 @@ pub(super) mod background_completion_tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn operator_stop_with_running_child_never_publishes_dependency_unblock() {
-        let db =
-            cairn_core_base::storage::migrated_test_db("delegated-wait-operator-stop.db").await;
+        let db = crate::storage::migrated_test_db("delegated-wait-operator-stop.db").await;
         seed(&db, &[("pkt-1", "j-c1", false, "running")]).await;
         db.execute_script(
             "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
@@ -3253,7 +3251,7 @@ pub(super) mod background_completion_tests {
     /// linked to the task artifact.
     #[tokio::test]
     async fn single_background_task_wakes_spawner() {
-        let db = cairn_core_base::storage::migrated_test_db("bg-single.db").await;
+        let db = crate::storage::migrated_test_db("bg-single.db").await;
         seed(&db, &[("pkt-1", "j-c1", true, "complete")]).await;
         let orch = test_orchestrator(db);
 
@@ -3273,7 +3271,7 @@ pub(super) mod background_completion_tests {
     /// upgrades to exactly one wake when the last sibling settles.
     #[tokio::test]
     async fn batch_is_passive_until_last_sibling_settles() {
-        let db = cairn_core_base::storage::migrated_test_db("bg-batch.db").await;
+        let db = crate::storage::migrated_test_db("bg-batch.db").await;
         seed(
             &db,
             &[
@@ -3314,7 +3312,7 @@ pub(super) mod background_completion_tests {
     /// push: the unchanged fingerprint guards against a double wake on recovery.
     #[tokio::test]
     async fn redelivery_after_settled_does_not_double_wake() {
-        let db = cairn_core_base::storage::migrated_test_db("bg-dedup.db").await;
+        let db = crate::storage::migrated_test_db("bg-dedup.db").await;
         seed(&db, &[("pkt-1", "j-c1", true, "complete")]).await;
         let orch = test_orchestrator(db);
 
@@ -3331,7 +3329,7 @@ pub(super) mod background_completion_tests {
     /// A child that settles `failed` still counts terminal and fires the wake.
     #[tokio::test]
     async fn failed_child_still_fires_completion_wake() {
-        let db = cairn_core_base::storage::migrated_test_db("bg-failed.db").await;
+        let db = crate::storage::migrated_test_db("bg-failed.db").await;
         seed(&db, &[("pkt-1", "j-c1", true, "failed")]).await;
         let orch = test_orchestrator(db);
 
@@ -3356,7 +3354,7 @@ pub(super) mod background_completion_tests {
     /// it) and must push nothing, so the parent is told once, by the resume.
     #[tokio::test]
     async fn a_park_is_told_once_when_the_durable_resume_and_a_notice_race() {
-        let db = cairn_core_base::storage::migrated_test_db("park-race.db").await;
+        let db = crate::storage::migrated_test_db("park-race.db").await;
         seed(&db, &[("pkt-1", "j-c1", false, "running")]).await;
         db.execute_script(
             "INSERT INTO sessions(id,job_id,backend,backend_id,status,sequence,created_at,updated_at)
@@ -3424,7 +3422,7 @@ pub(super) mod background_completion_tests {
     /// `DelegatedStatus::Cancelled`, or the batch never reaches terminal.
     #[tokio::test]
     async fn cancelled_child_still_fires_completion_wake() {
-        let db = cairn_core_base::storage::migrated_test_db("bg-cancelled.db").await;
+        let db = crate::storage::migrated_test_db("bg-cancelled.db").await;
         seed(&db, &[("pkt-1", "j-c1", true, "cancelled")]).await;
         let orch = test_orchestrator(db);
 
@@ -3441,7 +3439,7 @@ pub(super) mod background_completion_tests {
     /// journal replay read.
     #[tokio::test]
     async fn a_workflow_spawner_gets_no_completion_push() {
-        let db = cairn_core_base::storage::migrated_test_db("bg-workflow.db").await;
+        let db = crate::storage::migrated_test_db("bg-workflow.db").await;
         seed(&db, &[("pkt-1", "j-c1", true, "complete")]).await;
         db.execute_script(
             "UPDATE jobs SET agent_config_id='workflow' WHERE id='j-parent';
@@ -3480,7 +3478,7 @@ pub(super) mod background_completion_tests {
     /// waking `tasks:T1:wait` notice, and must resume nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_child_that_loses_its_claim_to_a_release_still_delivers_one_notice() {
-        let db = cairn_core_base::storage::migrated_test_db("release-stale-snapshot.db").await;
+        let db = crate::storage::migrated_test_db("release-stale-snapshot.db").await;
         seed(&db, &[("pkt-1", "j-c1", false, "complete")]).await;
         db.execute_script(
             "INSERT INTO turns(id, session_id, job_id, sequence, state, yield_reason, start_reason, created_at, updated_at)
@@ -3527,7 +3525,7 @@ pub(super) mod background_completion_tests {
 
     #[tokio::test]
     async fn blocking_batch_creates_no_tasks_push() {
-        let db = cairn_core_base::storage::migrated_test_db("bg-blocking.db").await;
+        let db = crate::storage::migrated_test_db("bg-blocking.db").await;
         seed(&db, &[("pkt-1", "j-c1", false, "complete")]).await;
         let orch = test_orchestrator(db);
 
@@ -3540,7 +3538,7 @@ pub(super) mod background_completion_tests {
     /// foreground sibling.
     #[tokio::test]
     async fn mixed_same_turn_group_isolates_background_from_blocking() {
-        let db = cairn_core_base::storage::migrated_test_db("bg-mixed.db").await;
+        let db = crate::storage::migrated_test_db("bg-mixed.db").await;
         seed(
             &db,
             &[
@@ -3598,7 +3596,7 @@ pub(super) mod background_completion_tests {
     /// reaper never kills a resumable task or a job it cannot classify).
     #[tokio::test]
     async fn is_call_child_distinguishes_call_from_task() {
-        let db = cairn_core_base::storage::migrated_test_db("is-call-child.db").await;
+        let db = crate::storage::migrated_test_db("is-call-child.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)

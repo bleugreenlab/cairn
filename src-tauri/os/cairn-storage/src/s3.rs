@@ -1,3 +1,10 @@
+//! Redirect-free S3 transport. Uploads bound retained data to threshold + one input
+//! chunk + two part buffers (the read buffer and replayable request buffer).
+//! Callers must bound their own stream chunk size. Byte APIs retain their whole
+//! input/output, and a FileContentStore caller can additionally retain its staging
+//! copy. ETag bookkeeping is bounded to 10,000 entries. Concurrent
+//! uploads are gated. Configure bucket lifecycle cleanup for orphaned multipart
+//! uploads: a lost create response cannot provide an ID for client cleanup.
 mod multipart;
 mod xml;
 use crate::backend::*;
@@ -18,11 +25,16 @@ use tokio::sync::Semaphore;
 pub struct S3Options {
     pub multipart_threshold: usize,
     pub part_size: usize,
+    /// The largest object a copy moves with one CopyObject (at most S3's
+    /// 5 GiB limit); a larger one copies as UploadPartCopy parts.
     pub copy_threshold: u64,
+    /// Uploads and copies in flight at once.
     pub concurrent_uploads: usize,
     pub max_attempts: u32,
     pub retry_base: Duration,
+    /// Total deadline for control exchanges (not bulk object transfers).
     pub request_timeout: Duration,
+    /// Maximum time without upload or download progress.
     pub idle_timeout: Duration,
     pub max_response_bytes: usize,
     pub clock: fn() -> SystemTime,
@@ -134,6 +146,8 @@ impl S3Backend {
             uploads,
         })
     }
+    /// This backend signing through `signer` instead, sharing its client and
+    /// its upload gate: the same remote, used under another signer.
     pub fn with_signer(&self, signer: Arc<dyn S3RequestSigner>) -> Self {
         Self {
             signer,
@@ -141,6 +155,8 @@ impl S3Backend {
         }
     }
 
+    /// The unsigned URL that addresses object `key` on this backend, path-style
+    /// or virtual-hosted as configured: what a presigned request for it names.
     pub fn object_url(&self, key: &str) -> Result<Url, StorageError> {
         if key.is_empty() {
             return Err(StorageError::InvalidInput("object key"));
@@ -148,6 +164,7 @@ impl S3Backend {
         self.url(key, &[])
     }
 
+    /// The region requests to this backend are signed for.
     pub fn region(&self) -> &str {
         &self.region
     }
@@ -215,8 +232,9 @@ impl S3Backend {
                 payload_len: body.len() as u64,
                 signing_time: (self.options.clock)(),
             };
-            // WHY: signing failures are never retried; a refusal answers the same on
-            // every attempt, and each attempt journals another slot use.
+            // A signing failure returns at once and is never retried: a
+            // refused grant or a locked store answers the same on every
+            // attempt, and each attempt would journal another slot use.
             let signed = self
                 .signer
                 .sign_request(&request)
@@ -232,6 +250,8 @@ impl S3Backend {
                 })?;
             let mut sent_headers = headers.clone();
             sent_headers.extend(signed.into_headers());
+            // Each control attempt gets one deadline spanning send, response
+            // headers and (via the response extension) the body read.
             let deadline = if control {
                 Some(ControlDeadline(
                     tokio::time::Instant::now()
@@ -365,6 +385,10 @@ impl S3Backend {
         )
         .await;
     }
+    /// One attempt up to response headers. Uploads may take any total time while
+    /// the transport keeps consuming the body; other requests and every header
+    /// wait get `idle_timeout`. A control `deadline` additionally caps the whole
+    /// attempt, so slow headers cannot outlast `request_timeout`.
     async fn send_attempt(
         &self,
         builder: reqwest::RequestBuilder,
@@ -380,8 +404,9 @@ impl S3Backend {
                     .ok()
                     .and_then(Result::ok);
             }
-            // WHY: reqwest's read timeout starts before the body is written, so it would
-            // bound upload time; Content-Length keeps the body unchunked, as S3 PUT requires.
+            // Reqwest's read timeout runs from before the request is written, so
+            // it would bound upload time. Content-Length keeps the streamed body
+            // non-chunked, which S3 requires for PUT.
             let length = body.len();
             let (stream, progress) = progress_body(body);
             let send = builder
@@ -424,6 +449,8 @@ impl S3Backend {
     }
 
     async fn bounded_body(&self, response: Response, control: bool) -> Result<Bytes, StorageError> {
+        // A response from `request` carries its attempt's deadline; a control
+        // body without one (never expected) still gets a fresh bound.
         let deadline = response
             .extensions()
             .get::<ControlDeadline>()
@@ -462,6 +489,7 @@ impl S3Backend {
         if status.is_success() {
             return Ok(response);
         }
+        // Never retain server text, URLs, headers, or arbitrary error codes.
         let bytes = self.bounded(response).await?;
         let code = xml::error_code(&bytes);
         if status == StatusCode::FORBIDDEN || status == StatusCode::UNAUTHORIZED {
@@ -495,8 +523,8 @@ impl S3Backend {
         if response.status() == StatusCode::NOT_FOUND {
             let bytes = self.bounded(response).await?;
             if bytes.is_empty() {
-                // WHY: HEAD has no error body, and some compatible servers omit GET
-                // error bodies, so confirm the bucket rather than hide its loss.
+                // HEAD has no error body, and some compatible servers omit GET
+                // error bodies too. Confirm the bucket rather than hide its loss.
                 self.ensure_bucket().await?;
                 return Ok(None);
             }
@@ -517,10 +545,13 @@ fn object_key(key: &str) -> Result<(), StorageError> {
     Ok(())
 }
 
+/// Upload chunk size, and so the granularity of upload progress.
 const UPLOAD_CHUNK: usize = 64 * 1024;
 
-// WHY: hyper pulls the next chunk only after the previous one fits its write
-// buffer, so a pull is the upload's progress signal.
+/// Splits an upload body into chunks and signals each time the transport pulls
+/// one. Hyper pulls the next chunk only after the previous one fits its bounded
+/// write buffer, so pulls stop once a stalled peer lets the socket buffers fill.
+/// The sender drops when the body is exhausted.
 fn progress_body(
     body: Bytes,
 ) -> (
@@ -540,6 +571,9 @@ fn progress_body(
     (stream, observed)
 }
 
+/// Drives `send` until it completes, or returns `None` once `idle` passes with
+/// neither completion nor a body pull. After the body ends, the same window
+/// bounds the wait for response headers.
 async fn await_progress<F: std::future::Future>(
     send: F,
     mut progress: tokio::sync::watch::Receiver<()>,

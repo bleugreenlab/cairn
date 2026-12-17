@@ -1,9 +1,16 @@
+//! `cairn://p/{project}/pull-requests`: the project's pull requests as Cairn's
+//! `merge_requests` ledger records them, newest opened first.
+//!
+//! The ledger is what refresh, landing and the PR artifact already read, so a
+//! listing never calls GitHub. State is Cairn's `status`, not GitHub's: a pull
+//! request Cairn merged itself reads `merged` while GitHub reports it closed.
+
 use cairn_common::query::QueryParam;
 use cairn_core::internal::resource_support::paging::{
     record_end, sql_limit, sql_offset, ReadLimits, RecordPage,
 };
 use cairn_core::internal::resource_support::query::find_query_value;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 
@@ -11,6 +18,8 @@ const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 1_000;
 const ACCEPTED: &[&str] = &["state", "since", "until", "offset", "limit", "format"];
 
+/// The filter every count and page shares. An empty `?2` is every state; the
+/// bounds default to the whole range, so one statement serves every read.
 const FILTER: &str = "mr.project_id = ?1 AND (?2 = '' OR mr.status = ?2) \
      AND mr.opened_at >= ?3 AND mr.opened_at <= ?4";
 
@@ -98,6 +107,8 @@ fn row_json(project: &str, row: &PullRequestRow) -> Value {
     })
 }
 
+/// One table row. A title's pipes and line breaks would split the row, so
+/// they are escaped and folded; everything else renders as recorded.
 fn row_line(project: &str, row: &PullRequestRow) -> String {
     let number = match (row.number, &row.url) {
         (Some(number), Some(url)) => format!("[#{number}]({url})"),
@@ -128,6 +139,7 @@ fn row_line(project: &str, row: &PullRequestRow) -> String {
     )
 }
 
+/// One page of the project's pull requests under the read's filters.
 pub(crate) async fn list_page(
     db: &LocalDb,
     project: &str,

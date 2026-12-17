@@ -1,3 +1,5 @@
+//! Project types.
+
 use cairn_common::executor_protocol::ExecutorSelector;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,16 +28,26 @@ impl HumanBaseMergePolicyReadState {
     }
 }
 
+/// Whether a project's merges into its base branch need a person's approval on
+/// a phone, and which phone.
+///
+/// Enabling the policy and choosing the phone are one act: an enabled policy
+/// always names exactly one approval enrollment, and a disabled one names none.
+/// A stored value that breaks that pairing reads as unavailable, so the merge
+/// gate fails closed rather than guessing a phone.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct HumanBaseMergePolicy {
     pub version: u32,
     pub state: HumanBaseMergePolicyState,
+    /// The approvals-service enrollment whose phone approves this project's
+    /// base merges.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval_enrollment_id: Option<String>,
 }
 
 impl HumanBaseMergePolicy {
+    /// The policy id an approval intent binds; its version is `version`.
     pub const POLICY_ID: &'static str = "human-base-merge";
 
     pub const DISABLED_V1: Self = Self {
@@ -44,6 +56,7 @@ impl HumanBaseMergePolicy {
         approval_enrollment_id: None,
     };
 
+    /// An enabled policy that requires approval on the given enrollment's phone.
     pub fn enabled_v1(approval_enrollment_id: impl Into<String>) -> Self {
         Self {
             version: 1,
@@ -76,6 +89,7 @@ impl HumanBaseMergePolicy {
         self.state == HumanBaseMergePolicyState::Enabled
     }
 
+    /// The canonical stored form.
     pub fn encode(&self) -> String {
         serde_json::to_string(self).expect("a policy always serializes")
     }
@@ -86,6 +100,7 @@ impl HumanBaseMergePolicy {
 pub enum HumanBaseMergePolicyError {
     InvalidEncoding,
     UnsupportedVersion(u32),
+    /// Enabled without naming a phone, or disabled while naming one.
     InconsistentSelection,
 }
 
@@ -104,24 +119,37 @@ pub struct Project {
     pub next_issue_number: i32,
     pub setup_commands: Option<String>,
     pub terminal_commands: Option<String>,
+    /// Background-testing checks as JSON (map of check name → CheckCommand).
     pub checks: Option<String>,
+    /// Build-cell populate config as JSON (the copy pattern list).
     pub materialization_populate: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// Whether this project is hidden from the sidebar.
     pub hidden: bool,
+    /// Whether this project represents the Cairn workspace config root.
     pub is_workspace: bool,
+    /// `owner/repo` this project's repository was forked from, when Cairn
+    /// recorded one.
     #[serde(default)]
     pub upstream_full_name: Option<String>,
+    /// Upstream's default branch as last observed.
     #[serde(default)]
     pub upstream_default_branch: Option<String>,
+    /// Whether Cairn follows the recorded upstream.
     #[serde(default)]
     pub upstream_tracking: bool,
+    /// Whether Cairn merges upstream into the default branch on its own.
     #[serde(default)]
     pub upstream_auto_sync: bool,
+    /// Checks `.cairn/config.yaml` declares that this build cannot run, keyed by
+    /// check name. They are absent from `checks`, never planned, and kept in the
+    /// file by every settings save.
     #[serde(default)]
     pub unsupported_checks: BTreeMap<String, UnsupportedCheck>,
 }
 
+/// The platform families a check's `verdictPlatforms` may name.
 pub const VERDICT_PLATFORMS: &[&str] = &["macos", "linux", "windows"];
 
 fn deserialize_verdict_platforms<'de, D>(deserializer: D) -> Result<Option<Vec<String>>, D::Error>
@@ -161,6 +189,10 @@ pub struct ProjectRemoteStatus {
     pub is_workspace: bool,
 }
 
+/// Terminal shortcut command configuration.
+///
+/// The repository declares only a name and exact command. Whether the command
+/// may run outside the worktree fence is a separate user-owned setting.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct TerminalCommand {
@@ -168,6 +200,7 @@ pub struct TerminalCommand {
     pub command: String,
 }
 
+/// Explicit opt-in to checkout configuration for a new local project.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CreateProjectConfigSource {
@@ -179,19 +212,25 @@ pub enum CreateProjectConfigSource {
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateProject {
+    /// Optional ID to use instead of generating a new UUID.
     pub id: Option<String>,
     pub name: String,
     pub key: String,
     pub repo_path: String,
     #[serde(default)]
     pub config_source: CreateProjectConfigSource,
+    /// The repository this project's checkout was forked from. Never read
+    /// from a client: only server-side creators set it, after inspecting the
+    /// checkout themselves, so a request cannot claim an upstream.
     #[serde(skip_deserializing, default)]
     pub upstream: Option<ProjectUpstream>,
 }
 
+/// The GitHub repository a forked checkout tracks as `upstream`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectUpstream {
+    /// `owner/repo`.
     pub full_name: String,
     pub default_branch: String,
 }
@@ -202,6 +241,8 @@ pub struct UpdateProject {
     pub id: String,
     pub setup_commands: Option<Vec<String>>,
     pub terminal_commands: Option<Vec<TerminalCommand>>,
+    /// Background-testing checks keyed by name. An empty map clears all checks
+    /// from `.cairn/config.yaml`; `None` leaves the existing checks untouched.
     pub checks: Option<HashMap<String, CheckCommand>>,
     pub materialization_populate: Option<PopulateConfig>,
     pub default_branch: Option<String>,
@@ -256,16 +297,42 @@ mod human_base_merge_policy_tests {
 
 pub use cairn_cell::PopulateConfig;
 
+/// One project check: a single command run at one cadence. Selectivity is
+/// expressed by a `{changedFiles}` or `{targets}` placeholder inside the
+/// command — the placeholder *is* the selector, and a placeholder-less command
+/// runs as-is (a full run).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckCommand {
+    /// The command to run. A `{changedFiles}` or `{targets}` placeholder makes
+    /// it selective; a placeholder-less command runs as-is.
     pub command: String,
+    /// Deliberate whole-suite entry point used by full-tree evaluations
+    /// (main-health and manual runs), and by a selector check whose selection
+    /// cannot narrow. When omitted, Cairn may derive a full command only from a
+    /// safely trailing selector placeholder in `command`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub full_command: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub impact: Option<Vec<String>>,
+    /// Dependency-graph node(s) whose transitive closure IS this check's input
+    /// set — `rust:<crate>` or `ts:<package>`, one token or a list whose closures
+    /// union. The engine derives the closure from the sealed tree's own
+    /// manifests, so the input set follows the real graph instead of a
+    /// hand-maintained glob list that silently drifts out of date.
+    ///
+    /// Mutually exclusive with `impact`: they are two different definitions of
+    /// the same check's inputs, and a check declaring both reports a config
+    /// error rather than running under one of them. See docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<CheckScopeSelector>,
+    /// Globs that key this check's verdict and start its main cadence, but
+    /// start no branch lane. The key at every cadence is `impact` (or `scope`)
+    /// plus these, so a branch verdict and main's share one key; a branch
+    /// change confined to them owes no branch verdict. For files only a full
+    /// run reads (a source scan's inputs), which a branch's selection never
+    /// reaches. Needs `mainCadence`, and `impact` or `scope` to add to. See
+    /// docs/checks.md, "Inputs".
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub main_impact: Vec<String>,
     #[serde(
@@ -278,22 +345,54 @@ pub struct CheckCommand {
         skip_serializing_if = "is_default_check_when"
     )]
     pub when: CheckWhen,
+    /// Host resource admission class. Shared checks consume one global permit;
+    /// exclusive checks consume the controller's full capacity.
     #[serde(
         default = "default_check_resource_class",
         skip_serializing_if = "is_default_check_resource_class"
     )]
     pub resource_class: CheckResourceClass,
+    /// Maximum wall-clock SECONDS this check may run before it is killed at its
+    /// budget and recorded AS a timeout (not an opaque failure). `None` uses the
+    /// cadence default — 10 min for `write`, 30 min for `review`. Clamped to a
+    /// 60-minute hard ceiling. See docs/checks.md.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout: Option<u32>,
+    /// Which machine this check must run on, by public name or platform. The
+    /// names it accepts are the ones `cairn://executors` publishes.
+    ///
+    /// This key had an earlier life as a scalar naming a build slot, and that
+    /// meaning was retired. A config still carrying the scalar reads as no
+    /// selector and is dropped on the next rewrite, exactly as it was before
+    /// this field existed — the alternative is that one stale line stops the
+    /// whole project's check contract from parsing, which takes down every
+    /// check rather than the one that named it.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "deserialize_executor_selector"
     )]
     pub executor: Option<ExecutorSelector>,
+    /// Environment variable names whose values can change this check's verdict.
+    /// Values are hashed into environment identity and are never persisted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub verdict_environment: Vec<String>,
 
+    /// The platform families whose result for this check the project gates on,
+    /// as lowercase OS names (`macos`, `linux`, `windows`). Absent means the
+    /// runner's own platform, which is what a project's gate has always meant:
+    /// checks ran on the machine holding the checkout, so that machine's
+    /// platform is the one the green was ever observed on.
+    ///
+    /// This is not "where this check CAN run" — that is `executor` — it is
+    /// "whose answer counts as this check's verdict". Placement may only choose
+    /// a machine on one of these platforms, so a suite can never turn a PR lane
+    /// red because idleness sent it to a platform the project does not gate on.
+    /// A genuinely cross-platform lane opts in by naming its platforms here.
+    ///
+    /// This intersects with `executor`: a selector can narrow where work is
+    /// capable of running, but it cannot make an untrusted platform's answer
+    /// count as the verdict.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -301,38 +400,83 @@ pub struct CheckCommand {
     )]
     pub verdict_platforms: Option<Vec<String>>,
 
+    /// Whether this check REWRITES the tree as its job — a formatter, not a
+    /// verifier. Declared fixers run FIRST inside the write cadence's shared
+    /// slot, so every other check in that wave already validates the fixed tree
+    /// and the fold needs no second wave. Discovering a fixer by noticing slot
+    /// dirt cannot buy that: by the time the dirt exists, the rest of the wave
+    /// has already run against the tree the fix replaced. See docs/checks.md.
     #[serde(default, skip_serializing_if = "is_not_check_fixer")]
     pub fixes: bool,
 
+    /// Whether this check's verdict is measured against its integration base
+    /// rather than read off the tree alone: its command reads the changed-file
+    /// set every cadence ships (`CAIRN_CHECK_CHANGED_FILES`), and the base
+    /// content where one is shipped. Such a verdict answers "this tree, judged
+    /// against this change", so the changed paths the check's inputs select,
+    /// and the identity of any base content it receives, enter its result key.
+    /// The same tree measured against a different change is a different
+    /// question and does not reuse the verdict. See docs/checks.md,
+    /// "Base-relative checks".
     #[serde(default, skip_serializing_if = "is_not_base_relative")]
     pub base_relative: bool,
 
+    /// Run this check's whole suite on the default branch after every merge,
+    /// on each named platform, and post each result to a project thread. Absent
+    /// means the check never runs on main by itself. Not part of the check's
+    /// result identity: where a verdict is announced does not change it. See
+    /// docs/checks.md, "Main cadence".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub main_cadence: Option<MainCadence>,
 
+    /// What the check's command sees. `full` (the default) runs it in a cell at
+    /// a checkout of the commit under test. `impact` runs it on the runner, with
+    /// no cell and no placement, in a scratch directory holding exactly the
+    /// files the check's `impact` globs select at that commit: the same entries
+    /// its cache key hashes, so the check can see only what its verdict is keyed
+    /// on. See docs/checks.md, "Checks that need no tree".
     #[serde(default, skip_serializing_if = "CheckTree::is_full")]
     pub tree: CheckTree,
 
+    /// Splits this check's learned resource profile in two. A related run whose
+    /// test build provably reaches none of the named crates is placed, and
+    /// learned, as `<check>:narrow`; every other run keeps the check's own
+    /// profile. Not part of the check's resource key, so declaring it leaves
+    /// the profile the check has already learned in place. See docs/checks.md,
+    /// "A learned resource profile".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub narrow_memory_class: Option<NarrowMemoryClass>,
 
+    /// The role this check's lane plays when the merge queue tests a
+    /// candidate. Absent, the queue never runs it. Not part of the check's
+    /// result identity: which candidates a lane judges does not change what a
+    /// verdict means. See docs/checks.md, "Merge queue".
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub merge_queue: Option<crate::merge_queue::MergeQueueLaneDecl>,
 }
 
+/// A check's `narrowMemoryClass:` declaration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct NarrowMemoryClass {
+    /// Workspace crates whose presence anywhere in a run's test build makes
+    /// the run the heavy class: the ones that dominate its peak memory.
     pub excludes_crates: Vec<String>,
+    /// Workspace crates that make a run heavy when the run selects them,
+    /// without making their dependents heavy: crates whose own tests need
+    /// what a heavy build prepares (Cairn's app prerequisites).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub excludes_selected: Vec<String>,
 }
 
+/// A check's `tree:` declaration.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
 pub enum CheckTree {
+    /// A full checkout in a cell.
     #[default]
     Full,
+    /// Only the `impact`-selected files, on the runner.
     Impact,
 }
 
@@ -349,15 +493,18 @@ impl CheckTree {
     }
 }
 
+/// A check's `mainCadence:` declaration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct MainCadence {
+    /// Lowercase OS names, each one the check counts a verdict from
+    /// (`verdictPlatforms`). One lane runs per platform.
     pub platforms: Vec<String>,
+    /// Name of the project thread every cadence row is posted to.
     pub notify: String,
 }
 
-// WHY: a retired build-slot scalar under executor is tolerated and dropped on the
-// next rewrite; one stale line would otherwise fail every check in the project.
+/// Read a check's `executor:` key, tolerating the retired scalar form.
 fn deserialize_executor_selector<'de, D>(
     deserializer: D,
 ) -> Result<Option<ExecutorSelector>, D::Error>
@@ -368,13 +515,12 @@ where
     #[serde(untagged)]
     enum Declared {
         Selector(ExecutorSelector),
-        Retired(
-            #[allow(
-                dead_code,
-                reason = "typed as a string so a malformed selector object still errors; the value is never read"
-            )]
-            String,
-        ),
+        /// The retired build-slot scalar. Typed as a string so only the retired
+        /// shape is tolerated here — a malformed selector object still reports
+        /// as one rather than being silently swallowed — and the value itself is
+        /// never read, because the whole point is to drop it on the next
+        /// rewrite.
+        Retired(#[allow(dead_code)] String),
     }
     Ok(match Option::<Declared>::deserialize(deserializer)? {
         Some(Declared::Selector(selector)) => Some(selector),
@@ -382,6 +528,8 @@ where
     })
 }
 
+/// A check's `scope:` declaration — one dependency-graph node token, or a list
+/// of them whose closures union into a single input set.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(untagged)]
 pub enum CheckScopeSelector {
@@ -390,6 +538,7 @@ pub enum CheckScopeSelector {
 }
 
 impl CheckScopeSelector {
+    /// The declared tokens, in declaration order.
     pub fn tokens(&self) -> Vec<String> {
         match self {
             CheckScopeSelector::One(token) => vec![token.clone()],
@@ -416,9 +565,27 @@ pub enum CheckResourceClass {
 #[serde(rename_all = "camelCase")]
 pub enum CheckWhen {
     Write,
+    /// Turn-end cadence: runs the fuller suites at every turn-end. `idle` is
+    /// accepted as a legacy alias for un-migrated project configs — it used to
+    /// be a separate every-turn-end cadence that `review` (once PR-gated) now
+    /// subsumes — so an old `when: idle` still parses to this cadence instead of
+    /// silently disabling every check for that project.
     #[serde(alias = "idle")]
     Review,
+    /// Handoff cadence: planned by no write wave and no turn-end wave. One
+    /// lane per suite is filed when a job whose node ships a pull request
+    /// writes its PR artifact, at the job's head at that moment, and a check
+    /// request answers it on demand. A base-advance replay does not re-arm it.
+    /// Its `mainCadence` block, when it has one, still runs it after merges.
+    /// Validation refuses it with `policy: gate`: before a handoff there is no
+    /// verdict at the tip for a gate to bite through.
     Handoff,
+    /// Main cadence only: never planned into a branch's write or turn-end
+    /// wave. The check runs from its `mainCadence` block after merges, and on
+    /// demand through a manual run. Validation refuses it without a
+    /// `mainCadence` block, since nothing would ever run it, and refuses it
+    /// with `policy: gate`, since a gate bites only through a verdict on the
+    /// exact branch tip, which this cadence never produces.
     Main,
 }
 
@@ -483,13 +650,32 @@ impl CheckWhen {
     }
 }
 
+/// A declared check this build declines to run, because one of its fields
+/// carries a value outside the vocabulary the build was compiled with, or the
+/// entry carries a key the build does not know.
+///
+/// `.cairn/config.yaml` lives in the repository, so it can be newer than the
+/// running app: a merge can add a cadence before the app that reads it is
+/// rebuilt. That config is not wrong, and the build cannot correct it, so the
+/// one check that uses the value is set aside with this record and everything
+/// else in the file loads as usual. This is deliberately unlike the rule for a
+/// caller's own input, which is refused because the caller can fix it now.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct UnsupportedCheck {
+    /// The field holding the value, as written in the check entry. For a key
+    /// this build does not know, the key itself.
     pub field: String,
+    /// The value as written. A structured value is rendered inline.
     pub value: String,
+    /// The values this build understands for `field`; empty when the field is
+    /// structured rather than a closed list of words. For an unknown key, the
+    /// keys a check entry may carry.
     pub known: Vec<String>,
+    /// The sentence every surface shows for this check.
     pub notice: String,
+    /// The entry exactly as declared, so a settings save by this build writes
+    /// it back instead of deleting a check it could not read.
     #[serde(skip)]
     pub declared: serde_yaml::Value,
 }
@@ -510,6 +696,9 @@ impl UnsupportedCheck {
         }
     }
 
+    /// A key this build does not know. It may come from a newer Cairn, where it
+    /// can change what the check means (a budget, a selector, a switch), or be
+    /// a misspelling; this build cannot tell which, so it runs neither guess.
     fn unknown_key(
         key: &str,
         value: String,
@@ -529,6 +718,10 @@ impl UnsupportedCheck {
     }
 }
 
+/// The keys a check entry may carry, and the values this build understands in
+/// each closed-vocabulary field of one. [`CheckVocabulary::this_build`] reads
+/// every list off the deserializer that parses it, so it cannot drift from what
+/// the build parses; a test narrows it to stand in for an older build.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CheckVocabulary {
     pub keys: Vec<String>,
@@ -551,6 +744,8 @@ impl CheckVocabulary {
         }
     }
 
+    /// Why this build cannot read `declared`, when it cannot: the first value
+    /// this vocabulary does not cover, else the first key it does not know.
     fn set_aside(&self, declared: &serde_yaml::Value) -> Option<UnsupportedCheck> {
         let unsupported = |field: &str, value: String, known: Vec<String>| {
             Some(UnsupportedCheck::new(field, value, known, declared.clone()))
@@ -595,11 +790,17 @@ impl CheckVocabulary {
                 }
             }
         }
+        // The selector nests closed vocabularies of its own (the containment
+        // envelope's process classes and edges), so it is judged whole by the
+        // deserializer the check itself uses.
         if let Some(executor) = entry.get("executor") {
             if deserialize_executor_selector(executor.clone()).is_err() {
                 return unsupported("executor", render_inline(executor), Vec::new());
             }
         }
+        // The merge queue declaration nests closed vocabularies (lane roles,
+        // selections) and refuses unknown keys, so a later build's shape sets
+        // this one check aside rather than failing the file.
         if let Some(declared) = entry.get("mergeQueue") {
             if serde_yaml::from_value::<crate::merge_queue::MergeQueueLaneDecl>(declared.clone())
                 .is_err()
@@ -607,6 +808,10 @@ impl CheckVocabulary {
                 return unsupported("mergeQueue", render_inline(declared), Vec::new());
             }
         }
+        // A key the build does not know is judged here rather than ignored by
+        // the strict parse: ignoring it would run the check under a meaning its
+        // author did not write. A non-string key is left to the strict parse,
+        // which reports it as malformed.
         entry.iter().find_map(|(key, value)| {
             let key = key.as_str()?;
             (!self.keys.iter().any(|known| known == key)).then(|| {
@@ -621,12 +826,17 @@ impl CheckVocabulary {
     }
 }
 
+/// One declared check entry, read under a vocabulary.
 #[derive(Debug, Clone, PartialEq)]
 pub enum DeclaredCheck {
     Supported(Box<CheckCommand>),
     Unsupported(UnsupportedCheck),
 }
 
+/// Read one check entry. A value outside `vocabulary` sets the check aside as
+/// [`DeclaredCheck::Unsupported`], as does a key the vocabulary does not list;
+/// anything else wrong with the entry, such as a missing `command`, stays an
+/// error.
 pub fn read_declared_check(
     declared: serde_yaml::Value,
     vocabulary: &CheckVocabulary,
@@ -634,8 +844,11 @@ pub fn read_declared_check(
     if let Some(unsupported) = vocabulary.set_aside(&declared) {
         return Ok(DeclaredCheck::Unsupported(unsupported));
     }
-    // WHY: parse from text, not the Value: a Value already types a plain false or 1800
-    // as bool or number, which a String field refuses.
+    // Deserialized from the entry's text, not from the `Value`: in a `Value` a
+    // plain `false` or `1800` is already a bool or a number, which a `String`
+    // field refuses, while the text deserializer reads a plain scalar as a
+    // string wherever the field wants one. `command: false` must keep meaning
+    // the shell command it meant when the whole file was parsed from text.
     let text = serde_yaml::to_string(&declared)?;
     serde_yaml::from_str(&text).map(|check| DeclaredCheck::Supported(Box::new(check)))
 }
@@ -652,14 +865,20 @@ fn render_inline(value: &serde_yaml::Value) -> String {
     }
 }
 
+/// The names a derived serde enum accepts, aliases included, captured from
+/// the variant list its `Deserialize` impl hands the deserializer.
 fn serde_variants<T: serde::de::DeserializeOwned>() -> Vec<String> {
     serde_names::<T>("a check vocabulary field is a derived serde enum")
 }
 
+/// The keys a derived serde struct accepts, captured from the field list its
+/// `Deserialize` impl hands the deserializer.
 fn serde_fields<T: serde::de::DeserializeOwned>() -> Vec<String> {
     serde_names::<T>("a check entry is a derived serde struct")
 }
 
+/// The name list a derived `Deserialize` impl declares up front: an enum's
+/// variants or a struct's fields. Nothing is deserialized.
 fn serde_names<T: serde::de::DeserializeOwned>(expectation: &str) -> Vec<String> {
     use serde::de::{Error, Visitor};
 
@@ -731,6 +950,9 @@ mod check_vocabulary_tests {
 
     #[test]
     fn every_known_word_parses_under_the_real_enum() {
+        // The vocabulary is consulted BEFORE the strict parse, so a word it
+        // lists that the enum rejected would turn an unsupported check into a
+        // malformed one.
         let vocabulary = CheckVocabulary::this_build();
         for (field, words) in [
             ("policy", &vocabulary.policy),
@@ -753,6 +975,8 @@ mod check_vocabulary_tests {
 
     #[test]
     fn a_word_this_build_lacks_sets_the_check_aside_with_its_value() {
+        // A cadence a build does not have (here `landing`, which an earlier
+        // build had) sets the check aside before its other unknown keys.
         let declared = entry("command: cargo check\nwhen: landing\nbudgetSeconds: 600\n");
         let DeclaredCheck::Unsupported(unsupported) =
             read_declared_check(declared.clone(), &CheckVocabulary::this_build()).unwrap()
@@ -822,7 +1046,9 @@ mod check_vocabulary_tests {
     fn a_malformed_entry_is_still_an_error() {
         let vocabulary = CheckVocabulary::this_build();
         assert!(read_declared_check(entry("when: review\n"), &vocabulary).is_err());
+        // A non-word where a word belongs is malformed, not a newer word.
         assert!(read_declared_check(entry("command: x\nwhen: 3\n"), &vocabulary).is_err());
+        // The retired build-slot scalar is still tolerated, not unsupported.
         assert!(matches!(
             read_declared_check(entry("command: x\nexecutor: build-slot\n"), &vocabulary),
             Ok(DeclaredCheck::Supported(_))
@@ -831,6 +1057,8 @@ mod check_vocabulary_tests {
 
     #[test]
     fn a_key_this_build_does_not_know_sets_the_check_aside() {
+        // `fixes` under a build that predates it: the check would otherwise run
+        // as a pure verdict, a meaning its author did not write.
         let mut older = CheckVocabulary::this_build();
         older.keys.retain(|key| key != "fixes");
         let declared = entry("command: cargo check\nfixes: true\n");
@@ -844,6 +1072,7 @@ mod check_vocabulary_tests {
             ("fixes", "true")
         );
         assert_eq!(unsupported.declared, declared);
+        // The same entry is fully readable by the build that knows the key.
         assert!(matches!(
             read_declared_check(declared, &CheckVocabulary::this_build()),
             Ok(DeclaredCheck::Supported(_))
@@ -852,6 +1081,8 @@ mod check_vocabulary_tests {
 
     #[test]
     fn a_build_before_main_impact_sets_a_check_that_declares_it_aside() {
+        // Why adopting `mainImpact` waits for the installed runner to read it:
+        // an older one would stop running the check altogether.
         let mut older = CheckVocabulary::this_build();
         older.keys.retain(|key| key != "mainImpact");
         let declared = entry("command: cargo test\nimpact: [src/**]\nmainImpact: [docs/**]\n");

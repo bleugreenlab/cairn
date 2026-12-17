@@ -23,7 +23,7 @@ use cairn_models::subscription::{
 };
 
 use super::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Who started a sign-in, as the door that started it resolved them.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -306,7 +306,7 @@ impl Orchestrator {
     ) {
         let db = self.db.local.clone();
         let sign_in_ref = sign_in_ref.to_string();
-        let recorded = cairn_core_base::storage::run_db_blocking(move || async move {
+        let recorded = crate::storage::run_db_blocking(move || async move {
             append_settled(
                 &db,
                 &sign_in_ref,
@@ -335,7 +335,7 @@ mod tests {
     use super::*;
 
     fn agent() -> (PrincipalRef, AppearanceSnapshot) {
-        cairn_core_base::run_context::AuthenticatedAgent {
+        crate::callback::run_context::AuthenticatedAgent {
             home: "cairn://p/cairn/1/1/builder".to_string(),
             run_id: "run-1".to_string(),
             job_id: "job-1".to_string(),
@@ -353,7 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_journal_is_append_only() {
-        let db = cairn_core_base::storage::migrated_test_db("account-events-immutable.db").await;
+        let db = crate::storage::migrated_test_db("account-events-immutable.db").await;
         let (principal, appearance) = agent();
         let initiator =
             SignInInitiator::attributed(principal, appearance, Some("authz-1".to_string()))
@@ -378,7 +378,7 @@ mod tests {
 
     #[tokio::test]
     async fn one_start_and_one_end_per_sign_in() {
-        let db = cairn_core_base::storage::migrated_test_db("account-events-unique.db").await;
+        let db = crate::storage::migrated_test_db("account-events-unique.db").await;
         let initiator = SignInInitiator::unattributed();
         append_started(&db, "ref-1", RoutedProvider::Codex, None, &initiator, 1)
             .await
@@ -410,7 +410,7 @@ mod tests {
     /// writer does.
     #[tokio::test]
     async fn the_schema_holds_attribution_and_reason_rules() {
-        let db = cairn_core_base::storage::migrated_test_db("account-events-checks.db").await;
+        let db = crate::storage::migrated_test_db("account-events-checks.db").await;
         let insert = |kind: &str,
                       initiator: Option<&str>,
                       appearance: Option<&str>,
@@ -459,7 +459,7 @@ mod tests {
 
     #[tokio::test]
     async fn history_follows_a_new_account_back_to_its_start() {
-        let db = cairn_core_base::storage::migrated_test_db("account-events-history.db").await;
+        let db = crate::storage::migrated_test_db("account-events-history.db").await;
         let (principal, appearance) = agent();
         let initiator = SignInInitiator::attributed(principal.clone(), appearance, None).unwrap();
         append_started(&db, "ref-new", RoutedProvider::Claude, None, &initiator, 10)

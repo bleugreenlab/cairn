@@ -537,7 +537,7 @@ pub const HOME_RETENTION: &[HomeEntry] = &[
         "harness",
         Lifecycle {
             keyed_on: "the thread",
-            enforcer: "threads::cairn_core_base::threads::store::remove",
+            enforcer: "threads::db_store::remove",
         },
     ),
     // Logs.

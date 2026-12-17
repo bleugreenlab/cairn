@@ -1,7 +1,14 @@
+//! Whether an offer can return the width a request asks for.
+
 use cairn_models_types::embedding::{EmbeddingCapabilities, EmbeddingWidths};
 
 use crate::interface::embed::{EmbedError, Width};
 
+/// The `dimensions` to send for `requested` on an offer declaring
+/// `capabilities`: `None` for the native width (nothing is sent, so a server
+/// that does not know the field still answers), or the width itself. An exact
+/// width the offer does not return is refused here, before any request; a
+/// preferred one falls back to the native width.
 pub(crate) fn admit(
     capabilities: &EmbeddingCapabilities,
     requested: Width,

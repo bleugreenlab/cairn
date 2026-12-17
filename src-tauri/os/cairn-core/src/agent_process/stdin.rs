@@ -77,7 +77,7 @@ fn unattached_note(unattached: &[UnattachedImage]) -> Option<String> {
 /// What still fails the delivery is the authorized project itself being
 /// unresolvable, or its key no longer matching the authority the caller holds.
 pub(crate) async fn resolve_stable_images(
-    db: &cairn_core_base::db::DbState,
+    db: &crate::db::DbState,
     authorized_project_id: &str,
     authorized_project_key: &str,
     text: impl Into<String>,
@@ -108,7 +108,7 @@ pub(crate) async fn resolve_stable_images(
                 authorized_owning_db(db, authorized_project_id, authorized_project_key).await?,
             ),
         };
-        match cairn_core_base::attachments::fetch_image(
+        match crate::attachments::fetch_image(
             owning_db,
             authorized_project_id,
             authorized_project_key,
@@ -143,15 +143,14 @@ pub(crate) async fn resolve_stable_images(
 /// The database that owns the authorized project, once its key is confirmed
 /// to still be the one the caller's authority names.
 async fn authorized_owning_db(
-    db: &cairn_core_base::db::DbState,
+    db: &crate::db::DbState,
     authorized_project_id: &str,
     authorized_project_key: &str,
-) -> Result<std::sync::Arc<cairn_core_base::storage::LocalDb>, String> {
-    let owning_db = cairn_core_base::projects::crud::owning_db(db, authorized_project_id).await?;
-    let authorized_project =
-        cairn_core_base::projects::crud::get_db(&owning_db, authorized_project_id)
-            .await?
-            .ok_or_else(|| format!("authorized project not found: {authorized_project_id}"))?;
+) -> Result<std::sync::Arc<crate::storage::LocalDb>, String> {
+    let owning_db = crate::projects::crud::owning_db(db, authorized_project_id).await?;
+    let authorized_project = crate::projects::crud::get_db(&owning_db, authorized_project_id)
+        .await?
+        .ok_or_else(|| format!("authorized project not found: {authorized_project_id}"))?;
     if !authorized_project
         .key
         .eq_ignore_ascii_case(authorized_project_key)
@@ -164,7 +163,7 @@ async fn authorized_owning_db(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::attachments::{AttachmentProvenance, AttachmentScope};
+    use crate::attachments::{AttachmentProvenance, AttachmentScope};
     use std::sync::Arc;
 
     /// Another project's image is left out on authority alone: resolving a
@@ -173,7 +172,7 @@ mod tests {
     /// stored and readable under its own project's authority.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn another_projects_image_is_never_read() {
-        let db = cairn_core_base::storage::migrated_test_db("stable-images-foreign.db").await;
+        let db = crate::storage::migrated_test_db("stable-images-foreign.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -183,7 +182,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let foreign = cairn_core_base::attachments::store_attachment_bytes(
+        let foreign = crate::attachments::store_attachment_bytes(
             &db,
             &AttachmentScope::new("other", "agg"),
             b"\x89PNG\r\n\x1a\nforeign".to_vec(),
@@ -194,7 +193,7 @@ mod tests {
         .await
         .unwrap()
         .uri;
-        let local = cairn_core_base::attachments::store_attachment_bytes(
+        let local = crate::attachments::store_attachment_bytes(
             &db,
             &AttachmentScope::new("p", "proj"),
             b"\x89PNG\r\n\x1a\nlocal".to_vec(),
@@ -206,13 +205,11 @@ mod tests {
         .unwrap()
         .uri;
         let index_dir = tempfile::tempdir().unwrap();
-        let state = cairn_core_base::db::DbState::new(
+        let state = crate::db::DbState::new(
             Arc::new(db),
             Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(
-                    index_dir.path().join("search"),
-                )
-                .unwrap(),
+                crate::storage::SearchIndex::open_or_create(index_dir.path().join("search"))
+                    .unwrap(),
             ),
         );
         let text = format!("quoted: ![shot]({foreign})");

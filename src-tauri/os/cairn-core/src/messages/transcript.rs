@@ -12,9 +12,9 @@ use crate::agent_process::stream::TranscriptEvent;
 use crate::messages::queued::QueuedMessage;
 use crate::messages::side_channel::SideChannelNotice;
 use crate::orchestrator::Orchestrator;
+use crate::storage::{run_db_blocking, DbResult, LocalDb};
 use crate::transcripts::stream_store::{insert_event_conn, EventInsert};
 use cairn_common::ids;
-use cairn_core_base::storage::{run_db_blocking, DbResult, LocalDb};
 use cairn_db::turso::params;
 use cairn_session::agent_process::stream::TranscriptJson;
 use std::sync::Arc;
@@ -64,7 +64,7 @@ pub(crate) async fn insert_attention_push_events(
         return PushCarry::Failed;
     }
     let resolved = cairn_attention::delivery::join_rendered_pushes(resolved_items);
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp() as i32;
@@ -195,11 +195,11 @@ pub(crate) fn insert_goal_reactivated_sync(
     trigger_kind: &str,
     trigger_id: &str,
 ) -> Result<(), String> {
-    let db = cairn_core_base::storage::run_db_blocking({
+    let db = crate::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -234,11 +234,11 @@ pub(crate) fn insert_goal_release_refused_sync(
     trigger: &crate::execution::jobs::GoalReactivation,
     cause: &crate::backends::stdin::GoalPauseCause,
 ) -> Result<(), String> {
-    let db = cairn_core_base::storage::run_db_blocking({
+    let db = crate::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -285,11 +285,11 @@ pub(crate) fn insert_session_boundary_sync(
     created_at: i32,
     raw: serde_json::Value,
 ) -> Result<(), String> {
-    let db = cairn_core_base::storage::run_db_blocking({
+    let db = crate::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -337,11 +337,11 @@ pub(crate) fn insert_operator_compact_event_sync(
     content: String,
     raw: serde_json::Value,
 ) -> Result<(), String> {
-    let db = cairn_core_base::storage::run_db_blocking({
+    let db = crate::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -468,7 +468,7 @@ pub async fn record_full_result(
     content: &str,
     raw: serde_json::Value,
 ) -> Result<String, String> {
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
     let session_id = run_session_for_event(&orch.db.local, run_id).await;
@@ -509,7 +509,7 @@ pub async fn record_full_result(
             "SELECT sequence FROM events WHERE id = ?1",
             params![event_id.as_str()],
             |row| {
-                use cairn_core_base::storage::RowExt;
+                use crate::storage::RowExt;
                 row.i64(0)
             },
         )
@@ -529,11 +529,11 @@ pub(crate) fn insert_system_message_sync(
     content: &str,
     raw: serde_json::Value,
 ) -> Result<(), String> {
-    let db = cairn_core_base::storage::run_db_blocking({
+    let db = crate::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -582,7 +582,7 @@ pub(crate) async fn insert_queued_user_event(
     msg: &QueuedMessage,
     by_reference: bool,
 ) -> Option<RecordedEvent> {
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp() as i32;
@@ -643,7 +643,7 @@ pub(crate) async fn insert_side_channel_event(
     notice: &SideChannelNotice,
     by_reference: bool,
 ) -> Option<RecordedEvent> {
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp() as i32;
@@ -709,11 +709,11 @@ pub(crate) fn insert_side_channel_events_sync(
     turn_id: Option<&str>,
     notices: &[SideChannelNotice],
 ) -> Result<(), String> {
-    let db = cairn_core_base::storage::run_db_blocking({
+    let db = crate::storage::run_db_blocking({
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -763,7 +763,7 @@ pub(crate) fn insert_side_channel_events_sync(
 #[allow(clippy::too_many_arguments)]
 fn insert_system_event_sync(
     db: &Arc<LocalDb>,
-    emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
+    emitter: &Arc<dyn crate::services::EventEmitter>,
     event_id: &str,
     run_id: &str,
     session_id: Option<&str>,
@@ -841,7 +841,7 @@ impl SystemEventInsert {
 #[allow(clippy::too_many_arguments)]
 async fn insert_system_event(
     db: &Arc<LocalDb>,
-    emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
+    emitter: &Arc<dyn crate::services::EventEmitter>,
     event_id: &str,
     run_id: &str,
     session_id: Option<&str>,
@@ -882,11 +882,10 @@ async fn insert_system_event(
                         )
                         .await?;
                     if let Some(row) = rows.next().await? {
-                        if cairn_core_base::storage::RowExt::i64(&row, 0)? != 0 {
+                        if crate::storage::RowExt::i64(&row, 0)? != 0 {
                             return Ok(SystemEventInsert::Spent);
                         }
-                        superseded |=
-                            cairn_core_base::storage::RowExt::i64(&row, 1)? != push.generation;
+                        superseded |= crate::storage::RowExt::i64(&row, 1)? != push.generation;
                     }
                 }
                 if superseded {
@@ -914,7 +913,7 @@ async fn insert_system_event(
                     )
                     .await?;
                 let sequence = match rows.next().await? {
-                    Some(row) => cairn_core_base::storage::RowExt::i64(&row, 0)?,
+                    Some(row) => crate::storage::RowExt::i64(&row, 0)?,
                     None => 0,
                 };
                 Ok(SystemEventInsert::Inserted(sequence as i32))
@@ -956,7 +955,7 @@ pub(crate) async fn run_session_for_event(db: &LocalDb, run_id: &str) -> Option<
                     params![run_id.as_str()],
                 )
                 .await?;
-            cairn_core_base::storage::next_opt_text(&mut rows, 0).await
+            crate::storage::next_opt_text(&mut rows, 0).await
         })
     })
     .await
@@ -966,11 +965,11 @@ pub(crate) async fn run_session_for_event(db: &LocalDb, run_id: &str) -> Option<
 
 /// The readable address of `event_seq` in a run's transcript.
 pub async fn build_current_event_uri(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     run_id: &str,
     event_seq: i32,
 ) -> Option<String> {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
 
     let run_id = run_id.to_string();
     db.read(|conn| {
@@ -990,8 +989,7 @@ pub async fn build_current_event_uri(
                 return Ok(None);
             };
             let job_id = row.text(0)?;
-            let Some(home_uri) =
-                cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?
+            let Some(home_uri) = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?
             else {
                 return Ok(None);
             };
@@ -1019,13 +1017,13 @@ pub async fn build_current_event_uri(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
     use crate::messages::queued::Delivery;
     use crate::messages::side_channel::SideChannelOrigin;
     use crate::orchestrator::attention_push::{Boundary, Push, Wake};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::services::EventEmitter;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::services::EventEmitter;
+    use crate::storage::SearchIndex;
     use std::sync::Mutex;
     use tempfile::tempdir;
 
@@ -1050,7 +1048,7 @@ mod tests {
     }
 
     async fn orch_with_recorder() -> (Orchestrator, Arc<Mutex<Vec<(String, serde_json::Value)>>>) {
-        let db = cairn_core_base::storage::migrated_test_db("transcript.db").await;
+        let db = crate::storage::migrated_test_db("transcript.db").await;
         let emitter = RecordingEmitter::default();
         let events = emitter.events.clone();
         let config_dir = tempdir().unwrap().keep();
@@ -1157,7 +1155,7 @@ mod tests {
                             (),
                         )
                         .await?;
-                    cairn_core_base::storage::next_text(&mut rows, 0).await
+                    crate::storage::next_text(&mut rows, 0).await
                 })
             })
             .await
@@ -1415,7 +1413,7 @@ mod tests {
         db.read(|conn| {
             let key = key.clone();
             Box::pin(async move {
-                use cairn_core_base::storage::RowExt;
+                use crate::storage::RowExt;
                 let mut rows = conn
                     .query(
                         "SELECT id, content_ref, generation, delivered_event_id
@@ -1573,8 +1571,8 @@ mod tests {
     /// The fixture run was created at second 1, far from any wall clock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_opening_boundary_keeps_the_runs_stamp_and_sorts_before_its_seed() {
+        use crate::storage::events::history::HistoryReader;
         use crate::transcripts::history::{load_job_history, HistoryMode};
-        use cairn_core_base::storage::events::history::HistoryReader;
 
         let (orch, _) = orch_with_recorder().await;
         let db = orch.db.local.clone();
@@ -1619,7 +1617,7 @@ mod tests {
                   WHERE run_id = 'run-1' ORDER BY sequence",
                 (),
                 |row| {
-                    use cairn_core_base::storage::RowExt;
+                    use crate::storage::RowExt;
                     Ok((row.text(0)?, row.text(1)?, row.i64(2)?, row.i64(3)?))
                 },
             )

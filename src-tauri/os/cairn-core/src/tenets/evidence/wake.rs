@@ -40,7 +40,7 @@ use cairn_db::turso::params;
 
 use super::worker::EvidenceDeps;
 use super::{stable_id, utc_date, HALF_LIFE_DAYS, WAKE_SETTLE_SECS, WAKE_THRESHOLD};
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 pub const SIGN_CONTRADICTS: &str = "contradicts";
 pub const SIGN_RETIRES: &str = "retires";
@@ -254,7 +254,7 @@ async fn thread_active_conn(
     conn: &cairn_db::storage::TrackedConnection,
     thread_id: &str,
 ) -> DbResult<Option<bool>> {
-    Ok(cairn_core_base::storage::query_opt_text_conn(
+    Ok(crate::storage::query_opt_text_conn(
         conn,
         "SELECT status FROM threads WHERE id = ?1",
         params![thread_id],
@@ -287,7 +287,7 @@ async fn recipient_conn(
     else {
         return Ok(None);
     };
-    let Some(owner) = cairn_core_base::storage::query_opt_text_conn(
+    let Some(owner) = crate::storage::query_opt_text_conn(
         conn,
         "SELECT COALESCE(i.parent_thread_id,
                          (SELECT j.thread_id FROM jobs j WHERE j.id = i.parent_job_id))
@@ -334,7 +334,7 @@ async fn fire_conn(
     }
 
     let message_id = wake_id(tenet_id, &owed);
-    if cairn_core_base::storage::query_opt_text_conn(
+    if crate::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM messages WHERE id = ?1",
         params![message_id.as_str()],
@@ -355,7 +355,7 @@ async fn fire_conn(
         return Ok(None);
     };
     let job_id = crate::threads::ensure_thread_session_conn(conn, &thread_id, None).await?;
-    let Some(run_id) = cairn_core_base::storage::query_opt_text_conn(
+    let Some(run_id) = crate::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
         params![job_id.as_str()],
@@ -372,7 +372,7 @@ async fn fire_conn(
     )
     .await?;
 
-    let project_key = cairn_core_base::storage::query_opt_text_conn(
+    let project_key = crate::storage::query_opt_text_conn(
         conn,
         "SELECT key FROM projects WHERE id = ?1",
         params![tenet.project_id.as_str()],

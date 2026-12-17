@@ -342,7 +342,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn an_unresolved_selection_reads_unavailable_with_its_reason() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("status-unresolved.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("status-unresolved.db").await);
         let stub = Arc::new(StubEmbed::new("m", 4));
         stub.set_unresolved();
         let (keeper, _worker) = keeper(db, stub);
@@ -361,7 +361,7 @@ mod tests {
 
     #[tokio::test(flavor = "current_thread")]
     async fn a_fresh_switch_reads_running_with_nothing_embedded() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("status-switch.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("status-switch.db").await);
         let stub = Arc::new(StubEmbed::new("m", 4));
         let (keeper, _worker) = keeper(db, stub);
         keeper.reconcile(Trigger::Startup).await.unwrap();

@@ -1,3 +1,14 @@
+//! The standard [`HttpTurnHost`]: a protocol family plus a host's effects.
+//!
+//! [`FamilyTurn`] owns everything about a turn that is the same for every
+//! application: the native conversation, fitting it to the context window,
+//! building and posting each request through [`Complete`], reading the reply,
+//! and appending assistant messages and tool results in their native shape.
+//! What is the application's own (where streamed text goes, how a tool runs,
+//! what gets persisted) is a [`TurnEffects`], so a host writes only that.
+//! A host that needs to own the request itself still implements
+//! [`HttpTurnHost`] directly.
+
 use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
@@ -12,26 +23,44 @@ use crate::wire::replay::SKIPPED_TOOL_RESULT;
 use crate::wire::stream::StreamSink;
 use crate::wire::{Generation, GenerationConfig, TurnToolCall, TurnUsage};
 
+/// What running one tool call came to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ToolDispatch {
+    /// The result text the model reads.
     Result(String),
+    /// The call is waiting on something outside the turn; its real result is
+    /// supplied when the conversation resumes.
     Suspend(SuspendKind),
 }
 
+/// A host's side of a [`FamilyTurn`]: its stream, its tools, its storage.
+///
+/// Only the stream sink and tool execution are required. Every persistence
+/// and event effect defaults to doing nothing, so a host overrides just the
+/// ones it records.
 pub trait TurnEffects {
+    /// Where one generation's streamed text and thinking go. Asked for once
+    /// per generation.
     fn stream_sink(&mut self) -> Box<dyn StreamSink + '_>;
+    /// Run one tool call. `truncated` marks the last call of a generation cut
+    /// off by its output cap, whose arguments may be incomplete.
     fn execute_tool(
         &mut self,
         call: &TurnToolCall,
         truncated: bool,
     ) -> Result<ToolDispatch, String>;
+    /// The text a failed generation request reports. A host overrides this
+    /// to say what a provider's bare failure means.
     fn explain_error(&self, error: CompletionError) -> String {
         error.into_stream_text()
     }
+    /// The generation's usage, as soon as it is known.
     fn context_snapshot(&mut self, _usage: &TurnUsage) {}
+    /// A final assistant message that was not already streamed.
     fn assistant_message(&mut self, _text: &str, _meta: GenerationMeta<'_>) -> Result<(), String> {
         Ok(())
     }
+    /// An assistant message that carries tool calls.
     fn assistant_tool_calls(
         &mut self,
         _text: &str,
@@ -41,22 +70,40 @@ pub trait TurnEffects {
     ) -> Result<(), String> {
         Ok(())
     }
+    /// The turn succeeded.
     fn success_result(&mut self, _meta: GenerationMeta<'_>) -> Result<(), String> {
         Ok(())
     }
+    /// A call a suspension left unrun. The native conversation already
+    /// records it as skipped; this is for the host's own record.
     fn skipped_tool_result(&mut self, _call_id: &str) -> Result<(), String> {
         Ok(())
     }
+    /// Whether an executed tool ended the turn (a final-answer tool).
     fn terminal_tool_armed(&self) -> bool {
         false
     }
+    /// The final answer of a turn that asked for an output schema.
     fn capture_final_output(&mut self, _text: &str) {}
 }
 
+/// How a turn finds where its generations go next once the endpoint serving
+/// them cannot take one for now ([`awaits_capacity`]): it is given the error
+/// and how many times this generation was already sent again, and answers
+/// with a family for the endpoint and the name the model is sent under there.
+/// It may wait, as a turn waits for its model to load before it starts. It
+/// owns what it needs, so a turn holding one borrows nothing more.
 pub type Reroute<F> = Box<dyn FnMut(&CompletionError, usize) -> Result<(F, String), String>>;
 
+/// How many times one generation is sent again before the failure fails the
+/// turn: a model withdrawn or refused over and over is not settling.
 const MAX_REROUTES: usize = 3;
 
+/// Whether a failed generation is sent again through the turn's [`Reroute`]:
+/// its endpoint was withdrawn, or the server refused it with a status that
+/// names a passing condition (an engine out of GPU memory answers 507).
+/// Neither says anything about the request, so the same request can succeed
+/// once capacity returns.
 fn awaits_capacity(error: &CompletionError) -> bool {
     match error {
         CompletionError::Withdrawn(_) => true,
@@ -65,19 +112,28 @@ fn awaits_capacity(error: &CompletionError) -> bool {
     }
 }
 
+/// One agent turn over protocol family `F`, with host effects `E`.
 pub struct FamilyTurn<'a, F: ProtocolFamily, E: TurnEffects> {
     pub family: F,
     pub model: String,
+    /// The generation knobs, including the tools every request advertises.
     pub config: GenerationConfig,
+    /// The model's context window, or `None` to send the conversation
+    /// untrimmed.
     pub context_window: Option<i64>,
+    /// The native conversation, which this turn extends as it runs.
     pub conversation: Vec<F::Message>,
     pub effects: E,
     pub complete: &'a dyn Complete,
     pub cancel: Arc<AtomicBool>,
+    /// Set for a provider whose model can be served somewhere else, or again,
+    /// after its endpoint is withdrawn or refuses for want of capacity
+    /// mid-turn: the generation is sent there rather than failing the turn.
     pub reroute: Option<Reroute<F>>,
 }
 
 impl<F: ProtocolFamily, E: TurnEffects> FamilyTurn<'_, F, E> {
+    /// Run the turn to its exit.
     pub fn run(&mut self) -> Result<TurnExit, String> {
         let cancel = self.cancel.clone();
         let provider_name = self.family.provider_name().to_string();
@@ -230,6 +286,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::sync::Mutex;
 
+    /// Answers each request from a queue and records its body.
     #[derive(Default)]
     struct Scripted {
         replies: Mutex<VecDeque<Result<CompletionReply, CompletionError>>>,
@@ -270,6 +327,7 @@ mod tests {
         }
     }
 
+    /// Runs every call except `suspend_on`, which waits.
     #[derive(Default)]
     struct Effects {
         suspend_on: Option<&'static str>,
@@ -415,6 +473,7 @@ mod tests {
         CompletionReply::Responses(ResponsesResponse::from_envelope(envelope))
     }
 
+    /// Run a tool round then an answer; return the second request's body.
     fn second_request<F: ProtocolFamily>(
         family: F,
         reply: fn(&[&str]) -> CompletionReply,
@@ -470,6 +529,7 @@ mod tests {
         }
     }
 
+    /// Suspend on the first of three calls; return the turn after it exits.
     fn suspended<'a, F: ProtocolFamily>(
         family: F,
         complete: &'a Scripted,

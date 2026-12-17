@@ -1,5 +1,5 @@
 use super::*;
-use cairn_core_base::storage::{migrated_test_db, RowExt};
+use crate::storage::{migrated_test_db, RowExt};
 
 struct PageCall<'a> {
     sql: &'a ThreadSql<'a>,

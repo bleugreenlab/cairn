@@ -5,8 +5,8 @@ use std::sync::Arc;
 use crate::config::project_settings::{CheckCommand, CheckWhen};
 use crate::execution::inputs::{ResolvedInputs, TreeSnapshot};
 use crate::execution::selection::{guaranteed_rust_compile, CheckPlan};
-use cairn_core_base::jj::{GraphFileChange, JjEnv};
-use cairn_core_base::storage::LocalDb;
+use crate::jj::{GraphFileChange, JjEnv};
+use crate::storage::LocalDb;
 
 use super::evaluator::{evaluate, CompileHoldReason, CompileMatch, Evaluation, LaneProof};
 use super::store::HoldOrigin;
@@ -193,15 +193,14 @@ pub(crate) async fn attribute_review_compile(
     if coords.project_id != project {
         return None;
     }
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let config = orch.config_dir.clone();
     let worktree = PathBuf::from(coords.repository_path);
     let snapshot_jj = jj.clone();
     let commit = head.to_string();
     let (repository, signature) = tokio::task::spawn_blocking(move || {
-        let repository =
-            cairn_core_base::jj::coordinate_repository(&snapshot_jj, &config, &worktree)?;
-        let entries = cairn_core_base::jj::tree_entries(&snapshot_jj, &repository, &commit)?;
+        let repository = crate::jj::coordinate_repository(&snapshot_jj, &config, &worktree)?;
+        let entries = crate::jj::tree_entries(&snapshot_jj, &repository, &commit)?;
         let blobs = crate::execution::inputs::TreeBlobs {
             jj: &snapshot_jj,
             repository: &repository,
@@ -311,12 +310,12 @@ pub(crate) async fn recheck_compile_holds(
                 continue;
             }
         };
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let read_jj = jj.clone();
         let config = orch.config_dir.clone();
         let worktree = PathBuf::from(&coords.repository_path);
         let repository = match tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::coordinate_repository(&read_jj, &config, &worktree)
+            crate::jj::coordinate_repository(&read_jj, &config, &worktree)
         })
         .await
         {
@@ -343,7 +342,7 @@ pub(crate) async fn recheck_compile_holds(
         let read_tip = tip.clone();
         let bases = match tokio::task::spawn_blocking(move || {
             let jj = read_jj.pin_immutable_read(&read_repo, &[&read_head, &read_tip])?;
-            cairn_core_base::jj::merge_bases(&jj, &read_repo, &read_head, &read_tip)
+            crate::jj::merge_bases(&jj, &read_repo, &read_head, &read_tip)
         })
         .await
         {

@@ -39,7 +39,7 @@ use tokio::sync::{mpsc, watch};
 use super::sweep::SweepReport;
 use crate::models::{Execution, ExecutionGateCensus, Issue};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::services::Clock;
+use crate::services::Clock;
 
 /// How long the sweep may go without completing a pass before it is stalled.
 pub const STALL_AFTER_S: i64 = 300;

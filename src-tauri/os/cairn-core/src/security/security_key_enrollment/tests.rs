@@ -10,7 +10,7 @@ use cairn_common::identity::{
 use cairn_common::security_key::KeyAlgorithm;
 
 use super::*;
-use cairn_core_base::storage::migrated_test_db;
+use crate::storage::migrated_test_db;
 
 const T0: i64 = 1_700_000_000_000;
 

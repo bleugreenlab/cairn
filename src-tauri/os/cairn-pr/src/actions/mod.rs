@@ -1,3 +1,13 @@
+//! Host-agnostic PR lifecycle actions (merge / close / refresh), keyed by
+//! `job_id`.
+//!
+//! The node-level `/pr` artifact URI resolves to a job; a `merge_requests` row
+//! linked to that job *is* the PR. These functions are the single
+//! implementation of merge/close/refresh, called both from the desktop Tauri
+//! commands (via the action_run -> job_id indirection) and directly from the
+//! `write` dispatcher when a driver patches the `/pr` artifact with a reserved
+//! `action` key.
+
 mod child_landing;
 #[cfg(test)]
 mod context_tests;
@@ -8,8 +18,6 @@ mod human_approval;
 mod landing_record;
 mod merge;
 mod merge_lanes;
-mod merge_queue_ingress;
-pub mod merge_queue_outcomes;
 pub(crate) use cairn_core::merge_requests::merge_metrics;
 mod pin_bump;
 mod readiness;

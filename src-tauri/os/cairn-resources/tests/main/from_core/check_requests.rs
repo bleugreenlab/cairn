@@ -1,13 +1,18 @@
+//! Moved from cairn-core `execution/checks/requests_tests.rs`.
+
 use cairn_core::internal::execution::checks::requests::testing::*;
 use cairn_core::internal::execution::checks::requests::*;
 use cairn_core::internal::orchestrator::Orchestrator;
 
+/// A request counts on its requester whatever the requester's status, from
+/// the accept that files it to the settle that ends it, each refreshing the
+/// requester in its own transaction.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn accept_and_settle_store_the_requesters_queue_activity() {
     use cairn_core::internal::execution::queue::testing::{
         assert_activity, seed_execution, seed_job, seed_project,
     };
-    let db = cairn_core_base::storage::migrated_test_db("check-request-activity.db").await;
+    let db = cairn_core::internal::storage::migrated_test_db("check-request-activity.db").await;
     seed_project(&db).await;
     let orch = cairn_resources::testing::test_orchestrator(db);
     let db = orch.db.local.clone();
@@ -38,6 +43,9 @@ async fn accept_and_settle_store_the_requesters_queue_activity() {
         .await;
 
         let open = load_request(&db, "p", &accepted.id).await.unwrap().unwrap();
+        // A second settle of the same open row (a late answer, a racing
+        // cancel) finds it settled and moves nothing; the count's CHECK would
+        // refuse a decrement below zero.
         for _ in 0..2 {
             settle(
                 &orch,
@@ -59,6 +67,7 @@ async fn accept_and_settle_store_the_requesters_queue_activity() {
     }
 }
 
+/// Write `files` into `repo` and commit them; the new head.
 fn commit(repo: &std::path::Path, files: &[(&str, &str)], message: &str) -> String {
     use cairn_vcs::jj::testing::{git, git_stdout};
     for (path, content) in files {
@@ -75,6 +84,8 @@ const THREAD: &str = "design-review";
 const THREAD_RUN: &str = "run-thread";
 const THREAD_HOME: &str = "cairn://p/proj/design-review";
 
+/// A thread with a live session run, the writer every `cairn:~/` write from
+/// that session (and `cairn check run` in its batches) is attributed to.
 fn thread_rows_sql() -> String {
     format!(
         "INSERT INTO threads(id,project_id,name,status,attention,created_at,updated_at)
@@ -86,6 +97,8 @@ fn thread_rows_sql() -> String {
     )
 }
 
+/// A write as the thread's session run, through the write handler: the path
+/// an agent's `write` and the CLI's filing both take.
 async fn write_as_thread(orch: &Orchestrator, payload: serde_json::Value) -> String {
     thread_write(orch, payload, false).await
 }
@@ -131,6 +144,12 @@ async fn read_uri(orch: &Orchestrator, uri: &str) -> String {
     cairn_mcp::handlers::issue_resources::handle_read_issue_resource(orch, &request).await
 }
 
+/// A thread files a check request through its own `cairn:~/checks` exactly as
+/// a node does: the row names the thread's home as its requester and the
+/// revision it was given, the lane runs to a verdict, and the verdict is in
+/// the project ledger for that revision, where anyone can cite it. The
+/// thread's checks read shows the request and offers the revision as
+/// required.
 #[test]
 #[serial_test::serial(jj)]
 fn a_threads_request_records_a_verdict_in_the_ledger() {
@@ -154,7 +173,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
         move || async move {
             let config_dir = home.path().to_path_buf();
             let local = std::sync::Arc::new(
-                cairn_core_base::storage::LocalDb::open_migrated_for_test(
+                cairn_core::internal::storage::LocalDb::open_migrated_for_test(
                     config_dir.join("checks.db"),
                 )
                 .await
@@ -173,19 +192,26 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
             .unwrap();
             cairn_core::projects::library_trust::trust_for_test(&local, "p").await;
             let search = std::sync::Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
-                    .unwrap(),
+                cairn_core::internal::storage::SearchIndex::open_or_create(
+                    config_dir.join("search"),
+                )
+                .unwrap(),
             );
             let orch = Orchestrator::builder(
-                std::sync::Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
+                std::sync::Arc::new(cairn_core::internal::db::DbState::new(
+                    local.clone(),
+                    search,
+                )),
                 std::sync::Arc::new(
-                    cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                    cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
                 ),
                 config_dir.clone(),
                 cairn_core::surface_testing::surface_ports(),
             )
             .jj_binary_path(bin.clone())
             .build();
+            // Outside core's own unit tests the fleet starts closed until its
+            // settings are published, as a booting server publishes them.
             orch.fleet
                 .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
             let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
@@ -232,10 +258,13 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
                 serde_json::json!({
                     "suites": ["incompatible", "unit"],
                     "revision": "main",
+                    // The string an agent writes means the platform object,
+                    // and the reply says so.
                     "executor": os.to_uppercase()
                 }),
             )
             .await;
+            // The reply is the write's JSON, so the line's quotes are escaped.
             assert!(
                 reply.contains(&format!(
                     r#"Adjusted: `payload.executor` \"{}\" → {{\"os\":\"{os}\"}}"#,
@@ -250,7 +279,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
             );
             let ids = local
                 .query_all("SELECT id FROM check_requests", (), |row| {
-                    cairn_core_base::storage::RowExt::text(row, 0)
+                    cairn_core::internal::storage::RowExt::text(row, 0)
                 })
                 .await
                 .unwrap();
@@ -281,6 +310,9 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
             assert_eq!(recorded.state, "recorded", "{:?}", recorded.evidence);
             assert!(recorded.observation_id.is_some(), "its ledger observation");
 
+            // A string that names nothing refuses its own item, where an
+            // invalid selector object would: an atomic batch skips the sibling
+            // after it, and a non-atomic one still applies that sibling.
             for atomic in [true, false] {
                 let reply = changes_write(
                     &orch,
@@ -306,6 +338,7 @@ fn a_threads_request_records_a_verdict_in_the_ledger() {
     );
 }
 
+/// A whole `write` batch as `run_id`, through the write handler.
 async fn changes_write(
     orch: &Orchestrator,
     run_id: &str,
@@ -326,6 +359,10 @@ async fn changes_write(
     cairn_mcp::handlers::write::handle_write(orch, &request).await
 }
 
+/// `<node>/checks/requests` reads and waits on one set: the read lists every
+/// request the node has open, with its link, and a settled wait at that
+/// address arms on exactly those ids, before and after one of them settles.
+/// Another job's open request is in neither.
 #[tokio::test]
 async fn the_open_requests_read_and_the_settled_wait_agree() {
     use cairn_core::internal::runs::durable_suspend::Condition;
@@ -442,7 +479,7 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
     cairn_core::internal::stack_headroom::within_budget(
         "check replacement reply",
         move || async move {
-            use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+            use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
             let config = root.path().join("runner");
             std::fs::create_dir(&config).unwrap();
             let db = std::sync::Arc::new(
@@ -465,23 +502,21 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
             repo.to_string_lossy()
         )).await.unwrap();
             cairn_core::projects::library_trust::trust_for_test(&db, "p").await;
-            let orch = std::sync::Arc::new(
-                Orchestrator::builder(
-                    std::sync::Arc::new(cairn_core_base::db::DbState::new(
-                        db.clone(),
-                        std::sync::Arc::new(
-                            SearchIndex::open_or_create(config.join("search")).unwrap(),
-                        ),
-                    )),
+            let orch = Orchestrator::builder(
+                std::sync::Arc::new(cairn_core::internal::db::DbState::new(
+                    db.clone(),
                     std::sync::Arc::new(
-                        cairn_core_base::services::testing::TestServicesBuilder::new().build(),
+                        SearchIndex::open_or_create(config.join("search")).unwrap(),
                     ),
-                    config,
-                    cairn_core::surface_testing::surface_ports(),
-                )
-                .jj_binary_path(bin)
-                .build(),
-            );
+                )),
+                std::sync::Arc::new(
+                    cairn_core::internal::services::testing::TestServicesBuilder::new().build(),
+                ),
+                config,
+                cairn_core::surface_testing::surface_ports(),
+            )
+            .jj_binary_path(bin)
+            .build();
             orch.fleet
                 .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
             let (sender, mut machine) = tokio::sync::mpsc::unbounded_channel();
@@ -528,6 +563,7 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
                 "preview withdraws nothing"
             );
 
+            // A pre-upgrade row has the immutable coordinate in its open key.
             db.execute(
                 "UPDATE check_requests SET filing_sha=NULL WHERE id=?1",
                 (old_id,),
@@ -571,6 +607,7 @@ fn an_own_head_filing_reply_names_the_queued_request_it_replaces() {
             );
             assert!(detail.contains("no verdict"), "{detail}");
 
+            // Finish the replacement to establish a real verdict at the head.
             let fleet = orch.fleet.clone();
             let (placed_tx, mut placed) = tokio::sync::mpsc::unbounded_channel();
             let executor = cairn_common::task::spawn(async move {

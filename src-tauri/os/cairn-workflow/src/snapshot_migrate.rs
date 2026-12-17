@@ -1,8 +1,21 @@
+//! Read-time migration of stored execution snapshots into their current form.
+//!
+//! Pre-resolve-early snapshots stored a flat `model`/`resolvedBackend` per agent
+//! plus a frozen `presets` matrix and the agent's authored `tier`; the runtime
+//! reads a single atomic `selection` and `extras`. Migrating on read folds the
+//! legacy shape forward exactly once so every load site sees the current
+//! representation. All workflow snapshot loads use this migration path.
+
 use crate::models::allotment::AllotmentEntry;
 use crate::models::{DelegatedWorkPacket, ExecutionSnapshot, Fence, ModelSelection, Preset};
 use cairn_models_types::catalog as providers;
 use serde_json::Value;
 
+/// Deserialize a stored snapshot JSON string, applying resolve-early migration.
+///
+/// The single entry point for turning stored snapshot JSON into a runtime
+/// `ExecutionSnapshot`: `serde_json::from_str` followed by [`migrate_on_read`],
+/// exactly the semantics the old `ExecutionSnapshot::from_json` carried.
 pub fn load(json: &str) -> Result<ExecutionSnapshot, String> {
     let mut value: serde_json::Value =
         serde_json::from_str(json).map_err(|e| format!("Failed to deserialize snapshot: {}", e))?;
@@ -16,8 +29,8 @@ fn load_value(mut value: Value) -> Result<ExecutionSnapshot, String> {
     let mut snapshot: ExecutionSnapshot = serde_json::from_value(value)
         .map_err(|e| format!("Failed to deserialize snapshot: {}", e))?;
     migrate_on_read(&mut snapshot);
-    // WHY: snapshots drawn in the old editor carry `port-<name>` condition handles,
-    // which the engine never routes.
+    // A frozen recipe drawn in the old editor leaves its conditions by
+    // `port-<name>` handles, which the engine would never route.
     crate::models::normalize_legacy_port_handles(
         &snapshot.recipe.nodes,
         &mut snapshot.recipe.edges,
@@ -25,6 +38,8 @@ fn load_value(mut value: Value) -> Result<ExecutionSnapshot, String> {
     Ok(snapshot)
 }
 
+/// Load with the edit audit belonging to this execution, without rewriting its
+/// frozen content. Audit rows are consulted only for legacy edit metadata.
 pub async fn load_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -69,6 +84,12 @@ fn migrate_edited_keys(
     };
     for (id, agent) in agents {
         if agent.get("editedKeys").is_none() {
+            // Later audit rows cannot recover earlier picker edits. Retain the
+            // picker fields even when a subsequent edit has an audit record,
+            // or when the snapshot predates edit timestamps entirely.
+            // A timestamp alone is not evidence of a prompt edit: historical
+            // definitions and prompts shared across threads are not per-thread
+            // customizations. Non-picker overrides require audit evidence.
             let mut keys: std::collections::BTreeSet<String> =
                 ["selection", "providerAccount", "extras"]
                     .into_iter()
@@ -89,8 +110,12 @@ fn migrate_edited_keys(
     }
 }
 
-// WHY: rewritten on raw JSON because the typed condition node has no `question`
-// or `model` field, so deserializing first would drop them.
+/// Rewrite a frozen `ai` condition node into the decision node it always
+/// was: one `choice` question whose options are its ports.
+///
+/// Done on the JSON because the typed node no longer has the fields an `ai`
+/// condition carried; deserializing first would drop the question and leave a
+/// programmatic condition with no expression.
 fn migrate_ai_conditions(snapshot: &mut serde_json::Value) {
     use crate::models::decision::DecisionNode;
     use serde_json::Value;
@@ -125,6 +150,7 @@ fn migrate_ai_conditions(snapshot: &mut serde_json::Value) {
                     .collect()
             })
             .unwrap_or_default();
+        // The condition named a tier; a bare tier name is the pool it became.
         let models = text("model")
             .filter(|model| !model.trim().is_empty() && !model.contains('/'))
             .map(|pool| vec![AllotmentEntry::Pool(pool)]);
@@ -144,6 +170,7 @@ fn migrate_ai_conditions(snapshot: &mut serde_json::Value) {
     }
 }
 
+/// Fold a packet's legacy `sandbox`/`onEscape` pair into its `fence`.
 pub fn migrate_packet_on_read(packet: &mut DelegatedWorkPacket) {
     if packet.ownership.fence.is_none()
         && (packet.ownership.sandbox.is_some() || packet.ownership.on_escape.is_some())
@@ -157,6 +184,12 @@ pub fn migrate_packet_on_read(packet: &mut DelegatedWorkPacket) {
     packet.ownership.on_escape = None;
 }
 
+/// Recover, from a frozen `presets` matrix, what each agent's authored `tier`
+/// resolved to when the snapshot was written: its `extras`, and the backend a
+/// flat legacy `model` cannot name by itself. Then drop the matrix.
+///
+/// The frozen shape predates per-tier defaults: every tier resolved through
+/// its single `activeBackend`, unless the tier was qualified (`codex/lg`).
 fn migrate_frozen_presets(snapshot: &mut Value) {
     let Some(presets) = snapshot
         .as_object_mut()
@@ -208,6 +241,11 @@ fn migrate_frozen_presets(snapshot: &mut Value) {
     }
 }
 
+/// Fold legacy per-agent flat `model`/`resolved_backend` into the atomic
+/// `selection`, once: the backend prefers the stored (or recovered)
+/// `resolved_backend`, else derives from the model, else Claude. Clears the
+/// legacy fields afterward so the atomic field is the single representation
+/// going forward.
 fn migrate_on_read(snapshot: &mut ExecutionSnapshot) {
     for packet in &mut snapshot.inline_delegated_packets {
         migrate_packet_on_read(packet);
@@ -325,6 +363,10 @@ mod tests {
         assert_eq!(snapshot.agents["old"].prompt, "old frozen");
     }
 
+    /// Pre-resolve-early snapshot (flat model/resolvedBackend + frozen presets,
+    /// no `selection`) migrates on read into a concrete atomic selection,
+    /// recovers `extras` from the frozen presets, and re-serializes with a
+    /// nested `selection` and no `presets`.
     #[test]
     fn migrate_on_read_builds_selection_from_legacy_fields() {
         let json = r#"{
@@ -372,6 +414,8 @@ mod tests {
         );
     }
 
+    /// A flat model no backend recognizes takes the backend its frozen tier
+    /// resolved through, qualified or by the single active backend.
     #[test]
     fn a_frozen_tier_names_the_backend_a_custom_model_cannot() {
         let json = r#"{
@@ -406,6 +450,8 @@ mod tests {
         );
     }
 
+    /// An ancient snapshot with `presets: null` still loads; backend is derived
+    /// from the model when no frozen active backend is available.
     #[test]
     fn migrate_on_read_without_presets_derives_backend_from_model() {
         let json = r#"{

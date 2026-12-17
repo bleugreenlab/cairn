@@ -1,9 +1,9 @@
 //! Durable rendezvous between the run receipt and its transcript invocation.
 
+use cairn_core::execution_outputs::BatchCapture;
+use cairn_core::internal::callback::run_context::RunContext;
 use cairn_core::internal::runs::tool_use_correlation::{claim_from_events, Claim};
-use cairn_core_base::execution_outputs::BatchCapture;
-use cairn_core_base::run_context::RunContext;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_uri::OutputOwner;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
@@ -19,10 +19,11 @@ pub(super) async fn register(
     resolved: &[(String, Result<RunSpec, String>)],
     inferred_tool_use: bool,
 ) -> Vec<Option<OutputOwner>> {
-    let home = cairn_core_base::run_context::lookup_home_uri_by_run_id(db, &context.run_id)
-        .await
-        .ok()
-        .and_then(|uri| cairn_uri::parse_uri(&uri));
+    let home =
+        cairn_core::internal::callback::run_context::lookup_home_uri_by_run_id(db, &context.run_id)
+            .await
+            .ok()
+            .and_then(|uri| cairn_uri::parse_uri(&uri));
     let owners: Vec<_> = resolved
         .iter()
         .enumerate()
@@ -40,14 +41,7 @@ pub(super) async fn register(
     let registrations: Vec<_> = owners
         .iter()
         .flatten()
-        .map(|owner| {
-            BatchCapture::prepare(
-                &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
-                owner,
-                &context.project_id,
-                &context.job_id,
-            )
-        })
+        .map(|owner| BatchCapture::prepare(orch, owner, &context.project_id, &context.job_id))
         .collect();
     let output_uris: BTreeMap<_, _> = owners
         .iter()
@@ -89,7 +83,7 @@ pub(super) async fn register(
                 drop(rows);
 
                 for capture in registrations.iter() {
-                    cairn_core::internal::execution::resolution_cleanups::register_output_capture(conn, capture).await?;
+                    capture.register_in(conn).await?;
                 }
                 if eligible {
                     conn.execute(
@@ -224,7 +218,7 @@ pub(super) async fn finish_interrupted(
     attempt: Option<&str>,
 ) {
     for owner in owners.iter().flatten() {
-        let end = cairn_core_base::execution_outputs::CaptureEnd {
+        let end = cairn_core::execution_outputs::CaptureEnd {
             exit_code: None,
             exit_reason: Some(
                 if attempt.is_some() {
@@ -234,7 +228,7 @@ pub(super) async fn finish_interrupted(
                 }
                 .into(),
             ),
-            summary: Some(cairn_core_base::execution_outputs::CaptureSummary {
+            summary: Some(cairn_core::execution_outputs::CaptureSummary {
                 bytes: 0,
                 dropped_bytes: 0,
                 failure: Some(
@@ -248,13 +242,8 @@ pub(super) async fn finish_interrupted(
                 unreported: false,
             }),
         };
-        if let Err(error) = cairn_core_base::execution_outputs::finish_batch(
-            orch.output_access(),
-            owner,
-            attempt,
-            end,
-        )
-        .await
+        if let Err(error) =
+            cairn_core::execution_outputs::finish_batch(orch, owner, attempt, end).await
         {
             log::warn!("could not settle pending output {}: {error}", owner.uri());
         }
@@ -267,12 +256,8 @@ pub(super) async fn release_attempt(
     attempt: &str,
 ) {
     for owner in owners.iter().flatten() {
-        if let Err(error) = cairn_core_base::execution_outputs::release_batch_attempt(
-            orch.output_access(),
-            owner,
-            attempt,
-        )
-        .await
+        if let Err(error) =
+            cairn_core::execution_outputs::release_batch_attempt(orch, owner, attempt).await
         {
             log::warn!(
                 "could not release refused output writer {}: {error}",
@@ -291,7 +276,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn both_invocations_have_their_own_live_item_address_before_dispatch() {
-        use cairn_core_base::execution_outputs::{
+        use cairn_core::execution_outputs::{
             accept_batch_attempt, append_batch, finish_batch, read_owner, CaptureEnd,
             CaptureSummary,
         };
@@ -299,7 +284,7 @@ mod tests {
         cairn_common::scratch::testing::pin_private_root();
         let orch = testing::env().await;
         let db = &orch.db.local;
-        let ctx = cairn_core_base::run_context::lookup_run_by_id(db, "run-1")
+        let ctx = cairn_core::internal::callback::run_context::lookup_run_by_id(db, "run-1")
             .await
             .unwrap();
         let input = json!({"commands": [{"command": "true"}]});
@@ -399,7 +384,7 @@ mod tests {
                 format!("cairn://p/prj/1/1/builder/batches/{request_id}/items/0/output")
             );
             assert_eq!(stored["toolUses"][position]["outputUris"]["0"], owner.uri());
-            let before = read_owner(orch.output_access(), owner, Some(1024))
+            let before = read_owner(&orch, owner, Some(1024))
                 .await
                 .unwrap()
                 .expect("registered before any output");
@@ -407,22 +392,18 @@ mod tests {
             assert_eq!(before.committed_offset, 0);
         }
 
-        assert!(
-            accept_batch_attempt(orch.output_access(), first, "attempt-a")
-                .await
-                .unwrap()
-        );
-        assert!(
-            accept_batch_attempt(orch.output_access(), second, "attempt-b")
-                .await
-                .unwrap()
-        );
+        assert!(accept_batch_attempt(&orch, first, "attempt-a")
+            .await
+            .unwrap());
+        assert!(accept_batch_attempt(&orch, second, "attempt-b")
+            .await
+            .unwrap());
         for (owner, attempt, bytes) in [
             (first, "attempt-a", &b"first \xe2"[..]),
             (second, "attempt-b", &b"second\n"[..]),
             (first, "attempt-a", &b"\x98\x83\n"[..]),
         ] {
-            assert!(append_batch(orch.output_access(), owner, attempt, bytes)
+            assert!(append_batch(&orch, owner, attempt, bytes)
                 .await
                 .unwrap()
                 .is_some());
@@ -432,31 +413,22 @@ mod tests {
             exit_reason: None,
             summary: Some(CaptureSummary::default()),
         };
-        assert!(
-            append_batch(orch.output_access(), first, "attempt-b", b"wrong")
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            !finish_batch(orch.output_access(), first, Some("attempt-b"), end.clone())
-                .await
-                .unwrap()
-        );
+        assert!(append_batch(&orch, first, "attempt-b", b"wrong")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(!finish_batch(&orch, first, Some("attempt-b"), end.clone())
+            .await
+            .unwrap());
         for (owner, attempt, expected) in [
             (first, "attempt-a", "first ☃\n"),
             (second, "attempt-b", "second\n"),
         ] {
-            let live = read_owner(orch.output_access(), owner, Some(1024))
-                .await
-                .unwrap()
-                .unwrap();
+            let live = read_owner(&orch, owner, Some(1024)).await.unwrap().unwrap();
             assert_eq!(live.bytes, expected.as_bytes());
-            assert!(
-                finish_batch(orch.output_access(), owner, Some(attempt), end.clone())
-                    .await
-                    .unwrap()
-            );
+            assert!(finish_batch(&orch, owner, Some(attempt), end.clone())
+                .await
+                .unwrap());
         }
     }
 }

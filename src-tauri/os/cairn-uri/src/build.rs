@@ -1,3 +1,5 @@
+//! `build_*` URI constructors and the `CairnResource::to_uri` serializer.
+
 use super::types::{AttachmentRef, AttachmentScopeRef, CairnResource, ThreadHome, PROJECT_SCOPE};
 
 impl crate::OutputOwner {
@@ -14,6 +16,10 @@ pub fn canonical_project(project: impl AsRef<str>) -> String {
     project.as_ref().to_lowercase()
 }
 
+/// Canonicalize the project segment of a `cairn://p/...` identity while
+/// preserving every other byte. Identity keys may embed a URI behind a prefix
+/// (for example `review:cairn://p/PROJECT/42`), so parsing only a standalone URI
+/// is insufficient at storage boundaries.
 pub fn canonicalize_uri_identity(value: &str) -> String {
     const MARKER: &str = "cairn://p/";
     let Some(marker_start) = value.find(MARKER) else {
@@ -32,18 +38,27 @@ pub fn canonicalize_uri_identity(value: &str) -> String {
     )
 }
 
+/// Percent-encode one path segment that carries caller data (a database table
+/// name or a primary-key value). Everything outside the RFC 3986 unreserved set
+/// is escaped, so `/`, `?`, `%` and spaces can never change the address's shape.
+/// [`decode_path_segment`] is its exact inverse.
 pub fn encode_path_segment(segment: &str) -> String {
     crate::percent::encode_component(segment)
 }
 
+/// Decode a segment written by [`encode_path_segment`]. A malformed escape or
+/// non-UTF-8 result is an error naming the segment.
 pub fn decode_path_segment(segment: &str) -> Result<String, String> {
     crate::percent::decode_component(segment)
 }
 
+/// `{db_root}/{table}`: one table's row collection under a database root,
+/// `cairn://db` or a thread's `cairn://p/P/NAME/db`.
 pub fn build_db_table_uri(db_root: &str, table: &str) -> String {
     format!("{db_root}/{}", encode_path_segment(table))
 }
 
+/// `{db_root}/{table}/{pk}`: one row, by single-column primary key.
 pub fn build_db_row_uri(db_root: &str, table: &str, pk: &str) -> String {
     format!(
         "{}/{}",
@@ -52,6 +67,11 @@ pub fn build_db_row_uri(db_root: &str, table: &str, pk: &str) -> String {
     )
 }
 
+/// Whether a path segment is a storage id: a UUID (8-4-4-4-12 hex) or a run of
+/// sixteen or more hex characters. No canonical address renders one (cairn/3143,
+/// `docs/agent-facing-identifiers.md`): a resource whose segment would
+/// otherwise be a storage id declares a short handle instead. Legacy links
+/// still carry them, so parsing accepts them and labels shorten them.
 pub fn is_storage_id_segment(segment: &str) -> bool {
     let bytes = segment.as_bytes();
     let uuid = bytes.len() == 36
@@ -67,10 +87,14 @@ pub fn is_storage_id_segment(segment: &str) -> bool {
     uuid || long_hex
 }
 
+/// One check ledger row: `cairn://p/{project}/check-observations/{n}`, by the
+/// number it took within its project when it was recorded.
 pub fn build_project_check_observation_uri(project: &str, number: u64) -> String {
     check_observation_path(project, number)
 }
 
+// One path function per numbered shape, shared by its typed builder (which
+// takes the number) and `to_uri` (which renders whatever segment it parsed).
 fn check_observation_path(project: &str, segment: impl std::fmt::Display) -> String {
     format!(
         "{}/check-observations/{segment}",
@@ -108,10 +132,14 @@ fn task_batch_path(
     )
 }
 
+/// One check request: `cairn://p/{project}/check-requests/{n}`, by the number
+/// it took within its project when it was filed.
 pub fn build_project_check_request_uri(project: &str, number: u64) -> String {
     check_request_path(project, number)
 }
 
+/// One run batch's lifecycle, looked up by any id it was called by. An input
+/// address: a batch is cited at its numbered `batches/{n}` handle.
 pub fn build_project_request_uri(project: &str, id: &str) -> String {
     format!("{}/requests/{id}", build_project_uri(project))
 }
@@ -120,6 +148,8 @@ pub fn build_project_uri(project: &str) -> String {
     format!("cairn://{}/{}", PROJECT_SCOPE, canonical_project(project))
 }
 
+/// The scope prefix an attachment address hangs off: an issue's number, a
+/// thread's name, or nothing at all for the project scope.
 fn attachment_scope_prefix(project: &str, scope: &AttachmentScopeRef) -> String {
     let base = build_project_uri(project);
     match scope {
@@ -129,6 +159,7 @@ fn attachment_scope_prefix(project: &str, scope: &AttachmentScopeRef) -> String 
     }
 }
 
+/// One attachment address under `segment` (`images` or `attachments`).
 fn build_attachment_member_uri(project: &str, segment: &str, reference: &AttachmentRef) -> String {
     match reference {
         AttachmentRef::Scoped { scope, ordinal } => {
@@ -137,26 +168,38 @@ fn build_attachment_member_uri(project: &str, segment: &str, reference: &Attachm
                 attachment_scope_prefix(project, scope)
             )
         }
+        // The hash IS the content-store key, so the permalink resolves without a
+        // reference row and is only ever spelled at project scope.
         AttachmentRef::Hash(hash) => format!("{}/{segment}/{hash}", build_project_uri(project)),
     }
 }
 
+/// The public URI for a stored image, in whichever form addresses it.
+///
+/// The friendly forms carry their own scope, so they render as themselves
+/// everywhere; only the legacy hash form needs a display substitute.
 pub fn build_project_image_uri(project: &str, reference: &AttachmentRef) -> String {
     build_attachment_member_uri(project, "images", reference)
 }
 
+/// The collection of images minted in one scope. Its members are exactly
+/// `‹this›/1..N`, so an agent can construct a member address from the collection
+/// and vice versa without a lookup.
 pub fn build_project_images_uri(project: &str, scope: &AttachmentScopeRef) -> String {
     format!("{}/images", attachment_scope_prefix(project, scope))
 }
 
+/// The general address of one durable attachment, whatever kind it holds.
 pub fn build_project_attachment_uri(project: &str, reference: &AttachmentRef) -> String {
     build_attachment_member_uri(project, "attachments", reference)
 }
 
+/// Every attachment minted in one scope, images and files in one sequence.
 pub fn build_project_attachments_uri(project: &str, scope: &AttachmentScopeRef) -> String {
     format!("{}/attachments", attachment_scope_prefix(project, scope))
 }
 
+/// The friendly URI for an image minted inside an issue's world.
 pub fn build_issue_image_uri(project: &str, number: i32, ordinal: i32) -> String {
     build_project_image_uri(
         project,
@@ -167,6 +210,7 @@ pub fn build_issue_image_uri(project: &str, number: i32, ordinal: i32) -> String
     )
 }
 
+/// The friendly URI for an image minted with no issue or thread context.
 pub fn build_project_image_ordinal_uri(project: &str, ordinal: i32) -> String {
     build_project_image_uri(
         project,
@@ -177,6 +221,8 @@ pub fn build_project_image_ordinal_uri(project: &str, ordinal: i32) -> String {
     )
 }
 
+/// The permalink URI for a stored image addressed by its content hash. Only
+/// immutable history writes this form; nothing mints it.
 pub fn build_project_image_hash_uri(project: &str, hash: &str) -> String {
     build_project_image_uri(project, &AttachmentRef::Hash(hash.to_string()))
 }
@@ -185,6 +231,8 @@ pub fn build_project_check_results_uri(project: &str, revision: &str) -> String 
     format!("{}/check-results/{}", build_project_uri(project), revision)
 }
 
+/// `cairn://p/{project}/vcs/{op}` for one store-served source-control operation
+/// (`diff`, `ancestry`, `log`, `blame`).
 pub fn build_project_vcs_uri(project: &str, op: &str) -> String {
     format!("{}/vcs/{}", build_project_uri(project), op)
 }
@@ -197,10 +245,17 @@ pub fn build_thread_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/{}", build_project_uri(project), home.path())
 }
 
+/// The canonical home URI for a sub-agent task a thread's session spawned.
+///
+/// A thread addresses its descendants the way an issue node addresses its own:
+/// the task hangs beneath its parent as `/task/{segment}`, on the thread address
+/// rather than an issue coordinate. This is the form the thread read surface
+/// already resolves, by the task's `parent_job_id` and `uri_segment`.
 pub fn build_thread_task_uri(project: &str, home: &ThreadHome, task_segment: &str) -> String {
     format!("{}/task/{}", build_thread_uri(project, home), task_segment)
 }
 
+/// A top-level thread's child-thread collection: `{thread}/threads`.
 pub fn build_thread_children_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/threads", build_thread_uri(project, home))
 }
@@ -213,6 +268,8 @@ pub fn build_project_issues_uri(project: &str) -> String {
     format!("{}/issues", build_project_uri(project))
 }
 
+/// One project's own slice of the post corpus — where a project-scoped post's
+/// rendered scope points.
 pub fn build_post_comment_uri(post_id: i64, comment_id: i64) -> String {
     format!("cairn://posts/{post_id}/comments/{comment_id}")
 }
@@ -221,22 +278,38 @@ pub fn build_project_posts_uri(project: &str) -> String {
     format!("{}/posts", build_project_uri(project))
 }
 
+/// A project's tenets collection.
 pub fn build_project_tenets_uri(project: &str) -> String {
     format!("{}/tenets", build_project_uri(project))
 }
 
+/// One tenet, by number (canonical) or migrated slug (alias).
 pub fn build_project_tenet_uri(project: &str, key: &str) -> String {
     format!("{}/{key}", build_project_tenets_uri(project))
 }
 
-pub fn build_project_all_uri(project: &str) -> String {
-    format!("{}/all", build_project_uri(project))
+/// A project's page index: every promoted thread-owned page.
+pub fn build_project_camps_uri(project: &str) -> String {
+    format!("{}/camps", build_project_uri(project))
+}
+
+pub fn build_project_camp_uri(project: &str, slug: &str) -> String {
+    format!("{}/{slug}", build_project_camps_uri(project))
+}
+
+pub fn build_project_camp_members_uri(project: &str, slug: &str) -> String {
+    format!("{}/members", build_project_camp_uri(project, slug))
+}
+
+pub fn build_project_camp_posts_uri(project: &str, slug: &str) -> String {
+    format!("{}/posts", build_project_camp_uri(project, slug))
 }
 
 pub fn build_project_pages_uri(project: &str) -> String {
     format!("{}/pages", build_project_uri(project))
 }
 
+/// One project's code map — the data source the workspace map surface lays out.
 pub fn build_project_codemap_uri(project: &str) -> String {
     format!("{}/codemap", build_project_uri(project))
 }
@@ -253,10 +326,12 @@ pub fn build_project_home_uri(project: &str) -> String {
     format!("{}/home", build_project_uri(project))
 }
 
+/// A project's merged headlines.
 pub fn build_project_headlines_uri(project: &str) -> String {
     format!("{}/headlines", build_project_uri(project))
 }
 
+/// A project's standing resource notices.
 pub fn build_project_notices_uri(project: &str) -> String {
     format!("{}/notices", build_project_uri(project))
 }
@@ -269,14 +344,18 @@ pub fn build_project_messages_uri(project: &str) -> String {
     format!("{}/messages", build_project_uri(project))
 }
 
+/// One stored message: `cairn://p/{project}/messages/{n}`, by the number it
+/// took in the database that holds the project's messages.
 pub fn build_message_uri(project: &str, number: u64) -> String {
     message_path(project, number)
 }
 
+/// One message to the operator: `cairn://operator/messages/{n}`.
 pub fn build_operator_message_uri(number: u64) -> String {
     operator_message_path(number)
 }
 
+/// One operator request: `cairn://requests/{n}`.
 pub fn build_request_uri(number: u64) -> String {
     request_path(number)
 }
@@ -355,6 +434,18 @@ pub fn build_issue_execution_uri(project: &str, number: i32, exec_seq: i32) -> S
     )
 }
 
+/// Who owns the node coordinate a URI is being built from.
+///
+/// An execution node is addressed by `{issue}/{exec_seq}/{segment}`. A thread's
+/// session job has neither an issue nor an execution, yet it owns the same
+/// job-scoped resource families a node does — todos, tasks, terminals, wakes,
+/// artifacts. Those families therefore carry the reserved `(0, 0, thread-name)`
+/// coordinate, which [`NodeAddress::new`] is the one place that recognizes and
+/// reads as the thread's [`ThreadHome`].
+///
+/// The sentinel is safe because it is unspellable: every numeric segment of a
+/// parsed node URI goes through `parse_positive_i32`, so no URI a caller can
+/// write ever produces `(0, 0)`. `thread_coordinate_is_unspellable` pins that.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NodeAddress<'a> {
     Node {
@@ -368,8 +459,16 @@ pub enum NodeAddress<'a> {
 }
 
 impl<'a> NodeAddress<'a> {
+    /// Read a raw node coordinate as the address it actually names.
+    ///
+    /// This is the single interpretation of the reserved coordinate. Every node
+    /// and task sub-resource URI composes from [`build_node_uri`], which routes
+    /// through here, so a thread-owned resource renders at its thread address
+    /// rather than leaking `cairn://p/PROJECT/0/0/thread-name/...`.
     pub fn new(number: i32, exec_seq: i32, node_id: &'a str) -> Self {
         if number == 0 && exec_seq == 0 {
+            // A malformed coordinate stays an unresolvable home of its own
+            // text, never the parent its prefix names.
             return Self::Thread {
                 home: ThreadHome::from_session_coordinate(node_id)
                     .unwrap_or_else(|| ThreadHome::top(node_id)),
@@ -382,6 +481,7 @@ impl<'a> NodeAddress<'a> {
         }
     }
 
+    /// The canonical base URI this address renders as.
     pub fn render(&self, project: &str) -> String {
         match self {
             Self::Node {
@@ -448,6 +548,13 @@ fn build_task_subresource_uri(
     )
 }
 
+/// Canonical base URI for a job, used as its run home (`cairn:~`).
+///
+/// A top-level node job is `.../{seq}/{segment}`. A sub-agent task job nests
+/// under its parent node as `.../{seq}/{parent}/task/{segment}` — matching the
+/// shape every task sub-resource builder uses (artifact/chat/todos). Pass the
+/// task's own `uri_segment` as `segment` and the parent node's `uri_segment` as
+/// `parent_segment`; `None` parent means a top-level node.
 pub fn build_job_base_uri(
     project: &str,
     number: i32,
@@ -469,6 +576,9 @@ pub fn build_node_chat_uri(project: &str, number: i32, exec_seq: i32, node_id: &
     build_node_subresource_uri(project, number, exec_seq, node_id, "chat")
 }
 
+/// Build a node transcript TURN URI (`.../{node}/chat/turn/{n}`). `turn_seq` is
+/// `turns.sequence` within the node's primary session — the only session the
+/// turn coordinate addresses.
 pub fn build_node_chat_turn_uri(
     project: &str,
     number: i32,
@@ -487,6 +597,8 @@ pub fn build_node_artifact_uri(project: &str, number: i32, exec_seq: i32, node_i
     build_node_artifact_uri_named(project, number, exec_seq, node_id, None)
 }
 
+/// Build a node artifact URI. `name: Some("plan")` emits `.../{node}/plan`;
+/// `None` emits the generic `.../{node}/artifact` alias.
 pub fn build_node_artifact_uri_named(
     project: &str,
     number: i32,
@@ -560,6 +672,8 @@ pub fn build_task_chat_uri(
     build_task_subresource_uri(project, number, exec_seq, node_id, task_name, "chat")
 }
 
+/// Build a task transcript TURN URI (`.../task/{task}/chat/turn/{n}`), the task
+/// sibling of [`build_node_chat_turn_uri`].
 pub fn build_task_chat_turn_uri(
     project: &str,
     number: i32,
@@ -585,6 +699,8 @@ pub fn build_task_artifact_uri(
     build_task_artifact_uri_named(project, number, exec_seq, node_id, task_name, None)
 }
 
+/// Build a task artifact URI. `name: Some("plan")` emits
+/// `.../task/{task}/plan`; `None` emits the generic `.../task/{task}/artifact`.
 pub fn build_task_artifact_uri_named(
     project: &str,
     number: i32,
@@ -618,6 +734,8 @@ pub fn build_job_todos_uri(
     }
 }
 
+/// The search of the home a node/task coordinate names; a thread's renders at
+/// the thread address.
 pub fn build_job_search_uri(
     project: &str,
     number: i32,
@@ -633,6 +751,7 @@ pub fn build_job_search_uri(
     }
 }
 
+/// The searches a home's run made. Composes like [`build_job_search_uri`].
 pub fn build_node_searches_uri(
     project: &str,
     number: i32,
@@ -648,6 +767,7 @@ pub fn build_node_searches_uri(
     }
 }
 
+/// One kept search's address.
 pub fn build_stored_search_uri(id: i64) -> String {
     format!("cairn://searches/{id}")
 }
@@ -656,6 +776,8 @@ pub fn build_project_search_uri(project: &str) -> String {
     format!("{}/search", build_project_uri(project))
 }
 
+/// The feed of the home a node/task coordinate names. Composes through
+/// [`build_node_uri`], so a thread's feed renders at the thread address.
 pub fn build_home_feed_uri(
     project: &str,
     number: i32,
@@ -671,6 +793,7 @@ pub fn build_home_feed_uri(
     }
 }
 
+/// The tasks collection of the job a node/task coordinate names.
 pub fn build_job_tasks_uri(
     project: &str,
     number: i32,
@@ -711,6 +834,8 @@ pub fn build_node_batches_uri(project: &str, number: i32, exec_seq: i32, node_id
     build_node_subresource_uri(project, number, exec_seq, node_id, "batches")
 }
 
+/// One run batch: `.../batches/{n}`, by the number it took within the node's
+/// job when it was called.
 pub fn build_node_batch_uri(
     project: &str,
     number: i32,
@@ -738,6 +863,8 @@ pub fn build_task_batches_uri(
     build_task_subresource_uri(project, number, exec_seq, node_id, task_name, "batches")
 }
 
+/// One run batch: `.../task/{task}/batches/{n}`, by the number it took within
+/// the task's job when it was called.
 pub fn build_task_batch_uri(
     project: &str,
     number: i32,
@@ -749,6 +876,8 @@ pub fn build_task_batch_uri(
     task_batch_path(project, number, exec_seq, node_id, task_name, batch)
 }
 
+/// One write outcome: `.../{node}/writes/{write_id}`, by the opaque id the
+/// write's answer named (see [`crate::is_valid_write_id`]).
 pub fn build_node_write_uri(
     project: &str,
     number: i32,
@@ -759,6 +888,8 @@ pub fn build_node_write_uri(
     build_node_segmented_resource_uri(project, number, exec_seq, node_id, "writes", write_id)
 }
 
+/// One write outcome of a sub-agent task:
+/// `.../{node}/task/{task}/writes/{write_id}`.
 pub fn build_task_write_uri(
     project: &str,
     number: i32,
@@ -966,6 +1097,7 @@ pub fn build_bug_uri() -> String {
     "cairn://bug".to_string()
 }
 
+/// Address the read-only ledger belonging to this install.
 pub fn build_rebuilds_uri() -> String {
     "cairn://rebuilds".to_string()
 }
@@ -990,6 +1122,7 @@ pub fn build_pack_uri(pack_id: &str) -> String {
     format!("cairn://packs/{pack_id}")
 }
 
+/// `cairn://packs/<pack>/<kind>/<name>`: one pack's own version of an item.
 pub fn build_pack_item_uri(pack_id: &str, kind: crate::LibraryKind, name: &str) -> String {
     format!("{}/{}/{name}", build_pack_uri(pack_id), kind.dir())
 }
@@ -1051,6 +1184,9 @@ fn build_project_symbols_uri(project: &str, symbol: Option<&str>) -> String {
     }
 }
 
+/// Build a node eras collection URI (`.../{node}/eras`). Public: the resource
+/// renderer builds member links from the same coordinate the parser accepts,
+/// rather than hand-formatting a duplicate of this string.
 pub fn build_node_eras_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
     build_node_subresource_uri(project, number, exec_seq, node_id, "eras")
 }
@@ -1069,10 +1205,13 @@ pub fn build_node_era_uri(
     )
 }
 
+/// The pages a node or thread owns (`.../{node}/pages`, `.../{thread}/pages`).
 pub fn build_node_pages_uri(project: &str, number: i32, exec_seq: i32, node_id: &str) -> String {
     build_node_subresource_uri(project, number, exec_seq, node_id, "pages")
 }
 
+/// One page's canonical address. On a thread this is
+/// `cairn://p/{project}/{thread}/pages/{name}`.
 pub fn build_node_page_uri(
     project: &str,
     number: i32,
@@ -1086,6 +1225,7 @@ pub fn build_node_page_uri(
     )
 }
 
+/// One page's call log.
 pub fn build_node_page_log_uri(
     project: &str,
     number: i32,
@@ -1147,6 +1287,7 @@ pub fn build_project_service_log_uri(project: &str, service: &str) -> String {
     format!("{}/log", build_project_service_uri(project, service))
 }
 
+/// The project's publish action and publication ledger (`cairn://p/{project}/publish`).
 pub fn build_project_publish_uri(project: &str) -> String {
     format!("{}/publish", build_project_uri(project))
 }
@@ -1167,10 +1308,12 @@ pub fn build_project_publication_leg_log_uri(
     )
 }
 
+/// The services a thread owns (`cairn://p/{project}/{thread}/services`).
 pub fn build_thread_services_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/services", build_thread_uri(project, home))
 }
 
+/// The metrics a thread owns, a filtered view of the project's collection.
 pub fn build_thread_metrics_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/metrics", build_thread_uri(project, home))
 }
@@ -1179,6 +1322,7 @@ fn build_thread_questions_uri(project: &str, home: &ThreadHome) -> String {
     format!("{}/questions", build_thread_uri(project, home))
 }
 
+/// One thread-owned service, and the home its runs act under.
 pub fn build_thread_service_uri(project: &str, home: &ThreadHome, service: &str) -> String {
     format!("{}/{service}", build_thread_services_uri(project, home))
 }
@@ -1212,6 +1356,7 @@ pub fn build_project_routes_uri(project: &str) -> String {
 pub fn build_project_route_uri(project: &str, id: &str) -> String {
     format!("{}/{id}", build_project_routes_uri(project))
 }
+/// A project's view of the durable fact log.
 pub fn build_project_events_uri(project: &str) -> String {
     format!("{}/events", build_project_uri(project))
 }
@@ -1233,6 +1378,9 @@ pub fn build_project_event_delivery_uri(project: &str, name: &str, id: i64) -> S
         build_project_event_endpoint_uri(project, name)
     )
 }
+/// The workspace view of the fact log: every row, including project-less ones.
+/// It lives in the routes family because the log is the route system's fact
+/// stream; `events` is therefore a reserved route id.
 pub fn build_workspace_events_uri() -> String {
     build_route_uri("events")
 }
@@ -1339,7 +1487,12 @@ impl CairnResource {
             Self::ProjectPosts { project } => build_project_posts_uri(project),
             Self::ProjectTenets { project } => build_project_tenets_uri(project),
             Self::ProjectTenet { project, key } => build_project_tenet_uri(project, key),
-            Self::ProjectAll { project } => build_project_all_uri(project),
+            Self::ProjectCamps { project } => build_project_camps_uri(project),
+            Self::ProjectCamp { project, slug } => build_project_camp_uri(project, slug),
+            Self::ProjectCampMembers { project, slug } => {
+                build_project_camp_members_uri(project, slug)
+            }
+            Self::ProjectCampPosts { project, slug } => build_project_camp_posts_uri(project, slug),
             Self::ProjectPages { project } => build_project_pages_uri(project),
             Self::ProjectCodemap { project } => build_project_codemap_uri(project),
             Self::ProjectQueue { project } => build_project_queue_uri(project),
@@ -1354,6 +1507,8 @@ impl CairnResource {
             Self::ProjectVcsAncestry { project } => build_project_vcs_uri(project, "ancestry"),
             Self::ProjectVcsLog { project } => build_project_vcs_uri(project, "log"),
             Self::ProjectVcsBlame { project } => build_project_vcs_uri(project, "blame"),
+            // A parsed address renders the segment it was given; a minted one
+            // goes through the typed builders, which take the number.
             Self::ProjectCheckObservation { project, handle } => {
                 check_observation_path(project, handle)
             }
@@ -2101,6 +2256,7 @@ impl CairnResource {
     }
 }
 
+/// Build a transcript event under a job home, using the same grammar as readers.
 pub fn build_transcript_event_uri(home: &str, run_seq: i32, event_seq: i32) -> Option<String> {
     let home = crate::delegate_thread_descendant(crate::parse_uri(home)?).ok()?;
     match &home {

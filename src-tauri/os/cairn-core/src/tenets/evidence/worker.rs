@@ -44,9 +44,9 @@ use super::{
 use crate::embeddings::{Corpus, Embed, EmbedFailure, Embedded, Lane, Purpose, VectorKey};
 use crate::models::decision::{Decision, DecisionNode, MeasuredBy};
 use crate::orchestrator::{DecisionFailure, Orchestrator};
+use crate::services::EventEmitter;
+use crate::storage::{LocalDb, RowExt};
 use crate::tenets::{TenetFilter, TenetStatus, TenetView};
-use cairn_core_base::services::EventEmitter;
-use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// How many due events one database yields per pass.
 const DRAIN_BATCH: usize = 20;
@@ -946,7 +946,7 @@ async fn store(
             for verdict in &verdicts {
                 let tenet_id = &verdict.tenet_id;
                 // A tenet superseded while the judge ran gets no evidence.
-                let still_approved = cairn_core_base::storage::query_opt_text_conn(
+                let still_approved = crate::storage::query_opt_text_conn(
                     conn,
                     "SELECT id FROM tenets WHERE id = ?1 AND status = 'approved'",
                     cairn_db::turso::params![tenet_id.as_str()],

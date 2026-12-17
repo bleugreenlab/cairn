@@ -1,6 +1,15 @@
+//! Shared `ps`-based process-tree sampling.
+//!
+//! This is the ONE canonical implementation of the `ps` parsing + descendant
+//! tree-selection logic used by BOTH the desktop webview-pressure sampler
+//! (`src-tauri/src/commands/profiler.rs`) and the backend resource sampler
+//! (`cairn-core::pressure`). It is pure and unit-tested; the only side effect is shelling out
+//! to `ps`, isolated in [`sample_ps_rows`].
+
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
+/// One row of `ps` output: a process with its parent, CPU%, RSS, and command.
 #[derive(Debug, Clone)]
 pub struct ProcessRow {
     pub pid: u32,
@@ -10,6 +19,11 @@ pub struct ProcessRow {
     pub command: String,
 }
 
+/// Run `ps` over the whole process table and parse it into rows.
+///
+/// Uses the same column set as the desktop sampler
+/// (`pid,ppid,pcpu,rss,comm`). Returns an `Err` string on any spawn/exit
+/// failure (e.g. `ps` absent on Windows) so the caller can degrade gracefully.
 pub fn sample_ps_rows() -> Result<Vec<ProcessRow>, String> {
     let output = Command::new("ps")
         .args(["-axo", "pid=,ppid=,pcpu=,rss=,comm="])
@@ -23,6 +37,8 @@ pub fn sample_ps_rows() -> Result<Vec<ProcessRow>, String> {
     Ok(parse_ps_rows(&String::from_utf8_lossy(&output.stdout)))
 }
 
+/// Parse `ps -axo pid=,ppid=,pcpu=,rss=,comm=` output into rows. The command
+/// column may contain spaces, so it is rejoined from the trailing fields.
 fn parse_ps_rows(output: &str) -> Vec<ProcessRow> {
     output
         .lines()
@@ -44,6 +60,7 @@ fn parse_ps_rows(output: &str) -> Vec<ProcessRow> {
         .collect()
 }
 
+/// Select `root_pid` and all of its transitive descendants from the full table.
 pub fn select_process_tree(rows: &[ProcessRow], root_pid: u32) -> Vec<ProcessRow> {
     let by_pid = rows
         .iter()
@@ -55,6 +72,8 @@ pub fn select_process_tree(rows: &[ProcessRow], root_pid: u32) -> Vec<ProcessRow
         .collect()
 }
 
+/// Walk the ppid chain from `pid` looking for `root_pid`. The `seen` set breaks
+/// any cycle a reused-pid race could momentarily produce.
 fn has_ancestor(mut pid: u32, root_pid: u32, by_pid: &HashMap<u32, &ProcessRow>) -> bool {
     let mut seen = HashSet::new();
     while pid != 0 && seen.insert(pid) {
@@ -69,6 +88,8 @@ fn has_ancestor(mut pid: u32, root_pid: u32, by_pid: &HashMap<u32, &ProcessRow>)
     false
 }
 
+/// Shorten a command to its basename, capped at 120 characters, so a single
+/// process line cannot bloat an emitted event.
 pub fn shorten_command(command: &str) -> String {
     let tail = command.rsplit('/').next().unwrap_or(command);
     if tail.len() <= 120 {

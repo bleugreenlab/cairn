@@ -1,3 +1,9 @@
+//! GitHub App and webhook event models for database records
+
+// ============================================================================
+// GitHub App models
+// ============================================================================
+
 #[derive(Debug)]
 pub struct DbGitHubApp {
     pub id: String,
@@ -34,6 +40,10 @@ pub struct UpdateGitHubAppChangeset<'a> {
     pub installation_id: Option<Option<i32>>,
     pub updated_at: Option<i32>,
 }
+
+// ============================================================================
+// GitHub Installation models (multi-installation support)
+// ============================================================================
 
 #[derive(Debug)]
 pub struct DbGitHubInstallation {

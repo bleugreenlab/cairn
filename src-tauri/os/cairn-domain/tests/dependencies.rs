@@ -1,3 +1,4 @@
+//! Domain models and their tests must build without storage or the application runtime.
 #[path = "../../cairn-models/tests/support/workspace_metadata.rs"]
 mod workspace_metadata;
 
@@ -52,8 +53,8 @@ fn models_and_test_graph_do_not_depend_on_storage_or_runtime() {
                 "{root} must not reach storage or runtime dependency {name}"
             );
             for dependency in nodes[id]["deps"].as_array().unwrap() {
-                // WHY: cargo metadata lists dev edges of every package; only the root's are
-                // part of this build.
+                // Include normal/build edges everywhere and dev edges at the
+                // root. Dependency crates' tests are not part of this build.
                 if dependency["dep_kinds"]
                     .as_array()
                     .unwrap()

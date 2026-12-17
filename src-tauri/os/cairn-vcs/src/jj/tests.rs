@@ -41,6 +41,10 @@ fn seal_amend_converts_when_branch_has_no_owned_commit() {
     );
 }
 
+/// A managed jj store can be nested below the runner's ordinary Git checkout.
+/// The agent-only commit exists in jj's backing store, not in that ancestor
+/// checkout, so successful ancestor discovery must not select the wrong object
+/// database.
 #[test]
 #[serial_test::serial(jj)]
 fn logical_tree_hash_uses_jj_backend_for_agent_only_revision() {
@@ -117,6 +121,8 @@ fn sweep_fixture(bin: &str) -> SweepFixture {
 }
 
 impl SweepFixture {
+    /// Seal one file onto `branch`, cut from `base`, through a workspace that is
+    /// then forgotten, so no working copy anchors anything. Returns the tip.
     fn seal_branch(&self, branch: &str, base: &str, file: &str) -> String {
         let ws = self.wts.path().join(branch.replace('/', "-"));
         add_workspace(&self.jj, &self.store, &ws, branch, base, None).unwrap();
@@ -126,6 +132,7 @@ impl SweepFixture {
         bookmark_commit(&self.jj, &self.store, branch).unwrap()
     }
 
+    /// An unbookmarked child of `parent`.
     fn stray(&self, parent: &str, message: &str) -> String {
         self.jj
             .run(
@@ -160,6 +167,9 @@ impl SweepFixture {
     }
 }
 
+/// The sweep hides exactly what nothing references: a stray stack off the base,
+/// a stray child of a live branch, nothing a bookmark or a recent write still
+/// holds, and without rewriting anything it keeps.
 #[test]
 #[serial_test::serial(jj)]
 fn the_store_sweep_hides_only_what_nothing_references() {
@@ -246,13 +256,19 @@ fn malformed_post_commit_probe_restores_the_pre_seal_graph_and_bytes() {
     assert!(is_working_copy_dirty(&real_jj, &ws).unwrap());
 }
 
+/// A validated executor commit is deliberately not published as a Git ref.
+/// The runner must still be able to read its tree through jj's Git backend and
+/// fold it into the working-copy change with exactly one jj operation.
 #[test]
 fn base_marker_round_trips() {
     let dir = TempDir::new().unwrap();
     std::fs::create_dir_all(dir.path().join(".jj")).unwrap();
 
+    // Absent marker reads as None.
     assert_eq!(read_base_marker(dir.path()), None);
 
+    // Branch + rev round-trip through the two-line format, landing beside
+    // the branch marker in the non-snapshotted `.jj` dir.
     write_base_marker(dir.path(), "agent/CAIRN-2091-coordinator-0", "e4555f70").unwrap();
     assert_eq!(
         read_base_marker(dir.path()),
@@ -263,6 +279,7 @@ fn base_marker_round_trips() {
     );
     assert!(dir.path().join(".jj").join("cairn-base").exists());
 
+    // A branch-only marker yields an empty rev rather than failing.
     write_base_marker(dir.path(), "main", "").unwrap();
     assert_eq!(
         read_base_marker(dir.path()),
@@ -270,6 +287,10 @@ fn base_marker_round_trips() {
     );
 }
 
+/// Provision a real non-colocated workspace, record the base marker as
+/// production does (after `add_workspace`), and assert it persists across a
+/// seal — the `.jj` dir is never snapshotted, so the marker is invisible to
+/// the working-copy commit, exactly like the branch marker.
 #[test]
 #[serial_test::serial(jj)]
 fn base_marker_provisions_and_survives_a_seal() {
@@ -293,6 +314,7 @@ fn base_marker_provisions_and_survives_a_seal() {
         Some(("main".to_string(), "deadbeef".to_string()))
     );
 
+    // Seal real work; the marker still reads (non-snapshotted).
     std::fs::write(ws.join("f.rs"), "code\n").unwrap();
     seal(&jj, &ws, "work", None).unwrap();
     assert_eq!(
@@ -301,6 +323,16 @@ fn base_marker_provisions_and_survives_a_seal() {
     );
 }
 
+/// A Cairn-owned seal that cannot PUBLISH is not a seal. The marker says Cairn
+/// provisioned this workspace and owns `branch` in it, so landing the sealed
+/// commit ON that branch is the operation's contract, not incidental cleanup: a
+/// refused export exits 0 (jj reports the refusal on stderr only) and does NOT
+/// self-heal on the next seal, so swallowing it leaves the branch silently not
+/// carrying work every later reader is told it carries — the CAIRN-3270 shape.
+///
+/// The refusal here is git's own directory/file rule — `refs/heads/<branch>`
+/// cannot exist while `refs/heads/<branch>/inner` does — which is the one freeze
+/// the verifier's import-and-re-export repair cannot close.
 #[test]
 #[serial_test::serial(jj)]
 fn a_seal_whose_export_is_refused_rolls_back_and_reports_the_unpublished_commit() {
@@ -318,8 +350,8 @@ fn a_seal_whose_export_is_refused_rolls_back_and_reports_the_unpublished_commit(
     let branch = "agent/CAIRN-3280-builder-0";
     let ws = wts.path().join("job");
     add_workspace(&jj, &store, &ws, branch, "main", None).unwrap();
-    // WHY: git cannot write a ref whose path is a directory, so the export stays
-    // refused however often it is retried.
+    // Occupy the branch's ref path with a directory, so git can never write the
+    // ref itself and the export stays refused however often it is retried.
     let main_commit = git_stdout(proj.path(), &["rev-parse", "refs/heads/main"]);
     git(
         proj.path(),
@@ -342,6 +374,10 @@ fn a_seal_whose_export_is_refused_rolls_back_and_reports_the_unpublished_commit(
             report success",
     );
 
+    // The rollback is the load-bearing half. A reported failure that still left
+    // the commit in the workspace would strand an orphan off the branch, which
+    // the generic discard (`jj restore` only resets `@` to its parent) cannot
+    // recover — the same invariant the integrity probe's restore keeps.
     assert_eq!(
         head_commit(&jj, &ws).unwrap(),
         pre_seal_head,
@@ -352,12 +388,23 @@ fn a_seal_whose_export_is_refused_rolls_back_and_reports_the_unpublished_commit(
         Some(pre_seal_head.as_str()),
         "the bookmark is back where it started"
     );
+    // And the agent's work is still on disk to retry with, not destroyed.
     assert_eq!(
         std::fs::read_to_string(ws.join("work.rs")).unwrap(),
         "agent work\n"
     );
 }
 
+/// The marker is an OWNERSHIP predicate, not a provisioning receipt. Absent, the
+/// checkout is somebody else's — a user-colocated jj repo is the standing case —
+/// so the seal commits locally and publishes NOTHING: no bookmark moves and no
+/// git ref is written.
+///
+/// Withholding is the intended answer rather than a degraded one. Absence is in
+/// fact the only answer production gives (nothing outside tests provisions a
+/// workspace), so a seal that REFUSED on a missing marker would break every
+/// ambient seal instead of surfacing a fault. This test pins that, so the
+/// behavior is not re-filed as a bug.
 #[test]
 #[serial_test::serial(jj)]
 fn a_seal_in_a_checkout_cairn_does_not_own_commits_and_publishes_nothing() {
@@ -377,6 +424,8 @@ fn a_seal_in_a_checkout_cairn_does_not_own_commits_and_publishes_nothing() {
     add_workspace(&jj, &store, &ws, branch, "main", None).unwrap();
     let bookmark_before = bookmark_commit(&jj, &store, branch).unwrap();
 
+    // Strip the marker: what remains is the shape of a jj checkout Cairn merely
+    // found rather than provisioned.
     std::fs::remove_file(ws.join(".jj").join(BRANCH_MARKER)).unwrap();
     assert!(read_branch_marker(&ws).is_none());
 
@@ -413,6 +462,9 @@ fn advance_project(repo: &Path) -> String {
     String::from_utf8_lossy(&out.stdout).trim().to_string()
 }
 
+/// A store created earlier must re-import the backing git when the project
+/// advances, or a later job based on the new head fails to provision with
+/// `Revision <sha> doesn't exist`.
 #[test]
 #[serial_test::serial(jj)]
 fn add_workspace_after_project_git_advances() {
@@ -445,8 +497,11 @@ fn add_workspace_after_project_git_advances() {
     )
     .unwrap();
 
+    // The project's git advances after the store was first created.
     let new_sha = advance_project(proj.path());
 
+    // ensure_project_store is a no-op for the existing store dir, but must
+    // re-import so the advanced base resolves for the next job.
     ensure_project_store(&jj, &store, proj.path()).unwrap();
     add_workspace(
         &jj,
@@ -463,8 +518,9 @@ fn add_workspace_after_project_git_advances() {
     );
 }
 
-// WHY: a routine git writer may hold `packed-refs.lock` longer than gix's
-// one-second internal wait.
+/// A routine Git writer may own `packed-refs.lock` longer than gix's one-second
+/// internal wait. Import must remain patient across that transient contention
+/// rather than permanently killing the execution being prepared.
 #[test]
 #[serial_test::serial(jj)]
 fn import_waits_for_a_held_then_released_packed_refs_lock() {
@@ -562,7 +618,8 @@ fn marker_failure_preserves_preexisting_branch_bookmark() {
     );
 }
 
-// WHY: the input is verbatim `jj diff --git` output from jj 0.42.
+/// The `--git` parser classifies modify/add/delete and counts `+`/`-` lines
+/// per file. Input is verbatim `jj diff --git` output (jj 0.42).
 #[test]
 fn parse_git_diff_classifies_modify_add_delete_with_counts() {
     let diff = "\
@@ -609,6 +666,8 @@ index 0000000000..fa49b07797
     assert_eq!((c.additions, c.deletions), (1, 0));
 }
 
+/// A rename carries the previous path and counts only real content lines
+/// (the `rename from/to` headers are not edits).
 #[test]
 fn parse_git_diff_reports_rename_with_previous_path() {
     let diff = "\
@@ -633,6 +692,9 @@ index 83db48f84e..788e1a6204 100644
     assert_eq!((r.additions, r.deletions), (1, 0));
 }
 
+/// A removed line whose content begins with `-` (e.g. a markdown rule) must
+/// count as a deletion, not be mistaken for a `--- ` file header. The header
+/// `---`/`+++` lines only precede the first `@@`.
 #[test]
 fn parse_git_diff_counts_dashy_content_lines_inside_hunks() {
     let diff = "\
@@ -658,6 +720,11 @@ fn parse_git_diff_empty_is_empty() {
     assert!(parse_git_diff("").is_empty());
 }
 
+/// `list_files` enumerates a non-colocated workspace's tracked files — the
+/// exact `.jj`-only shape (no `.git`) where the File tab's old `git ls-files`
+/// returned nothing and rendered "Path not found" for everything. Asserts the
+/// newly added, workspace-relative paths appear and that no `.jj/…` metadata
+/// entry leaks into the listing.
 #[test]
 #[serial_test::serial(jj)]
 fn list_files_enumerates_jj_workspace_tracked_files() {
@@ -675,11 +742,15 @@ fn list_files_enumerates_jj_workspace_tracked_files() {
     let ws = wts.path().join("job");
     add_workspace(&jj, &store, &ws, "agent/CAIRN-1-builder-0", "main", None).unwrap();
 
+    // A non-colocated workspace: `.jj` only, no `.git` — the shape that broke
+    // git-in-worktree listing.
     assert!(
         !ws.join(".git").exists() && ws.join(".jj").is_dir(),
         "workspace is non-colocated (.jj only, no .git)"
     );
 
+    // Write files in a subdir, then seal so they are snapshotted into the
+    // working-copy commit `list_files` reads with --ignore-working-copy.
     std::fs::create_dir_all(ws.join("src")).unwrap();
     std::fs::write(ws.join("src").join("feature.rs"), "code\n").unwrap();
     std::fs::write(ws.join("notes.md"), "notes\n").unwrap();
@@ -708,6 +779,8 @@ fn list_files_enumerates_jj_workspace_tracked_files() {
     );
 }
 
+/// `head_commit` is the jj analogue of `git rev-parse HEAD`: it returns the
+/// base sha for a fresh workspace and the latest sealed commit after a seal.
 #[test]
 #[serial_test::serial(jj)]
 fn head_commit_returns_base_then_sealed() {
@@ -727,12 +800,14 @@ fn head_commit_returns_base_then_sealed() {
     let ws = wts.path().join("job");
     add_workspace(&jj, &store, &ws, "agent/CAIRN-1-builder-0", "main", None).unwrap();
 
+    // Fresh workspace: @- is the base commit.
     assert_eq!(
         head_commit(&jj, &ws).unwrap(),
         base_sha,
         "head_commit of a fresh workspace is the base sha"
     );
 
+    // After a seal, @- is the newly sealed commit.
     std::fs::write(ws.join("mod.rs"), "code\n").unwrap();
     let sealed = seal(&jj, &ws, "agent work", None).unwrap();
     let head = head_commit(&jj, &ws).unwrap();
@@ -744,6 +819,10 @@ fn head_commit_returns_base_then_sealed() {
     );
 }
 
+/// Manual checks may be requested from agent shells, whose checkouts are plain
+/// Git worktrees rather than jj workspaces. Content verification must use the
+/// repository coordinate's object store without asking the caller to own jj
+/// metadata.
 #[test]
 fn logical_tree_hash_accepts_plain_git_repository() {
     let repo = TempDir::new().unwrap();
@@ -765,6 +844,10 @@ fn logical_tree_hash_accepts_plain_git_repository() {
     );
 }
 
+/// A base advance that replays a branch without touching its change keeps the
+/// branch's own patch, even when the base added lines above the hunk or edited
+/// the same file far from it; a base edit inside the hunk's context, or another
+/// commit on the branch, is a different patch.
 #[test]
 fn own_patch_survives_a_clean_replay_and_moves_with_the_change() {
     let repo = TempDir::new().unwrap();
@@ -800,6 +883,8 @@ fn own_patch_survives_a_clean_replay_and_moves_with_the_change() {
         original.patch
     );
 
+    // Another file, then lines added above the hunk, then an edit to the same
+    // file well outside the hunk's context: all three replays keep the patch.
     let before = head(path);
     advance_main(path, &|path| {
         std::fs::write(path.join("b.txt"), "b\n").unwrap()
@@ -818,10 +903,12 @@ fn own_patch_survives_a_clean_replay_and_moves_with_the_change() {
         "the pre-replay tip still reads against the base it was on"
     );
 
+    // A base edit three lines below the change lands in the hunk's context.
     advance_main(path, &|path| edit(path, "line 18\n", "line eighteen\n"));
     let near = own_patch_against(&jj, path, &head(path), &main(path)).unwrap();
     assert_ne!(near.patch, original.patch);
 
+    // A commit on the branch changes its patch whatever the base did.
     let settled = own_patch_against(&jj, path, &head(path), &main(path)).unwrap();
     edit(path, "line 20\n", "line twenty\n");
     git(path, &["commit", "-q", "-am", "more"]);
@@ -830,6 +917,9 @@ fn own_patch_survives_a_clean_replay_and_moves_with_the_change() {
     assert_ne!(committed.patch, settled.patch);
 }
 
+/// `parse_ls_tree` extracts `(path, blob)` from `-z` records, ignores
+/// mode/type, tolerates a trailing NUL, and sorts by path. Pure — no jj
+/// binary needed.
 #[test]
 fn parse_ls_tree_extracts_sorted_path_blob_pairs() {
     let out = "100644 blob aaa\tsrc/b.rs\x00100644 blob bbb\tsrc/a.rs\x00";
@@ -842,6 +932,9 @@ fn parse_ls_tree_extracts_sorted_path_blob_pairs() {
     );
 }
 
+/// `parse_grep_z` strips the `<commit>:` prefix git grep puts on every path when
+/// searching a tree, keeps the matched text verbatim even when it holds colons,
+/// and drops the empty record after the final newline. Pure.
 #[test]
 fn parse_grep_z_reads_path_line_and_text() {
     let out = "abc:src/a.rs\x0012\x00assert_eq!(v, \"0256\"); // a: b\nabc:scripts/b.ts\x003\x00x('0256')\n";
@@ -862,6 +955,12 @@ fn parse_grep_z_reads_path_line_and_text() {
     );
 }
 
+/// `parse_cat_file_batch` reads the length-delimited `--batch` wire format:
+/// content is taken by the declared byte count (never scanned for line
+/// structure, so a manifest containing a blank line or a `\n<sha> blob` lookalike
+/// cannot desynchronize the scan), non-blob and `missing` records carry no body,
+/// and a truncated stream ends the scan instead of yielding garbage. Pure — no
+/// git binary needed.
 #[test]
 fn parse_cat_file_batch_reads_length_delimited_records() {
     let body = "[package]\n\nname = \"x\"\n";
@@ -880,6 +979,7 @@ fn parse_cat_file_batch_reads_length_delimited_records() {
     assert_eq!(blobs["aaa"], body.as_bytes());
     assert_eq!(blobs["bbb"], b"hi");
 
+    // A stream cut mid-body yields the records that completed, not a partial one.
     let truncated = &out[..out.len() - 2];
     let blobs = super::parse_cat_file_batch(truncated);
     assert!(blobs.contains_key("aaa"));
@@ -888,6 +988,8 @@ fn parse_cat_file_batch_reads_length_delimited_records() {
     assert!(super::parse_cat_file_batch(b"").is_empty());
 }
 
+/// `read_blobs` resolves real object ids through the store's git backend, so
+/// check-input derivation reads a sealed tree's manifests with no checkout.
 #[test]
 #[serial_test::serial(jj)]
 fn read_blobs_returns_sealed_tree_content_without_a_checkout() {
@@ -932,6 +1034,14 @@ fn read_blobs_returns_sealed_tree_content_without_a_checkout() {
     );
 }
 
+/// The regression fence for the defect the three-way merge primitive exists to
+/// close, over a real store rather than in the abstract.
+///
+/// The in-process side reader answers exactly as the jj reader does for every
+/// kind of value a path can hold — text, absence, a directory named as a path,
+/// binary content, edge whitespace, and a recorded conflict — and reads every
+/// plain file without starting jj, which is what lets an assessment over
+/// hundreds of conflicting paths finish inside its budget.
 #[test]
 #[serial_test::serial(jj)]
 fn merge_sides_read_in_process_match_the_jj_reader() {
@@ -986,6 +1096,7 @@ fn merge_sides_read_in_process_match_the_jj_reader() {
         &[&base],
         &[("shared.txt", Some(b"theirs\ntwo\n")), ("blob.bin", None)],
     );
+    // Merging the two edits of `shared.txt` records a conflict there.
     let conflicted = commit(&[&ours, &theirs], &[]);
     let paths: Vec<String> = ["shared.txt", "added.txt", "blob.bin", "dir", "missing.txt"]
         .map(String::from)
@@ -1017,6 +1128,19 @@ fn merge_sides_read_in_process_match_the_jj_reader() {
     );
 }
 
+/// The shape is the one that produced it: a small conflict at the top of a file,
+/// and a block of incoming work further down that the branch never touched. A
+/// top-only resolution looks complete to the agent who wrote it, and
+/// `take-committed-tip` then restores the file WHOLE and the block simply
+/// vanishes — surfacing much later as a compile error about something nobody
+/// edited.
+///
+/// The arc asserted here is the whole remedy: the invariant sees the loss, the
+/// completion candidate carries both sides, committing it satisfies the
+/// invariant, and the replay then lands a file containing both. The branch has
+/// clean commits below the conflict and an unrelated one above it, so the replay
+/// also heals in place: the resolution moves into the commit where the conflict
+/// arose and the emptied resolution commit is dropped and named.
 #[test]
 #[serial_test::serial(jj)]
 fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable() {
@@ -1026,6 +1150,9 @@ fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable
         );
         return;
     };
+    // The branch changes only the header. Main changes the header too (so the
+    // rebase genuinely conflicts) AND appends an unrelated block far away from
+    // it, which merges cleanly and is therefore invisible in the conflict.
     const BASE: &str = "header\nbody-1\nbody-2\nbody-3\n";
     const OURS: &str = "header-from-branch\nbody-1\nbody-2\nbody-3\n";
     const THEIRS: &str =
@@ -1080,6 +1207,9 @@ fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable
         diagnostic.theirs.clone().unwrap(),
     );
 
+    // The branch's own tip, unchanged by the rolled-back rebase. Restoring
+    // `shared.rs` whole from it would keep the header resolution and throw the
+    // appended config away.
     let unresolved_tip = bookmark_commit(&jj, &store, branch).unwrap();
     let assessed = assess_paths(&jj, &store, &base, &unresolved_tip, &theirs, &paths);
     let RestoreVerdict::Lossy(dropped) = &assessed[0].verdict else {
@@ -1100,6 +1230,7 @@ fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable
         "the candidate keeps the branch's header and carries main's appended config"
     );
 
+    // The documented remedy: commit the candidate the resource hands over.
     update_stale(&jj, &ws).unwrap();
     std::fs::write(ws.join("shared.rs"), &dropped.candidate).unwrap();
     seal(
@@ -1117,6 +1248,7 @@ fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable
         "once the tip carries both sides the whole-file restore is exactly right"
     );
 
+    // And the replay that restore drives lands a file containing both sides.
     let snapshot = capture_branch_advance(&store, branch, "main").unwrap();
     let candidate = compute_branch_advance(
         &jj,
@@ -1144,6 +1276,9 @@ fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable
         "the tip holds the committed candidate"
     );
 
+    // The replay healed in place: four authored commits keep their places and
+    // messages, the resolution lives in the commit where the conflict arose,
+    // and nothing it publishes is conflict-flagged.
     let dest = bookmark_commit(&jj, &store, "main").unwrap();
     let range = format!("{dest}..bookmarks(exact:{branch:?})");
     let replayed = commits_oldest_first(&jj, &store, &range);
@@ -1175,6 +1310,7 @@ fn a_whole_file_restore_that_would_drop_incoming_work_is_detected_and_remediable
     assert_eq!(commit_summary(&jj, &store, &replayed[3].0), "A four.rs");
 }
 
+/// The current operation id over the store.
 fn current_op_id(jj: &JjEnv, store: &Path) -> String {
     jj.run(
         store,
@@ -1189,6 +1325,9 @@ fn current_op_id(jj: &JjEnv, store: &Path) -> String {
 const DIV_INT: &str = "agent/CAIRN-2100-coordinator-0";
 const DIV_SIBLING: &str = "agent/CAIRN-1-builder-0";
 
+/// A project store with an integration bookmark and one `agent/...` sibling
+/// branched from it, the sibling sealed editing `shared.rs`. The TempDirs are
+/// kept alive by the returned struct.
 struct DivergenceFixture {
     _home: TempDir,
     _proj: TempDir,
@@ -1226,6 +1365,8 @@ fn setup_divergence_fixture(bin: &str) -> DivergenceFixture {
     }
 }
 
+/// Advance the integration tip with a `shared.rs` edit that conflicts with the
+/// sibling's edit; returns the new tip commit id (a conflicting rebase dest).
 fn advance_int_conflicting(jj: &JjEnv, store: &Path, content: &str) -> String {
     jj.run(store, &["new", DIV_INT], "new on int").unwrap();
     std::fs::write(store.join("shared.rs"), content).unwrap();
@@ -1260,8 +1401,13 @@ fn advance_int_conflicting(jj: &JjEnv, store: &Path, content: &str) -> String {
     tip
 }
 
-// WHY: the change id is captured before the fork because the forked bookmark
-// itself goes divergent.
+/// Mint a divergent change on the sibling carrying one CONFLICTED twin (the
+/// base-advance copy rebased onto a conflicting dest) and one CLEAN twin (the
+/// original commit re-described, standing in for the agent's resolved
+/// re-seal), via two forked ops from the same base operation. Returns
+/// (shared change-id, conflicted twin id, clean twin id). The change-id is
+/// captured BEFORE the fork (a single pre-fork commit) because the forked
+/// bookmark itself goes divergent.
 fn fork_conflicted_and_clean(
     jj: &JjEnv,
     store: &Path,
@@ -1298,7 +1444,7 @@ fn fork_conflicted_and_clean(
         "fork clean twin",
     )
     .unwrap();
-    // WHY: any normal jj command merges the divergent op heads.
+    // Any normal command merges the divergent op heads.
     let _ = jj.run(
         store,
         &[
@@ -1327,6 +1473,10 @@ fn fork_conflicted_and_clean(
     (cid, conflicted, clean)
 }
 
+/// (1) Self-heal: a divergent change with one conflicted twin (the
+/// base-advance copy) and one clean twin (the agent's resolved re-seal)
+/// collapses to the clean twin — the bookmark repoints, the conflicted twin is
+/// abandoned, and the change resolves to a single visible commit.
 #[test]
 #[serial_test::serial(jj)]
 fn collapse_self_heals_one_conflicted_one_clean_twin() {
@@ -1338,6 +1488,8 @@ fn collapse_self_heals_one_conflicted_one_clean_twin() {
     let dest = advance_int_conflicting(&fx.jj, &fx.store, "int-advanced\n");
     let (cid, conflicted, clean) = fork_conflicted_and_clean(&fx.jj, &fx.store, &dest);
 
+    // Production: the agent's re-seal leaves the bookmark on the CLEAN twin
+    // while the base-advance conflicted twin orphans. Pin it there.
     fx.jj
         .run(
             &fx.store,
@@ -1353,6 +1505,7 @@ fn collapse_self_heals_one_conflicted_one_clean_twin() {
         )
         .unwrap();
 
+    // Precondition: divergent, exactly one conflicted + one clean twin.
     assert_eq!(visible_commits_for_change(&fx.jj, &fx.store, &cid), 2);
     assert!(revset_has_conflict(&fx.jj, &fx.store, &conflicted).unwrap());
     assert!(!revset_has_conflict(&fx.jj, &fx.store, &clean).unwrap());
@@ -1377,6 +1530,8 @@ fn collapse_self_heals_one_conflicted_one_clean_twin() {
     );
 }
 
+/// (4) Ambiguous — both twins clean (both carry edits): more than one clean
+/// keep means picking one would guess. Hold and surface, mutating nothing.
 #[test]
 #[serial_test::serial(jj)]
 fn collapse_holds_when_multiple_clean_twins() {
@@ -1387,6 +1542,7 @@ fn collapse_holds_when_multiple_clean_twins() {
     let fx = setup_divergence_fixture(&bin);
     let cid = change_id_of(&fx.jj, &fx.store, DIV_SIBLING);
     let base_op = current_op_id(&fx.jj, &fx.store);
+    // Two re-describes of the same change from one base op: two clean twins.
     for (msg, label) in [("twin a", "fork clean a"), ("twin b", "fork clean b")] {
         fx.jj
             .run(
@@ -1450,6 +1606,7 @@ fn collapse_holds_when_multiple_clean_twins() {
     );
 }
 
+/// (5) A healthy single-commit bookmark is NotDivergent and mutates nothing.
 #[test]
 #[serial_test::serial(jj)]
 fn collapse_noops_on_healthy_bookmark() {
@@ -1470,6 +1627,18 @@ fn collapse_noops_on_healthy_bookmark() {
     );
 }
 
+/// A wedged coordinator hub for the CAIRN-2288 merge-time repro, built the way
+/// the incident arose. The hub (`int`) seals an edit to `shared.rs`; a child
+/// (`child`) branches from it and seals a DISTINCT file; `main` then advances
+/// with a CONFLICTING edit to `shared.rs`. The hub auto-rebases onto the
+/// advanced main (baking the conflict into the shared `hub-edit` intermediate,
+/// which the child also descends from) and the coordinator resolves at its tip
+/// and re-seals; the child, dragged onto the same conflicted intermediate,
+/// resolves at ITS OWN tip and re-seals. Both branches end with a CLEAN tip
+/// over the conflicted intermediate, and — crucially, mirroring the live
+/// topology — the child carries its own resolution rather than depending on
+/// the hub's. `main_tip` is the advanced base (the flatten dest); origin holds
+/// the hub at its pre-conflict tip so a post-merge push is a real advance.
 pub(super) struct WedgedHub {
     _home: TempDir,
     _proj: TempDir,
@@ -1497,6 +1666,8 @@ pub(super) fn setup_wedged_hub(bin: &str) -> WedgedHub {
     let store = home.path().join("jj-stores").join("proj");
     ensure_project_store(&jj, &store, proj.path()).unwrap();
 
+    // Coordinator integration branch on main, published to origin, with its own
+    // edit to shared.rs.
     let int = "agent/CAIRN-2241-coordinator-0";
     let ws_coord = wts.path().join("coord");
     add_workspace(&jj, &store, &ws_coord, int, "main", None).unwrap();
@@ -1504,12 +1675,15 @@ pub(super) fn setup_wedged_hub(bin: &str) -> WedgedHub {
     std::fs::write(ws_coord.join("shared.rs"), "hub-edit\n").unwrap();
     seal(&jj, &ws_coord, "hub edits shared", None).unwrap();
 
+    // A child branches from the hub's tip and seals a DISTINCT file, so it
+    // shares the `hub-edit` commit as an ancestor.
     let child = "agent/CAIRN-2284-builder-0";
     let ws_child = wts.path().join("child");
     add_workspace(&jj, &store, &ws_child, child, int, None).unwrap();
     std::fs::write(ws_child.join("child.rs"), "child-work\n").unwrap();
     seal(&jj, &ws_child, "child work", None).unwrap();
 
+    // `main` advances out of band with a CONFLICTING edit to shared.rs.
     jj.run(&store, &["new", "main"], "new on main").unwrap();
     std::fs::write(store.join("shared.rs"), "main-advanced\n").unwrap();
     jj.run(
@@ -1541,6 +1715,10 @@ pub(super) fn setup_wedged_hub(bin: &str) -> WedgedHub {
     )
     .unwrap();
 
+    // The hub auto-rebases onto the advanced main, baking the conflict into the
+    // shared `hub-edit` commit; the child (which descends from it) is dragged
+    // onto the same conflicted commit. Resolve each branch at ITS OWN tip and
+    // re-seal, leaving both with a CLEAN tip over the conflicted INTERMEDIATE.
     rebase_recording_conflict(&jj, &store, int, "main");
     assert!(branch_has_conflict(&jj, &store, int).unwrap());
     update_stale(&jj, &ws_coord).unwrap();
@@ -1548,6 +1726,8 @@ pub(super) fn setup_wedged_hub(bin: &str) -> WedgedHub {
     seal(&jj, &ws_coord, "resolve hub conflict", None).unwrap();
     assert!(!branch_has_conflict(&jj, &store, int).unwrap());
 
+    // The child was dragged onto the rewritten conflicted `hub-edit`; resolve
+    // it independently (its own resolution commit, not the hub's).
     assert!(branch_has_conflict(&jj, &store, child).unwrap());
     update_stale(&jj, &ws_child).unwrap();
     std::fs::write(ws_child.join("shared.rs"), "hub-resolved\n").unwrap();
@@ -1572,6 +1752,7 @@ pub(super) fn setup_wedged_hub(bin: &str) -> WedgedHub {
     }
 }
 
+/// Count the commits a range revset resolves to over the store.
 fn count_commits(jj: &JjEnv, store: &Path, range: &str) -> usize {
     jj.run(
         store,
@@ -1592,6 +1773,9 @@ fn count_commits(jj: &JjEnv, store: &Path, range: &str) -> usize {
     .count()
 }
 
+/// A rollback that did not complete outranks the lock that caused it. Such an
+/// error quotes the lock, and filing it as routine contention would tell the
+/// agent and the page that nothing moved when the store may disagree with git.
 #[test]
 fn an_incomplete_rollback_outranks_a_nested_lost_lock() {
     let compound = format!(
@@ -1630,6 +1814,12 @@ fn lost_packed_refs_locks_classify_as_infrastructure_never_permanent() {
     }
 }
 
+/// Advance the shared store's `main` bookmark by one commit WITHOUT touching the
+/// project checkout's git ref, mirroring a fetch/import that lands in the store
+/// before the checkout pulls. Returns the new store `main` tip. The advance is an
+/// empty commit: its commit-id differs from the pre-advance tip (so a re-attach's
+/// fast-forward is observable) while its tree is unchanged (so a `reset --hard`
+/// never needs real content in the store working copy).
 #[cfg(test)]
 fn advance_store_main(jj: &JjEnv, store: &Path) -> String {
     jj.run(
@@ -1654,6 +1844,9 @@ fn advance_store_main(jj: &JjEnv, store: &Path) -> String {
     bookmark_commit(jj, store, "main").unwrap()
 }
 
+/// The core repair: an export that moves the checkout's attached branch (`main`)
+/// detaches HEAD, and the wrapper must re-attach it and fast-forward the clean
+/// tree to the exported tip.
 #[test]
 #[serial_test::serial(jj)]
 fn export_reattaches_detached_main_checkout() {
@@ -1667,6 +1860,7 @@ fn export_reattaches_detached_main_checkout() {
     let store = home.path().join("jj-stores").join("proj");
     provisioned_project(&bin, proj.path(), &store, &[]);
 
+    // Precondition: the checkout is attached to main.
     assert_eq!(
         git_stdout(proj.path(), &["symbolic-ref", "HEAD"]),
         "refs/heads/main"
@@ -1679,6 +1873,8 @@ fn export_reattaches_detached_main_checkout() {
         "the store's main must have advanced"
     );
 
+    // The export moves refs/heads/main and would leave HEAD detached; the wrapper
+    // must repair it synchronously.
     export_git_preserving_checkout(&jj, &store, true, "test export").unwrap();
 
     assert_eq!(
@@ -1693,6 +1889,9 @@ fn export_reattaches_detached_main_checkout() {
     );
 }
 
+/// An export that moves a branch OTHER than the one HEAD is attached to must
+/// leave the checkout untouched — jj only detaches HEAD when it moves the branch
+/// HEAD is a symref to.
 #[test]
 #[serial_test::serial(jj)]
 fn export_moving_a_non_checkout_branch_leaves_head_attached() {
@@ -1708,6 +1907,7 @@ fn export_moving_a_non_checkout_branch_leaves_head_attached() {
 
     let main_before = git_stdout(proj.path(), &["rev-parse", "main"]);
 
+    // Advance an agent branch (not main) in the store, then export.
     jj.run(
         &store,
         &["new", "main", "-m", "agent work"],
@@ -1742,6 +1942,8 @@ fn export_moving_a_non_checkout_branch_leaves_head_attached() {
     );
 }
 
+/// A checkout the user deliberately detached must be left detached: the wrapper
+/// only repairs a detach the export itself caused, never a pre-existing one.
 #[test]
 #[serial_test::serial(jj)]
 fn export_leaves_preexisting_detached_head_alone() {
@@ -1755,6 +1957,7 @@ fn export_leaves_preexisting_detached_head_alone() {
     let store = home.path().join("jj-stores").join("proj");
     provisioned_project(&bin, proj.path(), &store, &[]);
 
+    // The user detaches HEAD themselves before any export.
     git(proj.path(), &["checkout", "--detach", "HEAD"]);
     assert!(
         !cairn_platform::env::git()
@@ -1780,6 +1983,9 @@ fn export_leaves_preexisting_detached_head_alone() {
     );
 }
 
+/// When the export detaches HEAD but the working tree has real uncommitted
+/// changes, the repair must NOT `reset --hard` (that would destroy the edits):
+/// HEAD is left detached and the user's work is preserved.
 #[test]
 #[serial_test::serial(jj)]
 fn export_with_dirty_tree_leaves_head_detached_and_preserves_edits() {
@@ -1795,6 +2001,7 @@ fn export_with_dirty_tree_leaves_head_detached_and_preserves_edits() {
     let store = home.path().join("jj-stores").join("proj");
     provisioned_project(&bin, proj.path(), &store, &[]);
 
+    // Uncommitted edit to a tracked file (not the regenerable-lockfile allowlist).
     std::fs::write(proj.path().join("shared.rs"), "UNCOMMITTED USER WORK\n").unwrap();
 
     advance_store_main(&jj, &store);
@@ -1816,27 +2023,42 @@ fn export_with_dirty_tree_leaves_head_detached_and_preserves_edits() {
     );
 }
 
+/// `is_stale_error` classifies the two jj refusals the commit barrier must
+/// self-heal — the `working copy is stale` message and the `seal_paths`
+/// "behind its branch tip" precheck — and nothing else.
 #[test]
 fn is_stale_error_classifies_the_stale_family() {
     assert!(is_stale_error(
         "seal refused: workspace `agent/x` is behind its branch tip — the branch advanced"
     ));
+    // The lost-seal marker is its OWN family, not folded into the stale one:
+    // the cause and remediation differ, so the predicates stay distinct.
     assert!(!is_stale_error(LOST_SEAL_MSG));
-    // WHY: the conflicted-branch refusal deliberately omits the "behind its branch
-    // tip" phrase, so it must preserve the working copy rather than be discarded as stale.
+    // The conflicted-branch refusal is ALSO its own family — it must PRESERVE
+    // the working copy, not discard it — so the stale classifier must not claim
+    // it (it deliberately omits the "behind its branch tip" phrase).
     assert!(!is_stale_error(CONFLICTED_BRANCH_SEAL_MSG));
 }
 
+/// `is_conflicted_branch_seal_error` recognizes the conflicted-branch marker
+/// and rejects every other seal-failure family, so the routing sites can give
+/// it its own non-destructive arm without stealing the stale / lost-seal
+/// cases that recover by discard / re-seal.
 #[test]
 fn is_conflicted_branch_seal_error_classifies_the_conflicted_branch_message() {
+    // Wrapped in the write-path's surrounding text it still classifies.
     assert!(is_conflicted_branch_seal_error(&format!(
         "Applied file changes but the seal was refused: {CONFLICTED_BRANCH_SEAL_MSG}. ..."
     )));
+    // Distinct from the stale and lost-seal families it is routed alongside.
     assert!(!is_conflicted_branch_seal_error(
         "seal refused: workspace `agent/x` is behind its branch tip"
     ));
 }
 
+/// `is_lost_seal_error` recognizes the lost-seal marker (even wrapped in the
+/// write-path's surrounding text) and rejects unrelated jj errors, including
+/// the stale family it is OR'd with at the routing sites.
 #[test]
 fn is_lost_seal_error_classifies_the_lost_seal_marker() {
     assert!(is_lost_seal_error(&format!(
@@ -1847,6 +2069,10 @@ fn is_lost_seal_error_classifies_the_lost_seal_marker() {
     ));
 }
 
+/// `scoped_dirty` measures the WHOLE working copy for an empty path slice and
+/// only the named filesets when scoped. The scoped case is what keeps a
+/// legitimately no-op scoped seal (whose unrelated dirt makes the whole `@`
+/// look dirty) from false-positiving as a lost seal.
 #[test]
 #[serial_test::serial(jj)]
 fn scoped_dirty_measures_whole_and_scoped_paths() {
@@ -1867,8 +2093,11 @@ fn scoped_dirty_measures_whole_and_scoped_paths() {
         &[(std::path::Path::new(&ws), "agent/cairn-1-builder-0")],
     );
 
+    // Clean working copy: nothing dirty either way.
     assert!(!scoped_dirty(&jj, &ws, &[]).unwrap());
 
+    // Dirt in a.txt: whole-`@` is dirty and a check scoped to a.txt is dirty,
+    // but a check scoped to an UNTOUCHED path is NOT — the no-op-scoped guard.
     std::fs::write(ws.join("a.txt"), "change\n").unwrap();
     assert!(scoped_dirty(&jj, &ws, &[]).unwrap());
     assert!(scoped_dirty(&jj, &ws, &["a.txt"]).unwrap());
@@ -1878,12 +2107,23 @@ fn scoped_dirty_measures_whole_and_scoped_paths() {
     );
 }
 
+/// `quote_fileset` wraps a repo-relative path as a jj string literal so paths
+/// with fileset metacharacters (a Next.js `(app)` route group) match
+/// literally instead of parsing as a fileset expression. `"` and `\` are
+/// backslash-escaped per jj's double-quoted-string rules.
 #[test]
 fn quote_fileset_wraps_and_escapes() {
+    // A literal double-quote is backslash-escaped.
     assert_eq!(quote_fileset("a\"b.tsx"), "\"a\\\"b.tsx\"");
+    // A literal backslash is doubled (and escaped before the quote escape).
     assert_eq!(quote_fileset("a\\b.tsx"), "\"a\\\\b.tsx\"");
 }
 
+/// REGRESSION (the reported bug): sealing a path whose directory is a fileset
+/// metacharacter group — a Next.js `(app)` route group — must commit cleanly
+/// instead of failing with `Failed to parse fileset`. Before the
+/// `quote_fileset` fix, the bare `(app)` positional arg parsed as a grouping
+/// operator and the whole batch was restored to HEAD, losing the edit.
 #[test]
 #[serial_test::serial(jj)]
 fn seal_paths_commits_path_with_fileset_metacharacters() {
@@ -1903,6 +2143,7 @@ fn seal_paths_commits_path_with_fileset_metacharacters() {
     let ws = wts.path().join("job");
     add_workspace(&jj, &store, &ws, "agent/cairn-2019-builder-0", "main", None).unwrap();
 
+    // Edit a file under a parens route-group directory, then path-scope seal it.
     let rel = "apps/quarry/src/app/(app)/drawings/page.tsx";
     let abs = ws.join(rel);
     std::fs::create_dir_all(abs.parent().unwrap()).unwrap();
@@ -1922,6 +2163,7 @@ fn seal_paths_commits_path_with_fileset_metacharacters() {
         "path-scoped seal of a parens path returns a commit id"
     );
 
+    // The file landed in @- (the sealed commit), not left dangling in @.
     let listed = jj
         .run(&ws, &["file", "list", "-r", "@-"], "file list @-")
         .unwrap();
@@ -1934,6 +2176,9 @@ fn seal_paths_commits_path_with_fileset_metacharacters() {
         "@ is clean after the path-scoped seal"
     );
 }
+/// A `git rev-parse` test closure over `repo` mirroring the production
+/// `GitService::rev_parse` contract: `Some(trimmed_sha)` for a ref git
+/// resolves, `None` otherwise (non-zero exit — unborn or unmatched ref).
 fn rev_parse_closure(repo: &Path) -> impl Fn(&str) -> Option<String> + '_ {
     move |r: &str| {
         let out = cairn_platform::env::git()
@@ -1948,6 +2193,8 @@ fn rev_parse_closure(repo: &Path) -> impl Fn(&str) -> Option<String> + '_ {
     }
 }
 
+/// Ladder step 1: a base ref the project git resolves yields its commit SHA,
+/// equal to `git rev-parse <ref>`.
 #[test]
 #[serial_test::serial(jj)]
 fn resolve_base_rev_prefers_project_git_sha() {
@@ -1966,6 +2213,9 @@ fn resolve_base_rev_prefers_project_git_sha() {
     assert_eq!(got, expected, "a project git ref resolves to its SHA");
 }
 
+/// Ladder step 2: a base ref that is NOT a project git ref but IS a store
+/// bookmark (the unsealed-coordinator case) is kept literal, and
+/// `add_workspace` provisions off it. Guards the coordinator path.
 #[test]
 #[serial_test::serial(jj)]
 fn resolve_base_rev_keeps_store_only_bookmark() {
@@ -1980,6 +2230,8 @@ fn resolve_base_rev_keeps_store_only_bookmark() {
     let store = home.path().join("jj-stores").join("proj");
     provisioned_project(&bin, proj.path(), &store, &[]);
 
+    // A bookmark that lives only in the shared store, never as a git ref in
+    // the project repo — the shape of an unsealed coordinator branch.
     let bookmark = "agent/coord-0";
     jj.run(
         &store,
@@ -1996,6 +2248,7 @@ fn resolve_base_rev_keeps_store_only_bookmark() {
     let got = resolve_base_rev(&jj, &store, bookmark, &rev_parse);
     assert_eq!(got, bookmark, "a store-only bookmark is kept literal");
 
+    // And it provisions, the way a child workspace bases off the coordinator.
     let ws = wts.path().join("child");
     add_workspace(&jj, &store, &ws, "agent/cairn-9-builder-0", &got, None).unwrap();
     assert!(
@@ -2004,6 +2257,9 @@ fn resolve_base_rev_keeps_store_only_bookmark() {
     );
 }
 
+/// Ladder step 3: a base ref matching neither a project git ref nor a store
+/// bookmark, in a repo that HAS commits, falls back to the repo's HEAD tip
+/// (git parity for a local-only repo with a mismatched default branch name).
 #[test]
 #[serial_test::serial(jj)]
 fn resolve_base_rev_falls_back_to_repo_head() {
@@ -2030,6 +2286,11 @@ fn resolve_base_rev_falls_back_to_repo_head() {
     );
 }
 
+/// Ladder step 4 — the direct regression test for this bug: an unborn repo
+/// (`git init -b main`, no commit) whose default branch resolves nowhere
+/// yields `root()`, and `add_workspace(.., "main", "root()", ..)` provisions a
+/// workspace and creates the `main` bookmark at root. Before the fix this
+/// path produced `Revision "main" doesn't exist`.
 #[test]
 #[serial_test::serial(jj)]
 fn resolve_base_rev_uses_root_for_unborn_repo() {
@@ -2040,6 +2301,7 @@ fn resolve_base_rev_uses_root_for_unborn_repo() {
     let home = TempDir::new().unwrap();
     let proj = TempDir::new().unwrap();
     let wts = TempDir::new().unwrap();
+    // Unborn repo: an initialized repo with the branch set but no commit.
     git(proj.path(), &["init", "-q", "-b", "main"]);
     git(proj.path(), &["config", "user.email", "p@e.com"]);
     git(proj.path(), &["config", "user.name", "p"]);
@@ -2062,6 +2324,13 @@ fn resolve_base_rev_uses_root_for_unborn_repo() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// CAIRN-2422: pre-flight staleness reconcile, amend-conversion, the jj shim,
+// and the create-pr empty-delta discriminator.
+// ---------------------------------------------------------------------------
+
+/// An unmanaged, unbookmarked checkout can still rewrite in place, and reports
+/// the exact commit it rewrote.
 #[test]
 #[serial_test::serial(jj)]
 fn seal_amend_squashes_in_unmanaged_unbookmarked_checkout() {
@@ -2124,13 +2393,18 @@ fn seal_amend_squashes_in_unmanaged_unbookmarked_checkout() {
     );
 }
 
+/// WS2: the generated jj shim intercepts `jj workspace update-stale` (exit 0 +
+/// explanation, real jj never invoked) and execs the real binary for every
+/// other command (`--version` output matches the real jj byte-for-byte).
 #[cfg(unix)]
 #[test]
 #[serial_test::serial(jj)]
 fn jj_shim_intercepts_update_stale_and_passes_through() {
     let Some(bin) = jj_bin() else { return };
-    // WHY: the shim forwards to an absolute path because a bare `jj` would re-exec
-    // through the on-PATH shim forever.
+    // The universal jj shim forwards to an ABSOLUTE bundled path (never a bare
+    // `jj`, which would infinitely re-exec through the on-PATH shim), so resolve
+    // an absolute jj to bake in. A bare `jj` resolved, so PATH holds one: a
+    // lookup that disagrees is a defect, never a skip.
     let abs_jj = if std::path::Path::new(&bin).is_absolute() {
         bin.clone()
     } else {
@@ -2144,6 +2418,8 @@ fn jj_shim_intercepts_update_stale_and_passes_through() {
     let shim = bin_dir.join("jj");
     assert!(shim.exists(), "the shim script is generated");
 
+    // `workspace update-stale` is intercepted: exit 0, no output at all, and the
+    // real jj (pointed at a bogus path) is NEVER invoked.
     let intercepted = std::process::Command::new(&shim)
         .args(["workspace", "update-stale"])
         .env("CAIRN_JJ_BIN", "/definitely/not/a/real/jj")
@@ -2159,6 +2435,7 @@ fn jj_shim_intercepts_update_stale_and_passes_through() {
         String::from_utf8_lossy(&intercepted.stdout)
     );
 
+    // Every other command execs the real jj: `--version` matches byte-for-byte.
     let via_shim = std::process::Command::new(&shim)
         .arg("--version")
         .env("CAIRN_JJ_BIN", &bin)
@@ -2205,10 +2482,21 @@ fn add_workspace_never_cleans_an_existing_registration_or_directory() {
     );
 }
 
-// WHY: `jj git export` reports a refused ref only on stderr while exiting 0, and
-// re-running it does not clear the refusal, so these fixtures drive real jj
-// against a real bare origin.
+// ---------------------------------------------------------------------------
+// VCS reconciliation spine: a self-healing default bookmark, and an export that
+// is proven to have reached git.
+//
+// Every fixture here drives real jj against a real bare origin, because the
+// behaviors under test are jj's own and none of them is inferable from prose:
+// that both sides moving conflicts a tracked bookmark NAME, that a conflicted
+// name resolves to several commits, that `jj git export` reports a refused ref
+// only on stderr while exiting 0, and that re-running the export does not clear
+// it.
+// ---------------------------------------------------------------------------
 
+/// A project checkout wired to a bare `origin`, with a shared store whose `main`
+/// bookmark TRACKS `main@origin`. This is the production topology for a default
+/// branch, and the only one in which the two sides can move independently.
 struct TrackedOrigin {
     _home: TempDir,
     _origin: TempDir,
@@ -2252,7 +2540,8 @@ fn setup_tracked_origin(bin: &str) -> TrackedOrigin {
     }
 }
 
-// WHY: a GitHub squash-merge mints a commit id the store has never seen.
+/// Advance `origin/main` onto a NEW commit parented on `parent` — the shape of a
+/// GitHub squash-merge, which mints a commit id the store has never seen.
 fn advance_origin_from(fx: &TrackedOrigin, parent: &str, file: &str, contents: &str) -> String {
     git(fx.proj.path(), &["checkout", "-q", "--detach", parent]);
     std::fs::write(fx.proj.path().join(file), contents).unwrap();
@@ -2264,6 +2553,8 @@ fn advance_origin_from(fx: &TrackedOrigin, parent: &str, file: &str, contents: &
     sha
 }
 
+/// Advance the store's LOCAL `main` onto a fresh commit and export it, the way a
+/// Cairn-driven fold does.
 fn fold_local_main(fx: &TrackedOrigin, message: &str) -> String {
     fx.jj
         .run(
@@ -2293,6 +2584,8 @@ fn fold_local_main(fx: &TrackedOrigin, message: &str) -> String {
     tip
 }
 
+/// A fresh commit in the store parented on `parent`, without touching any
+/// workspace. The commit id is read back from `@`, which `jj new` just moved.
 fn store_child_of(fx: &TrackedOrigin, parent: &str, message: &str) -> String {
     fx.jj
         .run(
@@ -2325,6 +2618,10 @@ fn proj_ref(fx: &TrackedOrigin, branch: &str) -> String {
     )
 }
 
+/// The plain case, and the one the old code reached least often: origin advanced,
+/// nothing else did, and NO sibling is in flight. Reconciliation is owed here
+/// regardless, because the store must be able to answer for `main` whether or
+/// not anything downstream needs rebasing.
 #[test]
 #[serial_test::serial(jj)]
 fn reconcile_converges_when_only_origin_advanced() {
@@ -2344,6 +2641,7 @@ fn reconcile_converges_when_only_origin_advanced() {
     );
     assert_eq!(proj_ref(&fx, "main"), advanced);
 
+    // Idempotent: a second pass reports no change and moves nothing.
     let again = reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
     assert_eq!(
         again,
@@ -2353,6 +2651,10 @@ fn reconcile_converges_when_only_origin_advanced() {
     );
 }
 
+/// A local bookmark that strictly DESCENDS from origin holds work origin has not
+/// seen. Reconciliation reports it and moves nothing: the backward repair is only
+/// ever correct where origin is the sole authority, and "ahead" is a signal, not
+/// a state to overwrite.
 #[test]
 #[serial_test::serial(jj)]
 fn reconcile_never_moves_a_bookmark_that_is_ahead_of_origin() {
@@ -2379,6 +2681,8 @@ fn reconcile_never_moves_a_bookmark_that_is_ahead_of_origin() {
     );
 }
 
+/// A project with no `origin` has no authority to reconcile against, so this is a
+/// clean no-op rather than an error. Local-only projects must not be made to fail.
 #[test]
 #[serial_test::serial(jj)]
 fn reconcile_is_a_clean_noop_without_a_remote() {
@@ -2398,6 +2702,19 @@ fn reconcile_is_a_clean_noop_without_a_remote() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// A stale observation of origin must never walk a store-owned branch back.
+//
+// The live specimen (cairn/5019): a whole-remote `git fetch origin` received an
+// advertisement about 80 s behind a push the store had already made, rewrote the
+// agent branch's tracking ref backwards, and the next import moved the bookmark
+// back and hid the branch's newest commit. A base-advance replay then rewrote
+// what the bookmark held, and when the next fetch brought the true tip back the
+// name was left conflicted between the rewrite and the hidden child.
+// ---------------------------------------------------------------------------
+
+/// A commit made with plain git in the project checkout, parented on `parent`.
+/// It moves no branch; the checkout is left detached on it.
 fn git_commit_on(
     fx: &TrackedOrigin,
     parent: &str,
@@ -2412,6 +2729,8 @@ fn git_commit_on(
     git_stdout(fx.proj.path(), &["rev-parse", "HEAD"])
 }
 
+/// Make git-side commits visible to the store without leaving a bookmark on
+/// them.
 fn import_commits(fx: &TrackedOrigin, commits: &[&str]) {
     for (n, commit) in commits.iter().enumerate() {
         git(
@@ -2465,7 +2784,7 @@ fn assert_origin_take_at(fx: &TrackedOrigin, tip: &str) {
 }
 
 fn observe_origin_take(fx: &TrackedOrigin, tip: &str) -> String {
-    // WHY: fetch into the bare origin rather than push from the backing checkout:
+    // Fetch into the bare origin rather than pushing from the backing checkout:
     // a push would opportunistically advance its tracking ref before the action.
     git(
         fx._origin.path(),
@@ -2580,6 +2899,8 @@ fn origin_take_restores_both_git_refs_after_an_export_failure() {
     let tip = git_commit_on(&fx, &local, "clean.txt", "clean\n", "clean origin advance");
     let observed = observe_origin_take(&fx, &tip);
     let operation = operation_id(&fx.jj, &fx.store).unwrap();
+    // This fails after importing the commit, staging the bookmark and actually
+    // exporting refs/heads, not before the transaction starts.
     crate::inject_origin_record_export_failure("injected post-export failure");
     let error = fast_forward_branch_from_origin(&fx.jj, &fx.store, ORIGIN_TAKE_BRANCH, &observed)
         .unwrap_err();
@@ -2587,6 +2908,7 @@ fn origin_take_restores_both_git_refs_after_an_export_failure() {
     assert_eq!(operation_id(&fx.jj, &fx.store).unwrap(), operation);
     assert_origin_take_at(&fx, &local);
     assert_origin_observation_removed(&fx);
+    // The restored record remains retryable.
     let observed = observe_origin_take(&fx, &tip);
     assert!(matches!(
         fast_forward_branch_from_origin(&fx.jj, &fx.store, ORIGIN_TAKE_BRANCH, &observed).unwrap(),
@@ -2595,10 +2917,20 @@ fn origin_take_restores_both_git_refs_after_an_export_failure() {
     assert_origin_take_at(&fx, &tip);
 }
 
+// ---------------------------------------------------------------------------
+// Adopting an upstream contribution's fork tip (cairn/9036). The PR's head
+// branch lives on origin under a name the store must never hold; the adopt act
+// fetches its tip into a private ref no jj import reads, and the round's own
+// agent bookmark is minted there.
+// ---------------------------------------------------------------------------
+
 const ADOPTED: &str = "agent/adopted-round";
 const FOREIGN_HEAD: &str = "perf/x";
 const CONTRIBUTION: &str = "contrib-1";
 
+/// Origin carries `perf/x` at a commit the store has never seen, the backing
+/// repository holds an operator fetch of `upstream` the store has not taken,
+/// and the adopt act's fetch has parked the tip. Answers the tip.
 fn adopt_fixture() -> (TrackedOrigin, String) {
     let fx = setup_tracked_origin(&jj_bin().expect("real jj required"));
     let tip = git_commit_on(&fx, &fx.base, "fork.txt", "fork work\n", "fork work");
@@ -2627,6 +2959,8 @@ fn adopt_fixture() -> (TrackedOrigin, String) {
     (fx, tip)
 }
 
+/// Neither the backing repository nor the store names the PR's head branch, and
+/// the operator's `upstream` refs are untouched and not in the store.
 fn assert_no_foreign_name(fx: &TrackedOrigin) {
     let refs = git_stdout(fx.proj.path(), &["for-each-ref", "--format=%(refname)"]);
     assert!(!refs.contains(FOREIGN_HEAD), "backing refs: {refs}");
@@ -2681,6 +3015,7 @@ fn an_adopted_tip_is_minted_as_the_agent_bookmark_and_nothing_else() {
 fn a_failed_adopt_import_leaves_no_agent_ref_behind() {
     let (fx, tip) = adopt_fixture();
     let operation = operation_id(&fx.jj, &fx.store).unwrap();
+    // After refs/heads/<bookmark> is written, before the import commits.
     super::leased_push::fail_next_record_transaction("injected import failure");
     let error = import_agent_ref_at(&fx.jj, &fx.store, ADOPTED, &tip, CONTRIBUTION).unwrap_err();
     assert!(error.contains("injected import failure"), "{error}");
@@ -2717,6 +3052,8 @@ fn tracking_ref(fx: &TrackedOrigin, branch: &str) -> String {
     )
 }
 
+/// Move the store's default-workspace `@` onto an empty commit off the root, so
+/// it is nobody's descendant. `store_child_of` leaves it on whatever it made.
 fn park_working_copy(fx: &TrackedOrigin) {
     fx.jj
         .run(
@@ -2855,6 +3192,8 @@ fn scoped_import_observes_detached_head_without_moving_fenced_bookmarks() {
     );
 }
 
+/// The guard has exactly one named exemption: the default branch's reconcile,
+/// where origin is the sole authority. Origin rewinding `main` still wins there.
 #[test]
 #[serial_test::serial(jj)]
 fn origin_still_rewinds_the_default_branch_through_its_reconcile() {
@@ -2870,17 +3209,23 @@ fn origin_still_rewinds_the_default_branch_through_its_reconcile() {
         Some(advanced.as_str())
     );
 
+    // Someone force-pushes main back on origin, and Cairn fetches it.
     git(
         fx.proj.path(),
         &["push", "-q", "-f", "origin", &format!("{}:main", fx.base)],
     );
     git(fx.proj.path(), &["fetch", "-q", "origin", "main"]);
     assert_eq!(tracking_ref(&fx, "main"), fx.base);
+    // An unrelated ordinary import (job provisioning, say) gets there first.
+    // The authority the reconcile declared outlives that reconcile, so this
+    // import observes the rewind instead of holding it off.
     import_git(&fx.jj, &fx.store).unwrap();
     assert_eq!(tracking_ref(&fx, "main"), fx.base);
 
     let outcome = reconcile_tracked_bookmark(&fx.jj, &fx.store, "main").unwrap();
 
+    // The authority import itself carries the rewind onto the tracked bookmark,
+    // so the reconcile may find nothing left to repair. Either way origin won.
     assert!(
         matches!(
             &outcome,
@@ -2897,6 +3242,9 @@ fn origin_still_rewinds_the_default_branch_through_its_reconcile() {
     assert_eq!(tracking_ref(&fx, "main"), fx.base);
 }
 
+/// Leave `branch` conflicted in the rewritten-base shape without origin: `r` is
+/// rewritten onto `onto` while `c`, built on `r` and hidden for the rewrite,
+/// comes back through the branch's git ref. Returns the rewrite.
 fn conflict_rewritten_base(
     fx: &TrackedOrigin,
     branch: &str,
@@ -2944,6 +3292,8 @@ fn assert_refused_without_writing(fx: &TrackedOrigin, branch: &str, reason: &str
     assert!(bookmark_name_is_conflicted(&fx.jj, &fx.store, branch).unwrap());
 }
 
+/// Something else built on the child would be re-parented by the replay, so
+/// the shape is refused rather than moving work this branch does not own.
 #[test]
 #[serial_test::serial(jj)]
 fn a_rewritten_base_whose_child_has_other_work_on_it_is_refused() {
@@ -2963,6 +3313,7 @@ fn a_rewritten_base_whose_child_has_other_work_on_it_is_refused() {
     assert_refused_without_writing(&fx, branch, "other work is built on");
 }
 
+/// Nothing to repair is not an error, and it costs no store write.
 #[test]
 #[serial_test::serial(jj)]
 fn repairing_an_unconflicted_branch_is_a_clean_noop() {
@@ -2981,6 +3332,8 @@ fn repairing_an_unconflicted_branch_is_a_clean_noop() {
     );
 }
 
+/// The default branch takes the origin-authoritative route through the same
+/// entry point, so one call site serves both kinds of branch.
 #[test]
 #[serial_test::serial(jj)]
 fn the_default_branch_repairs_against_origin_through_the_shared_entry_point() {
@@ -3001,6 +3354,8 @@ fn the_default_branch_repairs_against_origin_through_the_shared_entry_point() {
     assert!(!bookmark_name_is_conflicted(&fx.jj, &fx.store, "main").unwrap());
 }
 
+/// A conflicted bookmark is a reconciliation TODO, not a terminal state. Recording
+/// it as permanent meant it was never retried and never repaired.
 #[test]
 fn a_conflicted_bookmark_is_a_retryable_reconcile_failure() {
     assert_eq!(
@@ -3011,11 +3366,15 @@ fn a_conflicted_bookmark_is_a_retryable_reconcile_failure() {
         !reconcile_failure_is_permanent("conflicted_bookmark"),
         "a conflicted bookmark must be retried so the next reconcile can repair it"
     );
+    // The genuinely unrepairable families are unchanged.
     assert!(reconcile_failure_is_permanent("immutable_commit"));
     assert!(reconcile_failure_is_permanent("ambiguous_divergence"));
     assert!(reconcile_failure_is_permanent("missing_bookmark"));
 }
 
+/// The resolver keeps its three answers apart, which is what lets a caller that
+/// just moved a bookmark tell "there is nothing to publish" from "I cannot tell
+/// what to publish".
 #[test]
 #[serial_test::serial(jj)]
 fn the_checked_resolver_separates_absent_from_unresolvable() {
@@ -3027,16 +3386,22 @@ fn the_checked_resolver_separates_absent_from_unresolvable() {
     };
     let fx = setup_tracked_origin(&bin);
 
+    // Present: exactly one commit.
     assert_eq!(
         bookmark_commit_checked(&fx.jj, &fx.store, "main").unwrap(),
         Some(fx.base.clone())
     );
+    // Absent: jj exits 0 with empty output, so this is a real answer, not a failure.
     assert_eq!(
         bookmark_commit_checked(&fx.jj, &fx.store, "agent/never-existed").unwrap(),
         None
     );
+    // Unresolvable: a nonexistent remote-tracking name is a jj ERROR, and must not
+    // be laundered into "absent".
     assert!(revset_commit_checked(&fx.jj, &fx.store, "nope@origin").is_err());
 
+    // Conflicted: several targets for one name is an error, never a commit id and
+    // never a concatenation of them.
     fold_local_main(&fx, "cairn fold: land child");
     advance_origin_from(&fx, &fx.base, "gh.txt", "squash\n");
     import_git(&fx.jj, &fx.store).unwrap();
@@ -3044,6 +3409,11 @@ fn the_checked_resolver_separates_absent_from_unresolvable() {
         .expect_err("a conflicted name does not resolve to a single commit");
 }
 
+/// An export that cannot prove what it advanced must FAIL, not fall back to an
+/// unverified export. Every caller of this helper reaches it having just moved
+/// that bookmark, so "it does not resolve" means the operation's own
+/// postcondition is unprovable — and a load-bearing fold reporting success there
+/// is the same fail-open the verifier exists to close.
 #[test]
 #[serial_test::serial(jj)]
 fn a_bookmark_advance_export_fails_when_the_bookmark_does_not_resolve() {
@@ -3053,6 +3423,7 @@ fn a_bookmark_advance_export_fails_when_the_bookmark_does_not_resolve() {
     };
     let fx = setup_tracked_origin(&bin);
 
+    // Absent bookmark: nothing was advanced, so nothing can be proven.
     let error = export_bookmark_advance(
         &fx.jj,
         &fx.store,
@@ -3063,6 +3434,7 @@ fn a_bookmark_advance_export_fails_when_the_bookmark_does_not_resolve() {
     .expect_err("an absent bookmark cannot be verified, so the export must not report success");
     assert!(is_export_freeze_error(&error), "{error}");
 
+    // Conflicted name: the commit to publish is ambiguous.
     fold_local_main(&fx, "cairn fold: land child");
     advance_origin_from(&fx, &fx.base, "gh.txt", "squash\n");
     import_git(&fx.jj, &fx.store).unwrap();
@@ -3071,6 +3443,18 @@ fn a_bookmark_advance_export_fails_when_the_bookmark_does_not_resolve() {
     assert!(is_export_freeze_error(&error), "{error}");
 }
 
+// ── Conflict scaffolding never reaches trees or history (CAIRN-3197) ─────────
+
+/// A base-advance replay is judged by the TREE it would publish, not only by
+/// jj's conflict flag.
+///
+/// The incident shape: jj reports the rebased tip as conflict-free, yet the
+/// commit's tree root carries `JJ-CONFLICT-README` and `.jjconflict-*`
+/// sidecars. Exported, that ref can never be materialized on any machine, and
+/// the branch was being reported as cleanly rebased. Here the advanced base
+/// carries the scaffolding as ordinary files, which gives exactly that pair of
+/// facts — a commit jj calls clean whose root listing is scaffolding — without
+/// depending on whatever jj state produces it in the wild.
 #[test]
 #[serial_test::serial(jj)]
 fn a_replay_whose_rebased_tree_carries_conflict_scaffolding_is_rolled_back_as_a_conflict() {
@@ -3111,6 +3495,8 @@ fn a_replay_whose_rebased_tree_carries_conflict_scaffolding_is_rolled_back_as_a_
         pre_tip
     );
 
+    // The base advances in the store only: one edit at the far end of the file
+    // the branch also touched, and the scaffolding at the tree root.
     jj.run(
         &store,
         &["new", "main", "-m", "base advance"],
@@ -3179,6 +3565,11 @@ fn a_replay_whose_rebased_tree_carries_conflict_scaffolding_is_rolled_back_as_a_
     assert_ne!(scaffolding.commit, pre_tip);
 }
 
+/// The verified export is a tree-level postcondition: it refuses to move a ref
+/// onto a commit whose tree root carries jj conflict scaffolding, before `jj git
+/// export` runs, and names the commit and the entries. A clean commit still
+/// exports, and a ref already sitting on its commit is not re-judged (a rollback
+/// onto a published tip must stay restorable).
 #[test]
 #[serial_test::serial(jj)]
 fn the_verified_export_refuses_a_bookmark_on_a_tree_carrying_conflict_scaffolding() {
@@ -3194,6 +3585,7 @@ fn the_verified_export_refuses_a_bookmark_on_a_tree_carrying_conflict_scaffoldin
     let branch_ref = format!("refs/heads/{branch}");
     provisioned_project(&bin, proj.path(), &store, &[]);
 
+    // A clean commit exports, so the guard is not refusing everything.
     jj.run(&store, &["new", "main", "-m", "clean"], "new clean")
         .unwrap();
     std::fs::write(store.join("clean.rs"), "clean\n").unwrap();
@@ -3208,6 +3600,7 @@ fn the_verified_export_refuses_a_bookmark_on_a_tree_carrying_conflict_scaffoldin
         .expect("a clean tree exports");
     assert_eq!(git_stdout(proj.path(), &["rev-parse", &branch_ref]), clean);
 
+    // The bookmark advances onto a commit whose root carries scaffolding.
     jj.run(&store, &["new", "-m", "poisoned"], "new poisoned")
         .unwrap();
     std::fs::write(store.join("JJ-CONFLICT-README"), "conflict\n").unwrap();
@@ -3241,6 +3634,8 @@ fn the_verified_export_refuses_a_bookmark_on_a_tree_carrying_conflict_scaffoldin
         "the git ref did not move"
     );
 
+    // The String form every other caller sees names the commit and the entries
+    // and is recognizable as the tree finding it is.
     let error = export_git_verified(
         &jj,
         &store,
@@ -3255,6 +3650,7 @@ fn the_verified_export_refuses_a_bookmark_on_a_tree_carrying_conflict_scaffoldin
     );
     assert_eq!(git_stdout(proj.path(), &["rev-parse", &branch_ref]), clean);
 
+    // Putting the bookmark back proves the store and git agree again.
     jj.run(
         &store,
         &[
@@ -3274,6 +3670,9 @@ fn the_verified_export_refuses_a_bookmark_on_a_tree_carrying_conflict_scaffoldin
     assert_eq!(git_stdout(proj.path(), &["rev-parse", &branch_ref]), clean);
 }
 
+/// The publish boundary refuses a delta whose tree root carries jj conflict
+/// scaffolding, so a poisoned tree that somehow got materialized can never be
+/// folded into history. Plain git — no jj needed to build the shape.
 #[test]
 fn pin_validated_delta_refuses_a_tree_carrying_conflict_scaffolding() {
     let repo = TempDir::new().unwrap();
@@ -3285,7 +3684,7 @@ fn pin_validated_delta_refuses_a_tree_carrying_conflict_scaffolding() {
     git(repo.path(), &["commit", "-q", "-m", "base"]);
     let base = git_stdout(repo.path(), &["rev-parse", "HEAD"]);
 
-    // WHY: exactly what `jj git export` writes for a conflict-flagged commit.
+    // Exactly what `jj git export` writes for a conflict-flagged commit.
     for sidecar in [
         ".jjconflict-base-0",
         ".jjconflict-side-0",
@@ -3302,6 +3701,7 @@ fn pin_validated_delta_refuses_a_tree_carrying_conflict_scaffolding() {
     pin_validated_delta(repo.path(), &base, &poisoned, None)
         .expect_err("a delta carrying conflict scaffolding must never be pinned");
 
+    // A clean delta still pins, so the guard is not simply refusing everything.
     std::fs::remove_file(repo.path().join("JJ-CONFLICT-README")).unwrap();
     for sidecar in [
         ".jjconflict-base-0",
@@ -3317,6 +3717,10 @@ fn pin_validated_delta_refuses_a_tree_carrying_conflict_scaffolding() {
     pin_validated_delta(repo.path(), &base, &clean, None).expect("a clean delta pins");
 }
 
+/// The straddle's shape in plain git: a base commit, an advance on top of it,
+/// and a delta parented at the base with the checkout detached there. That is
+/// exactly what the runner holds at publication time when the bookmark moved
+/// while a batch was running.
 fn straddle_fixture(
     repo: &Path,
     base_files: &[(&str, &str)],
@@ -3349,6 +3753,8 @@ fn straddle_fixture(
     (base, head, delta)
 }
 
+/// Every object in the repository, reachable or not — the only count that can
+/// see a commit written without a ref.
 fn object_count(repo: &Path) -> usize {
     git_stdout(
         repo,
@@ -3380,6 +3786,10 @@ fn blob_at(repo: &Path, commit: &str, path: &str) -> String {
     git_stdout(repo, &["show", &format!("{commit}:{path}")])
 }
 
+/// The ordinary straddle: the advance and the batch touched different files.
+/// Integration parents the batch's work at the head the branch actually holds
+/// and keeps both sides, which is what makes the publication that follows land
+/// the advance AND the batch rather than choosing between them.
 #[test]
 fn an_integrated_delta_carries_both_the_advance_and_the_batch() {
     let repo = TempDir::new().unwrap();
@@ -3412,6 +3822,9 @@ fn an_integrated_delta_carries_both_the_advance_and_the_batch() {
         "the batch's work"
     );
 
+    // The patch the runner reports is taken against the head published onto.
+    // Against the routed base it would attribute the advance's line to the
+    // batch, which is the counter this correction exists to keep honest.
     let against_head = git_stdout(repo.path(), &["diff", "--no-ext-diff", &head, &integrated]);
     let against_base = git_stdout(repo.path(), &["diff", "--no-ext-diff", &base, &integrated]);
     let counted = |patch: &str| {
@@ -3429,6 +3842,12 @@ fn an_integrated_delta_carries_both_the_advance_and_the_batch() {
     );
 }
 
+/// The case CAIRN-3214 pins from the seal side, seen from the publication side.
+/// A mid-batch refresh moved the checkout onto the advance, the batch then
+/// edited a file the advance had just rewritten, and the delta's content is the
+/// advance plus the batch's addition. Both sides agree on the advance's hunk, so
+/// the merge is clean and the batch's extra content survives — a false conflict
+/// here would strand exactly the work 3214 went to the trouble of preserving.
 #[test]
 fn an_edit_made_after_the_advance_integrates_without_a_false_conflict() {
     let repo = TempDir::new().unwrap();
@@ -3450,6 +3869,10 @@ fn an_edit_made_after_the_advance_integrates_without_a_false_conflict() {
     );
 }
 
+/// Genuinely divergent edits to one region are the one case that must not be
+/// resolved silently. Taking either side would be a lost update, so integration
+/// names the paths and writes no commit — leaving the batch's work where the
+/// agent can still act on it.
 #[test]
 fn divergent_edits_to_one_region_conflict_and_write_no_commit() {
     let repo = TempDir::new().unwrap();
@@ -3475,6 +3898,9 @@ fn divergent_edits_to_one_region_conflict_and_write_no_commit() {
     assert_eq!(commit_count(repo.path()), commits_before);
 }
 
+/// The ordinary path costs nothing. When the bookmark still holds the commit the
+/// batch was routed against there is no merge to perform and no commit to
+/// construct, and the sealed delta publishes byte-for-byte as it was.
 #[test]
 fn an_unmoved_head_constructs_nothing() {
     let repo = TempDir::new().unwrap();
@@ -3493,6 +3919,8 @@ fn an_unmoved_head_constructs_nothing() {
     assert_eq!(object_count(repo.path()), objects_before);
 }
 
+/// A delta whose content the advance already delivered would publish as an empty
+/// commit. Saying so is better than putting one on the branch.
 #[test]
 fn a_delta_the_advance_already_delivered_is_already_landed() {
     let repo = TempDir::new().unwrap();
@@ -3509,6 +3937,11 @@ fn a_delta_the_advance_already_delivered_is_already_landed() {
     );
 }
 
+/// The whole sequence, against real jj: a batch is routed at the bookmark's
+/// tip, a sibling lands while it runs, and the batch's sealed delta now declares
+/// a parent the bookmark no longer holds. The publication is refused, as it must
+/// be — and integration turns that refusal into a landing, with the branch
+/// carrying both the sibling's commit and the batch's work.
 #[test]
 #[serial_test::serial(jj)]
 fn a_straddled_delta_integrates_onto_the_moved_bookmark_and_lands() {
@@ -3532,6 +3965,9 @@ fn a_straddled_delta_integrates_onto_the_moved_bookmark_and_lands() {
     git(path, &["commit", "-q", "-m", "base"]);
     let base = git_stdout(path, &["rev-parse", "HEAD"]);
 
+    // Both the sibling's commit and the batch's delta are built off to the side,
+    // parented at the base and referenced by nothing — which is exactly the
+    // shape a sealed delta arrives in.
     let side_commit = |files: &[(&str, &str)], message: &str| {
         git(path, &["checkout", "-q", "--detach", &base]);
         for (name, content) in files {
@@ -3558,6 +3994,7 @@ fn a_straddled_delta_integrates_onto_the_moved_bookmark_and_lands() {
     )
     .unwrap();
 
+    // The sibling lands while the batch is still running.
     let advanced = crate::publish_logical_head(
         path,
         "feature",
@@ -3571,6 +4008,8 @@ fn a_straddled_delta_integrates_onto_the_moved_bookmark_and_lands() {
     .unwrap();
     assert_ne!(advanced.head, base);
 
+    // The batch's own delta cannot publish: it declares a parent the bookmark
+    // has moved past. This is the failure the whole issue is about.
     crate::publish_logical_head(
         path,
         "feature",
@@ -3583,6 +4022,8 @@ fn a_straddled_delta_integrates_onto_the_moved_bookmark_and_lands() {
     )
     .unwrap_err();
 
+    // The runner's answer: merge the batch's changes onto the head the bookmark
+    // actually holds, then publish onto that head.
     let Integration::Commit(integrated) =
         integrate_delta_onto_head(path, &base, &delta, &advanced.head).unwrap()
     else {
@@ -3635,6 +4076,13 @@ fn a_straddled_delta_integrates_onto_the_moved_bookmark_and_lands() {
     );
 }
 
+// ---------------------------------------------------------------------------
+// The store's default workspace: staleness there must reach nothing (CAIRN-3223)
+// ---------------------------------------------------------------------------
+
+/// Whether a flagless read of the store is refused for staleness — the ground
+/// truth these tests assert preconditions against, deliberately NOT routed
+/// through any Cairn helper, since the helpers are the thing under test.
 fn store_default_workspace_is_stale(jj: &JjEnv, store: &Path) -> bool {
     jj.run(
         store,
@@ -3645,10 +4093,16 @@ fn store_default_workspace_is_stale(jj: &JjEnv, store: &Path) -> bool {
     .is_some_and(|error| is_stale_error(&error))
 }
 
+/// Drive the store's DEFAULT workspace into jj's stale state exactly the way
+/// Cairn's own traffic does: every store write passes `--ignore-working-copy`,
+/// so one that rewrites the default `@` advances the repo view and leaves the
+/// disk behind. Returns the advanced `main` commit.
 fn make_store_default_workspace_stale(jj: &JjEnv, store: &Path, project: &Path) -> String {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    // WHY: each call moves the backing git by a distinct commit: git refuses a
-    // repeated empty commit, and jj detects staleness by comparing trees.
+    // Each call must move the backing git by a DISTINCT commit: a repeat of the
+    // same content is an empty commit git refuses, and jj detects staleness by
+    // comparing trees, so an advance that does not change main's tree would not
+    // make the rebased `@` stale either.
     static ADVANCE: AtomicUsize = AtomicUsize::new(0);
     let n = ADVANCE.fetch_add(1, Ordering::Relaxed);
     std::fs::write(
@@ -3673,6 +4127,17 @@ fn make_store_default_workspace_stale(jj: &JjEnv, store: &Path, project: &Path) 
     bookmark_commit(jj, store, "main").unwrap()
 }
 
+/// `jj workspace update-stale` reconciles every staleness state the store can
+/// reach, and says so plainly when there is nothing to reconcile.
+///
+/// This encodes the empirical finding CAIRN-3223 was opened to settle. An
+/// incident had recorded `update-stale` as "exits 0, changes nothing" in the
+/// very state its own error message prescribes it for, which would have meant
+/// the repair had to run the other way (`jj edit` back to the commit the disk
+/// remembers). It does not: the no-op was Cairn's own `jj` shim intercepting the
+/// command before it reached jj. Real jj repairs all three states below. If a
+/// future jj regresses any of them, this fails rather than the runner quietly
+/// stranding a spawn.
 #[test]
 #[serial_test::serial(jj)]
 fn update_stale_reconciles_every_staleness_state_the_store_can_reach() {
@@ -3686,6 +4151,8 @@ fn update_stale_reconciles_every_staleness_state_the_store_can_reach() {
     let store = home.path().join("jj-stores").join("project");
     provisioned_project(&bin, project.path(), &store, &[]);
 
+    // State 1: `@` rewritten out from under the disk by an `--ignore-working-copy`
+    // rebase. This is the shape Cairn's own store traffic produces.
     make_store_default_workspace_stale(&jj, &store, project.path());
     update_stale(&jj, &store).unwrap();
     assert!(
@@ -3693,8 +4160,12 @@ fn update_stale_reconciles_every_staleness_state_the_store_can_reach() {
         "a rebased-out `@` is reconciled"
     );
 
-    // WHY: the scratch file makes the abandoned commit's tree differ from its
-    // replacement's; an empty `@` replaced by an empty `@` is not stale.
+    // State 2: `@` ABANDONED, the view minting a replacement — the "disk
+    // remembers a commit the repo view abandoned" state, the one the plan
+    // suspected `update-stale` could not handle. Snapshotting a scratch file
+    // first is what makes the abandoned commit's tree differ from its
+    // replacement's; jj detects staleness by tree, so an empty `@` abandoned and
+    // replaced by an empty `@` is not stale at all.
     std::fs::write(store.join("scratch.txt"), "scratch\n").unwrap();
     let abandoned = jj
         .run(
@@ -3723,6 +4194,9 @@ fn update_stale_reconciles_every_staleness_state_the_store_can_reach() {
         "the reconcile moved the disk to the view, discarding what only the disk held"
     );
 
+    // State 3: the view rewound BELOW the disk by `jj op restore` — reachable
+    // from the store, which restores operations to roll back a conflicting
+    // rebase.
     let op_before = jj
         .run(
             &store,
@@ -3762,13 +4236,24 @@ fn update_stale_reconciles_every_staleness_state_the_store_can_reach() {
         "a rewound view is reconciled"
     );
 
+    // State 4: nothing to do. `update-stale` is a no-op here, and that is the
+    // ONLY no-op it has — it reports it rather than exiting silently.
     update_stale(&jj, &store).unwrap();
     assert!(!store_default_workspace_is_stale(&jj, &store));
 }
 
-// WHY: three successive publications, because any unrelated jj CLI operation
-// between them exports every bookmark as a side effect and would mask a lost
-// export in a single round.
+/// **The regression test for CAIRN-3270.** A publication that moves the jj
+/// bookmark and stops there looks entirely successful — it reports a real
+/// commit on a real branch — while `refs/heads/<branch>` in the backing
+/// checkout stays frozen at whatever it last held. That is how a coordinator
+/// made two integration commits, saw `✓ Committed` for both, and left its
+/// branch ref pinned at a tip containing neither.
+///
+/// Asserted across THREE successive publications on purpose: the single-
+/// publication case can pass by accident, because any unrelated jj CLI
+/// operation running against the store in between exports every bookmark as a
+/// side effect. Only a run where each publication carries its own export can
+/// keep the ref level with the bookmark every time.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn three_successive_publications_each_reach_the_backing_branch_ref() {
@@ -3823,6 +4308,7 @@ async fn three_successive_publications_each_reach_the_backing_branch_ref() {
         expected = published.landed.head;
     }
 
+    // Every round's content is present at the ref, so no publication was lost.
     let tree = git_stdout(
         proj.path(),
         &["ls-tree", "--name-only", &format!("refs/heads/{branch}")],
@@ -3835,6 +4321,7 @@ async fn three_successive_publications_each_reach_the_backing_branch_ref() {
     }
 }
 
+/// A store with one agent branch bookmarked at `main`, ready to publish onto.
 fn publication_fixture(branch: &str) -> Option<(TempDir, TempDir, JjEnv, PathBuf, String)> {
     let bin = jj_bin()?;
     let home = TempDir::new().unwrap();
@@ -3873,6 +4360,10 @@ async fn publish_round(
     .unwrap_or_else(|error| panic!("round {round} publication: {error}"))
 }
 
+/// A publication runs both legs in process: no `jj log` re-read of the bookmark
+/// it just wrote, no `git ls-tree` for the scaffolding check, and no `git
+/// rev-parse` to verify the ref, whether the checkout keeps its refs loose or
+/// packed. Each of those is a subprocess spawned under the store lock.
 async fn publications_spawn_nothing(pack_refs: bool) {
     let branch = "agent/no-spawn";
     let Some((_home, proj, jj, store, base)) = publication_fixture(branch) else {
@@ -3915,6 +4406,10 @@ async fn a_publication_spawns_no_subprocess_on_packed_refs() {
     publications_spawn_nothing(true).await;
 }
 
+/// The export leg reuses the landing's repository only while the landing is the
+/// store's only operation head. A writer that commits an operation between the
+/// legs (one outside the store lock, like a verification export) sends the
+/// export through a fresh read of the store, which still lands the ref.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(jj)]
 async fn a_writer_between_the_legs_takes_the_full_export_path() {
@@ -3932,8 +4427,8 @@ async fn a_writer_between_the_legs_takes_the_full_export_path() {
         in_place_blocking(|| pause.wait_until_paused(std::time::Duration::from_secs(30))),
         "the publication reached the pause between its legs"
     );
-    // WHY: a separate environment keeps the writer's spawns off the publication's
-    // ledger.
+    // A separate environment, so the writer's own spawns stay off the
+    // publication's ledger.
     let writer = JjEnv::resolve(&jj_bin().unwrap(), home.path());
     create_bookmark_at(&writer, &store, "side", &base).unwrap();
     let before = jj.ledger().spawns;
@@ -3965,6 +4460,8 @@ async fn a_writer_between_the_legs_takes_the_full_export_path() {
     );
 }
 
+/// The in-process scaffolding check lists exactly what `git ls-tree` lists, and
+/// an unknown commit is an error rather than a clean tree.
 #[test]
 fn the_in_process_scaffolding_check_matches_git_ls_tree() {
     let repo = TempDir::new().unwrap();
@@ -3999,6 +4496,9 @@ fn the_in_process_scaffolding_check_matches_git_ls_tree() {
     );
 }
 
+/// The lock-held span of a publication (land + export) and the subprocesses it
+/// spawns, over 20 publications. Not a pass/fail test: run it with
+/// `--ignored publication_hold_profile --nocapture` to compare hold times.
 #[tokio::test]
 #[serial_test::serial(jj)]
 #[ignore = "profile; run explicitly with --ignored --nocapture"]
@@ -4037,6 +4537,10 @@ async fn publication_hold_profile() {
     );
 }
 
+/// Aborting a publication's caller between the two legs stops neither: the
+/// abort cannot take effect inside the poll that runs them, so the caller is
+/// still running, and the export still lands, after the abort. The store ends
+/// on one operation head.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial_test::serial(jj)]
 async fn an_aborted_caller_cannot_stop_a_publication_between_its_legs() {
@@ -4143,6 +4647,7 @@ fn stale_publication_fixture() -> Option<StalePublicationFixture> {
     ))
 }
 
+/// Whether `branch@origin` exists, and if so whether this store tracks it.
 fn origin_tracking(jj: &JjEnv, store: &Path, branch: &str) -> Option<bool> {
     let any = revset_commit(
         jj,
@@ -4157,6 +4662,8 @@ fn origin_tracking(jj: &JjEnv, store: &Path, branch: &str) -> Option<bool> {
     any.map(|_| untracked.is_none())
 }
 
+/// Mint a fresh managed branch off `main` with one sealed, exported commit that
+/// has never been pushed — the shape a create-pr push publishes for the first time.
 fn mint_unpublished_branch(jj: &JjEnv, store: &Path, workspaces: &Path, branch: &str) -> PathBuf {
     let workspace = workspaces.join(branch.replace('/', "-"));
     add_workspace(jj, store, &workspace, branch, "main", None).unwrap();
@@ -4166,6 +4673,10 @@ fn mint_unpublished_branch(jj: &JjEnv, store: &Path, workspaces: &Path, branch: 
     workspace
 }
 
+/// Fetch origin's `branch` straight into `refs/remotes/origin/<branch>`, where
+/// imports read it. Production never does this for a store-owned branch (see
+/// `fetch_origin_observation`); these tests model the residue of the code that
+/// once did.
 fn fetch_origin_into_tracking_ref(store: &Path, branch: &str) {
     let checkout = super::export::resolve_backing_checkout(store).unwrap();
     git(
@@ -4179,6 +4690,11 @@ fn fetch_origin_into_tracking_ref(store: &Path, branch: &str) {
     );
 }
 
+/// A fork's upstream enters the store as an untracked `main@upstream` and never
+/// moves the store's own `main`, even when repository config asks jj to
+/// auto-track upstream's bookmarks and a general import runs afterwards.
+/// Origin's tracking refs are untouched, agent work stays mutable, and a branch
+/// upstream deletes is forgotten.
 #[test]
 #[serial_test::serial(jj)]
 fn a_forks_upstream_is_imported_untracked_and_never_moves_the_forks_main() {
@@ -4204,6 +4720,7 @@ fn a_forks_upstream_is_imported_untracked_and_never_moves_the_forks_main() {
         &["remote", "add", "upstream", &upstream.to_string_lossy()],
     );
     let upstream_tip = advance_origin_outside(&upstream, "main", "upstream.rs");
+    // The managed config is a layer below every command's own `--config`.
     let config = jj
         .shell_env()
         .into_iter()
@@ -4219,8 +4736,8 @@ fn a_forks_upstream_is_imported_untracked_and_never_moves_the_forks_main() {
     assert!(refused.unwrap_err().contains("fetch_origin_observation"));
     let fetched = fetch_remote_branch(&store, "upstream", "main", Duration::from_secs(60)).unwrap();
     assert_eq!(fetched.as_deref(), Some(upstream_tip.as_str()));
-    // WHY: jj applies auto-tracking only when a remote bookmark first appears, so
-    // the general import must be the first to see the ref.
+    // jj applies auto-tracking only when a remote bookmark first appears, so
+    // the general import must be the first to see the ref for this to bite.
     import_git(&jj, &store).unwrap();
     let imported = import_remote_bookmark(&jj, &store, "upstream", "main").unwrap();
     assert_eq!(imported.as_deref(), Some(upstream_tip.as_str()));
@@ -4254,6 +4771,8 @@ fn a_forks_upstream_is_imported_untracked_and_never_moves_the_forks_main() {
     )
     .unwrap();
 
+    // Publishing the fork's named `main` sends the fork's commit and nothing
+    // of upstream's.
     let origin_before = git_stdout(origin.path(), &["for-each-ref", "--format=%(refname)"]);
     track_bookmark(&jj, &store, "main").unwrap();
     push_bookmark_to_origin(&jj, &store, "main");
@@ -4266,6 +4785,9 @@ fn a_forks_upstream_is_imported_untracked_and_never_moves_the_forks_main() {
         main_before
     );
 
+    // Upstream deletes the branch: the fetch says so and leaves the
+    // checkout's ref, which is the operator's, and the store forgets its own
+    // bookmark; no general import brings it back.
     git(&upstream, &["update-ref", "-d", "refs/heads/main"]);
     assert_eq!(
         fetch_remote_branch(&store, "upstream", "main", Duration::from_secs(60)).unwrap(),
@@ -4287,6 +4809,10 @@ fn a_forks_upstream_is_imported_untracked_and_never_moves_the_forks_main() {
     );
 }
 
+/// A general import whose restore fails after `jj git import` was published
+/// leaves the stray upstream bookmark only until the next general import,
+/// which restores against the set recorded before the failed one, not against
+/// a snapshot already holding the stray.
 #[test]
 #[serial_test::serial(jj)]
 fn a_failed_restore_is_completed_by_the_next_general_import() {
@@ -4330,6 +4856,8 @@ fn a_failed_restore_is_completed_by_the_next_general_import() {
         .unwrap()
     };
 
+    // The operator fetches a branch Cairn does not follow; the import that
+    // sees it fails right after publishing.
     let clone = upstream_root.path().join("c");
     git(
         upstream_root.path(),
@@ -4357,6 +4885,7 @@ fn a_failed_restore_is_completed_by_the_next_general_import() {
     assert_eq!(upstream_bookmarks(&jj), after, "and it stays settled");
 }
 
+/// A remote that never answers is killed at the fetch's deadline.
 #[test]
 #[serial_test::serial(jj)]
 fn a_hung_upstream_fetch_ends_at_its_deadline() {
@@ -4380,6 +4909,10 @@ fn a_hung_upstream_fetch_ends_at_its_deadline() {
     );
 }
 
+/// Reproduce the residue of cairn/4810: a lock-holding caller snapshots the op
+/// log, a first push of `branch` lands unlocked, the caller rolls back with the
+/// old WHOLE-STORE `jj op restore` (forgetting the push), and a later recovery
+/// fetches and imports origin's copy — which jj records UNTRACKED.
 fn push_then_forget_then_reimport(jj: &JjEnv, store: &Path, branch: &str) {
     let snapshot = operation_id(jj, store).unwrap();
     push_bookmark_to_origin(jj, store, branch);
@@ -4399,6 +4932,8 @@ fn push_then_forget_then_reimport(jj: &JjEnv, store: &Path, branch: &str) {
     import_git(jj, store).unwrap();
 }
 
+/// An untracked origin copy with history foreign to the branch is refused by
+/// converge and left exactly as it was: untracked, and unchanged on origin.
 #[test]
 #[serial_test::serial(jj)]
 fn an_untracked_remote_with_foreign_history_is_refused_and_left_untracked() {
@@ -4458,7 +4993,10 @@ fn an_untracked_remote_with_foreign_history_is_refused_and_left_untracked() {
     );
 }
 
-// WHY: jj's default `immutable_heads()` includes untracked remote bookmarks.
+/// jj's default `immutable_heads()` includes untracked remote bookmarks, so an
+/// untracked origin copy of the branch's own history froze its pushed commits and
+/// the base-advance rebase was refused as rewriting immutable commits. The rebase
+/// heals the copy first, then rebases, and the rewritten branch still publishes.
 #[test]
 #[serial_test::serial(jj)]
 fn a_base_advance_rebases_a_branch_whose_origin_copy_was_untracked() {
@@ -4488,6 +5026,9 @@ fn a_base_advance_rebases_a_branch_whose_origin_copy_was_untracked() {
     );
 }
 
+/// A branch one commit ahead of a `main` that has since advanced, with
+/// `packed-refs` present so gix consults (and locks) it on every ref write.
+/// The store replay's lock tests share it.
 struct ReplayLockFixture {
     _home: TempDir,
     _proj: TempDir,
@@ -4529,9 +5070,13 @@ fn replay_lock_fixture(bin: &str) -> ReplayLockFixture {
     }
 }
 
-// WHY: jj-lib writes `refs/jj/keep/<id>` before `Transaction::commit`, so a
-// rewrite that loses `packed-refs.lock` is safe to repeat; a jj upgrade that
-// moves that write would make the repeat double-apply.
+/// The premise every patient store rewrite rests on, pinned against the
+/// bundled jj: a rewrite that loses `packed-refs.lock` fails BEFORE its
+/// transaction commits. jj-lib writes `refs/jj/keep/<id>` inside the commit
+/// write, ahead of `Transaction::commit`, so the operation head and every
+/// bookmark stay put and repeating the identical command is safe. A jj upgrade
+/// that moved the keep-ref write after the commit would make the repeat
+/// double-apply, and this is where that would show.
 #[test]
 #[serial_test::serial(jj)]
 fn a_rewrite_that_loses_the_packed_refs_lock_commits_no_operation() {
@@ -4577,6 +5122,9 @@ fn a_rewrite_that_loses_the_packed_refs_lock_commits_no_operation() {
     );
 }
 
+/// Put an empty commit described `message` on top of `bookmark`, from the store
+/// side, and move the bookmark onto it: the shape a write-check fix or a
+/// structural merge leaves once the base carries the same change.
 fn store_empty_commit_on(jj: &JjEnv, store: &Path, bookmark: &str, message: &str) -> String {
     let on = format!("bookmarks(exact:{bookmark:?})");
     jj.run(
@@ -4614,6 +5162,8 @@ fn store_empty_commit_on(jj: &JjEnv, store: &Path, bookmark: &str, message: &str
     commit
 }
 
+/// A branch on which every commit is empty has nothing to land. It is refused
+/// as such, and left where it was rather than moved onto its base.
 #[test]
 #[serial_test::serial(jj)]
 fn publication_refuses_a_branch_that_is_only_empty_commits() {
@@ -4644,6 +5194,9 @@ fn publication_refuses_a_branch_that_is_only_empty_commits() {
     assert_eq!(bookmark_commit(&jj, &store, branch), Some(only));
 }
 
+/// A store and project for the stale-expectation tests: the project checkout
+/// detached so the export's HEAD repair stays out of the picture, and `branch`
+/// created at `main`.
 fn stale_expectation_fixture(
     bin: &str,
     branch: &str,
@@ -4686,6 +5239,13 @@ async fn publish_file(
     Ok(published.landed.head)
 }
 
+/// cairn/5757. A push runs after its publication, outside the store lock, and
+/// verifies the export against the bookmark as it read it. A second publication
+/// built on the first landed and exported between that read and the
+/// verification, so the git ref held the newer commit. The verifier called that a
+/// freeze and "repaired" it with `jj bookmark set --allow-backwards` to the stale
+/// read, orphaning the second publication after its write had reported it
+/// committed.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_stale_export_expectation_never_rewinds_a_later_publication() {
@@ -4699,8 +5259,10 @@ async fn a_stale_export_expectation_never_rewinds_a_later_publication() {
     let first = publish_file(&jj, &store, branch, &base, "first.rs")
         .await
         .unwrap();
+    // The first publication's push reads the bookmark here...
     let push_read = bookmark_commit(&jj, &store, branch).unwrap();
     assert_eq!(push_read, first);
+    // ...and the second lands on top of it before that push verifies.
     let second = publish_file(&jj, &store, branch, &first, "second.rs")
         .await
         .unwrap();
@@ -4725,6 +5287,10 @@ async fn a_stale_export_expectation_never_rewinds_a_later_publication() {
     );
 }
 
+/// The other side of the same judgment: a bookmark moved somewhere that does not
+/// carry the expected commit is not a freeze either, and not this caller's to
+/// fix. The verification fails loudly and leaves the bookmark where it is,
+/// because the expected commit is genuinely not on the branch.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_bookmark_moved_off_the_expected_commit_is_an_error_and_left_alone() {
@@ -4794,6 +5360,10 @@ fn operation_budget_timeout_classification_keeps_rollback_failure_loudest() {
     }
 }
 
+/// An assessment reading pinned commits outside the store lock must not settle
+/// the store: pinned to an operation, a read leaves divergent operation heads
+/// exactly as it found them. The unpinned read beside it shows the hazard it
+/// avoids, which is jj merging the heads and writing that merge as an operation.
 #[test]
 #[serial_test::serial(jj)]
 fn a_read_pinned_to_an_operation_never_settles_divergent_heads() {
@@ -4859,8 +5429,8 @@ fn a_read_pinned_to_an_operation_never_settles_divergent_heads() {
 #[cfg(unix)]
 fn admission_marker_env(home: &Path) -> (JjEnv, PathBuf) {
     use std::os::unix::fs::PermissionsExt;
-    // WHY: a fresh test process can spend three seconds probing its login-shell
-    // PATH; resolve it before budgets meant to measure the marker child start.
+    // A fresh test process can spend three seconds probing its login-shell PATH.
+    // Resolve it before callers start budgets meant to measure the marker child.
     let _ = cairn_platform::env::get_user_path();
     let script = home.join("admission-jj");
     std::fs::write(
@@ -4907,7 +5477,7 @@ fn operation_budget_cleanup_below_forward_minimum_still_attempts_spawn() {
     let home = tempfile::tempdir().unwrap();
     let forward = JjEnv::with_binary("unused", home.path()).with_operation_budget(Duration::ZERO);
     let mut cleanup = forward.cleanup_env();
-    // WHY: a missing executable gives deterministic evidence of reaching spawn even
+    // A missing executable gives deterministic evidence of reaching spawn even
     // when a loaded executor cannot schedule a marker process in this interval.
     cleanup.operation_deadline =
         Some(std::time::Instant::now() + JJ_FORWARD_SUBPROCESS_MINIMUM / 2);
@@ -5004,6 +5574,12 @@ fn operation_budget_successor_rejects_cleanup_expiry_and_insufficient_remainder(
     }
 }
 
+/// Component A, the pinned failure mode: WITHOUT the target flatten, folding a
+/// child into the conflicted hub would carry a conflicted commit into the
+/// integration branch. That fold now stops at its export — the folded commit's
+/// tree carries jj conflict scaffolding, so the integration git ref never moves
+/// onto it — well before the push that used to be the first refusal (`Won't
+/// push commit ... since it has conflicts`).
 #[test]
 #[serial_test::serial(jj)]
 fn child_merge_push_refused_without_target_flatten() {
@@ -5014,7 +5590,8 @@ fn child_merge_push_refused_without_target_flatten() {
     let hub = setup_wedged_hub(&bin);
     let child = hub.child;
 
-    // WHY: unguarded on purpose: this is the pre-flatten wedge that
+    // Skip the target flatten; fold the child straight into the conflicted hub.
+    // Unguarded on purpose: this is the pre-flatten wedge itself, which
     // `rebase_branch_onto` now rolls back rather than lands.
     rebase_recording_conflict(&hub.jj, &hub.store, child, hub.int);
     let checkout = resolve_backing_checkout(&hub.store).expect("backing checkout");
@@ -5031,6 +5608,9 @@ fn child_merge_push_refused_without_target_flatten() {
     );
 }
 
+/// The repair is never a guess. Where the two sides hold genuinely different
+/// histories, settling on either one silently discards the other's commits — the
+/// exact failure this whole arc exists to prevent — so it reports and refuses.
 #[test]
 #[serial_test::serial(jj)]
 fn a_genuinely_divergent_branch_is_reported_rather_than_settled() {
@@ -5046,6 +5626,7 @@ fn a_genuinely_divergent_branch_is_reported_rather_than_settled() {
     export_git_preserving_checkout(&fx.jj, &fx.store, true, "test agent branch export").unwrap();
     let store_side = store_child_of(&fx, &exported, "store-only work");
     set_bookmark_at(&fx.jj, &fx.store, branch, &store_side).unwrap();
+    // A sibling of the store's tip rather than an ancestor or descendant of it.
     let git_side = advance_origin_from(&fx, &exported, "stranger.txt", "unrelated\n");
     git(
         fx.proj.path(),
@@ -5074,9 +5655,12 @@ fn a_genuinely_divergent_branch_is_reported_rather_than_settled() {
         "a refusal writes nothing"
     );
 
+    // The refusal carries a maintainer's way out: inspect, then for each
+    // ordering, keep one version and replay the other's own commits onto it.
     let refusal = error.refusal().expect("a refusal, not a jj failure");
     let commands = refusal.commands.join("\n");
     assert_no_rebase_touches_main(&fx, &refusal.commands);
+    // Never a command that keeps one side and drops the other.
     assert!(
         !refusal
             .commands
@@ -5085,6 +5669,7 @@ fn a_genuinely_divergent_branch_is_reported_rather_than_settled() {
         "{commands}"
     );
 
+    // The rebase page's read-only view of the same name says the same thing.
     let assessment = assess_conflicted_bookmark_name(&fx.jj, &fx.store, branch, None)
         .unwrap()
         .expect("the name is conflicted");
@@ -5095,8 +5680,9 @@ fn a_genuinely_divergent_branch_is_reported_rather_than_settled() {
     );
     assert!(assessment.bases.is_empty(), "no base branch was named");
 
-    // WHY: `git_side` is origin's `main`, which jj holds immutable, so the
-    // ordering that keeps it is the one a maintainer can run here.
+    // And the offered repair works as written. `git_side` is origin's `main`,
+    // which jj holds immutable, so the ordering that keeps it is the one a
+    // maintainer can run here.
     let keep_git_side = refusal
         .commands
         .iter()
@@ -5129,6 +5715,8 @@ fn a_foreign_commit_imported_into_the_tracking_ref_is_never_superseded() {
     };
     let rewritten = rewrite_published_branch(&jj, &store, workspaces.path(), &branch);
     let outside = advance_origin_outside(origin.path(), &branch, "outside.rs");
+    // Stale-publication recovery fetches where imports read, so the tracked
+    // `<branch>@origin` then names the outside commit itself.
     fetch_origin_into_tracking_ref(&store, &branch);
     import_git(&jj, &store).unwrap();
     assert_eq!(
@@ -5145,6 +5733,13 @@ fn a_foreign_commit_imported_into_the_tracking_ref_is_never_superseded() {
     );
 }
 
+/// The fold's own contract says its export "fails the fold rather than silently
+/// leaving a stale ref". A refused export exits 0, so before verification the
+/// fold could satisfy that contract while leaving precisely the stale ref it
+/// promises never to leave — and a later child provisioned off the integration
+/// branch resolves its base through that ref and starts from the pre-merge tip.
+///
+/// With the expectation passed, the fold repairs the frozen ref instead.
 #[test]
 #[serial_test::serial(jj)]
 fn a_fold_repairs_a_frozen_integration_ref_instead_of_reporting_success() {
@@ -5194,8 +5789,12 @@ fn a_fold_repairs_a_frozen_integration_ref_instead_of_reporting_success() {
     create_bookmark_at(&jj, &store, child, &child_tip).unwrap();
     export_git_preserving_checkout(&jj, &store, true, "seed export").unwrap();
 
-    // WHY: the outside move must differ from both what jj last exported and the
-    // commit the fold lands, or there is nothing for jj to refuse.
+    // Something outside jj moves the integration ref to a commit jj did not put
+    // there. The move must differ from BOTH what jj last exported (`base`) and the
+    // commit the fold will land (`child_tip`), or there is nothing for jj to
+    // refuse and nothing for the verifier to catch — an earlier version of this
+    // fixture moved the ref to the value it already held and passed against the
+    // unfixed code, proving nothing.
     git(proj.path(), &["checkout", "-q", "--detach", &base]);
     std::fs::write(proj.path().join("outside.rs"), "moved outside jj\n").unwrap();
     git(proj.path(), &["add", "-A"]);
@@ -5224,6 +5823,13 @@ fn a_fold_repairs_a_frozen_integration_ref_instead_of_reporting_success() {
     );
 }
 
+/// An export that cannot be repaired is reported, never swallowed. The
+/// transaction has already committed by then, so the commit is real — but a
+/// caller that reads this as success republishes nothing and tells its agent the
+/// work landed where it did not.
+///
+/// The unwritable ref is git's own directory/file rule: `refs/heads/feat` cannot
+/// exist while `refs/heads/feat/inner` does.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_publication_reports_an_unrepairable_export_instead_of_success() {
@@ -5273,6 +5879,8 @@ async fn a_publication_reports_an_unrepairable_export_instead_of_success() {
     );
 }
 
+/// Advance `main` with `shared.rs` set to `content`, through a workspace of
+/// its own, as an out-of-band merge would.
 pub(super) fn advance_main_shared(jj: &JjEnv, store: &Path, wts: &Path, content: &str) {
     let oob = "agent/cairn-9-oob-0";
     let ws = wts.join("oob");
@@ -5295,6 +5903,9 @@ pub(super) fn advance_main_shared(jj: &JjEnv, store: &Path, wts: &Path, content:
     .unwrap();
 }
 
+/// Advance origin's copy of `branch` from a clone that is not the project
+/// checkout, the way a pull request merged in GitHub's UI does: the project's
+/// own tracking refs learn nothing.
 fn advance_origin_outside(origin: &Path, branch: &str, file: &str) -> String {
     let outside = TempDir::new().unwrap();
     let clone = outside.path().join("c");
@@ -5321,6 +5932,9 @@ fn advance_origin_outside(origin: &Path, branch: &str, file: &str) -> String {
     git_stdout(&clone, &["rev-parse", "HEAD"])
 }
 
+/// Every rebase a refusal offers replays only commits `main` does not hold:
+/// evaluated against the store, each `-r` range intersected with `::main` is
+/// empty.
 fn assert_no_rebase_touches_main(fx: &TrackedOrigin, commands: &[String]) {
     for line in commands.iter().filter(|line| line.contains(" rebase -r '")) {
         let revset = line
@@ -5369,6 +5983,7 @@ fn change_of(fx: &TrackedOrigin, commit: &str) -> String {
         .unwrap()
 }
 
+/// The paths `commit` changes relative to its parent, as `jj diff --summary`.
 pub(super) fn commit_summary(jj: &JjEnv, store: &Path, commit: &str) -> String {
     jj.run(
         store,
@@ -5380,6 +5995,7 @@ pub(super) fn commit_summary(jj: &JjEnv, store: &Path, commit: &str) -> String {
     .to_string()
 }
 
+/// `(commit id, subject)` of every commit in `range`, oldest first.
 pub(super) fn commits_oldest_first(jj: &JjEnv, store: &Path, range: &str) -> Vec<(String, String)> {
     jj.run(
         store,
@@ -5402,6 +6018,7 @@ pub(super) fn commits_oldest_first(jj: &JjEnv, store: &Path, range: &str) -> Vec
     .collect()
 }
 
+/// The full description of the single commit `revset` names.
 pub(super) fn description_of(jj: &JjEnv, store: &Path, revset: &str) -> String {
     jj.run(
         store,
@@ -5419,6 +6036,8 @@ pub(super) fn description_of(jj: &JjEnv, store: &Path, revset: &str) -> String {
     .unwrap()
 }
 
+/// Replay a published branch onto an advanced `main`, the way base advance
+/// does: every commit gets a new id and origin keeps the pre-rewrite tip.
 fn rewrite_published_branch(jj: &JjEnv, store: &Path, workspaces: &Path, branch: &str) -> String {
     advance_main_to(
         jj,
@@ -5435,6 +6054,8 @@ fn rewrite_published_branch(jj: &JjEnv, store: &Path, workspaces: &Path, branch:
     bookmark_commit(jj, store, branch).unwrap()
 }
 
+/// Run one line of a refusal's commands exactly as a maintainer would, through a
+/// shell, with the store's managed jj environment and binary.
 fn run_offered_command(fx: &TrackedOrigin, line: &str) {
     let line = line
         .strip_prefix("jj ")

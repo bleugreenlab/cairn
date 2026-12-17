@@ -30,12 +30,19 @@ pub struct FinalizedStream {
     pub outbox_entries: Vec<OutboxEntry>,
 }
 
+/// A transcript event awaiting persistence.
+///
+/// Deliberately carries no `sequence`: the ordering key is allocated by
+/// [`insert_event_conn`] inside the same write transaction as the INSERT that
+/// consumes it, so no caller can hold, guess, or desynchronize one. See
+/// [`next_sequence_conn`].
 #[derive(Debug, Clone)]
 pub struct EventInsert {
     pub id: String,
     pub run_id: String,
     pub session_id: Option<String>,
     pub timestamp: i32,
+    /// The actual selected model at this report, never read back from mutable job state.
     pub selected_model: Option<String>,
     pub event_type: String,
     pub data: String,
@@ -47,6 +54,9 @@ pub struct EventInsert {
     pub output_tokens: Option<i32>,
     pub thinking_tokens: Option<i32>,
     pub turn_id: Option<String>,
+    /// Real metered dollar cost for this event, when the backend reports one
+    /// (OpenRouter). `None` for subscription backends, whose analytics cost is
+    /// price-table-derived.
     pub cost_usd: Option<f64>,
 }
 
@@ -73,6 +83,13 @@ pub fn insert_event(db: Arc<LocalDb>, event: EventInsert) -> Result<bool, String
     })
 }
 
+/// At ingest, compute and cache per-target read token counts the moment a read
+/// tool-result lands, so live transcript rows get a count without waiting for a
+/// full reload (CAIRN-1593). The result event carries only its `tool_use_id`;
+/// the originating tool name + input paths live on the assistant event recorded
+/// earlier in the same run, so we look up the most recent assistant events and
+/// match the id. Non-read results and unmatched ids are no-ops; the full-load
+/// backfill in `apply_lean_read_projection` is the correctness backstop.
 pub async fn record_read_tokens_if_applicable(
     conn: &TrackedConnection,
     event: &EventInsert,
@@ -136,18 +153,33 @@ pub async fn record_read_tokens_if_applicable(
     Ok(())
 }
 
+/// Insert a transcript event, allocating its `sequence` from the database in
+/// this same transaction.
+///
+/// This is the ONLY place a live transcript event's ordering key comes from.
+/// Allocating here — rather than from a counter a caller carries — is what makes
+/// `(run_id, sequence)` unique by construction: the read that computes the next
+/// value and the write that consumes it cannot be separated by another writer
+/// (CAIRN-3290).
 pub async fn insert_event_conn(conn: &TrackedConnection, event: &EventInsert) -> DbResult<u64> {
     let sequence = next_sequence_conn(conn, &event.run_id).await?;
     insert_event_at_conn(conn, event, sequence).await
 }
 
+/// Insert a transcript event at an already-reserved `sequence`.
+///
+/// The only legitimate reservation is a `message_streams` row: [`open_stream`]
+/// allocates the sequence when the message STARTS so the finalized event sorts
+/// where the message began rather than where it ended. [`next_sequence_conn`]
+/// counts open stream rows, so a reservation is never handed out twice.
 async fn insert_event_at_conn(
     conn: &TrackedConnection,
     event: &EventInsert,
     sequence: i32,
 ) -> DbResult<u64> {
-    // WHY: the model and account are frozen on the row so the analytics rollup can
-    // still attribute it after archival compresses the body.
+    // The model the provider reported, stored beside the token columns so the
+    // analytics rollup can still attribute the event after archival has
+    // compressed its body.
     let reported_model = if event.event_type == "system:init" && event.parent_tool_use_id.is_none()
     {
         cairn_db::storage::events::columns::reported_model(&event.data)
@@ -158,16 +190,24 @@ async fn insert_event_at_conn(
             &event.data,
         )
     };
+    // The account serving the run, frozen on the events the rollup reads; see
+    // `event_account_sql`.
     let stamps_account =
         cairn_analytics::queries::stamps_account(&event.event_type, event.cost_usd);
-    // WHY: live readers select forward deltas by `session_id`, so a row without one
-    // would appear only after a cold reload.
+    // An open chat follows its session through forward deltas selected by
+    // `session_id`, so a row stored without one is skipped by every live reader
+    // and appears only after a cold reload. Writers outside the provider stream
+    // (request cards, system notices, synthetic errors) rarely hold the session,
+    // so it comes from the run. A run that never got a session, such as a launch
+    // that failed first, has no session reader to miss the row, so its events
+    // still land, read by run.
     let session_id = match &event.session_id {
         Some(session_id) => Some(session_id.clone()),
         None => run_session_id_conn(conn, &event.run_id).await?,
     };
-    // WHY: shutdown removes the handle before its reader drains stdout; late frames
-    // belong to the run's own turn, never the job's successor.
+    // Shutdown removes the process handle before its reader necessarily drains
+    // stdout. The durable run-local turn, never the job's successor, still owns
+    // those late frames and synthetic diagnostics.
     let shutdown_turn = if event.turn_id.is_none() {
         let mut rows = conn.query(
             "SELECT t.id FROM turns t
@@ -243,8 +283,9 @@ async fn insert_event_at_conn(
             }
         }
         cairn_db::storage::skyline_watermarks::record_event_insert(conn, &event.id).await?;
-        // WHY: a write-write conflict on the read position must retry this whole
-        // transaction, so this error propagates, unlike the rollups below.
+        // A thread's unread count rides the insert: a write-write conflict on
+        // its read position retries this whole transaction, so the error
+        // propagates rather than being swallowed with the rollups below.
         if let (None, Some(session_id)) = (&event.parent_tool_use_id, &session_id) {
             let _ = cairn_db::stored_status::threads::thread_event_inserted(
                 conn,
@@ -254,8 +295,15 @@ async fn insert_event_at_conn(
             )
             .await?;
         }
-        // WHY: derived rollups and file activity are infallible so they can never
-        // roll back the event that just landed.
+        // Per-event analytics rollup maintenance (Tier A token/cost + Tier B
+        // tool invocations) rides this same insert transaction, gated on a NEW
+        // row landing so a duplicate-id re-insert never double-counts. This is
+        // the single seam every durable-event insert funnels through (live,
+        // finalize, and resume paths all call it), so the analytics page never
+        // has to fold/backfill on open. Infallible by design: a rollup hiccup is
+        // logged and swallowed so it can never roll back (lose) the event that
+        // just landed; the one-time historical backfill and the fold/backfill
+        // safety nets reconcile any miss.
         if let Err(e) = cairn_analytics::queries::maintain_rollups_on_insert(
             conn,
             &event.id,
@@ -272,6 +320,11 @@ async fn insert_event_at_conn(
                 event.id
             );
         }
+        // The per-job file-touch stream rides the same insert for the same
+        // reason, and is infallible for the same reason: a derived index must
+        // never be able to roll back the transcript event it describes. A miss
+        // reads as a quiet moment on the map rather than a wrong one, which is
+        // why this stream has no backfill.
         if event.event_type == "assistant" {
             if let Some(batch) = file_activity::batch_from_event_data(&event.data) {
                 if let Err(e) = file_activity::record_presence_conn(
@@ -321,6 +374,11 @@ fn presence_ts_ms(created_at_secs: i64) -> i64 {
     created_at_secs * 1_000
 }
 
+/// Open a streaming message row, reserving its transcript `sequence` now.
+///
+/// The reservation is allocated inside this write transaction and is visible to
+/// [`next_sequence_conn`] for as long as the row exists, so events written while
+/// the message streams sort AFTER it instead of colliding with it (CAIRN-3290).
 pub fn open_stream(
     db: Arc<LocalDb>,
     run_id: &str,
@@ -342,7 +400,7 @@ pub fn open_stream(
             Box::pin(async move {
                 let now = chrono::Utc::now().timestamp() as i32;
                 abort_active_streams_for_run_conn(conn, &run_id, now, "superseded").await?;
-                // WHY: allocate after superseding orphans so an abandoned open row
+                // Allocated AFTER superseding orphans so an abandoned open row
                 // cannot hold the run's high-water mark past its own message.
                 let sequence = next_sequence_conn(conn, &run_id).await?;
 
@@ -541,8 +599,14 @@ pub fn finalize_stream(
 ) -> Result<FinalizedStream, String> {
     let stream_id = stream_id.to_string();
     block_on_stream_db(async move {
-        // WHY: `effect_outbox` is absent from the team replica schema, so the outbox
-        // enqueue goes to the private database after the event commits on its owner.
+        // The finalized EVENT + `message_streams` UPDATE are ProjectScoped and go
+        // to the run's OWNING database (a team run's synced replica); the embed/sync
+        // `effect_outbox` enqueue is host-local and goes to the PRIVATE database.
+        // `effect_outbox` is deliberately absent from the team schema (CAIRN-2186
+        // private-only allowlist), so threading the owning handle through the whole
+        // finalize trips `no such table: effect_outbox` and aborts the transaction
+        // (CAIRN-2217). Route each write by its own scope: the event commits first,
+        // then the best-effort outbox enqueue lands on the private DB.
         let (mut finalized, pending_outbox) = db
             .write(|conn| {
                 let stream_id = stream_id.clone();
@@ -550,6 +614,8 @@ pub fn finalize_stream(
                 Box::pin(async move {
                     let mut stream = load_stream_conn(conn, &stream_id).await?;
                     if stream.status == "finalized" {
+                        // Already finalized: its outbox was enqueued on the first pass,
+                        // so a re-finalize is a pure read with no further enqueue.
                         return Ok((load_finalized_stream_conn(conn, &stream).await?, None));
                     }
                     if stream.status == "aborted" {
@@ -589,8 +655,8 @@ pub fn finalize_stream(
                     if final_event.content.is_none() && !active.content.is_empty() {
                         final_event.content = Some(active.content.clone());
                     }
-                    // WHY: `Some("")` is the private-reasoning disposition, not prose,
-                    // so treat it as absent and let the streamed prose backfill.
+                    // `Some("")` is the private-reasoning disposition, not prose:
+                    // treat it as absent so the streamed prose still backfills.
                     if final_event.thinking.as_deref().unwrap_or("").is_empty()
                         && !active.thinking.is_empty()
                     {
@@ -600,6 +666,10 @@ pub fn finalize_stream(
                         final_event.session_id = stream.session_id.clone();
                     }
 
+                    // Transcript crossing. The streamed content merged in above
+                    // came from chunks that were already scrubbed on the way in;
+                    // sanitizing again here is idempotent and covers a
+                    // caller-supplied final event that never passed a chunk.
                     let final_event = final_event.observed();
                     let data_json = final_event.to_event_json();
                     let event_id = stream
@@ -638,6 +708,10 @@ pub fn finalize_stream(
                     })
                     .map_err(|e| DbError::internal(e.to_string()))?;
 
+                    // The embed outbox entry is NOT enqueued here: it targets
+                    // the PRIVATE DB and is inserted after this owning-DB transaction
+                    // commits (see the end of `finalize_stream`).
+
                     let now = chrono::Utc::now().timestamp() as i32;
                     conn.execute(
                         "UPDATE message_streams
@@ -674,6 +748,7 @@ pub fn finalize_stream(
                         turn_id: stream.turn_id,
                         event_type: final_event.event_type.clone(),
                         data_json,
+                        // Filled below from the PRIVATE outbox enqueue; empty until then.
                         outbox_entries: Vec::new(),
                     };
                     Ok((finalized, Some(embed_payload)))
@@ -690,8 +765,15 @@ pub fn finalize_stream(
     })
 }
 
-// WHY: cross-database atomicity with the event is given up; the outbox is
-// best-effort follow-on work, so a failure is logged rather than failing finalize.
+/// Enqueue the finalized event's embed follow-on work into the PRIVATE
+/// outbox. `effect_outbox` is a host-local table that the team replica
+/// deliberately does NOT carry (CAIRN-2186 private-only allowlist), so this MUST
+/// target the private DB even when the finalized event itself was just written to
+/// a team replica (CAIRN-2217). Cross-DB atomicity with the event insert is
+/// intentionally given up: the event is already committed and the outbox is
+/// best-effort follow-on work, so an enqueue failure here is logged and
+/// degraded-recoverable (the event simply misses its embed until a future
+/// pass) rather than failing the finalize and stalling the run.
 async fn enqueue_finalize_outbox(
     private_db: &LocalDb,
     event_id: &str,
@@ -838,6 +920,9 @@ pub fn find_active_stream_for_session(
     })
 }
 
+/// The session's in-flight message, materialized from its chunks, read on the
+/// caller's runtime as one pooled read (the stream row and its chunks share a
+/// snapshot).
 pub async fn active_stream_for_session(
     db: &LocalDb,
     session_id: &str,
@@ -899,6 +984,10 @@ async fn abort_active_streams_for_run_conn(
     now: i32,
     reason: &str,
 ) -> DbResult<usize> {
+    // Backends own the message-boundary invariant: a legitimate within-turn
+    // re-open finalizes the prior stream before calling `open_stream` again.
+    // Anything still open/finalizing for this run is therefore an orphan that
+    // must not keep stealing the live placeholder id from the new stream.
     let mut rows = conn
         .query(
             "SELECT id, run_id, session_id, turn_id, backend, sequence, status,
@@ -947,8 +1036,14 @@ async fn abort_stream_conn(
     Ok(())
 }
 
-// WHY: call only inside the write transaction that consumes the result; the
-// high-water mark spans `events` and open `message_streams` reservations.
+/// The run's next free transcript `sequence`.
+///
+/// The high-water mark spans BOTH tables that hold one: persisted `events` and
+/// the `message_streams` rows that have reserved a slot but not yet finalized
+/// into an event. Reading only `events` is what let a reserved slot be handed
+/// out twice (CAIRN-3290).
+///
+/// Call this only from inside the write transaction that consumes the result.
 pub async fn next_sequence_conn(conn: &TrackedConnection, run_id: &str) -> DbResult<i32> {
     let event_max = max_sequence_conn(
         conn,
@@ -956,6 +1051,9 @@ pub async fn next_sequence_conn(conn: &TrackedConnection, run_id: &str) -> DbRes
         run_id,
     )
     .await?;
+    // Only a stream that can still become an event holds a live reservation. An
+    // aborted row never finalizes, so its slot is released rather than leaving a
+    // permanent hole; a finalized row's slot is already covered by its event.
     let stream_max = max_sequence_conn(
         conn,
         "SELECT MAX(sequence) FROM message_streams
@@ -1446,6 +1544,12 @@ mod tests {
         );
     }
 
+    /// CAIRN-3290: the slot `open_stream` reserves belongs to the message that is
+    /// still streaming. An event written while it is open must take the NEXT
+    /// slot, so the finalized message keeps the position where it began.
+    ///
+    /// This is the exact collision behind the filed corruption: the reader stored
+    /// a `tool_result` at the same number the open stream was holding.
     #[tokio::test]
     async fn an_open_stream_holds_its_reserved_slot_against_other_events() {
         let (_temp, db) = test_db().await;
@@ -1526,6 +1630,8 @@ mod tests {
         assert_eq!(body["content"], "pre-steer post-steer-canary");
     }
 
+    /// An aborted stream never becomes an event, so it must release its slot
+    /// instead of leaving the run's high-water mark permanently ahead.
     #[tokio::test]
     async fn an_aborted_stream_releases_its_reserved_slot() {
         let (_temp, db) = test_db().await;
@@ -1538,6 +1644,7 @@ mod tests {
         assert_eq!(sequences(&db, "run-1").await, vec![0]);
     }
 
+    /// The presence producer is the one seconds-to-milliseconds boundary.
     #[test]
     fn presence_projection_stamps_in_milliseconds() {
         assert_eq!(presence_ts_ms(1_760_000_000), 1_760_000_000_000);
@@ -1603,6 +1710,7 @@ mod tests {
         let (_temp, db) = test_db().await;
         insert_run(&db, "run-1").await;
         let opened = open_stream(db.clone(), "run-1", Some("session-1"), None, "claude").unwrap();
+        // A single flush carries several buffered chunks at once.
         let result = append_chunks(
             db.clone(),
             opened.stream_id(),
@@ -1715,10 +1823,12 @@ mod tests {
         assert_eq!(delta.content_len, 11);
         assert!(!acc.has_unemitted());
 
+        // A second emit with no new content yields no delta but the same length.
         let empty = acc.take_emit_delta();
         assert_eq!(empty.content_delta, None);
         assert_eq!(empty.content_len, 11);
 
+        // Further content emits only the new tail.
         acc.push_content("!");
         let tail = acc.take_emit_delta();
         assert_eq!(tail.content_delta.as_deref(), Some("!"));
@@ -1728,7 +1838,7 @@ mod tests {
     #[test]
     fn accumulator_emit_delta_is_scalar_aligned() {
         let mut acc = StreamAccumulator::new();
-        acc.push_thinking("h\u{e9}llo");
+        acc.push_thinking("h\u{e9}llo"); // é is one scalar but multiple bytes
         acc.push_content("\u{1f642}a");
         let delta = acc.take_emit_delta();
         assert_eq!(delta.thinking_delta.as_deref(), Some("h\u{e9}llo"));
@@ -1736,6 +1846,7 @@ mod tests {
         assert_eq!(delta.content_delta.as_deref(), Some("\u{1f642}a"));
         assert_eq!(delta.content_len, 2);
 
+        // The tail slice after an emoji prefix stays on a scalar boundary.
         acc.push_content("\u{1f680}");
         let tail = acc.take_emit_delta();
         assert_eq!(tail.content_delta.as_deref(), Some("\u{1f680}"));
@@ -1745,6 +1856,7 @@ mod tests {
     #[test]
     fn accumulator_take_pending_drains_and_resets_flush() {
         let mut acc = StreamAccumulator::new();
+        // No pending → never due to flush.
         assert!(!acc.should_flush(Instant::now()));
         acc.push_content("a");
         acc.push_thinking("b");
@@ -1753,6 +1865,7 @@ mod tests {
         let pending = acc.take_pending();
         assert_eq!(pending.len(), 2);
         assert!(acc.pending_is_empty());
+        // Drained → not due even though wall time has passed.
         assert!(!acc.should_flush(Instant::now()));
     }
 }

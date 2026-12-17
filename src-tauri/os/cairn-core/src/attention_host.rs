@@ -91,14 +91,13 @@ impl AttentionHost for CoreAttentionHost {
         condition: &'a WakeCondition,
     ) -> BoxFuture<'a, ConditionOutcome> {
         Box::pin(async move {
-            let db = match cairn_core_base::threads::store::open_existing(&condition.home_id).await
-            {
+            let db = match crate::threads::db_store::open_existing(&condition.home_id).await {
                 Ok(Some(db)) => db,
                 Ok(None) => return ConditionOutcome::Empty,
                 Err(error) => {
-                    return ConditionOutcome::Error(
-                        cairn_core_base::threads::store::sanitize_error(error),
-                    );
+                    return ConditionOutcome::Error(crate::threads::db_store::sanitize_error(
+                        error,
+                    ));
                 }
             };
             match self
@@ -110,7 +109,7 @@ impl AttentionHost for CoreAttentionHost {
                 Ok((_rows, 0, _)) => ConditionOutcome::Empty,
                 Ok((rows, shown, total)) => ConditionOutcome::Matched { rows, shown, total },
                 Err(error) => {
-                    ConditionOutcome::Error(cairn_core_base::threads::store::sanitize_error(error))
+                    ConditionOutcome::Error(crate::threads::db_store::sanitize_error(error))
                 }
             }
         })
@@ -121,7 +120,7 @@ impl AttentionHost for CoreAttentionHost {
         issue_id: &'a str,
     ) -> BoxFuture<'a, Result<Arc<LocalDb>, String>> {
         Box::pin(async move {
-            cairn_core_base::issues::queries::owning_db_for_issue(&self.0.db, issue_id)
+            crate::issues::crud::owning_db_for_issue(&self.0.db, issue_id)
                 .await
                 .map_err(|e| e.to_string())
         })
@@ -138,7 +137,7 @@ impl AttentionHost for CoreAttentionHost {
         message_id: &'a str,
     ) -> BoxFuture<'a, Option<crate::models::Message>> {
         Box::pin(async move {
-            cairn_core_base::messages::get_message_by_id_async(db, message_id)
+            crate::messages::db::get_message_by_id_async(db, message_id)
                 .await
                 .ok()
                 .flatten()
@@ -278,7 +277,7 @@ impl AttentionHost for CoreAttentionHost {
         job_id: &'a str,
     ) -> BoxFuture<'a, Result<Arc<LocalDb>, String>> {
         Box::pin(async move {
-            cairn_core_base::routing::owning_db_for_job(&self.0.db, job_id)
+            crate::execution::routing::owning_db_for_job(&self.0.db, job_id)
                 .await
                 .map_err(|error| error.to_string())
         })

@@ -1,3 +1,5 @@
+//! Parsing of cairn:// URIs into `CairnResource`.
+
 use super::build::{canonical_project, decode_path_segment};
 use super::types::{
     fold_task_path, is_reserved_node_segment, is_valid_write_id, AttachmentRef, AttachmentScopeRef,
@@ -13,6 +15,9 @@ fn valid_opaque_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~'))
 }
 
+/// A reporter name is one fixed, lowercase, hyphenated word chosen in code
+/// (`main-cadence`), so anything else names no reporter rather than one to
+/// normalize.
 fn valid_reporter_name(value: &str) -> bool {
     !value.is_empty()
         && !value.starts_with('-')
@@ -29,6 +34,13 @@ fn valid_content_hash(value: &str) -> bool {
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
 
+/// The `cairn://executors` family is a public user surface, not a crate name;
+/// it is intentionally outside cairn/4377's process-local rename.
+/// The public executor name a `cairn://executors/{name}` segment addresses.
+///
+/// One helper shared with placement and enrollment: a URI that normalizes
+/// differently from the selector that names the same machine would make a
+/// resource an agent can read but not target.
 fn cairn_executor_name(segment: &str) -> Option<String> {
     crate::normalize_executor_name(segment)
 }
@@ -41,6 +53,10 @@ fn parse_non_negative_i32(value: &str) -> Option<i32> {
     value.parse::<i32>().ok().filter(|value| *value >= 0)
 }
 
+/// The refusal for a `cairn://executors/<name>/<verb>` address, which is gone:
+/// desktop automation is the MCP server `cairn://mcp/axon`, and the batch's
+/// `executor` selector chooses the machine. One capability keeps one address,
+/// so the old one is refused with the new one rather than aliased to it.
 pub fn removed_executor_verb_refusal(uri: &str) -> Option<String> {
     let identity = uri.split_once('?').map_or(uri, |(identity, _)| identity);
     let rest = identity.strip_prefix("cairn://executors/")?;
@@ -57,6 +73,9 @@ pub fn removed_executor_verb_refusal(uri: &str) -> Option<String> {
     ))
 }
 
+/// The channel providers `cairn://channels/{provider}` names: the in-app
+/// channel `app` and the external transports. Any other word under
+/// `cairn://channels` is not a provider.
 pub fn is_channel_provider(segment: &str) -> bool {
     matches!(segment, "app" | "discord" | "imessage" | "telegram")
 }
@@ -73,7 +92,11 @@ pub(crate) fn parse_item_index(segment: &str) -> Option<u32> {
 pub fn parse_uri(uri: &str) -> Option<CairnResource> {
     let uri = uri.strip_prefix("cairn://")?;
 
-    // WHY: An external MCP resource URI owns its slashes and query; split the gateway first.
+    // External MCP gateway family. Handled before the '?'-split and the generic
+    // '/'-split so the external resource tail survives intact — it may contain
+    // '/', '://', AND its own '?query', none of which are Cairn-side syntax
+    // (the family advertises no read projections). A server name itself never
+    // contains '?' or '/'.
     if uri == "mcp" {
         return Some(CairnResource::Mcp {
             server: None,
@@ -101,6 +124,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
     if parts.iter().any(|part| part.is_empty()) {
         return None;
     }
+    // A task nested under a task folds its whole chain into one task path
+    // (`TASK_PATH_SEPARATOR`), so every task-level arm below reads it as it
+    // reads a direct child.
     let nested_task = match parts.as_slice() {
         [PROJECT_SCOPE, _, number, exec_seq, _, "task", _, "task", _, ..]
             if parse_positive_i32(number).is_some() && parse_positive_i32(exec_seq).is_some() =>
@@ -121,6 +147,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
 
     match parts.as_slice() {
         ["db"] => Some(CairnResource::Db),
+        // `cairn://db/schema` parses as a table named `schema` so the read can
+        // refuse it with the reserved-segment reason, rather than becoming an
+        // unknown URI.
         ["db", table] => Some(CairnResource::DbTable {
             table: decode_path_segment(table).ok()?,
         }),
@@ -233,6 +262,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         ["models", "clients", id, "messages"] => Some(CairnResource::ModelsClientMessages {
             id: (*id).to_string(),
         }),
+        // Names are normalized on the way in so the address an agent reads out
+        // of `cairn://executors` and the label an operator typed reach the same
+        // machine.
         ["executors", name] => {
             cairn_executor_name(name).map(|name| CairnResource::Executor { name })
         }
@@ -240,6 +272,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             cairn_executor_name(name).map(|name| CairnResource::ExecutorLease { name })
         }
         ["bug"] => Some(CairnResource::Bug),
+        // A journal identifier is one opaque segment, never a filesystem path.
         ["rebuilds"] => Some(CairnResource::Rebuilds),
         ["rebuilds", id] if valid_opaque_id(id) => Some(CairnResource::Rebuild {
             id: (*id).to_string(),
@@ -269,6 +302,12 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             skill_id: (*skill_id).to_string(),
             path: rest.iter().map(|segment| (*segment).to_string()).collect(),
         }),
+        // A stored image, in each of the three forms that address one. The hash
+        // arm must come first: a 64-hex string is never a valid ordinal, but
+        // testing it explicitly keeps the permalink form unambiguous.
+        // The store-served source-control family. `vcs` is a reserved project
+        // segment, so these precede the thread arms that would read it as a
+        // thread name.
         [PROJECT_SCOPE, project, "vcs", op] => {
             let project = canonical_project(project);
             match *op {
@@ -315,6 +354,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 reference: AttachmentRef::Hash((*hash).to_string()),
             })
         }
+        // The collection arms precede their member arms so a bare `images`
+        // segment is never read as an ordinal (or, at issue scope, as a node).
         [PROJECT_SCOPE, project, "images"] => Some(CairnResource::ProjectImages {
             project: canonical_project(project),
             scope: AttachmentScopeRef::Project,
@@ -386,6 +427,11 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 workflow_id: (*workflow_id).to_string(),
             })
         }
+        // `services` is a reserved project segment. These precede the thread
+        // arm and every `[p, project, <number>, ...]` arm, whose
+        // `parse_positive_i32("services")?` would abort the whole parse. The
+        // service id's own grammar is validated where services are declared,
+        // not here.
         [PROJECT_SCOPE, project, "services"] => Some(CairnResource::ProjectServices {
             project: canonical_project(project),
         }),
@@ -399,6 +445,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 service: (*service).to_string(),
             })
         }
+        // `publish` is reserved the same way; its ids, targets and legs are
+        // each one opaque segment.
         [PROJECT_SCOPE, project, "publish"] => Some(CairnResource::ProjectPublish {
             project: canonical_project(project),
         }),
@@ -425,6 +473,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 service: (*service).to_string(),
             })
         }
+        // The fact log. `events` is a reserved route id and a reserved project
+        // segment, so these precede the route and issue arms that would
+        // otherwise read it as a route name or fail it as an issue number.
         ["routes", "events"] => Some(CairnResource::WorkspaceEvents),
         ["routes", "events", id] => Some(CairnResource::WorkspaceEvent {
             id: id.parse::<i64>().ok().filter(|id| *id > 0)?,
@@ -437,6 +488,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 project: canonical_project(project),
             })
         }
+        // `endpoints` is reserved beside the numeric row ids.
         [PROJECT_SCOPE, project, "events", "endpoints"] => {
             Some(CairnResource::ProjectEventEndpoints {
                 project: canonical_project(project),
@@ -553,6 +605,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             project: canonical_project(project),
             action_id: (*action_id).to_string(),
         }),
+        // Literal `symbols` segment(s); must precede the numeric issue arm below so a
+        // project-scoped symbols URI is never misread as an issue id.
         [PROJECT_SCOPE, project, "symbols"] => Some(CairnResource::ProjectSymbols {
             project: canonical_project(project),
             symbol: None,
@@ -579,18 +633,45 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 key: (*key).to_string(),
             })
         }
-        [PROJECT_SCOPE, project, "all"] => Some(CairnResource::ProjectAll {
+        // Must precede the thread and issue arms: `camps` is a reserved
+        // segment, so these name the project's camps, never a thread.
+        [PROJECT_SCOPE, project, "camps"] => Some(CairnResource::ProjectCamps {
             project: canonical_project(project),
         }),
+        [PROJECT_SCOPE, project, "camps", slug] if is_camp_slug(slug) => {
+            Some(CairnResource::ProjectCamp {
+                project: canonical_project(project),
+                slug: (*slug).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, "camps", slug, "members"] if is_camp_slug(slug) => {
+            Some(CairnResource::ProjectCampMembers {
+                project: canonical_project(project),
+                slug: (*slug).to_string(),
+            })
+        }
+        [PROJECT_SCOPE, project, "camps", slug, "posts"] if is_camp_slug(slug) => {
+            Some(CairnResource::ProjectCampPosts {
+                project: canonical_project(project),
+                slug: (*slug).to_string(),
+            })
+        }
+        // Must precede the thread arm below: a literal `pages` segment names
+        // the project's page index, not a thread of that name.
         [PROJECT_SCOPE, project, "pages"] => Some(CairnResource::ProjectPages {
             project: canonical_project(project),
         }),
+        // Must precede the thread arm below: a literal `codemap` segment names
+        // this projection, not a thread of that name.
         [PROJECT_SCOPE, project, "codemap"] => Some(CairnResource::ProjectCodemap {
             project: canonical_project(project),
         }),
         [PROJECT_SCOPE, project, "map"] => Some(CairnResource::ProjectMap {
             project: canonical_project(project),
         }),
+        // Must precede the thread arm below: a literal `queue` segment names
+        // the fleet's queue, not a thread of that name (a thread's own queue
+        // is `{project}/{thread}/queue`).
         [PROJECT_SCOPE, project, "queue"] => Some(CairnResource::ProjectQueue {
             project: canonical_project(project),
         }),
@@ -609,9 +690,14 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
         [PROJECT_SCOPE, project, "previews"] => Some(CairnResource::ProjectPreviews {
             project: canonical_project(project),
         }),
+        // Must precede the thread arm below: a literal `pull-requests` segment
+        // names the project's pull-request listing, not a thread of that name.
         [PROJECT_SCOPE, project, "pull-requests"] => Some(CairnResource::ProjectPullRequests {
             project: canonical_project(project),
         }),
+        // Must precede the thread arm below: a literal `metrics` segment names
+        // the project's metrics collection, not a thread of that name. A
+        // metric name is one opaque segment; its dots are not path structure.
         [PROJECT_SCOPE, project, "metrics"] => Some(CairnResource::ProjectMetrics {
             project: canonical_project(project),
         }),
@@ -631,6 +717,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 id: (*id).to_string(),
             })
         }
+        // Must precede the `[PROJECT_SCOPE, project, number]` issue arm: a
+        // literal `settings` segment is not a numeric issue id.
         [PROJECT_SCOPE, project, "settings"] => Some(CairnResource::ProjectSettings {
             project: canonical_project(project),
         }),
@@ -663,6 +751,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             project: canonical_project(project),
             slug: DEFAULT_BROWSER_SLUG.to_string(),
         }),
+        // The thread's attachment arms sit beside its branch arms and
+        // discriminate the same way: a segment that validates as a thread name
+        // cannot also be an issue number, so the two scopes never collide.
         [PROJECT_SCOPE, project, name, "attachments"] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::ProjectAttachments {
                 project: canonical_project(project),
@@ -695,6 +786,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 },
             })
         }
+        // A child thread's attachment scope (tenet 1510), typed like its
+        // parent's: the child segment must validate as a child thread name, so
+        // a reserved sub-address (`task`, `db`, ...) never reads as a scope.
         [PROJECT_SCOPE, project, name, child, "attachments"]
             if ThreadHome::parse_child(name, child).is_ok() =>
         {
@@ -733,6 +827,23 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 },
             })
         }
+        // Every thread sub-path stops here, as an anonymous `Thread { path }`.
+        //
+        // This parser deliberately owns NONE of the thread sub-path vocabulary:
+        // what `db`, `services/<name>`, `pages/<name>`, `chat/turn/<n>`, or
+        // `task/<name>/...` MEAN under a thread is decided
+        // in exactly one place, `thread::delegate_thread_descendant`, which
+        // read dispatch, write dispatch, and run-target expansion all call. A
+        // second interpreter here would be free to know a different subset than
+        // that one does, and it was: the since-retired `branches` had arms here
+        // while `procedures` did not, so every stored procedure and scheduled automation invoked
+        // through a re-parse of its own canonical URI was silently dropped for
+        // fifteen days (CAIRN-4725).
+        //
+        // The obligation this arm carries is to be LOSSLESS: the segments the
+        // builder wrote arrive at the resolver untouched, which is what
+        // `round_trips_every_resource_family` pins from the build side and
+        // `thread::tests::every_resource_variant_survives_its_own_uri` closes.
         [PROJECT_SCOPE, project, name, rest @ ..] if validate_thread_name(name).is_ok() => {
             Some(CairnResource::Thread {
                 project: canonical_project(project),
@@ -764,6 +875,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
             project: canonical_project(project),
             number: parse_positive_i32(number)?,
         }),
+        // Must precede the `[PROJECT_SCOPE, project, number, exec_seq, node_id]`
+        // node arm: that arm binds `exec_seq`/`node_id` to any segments, so a
+        // literal `comments` member URI would otherwise be misread as a node.
         [PROJECT_SCOPE, project, number, "comments", comment_seq] => {
             Some(CairnResource::IssueComment {
                 project: canonical_project(project),
@@ -771,6 +885,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 comment_seq: parse_positive_i32(comment_seq)?,
             })
         }
+        // MUST precede the Node arm: both are 5-segment shapes, but a literal
+        // `images` in the 4th position names an image minted inside this issue,
+        // not a node whose exec_seq happens to parse here.
         [PROJECT_SCOPE, project, number, "images"] => Some(CairnResource::ProjectImages {
             project: canonical_project(project),
             scope: AttachmentScopeRef::Issue(parse_positive_i32(number)?),
@@ -782,6 +899,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 ordinal: parse_positive_i32(ordinal)?,
             },
         }),
+        // Same ordering obligation as the image arms above: a literal
+        // `attachments` in the 4th position names this issue's attachment
+        // collection, never a node whose exec_seq happens to parse here.
         [PROJECT_SCOPE, project, number, "attachments"] => {
             Some(CairnResource::ProjectAttachments {
                 project: canonical_project(project),
@@ -797,6 +917,9 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 },
             })
         }
+        // MUST precede the Node arm: both are 5-segment shapes, but a literal
+        // `executions` in the 4th position names a single execution snapshot,
+        // not a node whose exec_seq happens to parse here.
         [PROJECT_SCOPE, project, number, "executions", exec_seq] => {
             Some(CairnResource::IssueExecution {
                 project: canonical_project(project),
@@ -804,13 +927,16 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 exec_seq: parse_positive_i32(exec_seq)?,
             })
         }
-        // WHY: Match literal families and thread paths before node arms; numeric conversion with `?` ends parsing.
         [PROJECT_SCOPE, project, number, exec_seq, node_id] => Some(CairnResource::Node {
             project: canonical_project(project),
             number: parse_positive_i32(number)?,
             exec_seq: parse_positive_i32(exec_seq)?,
             node_id: (*node_id).to_string(),
         }),
+        // Node arms bind `number` and `exec_seq` with `?`, which refuses the
+        // WHOLE address when either is not a number, so every one of them must
+        // follow the thread arm: above it, `{thread}/task/{name}/eras` reached
+        // the `eras` arm first and was refused instead of reaching the thread.
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "eras"] => {
             Some(CairnResource::NodeEras {
                 project: canonical_project(project),
@@ -922,6 +1048,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 node_id: (*node_id).to_string(),
             })
         }
+        // An issue node owns no metrics, and neither does its task: both
+        // forms fold to the node, whose read explains where metrics live.
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "metrics"]
         | [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", _, "metrics"] => {
             Some(CairnResource::NodeMetrics {
@@ -940,6 +1068,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 symbol: None,
             })
         }
+        // A `::`/`.`-qualified symbol stays one path segment, so a
+        // container-qualified name (`Foo::bar`) passes through intact.
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "symbols", symbol] => {
             Some(CairnResource::NodeSymbols {
                 project: canonical_project(project),
@@ -1442,6 +1572,7 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 segment: (*segment).to_string(),
             })
         }
+        // Type-named artifact under a task: a trailing non-reserved segment.
         [PROJECT_SCOPE, project, number, exec_seq, node_id, "task", task_name, name]
             if !is_reserved_node_segment(name) =>
         {
@@ -1454,6 +1585,8 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
                 name: Some((*name).to_string()),
             })
         }
+        // Type-named artifact under a node: a trailing non-reserved segment
+        // (`.../{node}/plan`). Reserved keywords are handled by the arms above.
         [PROJECT_SCOPE, project, number, exec_seq, node_id, name]
             if !is_reserved_node_segment(name) =>
         {
@@ -1469,6 +1602,18 @@ pub fn parse_uri(uri: &str) -> Option<CairnResource> {
     }
 }
 
+/// Whether a segment can be a camp slug: lowercase ASCII letters, digits and
+/// hyphens. Which slugs a camp may take is the camp store's rule; the parser
+/// only refuses what can never be one.
+fn is_camp_slug(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+}
+
+/// Recognize a transcript event across node, task, and thread homes.
+/// Thread descendants use the same node-family coordinates as dispatch.
 pub fn parse_transcript_event_uri(uri: &str) -> Option<CairnResource> {
     let resource = crate::delegate_thread_descendant(parse_uri(uri)?).ok()?;
     match resource {

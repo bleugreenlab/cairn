@@ -1,3 +1,15 @@
+//! A stack sample of a Codex app-server whose request is about to time out.
+//!
+//! A request Cairn gives up on says only that it timed out, and the app-server
+//! logs nothing about where it was parked. So once a request has waited
+//! [`SAMPLE_AFTER`], its server's stacks are sampled on a thread of their own,
+//! within a limit of their own: the full report is written under the Codex
+//! home's `log` directory (where Codex keeps its own logs), and the timeout
+//! error carries an excerpt of at most [`EXCERPT_BYTES`]. Sampling never
+//! delays the timeout: a sample still running when the request gives up is
+//! reported as running, and a sampler that fails or is missing changes
+//! nothing but the note.
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
@@ -6,11 +18,17 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cairn_common::stack_sample::StackSampler;
 use crossbeam_channel::{bounded, Receiver};
 
+/// How long a request waits before its server's stacks are sampled.
 pub const SAMPLE_AFTER: Duration = Duration::from_secs(30);
+/// How many seconds of the server's stacks one sample covers.
 const SAMPLE_SECONDS: u32 = 5;
+/// What one sample may take, macOS `sample`'s five seconds of sampling and
+/// its symbolication included.
 const SAMPLE_LIMIT: Duration = Duration::from_secs(20);
+/// The most of a sample a timeout error carries.
 pub const EXCERPT_BYTES: usize = 4096;
 
+/// The sample of a request that has waited [`SAMPLE_AFTER`].
 pub(crate) struct PendingSample(Sample);
 
 enum Sample {
@@ -23,6 +41,8 @@ enum Sample {
 }
 
 impl PendingSample {
+    /// Start sampling `pid`, the server `method` is waiting on, on a thread
+    /// of its own; `log_dir` is where the full report goes.
     pub(crate) fn start(
         sampler: Arc<dyn StackSampler>,
         pid: Option<u32>,
@@ -63,6 +83,7 @@ impl PendingSample {
         }
     }
 
+    /// What the timeout error says about the sample, now, without waiting.
     pub(crate) fn report(&self) -> String {
         match &self.0 {
             Sample::Skipped(note) => note.clone(),
@@ -77,6 +98,8 @@ impl PendingSample {
     }
 }
 
+/// Take the sample, save it whole to `file`, and say what the timeout error
+/// carries of it.
 fn take(sampler: &dyn StackSampler, pid: u32, file: Option<&Path>) -> String {
     let report = match sampler.sample(pid, SAMPLE_SECONDS, SAMPLE_LIMIT) {
         Ok(report) => report,
@@ -108,6 +131,7 @@ fn save(file: &Path, report: &str) -> std::io::Result<()> {
     std::fs::write(file, report)
 }
 
+/// The head of `report`, at most [`EXCERPT_BYTES`] of it.
 fn excerpt(report: &str) -> String {
     if report.len() <= EXCERPT_BYTES {
         return report.to_string();

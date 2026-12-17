@@ -1,3 +1,9 @@
+//! Integration coverage for the worktree fence on `write cairn://mcp` at
+//! workspace scope.
+//!
+//! A workspace-scope registry write edits `~/.cairn/settings.yaml`, outside the
+//! agent's worktree.
+
 use crate::common;
 
 use std::collections::HashMap;
@@ -5,11 +11,11 @@ use std::sync::Arc;
 
 use crate::common::orchestrator;
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, LegacyOnEscape, LegacySandbox, RecipeSnapshot,
     RecipeTrigger, TriggerContext, TriggerType,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::json;
@@ -19,6 +25,8 @@ fn settings_path(temp: &TempDir) -> std::path::PathBuf {
     temp.path().join("config").join("settings.yaml")
 }
 
+/// An agent snapshot carrying only the fence-relevant policy; everything else is
+/// minimal filler.
 fn agent_snapshot(sandbox: LegacySandbox, on_escape: LegacyOnEscape) -> AgentSnapshot {
     AgentSnapshot {
         edited_keys: Default::default(),
@@ -41,6 +49,8 @@ fn agent_snapshot(sandbox: LegacySandbox, on_escape: LegacyOnEscape) -> AgentSna
     }
 }
 
+/// Seed run → job → execution so `resolve_fence_policy` resolves the given
+/// `(sandbox, on_escape)` for `run-1`. The run id is `run-1`.
 async fn seed_run(
     db: &LocalDb,
     project_id: &str,
@@ -127,6 +137,13 @@ fn create_request() -> McpCallbackRequest {
     }
 }
 
+/// Fence allow only clears the filesystem boundary. A workspace MCP registry
+/// change still crosses the authority boundary and must suspend for operator
+/// approval before touching settings.
+///
+/// The clock is paused once the fixture is seeded, so the inline permission
+/// wait's budget elapses as soon as the runtime has nothing else to do rather
+/// than after its real 45 seconds.
 #[tokio::test]
 async fn workspace_mcp_create_allowed_by_fence_still_awaits_authority() {
     let (temp, db) = common::migrated_db().await;

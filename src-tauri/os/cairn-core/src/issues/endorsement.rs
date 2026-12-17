@@ -1,13 +1,12 @@
 //! Thread budget stamps and immutable audit attribution.
 //! thread:<id> must become principal-scoped before stamps enter a shared team store.
+use crate::callback::run_context;
 use crate::error::CairnError;
 use crate::execution::placement::{demand::root_threads_conn, endorsement::shares_of};
 use crate::models::Issue;
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbError, DbResult, RowExt, TrackedConnection};
 use cairn_common::protocol::{CallbackRequest, DispatchOrigin};
-use cairn_core_base::issues::endorsement::event_conn;
-use cairn_core_base::run_context;
-use cairn_core_base::storage::{DbError, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
 
@@ -98,6 +97,91 @@ pub async fn endorsing_thread(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn event_conn(
+    conn: &TrackedConnection,
+    issue: &str,
+    principal: &str,
+    action: &str,
+    reason: &str,
+    cause: Option<&str>,
+    actor: &str,
+    appearance: Option<&str>,
+    now: i64,
+) -> DbResult<()> {
+    conn.execute("INSERT INTO issue_endorsement_events(id,issue_id,principal_key,action,reason,cause,actor_json,appearance_json,at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+        params![uuid::Uuid::new_v4().to_string(),issue,principal,action,reason,cause,actor,appearance,now]).await?;
+    Ok(())
+}
+
+pub(crate) async fn release_for_issue(
+    conn: &TrackedConnection,
+    issue: &str,
+    cause: &str,
+    now: i64,
+    device_id: &str,
+) -> DbResult<usize> {
+    release_conn(conn, issue, false, cause, now, device_id).await
+}
+pub(crate) async fn release_for_thread(
+    conn: &TrackedConnection,
+    thread: &str,
+    cause: &str,
+    now: i64,
+    device_id: &str,
+) -> DbResult<usize> {
+    release_conn(
+        conn,
+        &format!("thread:{thread}"),
+        true,
+        cause,
+        now,
+        device_id,
+    )
+    .await
+}
+async fn release_conn(
+    conn: &TrackedConnection,
+    key: &str,
+    by_thread: bool,
+    cause: &str,
+    now: i64,
+    device_id: &str,
+) -> DbResult<usize> {
+    let predicate = if by_thread {
+        "principal_key"
+    } else {
+        "issue_id"
+    };
+    let mut rows = conn.query(&format!("SELECT issue_id,principal_key,reason FROM issue_endorsements WHERE {predicate}=?1 AND ended_at IS NULL"),params![key]).await?;
+    let mut stamps = Vec::new();
+    while let Some(row) = rows.next().await? {
+        stamps.push((row.text(0)?, row.text(1)?, row.text(2)?));
+    }
+    drop(rows);
+    if stamps.is_empty() {
+        return Ok(0);
+    }
+    let authorship = super::crud::installation_machine_authorship(device_id, now)?;
+    let (actor, appearance) = super::crud::encode_issue_authorship(&authorship)?;
+    for (issue, principal, reason) in &stamps {
+        conn.execute("UPDATE issue_endorsements SET ended_at=?1,ended_by=?2 WHERE issue_id=?3 AND principal_key=?4 AND ended_at IS NULL",params![now,cause,issue.as_str(),principal.as_str()]).await?;
+        event_conn(
+            conn,
+            issue,
+            principal,
+            "release",
+            reason,
+            Some(cause),
+            &actor,
+            Some(&appearance),
+            now,
+        )
+        .await?;
+    }
+    Ok(stamps.len())
+}
+
 pub async fn set(
     orch: &Orchestrator,
     request: &CallbackRequest,
@@ -115,7 +199,7 @@ pub async fn set(
     let (actor, appearance) = agent.appearance(now).map_err(CairnError::Internal)?;
     let actor = serde_json::to_string(&actor)?;
     let appearance = serde_json::to_string(&appearance)?;
-    let db = cairn_core_base::issues::queries::owning_db_for_issue(&orch.db, &issue.id).await?;
+    let db = super::crud::owning_db_for_issue(&orch.db, &issue.id).await?;
     let id = issue.id.clone();
     let name = orch
         .db
@@ -133,7 +217,7 @@ pub async fn set(
     let action = db.write(|conn| {
         let (id,thread,principal,reason,actor,appearance,label,name) = (id.clone(),thread.clone(),principal.clone(),reason_owned.clone(),actor.clone(),appearance.clone(),label.clone(),name.clone());
         Box::pin(async move {
-            let status = cairn_core_base::storage::query_opt_text_conn(conn,"SELECT status FROM issues WHERE id=?1",params![id.as_str()]).await?.ok_or_else(||DbError::Internal(format!("{label} not found")))?;
+            let status = crate::storage::query_opt_text_conn(conn,"SELECT status FROM issues WHERE id=?1",params![id.as_str()]).await?.ok_or_else(||DbError::Internal(format!("{label} not found")))?;
             if matches!(status.as_str(),"merged"|"closed"|"done") {
                 if endorse == Some(false) { return Ok(format!("resolved:{status}")); }
                 return Err(DbError::Internal(format!("{label} is {status}; there is no work left to endorse. File a new issue for the remaining work, or reopen {label} first.")));

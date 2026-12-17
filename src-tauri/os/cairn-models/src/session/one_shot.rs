@@ -1,40 +1,82 @@
+//! One round trip on a tool-free session: open, wait for the terminal event,
+//! and return what the model answered.
+//!
+//! A caller opens a session with no MCP servers (see
+//! [`crate::interface::session::SessionSpec::mcp`]), starts its one turn, and
+//! hands the [`LaunchedSession`] here. The reader never writes a record; it is
+//! the provider-neutral half of a one-shot completion, and each backend only
+//! maps its reply.
+//!
+//! It is a fold over the session's [`SessionEvent`]s. A tool-free session that
+//! tries a tool anyway is a failure, not something to answer: a
+//! [`SessionEvent::ToolCall`] or a [`SessionEvent::ServerRequest`] (declined
+//! first) ends the wait. Claude's own tools are refused by the CLI through the
+//! caller's disallow list. The one exception is asked for by name
+//! ([`OneShotAllow`]): a Codex image worker's own image tool.
+
 use std::ops::ControlFlow;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
 
 use crate::interface::session::{LaunchedSession, ProcessHandle, SessionControl, SessionEvents};
-use crate::session::events::{EventReader, ReadEnd, SessionEvent, TurnStatus, STDERR_DRAIN_GRACE};
+use crate::session::events::{EventReader, ReadEnd, SessionEvent, TurnStatus, STDERR_SETTLE};
 use crate::wire::codex_app_server::{ImageGenerationItem, IMAGE_GENERATION_ITEM};
 use crate::wire::TurnUsage;
 
+/// How long a finished Claude process is given to exit before it is killed.
 const EXIT_GRACE: Duration = Duration::from_secs(5);
 
+/// What one tool-free round trip produced.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OneShotReply {
+    /// The final answer. For Claude with an output schema this is the
+    /// CLI's summary text; the schema-valid value is [`Self::structured`].
     pub text: String,
+    /// Claude's `structured_output`, when the session had an output schema.
+    /// Codex returns a schema-constrained answer as [`Self::text`].
     pub structured: Option<Value>,
+    /// The turn's usage in the neutral shape: `prompt_tokens` is the whole
+    /// prompt, cached parts included.
     pub usage: Option<TurnUsage>,
+    /// The provider's own cost figure, when it reports one.
     pub cost_usd: Option<f64>,
 }
 
+/// How a wait that let something through ended: the reply or why there is
+/// none, and every image Codex's image tool returned on the way, however the
+/// wait ended. An image that came before a timeout, a closed server, or a
+/// forbidden tool is still here, so its saved copy can always be removed.
 #[derive(Debug)]
 pub struct OneShotTurn {
     pub reply: Result<OneShotReply, OneShotError>,
     pub images: Vec<ImageGenerationItem>,
 }
 
+/// What a tool-free one-shot lets through besides messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OneShotAllow {
+    /// Nothing: any tool ends the wait.
     #[default]
     Nothing,
+    /// Codex's image tool, on a thread opened with it
+    /// ([`crate::interface::session::CodexNativeTools::ImageGeneration`]): its
+    /// `imageGeneration` call goes on, and each image it returns is collected
+    /// into [`OneShotTurn::images`]. Any other tool still ends the wait.
+    ///
+    /// Once an image has come, the turn's end answers with it whatever the
+    /// turn's status, because the image item says how the image went; the
+    /// reply's text is then the worker's last message, or the turn's error.
     ImageGeneration,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OneShotError {
+    /// No terminal event before the deadline. The turn was stopped.
     Timeout,
+    /// The provider answered with a failure, or the session tried a tool.
     Failed(String),
+    /// The session ended without a terminal event, or never could deliver one.
     Protocol(String),
 }
 
@@ -51,7 +93,9 @@ impl std::error::Error for OneShotError {}
 
 const TOOL_ATTEMPT: &str = "tool-free response attempted a tool/approval";
 
-use crate::wire::codex_app_server::AUTH_TOKENS_REFRESH_METHOD as TOKEN_REFRESH_REQUEST;
+// A token refresh is not a tool: a pooled thread's is answered by its pool,
+// and one that reaches a one-shot is declined and the turn goes on.
+use crate::wire::codex_app_server::AUTH_TOKENS_REFRESH_METHOD as AUTH_REFRESH;
 
 fn kill(process: &ProcessHandle) {
     if let Ok(mut guard) = process.lock() {
@@ -62,6 +106,7 @@ fn kill(process: &ProcessHandle) {
     }
 }
 
+/// Let a process that has answered exit on its own, then make sure it has.
 fn reap(process: ProcessHandle) {
     std::thread::spawn(move || {
         let deadline = Instant::now() + EXIT_GRACE;
@@ -80,6 +125,12 @@ fn reap(process: ProcessHandle) {
     });
 }
 
+/// Wait for `launched`'s one turn to end, at most `timeout`.
+///
+/// The turn must already be started: Claude in one-shot mode starts it with
+/// its argument vector, and a Codex caller calls `open_turn` first. A Codex
+/// session on a shared app-server has no notification channel of its own, so
+/// its caller swaps in the one the pool routes that thread's messages to.
 pub fn await_one_shot(
     launched: LaunchedSession,
     timeout: Duration,
@@ -87,6 +138,7 @@ pub fn await_one_shot(
     await_one_shot_with(launched, timeout, OneShotAllow::Nothing).reply
 }
 
+/// [`await_one_shot`], letting through what `allow` names.
 pub fn await_one_shot_with(
     launched: LaunchedSession,
     timeout: Duration,
@@ -113,6 +165,9 @@ fn fold(
     } = launched;
     let claude = matches!(events, SessionEvents::ClaudeStream { .. });
     let mut reader = EventReader::new(events).map_err(OneShotError::Protocol)?;
+    // Claude's prompt travelled as an argument; closing stdin tells a print-
+    // mode CLI there is nothing more to read. Codex keeps its control to
+    // interrupt the turn.
     let mut control: Option<Box<dyn SessionControl>> = if claude {
         drop(control);
         None
@@ -133,7 +188,7 @@ fn fold(
     let mut interrupt = false;
     let end = reader.read(deadline, |event| {
         let (result, stop_turn) = match event {
-            SessionEvent::ServerRequest { id, method, .. } if method == TOKEN_REFRESH_REQUEST => {
+            SessionEvent::ServerRequest { id, method, .. } if method == AUTH_REFRESH => {
                 if let Some(client) = &client {
                     let _ = client.respond_error(&id, -32000, "no credential to refresh here");
                 }
@@ -150,6 +205,11 @@ fn fold(
                     true,
                 )
             }
+            // On Codex any item other than a message is a tool, and fails the
+            // wait. Claude has no tool to call: `--tools ""` declares no
+            // built-in and a tool-free launch has no MCP server. The one tool
+            // left is `StructuredOutput`, the very way a schema-constrained answer
+            // arrives; its value rides the terminal result.
             SessionEvent::ToolCall { name, .. }
                 if !claude && images_allowed && name == IMAGE_GENERATION_ITEM =>
             {
@@ -208,9 +268,6 @@ fn fold(
                 message,
                 will_retry: false,
             } => (Err(OneShotError::Failed(message)), false),
-            SessionEvent::ToolCall { name, .. } if claude && name == "StructuredOutput" => {
-                return ControlFlow::Continue(())
-            }
             _ => return ControlFlow::Continue(()),
         };
         outcome = Some(result);
@@ -241,7 +298,8 @@ fn fold(
         }
         ReadEnd::Closed if claude => {
             kill(&process);
-            std::thread::sleep(STDERR_DRAIN_GRACE);
+            // Give the stderr drain a moment to catch the CLI's last words.
+            std::thread::sleep(STDERR_SETTLE);
             Err(OneShotError::Protocol(format!(
                 "the Claude CLI exited without a result{}",
                 reader.stderr_suffix()
@@ -340,6 +398,7 @@ mod tests {
         }
     }
 
+    /// Output that blocks until its sender is dropped.
     struct Held(Receiver<Vec<u8>>, Vec<u8>);
 
     impl Read for Held {
@@ -403,6 +462,7 @@ mod tests {
         assert_eq!(reply.structured, None);
         assert_eq!(reply.cost_usd, Some(0.0125));
         let usage = reply.usage.unwrap();
+        // The whole prompt: 12 uncached, 100 written to cache, 900 read.
         assert_eq!(usage.prompt_tokens, Some(1012));
         assert_eq!(
             usage.prompt_tokens_details.as_ref().unwrap()["cached_tokens"],
@@ -411,6 +471,9 @@ mod tests {
         assert_eq!(usage.completion_tokens, Some(5));
     }
 
+    /// A schema-constrained Claude one-shot answers through its
+    /// `StructuredOutput` tool before the result carries the value; that tool
+    /// call is how the answer arrives, not a tool attempt.
     #[test]
     fn claude_structured_output_tool_call_does_not_end_the_wait() {
         let tool_use = json!({
@@ -537,6 +600,8 @@ mod tests {
         assert_eq!(reply.text, "final");
         assert_eq!(reply.cost_usd, None);
         let usage = reply.usage.unwrap();
+        // The cumulative total is what the turn cost: 160 prompt tokens, 120
+        // of them cached.
         assert_eq!(usage.prompt_tokens, Some(160));
         assert_eq!(
             usage.prompt_tokens_details.as_ref().unwrap()["cached_tokens"],
@@ -611,6 +676,8 @@ mod tests {
         assert_eq!(await_one_shot(launched, LONG).unwrap().text, "ok");
     }
 
+    /// Every native tool Codex has, and one it might add, ends a tool-free
+    /// turn: the reader allows messages, not a list of known tools.
     #[test]
     fn codex_tool_item_fails() {
         for kind in [
@@ -729,6 +796,8 @@ mod tests {
         ));
     }
 
+    /// The item says how the image went; a turn that then fails does not
+    /// hide it.
     #[test]
     fn an_image_survives_a_failed_turn() {
         let (launched, tx, _, _) = codex();
@@ -739,9 +808,12 @@ mod tests {
         assert_eq!(turn.reply.unwrap().text, "the Codex turn ended failed");
     }
 
+    /// However the wait ends after an image came, the image is handed back,
+    /// so its saved copy can be removed.
     #[test]
     fn an_image_is_handed_back_when_the_wait_fails_after_it() {
         let completed = || image_item("item/completed", "completed", "iVBORw0KGgo=");
+        // Then a forbidden tool.
         let (launched, tx, _, _) = codex();
         tx.send(completed()).unwrap();
         tx.send(notify(
@@ -752,6 +824,7 @@ mod tests {
         let turn = await_one_shot_with(launched, LONG, OneShotAllow::ImageGeneration);
         assert!(matches!(turn.reply, Err(OneShotError::Failed(_))));
         assert_eq!(turn.images.len(), 1);
+        // Then nothing until the deadline.
         let (launched, tx, _, _) = codex();
         tx.send(completed()).unwrap();
         let turn = await_one_shot_with(
@@ -762,6 +835,7 @@ mod tests {
         assert_eq!(turn.reply, Err(OneShotError::Timeout));
         assert_eq!(turn.images.len(), 1);
         drop(tx);
+        // Then the server closes.
         let (launched, tx, _, _) = codex();
         tx.send(completed()).unwrap();
         drop(tx);

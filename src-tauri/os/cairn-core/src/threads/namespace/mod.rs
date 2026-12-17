@@ -624,7 +624,7 @@ fn execute_batch<'a>(
 }
 
 fn public_error(error: DbError) -> String {
-    cairn_core_base::threads::store::sanitize_error(error)
+    super::db_store::sanitize_error(error)
 }
 
 async fn execute_one(

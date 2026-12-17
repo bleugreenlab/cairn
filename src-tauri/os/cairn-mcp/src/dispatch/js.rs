@@ -9,24 +9,18 @@ pub(super) async fn execute_js_cell(
     source: &str,
 ) -> String {
     let parent = checked.request();
-    let ask = super::js_ask::AskCell::new();
-    let output = crate::js_cell::execute(
-        source,
-        profile,
-        |binding, args, deadline| {
-            cairn_platform::stack::off_frame(|| {
-                execute_js_binding(orch, parent, &ask, binding, args, deadline)
-            })
-        },
-        || ask.end(),
-    )
+    let output = crate::js_cell::execute(source, profile, |binding, args, deadline| {
+        cairn_platform::stack::off_frame(|| {
+            execute_js_binding(orch, parent, binding, args, deadline)
+        })
+    })
     .await;
     serde_json::to_string(&output).unwrap_or(output.text)
 }
 
 /// Derive fresh callback correlation from the already-resolved parent. The
 /// caller supplies a host-selected verb and only that verb's business payload.
-pub(super) fn js_child_request(
+fn js_child_request(
     parent: &cairn_core::internal::callback::types::McpCallbackRequest,
     tool: &'static str,
     payload: serde_json::Value,
@@ -53,7 +47,7 @@ pub(super) fn js_child_request(
     Ok(child)
 }
 
-pub(super) async fn admit_js_child<'a>(
+async fn admit_js_child<'a>(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     child: &'a cairn_core::internal::callback::types::McpCallbackRequest,
 ) -> Result<CheckedInvocation<'a, cairn_core::internal::callback::types::McpCallbackRequest>, String>
@@ -79,11 +73,11 @@ fn check_state_input(
     Ok(())
 }
 
-pub(super) fn js_safe_text(text: String) -> String {
+fn js_safe_text(text: String) -> String {
     ObservedSafe::observe(text, Crossing::FinalResponse).into_inner()
 }
 
-pub(super) fn js_data(value: serde_json::Value) -> Result<djs_embed::Data, String> {
+fn js_data(value: serde_json::Value) -> Result<djs_embed::Data, String> {
     use djs_embed::Data;
     use serde_json::Value;
     // Apply the same outbound crossing to typed data before it reaches the VM.
@@ -259,14 +253,12 @@ fn mutation_payload(
 async fn execute_js_binding(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     parent: &cairn_core::internal::callback::types::McpCallbackRequest,
-    ask: &super::js_ask::AskCell,
     binding: crate::js_cell::Binding,
     args: Vec<djs_embed::Data>,
     deadline: tokio::time::Instant,
 ) -> Result<crate::js_cell::BindingResult, String> {
     use crate::js_cell::{Binding, BindingResult};
     match binding {
-        Binding::Ask => super::js_ask::ask(orch, parent, ask, args, deadline).await,
         Binding::Read | Binding::ReadMany | Binding::Search => {
             use crate::handlers::read::{compose_program_read, ProgramReadLimits};
             let paths = match (binding, args.as_slice()) {
@@ -304,17 +296,10 @@ async fn execute_js_binding(
                 orch,
                 checked.request(),
                 &paths,
-                if binding == Binding::ReadMany {
-                    ProgramReadLimits {
-                        total_bytes: 10 << 20,
-                        ..ProgramReadLimits::DEFAULT
-                    }
-                } else {
-                    ProgramReadLimits {
-                        max_targets: 64,
-                        target_bytes: 512 * 1024,
-                        total_bytes: 512 * 1024,
-                    }
+                ProgramReadLimits {
+                    max_targets: 64,
+                    target_bytes: 512 * 1024,
+                    total_bytes: 512 * 1024,
                 },
             )
             .await
@@ -330,10 +315,12 @@ async fn execute_js_binding(
         Binding::Store | Binding::Load => {
             use cairn_db::storage::js_cell_state::{self, JsCellStateOwner};
             let checked = admit_js_child(orch, parent).await?;
-            let (run, db) =
-                cairn_core_base::run_context::lookup_run_routed(&orch.db, checked.request())
-                    .await
-                    .map_err(js_safe_text)?;
+            let (run, db) = cairn_core::internal::callback::run_context::lookup_run_routed(
+                &orch.db,
+                checked.request(),
+            )
+            .await
+            .map_err(js_safe_text)?;
             let owner = match run.thread_id {
                 Some(thread) => JsCellStateOwner::Thread(thread),
                 None if !run.job_id.is_empty() => JsCellStateOwner::Job(run.job_id),
@@ -539,176 +526,6 @@ mod tests {
         ] {
             assert!(js_child_request(&parent, "read_batch", forbidden).is_err());
         }
-    }
-
-    /// `cairn.ask` through the production cell, admission and door, on a
-    /// seeded run whose band is unknown, so only the lowest band (`sm`) may
-    /// answer.
-    #[tokio::test(flavor = "multi_thread")]
-    async fn cells_ask_through_the_door_within_the_callers_band_and_journal_each_call() {
-        use cairn_config::allotment::{parse_model_ref, ModelsConfig, Pool, PoolKind, Rung};
-        use cairn_core::internal::orchestrator::complete::testing::{
-            usage, workspace_with_replies,
-        };
-        use cairn_core::responses::test_completion;
-
-        let (orch, sent, key) = workspace_with_replies(vec![
-            ("not json", usage(Some(5)), None),
-            (r#"{"fns": ["a"]}"#, usage(Some(7)), None),
-            ("fast", usage(None), None),
-            ("slow", usage(None), None),
-        ])
-        .await;
-        // A request whose prompt is `slow` outlives its cell.
-        let scripted = test_completion::executor_for(&orch.config_dir).unwrap();
-        test_completion::install(
-            &orch.config_dir,
-            std::sync::Arc::new(
-                move |backend: String,
-                      request: cairn_session::config::CompletionRequest,
-                      orch: &cairn_core::internal::orchestrator::Orchestrator| {
-                    if request.messages.last().is_some_and(|m| m.content == "slow") {
-                        std::thread::sleep(std::time::Duration::from_secs(3));
-                    }
-                    scripted(backend, request, orch)
-                },
-            ),
-        );
-        let project = format!(
-            "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p','w','P','prj','{}',1,1)",
-            tempfile::tempdir().unwrap().keep().join("repo").display()
-        );
-        for sql in [
-            "INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w','W',1,1)",
-            project.as_str(),
-            "INSERT INTO issues (id, project_id, number, title, status, created_at, updated_at) VALUES ('i','p',7,'T','active',1,1)",
-            "INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq) VALUES ('e','recipe','i','p','running',1,1)",
-            "INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, status, created_at, updated_at, uri_segment, branch) VALUES ('j','e','i','p','Builder','running',1,1,'builder','agent/test')",
-        ] {
-            orch.db.local.execute(sql, ()).await.unwrap();
-        }
-        // The ownership fence refuses a run older than this host's boot.
-        orch.db
-            .local
-            .execute(
-                "INSERT INTO runs (id, issue_id, project_id, job_id, status, created_at, updated_at) VALUES ('r','i','p','j','live',?1,?1)",
-                (orch.boot_at + 1,),
-            )
-            .await
-            .unwrap();
-        let band = |id: &str| Pool {
-            id: id.into(),
-            name: None,
-            description: format!("{id} work"),
-            kind: PoolKind::Band,
-        };
-        orch.update_settings(cairn_core::models::UpdateSettings {
-            models: Some(ModelsConfig {
-                pools: vec![band("lg"), band("sm")],
-                ladder: vec![Rung {
-                    model: parse_model_ref(&format!("{key}/qwen3")).unwrap(),
-                    band: Some("sm".into()),
-                    options: Default::default(),
-                }],
-                default_models: vec![cairn_config::allotment::AllotmentEntry::Pool("sm".into())],
-                ..ModelsConfig::default()
-            }),
-            ..Default::default()
-        })
-        .unwrap();
-
-        async fn cell(
-            orch: &cairn_core::internal::orchestrator::Orchestrator,
-            tool: &str,
-            profile: crate::js_cell::Profile,
-            source: &str,
-        ) -> cairn_common::js_call::CellEnvelope {
-            let request = cairn_core::internal::callback::types::McpCallbackRequest {
-                tool: tool.into(),
-                run_id: Some("r".into()),
-                payload: json!({ "js": source }),
-                ..Default::default()
-            };
-            let checked = match admit_resolved_invocation(orch, &request).await {
-                Ok(checked) => checked,
-                Err(refusal) => panic!("the seeded run was refused: {}", refusal.content),
-            };
-            serde_json::from_str(&execute_js_cell(orch, &checked, profile, source).await).unwrap()
-        }
-
-        let read = cell(
-            &orch,
-            "read_batch",
-            crate::js_cell::Profile::ReadOnly,
-            r#"
-            const r = await cairn.ask("which?", {
-                views: [{label: "diff", content: "+ fn a()"}],
-                schema: {type: "object", properties: {fns: {type: "array"}}, required: ["fns"]},
-            });
-            const caught = async (options) => {
-                try { await cairn.ask("q", options); return ""; } catch (e) { return String(e); }
-            };
-            return {
-                ok: r.ok, fns: r.ok ? r.data.fns : r.error, charged: r.usage?.charged,
-                trace: r.trace, above: await caught({model: "lg"}),
-                unreadable: await caught({views: [{uri: "file:no/such/view.txt"}]}),
-            };
-            "#,
-        )
-        .await;
-        assert!(!read.js_failed, "{}", read.text);
-        let reply: serde_json::Value = serde_json::from_str(&read.text).unwrap();
-        assert_eq!(reply["ok"], true, "{reply}");
-        assert_eq!(reply["fns"], json!(["a"]));
-        // Both attempts are charged: (17 - 5 + 3) rejected, (19 - 7 + 3) accepted.
-        assert_eq!(reply["charged"], 30);
-        assert!(reply["trace"]
-            .as_str()
-            .unwrap()
-            .starts_with("cairn://p/prj/responses/builtin:models-complete/history/"));
-        assert!(
-            reply["above"]
-                .as_str()
-                .unwrap()
-                .contains("band lg is above sm"),
-            "{reply}"
-        );
-        assert!(!reply["unreadable"].as_str().unwrap().is_empty(), "{reply}");
-        {
-            let sent = sent.lock().unwrap();
-            assert_eq!(sent.len(), 2, "only the first ask and its retry were sent");
-            let system = sent[0].system.as_deref().unwrap();
-            assert!(system.contains("<view label=\"diff\">\n+ fn a()\n</view>"));
-            assert_eq!(sent[0].messages.len(), 1);
-            assert_eq!(sent[0].messages[0].content, "which?");
-            assert!(sent[0].output_schema.is_some());
-        }
-
-        let run = cell(
-            &orch,
-            "run",
-            crate::js_cell::Profile::Full,
-            r#"const slow = cairn.ask("slow"); await cairn.ask("fast"); exit();"#,
-        )
-        .await;
-        assert!(!run.js_failed, "{}", run.text);
-        let journal = orch
-            .db
-            .local
-            .query_text(
-                "SELECT group_concat(status || ' ' || caller_label || ' ' || COALESCE(error, ''), ' | ')
-                   FROM (SELECT * FROM response_invocations WHERE caller_run_id = 'r' ORDER BY created_at)",
-                (),
-            )
-            .await
-            .unwrap()
-            .unwrap_or_default();
-        assert_eq!(journal.matches("ok cairn.ask · ").count(), 2, "{journal}");
-        assert!(
-            journal.contains("failed cairn.ask · ")
-                && journal.contains("the JavaScript cell ended"),
-            "{journal}"
-        );
     }
 
     #[test]

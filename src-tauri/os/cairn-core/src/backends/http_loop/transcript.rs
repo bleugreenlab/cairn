@@ -12,8 +12,8 @@
 use crate::agent_process::stdin::MessageContent;
 use crate::agent_process::stream::TranscriptEvent;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::events::history::{EventFilter, HistoryReader};
-use cairn_core_base::storage::run_db_blocking;
+use crate::storage::events::history::{EventFilter, HistoryReader};
+use crate::storage::run_db_blocking;
 
 /// One prior transcript row, decoded.
 ///
@@ -54,7 +54,7 @@ pub(in crate::backends) fn load_prior_rows(
     let project_id = project_id.to_string();
     let project_key = project_key.to_string();
     run_db_blocking(|| async move {
-        let session_db = cairn_core_base::projects::crud::owning_db(&orch.db, &project_id).await?;
+        let session_db = crate::projects::crud::owning_db(&orch.db, &project_id).await?;
         // A session resumed after its issue was resolved and reopened has
         // archived rows whose `data` is only a stub; the seam restores them.
         let rows = HistoryReader::new(&session_db)
@@ -109,10 +109,10 @@ pub(in crate::backends) fn load_prior_rows(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_db::turso::params;
     use cairn_session::agent_process::stream::TranscriptJson;
     use std::sync::Arc;
@@ -158,7 +158,7 @@ mod tests {
     /// rows in full, not as the hollow stubs stored in `data`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn archived_prior_rows_replay_in_full() {
-        let db = cairn_core_base::storage::migrated_test_db("http-replay-archived.db").await;
+        let db = crate::storage::migrated_test_db("http-replay-archived.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -190,9 +190,9 @@ mod tests {
             .await
             .unwrap();
         }
-        let summary = cairn_core_base::archival::archive_execution(
+        let summary = crate::archival::archive_execution(
             &db,
-            cairn_core_base::archival::ArchiveTarget {
+            crate::archival::ArchiveTarget {
                 execution_id: "exec".to_string(),
                 ranges: Vec::new(),
             },
@@ -231,10 +231,8 @@ mod tests {
 
     #[tokio::test]
     async fn replay_session_hot_cost_is_one_statement_even_across_reconstruction_batches() {
-        use cairn_core_base::storage::history_pack::testing::{
-            publish_for_test, seed_fixture_execution,
-        };
-        let db = cairn_core_base::storage::migrated_test_db("replay-hot-cost").await;
+        use crate::storage::history_pack::testing::{publish_for_test, seed_fixture_execution};
+        let db = crate::storage::migrated_test_db("replay-hot-cost").await;
         seed_fixture_execution(&db, "replay-hot-cost").await;
         db.write(|conn| Box::pin(async move {
             for n in 0..1030i64 {
@@ -278,10 +276,10 @@ mod tests {
     /// leaving out the current run and every type it does not replay.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_replay_reads_the_same_through_a_pack() {
-        use cairn_core_base::storage::history_pack::testing::{
+        use crate::storage::history_pack::testing::{
             evict_all, publish_for_test, read_both, seed_fixture_execution,
         };
-        let db = cairn_core_base::storage::migrated_test_db("http-replay-pack.db").await;
+        let db = crate::storage::migrated_test_db("http-replay-pack.db").await;
         seed_fixture_execution(&db, "http-replay-pack").await;
         publish_for_test(&db, "exec-1").await;
         let orch = test_orchestrator(db);

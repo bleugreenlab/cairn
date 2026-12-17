@@ -12,7 +12,7 @@
 //! for an undirected sink.
 //!
 //! A source may also declare **addressee** fields: URIs naming who a row is
-//! for (a post's mentions, a commented post's author, a project, an issue). The
+//! for (a post's mentions, a commented post's author, a camp, an issue). The
 //! index lane hands them and the matching clause consumers to the one
 //! recipient resolver (`cairn_attention::wakes::recipients`), which merges
 //! every route by stable recipient (a thread, never one of its sessions) at
@@ -39,7 +39,7 @@ use std::time::Duration;
 
 use serde_json::Value;
 
-use cairn_attention::message_render::{render_project_line, render_wake_lines};
+use cairn_attention::message_render::{render_camp_line, render_wake_lines};
 use cairn_attention::push::Wake;
 use cairn_attention::runtime::{DeliveryOutcome, DeliveryRequest};
 use cairn_attention::wakes::{
@@ -52,11 +52,11 @@ use super::{matches, Fact, FactRegistry, RouteContext};
 use crate::models::DeliveryUrgency;
 use crate::orchestrator::wakes::{
     render_rebuild_firing, Addressed, MutedDelivery, WakeSubscriptionState,
-    ADDRESSED_FACT_REF_PREFIX, PASSIVE_PROJECT_FACT_REF_PREFIX, REBUILD_WAKE_KEY_PREFIX,
+    ADDRESSED_FACT_REF_PREFIX, PASSIVE_CAMP_FACT_REF_PREFIX, REBUILD_WAKE_KEY_PREFIX,
     SOURCE_KIND_FACT,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{route_state, FactRow, FactWake, WakeMatch, WakeWindow};
+use crate::storage::{route_state, FactRow, FactWake, WakeMatch, WakeWindow};
 
 const INDEX_TICK: Duration = Duration::from_secs(2);
 const PRUNE_EVERY: Duration = Duration::from_secs(3600);
@@ -94,14 +94,13 @@ impl EventLogPolicy {
     pub(crate) fn load(config_dir: &std::path::Path) -> Self {
         let settings = crate::config::settings::load_event_log_settings(config_dir);
         let mut policy = Self::default();
-        let parse =
-            |key: &str, value: &str| match cairn_core_base::duration::parse_duration_ms(value) {
-                Ok(ms) if ms > 0 => Some(ms.min(i64::MAX as u64) as i64),
-                _ => {
-                    log::warn!("ignoring eventLog.{key} = {value:?}: not a positive duration");
-                    None
-                }
-            };
+        let parse = |key: &str, value: &str| match crate::duration::parse_duration_ms(value) {
+            Ok(ms) if ms > 0 => Some(ms.min(i64::MAX as u64) as i64),
+            _ => {
+                log::warn!("ignoring eventLog.{key} = {value:?}: not a positive duration");
+                None
+            }
+        };
         let per_source = |key: &str,
                           values: &HashMap<String, String>,
                           default: &mut i64,
@@ -171,7 +170,7 @@ pub fn spawn_fact_log_worker(orch: Orchestrator) {
     cairn_common::task::spawn(async move {
         let policy = EventLogPolicy::load(&orch.config_dir);
         let now = chrono::Utc::now().timestamp_millis();
-        match cairn_core_base::storage::recover_fact_log(
+        match crate::storage::recover_fact_log(
             &orch.db.local,
             now,
             now.saturating_sub(policy.max_dispatch_age_ms),
@@ -255,16 +254,14 @@ async fn route_loop(orch: Orchestrator, policy: EventLogPolicy) {
 /// Index every unindexed row. Returns how many rows it indexed.
 pub async fn index_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<usize, String> {
     let mut indexed = 0;
-    while let Some(row) = cairn_core_base::storage::claim_for_index(
-        &orch.db.local,
-        chrono::Utc::now().timestamp_millis(),
-    )
-    .await
-    .map_err(|error| error.to_string())?
+    while let Some(row) =
+        crate::storage::claim_for_index(&orch.db.local, chrono::Utc::now().timestamp_millis())
+            .await
+            .map_err(|error| error.to_string())?
     {
         let id = row.id;
         if let Err(error) = index_row(orch, policy, row).await {
-            cairn_core_base::storage::set_index_outcome(
+            crate::storage::set_index_outcome(
                 &orch.db.local,
                 id,
                 route_state::FAILED,
@@ -287,7 +284,7 @@ pub(crate) async fn route_pass(
     let mut claimed = 0;
     loop {
         let stale_before = chrono::Utc::now().timestamp_millis() - policy.max_dispatch_age_ms;
-        let Some(row) = cairn_core_base::storage::claim_next_queued(&orch.db.local, stale_before)
+        let Some(row) = crate::storage::claim_next_queued(&orch.db.local, stale_before)
             .await
             .map_err(|error| error.to_string())?
         else {
@@ -296,7 +293,7 @@ pub(crate) async fn route_pass(
         claimed += 1;
         let id = row.id;
         let (state, note) = run_route_row(orch, row, policy.dispatch_timeout).await;
-        cairn_core_base::storage::finish_fact(&orch.db.local, id, state, note.as_deref())
+        crate::storage::finish_fact(&orch.db.local, id, state, note.as_deref())
             .await
             .map_err(|error| error.to_string())?;
     }
@@ -353,7 +350,7 @@ async fn index_row(
 ) -> Result<(), String> {
     let registry = FactRegistry::default();
     let Some(spec) = registry.source(&row.source) else {
-        cairn_core_base::storage::set_index_outcome(
+        crate::storage::set_index_outcome(
             &orch.db.local,
             row.id,
             route_state::UNMATCHED,
@@ -393,9 +390,10 @@ async fn index_row(
     let host: std::sync::Arc<dyn cairn_attention::runtime::RecipientHost> =
         std::sync::Arc::new(crate::attention_host::CoreRecipients);
     let mut recipients = cairn_attention::wakes::Audience::default();
-    // The addressee field that first reached each recipient: what the
-    // recipient's wake reads as.
+    // The addressee field that first reached each recipient, and the field
+    // that named each camp: what the recipient's wake reads as.
     let mut via: BTreeMap<StableRecipient, &'static str> = BTreeMap::new();
+    let mut camp_fields: BTreeMap<String, &'static str> = BTreeMap::new();
     let mut unresolved = Vec::new();
     for field in spec.addressees {
         for uri in addressee_uris(&stored.fields, field) {
@@ -405,15 +403,11 @@ async fn index_row(
                     audience.source = Some(SourceRef::issue(&uri));
                     db
                 }
-                // Only a project-wide notice reaches the whole project; any
-                // other row that names its `/all` address is citing it.
-                Ok(Addressed::Project { db, project_id })
-                    if row.source == crate::project_notice::PROJECT_NOTICE =>
-                {
-                    audience.project = Some(project_id);
+                Ok(Addressed::Camp { db, camp_id }) => {
+                    camp_fields.entry(camp_id.clone()).or_insert(field);
+                    audience.camps.push(camp_id);
                     db
                 }
-                Ok(Addressed::Project { .. }) => continue,
                 Ok(Addressed::Home(recipient)) => {
                     audience.offered.push((
                         recipient,
@@ -469,8 +463,7 @@ async fn index_row(
     // Standing triggers: each consumer has already applied its own `project`
     // test (`ThreadConsumer::admits`), so its reason is not jurisdictional.
     let mut triggered = fact_audience(&row, &actors);
-    let census_only = row.source == crate::project_notice::PROJECT_NOTICE;
-    for consumer in threads.iter().filter(|_| !census_only) {
+    for consumer in &threads {
         if !matches(std::slice::from_ref(&consumer.clause), &candidate) {
             continue;
         }
@@ -502,6 +495,7 @@ async fn index_row(
             &row.source,
             &candidate,
             via.get(&candidate.recipient).copied(),
+            &camp_fields,
         );
         let field = via.get(&candidate.recipient).copied();
         fold_wake(
@@ -524,7 +518,7 @@ async fn index_row(
         .then(|| serde_json::to_string(&wakes))
         .transpose()
         .map_err(|error| error.to_string())?;
-    cairn_core_base::storage::set_index_outcome(
+    crate::storage::set_index_outcome(
         &orch.db.local,
         row.id,
         state,
@@ -640,25 +634,24 @@ async fn apply_clause_rows(
     (!candidate.reasons.is_empty()).then_some(candidate)
 }
 
-fn is_project_notice_receipt(receipt: &Receipt) -> bool {
-    receipt
-        .fact_key
-        .strip_prefix("fact_log:")
-        .and_then(|rest| rest.strip_prefix(crate::project_notice::PROJECT_NOTICE))
-        .is_some_and(|rest| rest.starts_with(':'))
-}
-
 /// The clause a recipient's wake reads as: its loudest reason, an addressee
-/// field before the project before a subscription or the parent edge before a
+/// field before a camp before a subscription or the parent edge before a
 /// trigger on a tie, so the delivered line names the most specific route.
 ///
-/// A project-wide notice's thread takes [`PASSIVE_PROJECT_FACT_REF_PREFIX`]
-/// under the field that named the project, so a node can mute project-wide
-/// notices on their own.
-fn wake_clause(source: &str, candidate: &Candidate, field: Option<&str>) -> String {
+/// A camp member is addressed under the camp's field like a direct addressee,
+/// except that base camp's lines take [`PASSIVE_CAMP_FACT_REF_PREFIX`] so a
+/// node can mute base camp on its own. A camp reason is passive exactly when
+/// its camp is base camp (`camp_reason` in the resolver), so the level names
+/// the namespace here; the namespace never names the level.
+fn wake_clause(
+    source: &str,
+    candidate: &Candidate,
+    field: Option<&str>,
+    camp_fields: &BTreeMap<String, &'static str>,
+) -> String {
     let rank = |reason: &Reason| match reason {
         Reason::Addressed { .. } => 0,
-        Reason::Project => 1,
+        Reason::Camp { .. } => 1,
         Reason::Subscription { .. } => 2,
         Reason::Parent { .. } => 3,
         Reason::Trigger { .. } => 4,
@@ -670,6 +663,7 @@ fn wake_clause(source: &str, candidate: &Candidate, field: Option<&str>) -> Stri
             .then(rank(&b.reason).cmp(&rank(&a.reason)))
     });
     let field = field.unwrap_or("addressee");
+    let camp_field = |camp: &str| camp_fields.get(camp).copied().unwrap_or(field);
     match loudest {
         Some(Reached {
             reason: Reason::Trigger { consumer },
@@ -680,9 +674,16 @@ fn wake_clause(source: &str, candidate: &Candidate, field: Option<&str>) -> Stri
             ..
         }) => format!("{ADDRESSED_FACT_REF_PREFIX}{source}.{field}"),
         Some(Reached {
-            reason: Reason::Project,
-            ..
-        }) => format!("{PASSIVE_PROJECT_FACT_REF_PREFIX}{source}.{field}"),
+            reason: Reason::Camp { camp },
+            level,
+        }) => {
+            let prefix = if *level == Wake::Passive {
+                PASSIVE_CAMP_FACT_REF_PREFIX
+            } else {
+                ADDRESSED_FACT_REF_PREFIX
+            };
+            format!("{prefix}{source}.{}", camp_field(camp))
+        }
         Some(Reached {
             reason: Reason::Backfilled { clause },
             ..
@@ -805,7 +806,7 @@ async fn fold_wake(
     }
     let job = recipient_job(orch, &candidate.recipient).await;
     let home = match &job {
-        Some(job) => cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, job)
+        Some(job) => crate::jobs::queries::home_uri_for_job(&orch.db.local, job)
             .await
             .ok()
             .flatten(),
@@ -872,7 +873,7 @@ pub async fn flush_due_wakes_with(
     // A wake requeued during this pass is not claimed again in it, so a
     // recipient that cannot take its wake yet never spins the pass.
     let mut seen = std::collections::HashSet::new();
-    while let Some(wake) = cairn_core_base::storage::claim_due_fact_wake(
+    while let Some(wake) = crate::storage::claim_due_fact_wake(
         &orch.db.local,
         due_by_ms,
         chrono::Utc::now().timestamp_millis(),
@@ -881,7 +882,7 @@ pub async fn flush_due_wakes_with(
     .map_err(|error| error.to_string())?
     {
         if !seen.insert(wake.id) {
-            cairn_core_base::storage::requeue_fact_wake(
+            crate::storage::requeue_fact_wake(
                 &orch.db.local,
                 wake.id,
                 chrono::Utc::now()
@@ -894,17 +895,15 @@ pub async fn flush_due_wakes_with(
         }
         flushed += 1;
         match deliver_wake(orch, &wake, deferral).await {
-            WakeSettlement::Finished { action, job_id } => {
-                cairn_core_base::storage::finish_fact_wake(
-                    &orch.db.local,
-                    wake.id,
-                    &action,
-                    job_id.as_deref(),
-                )
-                .await
-                .map_err(|error| error.to_string())?
-            }
-            WakeSettlement::Requeued { at_ms } => cairn_core_base::storage::requeue_fact_wake(
+            WakeSettlement::Finished { action, job_id } => crate::storage::finish_fact_wake(
+                &orch.db.local,
+                wake.id,
+                &action,
+                job_id.as_deref(),
+            )
+            .await
+            .map_err(|error| error.to_string())?,
+            WakeSettlement::Requeued { at_ms } => crate::storage::requeue_fact_wake(
                 &orch.db.local,
                 wake.id,
                 at_ms.max(due_by_ms.saturating_add(1)),
@@ -965,7 +964,7 @@ fn waits_out_refusal(receipt: &Receipt) -> bool {
 /// asked again later, up to [`HELD_HORIZON_MS`]; every other receipt, and a
 /// held one past the horizon, is dropped and never resurrected.
 async fn refuse(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     receipts: &[Receipt],
     why: &str,
     reversible: bool,
@@ -1042,8 +1041,8 @@ fn urgency_for(level: Wake) -> DeliveryUrgency {
 ///
 /// 1. A receipt already bound to a message (an attempt a crash or a failure
 ///    left unsettled) re-settles exactly that message first, alone.
-/// 2. Each queued receipt's project reasons are re-validated against the
-///    recipient as it stands now; a receipt left with no reason is withdrawn.
+/// 2. Each queued receipt's camp reasons are re-validated against the camp
+///    as it stands now; a receipt left with no reason is withdrawn.
 /// 3. The recipient's current session is resolved now, never at indexing.
 /// 4. The existing gates refuse a closed, fenced, cancelled or resolved
 ///    recipient, whose receipts are dropped and never resurrected.
@@ -1114,14 +1113,6 @@ async fn deliver_wake(
                 return retry;
             }
         };
-        let reasons = if is_project_notice_receipt(&receipt) {
-            reasons
-                .into_iter()
-                .filter(|reached| reached.reason == Reason::Project)
-                .collect()
-        } else {
-            reasons
-        };
         if reasons.is_empty() {
             let _ = cairn_attention::wakes::close_receipts(
                 db,
@@ -1150,7 +1141,7 @@ async fn deliver_wake(
         return finished("withdrawn", None);
     }
     // A receipt for a row this recipient was already told about at least as
-    // loudly (a firing delivered beside its project notice, then the notice
+    // loudly (a firing delivered beside its camp fact, then the camp fact
     // indexed) was carried by that message; it is settled, not sent again.
     let mut uncovered = Vec::with_capacity(owed.len());
     for receipt in owed {
@@ -1190,7 +1181,7 @@ async fn deliver_wake(
             return retry;
         }
     };
-    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
+    let owning = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
         .await
         .unwrap_or_else(|_| db.clone());
     match crate::messages::delivery::delivery_refusal(&owning, &job_id).await {
@@ -1343,7 +1334,7 @@ async fn deliverable_job(
     recipient: &StableRecipient,
     establish: bool,
 ) -> Result<Result<String, cairn_attention::wakes::Undeliverable>, String> {
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, recipient.id())
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, recipient.id())
         .await
         .map_err(|error| error.to_string())?;
     let recipient = recipient.clone();
@@ -1364,7 +1355,7 @@ async fn deliverable_job(
 }
 
 /// Whether the job belongs to a merged or closed issue. Fails closed.
-async fn job_issue_is_resolved(db: &cairn_core_base::storage::LocalDb, job_id: &str) -> bool {
+async fn job_issue_is_resolved(db: &crate::storage::LocalDb, job_id: &str) -> bool {
     use cairn_attention::runtime::RecipientHost;
     let job_id = job_id.to_string();
     db.read(move |conn| {
@@ -1416,9 +1407,8 @@ pub(crate) fn wake_deferral(
 /// What one wake says, and who says it.
 struct WakeText {
     message: String,
-    /// The writer, when every line is a project-wide notice one writer sent:
-    /// the direct is persisted from them, so every surface names who wrote
-    /// it. `None` sends it as the system's.
+    /// The camp's URI when every line is that camp's: the direct is persisted
+    /// from the camp, so every surface leads with its camp line.
     sender: Option<String>,
 }
 
@@ -1426,12 +1416,13 @@ struct WakeText {
 /// (a recipient's receipts for one row are one fact, at their loudest), then
 /// the writing the newest post row points at.
 ///
-/// A project-wide notice that reached the recipient through its project reads
-/// as a project line, and so does a rebuild firing beside its boot's rebuild
-/// notice. A firing with no notice reads in its own words, and any other row
-/// as an `[Event]` line. Past
+/// A fact a camp reached the recipient through reads as the camp's line, and
+/// so does a rebuild firing beside its boot's camp fact. A firing with no camp
+/// fact reads in its own words,
+/// and any other row as an `[Event]` line. Past
 /// [`cairn_attention::message_render::MAX_WAKE_LINES`] the rest is counted and
-/// pointed at: the events view holding the wake's rows.
+/// pointed at: the camp when one camp said everything, otherwise the events
+/// view holding the wake's rows.
 async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]) -> WakeText {
     use crate::orchestrator::wakes::{POST_COMMENTED, POST_CREATED};
     let mut groups: Vec<(Option<i64>, Vec<&Receipt>)> = Vec::new();
@@ -1445,8 +1436,8 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
         }
     }
     let mut lines = Vec::with_capacity(groups.len());
-    let mut authors = std::collections::BTreeSet::new();
-    let mut all_notices = !groups.is_empty();
+    let mut camps = std::collections::BTreeSet::new();
+    let mut all_camp = !groups.is_empty();
     let mut backfilled = false;
     let mut newest_post: Option<FactRow> = None;
     for (row_id, group) in &groups {
@@ -1462,14 +1453,14 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
             .and_then(|receipt| receipt.fact_json.as_deref())
             .and_then(render_rebuild_firing);
         let row = match row_id {
-            Some(id) => cairn_core_base::storage::get_fact(&orch.db.local, *id)
+            Some(id) => crate::storage::get_fact(&orch.db.local, *id)
                 .await
                 .ok()
                 .flatten(),
             None => None,
         };
         let Some(row) = row else {
-            all_notices = false;
+            all_camp = false;
             lines.push(firing.unwrap_or_else(|| {
                 format!("[Event] {} (no longer in the event log)", group[0].fact_key)
             }));
@@ -1477,20 +1468,14 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
         };
         let uri = fact_row_uri(project_key(orch, &row).await.as_deref(), row.id);
         let summary = row.summary.as_deref().unwrap_or(row.identity.as_str());
-        let framed = firing.is_some() || project_reached(group);
-        match row_notice(&row) {
-            Some(notice) if framed => {
-                lines.push(render_project_line(
-                    &notice.project,
-                    &notice.kind,
-                    notice.author.as_deref(),
-                    summary,
-                    &uri,
-                ));
-                authors.insert(notice.author);
+        let framed = firing.is_some() || camp_reached(group);
+        match row_camp(&row) {
+            Some((camp, slug)) if framed => {
+                lines.push(render_camp_line(&slug, summary, &uri));
+                camps.insert(camp);
             }
             _ => {
-                all_notices = false;
+                all_camp = false;
                 lines.push(
                     firing.unwrap_or_else(|| format!("[Event] {summary} ({}): {uri}", row.source)),
                 );
@@ -1501,13 +1486,13 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
             newest_post = Some(row);
         }
     }
-    // Only an address is a sender: a notice the operator sent names them in
-    // its line and is delivered as the system's, never as operator input.
-    let sender = (all_notices && authors.len() == 1)
-        .then(|| authors.into_iter().next().flatten())
-        .flatten()
-        .filter(|author| author.starts_with("cairn://"));
-    let more_link = events_range_uri(orch, wake).await;
+    let camp = (all_camp && camps.len() == 1)
+        .then(|| camps.into_iter().next())
+        .flatten();
+    let more_link = match &camp {
+        Some(camp) => camp.clone(),
+        None => events_range_uri(orch, wake).await,
+    };
     // A wake pending before receipts carries its rows under one receipt.
     let hidden = if backfilled {
         usize::try_from(wake.count)
@@ -1524,48 +1509,49 @@ async fn wake_message(orch: &Orchestrator, wake: &FactWake, receipts: &[Receipt]
             message = format!("{message}\n\n{body}");
         }
     }
-    WakeText { message, sender }
+    WakeText {
+        message,
+        sender: camp,
+    }
 }
 
-/// Whether the project is what reaches the recipient with a fact's receipts,
-/// as loudly as anything. Not when a louder route reached it, or a direct
-/// address at the same level, so the line names the route that actually woke
-/// it.
-fn project_reached(receipts: &[&Receipt]) -> bool {
+/// Whether a camp is what reaches the recipient with a fact's receipts, as
+/// loudly as anything. Not when a louder route reached it, or a direct address
+/// at the same level, so the line names the route that actually woke it.
+fn camp_reached(receipts: &[&Receipt]) -> bool {
     let reasons = || receipts.iter().flat_map(|receipt| receipt.reasons.iter());
     let Some(loudest) = reasons().map(|reached| reached.level).max() else {
         return false;
     };
-    let mut project = false;
+    let mut camp = false;
     for reached in reasons().filter(|reached| reached.level == loudest) {
         match &reached.reason {
             Reason::Addressed { .. } => return false,
-            Reason::Project => project = true,
+            Reason::Camp { .. } => camp = true,
             _ => {}
         }
     }
-    project
+    camp
 }
 
-/// What a project-wide notice row says about itself.
-struct RowNotice {
-    project: String,
-    kind: String,
-    author: Option<String>,
-}
-
-/// The project-wide notice a row is, when its source is `project_notice`.
-fn row_notice(row: &FactRow) -> Option<RowNotice> {
-    if row.source != crate::project_notice::PROJECT_NOTICE {
-        return None;
+/// The camp a row names, as (canonical URI, slug): its `camp` field, or else
+/// the first camp URI any field holds, a list field (`mentions`) included.
+fn row_camp(row: &FactRow) -> Option<(String, String)> {
+    fn camp_of(value: &Value) -> Option<(String, String)> {
+        if let Value::Array(values) = value {
+            return values.iter().find_map(camp_of);
+        }
+        let uri = value.as_str()?;
+        match cairn_uri::parse_uri(uri)? {
+            cairn_uri::CairnResource::ProjectCamp { slug, .. } => Some((uri.to_string(), slug)),
+            _ => None,
+        }
     }
     let fields: BTreeMap<String, Value> = serde_json::from_str(&row.fields_json).ok()?;
-    let text = |key: &str| fields.get(key).and_then(Value::as_str).map(str::to_owned);
-    Some(RowNotice {
-        project: text("project")?,
-        kind: text("kind")?,
-        author: text("author"),
-    })
+    fields
+        .get("camp")
+        .and_then(camp_of)
+        .or_else(|| fields.values().find_map(camp_of))
 }
 
 /// The events view holding every row a wake folded.
@@ -1611,10 +1597,9 @@ pub async fn explain_thread_triggers(
     let consumers = orch.fact_log.index.threads(&orch.db.local).await?;
     let mut own = Vec::new();
     for consumer in consumers.get(&row.source).into_iter().flatten() {
-        let home =
-            cairn_core_base::jobs::queries::home_uri_for_job(&orch.db.local, &consumer.job_id)
-                .await
-                .map_err(|error| error.to_string())?;
+        let home = crate::jobs::queries::home_uri_for_job(&orch.db.local, &consumer.job_id)
+            .await
+            .map_err(|error| error.to_string())?;
         if home.as_deref() == Some(home_uri) {
             own.push(consumer);
         }
@@ -1715,13 +1700,11 @@ pub async fn addressed_via(
                     audience.source = Some(SourceRef::issue(&uri));
                     db
                 }
-                Addressed::Project { db, project_id }
-                    if row.source == crate::project_notice::PROJECT_NOTICE =>
-                {
-                    audience.project = Some(project_id);
+                Addressed::Camp { db, camp_id } => {
+                    audience.camps.push(camp_id);
                     db
                 }
-                Addressed::Project { .. } | Addressed::Nothing => continue,
+                Addressed::Nothing => continue,
             };
             let found =
                 cairn_attention::wakes::resolve_recipients(host.clone(), &db, &audience).await?;
@@ -1814,39 +1797,27 @@ async fn hand_over(
 
 async fn prune_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<(), String> {
     let now = chrono::Utc::now().timestamp_millis();
-    let mut selectors: Vec<(cairn_core_base::storage::PruneSelector, i64)> = policy
+    let mut selectors: Vec<(crate::storage::PruneSelector, i64)> = policy
         .retention_ms
         .iter()
-        .map(|(source, ms)| {
-            (
-                cairn_core_base::storage::PruneSelector::Source(source.clone()),
-                *ms,
-            )
-        })
+        .map(|(source, ms)| (crate::storage::PruneSelector::Source(source.clone()), *ms))
         .collect();
     selectors.push((
-        cairn_core_base::storage::PruneSelector::Except(
-            policy.retention_ms.keys().cloned().collect(),
-        ),
+        crate::storage::PruneSelector::Except(policy.retention_ms.keys().cloned().collect()),
         policy.default_retention_ms,
     ));
     for (selector, retention) in selectors {
         let cutoff = now.saturating_sub(retention);
-        while cairn_core_base::storage::prune_facts(&orch.db.local, &selector, cutoff, PRUNE_BATCH)
+        while crate::storage::prune_facts(&orch.db.local, &selector, cutoff, PRUNE_BATCH)
             .await
             .map_err(|error| error.to_string())?
             == PRUNE_BATCH as u64
         {
             tokio::task::yield_now().await;
         }
-        while cairn_core_base::storage::prune_fact_wakes(
-            &orch.db.local,
-            &selector,
-            cutoff,
-            PRUNE_BATCH,
-        )
-        .await
-        .map_err(|error| error.to_string())?
+        while crate::storage::prune_fact_wakes(&orch.db.local, &selector, cutoff, PRUNE_BATCH)
+            .await
+            .map_err(|error| error.to_string())?
             == PRUNE_BATCH as u64
         {
             tokio::task::yield_now().await;
@@ -1855,7 +1826,7 @@ async fn prune_pass(orch: &Orchestrator, policy: &EventLogPolicy) -> Result<(), 
     // A settled receipt is history once its fact is: the default retention.
     let receipt_cutoff = now.saturating_sub(policy.default_retention_ms);
     for db in orch.db.all_dbs().await {
-        while cairn_core_base::storage::prune_delivery_receipts(&db, receipt_cutoff, PRUNE_BATCH)
+        while crate::storage::prune_delivery_receipts(&db, receipt_cutoff, PRUNE_BATCH)
             .await
             .map_err(|error| error.to_string())?
             == PRUNE_BATCH as u64
@@ -1911,10 +1882,10 @@ pub mod fixture {
     use std::path::Path;
     use std::sync::Arc;
 
+    use crate::db::DbState;
     use crate::orchestrator::Orchestrator;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{migrated_test_db, LocalDb, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{migrated_test_db, LocalDb, SearchIndex};
 
     pub const SQL: &str = "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','Cairn','cairn','/tmp/cairn',1,1);
@@ -2017,10 +1988,10 @@ pub mod fixture {
         )
         .await
         .unwrap();
-        crate::routes::file_changes::spawn_file_changed_mint(
+        crate::git::file_changes::spawn_file_changed_mint(
             orch,
             db.clone(),
-            crate::routes::file_changes::RecordedFileChange {
+            crate::git::file_changes::RecordedFileChange {
                 id: id.clone(),
                 job_id: job.to_string(),
                 path: path.to_string(),
@@ -2061,11 +2032,11 @@ pub mod posts_testing {
     pub use super::fixture::*;
     use super::*;
     use crate::models::{CreatePost, CreatePostComment, Post, PostComment};
+    use crate::storage::{LocalDb, RowExt};
     use cairn_common::identity::{
         Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, PrincipalRef,
         VerificationMethod, VerificationRecord, VerificationStatus, VerificationStrength,
     };
-    use cairn_core_base::storage::{LocalDb, RowExt};
 
     pub const FEED: &str = r#"{"fact":"post_created"}"#;
 
@@ -2168,6 +2139,7 @@ pub mod posts_testing {
             .local
             .create_post(CreatePost {
                 project_id: project.map(str::to_owned),
+                camp_id: None,
                 title: Some(title.to_string()),
                 content: content.to_string(),
                 author,
@@ -2231,10 +2203,7 @@ pub mod posts_testing {
             .await
             .unwrap()
             .unwrap_or_else(|| panic!("no fact row for {identity}"));
-        cairn_core_base::storage::get_fact(db, id)
-            .await
-            .unwrap()
-            .unwrap()
+        crate::storage::get_fact(db, id).await.unwrap().unwrap()
     }
 
     pub fn fields(row: &FactRow) -> BTreeMap<String, Value> {
@@ -2308,8 +2277,8 @@ pub mod post_relevance_testing {
     use crate::models::Post;
     use crate::orchestrator::decide_fixtures::{self, Scripted};
     use crate::routes::decision::revision;
+    use crate::storage::RowExt;
     use cairn_common::identity::{AppearanceSnapshot, PrincipalRef};
-    use cairn_core_base::storage::RowExt;
 
     use serde_json::json;
     use std::sync::Arc;
@@ -2463,14 +2432,11 @@ pub mod post_relevance_testing {
     ) -> Published {
         let post = post(orch, project, "Release notes", content, author, None).await;
         let subject = format!("cairn://posts/{}", post.id);
-        let stored = cairn_core_base::storage::latest_fact_for_subject(
-            &orch.db.local,
-            "post_created",
-            &subject,
-        )
-        .await
-        .unwrap()
-        .expect("the post's row");
+        let stored =
+            crate::storage::latest_fact_for_subject(&orch.db.local, "post_created", &subject)
+                .await
+                .unwrap()
+                .expect("the post's row");
         let stored_fields: BTreeMap<String, Value> =
             serde_json::from_str(&stored.fields_json).unwrap();
         assert!(
@@ -2479,7 +2445,7 @@ pub mod post_relevance_testing {
             stored.fields_json
         );
         drain_fact_log(orch).await;
-        let row = cairn_core_base::storage::get_fact(&orch.db.local, stored.id)
+        let row = crate::storage::get_fact(&orch.db.local, stored.id)
             .await
             .unwrap()
             .unwrap();
@@ -2548,9 +2514,9 @@ pub mod post_relevance_testing {
         woke
     }
 
-    pub async fn firings(orch: &Orchestrator) -> Vec<cairn_core_base::storage::RouteFiringRecord> {
+    pub async fn firings(orch: &Orchestrator) -> Vec<crate::storage::RouteFiringRecord> {
         let mut firings =
-            cairn_core_base::storage::list_route_firings(&orch.db.local, "workspace", ROUTE, 100)
+            crate::storage::list_route_firings(&orch.db.local, "workspace", ROUTE, 100)
                 .await
                 .unwrap();
         firings.sort_by_key(|firing| firing.seq);
@@ -2558,7 +2524,7 @@ pub mod post_relevance_testing {
     }
 
     /// The one decision record a firing's journal carries.
-    pub fn decision_record(firing: &cairn_core_base::storage::RouteFiringRecord) -> Value {
+    pub fn decision_record(firing: &crate::storage::RouteFiringRecord) -> Value {
         let history: Vec<Value> = serde_json::from_str(
             firing
                 .transforms_json
@@ -2672,11 +2638,8 @@ pub mod testing {
         .unwrap()
     }
 
-    pub async fn row(db: &cairn_core_base::storage::LocalDb, id: i64) -> FactRow {
-        cairn_core_base::storage::get_fact(db, id)
-            .await
-            .unwrap()
-            .unwrap()
+    pub async fn row(db: &crate::storage::LocalDb, id: i64) -> FactRow {
+        crate::storage::get_fact(db, id).await.unwrap().unwrap()
     }
 }
 
@@ -2721,10 +2684,10 @@ mod tests {
                 (format!("file-change:{id}"),),
                 |row| {
                     Ok((
-                        cairn_core_base::storage::RowExt::text(row, 0)?,
-                        cairn_core_base::storage::RowExt::text(row, 1)?,
-                        cairn_core_base::storage::RowExt::text(row, 2)?,
-                        cairn_core_base::storage::RowExt::text(row, 3)?,
+                        crate::storage::RowExt::text(row, 0)?,
+                        crate::storage::RowExt::text(row, 1)?,
+                        crate::storage::RowExt::text(row, 2)?,
+                        crate::storage::RowExt::text(row, 3)?,
                     ))
                 },
             )
@@ -2938,7 +2901,7 @@ mod tests {
     }
     /// A second project, key `other`, with two thread sessions:
     /// `other-watcher` and `other-writer`.
-    async fn other_project_thread(db: &cairn_core_base::storage::LocalDb) {
+    async fn other_project_thread(db: &crate::storage::LocalDb) {
         db.execute_batch(
             "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('q','w','Other','other','/tmp/other',1,1);
              INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('tq','q','ui','active',1,1);
@@ -3019,10 +2982,7 @@ mod tests {
             ]
         );
     }
-    async fn file_change_wakes(
-        db: &cairn_core_base::storage::LocalDb,
-        change: &str,
-    ) -> Vec<String> {
+    async fn file_change_wakes(db: &crate::storage::LocalDb, change: &str) -> Vec<String> {
         woken_jobs(
             db.query_opt_text(
                 "SELECT wakes_json FROM fact_log WHERE identity = ?1",

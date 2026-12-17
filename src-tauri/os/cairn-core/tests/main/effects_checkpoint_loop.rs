@@ -17,14 +17,14 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;
 
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::execution::advancement::{
     advance_execution_with_actions, rerun_checkpoint_job,
 };
+use cairn_core::internal::jj::{self, JjEnv};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::jj::{self, JjEnv};
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core::internal::services::testing::TestServicesBuilder;
+use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};

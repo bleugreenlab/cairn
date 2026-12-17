@@ -10,8 +10,8 @@ use crate::backends::codex::{
 use crate::models::{CodexRetryTerminal, RunStatus, TurnEndReason};
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::services::EventEmitter;
-use cairn_core_base::storage::LocalDb;
+use crate::services::EventEmitter;
+use crate::storage::LocalDb;
 use cairn_models::interface::session::InterruptCause;
 use std::sync::Arc;
 
@@ -397,7 +397,7 @@ fn interruption_record(
         interruption.provider_turn_id.as_deref(),
     ) {
         (Some(_), Some(session_id), Some(provider_turn_id)) => {
-            cairn_core_base::storage::run_db_blocking(move || async move {
+            crate::storage::run_db_blocking(move || async move {
                 crate::runs::watchdog_ledger::get_watchdog_lease(
                     db,
                     run_id,
@@ -487,7 +487,7 @@ pub(crate) fn interrupt_settlement(
 /// is kept.
 fn handle_codex_interrupted_turn(
     orch: &Orchestrator,
-    emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
+    emitter: &Arc<dyn crate::services::EventEmitter>,
     run_id: &str,
     cause: Option<&InterruptCause>,
     context: &CodexTurnContext,

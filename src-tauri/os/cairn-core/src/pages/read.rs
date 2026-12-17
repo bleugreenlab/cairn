@@ -81,8 +81,8 @@ use crate::callback::read_policy::{is_run_less_readable, RUN_LESS_HOST_READ_REFU
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
 use crate::resource_support::sql_policy::{referenced_tables, CatalogEntry};
+use crate::storage::{LocalDb, RowExt};
 use cairn_common::protocol::ApiClientOrigin;
-use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// Why a bridged read is being made.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +220,7 @@ impl PageReader {
         let Some(run_id) = request.run_id.as_deref().filter(|run| !run.is_empty()) else {
             return Self::Unattributed(UnattributedReader::NoOrigin);
         };
-        match cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, run_id).await
+        match crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id).await
         {
             Ok(agent) => Self::Agent(AgentReader {
                 run_id: agent.run_id,
@@ -338,7 +338,7 @@ pub(super) async fn resolve(
 ) -> Result<ResolvedPage, PageCallError> {
     let address = PageAddress::parse(page).map_err(PageCallError::BadRequest)?;
     let db = orch.db.for_project(&address.project).await;
-    let owning_project = cairn_core_base::run_context::project_id_by_key(&db, &address.project)
+    let owning_project = crate::callback::run_context::project_id_by_key(&db, &address.project)
         .await
         .map_err(PageCallError::BadRequest)?;
     if owning_project != project_id {

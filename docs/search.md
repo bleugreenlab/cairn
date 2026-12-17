@@ -38,9 +38,6 @@ the provider's declared maximum, and slices the reply. A provider with no
 result-count role returns its configured results as one page. The explicit
 provider deadline is 15 seconds.
 
-The read boundary translates legacy web-search addresses to this scope and
-returns an adjustment notice. The URI parser recognizes the canonical scope only.
-
 A project or workspace ranked search is thin when its lexical lane finds no
 places, a query word is absent from the index, or no candidate place holds all
 of two or more distinctive words. Thinness does not depend on the displayed
@@ -97,7 +94,7 @@ Indexed content, by public kind:
 | Tenets | `tenet`, `cairn://p/P/tenets/N` | Statement and rationale in force, and once answered the verdict and its comment. Earlier revisions and evidence are below. |
 | Artifacts | `artifact`, the node's or task's `/artifact` | Every stored version, each its own document at the artifact's one URI. The title is the artifact's string `title`, else its type. The body is `content`, else title and `body` together (PR bodies, reports), else `summary`, else the title. A ranked read shows one hit per artifact, labelled when the best match is in an earlier version. |
 | Chat transcripts | `chat_turn`, `.../chat/turn/T` | The `content` of `user`, `assistant`, `tool_result` and legacy `text` events, archived history included. Tool inputs, thinking, `user:seed`/`launch`/`continuation` briefings and read results are not indexed. |
-| Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `route:*`), `operator` for the operator, else `agent`. A message is found from its sender's and every recipient's thread and issue. |
+| Messages | `message`, `cairn://p/P/messages/N` | Directs, issue-channel, thread-channel and project-board messages. The title is `from SENDER to RECIPIENTS`; the role is `system` for machine notices (`system`, `main cadence`, `route:*`, camp senders), `operator` for the operator, else `agent`. A message is found from its sender's and every recipient's thread and issue. |
 | Thread database rows | `thread_row`, `cairn://p/P/THREAD/db/TABLE/PK` | Every row of a thread table with a single-column primary key, text columns as `column: value` lines. A table without such a key has no row address and is not indexed. |
 | Project files | `file`, `file:PATH?branch=main` | Each project's default-branch tree, read from its object store at a commit: the files `read` shows (no symlinks, nothing git ignores), less any path under a read refusal or a sandbox deny entry, less binaries (a NUL byte in the first 8 KiB, or not UTF-8), less data and generated files (lockfiles, minified bundles, source maps, test snapshots, JSON/JSONL/CSV/TSV over 64 KiB, anything over 1 MiB) and whatever the project's own `.cairn/searchignore` (gitignore syntax, read from the indexed commit) lists. At most the first 512 KiB of a file; a cut file's title says so. The title is the path, so `in=title` finds a file by name. Found only by a caller whose run is in that project. |
 | Library definitions | `skill`, `agent`, `recipe`, `workflow`, `response`, `route`; `cairn://skills/ID` and the like | The definitions in force in each scope (every project, and the workspace as the empty scope): rows `LibraryRoots::list` marks Active, so an untrusted project layer, a shadowed definition, a pack collision and an item a pack offers but nobody installed never enter. The body is the definition file (`SKILL.md`, the agent, recipe, response or route file, a workflow's `workflow.yaml`), capped like a file. A search finds one scope's definitions: the project it names, else the caller's run project, else (for a caller with no run) the workspace's. A project's hit addresses `cairn://p/KEY/skills/ID` (and the like), which opens that project's definition whoever reads it; a workspace hit keeps the bare `cairn://skills/ID`, which means the workspace's for the run-less caller it is shown to. A project skill can be both a `file` hit (the default branch's text) and a `skill` hit (the text in force). |
@@ -808,10 +805,7 @@ one row per stored version. Transcript hits are merged:
   date; without the split, months of a thread ranked as one place holding
   every word any of it held.
 - Each span renders as one row carrying the **peak** hit's excerpt, the number of
-  matches merged, and the turn range covered. A text span counts matching
-  events; a span only the semantic lane found counts matching turns, since that
-  lane retrieves turns, so its count says how much of the conversation was on
-  topic.
+  matches merged, and the turn range covered.
 - A span's rank is the peak hit's score plus a damped share of the rest, so a
   stretch where the query's words recur outranks a lone strong hit. This is the
   other half of the disjunction: the query lets partial matches through, and the
@@ -1063,10 +1057,7 @@ within the gap that built them; the lanes merge different hits, so their spans
 overlap rather than coincide. A place found by both keeps the text lane's row,
 because its excerpt is the passage that literally matched. Ties fall to the
 better single position, then the text lane, then the newer place and the
-address, so one corpus and one query always give one order. A result's `rank`
-is therefore an order and never a threshold: it is the text lane's score when
-only that lane answers and the fused reciprocal-rank score when both do, so its
-magnitude depends on which lanes answered.
+address, so one corpus and one query always give one order.
 
 The rule is chosen by measurement, not assumed (`resource::Fusion`; the
 evaluation scores each against the text ranking alone on both case sets):
@@ -1182,10 +1173,7 @@ comments, `agent`/`operator`/`system` for messages), `issue`, `thread`, `since`,
 `until`, and `in=title` all push down into the Tantivy query as zero-score
 clauses, so filtering never perturbs ranking. `kind=message&role=agent,operator`
 is not a filter the grammar takes (a role is one value); to leave machine
-notices out, filter `role=agent` or `role=operator`. `thread` takes everything
-under one thread: its own chat and the documents of its issues and their
-sub-issues. Library definitions are restricted the same way to the one scope
-the search covers (its project, or the workspace's empty scope).
+notices out, filter `role=agent` or `role=operator`.
 
 ## Verified operator words
 

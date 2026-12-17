@@ -1,3 +1,7 @@
+//! Integration coverage for terminal-exit wake subscriptions: the agent-facing
+//! `kind:"terminal"` subscribe alias, already-exited immediate fire, and the
+//! precise unknown-slug error.
+
 use crate::common;
 use std::process::Command;
 use std::sync::Arc;
@@ -6,10 +10,10 @@ use std::time::Duration;
 use crate::callback_fixtures::change_resource;
 use crate::common::resource_orchestrator_fixture;
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::{wakes, Orchestrator};
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::{testing::TestServicesBuilder, RealPtyFactory};
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core::internal::services::{testing::TestServicesBuilder, RealPtyFactory};
+use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use cairn_mcp::handlers::write::handle_write;
 use serde_json::{json, Value};
@@ -98,6 +102,8 @@ async fn change_resource_as_run(orch: &Orchestrator, changes: Value, run_id: &st
     handle_write(orch, &request).await
 }
 
+/// The first refusal's message in a write report. The report is JSON, so
+/// matching quoted text against the raw string would see escaped quotes.
 fn first_refusal(out: &str) -> String {
     let report: Value = serde_json::from_str(out).unwrap_or_else(|_| panic!("{out}"));
     report["failures"][0]["error"]
@@ -148,6 +154,9 @@ async fn seed_node(db: &LocalDb) {
                 params![project_id.as_str()],
             )
             .await?;
+            // A live session + run + active turn: a delivered terminal-exit wake
+            // queues a system direct against the active turn rather than
+            // spawning a live agent process in the test harness.
             conn.execute(
                 "INSERT INTO sessions(id, job_id, status, created_at, updated_at)
                  VALUES ('session-1', 'job-1', 'active', 1, 1)",
@@ -251,6 +260,7 @@ async fn subscribe_running_terminal_creates_one_shot_process_subscription() {
         term.fact_kinds.as_deref(),
         Some(&["terminal_exit".to_string()][..])
     );
+    // Source ref is the canonical terminal URI (scoped), not the bare slug.
     let source_ref = term.source_ref.as_deref().expect("process source ref");
     assert!(
         source_ref.ends_with("/terminal/run-1"),
@@ -299,6 +309,8 @@ async fn subscribe_running_terminal_creates_one_shot_process_subscription() {
             || (sub.match_phrase.is_none() && sub.state.as_str() == "unsubscribed")));
 }
 
+/// A phrase on a filter that cannot watch one is refused, and nothing is stored:
+/// a process ref that names no terminal, and a kind with no output at all.
 #[tokio::test(flavor = "current_thread")]
 async fn a_phrase_that_cannot_be_watched_is_refused_and_stores_nothing() {
     let (_t, db, orch) = resource_orchestrator_fixture().await;
@@ -334,6 +346,9 @@ async fn a_phrase_that_cannot_be_watched_is_refused_and_stores_nothing() {
     }
 }
 
+/// A selector a verb cannot carry out is refused before anything is touched: a
+/// stray key on a home wake's id (refused ahead of the thread lookup that would
+/// precede deleting it), and an `until` naming a wake kind no mute can lift on.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unusable_selector_is_refused_before_any_wake_is_touched() {
     let (_t, db, orch) = resource_orchestrator_fixture().await;
@@ -368,6 +383,7 @@ async fn an_unusable_selector_is_refused_before_any_wake_is_touched() {
         first_refusal(&out).contains("payload.until does not take kind:\"rebuild\""),
         "{out}"
     );
+    // A schedule mute has no until: it would otherwise become indefinite.
     let out = change_resource(
         &orch,
         json!([{
@@ -406,6 +422,7 @@ async fn same_slug_terminal_in_another_job_does_not_cross_wake() {
     )
     .await;
 
+    // Read back the canonical URI this subscription is keyed on.
     let subs = wakes::list_subscriptions_for_job(&db, "job-1")
         .await
         .unwrap();
@@ -415,6 +432,8 @@ async fn same_slug_terminal_in_another_job_does_not_cross_wake() {
         .and_then(|s| s.source_ref.clone())
         .expect("process source ref");
 
+    // Another job's same-slug terminal exiting (different canonical URI, same
+    // slug) must NOT wake job A and must leave its subscription intact.
     let other = wakes::route_terminal_exit_async(
         &orch,
         "run-1",
@@ -437,6 +456,7 @@ async fn same_slug_terminal_in_another_job_does_not_cross_wake() {
         "a same-slug exit in another job must not consume this subscription"
     );
 
+    // The real terminal's exit delivers and consumes the one-shot subscription.
     let mine = wakes::route_terminal_exit_async(
         &orch,
         "run-1",
@@ -471,6 +491,7 @@ async fn output_phrase_subscription_is_woken_by_exit_before_phrase() {
             .unwrap();
     }
 
+    // The terminal dies (nonzero) before ever printing "ready".
     let action = wakes::route_terminal_exit_async(
         &orch,
         "run-1",
@@ -494,6 +515,7 @@ async fn output_phrase_subscription_is_woken_by_exit_before_phrase() {
         1
     );
 
+    // One exit consumes both pending phrases.
     let subs = wakes::list_subscriptions_for_job(&db, "job-1")
         .await
         .unwrap();
@@ -524,12 +546,14 @@ async fn subscribe_unknown_terminal_errors_with_existing_slugs() {
         "error should list existing slugs: {out}"
     );
 
+    // No subscription was created for the bad slug.
     let subs = wakes::list_subscriptions_for_job(&db, "job-1")
         .await
         .unwrap();
     assert!(!subs.iter().any(|s| s.source_kind == "process"));
 }
 
+/// The (status, exit_code) a terminal row currently records for a slug.
 async fn terminal_wake_messages(db: &LocalDb, pattern: &str) -> Vec<String> {
     db.query_all(
         "SELECT content FROM messages WHERE content LIKE ?1 AND channel_type = 'direct'
@@ -560,6 +584,9 @@ async fn terminal_state(db: &LocalDb, slug: &str) -> (String, Option<i64>) {
     .unwrap()
 }
 
+/// Block until a terminal finalizes, returning its recorded exit code. Generous
+/// bound: a real PTY start goes through lease acquisition and a sandbox policy
+/// build before the command ever runs.
 async fn wait_for_terminal_exit(db: &LocalDb, slug: &str) -> Option<i64> {
     for _ in 0..200 {
         let (status, exit_code) = terminal_state(db, slug).await;
@@ -631,6 +658,9 @@ async fn project_terminal_wake_requires_agent_caller_before_spawning() {
     assert_eq!(terminal_count(&db, "no-agent").await, 0);
 }
 
+/// A process watch with a phrase on a terminal ref is the terminal output watch:
+/// it stores the one-shot phrase row and fires when the phrase is printed,
+/// rather than an all-facts process row that dropped the phrase.
 #[tokio::test(flavor = "current_thread")]
 async fn a_process_watch_with_a_phrase_fires_on_the_terminals_output() {
     if cairn_sandbox::skip_without_nested_sandbox(
@@ -666,6 +696,7 @@ async fn a_process_watch_with_a_phrase_fires_on_the_terminals_output() {
         "{response}"
     );
     assert!(response.contains("Adjusted:"), "{response}");
+    // The terminal spelling with a phrase and no `on` is the same watch.
     let response = change_resource_as_run(
         &orch,
         json!([{
@@ -693,7 +724,7 @@ async fn a_process_watch_with_a_phrase_fires_on_the_terminals_output() {
         );
     }
 
-    // WHY: split the literal so the PTY's echo of the command cannot trigger the watch.
+    // Split the literal so the PTY's echo of the command cannot trigger the watch.
     change_resource_as_run(
         &orch,
         json!([{
@@ -729,6 +760,9 @@ async fn a_process_watch_with_a_phrase_fires_on_the_terminals_output() {
     wait_for_terminal_exit(&db, "build").await;
 }
 
+/// cairn/6410, through a real PTY: a kill the job continues past (watchdog
+/// recovery) leaves the job's background terminal running for the successor;
+/// an operator kill still ends it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_recovery_kill_keeps_the_jobs_terminal_and_an_operator_kill_ends_it() {
     if cairn_sandbox::skip_without_nested_sandbox(
@@ -788,7 +822,7 @@ async fn a_recovery_kill_keeps_the_jobs_terminal_and_an_operator_kill_ends_it() 
     }
 
     for (suffix, expected_count) in [("SECOND", 1), ("FIRST", 2)] {
-        // WHY: split the literal so the PTY's echo of the command cannot trigger the watch.
+        // Split the literal so the PTY's echo of the command cannot trigger the watch.
         change_resource_as_run(
             &orch,
             json!([{
@@ -816,6 +850,8 @@ async fn a_recovery_kill_keeps_the_jobs_terminal_and_an_operator_kill_ends_it() 
         .expect("output match queued");
     }
 
+    // A trailing marker proves the reader processed the repeated first phrase
+    // before we check that it did not queue a third match.
     change_resource_as_run(&orch, json!([{
         "target": wake_uri,
         "mode": "append",

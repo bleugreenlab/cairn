@@ -5,7 +5,7 @@ use crate::agent_process::process::{JobPauseState, ProcessIdentity, ProcessTurnO
 use crate::execution::jobs::GoalReconciliation;
 use crate::models::{CodexRetryTerminal, RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, RowExt};
+use crate::storage::{run_db_blocking, RowExt};
 
 use super::common::*;
 use super::review_push::{emit_for_turn_end, spawn_checks_settled_edge, spawn_turn_end_checks};
@@ -305,7 +305,7 @@ fn tail_still_owns_head(orch: &Orchestrator, job_id: &str, turn_id: Option<&str>
         let dbs = orch.db.clone();
         let (job_id, turn_id) = (job_id.to_string(), turn_id.to_string());
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.query_opt_i64(
@@ -433,13 +433,6 @@ pub(super) fn run_turn_end_tail(orch: &Orchestrator, order: &TailOrder) -> TailR
                 settle_missing_handoff(orch, job_id, run_id)
             });
         }
-        if tail_may_run(&mut tail, orch, job_id, turn_id, "operator_command_nudge") {
-            tail.fallible_step(orch, "operator_command_nudge", || {
-                turn_id.is_none_or(|turn_id| {
-                    settle_operator_command_nudge(orch, job_id, run_id, turn_id)
-                })
-            });
-        }
         if tail.pending("goal_reconcile") {
             // The head check and the goal request share launch authority, so a
             // warm delivery (which lifts a paused goal under the same lock)
@@ -537,20 +530,16 @@ pub(crate) fn release_process_admission(orch: &Orchestrator, run_id: &str) -> bo
         let launch_key = claim.launch_key.clone();
         let workspace = workspace.clone();
         move || async move {
-            cairn_core_base::storage::get_admission_request_by_launch_key(
-                &db,
-                &workspace,
-                &launch_key,
-            )
-            .await
-            .map(|request| request.map(|request| request.resource_lane))
-            .map_err(|error| error.to_string())
+            crate::storage::get_admission_request_by_launch_key(&db, &workspace, &launch_key)
+                .await
+                .map(|request| request.map(|request| request.resource_lane))
+                .map_err(|error| error.to_string())
         }
     })
     .ok()
     .flatten();
     let result = run_db_blocking(move || async move {
-        cairn_core_base::storage::finish_admission_by_launch_key(
+        crate::storage::finish_admission_by_launch_key(
             &db,
             &claim.workspace_key,
             &claim.launch_key,
@@ -680,7 +669,7 @@ fn maybe_journal_call_result(orch: &Orchestrator, run_id: &str, job_id: Option<&
             // a Failure (replays as `null`), mirroring the `?wait` terminal mapping.
             // The call's artifact lives in the run's owning database (a team run in
             // its replica); route to it rather than assuming private.
-            let owning = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            let owning = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .unwrap_or_else(|_| dbs.local.clone());
             // Scoped to the call's CONTRACTED return artifact (not any artifact
@@ -831,34 +820,6 @@ fn settle_missing_return(orch: &Orchestrator, job_id: &str, run_id: &str) -> boo
         }
     }
     true
-}
-
-fn settle_operator_command_nudge(
-    orch: &Orchestrator,
-    job_id: &str,
-    run_id: &str,
-    turn_id: &str,
-) -> bool {
-    use crate::execution::operator_command_handoff::{
-        settle_operator_command_handoff, CommandHandoff,
-    };
-
-    match settle_operator_command_handoff(orch, job_id, run_id, turn_id) {
-        Ok(CommandHandoff::Nudged) => {
-            log::info!("Queued operator command nudge for job {job_id}, turn {turn_id}");
-            let _ = orch.services.emitter.emit(
-                "db-change",
-                serde_json::json!({"table": "messages", "action": "insert"}),
-            );
-            orch.notifier.emit_change("attention_pushes");
-            true
-        }
-        Ok(CommandHandoff::NotApplicable) => true,
-        Err(error) => {
-            log::warn!("Failed to settle operator command nudge for turn {turn_id}: {error}");
-            false
-        }
-    }
 }
 
 /// A recipe node owes its declared terminal artifact: settle a turn end that
@@ -1056,7 +1017,7 @@ pub fn record_run_failure_if_active(
     run_db_blocking({
         let dbs = orch.db.clone();
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             db.write(|conn| {
@@ -1094,7 +1055,7 @@ pub(super) fn record_codex_retry_terminal(
         cause.explanation(),
     );
     run_db_blocking(|| async {
-        let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+        let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
             .await
             .map_err(|error| error.to_string())?;
         db.write(|conn| {
@@ -1135,11 +1096,11 @@ pub(super) fn record_codex_retry_terminal(
 
 /// Keep `cause` as the reason a still-active run is failing, before anything
 /// settles on its failure. The cause is made safe first
-/// ([`cairn_core_base::security::sanitize::failure_cause`]): it reaches another agent's
+/// ([`crate::security::sanitize::failure_cause`]): it reaches another agent's
 /// prompt. Written through [`record_run_failure_if_active`], so a run another
 /// owner already settled, or one that already carries a cause, keeps its own.
 pub fn record_run_cause_if_active(orch: &Orchestrator, run_id: &str, cause: &str) {
-    let Some(cause) = cairn_core_base::security::sanitize::failure_cause(cause) else {
+    let Some(cause) = crate::security::sanitize::failure_cause(cause) else {
         return;
     };
     if let Err(error) = record_run_failure_if_active(orch, run_id, None, &cause) {
@@ -1150,32 +1111,23 @@ pub fn record_run_cause_if_active(orch: &Orchestrator, run_id: &str, cause: &str
 /// Settle a turn that ended because its provider account is depleted.
 ///
 /// The turn is interrupted, never completed: the account produced no finished
-/// work, so recompute must not derive the job Complete or advance the DAG. With
-/// a tool call in flight it waits for an explicit continue, as a hold would;
-/// otherwise a later wake may continue it. The spent credentials' process is
-/// stopped first, so a flushed delivery cold-launches on whatever account the
-/// session pin names by then — the caller persists health and the pin first.
-pub fn interrupt_run_for_provider_depletion(
-    orch: &Orchestrator,
-    run_id: &str,
-    tool_in_flight: bool,
-) {
-    let end_reason = if tool_in_flight {
-        TurnEndReason::ProviderDepletedToolInFlight
-    } else {
-        TurnEndReason::ProviderDepleted
-    };
+/// work, so recompute must not derive the job Complete or advance the DAG. The
+/// process holding the spent credentials is stopped before finalization, so a
+/// queued delivery that finalization flushes cold-launches on whatever account
+/// the session pin names by then — the caller persists health and the
+/// replacement pin first.
+pub fn interrupt_run_for_provider_depletion(orch: &Orchestrator, run_id: &str) {
     let turn_id = orch
         .process_state
         .get_current_turn_id(run_id)
         .or_else(|| current_turn_id_for_run(orch, run_id));
     if let Some(turn_id) = turn_id.as_deref() {
-        if let Err(error) = interrupt_turn(orch, turn_id, Some(end_reason)) {
+        if let Err(error) = interrupt_turn(orch, turn_id, Some(TurnEndReason::ProviderDepleted)) {
             log::warn!("Failed to interrupt depleted turn {turn_id} for run {run_id}: {error}");
         }
     }
     release_and_stop_process(orch, run_id);
-    // The turn already ended depleted, which finalization's cut-off
+    // The turn already ended `provider_depleted`, which finalization's cut-off
     // gate does not read as cut off: answer the calls the stopped process left
     // open here, before finalization can flush a delivery into a successor.
     if let Some(turn_id) = turn_id.as_deref() {
@@ -1550,7 +1502,7 @@ fn settle_finalized_run(
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         move || async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             cairn_workflow::transitions::run::settle_run(&db, &run_id, status)
@@ -1662,7 +1614,7 @@ fn finalize_run_inner(
             let dbs = orch.db.clone();
             let turn_id = turn_id.to_string();
             move || async move {
-                let db = cairn_core_base::routing::owning_db_for_turn(&dbs, &turn_id)
+                let db = crate::execution::routing::owning_db_for_turn(&dbs, &turn_id)
                     .await
                     .map_err(|error| error.to_string())?;
                 db.query_opt_text(
@@ -2035,7 +1987,7 @@ fn superseded_run_reason(orch: &Orchestrator, run_id: &str) -> Option<String> {
     let dbs = orch.db.clone();
     let run = run_id.to_string();
     let fence = run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run)
+        let db = crate::execution::routing::owning_db_for_run(&dbs, &run)
             .await
             .map_err(|error| error.to_string())?;
         crate::execution::canonical::fence_for_run(&db, &run)
@@ -2106,7 +2058,7 @@ pub fn handle_session_crash(orch: &Orchestrator, run_id: &str) -> Option<DigestR
     let log_run_id = run_id.to_string();
     let query_run_id = run_id.to_string();
     let run_info = run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_run(&dbs, &query_run_id)
+        let db = crate::execution::routing::owning_db_for_run(&dbs, &query_run_id)
             .await
             .map_err(|e| e.to_string())?;
         db.read(|conn| {

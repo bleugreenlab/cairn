@@ -1,8 +1,12 @@
+//! The resolution algorithm over a toy item, independent of any one kind's
+//! file format. Every real kind's loader is exercised in cairn-core.
+
 use super::test_support::*;
 use super::*;
 use serde_json::json;
 use tempfile::TempDir;
 
+/// A definition whose body is `prose|tools`.
 #[derive(Debug, Clone)]
 struct Toy {
     id: String,
@@ -147,11 +151,13 @@ fn a_trusted_projects_definition_is_in_force_whatever_authority_it_carries() {
     let resolved = f.resolve(ProjectTrust::Trusted, "review").unwrap();
     assert_eq!(resolved.item.prose, "repo");
 
+    // A later change to an authority field takes effect with nothing asked.
     write_item(&project_root(&f.project), KIND, "review", "repo v2|Bash");
     let resolved = f.resolve(ProjectTrust::Trusted, "review").unwrap();
     assert_eq!(resolved.item.tools, "Bash");
     assert_eq!(resolved.origin, Origin::Project { key: "demo".into() });
 
+    // So does a new definition carrying authority.
     write_item(&project_root(&f.project), KIND, "fresh", "p|Bash");
     assert!(f.resolve(ProjectTrust::Trusted, "fresh").is_ok());
     let listed = f
@@ -176,6 +182,7 @@ fn a_two_pack_collision_is_refused_naming_both_until_something_local_defines_it(
         .unwrap();
     assert!(active(listed).is_empty());
 
+    // Either address still names its own pack's version.
     let pinned = f
         .resolve(ProjectTrust::Untrusted, "cairn://packs/beta/agents/pdf")
         .unwrap();
@@ -201,6 +208,8 @@ fn the_pack_address_pins_the_packs_version_and_a_removed_item_is_named() {
     install_pack_lock(&f.workspace, "core", &[(KIND, "build")]);
     f.resolve(ProjectTrust::Untrusted, "cairn://packs/core/agents/build")
         .unwrap_err();
+    // The bare name falls to the workspace, and a removed item resolves for
+    // nothing else either.
     std::fs::remove_file(f.workspace.join("agents/build.md")).unwrap();
     assert!(f
         .resolve(ProjectTrust::Untrusted, "build")
@@ -211,8 +220,10 @@ fn the_pack_address_pins_the_packs_version_and_a_removed_item_is_named() {
     assert!(LibraryRef::parse(KIND, "cairn://packs/core").is_err());
 }
 
+/// The address `pack_item_uri` prints for every kind is one the cairn://
+/// grammar reads back as that item, and `LibraryRef::parse` pins it.
 #[test]
-fn pack_item_uri_round_trips_through_parse() {
+fn every_library_kind_round_trips_through_the_cairn_uri_grammar() {
     for kind in LibraryKind::ALL {
         let uri = pack_item_uri("core", kind, "build");
         assert_eq!(
@@ -317,10 +328,12 @@ fn a_missing_pinned_view_refuses_instead_of_falling_through() {
         trust: ProjectTrust::Trusted,
         pinned: true,
     });
+    // A present view that declares nothing is just that.
     let resolved = roots
         .resolve(KIND, &LibraryRef::Bare("shared".into()), load)
         .unwrap();
     assert_eq!(resolved.origin, Origin::Workspace);
+    // A view that is gone is never read as declaring nothing.
     std::fs::remove_dir_all(&view).unwrap();
     assert!(matches!(
         roots.resolve(KIND, &LibraryRef::Bare("shared".into()), load),

@@ -99,10 +99,10 @@ pub async fn for_branch(
     project_id: &str,
     branch: &str,
 ) -> Result<bool, String> {
-    let db = cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
+    let db = crate::projects::crud::owning_db(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
-    let project = cairn_core_base::projects::crud::get_db(&db, project_id)
+    let project = crate::projects::crud::get_db(&db, project_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("no project {project_id}"))?;
@@ -138,7 +138,7 @@ pub async fn for_landing(
     candidate: &str,
 ) -> Option<bool> {
     let judged = async {
-        let trusted = cairn_core_base::diff::live_branch_range(
+        let trusted = crate::diff::live_branch_range(
             &orch.jj_binary_path,
             &orch.config_dir,
             repo,
@@ -146,7 +146,7 @@ pub async fn for_landing(
             default_branch,
         )
         .await?;
-        let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project)
+        let db = crate::execution::routing::owning_db_for_project(&orch.db, project)
             .await
             .map_err(|error| error.to_string())?;
         let config = crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -156,9 +156,9 @@ pub async fn for_landing(
         )
         .await?;
         let relevance = settings_at(&config.source(), repo, &trusted.tip)?;
-        let objects = cairn_core_base::storage::ObjectStore::new(repo, None)
+        let objects = crate::storage::ObjectStore::new(repo, None)
             .map_err(|error| format!("read the landed diff: {error}"))?;
-        let changed = cairn_core_base::storage::range_changed_paths(&objects, base, candidate)?;
+        let changed = crate::storage::range_changed_paths(&objects, base, candidate)?;
         Ok::<_, String>(relevance.matches(changed.iter().map(String::as_str)))
     };
     match judged.await {
@@ -258,7 +258,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn landing_relevance_reads_the_trusted_policy_over_the_real_store() {
-        use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+        use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
         let Some(bin) = jj_bin() else {
             eprintln!("skipping preview relevance real-store test: jj not resolvable");
             return;
@@ -288,8 +288,7 @@ mod tests {
         let backend_tip = head();
         git(repo.path(), &["checkout", "-q", "main"]);
 
-        let db =
-            cairn_core_base::storage::migrated_test_db("preview-relevance-real-store.db").await;
+        let db = crate::storage::migrated_test_db("preview-relevance-real-store.db").await;
         db.execute(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at) \
              VALUES ('proj-1', 'default', 'Project', 'proj', ?1, 'main', 1, 1)",
@@ -299,16 +298,15 @@ mod tests {
         .unwrap();
         let config = tempfile::tempdir().unwrap();
         let index =
-            cairn_core_base::storage::SearchIndex::open_or_create(config.path().join("search"))
-                .unwrap();
+            crate::storage::SearchIndex::open_or_create(config.path().join("search")).unwrap();
         let orch = Orchestrator::builder(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
+            std::sync::Arc::new(crate::db::DbState::new(
                 std::sync::Arc::new(db),
                 std::sync::Arc::new(index),
             )),
             std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new()
-                    .with_git(cairn_core_base::services::RealGitClient)
+                crate::services::testing::TestServicesBuilder::new()
+                    .with_git(crate::services::RealGitClient)
                     .build(),
             ),
             config.path().to_path_buf(),
@@ -316,9 +314,9 @@ mod tests {
         )
         .jj_binary_path(bin)
         .build();
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo.path());
-        cairn_core_base::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = crate::jj::project_store_dir(&orch.config_dir, repo.path());
+        crate::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
         let judge = |default_branch: &'static str, tip: String| {
             let (orch, repo, base) = (&orch, repo.path(), base.clone());
             async move { for_landing(orch, "proj-1", repo, default_branch, &base, &tip).await }
@@ -338,7 +336,7 @@ mod tests {
         let creator = cairn_common::identity::PrincipalRef::Machine {
             device_id: "config-operator".into(),
         };
-        let config_store = cairn_core_base::project_config_store::ProjectConfigStore::initialize(
+        let config_store = crate::config::project_config_store::ProjectConfigStore::initialize(
             &orch.config_dir,
             "proj-1",
             &creator,
@@ -350,7 +348,7 @@ mod tests {
                 empty.sha(),
                 &creator,
                 "Narrow preview policy",
-                &[cairn_core_base::project_config_store::StoreEffect::Write {
+                &[crate::config::project_config_store::StoreEffect::Write {
                     path: "config.yaml".into(),
                     bytes: b"previews: { required: { impact: [] } }".to_vec(),
                 }],

@@ -1,3 +1,5 @@
+//! Run state transitions.
+
 use crate::models::RunStatus;
 use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -5,6 +7,14 @@ use cairn_platform::services::emitter::EventEmitter;
 
 use super::TransitionError;
 
+/// Validate and execute a run status transition. Every run-status change goes
+/// through here, so a side effect of settling a run belongs in this function.
+///
+/// The current status is read inside the same write transaction as the UPDATE.
+/// A read in a separate transaction lets a concurrent transition land between
+/// validation and write, so two settlers could each see `live` and both write;
+/// inside the write, a retried conflict re-reads the settled status and is
+/// refused as "transition not allowed".
 pub async fn transition_run(
     db: &LocalDb,
     run_id: &str,
@@ -16,8 +26,8 @@ pub async fn transition_run(
     Ok(from)
 }
 
-// WHY: publishing re-enters consumers that take launch authority, so the caller
-// publishes the returned change after releasing it.
+/// Commit a run transition without publishing to reentrant consumers. The caller
+/// publishes the returned change after releasing its launch authority.
 pub async fn settle_run(
     db: &LocalDb,
     run_id: &str,
@@ -36,8 +46,6 @@ pub async fn settle_run(
             let run_id = run_id_owned.clone();
             let to = to.clone();
             Box::pin(async move {
-                // WHY: the status is read inside the write so two concurrent settlers cannot both
-                // see `live`; the loser re-reads the settled status and is refused.
                 let mut rows = conn
                     .query(
                         "SELECT status FROM runs WHERE id = ?1 LIMIT 1",
@@ -78,6 +86,10 @@ pub async fn settle_run(
                             params![to.to_string(), now, now, run_id.as_str()],
                         )
                         .await?;
+                        // A run that ends while its launch is still queued (stopped,
+                        // killed, or failed to start) withdraws that queue entry in
+                        // the same write, so the promoter never leases a dead launch,
+                        // and returns the attention the launch's turn was to carry.
                         if let Some(withdrawn) =
                             cairn_db::storage::withdraw_queued_ordinary_admission(
                                 conn,
@@ -109,8 +121,8 @@ pub async fn settle_run(
         .map_err(|error| refusal("unknown".to_string(), format!("DB error: {error}")))?;
     let (from, admission_withdrawn) = outcome.map_err(|(from, reason)| refusal(from, reason))?;
 
-    // WHY: signal only after the withdrawal commits; an earlier signal lets the admission
-    // cache refill from the queue as it stood before the withdrawal.
+    // The withdrawal freed a queue position; wake the promoter only after the
+    // write that made it has committed.
     if admission_withdrawn {
         db.provider_admission_changed();
     }
@@ -118,6 +130,7 @@ pub async fn settle_run(
     Ok((from, change))
 }
 
+/// Set exit_reason on a run.
 pub async fn set_exit_reason(db: &LocalDb, run_id: &str, reason: &str) -> Result<(), String> {
     let run_id = run_id.to_string();
     let reason = reason.to_string();
@@ -138,6 +151,7 @@ pub async fn set_exit_reason(db: &LocalDb, run_id: &str, reason: &str) -> Result
     .map_err(|e| format!("Failed to set exit_reason on run: {e}"))
 }
 
+/// The run state machine: a run starts, may go live, and ends exactly once.
 fn run_transition_allowed(from: &RunStatus, to: &RunStatus) -> bool {
     matches!(
         (from, to),
@@ -199,6 +213,9 @@ mod tests {
         assert_eq!(unparseable.from, "bogus");
     }
 
+    /// Two settlers race on one live run. Because the status is read inside the
+    /// write, exactly one ends the run and the other is refused; a read outside
+    /// the write would let both see `live` and both write.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_settlers_end_a_run_exactly_once() {
         for round in 0..8 {

@@ -1,3 +1,5 @@
+//! Store-backed snapshots of the facts an address names.
+
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
@@ -77,7 +79,6 @@ fn status_source(kind: K) -> StatusSource {
         | K::ProjectMap
         | K::ProjectHome
         | K::ProjectNotices
-        | K::ProjectAll
         | K::ProjectCheckResults
         | K::ProjectVcsDiff
         | K::ProjectVcsAncestry
@@ -111,6 +112,9 @@ fn status_source(kind: K) -> StatusSource {
         | K::Posts
         | K::ProjectPosts
         | K::ProjectTenets
+        | K::ProjectCamps
+        | K::ProjectCampMembers
+        | K::ProjectCampPosts
         | K::ProjectQueue
         | K::ProjectHeadlines
         | K::ProjectImages
@@ -230,6 +234,7 @@ fn status_source(kind: K) -> StatusSource {
         K::Project
         | K::Post
         | K::PostComment
+        | K::ProjectCamp
         | K::ProjectRequest
         | K::Thread
         | K::ThreadService
@@ -753,6 +758,8 @@ async fn read_scoped(
     Ok(facts)
 }
 
+/// Resolve one generation of the address chain. Shared prefixes and aliases
+/// feed the same bound key only once, regardless of how many targets use it.
 async fn advance(
     conn: &TrackedConnection,
     step: &'static KeyStep,

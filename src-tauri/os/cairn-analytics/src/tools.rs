@@ -1,3 +1,7 @@
+//! Tool-usage analytics: error rate, usage heatmap, target-shape breakdown,
+//! tool-call and tool-time mixes, run wall-time composition, command durations,
+//! and session durations.
+
 use cairn_db::storage::{DbResult, LocalDb};
 
 use super::queries;
@@ -7,6 +11,7 @@ use super::types::{
     ToolMixPoint, ToolTimeMixPoint,
 };
 
+/// Tool-call error rate over time (errors / total per bucket).
 pub async fn tool_error_rate(
     db: &LocalDb,
     scope: &Scope,
@@ -29,6 +34,10 @@ pub async fn tool_error_rate(
         .collect())
 }
 
+/// Billable-token usage heatmap by local-time day-of-week and hour, summed from
+/// the hour-grain `token_rollup`. `tz_offset_minutes` is the user's offset from
+/// UTC (`-getTimezoneOffset()`), converted to seconds and applied inside
+/// `strftime` so "when work happens" reads in local time.
 pub async fn usage_heatmap(
     db: &LocalDb,
     scope: &Scope,
@@ -46,6 +55,7 @@ pub async fn usage_heatmap(
         .collect())
 }
 
+/// Target-shape activity, per-shape error rate, and the most-targeted resources.
 pub async fn target_breakdown(
     db: &LocalDb,
     scope: &Scope,
@@ -76,6 +86,8 @@ pub async fn target_breakdown(
     })
 }
 
+/// Average tool calls per session over time. Powered by the tool-invocation
+/// rollup (Tier B), so it returns empty until the index is built.
 pub async fn avg_tool_calls_per_session(
     db: &LocalDb,
     scope: &Scope,
@@ -93,6 +105,7 @@ pub async fn avg_tool_calls_per_session(
         .collect())
 }
 
+/// Tool-call frequency by verb over time.
 pub async fn tool_mix(
     db: &LocalDb,
     scope: &Scope,
@@ -110,6 +123,8 @@ pub async fn tool_mix(
         .collect())
 }
 
+/// Agent-time composition: minutes with model output, split into tool execution
+/// and the remainder (model generation plus orchestration overhead).
 pub async fn time_composition(
     db: &LocalDb,
     scope: &Scope,
@@ -129,6 +144,7 @@ pub async fn time_composition(
         .collect())
 }
 
+/// Tool execution seconds by verb over time.
 pub async fn tool_time_mix(
     db: &LocalDb,
     scope: &Scope,
@@ -147,6 +163,7 @@ pub async fn tool_time_mix(
         .collect())
 }
 
+/// Slowest target shapes by total tool-execution time.
 pub async fn command_durations(
     db: &LocalDb,
     scope: &Scope,
@@ -170,6 +187,8 @@ pub async fn command_durations(
         .collect())
 }
 
+/// Average agent time per session over time: minutes with model output, not
+/// session lifetime.
 pub async fn session_durations(
     db: &LocalDb,
     scope: &Scope,

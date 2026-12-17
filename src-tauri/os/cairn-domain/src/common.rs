@@ -1,11 +1,19 @@
+//! Common types used across the application.
+
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
+/// Model identifier for any agent backend.
+///
+/// A thin wrapper around a string that works uniformly across backends.
+/// Well-known aliases (sonnet, opus, haiku) are provided as constants,
+/// but any string is accepted — the backend interprets it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(transparent)]
 pub struct Model(String);
 
 impl Model {
+    // Well-known Claude aliases
     pub const SONNET: &str = "sonnet";
     pub const OPUS: &str = "opus";
     pub const HAIKU: &str = "haiku";
@@ -18,6 +26,7 @@ impl Model {
         Self(s.into())
     }
 
+    /// The raw model identifier string.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -55,6 +64,14 @@ impl From<String> for Model {
     }
 }
 
+/// One option of the single model dropdown: a concrete model bound to the
+/// backend that serves it.
+///
+/// Model and backend are not independent axes — every option a user picks fully
+/// determines its backend, so a resolved choice travels as one atomic value
+/// everywhere it appears. `RuntimeExtras` stays separate, being genuinely
+/// orthogonal. No code path holds a free-floating model next to a separate
+/// backend; the pair is always this struct.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct ModelSelection {
@@ -71,6 +88,7 @@ impl ModelSelection {
     }
 }
 
+/// Merge type for pull requests
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum MergeType {
@@ -133,6 +151,10 @@ mod tests {
     }
 }
 
+/// A single preset: concrete model + backend-specific options.
+///
+/// Presets are configured per-backend per-tier in workspace settings.
+/// Example: `codex/md` → `{ model: "gpt-5.6-terra", options: { reasoningEffort: "medium" } }`
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", from = "PresetFile")]
 pub struct Preset {
@@ -174,10 +196,6 @@ struct PresetFile {
     #[serde(default)]
     reasoning_effort: Option<String>,
     #[serde(default)]
-    #[allow(
-        dead_code,
-        reason = "presets written before effort replaced the thinking budget carry this key; it is accepted and ignored"
-    )]
     max_thinking_tokens: Option<i32>,
 }
 
@@ -189,6 +207,7 @@ impl From<PresetFile> for Preset {
                 .entry("reasoningEffort".to_string())
                 .or_insert(PresetOptionValue::Str(effort));
         }
+        let _ = file.max_thinking_tokens; // Intentionally discarded.
         Preset {
             model: file.model,
             options,
@@ -197,6 +216,7 @@ impl From<PresetFile> for Preset {
 }
 
 impl Preset {
+    /// Convert this preset's options into backend runtime extras.
     pub fn to_extras(&self) -> RuntimeExtras {
         RuntimeExtras {
             max_thinking_tokens: None,
@@ -221,19 +241,28 @@ impl Preset {
     }
 }
 
+/// Backend-specific runtime parameters.
+///
+/// These can be set at the agent level and override workspace defaults.
+/// Both Claude and Codex now select reasoning via `reasoning_effort`
+/// (Claude's CLI replaced `--max-thinking-tokens` with `--effort`).
+/// `max_thinking_tokens` is retained only for backward-compatible
+/// deserialization of older Claude presets; it is no longer sent to the CLI.
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct RuntimeExtras {
-    // WHY: older Claude presets and launch rows carry this budget; the Claude backend
-    // reads it as effort high and never passes it to the CLI.
+    /// Legacy Claude budget — deserialized for compat, mapped to effort "high".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max_thinking_tokens: Option<i32>,
+    /// Reasoning effort ("low", "medium", "high", "xhigh", "max"; None = backend default)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning_effort: Option<String>,
+    /// Service tier request id. Codex fast mode uses "priority".
     #[serde(skip_serializing_if = "Option::is_none")]
     pub service_tier: Option<String>,
 }
 
+/// Detail level for tool call display in chat transcripts
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ToolDetailLevel {
@@ -253,6 +282,7 @@ impl std::fmt::Display for ToolDetailLevel {
     }
 }
 
+/// Base text scale for transcript markdown.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TranscriptTextSize {
@@ -263,6 +293,7 @@ pub enum TranscriptTextSize {
     Largest,
 }
 
+/// Vertical rhythm preset for transcript markdown.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TranscriptDensity {
@@ -272,6 +303,7 @@ pub enum TranscriptDensity {
     Relaxed,
 }
 
+/// Display mode for thinking blocks in chat transcripts
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ThinkingDisplayMode {

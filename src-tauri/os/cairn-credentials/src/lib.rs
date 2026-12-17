@@ -1,3 +1,7 @@
+//! Provider accounts, credential selection, and durable credential storage.
+//!
+//! Runtime attribution and session binding are assembled by the host.
+
 mod account_secrets;
 pub mod crypto;
 mod handle;
@@ -5,6 +9,9 @@ mod plan;
 pub mod sign_in;
 pub mod store;
 
+/// The machine-wide lease, which serializes this crate's store writers and the
+/// spenders of single-use refresh credentials. It lives with the secret store,
+/// whose writers take it too.
 pub use cairn_secret_store::lease;
 
 pub use account_secrets::{account_secrets, install_account_secrets, AccountSecrets};
@@ -17,6 +24,7 @@ pub use sign_in::{SignInExpiry, SignInExpirySource, SignInStage};
 use cairn_models_types::image::ImageCapabilities;
 use serde::{Deserialize, Serialize};
 
+/// Authentication selected for the provider runtimes in a session.
 #[derive(Debug, Clone)]
 pub struct ProviderCredentials {
     pub claude_auth: Option<ClaudeAuth>,
@@ -34,9 +42,11 @@ pub struct RoutedAccountDiagnostic {
     pub blocked_until: Option<i64>,
     pub live_windows: Vec<cairn_models_types::usage::ProviderUsageWindow>,
     pub rejection: Option<String>,
+    /// What `rejection` says, as a kind a caller can act on.
     pub cause: Option<RejectionCause>,
 }
 
+/// Why routing set one account aside.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RejectionCause {
@@ -46,17 +56,25 @@ pub enum RejectionCause {
     NotRoutable,
     IncompatibleBackend,
     SignedOut,
+    /// Held for something only an operator's act clears (credits, terms).
     Held,
+    /// A provider block that has not lapsed.
     Blocked,
+    /// A usage window applying to the model is empty.
     NoHeadroom,
 }
 
 impl RejectionCause {
+    /// Whether the account is only out of supply: a window that resets, a
+    /// block that lapses, or a hold a top-up or acceptance clears, each of
+    /// which shows up as a change to the credential store. A signed-out or
+    /// incompatible account is configuration, which waiting never cures.
     pub fn is_supply(self) -> bool {
         matches!(self, Self::Held | Self::Blocked | Self::NoHeadroom)
     }
 }
 
+/// Sampling controls understood by OpenAI-compatible inference servers.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub struct CustomSampling {
@@ -79,10 +97,22 @@ impl CustomSampling {
     }
 }
 
+/// Claude authentication method.
+///
+/// Subscription auth is a Cairn-managed profile and nothing else. Every
+/// claude-backend session runs against an explicit `CLAUDE_CONFIG_DIR`, so no
+/// session can land on whichever account happens to be signed in at the user
+/// level — that ambient account is invisible to usage routing and cannot be
+/// switched away from when it runs out. An API key stays a first-class
+/// alternative because it is a credential Cairn holds and can attribute.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum ClaudeAuth {
+    /// API key (personal or org-provided)
     ApiKey(String),
+    /// A Cairn-managed Claude account. Its tokens, and where its CLI home
+    /// lives, are subscription mechanics, asked of
+    /// `Subscriptions::claude_session_credential` at spawn.
     ManagedProfile { account_id: String },
 }
 
@@ -99,6 +129,7 @@ impl std::fmt::Debug for ClaudeAuth {
 }
 
 impl ClaudeAuth {
+    /// Get the raw token/key value.
     pub fn value(&self) -> &str {
         match self {
             ClaudeAuth::ApiKey(v) => v,
@@ -107,10 +138,13 @@ impl ClaudeAuth {
     }
 }
 
+/// Codex/OpenAI authentication method.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type", content = "value", rename_all = "snake_case")]
 pub enum CodexAuth {
+    /// ChatGPT OAuth — stores full auth.json contents (JSON string)
     OAuthToken(String),
+    /// OpenAI API key
     ApiKey(String),
 }
 
@@ -125,6 +159,7 @@ impl std::fmt::Debug for CodexAuth {
 }
 
 impl CodexAuth {
+    /// Get the raw token/key/json value.
     pub fn value(&self) -> &str {
         match self {
             CodexAuth::OAuthToken(v) | CodexAuth::ApiKey(v) => v,
@@ -132,17 +167,33 @@ impl CodexAuth {
     }
 }
 
+// === Multi-account provider model (v2) ===
+
+/// How an account was discovered/configured.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AccountSource {
+    /// User explicitly configured via settings UI
     Configured,
+    /// Provided by cairn-server (future — team credentials)
     Server,
 }
 
+/// Which of Actual's two ways of reaching the same clusters a target uses.
+///
+/// This is stored rather than inferred from the presence of a credential. A
+/// relay target whose key has been cleared is a *misconfigured relay target*,
+/// which needs to be reported as exactly that; inferring the kind from the key
+/// would let it masquerade as a local instance that happens to point at
+/// `api.actual.inc`, and the readiness message the user got would be wrong.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ActualTargetKind {
+    /// An Actual instance on a machine reachable directly. Loopback needs no
+    /// per-request credential.
     Local,
+    /// Actual's end-to-end Private Relay, which needs an `ac_` inference
+    /// credential and optionally pins one cluster.
     Relay,
 }
 
@@ -155,49 +206,116 @@ impl ActualTargetKind {
     }
 }
 
+/// Authentication credential for a provider account.
+///
+/// `Debug` is written by hand and redacts every secret, because accounts are
+/// formatted into panics, test failures and log lines that outlive the moment
+/// a credential is used.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum ProviderAuth {
+    /// API key — works with both CLI and Native backends
     #[serde(rename = "api_key")]
     ApiKey { value: String },
+    /// OAuth token — CLI-specific (Claude OAuth, ChatGPT OAuth)
     #[serde(rename = "oauth_token", alias = "o_auth_token")]
     OAuthToken { value: String },
+    /// Provider host URL. This is connection metadata, not a secret.
     #[serde(rename = "base_url")]
     BaseUrl { url: String },
+    /// One Actual target: where to reach it, the credential it needs, and the
+    /// cluster it pins — held together as one fact.
+    ///
+    /// These three are inseparable in practice. A relay key is meaningless
+    /// against a loopback endpoint, and a cluster id only means anything paired
+    /// with the credential whose account can see that cluster. Splitting the
+    /// cluster id out into global settings (the shape this deliberately avoids)
+    /// would let a second target silently inherit a pin belonging to the first.
     #[serde(rename = "actual_target", rename_all = "camelCase")]
     ActualTarget {
         kind: ActualTargetKind,
         base_url: String,
+        /// The `ac_` inference credential. Required for relay targets, absent
+        /// for loopback ones, which take no per-request auth.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<String>,
+        /// Optional `X-Cluster-ID` pin. Operator-supplied: Actual's documented
+        /// cluster-listing endpoint is not served by the public relay, so Cairn
+        /// cannot enumerate clusters to choose from.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         cluster_id: Option<String>,
     },
+    /// Cairn-managed Claude subscription account. Its CLI home's path is
+    /// derived from the account id; its OAuth tokens live here, not there.
+    ///
+    /// `oauth` is the CLI's `claudeAiOauth` object, held verbatim as JSON plus
+    /// Cairn's own rotation fields (see `cairn_models::claude::tokens`). `None`
+    /// means the account has not been harvested from its home yet, or has been
+    /// signed out. The CLI itself only ever receives the access token, so the
+    /// refresh token is spent by Cairn alone.
     #[serde(rename = "claude_profile")]
     ClaudeProfile {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         oauth: Option<String>,
     },
+    /// One named custom provider: an HTTP inference service the operator already
+    /// runs, reached at an address they supply.
+    ///
+    /// Everything that decides how to talk to that service is held together
+    /// here, for the same reason an Actual target is: a bearer key means nothing
+    /// apart from the endpoint it authenticates to, and a protocol family means
+    /// nothing apart from the endpoint that speaks it. Splitting any of them out
+    /// would let a second provider inherit the first one's answer.
     #[serde(rename = "custom_endpoint", rename_all = "camelCase")]
     CustomEndpoint {
+        /// The root of the OpenAI-compatible API surface — the URL `/models`
+        /// and `/chat/completions` hang off, canonicalized by
+        /// [`ProviderAuth::custom_endpoint`].
         base_url: String,
+        /// What this endpoint actually speaks. Explicit and stored, never
+        /// inferred from the shape of the URL: an address that answers on the
+        /// OpenAI paths is evidence about routing, not about semantics.
         protocol: CustomProtocol,
+        /// Optional bearer credential, sent as `Authorization: Bearer`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         api_key: Option<String>,
+        /// Operator-supplied request headers. Treated as secret at rest,
+        /// because the reason to add one is almost always to authenticate.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         headers: Vec<CustomHeader>,
+        /// How this provider's models become known.
         models: CustomModelPolicy,
+        /// Optional endpoint-specific sampling controls, sent on every
+        /// chat-completions generation. Every absent field stays absent on the
+        /// wire so the server's configured defaults remain authoritative.
         #[serde(default, skip_serializing_if = "CustomSampling::is_empty")]
         sampling: CustomSampling,
+        /// Maximum tokens the endpoint may generate for one agent-loop turn.
         #[serde(default = "default_custom_max_output_tokens")]
         max_output_tokens: i64,
+        /// The embedding models this endpoint serves beside its chat models,
+        /// each with its width. A chat hub serves both on one key, so they are
+        /// declared here rather than as a second provider; a declared id serves
+        /// `embed` and nothing else. Set through
+        /// [`ProviderAuth::with_embedding_models`].
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         embeddings: Vec<CustomEmbeddingModel>,
+        /// What an OpenAI Images endpoint can draw, as its operator or host
+        /// declared it. Absent means [`ImageCapabilities::openai_images_minimal`].
+        /// Set through [`ProviderAuth::with_image_capabilities`]. Boxed: it is
+        /// the largest field any account carries, and most accounts have none.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         images: Option<Box<ImageCapabilities>>,
     },
 }
 
+/// One embedding model a custom provider declares, and the width its vectors
+/// come back at.
+///
+/// The width is the operator's word, because no OpenAI-compatible listing
+/// reports it. Shorter widths are declared only by a host that knows its
+/// server honours `dimensions`: many ignore the field and answer at full
+/// width, which the facet then refuses.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CustomEmbeddingModel {
@@ -272,21 +390,47 @@ fn default_custom_max_output_tokens() -> i64 {
     DEFAULT_CUSTOM_MAX_OUTPUT_TOKENS
 }
 
+/// The wire protocol a custom endpoint speaks.
+///
+/// The field exists so the protocol stays a *statement* the operator made
+/// rather than an assumption Cairn drew. An endpoint routing other paths as
+/// well is evidence those routes exist, not that their semantics have been
+/// verified, so a variant is earned by a verified adapter and by fixtures, not
+/// by an address that answers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CustomProtocol {
+    /// OpenAI Chat Completions: agent turns and responses, and decisions
+    /// measured from logprobs when the server returns them.
     #[serde(rename = "openai-chat")]
     OpenAiChatCompletions,
+    /// OpenAI's Decisions wire (`POST {base}/decisions`): OpenAI's Decisions
+    /// API, and the Vercel AI Gateway's decisions route, which documents the
+    /// same shape (whether the other vendors' models it serves there answer
+    /// it faithfully is unverified). TypeSafe speaks System One instead, a
+    /// different wire. It answers decisions and nothing else, so it never
+    /// serves an agent turn or a response.
     #[serde(rename = "openai-decisions")]
     Decisions,
+    /// The OpenAI Images API (`{base}/images/generations` and
+    /// `{base}/images/edits`): OpenAI itself, or an OpenAI-compatible image
+    /// server. It draws images and nothing else.
     #[serde(rename = "openai-images")]
     OpenAiImages,
+    /// OpenAI-compatible speech (`POST {base}/audio/speech`): OpenAI itself,
+    /// or a local TTS server such as Kokoro-FastAPI. It speaks and does
+    /// nothing else. Its speech models are discovered from `{base}/models`,
+    /// and an explicit list adds ids discovery does not recognise.
     #[serde(rename = "openai-speech")]
     OpenAiSpeech,
+    /// ElevenLabs' text-to-speech WebSocket, reached from its REST root
+    /// (`https://api.elevenlabs.io/v1` or a regional host). It speaks and does
+    /// nothing else. Its speech models are discovered from `{base}/models`.
     #[serde(rename = "elevenlabs")]
     ElevenLabs,
 }
 
 impl CustomProtocol {
+    /// Every protocol, in the order a refusal lists them.
     pub const ALL: [CustomProtocol; 5] = [
         Self::OpenAiChatCompletions,
         Self::Decisions,
@@ -311,21 +455,32 @@ impl CustomProtocol {
             .find(|protocol| protocol.as_str() == value)
     }
 
+    /// Whether this protocol only speaks.
     pub fn is_speech(self) -> bool {
         matches!(self, Self::OpenAiSpeech | Self::ElevenLabs)
     }
 }
 
+/// One operator-supplied request header.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomHeader {
     pub name: String,
     pub value: String,
 }
 
+/// Where a custom provider's model inventory comes from.
+///
+/// Both shapes preserve model ids byte for byte. A served id is the string the
+/// endpoint will accept back on the wire; normalizing it — casing it, stripping
+/// a prefix, humanizing a separator — would produce a name that looks tidier and
+/// no longer resolves.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "camelCase")]
 pub enum CustomModelPolicy {
+    /// Ask the endpoint, via `GET {base_url}/models`.
     Discover,
+    /// Take the operator's word for it. For a server that serves inference but
+    /// does not enumerate, which is a normal shape rather than a broken one.
     Explicit { ids: Vec<String> },
 }
 
@@ -338,10 +493,13 @@ impl CustomModelPolicy {
     }
 }
 
+/// Headers Cairn sets itself on every request, which an operator override would
+/// silently break rather than customize.
 const RESERVED_CUSTOM_HEADERS: &[&str] =
     &["authorization", "content-type", "content-length", "host"];
 
 impl ProviderAuth {
+    /// Parse and canonicalize provider connection metadata at its input boundary.
     pub fn base_url(value: &str) -> Result<Self, String> {
         let value = value.trim();
         let parsed = url::Url::parse(value)
@@ -356,6 +514,13 @@ impl ProviderAuth {
         })
     }
 
+    /// Build and canonicalize an Actual target at its input boundary.
+    ///
+    /// A relay target without a credential is rejected here rather than at the
+    /// first inference request: the relay answers every unauthenticated call
+    /// with the same opaque `missing_or_malformed_credential`, so a target saved
+    /// without a key would only ever fail later with a message that does not say
+    /// which of its fields is missing.
     pub fn actual_target(
         kind: ActualTargetKind,
         base_url: &str,
@@ -373,6 +538,8 @@ impl ProviderAuth {
                     "an Actual Private Relay target needs an ac_ inference credential".to_string(),
                 )
             }
+            // Loopback takes no per-request auth, so a key here would be stored
+            // and never sent — a credential the user believes is in use.
             ActualTargetKind::Local if api_key.is_some() => {
                 return Err(
                     "a local Actual instance takes no per-request credential; leave the key empty"
@@ -395,6 +562,22 @@ impl ProviderAuth {
         })
     }
 
+    /// Build and canonicalize one named custom provider at its input boundary.
+    ///
+    /// Everything refused here is refused because it would otherwise fail later
+    /// with a message that does not name the field responsible. A URL carrying
+    /// its own credentials, a query string, or a fragment is ambiguous about
+    /// what Cairn is supposed to send; a header Cairn already sets is an
+    /// override that would be silently discarded or would break the request
+    /// body; an empty explicit model list is a provider that can never serve
+    /// anything.
+    ///
+    /// The one thing this *infers* is the API root. An address with no path is
+    /// taken to mean the default OpenAI layout and resolves to `/v1`, because
+    /// that is what `http://host:8000` universally means for a server of this
+    /// kind; any other path is taken literally. The resolved URL is what gets
+    /// stored and what diagnostics show, so the inference is visible rather than
+    /// re-derived at request time.
     pub fn custom_endpoint(
         base_url: &str,
         protocol: CustomProtocol,
@@ -408,6 +591,9 @@ impl ProviderAuth {
             return Err("maximum output tokens must be greater than zero".to_string());
         }
         if protocol == CustomProtocol::Decisions && matches!(models, CustomModelPolicy::Discover) {
+            // A Decisions deployment's `/models` lists every model it routes,
+            // nearly all of which are chat models that cannot answer a
+            // decision. Offering them would be a list of refusals.
             return Err(
                 "list the decision model ids for a Decisions provider (for example typesafe-ai/jev); its model listing names chat models that cannot answer decisions"
                     .to_string(),
@@ -415,6 +601,8 @@ impl ProviderAuth {
         }
         if protocol == CustomProtocol::OpenAiImages && matches!(models, CustomModelPolicy::Discover)
         {
+            // An Images server's `/models`, where it has one, does not say
+            // which models draw (OpenAI's lists every model it serves).
             return Err(
                 "list the image model ids for an OpenAI Images provider (for example gpt-image-2); its model listing does not say which models draw images"
                     .to_string(),
@@ -500,6 +688,9 @@ impl ProviderAuth {
             CustomModelPolicy::Explicit { ids } => {
                 let mut resolved_ids: Vec<String> = Vec::with_capacity(ids.len());
                 for id in ids {
+                    // Only surrounding whitespace is stripped. The id itself is
+                    // what goes back on the wire as `model`, so it is preserved
+                    // exactly as the operator gave it.
                     let id = id.trim().to_string();
                     if id.is_empty() {
                         continue;
@@ -531,6 +722,13 @@ impl ProviderAuth {
         })
     }
 
+    /// This custom endpoint with `models` as the embedding models it serves,
+    /// replacing any it declared. Anything but a custom endpoint is returned
+    /// unchanged.
+    ///
+    /// Refused: an id that is blank or declared twice, a zero width, a width
+    /// set that contradicts the native width, and any declaration on a
+    /// Decisions provider, which answers decisions and nothing else.
     pub fn with_embedding_models(
         mut self,
         models: Vec<CustomEmbeddingModel>,
@@ -576,6 +774,9 @@ impl ProviderAuth {
         Ok(self)
     }
 
+    /// This custom endpoint, declaring what its images can do. A host that
+    /// knows its image server (OpenAI's GPT Image models, a local front)
+    /// declares it here; anything but a custom endpoint is returned unchanged.
     pub fn with_image_capabilities(mut self, capabilities: ImageCapabilities) -> Self {
         if let Self::CustomEndpoint { images, .. } = &mut self {
             *images = Some(Box::new(capabilities));
@@ -583,6 +784,9 @@ impl ProviderAuth {
         self
     }
 
+    /// What an OpenAI Images endpoint can draw: its declaration, or the
+    /// minimal default when it made none. `None` for anything that is not an
+    /// OpenAI Images endpoint.
     pub fn image_capabilities(&self) -> Option<ImageCapabilities> {
         match self {
             Self::CustomEndpoint {
@@ -599,15 +803,19 @@ impl ProviderAuth {
         }
     }
 
+    /// Get the raw credential value, if any.
     fn credential_value(&self) -> Option<&str> {
         match self {
             ProviderAuth::ApiKey { value } | ProviderAuth::OAuthToken { value } => Some(value),
+            // The relay key is a secret and must be reachable here, or every
+            // caller that redacts by asking for the credential would leak it.
             ProviderAuth::ActualTarget { api_key, .. } => api_key.as_deref(),
             ProviderAuth::CustomEndpoint { api_key, .. } => api_key.as_deref(),
             ProviderAuth::BaseUrl { .. } | ProviderAuth::ClaudeProfile { .. } => None,
         }
     }
 
+    /// Short description of auth type for UI display.
     fn auth_type_label(&self) -> &'static str {
         match self {
             ProviderAuth::ApiKey { .. } => "api_key",
@@ -620,6 +828,7 @@ impl ProviderAuth {
     }
 }
 
+/// Persisted availability and subscription usage for one provider account.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAccountHealth {
@@ -627,18 +836,31 @@ pub struct ProviderAccountHealth {
     pub windows: Vec<cairn_models_types::usage::ProviderUsageWindow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_until: Option<i64>,
+    /// Whether `blocked_until` is a reset the provider declared, rather than
+    /// Cairn's own re-probe guess. Absent reads as a guess, so a block recorded
+    /// before provenance existed never acquires a timer anyone can wait on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub blocked_until_declared: bool,
+    /// A refusal that cannot be inferred to have healed with time. Only an
+    /// operator's act clears it: an explicit retry, or for a terms hold an
+    /// explicit usage refresh. Read from `depleted` too, the name it was
+    /// persisted under when credits were its only kind.
     #[serde(default, alias = "depleted", skip_serializing_if = "Option::is_none")]
     pub held: Option<AccountHold>,
     pub captured_at: i64,
+    /// When `windows` were measured. `captured_at` also moves when a block
+    /// or hold is written over windows it keeps, so only this says how old
+    /// the numbers are. Absent when nothing measured them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_captured_at: Option<i64>,
 }
 
+/// Until when a blocked account cannot serve, and on whose word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountBlock {
+    /// A reset the provider declared.
     Declared(i64),
+    /// Cairn's bounded re-probe after a refusal that declared no reset.
     Reprobe(i64),
 }
 
@@ -654,15 +876,26 @@ impl AccountBlock {
     }
 }
 
+/// When the accounts a routing policy may select can next serve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RoutedAvailability {
+    /// This account can serve now.
     Now(String),
+    /// None can serve now; this account is the first whose declared resets
+    /// have all passed at this instant.
     At(i64, String),
+    /// Every candidate is blocked with no declared end: credits, a re-probe
+    /// guess, or an exhausted window with no reset.
     Unknown,
+    /// The policy selects no routed account at all.
     NoCandidates,
 }
 
 impl ProviderAccountHealth {
+    /// When this account can serve `requested_model` again, judged only on
+    /// what the provider declared: `Some(now)` when nothing blocks it, the
+    /// latest declared end of everything that does, or `None` when something
+    /// blocking it has no declared end.
     fn available_at(&self, requested_model: Option<&str>, now: i64) -> Option<i64> {
         if self.held.is_some() {
             return None;
@@ -686,10 +919,25 @@ impl ProviderAccountHealth {
         Some(at)
     }
 
+    /// Whether the provider has told Cairn this account cannot run yet.
     fn is_blocked(&self, now: i64) -> bool {
         self.held.is_some() || self.blocked_until.is_some_and(|until| until > now)
     }
 
+    /// The tightest remaining headroom this snapshot still speaks for at `now`,
+    /// or `None` when it says nothing measurable.
+    ///
+    /// A window whose reset time has passed has rolled over since it was
+    /// measured, so its number is history rather than evidence of exhaustion.
+    /// Without that, one measured-empty five-hour window would strand an
+    /// account out of rotation until somebody re-probed it by hand — snapshots
+    /// arrive on sign-in, on a manual refresh, and from live session events,
+    /// none of which fire for an account nothing is routing sessions to.
+    ///
+    /// Liveness and model scope are asked of the window itself, so the
+    /// pooled-capacity projection the settings surface renders and the
+    /// eligibility test routing applies are one implementation rather than two
+    /// that can drift apart.
     fn live_headroom(&self, requested_model: Option<&str>, now: i64) -> Option<f64> {
         let tightest = self
             .windows
@@ -702,6 +950,7 @@ impl ProviderAccountHealth {
     }
 }
 
+/// A named credential for an API provider.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ProviderAccount {
@@ -710,8 +959,10 @@ pub struct ProviderAccount {
     pub api_provider: ApiProvider,
     pub source: AccountSource,
     pub auth: ProviderAuth,
+    /// None = shared account; Some(project_id) = private to that project.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    /// Position = priority (lower = higher priority)
     pub sort_order: i32,
     pub created_at: i64,
     pub last_used_at: Option<i64>,
@@ -719,6 +970,8 @@ pub struct ProviderAccount {
     pub email: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan: Option<String>,
+    /// Which of its candidate plans an account whose provider cannot say is
+    /// on (ChatGPT `pro`, a Team seat), as the operator chose it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_choice: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -726,6 +979,8 @@ pub struct ProviderAccount {
 }
 
 impl ProviderAccount {
+    /// Whether this is a subscription credential Cairn routes sessions over:
+    /// a managed Claude profile or a ChatGPT login Cairn refreshes.
     pub fn is_routed_subscription(&self) -> bool {
         [RoutedProvider::Claude, RoutedProvider::Codex]
             .into_iter()
@@ -744,11 +999,17 @@ impl ProviderAccount {
             })
     }
 
+    /// Which agent backends can consume this credential.
+    ///
+    /// Owned rather than `&'static str` because a custom provider's backend key
+    /// is derived from the account itself: the account IS the provider, so it
+    /// serves exactly one backend and no other account can serve that one.
     pub fn compatible_backends(&self) -> Vec<String> {
         let keys: Vec<&str> = match (&self.api_provider, &self.auth) {
             (ApiProvider::Custom, ProviderAuth::CustomEndpoint { .. }) => {
                 return vec![cairn_models_types::catalog::custom_key(&self.id)]
             }
+            // API keys work with both CLI and Native
             (ApiProvider::Anthropic, ProviderAuth::ApiKey { .. }) => vec!["claude", "native"],
             (ApiProvider::OpenAI, ProviderAuth::ApiKey { .. }) => vec!["codex", "native"],
             (ApiProvider::Google, ProviderAuth::ApiKey { .. }) => vec!["native"],
@@ -760,12 +1021,20 @@ impl ProviderAccount {
             (ApiProvider::Ollama, ProviderAuth::BaseUrl { .. }) => vec!["ollama"],
             (ApiProvider::Actual, ProviderAuth::ActualTarget { .. }) => vec!["actual"],
             (ApiProvider::GitHub, ProviderAuth::ApiKey { .. }) => vec![],
+            // OAuth is CLI-specific
             (ApiProvider::OpenAI, ProviderAuth::OAuthToken { .. }) => vec!["codex"],
             (ApiProvider::Google, ProviderAuth::OAuthToken { .. }) => vec![],
             (ApiProvider::OpenRouter, ProviderAuth::OAuthToken { .. }) => vec![],
+            // OpenCode Zen issues API keys from its console; there is no OAuth.
             (ApiProvider::OpenCode, ProviderAuth::OAuthToken { .. }) => vec![],
+            // TypeSafe issues API keys from its console; there is no OAuth.
             (ApiProvider::TypeSafe, ProviderAuth::OAuthToken { .. }) => vec![],
             (ApiProvider::GitHub, ProviderAuth::OAuthToken { .. }) => vec![],
+            // A Cairn-managed profile is the only subscription credential the
+            // Claude backend accepts. A pasted `claude setup-token` value
+            // (`OAuthToken`) authenticates a session Cairn can neither route by
+            // remaining usage nor sign out of, so it is not a usable Anthropic
+            // credential; stored ones are retired when the store loads.
             (ApiProvider::Anthropic, ProviderAuth::OAuthToken { .. }) => vec![],
             (ApiProvider::Anthropic, ProviderAuth::ClaudeProfile { .. }) => vec!["claude"],
             _ => vec![],
@@ -773,6 +1042,7 @@ impl ProviderAccount {
         keys.into_iter().map(str::to_string).collect()
     }
 
+    /// Whether this account's credential can serve `backend`.
     pub fn serves_backend(&self, backend: &str) -> bool {
         self.compatible_backends().iter().any(|key| key == backend)
     }
@@ -780,20 +1050,37 @@ impl ProviderAccount {
 
 use cairn_domain::GitIdentity;
 
+/// An Anthropic login that the profiles-only model no longer accepts, kept
+/// until the user has been told why it disappeared.
+///
+/// Dropping a credential the user deliberately added is not something to do
+/// silently: the account simply vanishing from settings reads as a bug, and the
+/// only recovery — signing in again as a managed profile — is not guessable.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RetiredLogin {
     pub label: String,
+    /// The auth shape it used to have (`local_cli` or `oauth_token`).
     pub auth_type: String,
     pub retired_at: i64,
 }
 
+/// One routed account and what running on it costs now.
 #[derive(Debug, Clone)]
 pub struct RoutedCost<'a> {
     pub account: &'a ProviderAccount,
     pub cost: cairn_models_types::supply::Cost,
+    /// Assignments since its snapshot.
     pub burst: usize,
 }
+/// A provider whose subscription logins Cairn routes sessions across by
+/// remaining usage.
+///
+/// Subscriptions are inventory — interchangeable token faucets picked by
+/// headroom — so what identifies one here is the provider plus the credential
+/// shape that carries a metered window. An API key bills per token and has no
+/// window to route around, so it is never a routing candidate; it remains the
+/// deliberate fallback a caller reaches for when no subscription is available.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RoutedProvider {
     Claude,
@@ -801,6 +1088,8 @@ pub enum RoutedProvider {
 }
 
 impl RoutedProvider {
+    /// The routed provider a backend draws its subscription credential from,
+    /// or `None` for a backend Cairn does not hold subscriptions for.
     pub fn for_backend(backend: &str) -> Option<Self> {
         match backend {
             "claude" => Some(Self::Claude),
@@ -823,6 +1112,9 @@ impl RoutedProvider {
         }
     }
 
+    /// Whether this credential is the metered subscription shape for the
+    /// provider: a Cairn-managed Claude profile, or a ChatGPT OAuth login whose
+    /// `auth.json` Cairn owns and refreshes.
     fn routes(self, auth: &ProviderAuth) -> bool {
         match self {
             Self::Claude => matches!(auth, ProviderAuth::ClaudeProfile { .. }),
@@ -831,6 +1123,8 @@ impl RoutedProvider {
     }
 }
 
+/// A completed OAuth login, as [`CredentialStore::upsert_oauth_account`]
+/// stores it: the credential value and what the caller read out of it.
 #[derive(Debug, Clone)]
 pub struct OAuthLogin {
     pub value: String,
@@ -838,20 +1132,33 @@ pub struct OAuthLogin {
     pub plan: Option<String>,
 }
 
+/// The full credential store — multi-account model.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialStore {
     pub user_id: String,
+    /// Sorted by (api_provider, sort_order)
     pub accounts: Vec<ProviderAccount>,
+    /// Sorted by sort_order
     pub git_identities: Vec<GitIdentity>,
+    /// Per-project account overrides, keyed by project ID.
     #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
     pub project_overrides: std::collections::HashMap<String, AccountOverrides>,
+    /// Anthropic logins dropped by the profiles-only migration, pending the
+    /// user acknowledging them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub retired_logins: Vec<RetiredLogin>,
+    /// The configuration root this store was loaded from, and therefore the one
+    /// its managed Claude profiles live under. Not content, so not persisted —
+    /// but carried, because a store that cannot say where it lives cannot
+    /// resolve a profile path, and inferring one is how sign-in and session
+    /// resolution came to disagree.
     #[serde(skip)]
     pub config_dir: std::path::PathBuf,
 }
 
+/// Whether `account` is a configured row in `project_id`'s scope holding a
+/// login `same_login` recognizes.
 fn holds_oauth_login(
     account: &ProviderAccount,
     api_provider: ApiProvider,
@@ -865,6 +1172,7 @@ fn holds_oauth_login(
 }
 
 impl CredentialStore {
+    /// Explain routing eligibility without exposing any credential material.
     pub fn routed_account_diagnostics(
         &self,
         provider: RoutedProvider,
@@ -914,6 +1222,7 @@ impl CredentialStore {
                     .filter(|expiry| expiry.is_lapsed(now))
                 {
                     let signed_in_as = account.email.as_deref().unwrap_or(&account.label);
+                    // Unterminated: callers punctuate the reasons they join.
                     Some((
                         RejectionCause::SignedOut,
                         expiry.describe_lapse(signed_in_as),
@@ -924,6 +1233,7 @@ impl CredentialStore {
                     .and_then(|health| health.held.as_ref())
                 {
                     let signed_in_as = account.email.as_deref().unwrap_or(&account.label);
+                    // Unterminated: callers punctuate the reasons they join.
                     Some((
                         RejectionCause::Held,
                         format!(
@@ -1001,6 +1311,7 @@ impl CredentialStore {
             .collect()
     }
 
+    /// The next free `sort_order` for one provider within one scope.
     fn next_sort_order(&self, api_provider: ApiProvider, project_id: Option<&str>) -> i32 {
         self.accounts
             .iter()
@@ -1013,6 +1324,8 @@ impl CredentialStore {
             + 1
     }
 
+    /// Append a configured account, last in its provider's order within its
+    /// scope, with a fresh id. The caller persists the store.
     pub fn add_account(
         &mut self,
         api_provider: ApiProvider,
@@ -1041,6 +1354,9 @@ impl CredentialStore {
         info
     }
 
+    /// The configured account in `project_id`'s scope that already holds a
+    /// login `same_login` recognizes as the same provider account: the row
+    /// [`Self::upsert_oauth_account`] would replace.
     pub fn held_oauth_account(
         &self,
         api_provider: ApiProvider,
@@ -1052,6 +1368,17 @@ impl CredentialStore {
             .find(|account| holds_oauth_login(account, api_provider, project_id, &same_login))
     }
 
+    /// Store a completed OAuth login, replacing in place the configured
+    /// account that already holds a login for the same provider account.
+    ///
+    /// A rotating refresh token is single-use, so one provider account must
+    /// have exactly one stored credential: a second row would hold a token the
+    /// provider has already retired. `same_login` answers whether an existing
+    /// row's stored value belongs to the same provider account as `login`;
+    /// the caller decides, because only it can read the credential format
+    /// (Cairn matches Codex logins on their ChatGPT account id, never on the
+    /// bytes, which every refresh rewrites). The label becomes the login's
+    /// email when it has one. The caller persists the store.
     pub fn upsert_oauth_account(
         &mut self,
         api_provider: ApiProvider,
@@ -1071,6 +1398,7 @@ impl CredentialStore {
             account.email = login.email;
             account.plan = login.plan;
             account.last_used_at = Some(now);
+            // A fresh sign-in is what lifts a dead one's hold.
             if let Some(health) = account.health.as_mut() {
                 health
                     .held
@@ -1098,6 +1426,10 @@ impl CredentialStore {
         info
     }
 
+    /// Record what the provider reported after a sign-in into an existing
+    /// account. The email, when known, becomes the label. Health is cleared:
+    /// the sign-in wrote a new credential generation, and usage measured on
+    /// the previous one no longer describes it. The caller persists the store.
     pub fn set_account_metadata(
         &mut self,
         id: &str,
@@ -1118,6 +1450,8 @@ impl CredentialStore {
         Ok(AccountInfo::from(&*account))
     }
 
+    /// Lift `id`'s hold if it is of `kind`. Answers whether one was lifted.
+    /// The caller persists the store.
     pub fn lift_account_hold(&mut self, id: &str, kind: AccountHoldKind) -> bool {
         self.accounts
             .iter_mut()
@@ -1127,6 +1461,9 @@ impl CredentialStore {
             .is_some()
     }
 
+    /// Hold an account out of rotation for a refusal no clock heals, as of
+    /// `now` (Unix seconds). Answers the name its owner signs in with. The
+    /// caller persists the store.
     pub fn hold_account(
         &mut self,
         id: &str,
@@ -1154,6 +1491,9 @@ impl CredentialStore {
             .unwrap_or_else(|| account.label.clone()))
     }
 
+    /// Remove an account, and every project override that selected it.
+    /// Answers the removed row. The caller persists the store, and releases
+    /// whatever the account held outside it first (a managed Claude home).
     pub fn remove_account(&mut self, id: &str) -> Result<ProviderAccount, String> {
         let index = self
             .accounts
@@ -1181,6 +1521,7 @@ impl CredentialStore {
             .any(|account| provider.routes(&account.auth))
     }
 
+    /// Get accounts for a specific provider, sorted by priority.
     pub fn accounts_for_provider(
         &self,
         provider: ApiProvider,
@@ -1209,6 +1550,14 @@ impl CredentialStore {
         accounts
     }
 
+    /// The accounts whose capacity pools together for one backend.
+    ///
+    /// For a routed provider the pool is its subscription credentials only: an
+    /// API key bills per token and reports no metered window, so it is a
+    /// credential without capacity rather than a pool member whose capacity is
+    /// unknown. Every other backend pools whatever accounts serve it, in the
+    /// order settings lists them, which is also the order routing falls back
+    /// through.
     pub fn pool_roster(&self, backend: &str, project_id: Option<&str>) -> Vec<&ProviderAccount> {
         if let Some(provider) = RoutedProvider::for_backend(backend) {
             return self
@@ -1237,6 +1586,7 @@ impl CredentialStore {
         private
     }
 
+    /// Find the highest-priority account for a provider that's compatible with a backend.
     fn best_account_for(
         &self,
         provider: ApiProvider,
@@ -1246,6 +1596,7 @@ impl CredentialStore {
     ) -> Option<&ProviderAccount> {
         let accounts = self.accounts_for_provider(provider, project_id);
 
+        // If there's an explicit override, use only that account — no fallback
         if let Some(id) = override_id {
             return accounts
                 .iter()
@@ -1253,9 +1604,14 @@ impl CredentialStore {
                 .copied();
         }
 
+        // No override — first compatible account wins
         accounts.into_iter().find(|a| a.serves_backend(backend))
     }
 
+    /// Whether a session's pinned subscription account can still run.
+    ///
+    /// An account with no snapshot reads as available: health is captured after
+    /// the fact, so its absence is ignorance, not exhaustion.
     pub fn routed_account_is_available(
         &self,
         provider: RoutedProvider,
@@ -1274,10 +1630,18 @@ impl CredentialStore {
             })
     }
 
-    #[allow(
-        clippy::too_many_arguments,
-        reason = "orthogonal routing facts; bundling them would hide which constraints selection uses"
-    )]
+    /// Select an available subscription account by tightest-window headroom.
+    /// Assignments since each account's snapshot break equal-headroom bursts.
+    ///
+    /// An account Cairn has no usage snapshot for is a candidate at full
+    /// headroom rather than a skipped one. Snapshots only ever arrive after a
+    /// probe or a rate-limit event, so demanding one would make a login that
+    /// just completed permanently unselectable and push every session onto
+    /// whatever else happened to resolve.
+    // These are orthogonal routing facts, not one reusable domain object: grouping
+    // them solely to shorten this boundary would make callers construct a bag of
+    // unrelated evidence and obscure which constraints participate in selection.
+    #[allow(clippy::too_many_arguments)]
     pub fn select_routed_account(
         &self,
         provider: RoutedProvider,
@@ -1312,6 +1676,14 @@ impl CredentialStore {
         .map(|routed| routed.account)
     }
 
+    /// Every Automatic candidate that can serve `requested_model` now, with
+    /// what it costs, cheapest first: by [`Cost::compare`], then fewest
+    /// assignments since its snapshot (so equal accounts share a burst), then
+    /// `sort_order`. [`Self::select_routed_account`] takes the first, and the
+    /// supply ranking reads the same list, so the account a selection's
+    /// provenance names is the account the session runs on.
+    ///
+    /// [`Cost::compare`]: cairn_models_types::supply::Cost::compare
     pub fn routed_account_costs(
         &self,
         provider: RoutedProvider,
@@ -1324,6 +1696,8 @@ impl CredentialStore {
         let mut ranked: Vec<RoutedCost<'_>> = self
             .routed_candidates(provider, project_id)
             .filter(|account| excluded_id != Some(account.id.as_str()))
+            // The provider refuses every renewal past the deadline, so a
+            // launch on it would die at spawn rather than fall to the next.
             .filter(|account| !account.sign_in_lapsed(now))
             .filter_map(|account| {
                 let health = account.health.as_ref();
@@ -1356,6 +1730,10 @@ impl CredentialStore {
         ranked
     }
 
+    /// Whether `project_id`'s scope holds any subscription login Automatic
+    /// routing would choose among for `provider`, usable now or not.
+    /// The account a project names for `provider`, which routing treats as
+    /// exclusive: such a project never falls back to another account.
     pub fn routed_project_override(
         &self,
         provider: RoutedProvider,
@@ -1368,6 +1746,10 @@ impl CredentialStore {
         }
     }
 
+    /// The API-key account routing falls back to when no subscription account
+    /// can serve `provider`: the first, in priority order, that serves its
+    /// backend. Supply asks the same question, so a launch that routing would
+    /// serve on an API key is never held for want of subscription headroom.
     pub fn routed_api_key_fallback(
         &self,
         provider: RoutedProvider,
@@ -1387,6 +1769,7 @@ impl CredentialStore {
             .is_some()
     }
 
+    /// The subscription accounts Automatic routing chooses among.
     fn routed_candidates<'a>(
         &'a self,
         provider: RoutedProvider,
@@ -1400,6 +1783,11 @@ impl CredentialStore {
             })
     }
 
+    /// When the accounts a routing policy may select can next serve: the
+    /// explicit account alone, or every Automatic candidate. Each account is
+    /// available once the latest of its declared blocks has passed; across
+    /// accounts the earliest wins. Credit exhaustion and re-probe guesses
+    /// declare nothing, so they never supply a time.
     pub fn routed_availability(
         &self,
         provider: RoutedProvider,
@@ -1414,6 +1802,8 @@ impl CredentialStore {
             .filter(|account| explicit_account.is_none_or(|id| account.id == id))
             .inspect(|_| candidates += 1)
             .filter_map(|account| {
+                // A lapsed sign-in has no clock that heals it; only a
+                // reconnect does.
                 if account.sign_in_lapsed(now) {
                     return None;
                 }
@@ -1436,6 +1826,8 @@ impl CredentialStore {
         }
     }
 
+    /// The overrides that pin one named account of a backend, or `None` when no
+    /// such account serves it. Exact: never falls back to another account.
     pub fn provider_account_overrides(
         &self,
         backend: &str,
@@ -1464,6 +1856,7 @@ impl CredentialStore {
         Some(overrides)
     }
 
+    /// Resolve authentication independently of user and Git attribution.
     pub fn resolve_auth(
         &self,
         project_id: Option<&str>,
@@ -1473,6 +1866,7 @@ impl CredentialStore {
         let openai_override = overrides.and_then(|o| o.openai_account_id.as_deref());
         let github_override = overrides.and_then(|o| o.github_account_id.as_deref());
 
+        // Resolve Claude auth from best Anthropic account
         let claude_auth = self
             .best_account_for(
                 ApiProvider::Anthropic,
@@ -1485,12 +1879,17 @@ impl CredentialStore {
                 ProviderAuth::ClaudeProfile { .. } => Some(ClaudeAuth::ManagedProfile {
                     account_id: a.id.clone(),
                 }),
+                // A retired setup token is not Claude auth, and neither is a
+                // host URL, an Actual target, or a custom endpoint.
+                // `best_account_for` already filters on `compatible_backends`,
+                // so none reach here.
                 ProviderAuth::OAuthToken { .. }
                 | ProviderAuth::BaseUrl { .. }
                 | ProviderAuth::ActualTarget { .. }
                 | ProviderAuth::CustomEndpoint { .. } => None,
             });
 
+        // Resolve Codex auth from best OpenAI account
         let codex_auth = self
             .best_account_for(ApiProvider::OpenAI, "codex", openai_override, project_id)
             .and_then(|a| match &a.auth {
@@ -1502,6 +1901,7 @@ impl CredentialStore {
                 | ProviderAuth::ClaudeProfile { .. } => None,
             });
 
+        // Resolve GitHub token
         let github_token = self
             .accounts_for_provider(ApiProvider::GitHub, project_id)
             .into_iter()
@@ -1522,6 +1922,7 @@ impl CredentialStore {
     }
 }
 
+/// Per-project overrides for account selection.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountOverrides {
@@ -1539,9 +1940,13 @@ pub struct AccountOverrides {
     pub git_email: Option<String>,
 }
 
+/// Frontend-safe account info (no credential values exposed).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountInfo {
+    /// Public because callers outside this crate thread the id of a returned
+    /// account back into the orchestrator's account APIs. The remaining fields
+    /// stay crate-private and reach consumers by serialization.
     pub id: String,
     pub label: String,
     pub api_provider: ApiProvider,
@@ -1549,24 +1954,41 @@ pub struct AccountInfo {
     pub auth_type: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     base_url: Option<String>,
+    /// Which way an Actual target reaches its cluster (`local` or `relay`).
+    /// Absent for every other provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target_kind: Option<String>,
+    /// The operator-supplied `X-Cluster-ID` pin, if this target has one. Not a
+    /// secret — it names a cluster, it does not authenticate to one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cluster_id: Option<String>,
+    /// The wire protocol a custom endpoint speaks. Absent for every other
+    /// provider, whose protocol is a property of the shipped adapter.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     protocol: Option<String>,
+    /// How a custom provider's models become known: `discover`, or `explicit`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_discovery: Option<String>,
+    /// The model ids an explicitly-listed custom provider serves, exactly as
+    /// the operator gave them. Empty for a discovering one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     model_ids: Vec<String>,
+    /// Maximum tokens generated by one custom-provider agent turn.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_output_tokens: Option<i64>,
+    /// The NAMES of the operator's extra request headers — never their values,
+    /// which are secrets. Enough to show that headers are configured and which
+    /// ones, without ever rendering what they carry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     header_names: Vec<String>,
+    /// Whether a bearer credential is stored. The key itself never leaves the
+    /// credential store.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     has_api_key: bool,
+    /// Non-secret generation settings for a custom provider.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sampling: Option<CustomSampling>,
+    /// The embedding models a custom provider declares, with their widths.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     embedding_models: Vec<CustomEmbeddingModel>,
     compatible_backends: Vec<String>,
@@ -1575,14 +1997,19 @@ pub struct AccountInfo {
     last_used_at: Option<i64>,
     email: Option<String>,
     plan: Option<String>,
+    /// The subscription plan this account is on and what it costs, with the
+    /// operator's choice applied. Absent for an account billed per token.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     subscription: Option<cairn_models_types::subscription::AccountPlan>,
     health: Option<ProviderAccountHealth>,
+    /// When this account's sign-in stops being renewable and must be
+    /// reconnected. Absent for an account whose provider declares no deadline.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     sign_in_expiry: Option<SignInExpiry>,
 }
 
 impl AccountInfo {
+    /// The subscription plan this account is on, when it is a subscription.
     pub fn subscription(&self) -> Option<&cairn_models_types::subscription::AccountPlan> {
         self.subscription.as_ref()
     }
@@ -1696,6 +2123,7 @@ mod account_operation_tests {
         }
     }
 
+    /// Logins whose values share a prefix before ':' belong to one account.
     fn same_account(new: &str) -> impl Fn(&str) -> bool + '_ {
         move |existing: &str| existing.split(':').next() == new.split(':').next()
     }
@@ -1847,6 +2275,8 @@ mod account_operation_tests {
 mod tests {
     use super::*;
 
+    // === Multi-account provider tests ===
+
     fn test_account(provider: ApiProvider, auth: ProviderAuth) -> ProviderAccount {
         ProviderAccount {
             id: format!("acc_{}", uuid::Uuid::new_v4()),
@@ -1921,6 +2351,8 @@ mod tests {
         account
     }
 
+    /// A managed Claude account whose stored credential declares its sign-in
+    /// deadline at `expires_at` (Unix seconds).
     fn signed_in_until(id: &str, expires_at: i64) -> ProviderAccount {
         let mut account = healthy_claude_account(id, 80.0, 100);
         account.email = Some(format!("{id}@example.com"));
@@ -1942,6 +2374,7 @@ mod tests {
         let now = 1_000_000;
         let mut store = test_store();
         let mut lapsed = signed_in_until("lapsed", now - 1);
+        // Highest priority and the most headroom: only the deadline rules it out.
         lapsed.sort_order = 0;
         lapsed.health.as_mut().unwrap().windows[0].remaining_percent = 100.0;
         let mut next = signed_in_until("next", now + 10 * 24 * 60 * 60);
@@ -2004,6 +2437,8 @@ mod tests {
             .unwrap();
     }
 
+    /// `id` with its five-hour window exhausted until `window_reset` and, when
+    /// given, a block until `block.0`, declared by the provider when `block.1`.
     fn limited(id: &str, window_reset: Option<i64>, block: Option<(i64, bool)>) -> ProviderAccount {
         let mut account = healthy_claude_account(id, 0.0, 100);
         let health = account.health.as_mut().unwrap();
@@ -2026,6 +2461,9 @@ mod tests {
     #[test]
     fn earliest_availability_takes_the_min_across_accounts_of_each_accounts_max() {
         let mut store = test_store();
+        // A is declared blocked until 7_400; its exhausted window resets
+        // sooner, so A serves at 7_400. B's block ends at 3_800 but its window
+        // stays exhausted until 5_000, so B serves at 5_000.
         store.accounts = vec![
             limited("a", Some(300), Some((7_400, true))),
             limited("b", Some(5_000), Some((3_800, true))),
@@ -2034,10 +2472,12 @@ mod tests {
             availability(&store, None, None),
             RoutedAvailability::At(5_000, "b".to_string())
         );
+        // An explicit policy waits on its own account alone.
         assert_eq!(
             availability(&store, Some("a"), None),
             RoutedAvailability::At(7_400, "a".to_string())
         );
+        // Any account that can serve now wins outright.
         store.accounts.push(healthy_claude_account("c", 50.0, 100));
         assert_eq!(
             availability(&store, None, None),
@@ -2067,6 +2507,7 @@ mod tests {
             RoutedAvailability::Unknown
         );
 
+        // A block persisted before provenance existed reads as a guess.
         let legacy: ProviderAccountHealth = serde_json::from_value(serde_json::json!({
             "windows": [], "blockedUntil": 500, "capturedAt": 100
         }))
@@ -2267,6 +2708,9 @@ mod tests {
         );
     }
 
+    /// A running session stays on its account for provider continuity and cache
+    /// reuse, so availability — not "would selection pick it again" — is what
+    /// decides whether a pin is kept.
     #[test]
     fn a_healthy_pin_remains_available_while_another_account_has_more_headroom() {
         let mut store = test_store();
@@ -2311,6 +2755,8 @@ mod tests {
 
     #[test]
     fn a_profile_with_no_snapshot_yet_is_selectable() {
+        // The acceptance case for a fresh sign-in: a profile connected moments
+        // ago has no usage snapshot, and must still be able to run a session.
         let mut store = test_store();
         let mut fresh = test_account(
             ApiProvider::Anthropic,
@@ -2379,6 +2825,8 @@ mod tests {
             .is_none());
     }
 
+    /// A store written when credits were the only hold names it `depleted`
+    /// and carries no kind.
     #[test]
     fn a_hold_persisted_as_depleted_reads_as_credits() {
         let health: ProviderAccountHealth = serde_json::from_value(serde_json::json!({
@@ -2396,6 +2844,11 @@ mod tests {
         assert!(written.get("depleted").is_none());
     }
 
+    /// A subscription account measured empty is out of rotation only while
+    /// that window stands. Once its reset time passes the number is history,
+    /// not exhaustion — otherwise nothing would ever route to the account
+    /// again, because every source of a fresh snapshot (sign-in, a manual
+    /// refresh, a live session event) needs the account to be in use.
     #[test]
     fn an_exhausted_window_stops_excluding_once_it_has_reset() {
         let mut store = test_store();
@@ -2431,6 +2884,8 @@ mod tests {
             600
         ));
     }
+
+    // === Codex subscription routing ===
 
     fn codex_account(id: &str, remaining: Option<f64>, captured_at: i64) -> ProviderAccount {
         let mut account = test_account(ApiProvider::OpenAI, oauth_auth(&format!("{id}-auth-json")));
@@ -2472,6 +2927,9 @@ mod tests {
         );
     }
 
+    /// An OpenAI API key bills per token, so it has no window to route around
+    /// and is never a routing candidate — it stays the deliberate fallback a
+    /// session reaches for when no subscription is available.
     #[test]
     fn an_openai_api_key_is_not_routed_by_usage() {
         let mut store = test_store();
@@ -2485,6 +2943,8 @@ mod tests {
         assert!(!store.routed_account_is_available(RoutedProvider::Codex, None, "key", None, 200));
     }
 
+    /// Selection stays inside its own provider: a Codex session must never
+    /// resolve onto an Anthropic profile, nor the reverse.
     #[test]
     fn routing_never_crosses_providers() {
         let mut store = test_store();
@@ -2572,6 +3032,7 @@ mod tests {
             )
         };
         images(CustomModelPolicy::Discover).unwrap_err();
+        // A chat endpoint draws nothing, declared or not.
         let chat = custom("http://host:8000", None, &[], CustomModelPolicy::Discover).unwrap();
         assert_eq!(
             chat.with_image_capabilities(ImageCapabilities::openai_gpt_image())
@@ -2589,6 +3050,8 @@ mod tests {
 
     #[test]
     fn an_explicit_path_is_taken_literally() {
+        // A server behind a prefix, or one that does not use `/v1` at all, is a
+        // normal deployment. Only an ABSENT path is inferred.
         for (given, expected) in [
             (
                 "https://gw.example.com/inference/v2/",
@@ -2609,6 +3072,7 @@ mod tests {
         let cases = [
             ("ftp://host/v1", "http or https"),
             ("not a url", "invalid endpoint URL"),
+            // Credentials in the URL are a second, invisible source of auth.
             ("http://user:pass@host:8000/v1", "API key field"),
             ("http://host:8000/v1?key=abc", "query string"),
             ("http://host:8000/v1#frag", "query string or fragment"),
@@ -2622,6 +3086,8 @@ mod tests {
 
     #[test]
     fn a_header_cairn_already_sets_cannot_be_overridden() {
+        // Silently discarding one, or letting it through to break the request
+        // body, are both worse than saying no.
         custom(
             "http://host:8000/v1",
             None,
@@ -2660,6 +3126,7 @@ mod tests {
                 ids: vec![
                     "  qwen3.8-27b  ".into(),
                     "Meta-Llama-3.1-8B-Instruct".into(),
+                    // A repeat is the same model named twice, not two models.
                     "qwen3.8-27b".into(),
                     "   ".into(),
                 ],
@@ -2801,8 +3268,11 @@ mod tests {
         assert_eq!(ApiProvider::GitHub.as_str(), "github");
     }
 
+    // === Serde alias tests (critical for disk compatibility) ===
+
     #[test]
     fn api_provider_serde_aliases() {
+        // Canonical forms
         assert_eq!(
             serde_json::from_str::<ApiProvider>(r#""anthropic""#).unwrap(),
             ApiProvider::Anthropic
@@ -2824,6 +3294,7 @@ mod tests {
             ApiProvider::GitHub
         );
 
+        // Aliases from serde's automatic mangling
         assert_eq!(
             serde_json::from_str::<ApiProvider>(r#""open_ai""#).unwrap(),
             ApiProvider::OpenAI,
@@ -2843,6 +3314,7 @@ mod tests {
 
     #[test]
     fn api_provider_serializes_canonical() {
+        // Serialization should always use canonical form
         assert_eq!(
             serde_json::to_string(&ApiProvider::OpenAI).unwrap(),
             r#""openai""#
@@ -2875,6 +3347,8 @@ mod tests {
         assert!(!format!("{:?}", ClaudeAuth::ApiKey(secret.into())).contains(secret));
     }
 
+    // === Actual targets ===
+
     fn relay_target(api_key: &str, cluster: Option<&str>) -> ProviderAuth {
         ProviderAuth::actual_target(
             ActualTargetKind::Relay,
@@ -2887,6 +3361,9 @@ mod tests {
 
     #[test]
     fn a_relay_target_without_a_credential_is_refused_at_the_boundary() {
+        // The relay answers every unauthenticated call with the same opaque
+        // token, so a target saved without a key would only fail later with a
+        // message that cannot say which field is missing.
         for missing in [None, Some("   ")] {
             ProviderAuth::actual_target(
                 ActualTargetKind::Relay,
@@ -2900,6 +3377,8 @@ mod tests {
 
     #[test]
     fn a_local_target_refuses_a_credential_and_a_cluster_pin() {
+        // Loopback sends neither, so storing either would leave the user
+        // believing a credential is in use that never goes on the wire.
         ProviderAuth::actual_target(
             ActualTargetKind::Local,
             "http://127.0.0.1:8080",
@@ -2937,6 +3416,7 @@ mod tests {
         };
         assert_eq!(base_url, "https://api.actual.inc");
         assert_eq!(api_key.as_deref(), Some("ac_key"));
+        // A blank cluster box is not a pin.
         assert_eq!(cluster_id, None);
         assert_eq!(kind, ActualTargetKind::Relay);
 
@@ -2957,6 +3437,7 @@ mod tests {
             !json.contains("ac_live_supersecret"),
             "the relay credential must not reach the frontend: {json}"
         );
+        // Endpoint, kind, and cluster are connection metadata the panel needs.
         assert_eq!(info.base_url.as_deref(), Some("https://api.actual.inc"));
         assert_eq!(info.target_kind.as_deref(), Some("relay"));
         assert_eq!(info.cluster_id.as_deref(), Some("cluster-7"));
@@ -2965,6 +3446,8 @@ mod tests {
 
     #[test]
     fn the_actual_provider_key_is_stable() {
+        // Persisted settings and account rows are keyed by this string; changing
+        // it would orphan every configured target.
         assert_eq!(ApiProvider::Actual.as_str(), "actual");
         assert_eq!(
             serde_json::to_string(&ApiProvider::Actual).unwrap(),

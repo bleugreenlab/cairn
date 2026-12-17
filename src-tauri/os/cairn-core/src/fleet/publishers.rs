@@ -9,39 +9,12 @@
 //! one readiness line and never counted as a machine of its own.
 
 use std::collections::HashMap;
-use std::sync::Arc;
 
 use cairn_common::executor_protocol::{
     BuildPrerequisiteStatus, EnrolledRemote, ExecutorHealthSnapshot, FleetPublisher, MachineRole,
 };
-use tokio::sync::watch;
-
-/// A counter that moves whenever a publisher's evidence may have changed: a
-/// machine attached or its link ended, or a machine reported a different
-/// publish-isolation verdict.
-#[derive(Clone)]
-pub(crate) struct PublisherChanges(Arc<watch::Sender<u64>>);
-
-impl Default for PublisherChanges {
-    fn default() -> Self {
-        Self(Arc::new(watch::channel(0).0))
-    }
-}
-
-impl PublisherChanges {
-    pub(crate) fn bump(&self) {
-        self.0.send_modify(|count| *count = count.wrapping_add(1));
-    }
-}
 
 impl super::Fleet {
-    /// Moves whenever a publisher may have become eligible or ineligible
-    /// ([`PublisherChanges`]); subscribe before reading the fleet so no change
-    /// in between is missed.
-    pub(crate) fn publisher_changes(&self) -> watch::Receiver<u64> {
-        self.publisher_changes.0.subscribe()
-    }
-
     /// Adopt [`super::FleetConfig::publisher_hosts`] of a config just loaded or
     /// just persisted, replacing the whole cache.
     pub fn hydrate_publisher_hosts(&self, hosts: impl IntoIterator<Item = (String, String)>) {

@@ -1,3 +1,5 @@
+//! Execution models for database records (renamed from RecipeExecution)
+
 #[derive(Debug, Clone)]
 pub struct DbExecution {
     pub id: String,
@@ -12,9 +14,14 @@ pub struct DbExecution {
     pub initiator_sub: Option<String>,
     pub initiator_org_id: Option<String>,
     pub triggered_by: String,
+    /// Stable per-machine device id that OWNS this execution (CAIRN-2629); only
+    /// the owning machine claims and runs its jobs. NULL for legacy rows.
     pub runner_device_id: Option<String>,
+    /// CAIRN-4665 canonical lineage: `canonical` | `superseded` | `parallel`.
     pub lifecycle: String,
+    /// cairn/4735 `after:` gates: NULL while held.
     pub released_at: Option<i64>,
+    /// Manual early release provenance: `{principal, at}`.
     pub release_override_json: Option<String>,
 }
 

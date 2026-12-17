@@ -17,7 +17,7 @@ use crate::models::AgentSnapshot;
 #[cfg(test)]
 use crate::models::ExecutionSnapshot;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use crate::storage::{DbError, LocalDb, RowExt};
 
 /// Resolve `(project_id, issue_id, title)` for a project key + issue number.
 pub(crate) async fn resolve_project_and_issue(
@@ -926,7 +926,7 @@ pub async fn cancel_execution(
 async fn acting_principal(orch: &Orchestrator, request: &CallbackRequest) -> serde_json::Value {
     let principal = match request.run_id.as_deref() {
         Some(run_id) => {
-            match cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request).await {
+            match crate::callback::run_context::lookup_home_uri_routed(&orch.db, request).await {
                 Ok(node) => cairn_common::identity::PrincipalRef::Agent {
                     node,
                     run_id: Some(run_id.to_string()),
@@ -947,10 +947,10 @@ async fn acting_principal(orch: &Orchestrator, request: &CallbackRequest) -> ser
 /// what the launch result says it superseded, and what its resolution record
 /// links the re-run to.
 async fn canonical_execution(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     issue_id: &str,
 ) -> Option<(String, i64)> {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     let issue_id = issue_id.to_string();
     db.read(|conn| {
         let issue_id = issue_id.clone();
@@ -1156,7 +1156,7 @@ async fn enforce_self_edit_guard(
     agent_id: &str,
     agent_snapshot: &AgentSnapshot,
 ) -> Result<(), String> {
-    let run = match cairn_core_base::run_context::lookup_run(&orch.db.local, request).await {
+    let run = match crate::callback::run_context::lookup_run(&orch.db.local, request).await {
         Ok(run) => run,
         Err(_) => return Ok(()),
     };
@@ -1255,13 +1255,13 @@ async fn load_stored_agent_fence(
 #[cfg(test)]
 mod snapshot_edit_guard_tests {
     use super::*;
+    use crate::db::DbState;
     use crate::models::{
         Fence, Model, ModelSelection, RecipeSnapshot, RecipeTrigger, TriggerContext, TriggerType,
     };
     use crate::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use std::collections::HashMap;
     use std::sync::Arc;
 

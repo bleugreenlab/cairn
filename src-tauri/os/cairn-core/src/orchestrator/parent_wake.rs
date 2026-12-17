@@ -1,7 +1,7 @@
 use cairn_attention::runtime::{DeliveryOutcome, DeliveryRequest};
 
 use crate::orchestrator::{attention_push, Orchestrator};
-use cairn_core_base::storage::{run_db_blocking, LocalDb};
+use crate::storage::{run_db_blocking, LocalDb};
 
 /// The job a child issue's attention belongs to: its validated spawning node,
 /// whoever currently drives the parent issue, or its parent thread's live
@@ -80,7 +80,7 @@ pub(crate) async fn deliver_direct(
 ) -> DeliveryOutcome {
     let job_id = request.job_id;
     let short = &job_id[..job_id.len().min(8)];
-    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let owning = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     if crate::threads::is_dormant_thread_session(&owning, job_id).await {
@@ -242,11 +242,11 @@ pub(crate) async fn deliver_direct(
 mod tests {
 
     use super::*;
-    use cairn_core_base::storage::{LocalDb, RowExt};
+    use crate::storage::{LocalDb, RowExt};
     use cairn_db::turso::params;
 
     async fn migrated_db() -> LocalDb {
-        cairn_core_base::storage::migrated_test_db("parent-wake.db").await
+        crate::storage::migrated_test_db("parent-wake.db").await
     }
 
     async fn seed_parent_child(db: &LocalDb, parent_status: &str) {

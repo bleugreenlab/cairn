@@ -1,3 +1,8 @@
+//! The facet's embedding implementation: one [`embed`] over either embedding
+//! wire, composed from [`Complete`] so every POST passes the same seam a
+//! completion does. The contract it keeps is stated on
+//! [`crate::interface::embed`].
+
 pub(crate) mod admit;
 pub mod families;
 mod fit;
@@ -17,6 +22,11 @@ use crate::interface::complete::{Complete, CompletionCall, CompletionError};
 use crate::interface::embed::{EmbedCall, EmbedError, EmbedRoute, Embeddings, Purpose};
 use crate::wire::embeddings::{gateway as gateway_wire, openai as openai_wire};
 
+/// The limits declared for an OpenAI-compatible server that states none of
+/// its own (Ollama, llama.cpp, vLLM, a custom hub): small enough that one
+/// request never holds a local server for long, large enough that a sweep
+/// is a handful of requests. `max_input_tokens` is the model's context, when
+/// the server reports one.
 pub fn local_server_limits(max_input_tokens: Option<u32>) -> BatchLimits {
     BatchLimits {
         max_texts: Some(32),
@@ -25,14 +35,25 @@ pub fn local_server_limits(max_input_tokens: Option<u32>) -> BatchLimits {
     }
 }
 
+/// Attempts one sub-batch gets, the first included.
 const ATTEMPTS: u32 = 3;
+/// The wait before the second attempt; it doubles for each one after.
 const FIRST_RETRY_DELAY: Duration = Duration::from_secs(2);
+/// The longest `Retry-After` slept inside a call. A provider asking for more
+/// gets its error back at once, carrying the wait, so the caller's own pause
+/// honours it instead of a blocking thread sitting on it.
 const MAX_IN_CALL_WAIT: Duration = Duration::from_secs(30);
 
 fn cancelled(cancel: Option<&AtomicBool>) -> bool {
     cancel.is_some_and(|cancel| cancel.load(Ordering::SeqCst))
 }
 
+/// Run `attempt` until it succeeds, fails for good, or has been tried
+/// [`ATTEMPTS`] times. Only a transient failure is retried, after the doubling
+/// delay or the provider's `Retry-After`, whichever is longer, and never once
+/// the caller has cancelled. A withdrawn endpoint is not retried here: every
+/// attempt on the same route would be refused, so the caller asks again for
+/// a route instead.
 fn with_retry<T>(
     sleep: &dyn Fn(Duration),
     cancel: Option<&AtomicBool>,
@@ -59,6 +80,13 @@ fn with_retry<T>(
     }
 }
 
+/// The consecutive ranges of `texts` that [`embed`] would send as one provider
+/// request each, for `purpose` on an offer of `capabilities`.
+///
+/// A caller that wants to wait between requests (Cairn's background embedding
+/// yields to interactive work after every one) embeds each range on its own,
+/// and each is then exactly one request: [`embed`] only ever shortens a text
+/// before splitting, so a range that fits here fits there.
 pub fn request_ranges(
     texts: &[String],
     purpose: Purpose,
@@ -70,10 +98,16 @@ pub fn request_ranges(
     )
 }
 
+/// Embed `call.request` on one offer: one vector per text, in input order, at
+/// the admitted width. A transient provider failure is retried within the
+/// call; see [`with_retry`].
 pub fn embed(complete: &dyn Complete, call: EmbedCall<'_>) -> Result<Embeddings, EmbedError> {
     embed_with(complete, call, &std::thread::sleep, ATTEMPTS)
 }
 
+/// [`embed`] with one attempt per sub-batch and no retry: for a caller with
+/// its own deadline (a search's query), for whom a retry's backoff would
+/// outlast the wait it can afford. `call.timeout` is that deadline.
 pub fn embed_once(complete: &dyn Complete, call: EmbedCall<'_>) -> Result<Embeddings, EmbedError> {
     embed_with(complete, call, &std::thread::sleep, 1)
 }
@@ -113,6 +147,8 @@ fn embed_with(
     }
     let batches = split::batches(&texts, &capabilities.limits)?;
 
+    // The width every vector must have: the one asked for, else the native
+    // one, else (native unknown) whatever the first vector measures.
     let mut width = dimensions.or(capabilities.native_dims);
     let mut vectors: Vec<Vec<f32>> = Vec::with_capacity(texts.len());
     let mut tokens = Tally::default();
@@ -137,6 +173,11 @@ fn embed_with(
                 attempts,
             )
         };
+        // A text the server refuses as too long is cut to the length that
+        // must fit, under the smaller of the declared limit and the one the
+        // refusal states, and its batch is sent once more. One that still
+        // does not fit is the caller's to set aside: a refusal of the input,
+        // which leaves the provider's health alone.
         let reply = match send(&texts[range.clone()]) {
             Err(EmbedError::Completion(CompletionError::ContextExceeded(refusal))) => {
                 let limit = [
@@ -174,6 +215,7 @@ fn embed_with(
             }
             reply => reply?,
         };
+        // An empty vector is no embedding at any width, known or measured.
         if let Some(position) = reply.vectors.iter().position(Vec::is_empty) {
             return Err(EmbedError::Completion(CompletionError::InvalidResponse(
                 format!(
@@ -226,6 +268,7 @@ fn embed_with(
     })
 }
 
+/// One sub-batch sent on `route`, its vectors in input order.
 #[allow(clippy::too_many_arguments)]
 fn send_batch(
     complete: &dyn Complete,
@@ -264,12 +307,15 @@ fn send_batch(
     })
 }
 
+/// One sub-batch's vectors in input order, and what it reported.
 struct Reply {
     vectors: Vec<Vec<f32>>,
     input_tokens: Option<u64>,
     cost_usd: Option<f64>,
 }
 
+/// A sum that exists only when every part reported: a total missing one
+/// sub-batch would read as the whole call's usage and under-report it.
 struct Tally<T> {
     sum: Option<T>,
     complete: bool,
@@ -297,6 +343,7 @@ impl<T: std::ops::Add<Output = T> + Copy> Tally<T> {
     }
 }
 
+/// The texts as the model wants them for `purpose`.
 fn with_purpose(texts: &[String], purpose: Purpose, handling: &PurposeHandling) -> Vec<String> {
     match handling {
         PurposeHandling::Prefix { document, query } => {

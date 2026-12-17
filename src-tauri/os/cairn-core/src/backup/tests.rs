@@ -18,9 +18,9 @@ use super::db_job::DbJob;
 use super::jj_job::JjJob;
 use super::scheduler::run_pass;
 use super::*;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use crate::db::DbState;
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{LocalDb, RowExt, SearchIndex};
 
 async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
     let root = tempfile::tempdir().unwrap().keep();
@@ -39,49 +39,6 @@ async fn orchestrator(jj: Option<&str>) -> (Orchestrator, PathBuf) {
         builder = builder.jj_binary_path(jj);
     }
     (builder.build(), root)
-}
-
-/// Backups run over the backend this process booted with: a backend saved
-/// since applies at the next start, while the saved backup section applies at
-/// once.
-#[tokio::test]
-async fn backups_use_the_booted_backend_and_the_saved_backup_section() {
-    use cairn_config::storage::{BackupSettings, StorageBackendSettings};
-    let root = tempfile::tempdir().unwrap().keep();
-    let local = LocalDb::open_migrated_for_test(root.join("cairn.db"))
-        .await
-        .unwrap();
-    let search = Arc::new(SearchIndex::open_or_create(root.join("search")).unwrap());
-    let db = Arc::new(
-        DbState::new(Arc::new(local), search).with_booted_storage(Ok(StorageSettings::default())),
-    );
-    let orch = Orchestrator::builder(
-        db,
-        Arc::new(TestServicesBuilder::new().build()),
-        root.clone(),
-        crate::surface_testing::surface_ports(),
-    )
-    .build();
-    let mut saved = settings();
-    saved.backup = Some(BackupSettings {
-        min_free_bytes: 0,
-        ..BackupSettings::default()
-    });
-    cairn_config::storage::set_storage_settings(&root, Some(&saved)).unwrap();
-    let settings = in_force(&orch).unwrap();
-    assert_eq!(settings.backend, StorageBackendSettings::Local);
-    assert_eq!(settings.backup, saved.backup);
-    let (_cancel, cancelled) = watch::channel(false);
-    let cause = StorageCause::orchestrator("device-1");
-    assert!(
-        JobContext::configured(&orch, cancelled, StorageUsePurpose::BackupPass, cause)
-            .await
-            .unwrap()
-            .is_none(),
-        "the booted local backend runs no backups"
-    );
-    let summary = summary(&orch).await.unwrap();
-    assert!(summary.reason.is_some());
 }
 
 fn settings() -> StorageSettings {
@@ -116,7 +73,7 @@ fn noise(len: usize, seed: u64) -> Vec<u8> {
 /// Rows across tables, and enough incompressible bytes that the upload is
 /// multipart.
 async fn seed(db: &LocalDb) {
-    db.execute_script(cairn_core_base::storage::TEST_PROJECT_SQL)
+    db.execute_script(crate::storage::TEST_PROJECT_SQL)
         .await
         .unwrap();
     db.execute_batch("CREATE TABLE backup_fill(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)")
@@ -519,9 +476,9 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
     std::fs::write(repo.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
     git(&repo, &["tag", "v1"]);
     git(&repo, &["branch", "feature"]);
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+    let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
     orch.db
         .local
         .execute(
@@ -583,7 +540,7 @@ async fn a_jj_store_backs_up_incrementally_and_restores_loadable() {
     std::fs::write(repo.join("new.rs"), "fn new() {}\n").unwrap();
     git(&repo, &["add", "-A"]);
     git(&repo, &["commit", "-q", "-m", "second"]);
-    cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+    crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
     let head = cairn_vcs::jj::testing::git_stdout(&repo, &["rev-parse", "HEAD"]);
     s3.clear_requests();
     let second = run_pass(

@@ -11,7 +11,7 @@
 //! changed identity is what hands every check suppressed on that machine a fresh
 //! budget.
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use std::collections::HashMap;
 
 /// Every machine's current repair epoch, by executor id. A machine with no row
@@ -75,7 +75,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_declared_repair_moves_the_machines_epoch() {
-        let db = cairn_core_base::storage::migrated_test_db("executor-repairs.db").await;
+        let db = crate::storage::migrated_test_db("executor-repairs.db").await;
         assert!(repair_epochs(&db).await.is_empty());
 
         assert_eq!(mark_repaired(&db, "machine-a").await.unwrap(), 1);

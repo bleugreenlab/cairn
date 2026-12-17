@@ -91,7 +91,7 @@ async fn run(orch: Orchestrator, mut rx: mpsc::Receiver<EraSummaryJob>) {
 }
 
 async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job.job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &job.job_id)
         .await
         .map_err(|error| error.to_string())?;
     let Some(era) = crate::threads::eras::get_era(&db, &job.job_id, job.seq)
@@ -108,7 +108,7 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
     // superseded turns, so the mechanical fallback stays rather than a
     // generated summary of whatever now occupies the span.
     let current_revision =
-        cairn_core_base::storage::message_replacements::installed_history(&db, &job.job_id)
+        crate::storage::message_replacements::installed_history(&db, &job.job_id)
             .await
             .map_err(|error| error.to_string())?
             .last()
@@ -184,8 +184,8 @@ async fn upgrade(orch: &Orchestrator, job: &EraSummaryJob) -> Result<(), String>
 /// handles are the same; the event then commits with the upgrade. Should they
 /// ever differ, the event follows the upgrade's commit instead.
 pub(crate) async fn record_generated_summary(
-    db: &Arc<cairn_core_base::storage::LocalDb>,
-    project_db: &Arc<cairn_core_base::storage::LocalDb>,
+    db: &Arc<crate::storage::LocalDb>,
+    project_db: &Arc<crate::storage::LocalDb>,
     job: &EraSummaryJob,
     summary: &str,
     model: &str,
@@ -211,7 +211,7 @@ pub(crate) async fn record_generated_summary(
                     cairn_db::turso::params![summary.as_str(), model.as_str(), chrono::Utc::now().timestamp_millis(), job_id.as_str(), seq],
                 ).await?;
                 if changed > 1 {
-                    return Err(cairn_core_base::storage::DbError::internal(
+                    return Err(crate::storage::DbError::internal(
                         "era upgrade changed more than one row".to_string(),
                     ));
                 }
@@ -261,14 +261,11 @@ fn span_time(seconds: i64) -> String {
     )
 }
 
-async fn project_key_for_job(
-    db: &cairn_core_base::storage::LocalDb,
-    job_id: &str,
-) -> Option<String> {
+async fn project_key_for_job(db: &crate::storage::LocalDb, job_id: &str) -> Option<String> {
     db.query_opt(
         "SELECT p.key FROM jobs j JOIN projects p ON p.id = j.project_id WHERE j.id = ?1",
         (job_id.to_string(),),
-        |row| cairn_core_base::storage::RowExt::text(row, 0),
+        |row| crate::storage::RowExt::text(row, 0),
     )
     .await
     .ok()

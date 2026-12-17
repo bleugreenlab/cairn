@@ -33,8 +33,8 @@ use std::path::Path;
 
 use cairn_db::turso::params;
 
-use cairn_core_base::jj::JjEnv;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::jj::JjEnv;
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// Where a resolved base came from, so a caller can say why it is landing there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -204,7 +204,7 @@ fn non_empty(value: Option<String>) -> Option<String> {
 /// The pull request is filtered to an OPEN one: a merged or closed pull request
 /// states where work already went, not where this branch is going.
 pub async fn load_base_candidates(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<BaseCandidates> {
     let mut rows = conn
@@ -258,12 +258,12 @@ pub(crate) async fn load_base_candidates_for_job(
 /// `origin/...` both appear — so a name the bookmark form does not know is put
 /// to the general resolver before it is called gone.
 fn resolve_one(jj: &JjEnv, store: &Path, name: &str) -> Result<Option<String>, String> {
-    match cairn_core_base::jj::bookmark_commit_checked(jj, store, name) {
+    match crate::jj::bookmark_commit_checked(jj, store, name) {
         Ok(Some(commit)) => return Ok(Some(commit)),
         Ok(None) => {}
         Err(error) => return Err(error),
     }
-    match cairn_core_base::jj::revset_commit_checked(jj, store, name) {
+    match crate::jj::revset_commit_checked(jj, store, name) {
         Ok(commit) => Ok(commit),
         // The general resolver refuses an unknown name rather than returning
         // nothing, so its error cannot be told apart from a genuine failure here
@@ -406,7 +406,7 @@ mod tests {
     use super::*;
 
     async fn migrated_db() -> LocalDb {
-        cairn_core_base::storage::migrated_test_db("replay-base-test.db").await
+        crate::storage::migrated_test_db("replay-base-test.db").await
     }
 
     async fn seed(db: &LocalDb) {
@@ -534,20 +534,15 @@ mod tests {
         seed(&db).await;
 
         let home = tempfile::tempdir().unwrap();
-        let state = std::sync::Arc::new(cairn_core_base::db::DbState::new(
+        let state = std::sync::Arc::new(crate::db::DbState::new(
             std::sync::Arc::new(migrated_db().await),
             std::sync::Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(
-                    home.path().join("search.db"),
-                )
-                .unwrap(),
+                crate::storage::SearchIndex::open_or_create(home.path().join("search.db")).unwrap(),
             ),
         ));
         let orch = crate::orchestrator::Orchestrator::builder(
             state,
-            std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
-            ),
+            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             home.path().to_path_buf(),
             crate::surface_testing::surface_ports(),
         )
@@ -724,8 +719,8 @@ mod tests {
     // the distinction it turns on — a name that is ABSENT versus a name the
     // resolver cannot pin down — exists nowhere but in jj's own replies.
 
-    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
-    use cairn_core_base::jj::{ensure_project_store, JjEnv};
+    use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
+    use crate::jj::{ensure_project_store, JjEnv};
     use std::path::PathBuf;
     use tempfile::TempDir;
 
@@ -759,7 +754,7 @@ mod tests {
         let parent = git_stdout(project.path(), &["rev-parse", "HEAD"]);
         git(project.path(), &["checkout", "-q", "main"]);
 
-        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let jj = crate::jj::environment(&bin, home.path());
         let store = home.path().join("jj-stores").join("proj");
         // Both git branches import as store bookmarks, so the store already
         // holds `main` and `agent/parent` at the commits git put them on.

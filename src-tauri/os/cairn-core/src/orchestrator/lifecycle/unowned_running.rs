@@ -71,7 +71,7 @@ use crate::agent_process::process::AgentProcessState as ProcessState;
 use crate::models::TurnEndReason;
 use crate::orchestrator::attention_push::delete_pending_by_id;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
+use crate::storage::{run_db_blocking, LocalDb, RowExt};
 
 use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
@@ -194,9 +194,9 @@ pub(crate) fn decide(
 /// once. Liveness and launch reservations are in memory, so the debt's
 /// settlement and deadline answer for them.
 pub(crate) async fn failure_owner_at_write(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     turn_id: &str,
-) -> cairn_core_base::storage::DbResult<FailureOwner> {
+) -> crate::storage::DbResult<FailureOwner> {
     let mut rows = conn
         .query(
             &format!("{CANDIDATE_SQL} AND j.id = (SELECT t.job_id FROM turns t WHERE t.id = ?1)"),
@@ -326,9 +326,9 @@ const EPISODE_SQL: &str = "SELECT t.id, t.state, COALESCE(t.end_reason, ''),
 /// The job's episode, with its retry chain counted on the capacity retry's
 /// own counter.
 async fn episode_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
-) -> cairn_core_base::storage::DbResult<Option<Episode>> {
+) -> crate::storage::DbResult<Option<Episode>> {
     let mut rows = conn
         .query(EPISODE_SQL, cairn_db::turso::params![job_id])
         .await?;
@@ -641,7 +641,7 @@ pub(crate) async fn render_unowned_push_body(
     recipient_job_id: &str,
     node_uri: &str,
 ) -> Option<String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, recipient_job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, recipient_job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let now = chrono::Utc::now().timestamp();

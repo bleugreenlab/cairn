@@ -1,3 +1,20 @@
+//! A served tool call fits in half a default thread stack.
+//!
+//! In an unoptimized build an async poll frame costs about twice the sum of
+//! every child future it awaits, and a tool call crosses a dozen such frames
+//! between `dispatch_tool` and its handler. When that chain outgrew the 2 MiB a
+//! libtest thread and a tokio worker get, the overflow surfaced as an abort in
+//! whichever unrelated test happened to run deepest, on whichever merge tipped
+//! it over, and read as flake. These tests run one served call on a thread with
+//! half that stack, so lost headroom fails here, by name, while there is still
+//! room to find what grew. `cairn_platform::stack` describes the remedy.
+//!
+//! Both calls enter through `dispatch_tool`, the one function every
+//! authenticated tool call passes through, so everything from the ownership
+//! fence down to the resource handler is inside the budget. The budget and the
+//! runner are `cairn_core`'s `stack_headroom`, shared with the in-crate guard
+//! on the write-check submission path.
+
 use crate::common;
 
 use std::sync::Arc;
@@ -5,7 +22,7 @@ use std::sync::Arc;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::stack_headroom::within_budget;
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
 use cairn_mcp::dispatch::dispatch_tool;
 use serde_json::{json, Value};

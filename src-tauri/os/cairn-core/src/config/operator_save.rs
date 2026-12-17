@@ -47,7 +47,7 @@ use cairn_config::library::LibraryRoots;
 use super::checkout_fs::{self, PathError};
 use super::project_source_context::ProjectSourceContext;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 
 /// The trailer naming who made an operator save, as the canonical text of
 /// the principal the invoke was attributed to.
@@ -624,8 +624,8 @@ async fn earlier_saves(
     else {
         return Ok(Earlier::Nothing);
     };
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project.checkout);
-    let markers: Vec<String> = cairn_core_base::jj::local_bookmark_names(&store)
+    let store = crate::jj::project_store_dir(&orch.config_dir, &project.checkout);
+    let markers: Vec<String> = crate::jj::local_bookmark_names(&store)
         .unwrap_or_default()
         .into_iter()
         .filter(|name| name.starts_with(SAVE_BRANCH_PREFIX))
@@ -634,7 +634,7 @@ async fn earlier_saves(
         return Ok(Earlier::Nothing);
     }
     let default = default_branch(orch, project).await?;
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let detached = git_text(&root, &["symbolic-ref", "--quiet", "HEAD"]).is_none();
     let head = git_text(&root, &["rev-parse", "HEAD"]).unwrap_or_default();
     let now = std::time::SystemTime::now()
@@ -642,10 +642,10 @@ async fn earlier_saves(
         .map_or(0, |since| since.as_secs());
     let mut earlier = Earlier::Nothing;
     for name in markers {
-        let Some(commit) = cairn_core_base::jj::bookmark_commit(&jj, &store, &name) else {
+        let Some(commit) = crate::jj::bookmark_commit(&jj, &store, &name) else {
             continue;
         };
-        let landed = cairn_core_base::jj::bookmark_landed_in(&jj, &store, &name, &default);
+        let landed = crate::jj::bookmark_landed_in(&jj, &store, &name, &default);
         let parent = git_text(&root, &["rev-parse", &format!("{commit}^")]).unwrap_or_default();
         let retire = || retire_request_branch(orch, &project.project_id, &name, &default, &commit);
         // Two failed `rev-parse`s are not a match.
@@ -708,8 +708,8 @@ async fn earlier_saves(
             continue;
         }
         if old {
-            let attempt = cairn_core_base::jj::request_attempt_of(&name).unwrap_or_default();
-            let settled = match cairn_core_base::routing::owning_db_for_project(
+            let attempt = crate::jj::request_attempt_of(&name).unwrap_or_default();
+            let settled = match crate::execution::routing::owning_db_for_project(
                 &orch.db,
                 &project.project_id,
             )
@@ -1184,7 +1184,7 @@ async fn default_branch(
     orch: &Orchestrator,
     project: &ProjectSourceContext,
 ) -> Result<String, String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &project.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let stored = db
@@ -1753,11 +1753,11 @@ async fn land_on_default(
         .iter()
         .map(|file| blob_at(root, &start, &file.path))
         .collect();
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project.checkout);
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = crate::jj::project_store_dir(&orch.config_dir, &project.checkout);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let mut moved = String::new();
     for _ in 0..MAX_LANDING_ATTEMPTS {
-        let tip = cairn_core_base::jj::bookmark_commit(&jj, &store, default).ok_or_else(|| {
+        let tip = crate::jj::bookmark_commit(&jj, &store, default).ok_or_else(|| {
             format!("has no `{default}` that Cairn knows, so the change could not be placed on it.")
         })?;
         let head = git_text(root, &["rev-parse", "HEAD"]).unwrap_or_default();
@@ -1786,10 +1786,10 @@ async fn land_on_default(
             return Err(moved_message(project, &file.path, &tip));
         }
         let attempt = format!("operator-save-{}", uuid::Uuid::new_v4().simple());
-        let branch = cairn_core_base::jj::request_branch(&attempt);
+        let branch = crate::jj::request_branch(&attempt);
         let sealed = format!(
             "{message}\n{}",
-            cairn_core_base::jj::request_attempt_trailer(&attempt)
+            crate::jj::request_attempt_trailer(&attempt)
         );
         let Some(commit) = build_commit(root, &tip, files, &sealed)? else {
             return Ok(OperatorSaveReceipt {
@@ -1842,10 +1842,10 @@ async fn land_on_default(
                 // Published only once the landing's own journal says origin's
                 // acceptance is recorded; landing recovery settles one that
                 // is still pending.
-                let has_remote = cairn_core_base::git::has_remote(&project.checkout);
+                let has_remote = crate::git::has_remote(&project.checkout);
                 // `Some(true)` pending, `Some(false)` recorded, `None` unreadable.
                 let pending = if has_remote {
-                    match cairn_core_base::routing::owning_db_for_project(
+                    match crate::execution::routing::owning_db_for_project(
                         &orch.db,
                         &project.project_id,
                     )
@@ -1933,7 +1933,7 @@ async fn land_on_default(
             }
             Err(RequestLandingError::Failed(why)) => {
                 let db =
-                    cairn_core_base::routing::owning_db_for_project(&orch.db, &project.project_id)
+                    crate::execution::routing::owning_db_for_project(&orch.db, &project.project_id)
                         .await;
                 let pending = match db {
                     // An unreadable journal counts as pending: discarding the
@@ -2046,7 +2046,7 @@ async fn create_request_branch(
     commit: &str,
 ) -> Result<(), String> {
     let unplaced = |error: String| format!("could not be prepared for the save: {error}");
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| unplaced(error.to_string()))?;
     let reservation = orch
@@ -2065,7 +2065,7 @@ async fn create_request_branch(
             format!("place an operator settings save: {branch}"),
         )
         .await;
-    let _lease = cairn_core_base::jj::StoreObjectLease::for_store(store).map_err(unplaced)?;
+    let _lease = crate::jj::StoreObjectLease::for_store(store).map_err(unplaced)?;
     let _permit = guard
         .branch_write_permit(
             &db,
@@ -2078,7 +2078,7 @@ async fn create_request_branch(
         .map_err(|refusal| unplaced(refusal.to_string()))?;
     guard
         .blocking_phase("create an operator save's request branch", || {
-            cairn_core_base::jj::create_bookmark_expecting_absent(store, branch, commit)
+            crate::jj::create_bookmark_expecting_absent(store, branch, commit)
         })
         .map_err(unplaced)
 }

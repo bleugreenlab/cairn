@@ -1,4 +1,5 @@
 mod blocking;
+pub mod camps;
 pub mod check_in_risk;
 pub mod check_passes;
 pub mod check_promotions;
@@ -15,7 +16,6 @@ mod local_db;
 mod migration;
 mod migrations;
 mod posts;
-pub mod project_threads;
 mod response_invocations;
 mod route_firings;
 mod row;
@@ -56,7 +56,6 @@ pub mod host_network;
 pub mod js_cell_state;
 pub mod mac_keys;
 pub mod merge_queue;
-pub mod merge_queue_fixes;
 pub mod message_replacements;
 pub mod metrics;
 pub mod migration_files;
@@ -96,7 +95,7 @@ pub use fact_log::{
     raise_wake_level_conn as raise_fact_wake_level_conn, recover_on_start as recover_fact_log,
     requeue_wake as requeue_fact_wake, route_state, set_index_outcome, FactFilter, FactRow,
     FactScope, FactWake, LogDedupe, NewFact, PruneSelector, Recovery, WakeMatch, WakeWindow,
-    PASSIVE_PROJECT_FACT_REF_PREFIX,
+    PASSIVE_CAMP_FACT_REF_PREFIX,
 };
 pub use failed_dependencies::{failed_dependency_candidates, failed_dependency_candidates_conn};
 pub use feed::{
@@ -138,26 +137,24 @@ pub use row::{
 };
 pub use runtime_admission::{
     admission_status, awaiting_launch_run_for_session, call_launch_key, cancel_queued_admission,
-    close_pool_server, delete_pool_servers, enqueue_admission_request, enqueue_call_admission,
-    enqueue_prepared_ordinary_launch, finish_admission_by_launch_key, get_admission_request,
-    get_admission_request_by_launch_key, get_prepared_ordinary_launch, get_prepared_runtime_call,
-    heartbeat_admission, host_in_flight_bytes, lane_occupancy, launch_run_id, lease_next_admission,
+    enqueue_admission_request, enqueue_call_admission, enqueue_prepared_ordinary_launch,
+    finish_admission_by_launch_key, get_admission_request, get_admission_request_by_launch_key,
+    get_prepared_ordinary_launch, get_prepared_runtime_call, heartbeat_admission,
+    host_in_flight_bytes, lane_occupancy, launch_run_id, lease_next_admission,
     lease_next_admission_with_capacity, lease_next_admission_within, list_queued_ordinary_launches,
     list_unsettled_call_admissions, ordinary_launch_key, pending_launch_run_ids,
-    pending_launch_run_ids_conn, persist_prepared_ordinary_launch, pin_leased_claim, pool_server,
-    pool_servers, prepared_launch_capability_for_run, provider_admission_records,
-    readmit_ordinary_launch, reap_expired_admissions, record_pool_server, renew_admission_leases,
-    repoint_pooled_claim, requeue_orphaned_admissions, transition_admission,
+    pending_launch_run_ids_conn, persist_prepared_ordinary_launch,
+    prepared_launch_capability_for_run, provider_admission_records, reap_expired_admissions,
+    record_launch_route, renew_admission_leases, requeue_orphaned_admissions, transition_admission,
     withdraw_queued_call_admission, withdraw_queued_ordinary_admission, AdmissionRequest,
     AdmissionStatus, HostMemoryEnvelope, HostOfflineHold, LaneBudget, LaneOccupancy, LaneShortfall,
     LaunchOrigin, LeaseDecision, LeaseRenewal, MemoryPriority, NewAdmissionRequest,
-    PoolServerRecord, PreparedLaunchBranch, PreparedOrdinaryLaunch, PreparedRuntimeCall,
-    PreparedRuntimeCapability, PreparedRuntimeClass, PreparedRuntimeHostKind,
-    PreparedRuntimeHostRequirement, PreparedSessionStart, PreparedUserIdentity,
-    ProviderAdmissionOwner, ProviderAdmissionRecord, QueuedOrdinaryLaunch, RuntimeAdmissionReason,
-    RuntimeAdmissionState, RuntimeHostIdentity, RuntimeResourceCapacity, RuntimeResourceClaim,
-    SharedServerRoom, SpawnWindow, UnsettledCallAdmission, WithdrawnAdmission,
-    CALL_ADMISSION_WORKSPACE, CODEX_POOL_SERVER_LANE, DEFAULT_URGENT_BURST,
+    PreparedLaunchBranch, PreparedOrdinaryLaunch, PreparedRuntimeCall, PreparedRuntimeCapability,
+    PreparedRuntimeClass, PreparedRuntimeHostKind, PreparedRuntimeHostRequirement,
+    PreparedSessionStart, PreparedUserIdentity, ProviderAdmissionOwner, ProviderAdmissionRecord,
+    QueuedOrdinaryLaunch, RuntimeAdmissionReason, RuntimeAdmissionState, RuntimeHostIdentity,
+    RuntimeResourceCapacity, RuntimeResourceClaim, SpawnWindow, UnsettledCallAdmission,
+    WithdrawnAdmission, CALL_ADMISSION_WORKSPACE, DEFAULT_URGENT_BURST,
 };
 pub use search_index::{
     backfill as search_backfill, epoch_seconds, queue_external, queue_external_at, source_key,

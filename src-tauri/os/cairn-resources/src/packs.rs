@@ -1,3 +1,11 @@
+//! The resource-pack catalog: `cairn://packs` and `cairn://packs/{id}`.
+//!
+//! One typed projection ([`pack_catalog`]) answers everything a picker needs to
+//! offer a pack — identity, state, contents, what the user has modified, and why
+//! an installed connector is not doing anything. The markdown an agent reads and
+//! the JSON the settings screen renders are two renderings of that one value, so
+//! they cannot disagree about what a pack is.
+
 use std::collections::BTreeMap;
 use std::path::Path;
 
@@ -22,6 +30,7 @@ use cairn_core::internal::project_services::declaration::{Placement, Transport};
 use cairn_core::internal::project_services::pack_source::declared_machine_service;
 use cairn_core::internal::project_services::supervisor::machine::HOST_MACHINE;
 
+/// One entry a verified library index offers.
 struct LibraryOffer {
     source: LibrarySource,
     signer: String,
@@ -29,6 +38,8 @@ struct LibraryOffer {
     entry: IndexEntry,
 }
 
+/// One pack as the catalog sees it: what the app ships, what a library source
+/// offers, what the workspace installed, or some of each.
 struct PackView {
     id: String,
     available: Option<PackManifest>,
@@ -37,6 +48,7 @@ struct PackView {
 }
 
 impl PackView {
+    /// What a library source says about this installed library pack.
     fn pending(&self, config_dir: &Path) -> PendingUpdate {
         match (&self.offered, &self.installed) {
             (Some(offer), Some(lock)) if lock.source.kind == PackSourceKind::Url => {
@@ -46,6 +58,7 @@ impl PackView {
         }
     }
 
+    /// The root holding what this pack shipped, to compare a user's copy with.
     fn shipped_root(&self, config_dir: &Path) -> Option<std::path::PathBuf> {
         if let Some(manifest) = &self.available {
             return Some(manifest.root.clone());
@@ -69,6 +82,8 @@ impl PackView {
         }
     }
 
+    /// True when the shipped pack's contents differ from what the install
+    /// recorded — a version bump or any edited file in the source tree.
     fn update_available(&self, resource_dir: Option<&Path>) -> bool {
         if let (Some(offer), Some(lock)) = (&self.offered, &self.installed) {
             return lock.source.kind == PackSourceKind::Url
@@ -85,6 +100,8 @@ impl PackView {
             .unwrap_or(false)
     }
 
+    /// The pack's live item set: what the install recorded, or — for a pack that
+    /// is only offered — what its source ships.
     fn items(&self) -> Vec<PackItem> {
         match (&self.installed, &self.available) {
             (Some(lock), _) => lock
@@ -128,6 +145,9 @@ impl PackView {
             .unwrap_or("")
     }
 
+    /// What the source says about this pack, then what the install recorded
+    /// that the source does not: an index derived by an older build cannot say
+    /// what this build's sync left out.
     fn notes(&self) -> Vec<String> {
         let mut notes = self
             .available
@@ -143,6 +163,8 @@ impl PackView {
         notes
     }
 
+    /// The definition of one MCP item: the live registry's, else the offered
+    /// index's, else the bundled pack's.
     fn mcp_definition(
         &self,
         id: &str,
@@ -167,6 +189,7 @@ impl PackView {
     }
 }
 
+/// Whether the workspace has this pack, or is merely being offered it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PackState {
@@ -183,6 +206,12 @@ impl PackState {
     }
 }
 
+/// Whether one item of an installed pack is what its name resolves to.
+///
+/// A pack's item is read where the pack installed it and never edited, so
+/// this is a fact about resolution, not ownership: the pack's item is in use,
+/// or a definition of the user's is in front of it, or another pack defines
+/// the same name and resolving it is refused, or the user removed it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum PackItemState {
@@ -203,79 +232,120 @@ impl PackItemState {
     }
 }
 
+/// One installable unit of a pack, with the state the workspace has put it in.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackCatalogItem {
     pub kind: String,
     pub id: String,
+    /// Workspace-relative destination, absent for an MCP server (which lives in
+    /// the pack's own `mcp.yaml` rather than the flat workspace layout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     pub state: PackItemState,
+    /// For a shadowed item, what is in front of it: `~` (the workspace) for a
+    /// library item, `settings` for an MCP server the user defines.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shadowed_by: Option<String>,
+    /// For a colliding item, the other installed packs defining its name.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub collides_with: Vec<String>,
+    /// Why an MCP item cannot connect yet, straight from the registry that
+    /// decides it. The UI renders this verdict; it never re-derives one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub not_ready: Option<NotReady>,
+    /// What to ask the user for, one entry per variable [`Self::not_ready`]
+    /// names. This is what the pack detail screen turns into a labelled field
+    /// with a file picker instead of a variable name and no way to act on it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub setup: Vec<McpVarRequirement>,
+    /// Whether this item is content, a remote endpoint, or runs here.
     #[serde(default)]
     pub runs: ItemRuns,
+    /// For an endpoint: the host it connects to.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub connects_to: Option<String>,
+    /// For a live service item of an installed pack: which machines it can run
+    /// on and how each stands. The Library renders this; it never derives it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub machine_service: Option<MachineServiceItem>,
+    /// For a web-service provider: the slot it fills, whether it is selected,
+    /// and its credential's presence.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub web_provider: Option<WebProviderItem>,
+    /// For a credential: where its value may be sent and whether one is stored.
+    /// Never the value, in any presentation.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<CredentialItem>,
 }
 
+/// A pack's web-service provider, as the Library and `cairn://packs` show it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WebProviderItem {
     pub slot: String,
     pub label: String,
+    /// Whether the slot's scalar selects this pack. Always false for a pack
+    /// that is not installed.
     pub active: bool,
+    /// The credential an `http` provider sends; absent for an MCP binding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential: Option<CredentialItem>,
+    /// The MCP server an `mcp` provider calls.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mcp_server: Option<String>,
 }
 
+/// A pack credential's declaration and presence. Never its value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CredentialItem {
     pub name: String,
     pub label: String,
+    /// `secret` or `oauth`.
     pub kind: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub var: Option<String>,
+    /// A secret is stored, or an OAuth token is authorized. False for a pack
+    /// that is not installed.
     pub present: bool,
     pub hosts: Vec<String>,
 }
 
+/// A machine service's standing across the fleet, as of this read.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineServiceItem {
+    /// `<pack>/<service>`: the key a selection is written under.
     pub key: String,
+    /// How the service is placed: selected per machine, or delivered to the
+    /// whole fleet with only overrides in the row.
     pub placement: MachineServicePlacement,
+    /// The version the shipped declaration pins.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pinned_version: Option<String>,
+    /// `mcp-stdio`, `none`, or `ndjson`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<String>,
+    /// Why the pack's own artifact may not run here, so a new selection would
+    /// be refused: its declaration does not parse, or its copy was edited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
     pub machines: Vec<MachineServiceMachine>,
 }
 
+/// `placement:` as the Library reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum MachineServicePlacement {
+    /// One resident on each machine the fleet row selects it on.
     PerMachine,
+    /// Delivered to every machine it ships for; launched on demand.
     Fleet,
 }
 
+/// One machine's row: a machine the service ships an artifact for, or one that
+/// selected it whatever its platform.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MachineServiceMachine {
@@ -283,8 +353,13 @@ pub struct MachineServiceMachine {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target: Option<String>,
     pub attached: bool,
+    /// Whether this is the machine the runner runs on, whose files a native
+    /// picker here can browse.
     pub this_machine: bool,
+    /// Whether the machine has an instance: its key is in the fleet row, or
+    /// the service is delivered to the whole fleet.
     pub selected: bool,
+    /// The rest describe the instance, so only a selected machine has them.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub state: Option<MachineStateTag>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -293,10 +368,13 @@ pub struct MachineServiceMachine {
     pub installed_version: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_command: Option<String>,
+    /// What it runs and who chose it, in the instance's own words.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provenance: Option<String>,
 }
 
+/// How many live items of one kind a pack carries, for the compact
+/// "13 agents · 6 recipes · 11 skills" line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackContentCount {
@@ -304,32 +382,46 @@ pub struct PackContentCount {
     pub count: usize,
 }
 
+/// Where an entry's pack came from.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackSourceInfo {
+    /// `bundled` (shipped in the app), `url` (a library source), or `local`.
     pub kind: String,
+    /// What the Library calls the source: `Bundled`, `Cairn library`,
+    /// `Local import`, or `Unconfigured source`.
     #[serde(default)]
     pub label: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub url: Option<String>,
+    /// The trusted key that signed the index this came from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
+    /// The source commit installed (or offered).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub commit: Option<String>,
+    /// Another repository the content is fetched from, at a pinned commit.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub upstream: Option<UpstreamRef>,
+    /// A local import's original directory.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
+    /// A URL pack whose source this build no longer reads: it keeps working,
+    /// and cannot update.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub updates_frozen: bool,
 }
 
+/// One configured library source, as its verified cache stands.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LibrarySourceStatus {
     pub id: String,
     pub label: String,
     pub url: String,
+    /// `verified`, `unverified` (a cached index that does not verify),
+    /// `unreachable` (never fetched, and the last contact failed), or
+    /// `not-fetched`.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signer: Option<String>,
@@ -339,14 +431,18 @@ pub struct LibrarySourceStatus {
     pub serial: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub checked_at: Option<String>,
+    /// Why the last contact failed. The last verified index stays in use.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    /// Why a cached index is not believed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub refusal: Option<String>,
+    /// Entries the verified index carries that are not offered here.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refused_entries: Vec<EntryRefusal>,
 }
 
+/// One pack, projected for both renderings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackCatalogEntry {
@@ -354,20 +450,31 @@ pub struct PackCatalogEntry {
     pub name: String,
     pub description: String,
     pub state: PackState,
+    /// Version recorded by the install, absent for a pack that is only offered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub installed_version: Option<String>,
+    /// Version the app currently ships, absent for an installed-only pack whose
+    /// source is no longer on this machine.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipped_version: Option<String>,
     pub update_available: bool,
     pub installs_by_default: bool,
+    /// Whether the user uninstalled this pack and has not since reinstalled it.
+    /// An uninstall outranks the default set, so this is why a `default: true`
+    /// pack can sit in the catalog as available.
     pub uninstalled_by_user: bool,
     pub source: PackSourceInfo,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub license: Option<String>,
+    /// The most consequential thing any of its items does here.
     #[serde(default)]
     pub runs: ItemRuns,
+    /// The pending update changes an endpoint or something that runs here, so
+    /// it waits for the operator instead of applying on its own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub update_needs_review: bool,
+    /// What that update would change, from the signed index and the installed
+    /// layer.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub runtime_changes: Vec<RuntimeChange>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -380,16 +487,43 @@ pub struct PackCatalogEntry {
     pub installed_at: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
+    /// Machine services the shipped manifest names that this build's app
+    /// bundle carries no declaration for. No machine can run one until a build
+    /// that carries it is installed.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_services: Vec<String>,
+    /// Every item the pack carries, including the ones the user removed, sorted
+    /// by kind then id.
     pub items: Vec<PackCatalogItem>,
+    /// Live (non-removed) item counts by kind.
     pub counts: Vec<PackContentCount>,
+    /// How many items a definition of the user's stands in front of, the line
+    /// a pack row states so a shadowed item is visible without opening it.
     pub shadowed_count: usize,
+    /// The catalog section this entry belongs in: [`PACK_ENTRY_KIND`] for a
+    /// bundle, or the kind of the one item it ships. See [`entry_kind`].
     pub entry_kind: String,
 }
 
+/// The section an entry that bundles several items belongs in.
 pub const PACK_ENTRY_KIND: &str = "pack";
 
+/// Which section an entry belongs in.
+///
+/// A manifest that ships exactly one item *is* that item: the Linear connector
+/// is an MCP server, not a pack of one, and a pack is a set of related things
+/// that travel together. Deriving this from content rather than declaring it in
+/// the manifest is what lets an entry move between the two without ceremony —
+/// the day the Linear channel item joins that manifest, the same id becomes a
+/// pack with its lock, install state, and destination paths untouched.
+///
+/// Every item counts, tombstoned ones included, because the grouping follows
+/// what the manifest ships rather than what this workspace currently holds:
+/// removing one skill from a two-item pack must not reclassify it.
+///
+/// A web-service provider is the one exception: it reads a credential, so a
+/// pack holding only providers and the credentials they read is a provider,
+/// not a pack of two. The day it also ships a skill it becomes a pack.
 fn entry_kind(items: &[PackCatalogItem]) -> String {
     let provider = PackItemKind::Provider.as_str();
     let credential = PackItemKind::Credential.as_str();
@@ -407,6 +541,7 @@ fn entry_kind(items: &[PackCatalogItem]) -> String {
 }
 
 impl PackCatalogEntry {
+    /// Items a definition of the user's stands in front of.
     fn shadowed_items(&self) -> Vec<&PackCatalogItem> {
         self.items
             .iter()
@@ -422,11 +557,17 @@ impl PackCatalogEntry {
     }
 }
 
+/// Every pack this workspace knows about, plus whether it can install from
+/// anywhere at all.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackCatalog {
+    /// False when this workspace has no recorded app resource directory yet, so
+    /// only already-installed packs are listed and nothing can be installed. It
+    /// is recorded on the next startup sync.
     pub source_recorded: bool,
     pub packs: Vec<PackCatalogEntry>,
+    /// Every configured library source and whether its index is believed.
     #[serde(default)]
     pub sources: Vec<LibrarySourceStatus>,
 }
@@ -437,6 +578,11 @@ impl PackCatalog {
     }
 }
 
+/// Every pack this workspace knows about: shipped by the app, offered by a
+/// library source, installed, or several of these. Sorted by id.
+///
+/// A library entry whose id the app bundle also ships is not offered: the
+/// bundled pack wins, and the duplicate is listed on its source as refused.
 fn pack_views(
     resource_dir: Option<&Path>,
     config_dir: &Path,
@@ -530,6 +676,8 @@ fn pack_views(
             .or_insert_with(|| view(&id))
             .installed = Some(lock);
     }
+    // An offer only matters to the pack it came from: a library entry sharing
+    // an id with a local import is not that import's update.
     for view in by_id.values_mut() {
         let foreign = match (&view.installed, &view.offered) {
             (Some(lock), Some(offer)) => !lock
@@ -555,6 +703,8 @@ fn pack_views(
     )
 }
 
+/// The typed catalog for `config_dir`, reading `library`'s verified caches.
+/// Never touches the network.
 pub fn pack_catalog(
     config_dir: &Path,
     library: &LibraryContext,
@@ -721,6 +871,8 @@ fn project(
     }
 }
 
+/// The Library's per-machine view of one installed service: the machines its
+/// declaration ships an artifact for, plus any selected one whatever its target.
 fn machine_service_item(
     config_dir: &Path,
     pack_id: &str,
@@ -785,6 +937,8 @@ fn machine_service_item(
     })
 }
 
+/// What each bare name resolves to in the workspace (see
+/// [`cairn_core::config::library_index`]).
 type ResolvedIndex = BTreeMap<
     (cairn_config::library::LibraryKind, String),
     (
@@ -793,6 +947,9 @@ type ResolvedIndex = BTreeMap<
     ),
 >;
 
+/// Fill a provider or credential item from its declaration: the installed
+/// layer when the pack is installed (with the credential's presence and the
+/// provider's readiness), else the shipped source (presence always false).
 fn describe_web_service_item(
     config_dir: &Path,
     view: &PackView,
@@ -829,6 +986,8 @@ fn describe_web_service_item(
             else {
                 return;
             };
+            // A bound provider runs what its server runs, and reaches the
+            // server's host; an HTTP provider reaches the host it names.
             let bound = match &provider.provider.adapter {
                 pack::provider::Adapter::Mcp(binding) => {
                     view.mcp_definition(&binding.server, mcp_entries)
@@ -931,6 +1090,7 @@ fn source_info(view: &PackView, library: &LibraryContext) -> PackSourceInfo {
     }
 }
 
+/// The host part of a URL, for "Connects to <host>".
 fn host_of(url: &str) -> Option<String> {
     let rest = url.split_once("://")?.1;
     let authority = rest.split(['/', '?', '#']).next()?;
@@ -944,6 +1104,13 @@ struct ItemResolution {
     collides_with: Vec<String>,
 }
 
+/// Whether one live item of pack `pack_id` is what its name resolves to.
+///
+/// A library item is shadowed when a definition of the user's resolves in
+/// front of it, and collides when another pack defines the same name with
+/// nothing local in front. An MCP server is shadowed when the user's own
+/// `settings.yaml` defines a server of that name, which the registry then
+/// attributes to the workspace instead of this pack.
 fn item_resolution(
     pack_id: &str,
     item: &PackItem,
@@ -1014,27 +1181,38 @@ fn catalog_item(
     }
 }
 
+/// The pack's text of one item beside the user's own definition of the same
+/// name, for a side-by-side view of what that definition changes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackItemDiff {
     pub pack_id: String,
     pub kind: String,
     pub item_id: String,
+    /// One entry per file that differs. A single-file item has at most one; a
+    /// skill or workflow lists only the files its two trees disagree on.
     pub files: Vec<PackItemFileDiff>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PackItemFileDiff {
+    /// The item-relative path, the same in the pack and in the workspace.
     pub path: String,
+    /// Absent when the pack's item has no such file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub shipped: Option<String>,
+    /// Absent when your definition has no such file.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub yours: Option<String>,
+    /// True when either side is not UTF-8; neither text is sent.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub binary: bool,
 }
 
+/// Compare one item of an installed pack, as installed under `packs/<id>/`,
+/// with the workspace's own definition of the same name, which sits at the
+/// same relative path in the workspace.
 pub fn pack_item_diff(
     config_dir: &Path,
     pack_id: &str,
@@ -1096,7 +1274,7 @@ fn tree_texts(root: &Path) -> Result<BTreeMap<String, Vec<u8>>, String> {
     if !root.is_dir() {
         return Ok(out);
     }
-    for file in cairn_core_base::services::guarded_tree_files(root)? {
+    for file in cairn_core::internal::services::guarded_tree_files(root)? {
         if pack::is_os_metadata_path(&file.relative_path) {
             continue;
         }
@@ -1131,6 +1309,13 @@ fn file_diff(path: String, shipped: Option<Vec<u8>>, yours: Option<Vec<u8>>) -> 
     }
 }
 
+// ── Markdown rendering ──────────────────────────────────────────────────────
+//
+// Both readers below render the projection above and nothing else, which is
+// what keeps an agent's view of a pack and the settings screen's view the same
+// view.
+
+/// One item's label: its id, plus whatever the workspace has done to it.
 fn item_label(item: &PackCatalogItem) -> String {
     let mut label = item.id.clone();
     if let Some(reason) = &item.not_ready {
@@ -1182,6 +1367,8 @@ fn item_label(item: &PackCatalogItem) -> String {
     label
 }
 
+/// One selected machine's state as a phrase. A fleet service's ready machine
+/// has the artifact installed; what it needs to work is the program's to say.
 fn machine_state_words(
     machine: &MachineServiceMachine,
     placement: MachineServicePlacement,
@@ -1203,6 +1390,7 @@ fn machine_state_words(
     }
 }
 
+/// Every machine service item's machines, one line each, and how to change them.
 fn render_machine_services(out: &mut String, entry: &PackCatalogEntry) {
     for item in &entry.items {
         let Some(service) = &item.machine_service else {
@@ -1251,6 +1439,10 @@ fn render_machine_services(out: &mut String, entry: &PackCatalogEntry) {
     }
 }
 
+/// A pack's web-service providers and credentials: which slot each fills,
+/// whether it is selected, and whether its key is set. Presence only; the
+/// value is never read here.
+/// The readiness word a pack's web-service item shows.
 fn readiness_word(not_ready: Option<&NotReady>) -> String {
     match not_ready {
         None => "ready".to_string(),
@@ -1373,6 +1565,7 @@ pub fn read_packs(
     render_packs(&pack_catalog(config_dir, library, machines), state_filter)
 }
 
+/// One line per configured source: whether its index is believed, and why not.
 fn source_status_line(source: &LibrarySourceStatus) -> String {
     let label = &source.label;
     let mut line = match source.state.as_str() {
@@ -1416,6 +1609,7 @@ fn short_commit(commit: &str) -> &str {
     &commit[..commit.len().min(12)]
 }
 
+/// "Cairn library · signed", "Bundled", "Local import".
 fn source_label(source: &PackSourceInfo) -> String {
     let mut label = source.label.clone();
     if source.signer.is_some() {
@@ -1430,6 +1624,7 @@ fn source_label(source: &PackSourceInfo) -> String {
     label
 }
 
+/// What installing this entry lets happen here, or nothing for pure content.
 fn runs_label(entry: &PackCatalogEntry) -> Option<String> {
     match entry.runs {
         ItemRuns::Content => None,
@@ -1449,6 +1644,8 @@ fn runs_label(entry: &PackCatalogEntry) -> Option<String> {
     }
 }
 
+/// A definition in one line: the command a stdio server spawns, or the URL
+/// a remote one reaches.
 fn describe_definition(definition: &McpServerConfig) -> String {
     match definition.transport.as_str() {
         "http" | "sse" => format!(
@@ -1475,6 +1672,12 @@ fn describe_definition(definition: &McpServerConfig) -> String {
     }
 }
 
+/// The library's sections, in the order they read, each paired with its heading
+/// and the singular noun one of its entries is called.
+///
+/// A kind missing from this table still gets a section — appended after these,
+/// with a heading derived from the kind itself — so shipping a new item kind is
+/// a manifest change and not a surfacing change.
 const SECTIONS: &[(&str, &str, &str)] = &[
     (PACK_ENTRY_KIND, "Packs", "pack"),
     ("mcp", "MCP servers", "MCP server"),
@@ -1497,6 +1700,7 @@ fn capitalize(value: &str) -> String {
     }
 }
 
+/// The heading a section of entries sits under.
 fn section_title(kind: &str) -> String {
     match SECTIONS.iter().find(|(k, _, _)| *k == kind) {
         Some((_, title, _)) => (*title).to_string(),
@@ -1504,6 +1708,7 @@ fn section_title(kind: &str) -> String {
     }
 }
 
+/// What one entry of this kind is called, mid-sentence.
 fn entry_noun(kind: &str) -> String {
     match SECTIONS.iter().find(|(k, _, _)| *k == kind) {
         Some((_, _, noun)) => (*noun).to_string(),
@@ -1511,6 +1716,9 @@ fn entry_noun(kind: &str) -> String {
     }
 }
 
+/// The library's sections for these entries: the known kinds in presentation
+/// order, then any unrecognized kind in catalog order. Empty sections are
+/// dropped, so the shape of the output is the shape of what is actually here.
 fn sections<'a>(entries: &[&'a PackCatalogEntry]) -> Vec<(&'a str, Vec<&'a PackCatalogEntry>)> {
     let mut order: Vec<&str> = SECTIONS.iter().map(|(kind, _, _)| *kind).collect();
     for entry in entries {
@@ -1597,11 +1805,14 @@ fn render_packs(catalog: &PackCatalog, state_filter: Option<&str>) -> String {
     out
 }
 
+/// "Shadowed by your definitions: 2", or nothing when every item is in use.
 pub(crate) fn shadowed_line(entry: &PackCatalogEntry) -> Option<String> {
     (entry.shadowed_count > 0)
         .then(|| format!("Shadowed by your definitions: {}", entry.shadowed_count))
 }
 
+/// What is actually in this workspace wins over what the app ships, so a pack
+/// held at an older version reads as that version.
 fn display_version(entry: &PackCatalogEntry) -> &str {
     entry
         .installed_version
@@ -1850,6 +2061,8 @@ mod tests {
         }
     }
 
+    /// A manifest carrying exactly one item, classified the way the projection
+    /// classifies it.
     fn single(id: &str, kind: &str) -> PackCatalogEntry {
         let items = vec![item(kind, id, PackItemState::InUse)];
         PackCatalogEntry {
@@ -1870,6 +2083,9 @@ mod tests {
         }
     }
 
+    /// Every per-item verdict the projection makes has to be visible in the
+    /// markdown too — that agreement is the whole reason there is one
+    /// projection rather than two renderers reading the filesystem twice.
     #[test]
     fn the_detail_page_reports_every_item_state_the_projection_carries() {
         let page = render_pack(&entry());
@@ -1906,6 +2122,9 @@ mod tests {
         assert!(page.contains("Source: Bundled\n"), "{page}");
     }
 
+    /// Every entry says where it came from and what it runs, and a pending
+    /// update that changes what runs says so with the definitions on both
+    /// sides.
     #[test]
     fn provenance_runs_and_a_review_are_on_the_page() {
         let before: McpServerConfig = serde_yaml::from_str("command: old-mcp\n").unwrap();

@@ -1,3 +1,7 @@
+//! Effect outbox models for database records.
+//!
+//! Durable outbox entries for crash-safe effect replay.
+
 #[derive(Debug)]
 pub struct DbEffectOutbox {
     pub id: String,

@@ -11,7 +11,7 @@ use cairn_db::turso::{params, Row};
 use cairn_uri::parse_uri;
 use std::sync::Arc;
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 
 const LOCK_CARD_SETTLE_TIMEOUT_SECS: i64 = 5 * 60;
 const LOCK_CARD_RECHECK_SECS: i64 = 5;
@@ -433,8 +433,9 @@ mod tests {
     /// only and is never focused. Ensuring and reconciling again changes nothing.
     #[tokio::test]
     async fn a_live_category_gains_one_ambient_channel_with_one_ambient_binding() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("discord-ambient-home.db").await);
+        let db = Arc::new(
+            cairn_core::internal::storage::migrated_test_db("discord-ambient-home.db").await,
+        );
         ensure_surface(
             &db,
             1,
@@ -508,7 +509,7 @@ mod tests {
     #[tokio::test]
     async fn duplicate_ensure_creates_one_remote_surface_and_lock_is_monotonic() {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("discord-surface-lifecycle.db").await,
+            cairn_core::internal::storage::migrated_test_db("discord-surface-lifecycle.db").await,
         );
         seed_issue(
             &db,
@@ -597,7 +598,8 @@ mod tests {
     async fn reconcile_sweeps_keep_the_operators_agent_text_choice() {
         use cairn_core::channels::bindings::{MESSAGE_CLASSES_ALL, MESSAGE_CLASS_AGENT_TEXT};
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("discord-surface-operator-classes.db").await,
+            cairn_core::internal::storage::migrated_test_db("discord-surface-operator-classes.db")
+                .await,
         );
         seed_issue(&db, 6, "Operator classes", "Survive the sweep.").await;
         let category = ensure_surface(
@@ -665,7 +667,7 @@ mod tests {
     #[tokio::test]
     async fn a_steady_pass_inserts_no_bindings_and_a_new_surface_still_binds() {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("discord-surface-steady-pass.db").await,
+            cairn_core::internal::storage::migrated_test_db("discord-surface-steady-pass.db").await,
         );
         seed_issue(&db, 7, "Steady pass", "Bind only what is missing.").await;
         let category = ensure_surface(
@@ -747,7 +749,7 @@ mod tests {
     #[tokio::test]
     async fn lock_waits_for_state_cards_to_settle() {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("discord-lock-card-settle.db").await,
+            cairn_core::internal::storage::migrated_test_db("discord-lock-card-settle.db").await,
         );
         let surface = ensure_surface(
             &db,
@@ -797,7 +799,7 @@ mod tests {
     #[tokio::test]
     async fn lock_timeout_fails_unsettled_cards_loudly_then_proceeds() {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("discord-lock-card-timeout.db").await,
+            cairn_core::internal::storage::migrated_test_db("discord-lock-card-timeout.db").await,
         );
         let surface = ensure_surface(
             &db,
@@ -834,7 +836,8 @@ mod tests {
 
     #[tokio::test]
     async fn unmanaged_home_is_unique_and_relative_targets_are_rejected() {
-        let db = cairn_core_base::storage::migrated_test_db("discord-surface-identity.db").await;
+        let db =
+            cairn_core::internal::storage::migrated_test_db("discord-surface-identity.db").await;
         let category = ensure_surface(&db, 1, SurfaceKind::ProjectCategory, "cairn", None, None, 9)
             .await
             .unwrap();
@@ -877,7 +880,7 @@ mod tests {
 
     #[tokio::test]
     async fn lazy_issue_parent_selection_is_canonical_and_concurrent_safe() {
-        let db = cairn_core_base::storage::migrated_test_db("discord-lazy-parents.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("discord-lazy-parents.db").await;
         let managed = ensure_issue_surface(
             &db,
             9,
@@ -912,8 +915,9 @@ mod tests {
 
     #[tokio::test]
     async fn seed_is_persisted_before_create_and_ambiguous_success_converges() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("discord-seed-recovery.db").await);
+        let db = Arc::new(
+            cairn_core::internal::storage::migrated_test_db("discord-seed-recovery.db").await,
+        );
         seed_issue(
             &db,
             7,
@@ -971,8 +975,9 @@ mod tests {
 
     #[tokio::test]
     async fn archived_issue_wakes_but_locked_issue_never_wakes() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("discord-archive-lock.db").await);
+        let db = Arc::new(
+            cairn_core::internal::storage::migrated_test_db("discord-archive-lock.db").await,
+        );
         seed_issue(
             &db,
             8,
@@ -1033,7 +1038,8 @@ mod tests {
     #[tokio::test]
     async fn active_surface_repairs_binding_in_separate_database() {
         let project_db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("discord-project-binding-repair.db").await,
+            cairn_core::internal::storage::migrated_test_db("discord-project-binding-repair.db")
+                .await,
         );
         seed_issue(
             &project_db,
@@ -1043,7 +1049,8 @@ mod tests {
         )
         .await;
         let binding_db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("discord-local-binding-repair.db").await,
+            cairn_core::internal::storage::migrated_test_db("discord-local-binding-repair.db")
+                .await,
         );
         let category = ensure_surface(
             &project_db,
@@ -1225,8 +1232,9 @@ mod tests {
     /// `routed_delete_sweeps_channel_state`; this is its Discord half.
     #[tokio::test]
     async fn routed_project_delete_quiets_discord_reconciliation() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("discord-project-delete.db").await);
+        let db = Arc::new(
+            cairn_core::internal::storage::migrated_test_db("discord-project-delete.db").await,
+        );
         db.execute_batch(
             r#"
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES ('ws-delete', 'Delete', 1, 1);
@@ -1288,7 +1296,7 @@ mod tests {
     #[tokio::test]
     async fn locked_creating_issue_recovers_persisted_seed_after_crash() {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("discord-lock-crash-recovery.db").await,
+            cairn_core::internal::storage::migrated_test_db("discord-lock-crash-recovery.db").await,
         );
         let category = ensure_surface(&db, 1, SurfaceKind::ProjectCategory, "cairn", None, None, 1)
             .await
@@ -1340,8 +1348,9 @@ mod tests {
 
     #[tokio::test]
     async fn one_row_error_does_not_starve_later_due_surfaces() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("discord-row-isolation.db").await);
+        let db = Arc::new(
+            cairn_core::internal::storage::migrated_test_db("discord-row-isolation.db").await,
+        );
         let category = ensure_surface(&db, 1, SurfaceKind::ProjectCategory, "cairn", None, None, 1)
             .await
             .unwrap();
@@ -1393,7 +1402,7 @@ mod tests {
 
     #[tokio::test]
     async fn terminal_issue_lock_targets_only_the_matching_issue_surface() {
-        let db = cairn_core_base::storage::migrated_test_db("discord-issue-lock.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("discord-issue-lock.db").await;
         let category = ensure_surface(&db, 7, SurfaceKind::ProjectCategory, "cairn", None, None, 1)
             .await
             .unwrap();

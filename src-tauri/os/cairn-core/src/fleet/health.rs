@@ -80,13 +80,7 @@ impl Fleet {
         self.update_advertisement_with(executor_id, generation, advertisement, |entry| {
             entry.publishes_machine_samples |= machine.is_some();
             if let Some(sample) = &machine {
-                // WHY: A beat repeats the last sample until a newer one is taken;
-                // only a newer one says anything new of the items running.
-                if entry.live_usage.adopt(&sample.live_usage) {
-                    entry
-                        .batch_progress
-                        .adopt(&sample.batch_progress, unix_time_ms());
-                }
+                entry.live_usage.adopt(&sample.live_usage);
             }
             self.runner_events.record_resident_floor_episodes(
                 executor_id,
@@ -200,11 +194,7 @@ impl Fleet {
                 return false;
             };
             entry.publishes_machine_samples = true;
-            if entry.live_usage.adopt(&sample.live_usage) {
-                entry
-                    .batch_progress
-                    .adopt(&sample.batch_progress, unix_time_ms());
-            }
+            entry.live_usage.adopt(&sample.live_usage);
             Arc::make_mut(&mut entry.health).adopt_newer_readings(&sample);
             self.observe_shared_memory(entry, super::host_memory::elapsed_ms());
         }
@@ -251,8 +241,6 @@ impl Fleet {
         // link back on the same connection is the only event that says so.
         let containment_changed =
             advertisement.capabilities.containment != entry.advertisement.capabilities.containment;
-        let isolation_changed = advertisement.capabilities.publish_isolation
-            != entry.advertisement.capabilities.publish_isolation;
         let was_stale = executor_link_status(entry, unix_time_ms()) == ExecutorHealthStatus::Stale;
         if !entry.colocated
             && entry.advertisement.identity.display_name != advertisement.identity.display_name
@@ -266,9 +254,6 @@ impl Fleet {
             && executor_link_status(entry, unix_time_ms()) == ExecutorHealthStatus::Online;
         self.observe_shared_memory(entry, super::host_memory::elapsed_ms());
         drop(connections);
-        if isolation_changed {
-            self.publisher_changes.bump();
-        }
         if containment_changed || recovered {
             crate::operator_requests::republish::signal(
                 crate::operator_requests::republish::FactsInput::Executor(executor_id.to_owned()),

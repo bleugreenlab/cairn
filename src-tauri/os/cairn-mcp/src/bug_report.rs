@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use cairn_core::config::settings::load_settings;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use cairn_core::internal::storage::{DbResult, LocalDb, RowExt};
 
 // ============================================================================
 // Payload Types
@@ -79,7 +79,7 @@ pub async fn submit_bug_report(
 
     // Fire-and-forget HTTP POST
     cairn_common::task::spawn(async move {
-        let bug_report_url = cairn_core_base::api::ApiConfig::default().bug_report_url();
+        let bug_report_url = cairn_core::internal::api::ApiConfig::default().bug_report_url();
         match cairn_tls::client()
             .post(&bug_report_url)
             .timeout(std::time::Duration::from_secs(5))
@@ -148,8 +148,8 @@ async fn lookup_agent_type_for_run(db: &LocalDb, run_id: &str) -> DbResult<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_core::internal::storage::migrated_test_db;
     use cairn_core::threads::testing::seed_thread_session;
-    use cairn_core_base::storage::migrated_test_db;
 
     #[tokio::test]
     async fn thread_run_uses_thread_agent_label() {

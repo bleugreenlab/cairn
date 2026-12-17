@@ -797,7 +797,7 @@ impl Embed for FacetEmbedder {
 /// embed through. Its gate is its own.
 #[cfg(feature = "internal-api")]
 pub fn gateway_embedder(device_token: String) -> Arc<dyn Embed> {
-    let api = cairn_core_base::api::ApiConfig::default();
+    let api = crate::api::ApiConfig::default();
     Arc::new(FacetEmbedder::new(
         Arc::new(DeviceTokenGateway {
             route: cairn_models::embed::gateway::route_for(&api.base_url, &device_token),

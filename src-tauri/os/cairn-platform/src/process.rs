@@ -6,7 +6,11 @@ use std::time::{Duration, Instant};
 
 pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(600);
 const PIPE_READER_JOIN_TIMEOUT: Duration = Duration::from_secs(2);
+/// A `posix_spawn` returns in well under this. A spawn that takes longer is
+/// almost certainly a `fork()` copying a large address space while holding the
+/// allocator's locks, which stalls every allocating thread in the process.
 const SLOW_SPAWN: Duration = Duration::from_millis(100);
+/// How long a completed spawn's duration stays in [`spawn_stats`].
 const RECENT_SPAWN_WINDOW: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
@@ -22,9 +26,12 @@ static SPAWNS: Mutex<SpawnLedger> = Mutex::new(SpawnLedger {
     longest_recent: None,
 });
 
+/// Spawns this process has in progress, and the longest seen recently.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SpawnStats {
     pub in_flight: usize,
+    /// The longest spawn completed in the last minute, or the age of the
+    /// oldest one still in flight, whichever is longer.
     pub longest_recent: Option<Duration>,
 }
 
@@ -50,11 +57,15 @@ pub fn spawn_stats() -> SpawnStats {
     }
 }
 
+/// `command.spawn()`, accounted: counted in [`spawn_stats`] while in flight,
+/// tagged as the `process.spawn` region for the stall watchdog, and logged
+/// when it takes long enough to mean the spawn forked.
 pub fn observed_spawn(command: &mut Command) -> std::io::Result<Child> {
     let program = command.get_program().to_owned();
     observed(&program, || command.spawn())
 }
 
+/// Any spawn of `program`, accounted as [`observed_spawn`] accounts one.
 pub(crate) fn observed<T>(
     program: &std::ffi::OsStr,
     spawn: impl FnOnce() -> std::io::Result<T>,
@@ -93,6 +104,9 @@ pub(crate) fn observed<T>(
     result
 }
 
+/// `command.output()`, with the spawn accounted as [`observed_spawn`] accounts
+/// it. As `output` does, it captures stdout and stderr and gives the child a
+/// null stdin.
 pub fn observed_output(command: &mut Command) -> std::io::Result<Output> {
     command
         .stdin(Stdio::null())
@@ -101,6 +115,9 @@ pub fn observed_output(command: &mut Command) -> std::io::Result<Output> {
     observed_spawn(command)?.wait_with_output()
 }
 
+/// `command.status()`, with the spawn accounted as [`observed_spawn`] accounts
+/// it. The child inherits whatever stdio the command was given, as with
+/// `status`.
 pub fn observed_status(command: &mut Command) -> std::io::Result<ExitStatus> {
     observed_spawn(command)?.wait()
 }
@@ -131,6 +148,8 @@ fn finish_pipe_reader(
     stream: &str,
     deadline: Option<Instant>,
 ) -> Result<Vec<u8>, String> {
+    // Within a bounded reap, pipe draining spends the same allowance rather than
+    // adding its own two seconds per stream.
     let wait = deadline.map_or(PIPE_READER_JOIN_TIMEOUT, |deadline| {
         PIPE_READER_JOIN_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()))
     });
@@ -152,17 +171,29 @@ fn finish_pipe_reader(
     }
 }
 
+/// A process a timed-out command left behind: killed, and not proven gone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SurvivingProcess {
     pub pid: u32,
+    /// The group the child led, which its descendants joined.
     pub process_group: u32,
+    /// The leader's kernel start token, read right after spawn, so a later
+    /// check can tell this process from a reuse of its pid.
     pub start_token: Option<String>,
+    /// What was still outstanding when the reap bound expired.
     pub outstanding: String,
 }
 
+/// Why a [`bounded_command_output_reaped`] command produced no output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum BoundedCommandError {
+    /// The command could not be spawned, failed while running, or ran out of
+    /// time and was killed with its whole process group proven gone. Whatever
+    /// it changed, nothing it started is still running.
     Failed(String),
+    /// The command ran out of time and was killed, but its leader was not
+    /// reaped, or its process group not proven empty, before the reap bound.
+    /// A writer may still be running.
     TerminationUnproven {
         message: String,
         survivor: SurvivingProcess,
@@ -179,6 +210,13 @@ impl std::fmt::Display for BoundedCommandError {
     }
 }
 
+/// Run a subprocess with drained output pipes and a hard deadline. The child is
+/// placed in its own process group on Unix so timeout cleanup also reaches git,
+/// ssh, credential helpers, and any other descendants spawned by jj.
+///
+/// A timed-out child is waited on without bound, exactly as before
+/// [`bounded_command_output_reaped`] existed: callers that have no fence to
+/// fall back on keep the guarantee that nothing they started outlives the call.
 pub fn bounded_command_output(
     command: &mut Command,
     timeout: Duration,
@@ -187,6 +225,16 @@ pub fn bounded_command_output(
     run_bounded(command, timeout, ctx, None).map_err(|error| error.to_string())
 }
 
+/// [`bounded_command_output`] whose timeout reap is itself bounded.
+///
+/// When the child outlives `timeout`, its group is killed and `reap_deadline`
+/// is called once, at that moment, for the instant by which termination must be
+/// proven: the leader reaped, and no live process left in its group. Short of
+/// that proof the call returns [`BoundedCommandError::TerminationUnproven`]
+/// naming the survivor, and a detached thread keeps waiting on the leader so it
+/// is reaped whenever the kernel lets it go. It never waits past the bound, so a
+/// caller holding a lock can release it, provided it first fences what the
+/// survivor may still be writing.
 pub fn bounded_command_output_reaped(
     command: &mut Command,
     timeout: Duration,
@@ -206,15 +254,17 @@ fn run_bounded(
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     #[cfg(unix)]
     {
+        // `process_group`, never a `pre_exec(setpgid)`: std can carry the group
+        // through `posix_spawn`, but any `pre_exec` closure forces `fork()`,
+        // and on macOS fork holds every malloc zone lock process-wide while it
+        // copies the address space.
         use std::os::unix::process::CommandExt;
-        // WHY: `process_group` rides `posix_spawn`, while any `pre_exec` closure
-        // forces `fork()`.
         command.process_group(0);
     }
 
     let mut child = observed_spawn(command).map_err(|e| failed(format!("{ctx}: {e}")))?;
-    // WHY: read before any kill, because afterwards only the token tells a
-    // survivor from a reuse of its pid.
+    // Read now, while the child certainly runs: after a kill the token is what
+    // tells a survivor from a stranger that reused its pid.
     let start_token =
         reap_deadline.and_then(|_| cairn_common::process_identity::process_start_token(child.id()));
     let stdout = child.stdout.take().expect("piped stdout");
@@ -247,6 +297,8 @@ fn run_bounded(
                     }
                     Err(outstanding) => {
                         let pid = child.id();
+                        // Keep waiting where no lock is held, so the leader is
+                        // still reaped once the kernel releases it.
                         thread::spawn(move || {
                             let _ = child.wait();
                         });
@@ -284,6 +336,8 @@ fn run_bounded(
                     poll_ms = 1;
                     continue;
                 } else {
+                    // EOF can precede exit. Once observed, it must not keep
+                    // resetting the backoff while the child keeps computing.
                     drop(guard);
                     thread::sleep(Duration::from_millis(poll_ms).min(remaining));
                 }
@@ -320,8 +374,13 @@ fn kill_group(child: &mut Child) {
     let _ = child.kill();
 }
 
-// WHY: reap the leader first. Darwin answers a group probe with EPERM, not
-// ESRCH, while the group holds only its unreaped zombie leader.
+/// Reap the killed leader, then prove its group empty, by `reap_by`.
+///
+/// The leader is reaped first, deliberately: Darwin answers a group probe with
+/// `EPERM` rather than `ESRCH` while the group holds only an unreaped zombie
+/// leader (cairn/6159), so a membership probe before the reap could never
+/// conclude. Membership is read through the shared process-identity stack,
+/// which leaves zombies out; an unreadable listing is not proof of absence.
 fn reap_within(child: &mut Child, reap_by: Instant) -> Result<ExitStatus, String> {
     let status = loop {
         match child.try_wait() {
@@ -371,6 +430,8 @@ fn reap_within(child: &mut Child, reap_by: Instant) -> Result<ExitStatus, String
 mod tests {
     use super::*;
 
+    /// The accounted forms answer exactly as `output` and `status` do, and
+    /// the spawn is recorded in the ledger stall lines read.
     #[test]
     fn observed_output_and_status_answer_as_std_does_and_are_accounted() {
         let output =
@@ -398,6 +459,8 @@ mod tests {
         );
     }
 
+    /// The child leads its own process group, so the timeout's `kill(-pid)`
+    /// reaches everything it started, and a timed-out child is still reaped.
     #[test]
     fn the_child_leads_its_own_group_and_a_timeout_reaps_it() {
         let temp = tempfile::tempdir().unwrap();
@@ -424,11 +487,13 @@ mod tests {
             .split_whitespace()
             .map(|pid| pid.parse::<i32>().unwrap());
         let (shell, grandchild) = (recorded.next().unwrap(), recorded.next().unwrap());
+        // The child leads a group of its own, and what it starts joins it.
         assert_eq!(unsafe { libc::getpgid(shell) }, shell);
         assert_eq!(unsafe { libc::getpgid(grandchild) }, shell);
 
         let error = run.join().unwrap().unwrap_err();
         assert!(error.contains("timed out"), "{error}");
+        // The group kill reached the grandchild, not just the shell.
         let deadline = Instant::now() + Duration::from_secs(5);
         while unsafe { libc::kill(grandchild, 0) } == 0 {
             assert!(Instant::now() < deadline, "grandchild survived the timeout");
@@ -462,6 +527,8 @@ mod tests {
 
     #[test]
     fn child_exit_is_reaped_even_when_a_descendant_retains_both_pipes() {
+        // The descendant releases the pipes only after its parent is reaped.
+        // Waiting for EOF instead of polling exit would deadlock until timeout.
         let output = bounded_command_output(
             Command::new("/bin/sh").args([
                 "-c",

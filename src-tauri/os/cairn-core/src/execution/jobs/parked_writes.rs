@@ -10,7 +10,7 @@
 //! [`journal_startup_writes_landed`].
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 use std::sync::Arc;
 use std::time::Duration;
 

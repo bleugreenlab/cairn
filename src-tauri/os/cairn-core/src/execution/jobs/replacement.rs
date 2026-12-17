@@ -481,7 +481,7 @@ pub(crate) fn launch_for_turn(
         };
         if let Some(session_id) = session.as_deref() {
             if let Some(run_id) =
-                cairn_core_base::storage::awaiting_launch_run_for_session(&local, session_id)
+                crate::storage::awaiting_launch_run_for_session(&local, session_id)
                     .await
                     .map_err(|error| error.to_string())?
             {
@@ -609,7 +609,7 @@ pub(crate) fn retire_held_for_terminal_run(orch: &Orchestrator, run_id: &str) {
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         run_db(async move {
-            let db = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())?;
             db.read(|conn| {
@@ -728,7 +728,7 @@ fn record_prepared_start(
         let dbs = orch.db.clone();
         let run_id = run_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_run(&dbs, &run_id)
+            crate::execution::routing::owning_db_for_run(&dbs, &run_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -853,7 +853,7 @@ fn prepared_start_events(start: &PreparedStart<'_>, now: i32) -> Vec<EventInsert
 
 /// Insert each of `events` whose id is not already stored; how many landed.
 async fn insert_absent_events_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     events: &[EventInsert],
 ) -> Result<usize, DbError> {
     let mut inserted = 0;
@@ -1038,7 +1038,7 @@ pub(crate) fn held_open_config(
             db.read(|conn| {
                 let (job_id, captured_run) = (job_id.clone(), captured_run.clone());
                 Box::pin(async move {
-                    let home = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
+                    let home = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
                     let mut rows = conn
                         .query(
                             "SELECT data FROM events WHERE run_id = ?1 AND event_type = 'system:prompt'
@@ -1266,7 +1266,7 @@ mod continuation_tests {
     // failed once it had claimed all start fresh from the recorded seed.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_native_start_is_claimed_once_in_its_preparing_boot() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("native-actual-start").await);
+        let db = Arc::new(crate::storage::migrated_test_db("native-actual-start").await);
         seed_job(&db).await;
         installed(&db, "op-native", "run-native", &native(7)).await;
         installed(&db, "op-restarted", "run-restarted", &native(6)).await;
@@ -1373,7 +1373,7 @@ mod continuation_tests {
     // this replacement's.
     #[tokio::test(flavor = "multi_thread")]
     async fn the_actual_start_decides_only_the_unseeded_native_resume() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("native-start-shape").await);
+        let db = Arc::new(crate::storage::migrated_test_db("native-start-shape").await);
         seed_job(&db).await;
         installed(&db, "op-native", "run-native", &native(7)).await;
         let fresh = SessionStart::New {
@@ -1408,7 +1408,7 @@ mod continuation_tests {
     // other outcome is a different start and records its own boundary.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_retried_prepared_start_records_its_boundary_and_seed_once() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("prepared-start-once").await);
+        let db = Arc::new(crate::storage::migrated_test_db("prepared-start-once").await);
         seed_job(&db).await;
         let start = |native: bool| PreparedStart {
             operation_id: "op",
@@ -1471,7 +1471,7 @@ mod continuation_tests {
                VALUES ('run', 'job', 'session', 'live', 1, 1);
              INSERT INTO turns (id, job_id, session_id, run_id, sequence, state, start_reason, created_at, updated_at)
                VALUES ('turn', 'job', 'session', 'run', 1, 'running', 'initial', 1, 1);",
-            cairn_core_base::storage::TEST_PROJECT_SQL
+            crate::storage::TEST_PROJECT_SQL
         ))
         .await
         .unwrap();
@@ -1502,7 +1502,7 @@ mod continuation_tests {
     async fn a_held_run_that_lost_its_process_starts_from_the_recorded_seed() {
         use crate::agent_process::stdin::{MessageContent, MessageImage};
         use crate::backends::claude_held::{launch, HeldLaunch};
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("held-actual-start").await);
+        let db = Arc::new(crate::storage::migrated_test_db("held-actual-start").await);
         seed_job(&db).await;
         installed(
             &db,

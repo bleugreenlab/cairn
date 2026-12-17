@@ -27,7 +27,7 @@ use crate::execution::platform_gaps::{notice_lines, LaneVerdict, PlatformGap};
 const PLATFORM_GAP_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 use crate::messages::delivery::HeadTurn;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 
 /// How long a verdictless reading must hold before it is believed.
 ///
@@ -726,7 +726,7 @@ pub(crate) async fn parked_on_waiter(orch: &Orchestrator, target: &str, waiter: 
     if waiter == target {
         return false;
     }
-    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, target).await else {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, target).await else {
         return false;
     };
     let mut child = waiter.to_string();
@@ -758,7 +758,7 @@ pub(crate) async fn parked_on_waiter(orch: &Orchestrator, target: &str, waiter: 
 /// Whether `parent`'s head turn is yielded on its sub-agent tasks
 /// (`dependency_wait`) and one of the blocking (non-background) packets that
 /// turn spawned is `child`.
-async fn blocked_on(db: &cairn_core_base::storage::LocalDb, parent: &str, child: &str) -> bool {
+async fn blocked_on(db: &crate::storage::LocalDb, parent: &str, child: &str) -> bool {
     let parked = db
         .query_opt(
             "SELECT j.execution_id, t.id FROM jobs j JOIN turns t ON t.id = j.current_turn_id
@@ -892,7 +892,7 @@ async fn settlement_snapshot(
             _ => stored,
         }
     };
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let attempt = crate::execution::checks_turn_end::current_turn_end_attempt(&db, job_id).await?;
@@ -953,7 +953,7 @@ pub async fn wave_in_flight(orch: &Orchestrator, job_id: &str) -> Result<bool, S
     if wave_running_here(orch, job_id) {
         return Ok(true);
     }
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let attempt = crate::execution::checks_turn_end::current_turn_end_attempt(&db, job_id).await?;

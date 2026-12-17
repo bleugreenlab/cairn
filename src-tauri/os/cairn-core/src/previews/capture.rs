@@ -24,10 +24,10 @@ use serde::Serialize;
 use super::runner::is_preview_runner;
 use super::select;
 use super::store::{self, Route};
+use crate::attachments::{store_attachment_bytes, AttachmentProvenance, AttachmentScope};
+use crate::browsers::{self, BrowserCommand, BrowserCommandTx, RenderPrimingGuard};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::attachments::{store_attachment_bytes, AttachmentProvenance, AttachmentScope};
-use cairn_core_base::browsers::{self, BrowserCommand, BrowserCommandTx, RenderPrimingGuard};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// One route's screenshot, as the PR card reads it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -53,7 +53,7 @@ pub fn needs_capture(last_captured: Option<&str>, current: &str) -> bool {
 // The record.
 // ---------------------------------------------------------------------------
 
-fn read_capture(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<RouteCapture> {
+fn read_capture(row: &cairn_db::turso::Row) -> crate::storage::DbResult<RouteCapture> {
     Ok(RouteCapture {
         route_path: row.text(0)?,
         route_label: row.text(1)?,
@@ -512,14 +512,9 @@ async fn capture_route(
     tokio::time::sleep(budgets.settle).await;
     // Once branch content runs it can stall the renderer and snapshot. A
     // timeout or an untyped snapshot error is not proof of a host outage.
-    let data = browsers::capture_browser_png(
-        orch.browser_command_tx.as_ref(),
-        &orch.browser_bridge_responses,
-        &id,
-        budgets.capture,
-    )
-    .await
-    .map_err(RouteFailure::Branch)?;
+    let data = browsers::capture_browser_png(orch, &id, budgets.capture)
+        .await
+        .map_err(RouteFailure::Branch)?;
     base64::engine::general_purpose::STANDARD
         .decode(data)
         .map_err(|error| {
@@ -573,7 +568,7 @@ async fn project_of(
 }
 
 fn ui_tree_hash_at(repo: &Path, commit: &str) -> Result<String, String> {
-    let store = cairn_core_base::storage::ObjectStore::new(repo, None)
+    let store = crate::storage::ObjectStore::new(repo, None)
         .map_err(|error| format!("opening the object store: {error}"))?;
     select::ui_tree_hash(&store, commit)
 }

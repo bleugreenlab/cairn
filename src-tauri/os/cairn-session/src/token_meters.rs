@@ -1,3 +1,27 @@
+//! Model-aware token meters used by core transcript and context accounting.
+//!
+//! Three meters exist. Claude's tokenizer is unpublished, so Claude text is
+//! counted by `cairn-tokenize`'s estimator; OpenAI's o200k is exact, through
+//! toks over the gpt-oss copy `cairn-toks` embeds where toks is linked and
+//! through `tiktoken-rs` elsewhere ([`O200kTokenMeter`]); and an open-weight
+//! model whose tokenizer Cairn pins (`cairn_models::types::tokenizers`) is
+//! counted exactly by its own tokenizer through toks ([`ExactTokenMeter`]).
+//!
+//! Which tokenizer a model uses is catalog knowledge: discovery attaches a
+//! [`TokenizerRef`] to each offer it can pin, and the orchestrator publishes
+//! those into this module's offer index ([`set_offer_tokenizers`]) whenever a
+//! provider's catalog is stored. Selection asks the index, then the static
+//! `(provider, model)` pairs on the pins, and otherwise keeps the estimating
+//! rules it always had.
+//!
+//! An exact selection never blocks or fails a read. The first sighting of a
+//! tokenizer starts one background load (fetch the pinned files, verify them,
+//! load them into toks) and the read is counted by the estimating meter the
+//! old rules would have picked; reads switch to the exact meter once it is
+//! loaded. A fetch failure retries after a backoff; a digest mismatch or a toks
+//! refusal leaves that tokenizer on the estimating meter for the life of the
+//! process. Either is logged once per tokenizer.
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,9 +70,16 @@ impl TokenMeter for O200kTokenMeter {
     }
 }
 
+/// The encoder under [`O200kTokenMeter`]. Both give exactly tiktoken's
+/// `encode_ordinary` ids (the equivalence tests below hold them to it), so
+/// which one counts changes the cost of a count and never its value.
 #[derive(Clone, Copy)]
 enum O200k {
+    /// gpt-oss's o200k tokenizer through toks, about a hundred times faster.
+    /// Every target toks links.
     Toks(&'static cairn_toks::Tokenizer),
+    /// Targets without toks (Windows, Intel macOS), and any text past toks'
+    /// 512 MiB per-call limit.
     Tiktoken,
 }
 
@@ -58,6 +89,9 @@ impl O200k {
         *SELECTED.get_or_init(|| match cairn_toks::o200k() {
             Ok(tokenizer) => O200k::Toks(tokenizer),
             Err(cairn_toks::LoadError::UnsupportedTarget) => O200k::Tiktoken,
+            // The embedded file is fixed at build time and loaded by this
+            // crate's tests, so this is a broken build rather than bad input;
+            // counts stay exact on tiktoken-rs.
             Err(error) => {
                 log::error!("o200k counts with tiktoken-rs: {error}");
                 O200k::Tiktoken
@@ -78,6 +112,7 @@ impl O200k {
         }
     }
 
+    /// The byte length of each of `text`'s tokens, in order.
     fn token_bytes(self, text: &str) -> Vec<usize> {
         match self {
             O200k::Toks(tokenizer) => match tokenizer.encode(text) {
@@ -113,6 +148,9 @@ impl O200k {
             .take(budget as usize + 1)
             .sum::<usize>()
             .min(text.len());
+        // Each candidate prefix is recounted from the last pre-token split at or
+        // before the window rather than from the start of the text: the prefix's
+        // tokens before the split are the text's own.
         let split = o200k_split_before(text, start);
         let (split, split_tokens) =
             tokens_before(&token_bytes, split).map_or((0, 0), |tokens| (split, tokens));
@@ -138,6 +176,8 @@ fn tiktoken_o200k() -> &'static CoreBPE {
     BPE.get_or_init(|| o200k_base().expect("o200k_base BPE initializes"))
 }
 
+/// The last offset at or before `limit` where o200k's pre-tokenizer must split
+/// `text`, or 0 when there is none. See [`o200k_must_split`] for where that is.
 fn o200k_split_before(text: &str, limit: usize) -> usize {
     let mut end = limit.min(text.len());
     while !text.is_char_boundary(end) {
@@ -152,6 +192,21 @@ fn o200k_split_before(text: &str, limit: usize) -> usize {
     0
 }
 
+/// Whether every prefix of a text that reaches past the point between `before`
+/// and `rest` pre-tokenizes, under the o200k pattern, as the text before that
+/// point followed by `rest`'s prefix on its own.
+///
+/// That holds where no alternative of the pattern can run across the point,
+/// because the pattern has no lookbehind and BPE never merges across
+/// pre-tokens. Two such points are recognized:
+///
+/// - Between a non-whitespace character and whitespace other than `\r` or
+///   `\n`. The word, number and punctuation alternatives end at whitespace,
+///   except a punctuation run's `[\r\n/]*` tail, which takes only `\r` and `\n`.
+/// - Right after a newline, when `rest` does not open with `/` and its leading
+///   whitespace holds no further `\r` or `\n`. The word alternatives exclude
+///   `\r\n`, a whitespace run that holds a newline matches `\s*[\r\n]+` and ends
+///   at its last newline, and the punctuation tail could take only a `/`.
 fn o200k_must_split(before: char, rest: &str) -> bool {
     let Some(next) = rest.chars().next() else {
         return false;
@@ -166,6 +221,8 @@ fn o200k_must_split(before: char, rest: &str) -> bool {
     !before.is_whitespace() && next.is_whitespace() && next != '\r' && next != '\n'
 }
 
+/// How many of a text's tokens, given by byte length, lie before `split`, or
+/// `None` when `split` falls inside a token.
 fn tokens_before(token_bytes: &[usize], split: usize) -> Option<u32> {
     let mut end = 0;
     for (index, bytes) in token_bytes.iter().enumerate() {
@@ -177,11 +234,16 @@ fn tokens_before(token_bytes: &[usize], split: usize) -> Option<u32> {
     (end == split).then_some(token_bytes.len() as u32)
 }
 
+/// A meter over a model's own tokenizer, through toks. Built only by the
+/// registry, from bytes verified against a pin.
 pub struct ExactTokenMeter {
     tokenizer: cairn_toks::Tokenizer,
 }
 
 impl TokenMeter for ExactTokenMeter {
+    // toks fails only on a text past its 512 MiB per-call limit; such a text
+    // is measured by o200k, the nearest exact byte-level tokenizer, rather
+    // than reported as zero.
     fn count(&self, text: &str) -> u32 {
         self.tokenizer
             .count(text)
@@ -199,18 +261,30 @@ impl TokenMeter for ExactTokenMeter {
     }
 }
 
-// WHY: a &dyn TokenMeter has no usable identity (zero-sized statics share an address and vtables
-// may be duplicated per codegen unit), so the routing decision is named as a value.
+/// Which tokenizer a backend/model pair routes to.
+///
+/// The routing decision is a value rather than only the `&'static dyn
+/// TokenMeter` it selects, because a trait object cannot answer "which meter is
+/// this". The estimating meters are zero-sized statics, so every `&dyn
+/// TokenMeter` to them shares one data address; and the vtable half of the
+/// pointer is no identity either, since the compiler may emit a separate vtable
+/// per codegen unit, so two coercions of the same static can compare unequal.
+/// Comparing the returned references is therefore meaningless in both
+/// directions, and naming the decision is what makes the routing table
+/// assertable.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum MeterKind {
     Claude,
     O200k,
+    /// The pinned tokenizer with this digest, and the estimating meter that
+    /// counts until it is loaded (or for good, if it cannot be).
     Exact {
         digest: [u8; 32],
         fallback: Estimate,
     },
 }
 
+/// The meters that need no tokenizer file, which the old routing rules pick.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Estimate {
     Claude,
@@ -238,6 +312,9 @@ impl MeterKind {
     }
 }
 
+/// The routing table: a pinned tokenizer when the offer has one, else the
+/// estimating rules. A selection that knows only the backend never has an
+/// offer, so it keeps the estimating rules exactly.
 fn meter_kind_for_backend_model(backend: Option<&str>, model: Option<&str>) -> MeterKind {
     let fallback = estimate_for_backend_model(backend, model);
     if let (Some(backend), Some(model)) = (backend, model) {
@@ -251,6 +328,8 @@ fn meter_kind_for_backend_model(backend: Option<&str>, model: Option<&str>) -> M
     fallback.into()
 }
 
+/// The estimating rules. Missing and unrecognized backends retain Cairn's
+/// Claude-default semantics.
 fn estimate_for_backend_model(backend: Option<&str>, model: Option<&str>) -> Estimate {
     if let Some(model) = model.map(str::to_ascii_lowercase) {
         if model.contains("claude") {
@@ -275,6 +354,9 @@ fn estimate_for_backend_model(backend: Option<&str>, model: Option<&str>) -> Est
     }
 }
 
+/// Offer tokenizers by provider key, then by the model's native id and its
+/// catalog id. A cache of catalog state with one writer,
+/// [`set_offer_tokenizers`].
 type OfferIndex = HashMap<String, HashMap<String, TokenizerRef>>;
 
 fn offer_index() -> &'static RwLock<OfferIndex> {
@@ -282,6 +364,9 @@ fn offer_index() -> &'static RwLock<OfferIndex> {
     INDEX.get_or_init(Default::default)
 }
 
+/// Publish a provider's catalog into the offer index, replacing what that
+/// provider published before. Call it wherever a provider's catalog is
+/// stored, so the index never drifts from the catalog.
 pub fn set_offer_tokenizers(provider: &str, models: &[DiscoveredModel]) {
     let mut offers = HashMap::new();
     for model in models {
@@ -309,9 +394,13 @@ fn tokenizer_for_offer(backend: &str, model: &str) -> Option<TokenizerRef> {
         .get(&provider)
         .and_then(|offers| offers.get(model))
         .cloned();
+    // The pins' static pairs cover a provider before its first catalog
+    // refresh, and runs recorded before this process started.
     published.or_else(|| tokenizers::tokenizer_for(&provider, model, None))
 }
 
+/// Where a pinned tokenizer comes from. The registry's only dependency, so
+/// tests can load fixtures without a network.
 trait TokenizerSource: Send + Sync {
     fn load(&self, digest: &[u8; 32]) -> Result<cairn_toks::Tokenizer, LoadFailure>;
 }
@@ -319,6 +408,8 @@ trait TokenizerSource: Send + Sync {
 #[derive(Debug)]
 struct LoadFailure {
     reason: String,
+    /// Whether a later attempt could succeed: a failed download, not a
+    /// refusal or a mismatch.
     retryable: bool,
 }
 
@@ -331,6 +422,7 @@ impl LoadFailure {
     }
 }
 
+/// The shipped pins, fetched through the verified store.
 struct PinnedTokenizers {
     store: TokenizerStore,
 }
@@ -338,6 +430,7 @@ struct PinnedTokenizers {
 impl TokenizerSource for PinnedTokenizers {
     fn load(&self, digest: &[u8; 32]) -> Result<cairn_toks::Tokenizer, LoadFailure> {
         if !cairn_toks::NATIVE {
+            // Checked before fetching: there is nothing to load the files into.
             return Err(LoadFailure::terminal("toks has no build for this target"));
         }
         let pin = tokenizers::pin_for_digest(digest)
@@ -348,9 +441,13 @@ impl TokenizerSource for PinnedTokenizers {
         })?;
         let tokenizer = match source {
             PinnedSource::Bytes(bytes) => cairn_toks::Tokenizer::from_json(&bytes),
+            // The snapshot holds exactly the pin's verified files and lives
+            // until this load returns.
             PinnedSource::Dir(snapshot) => cairn_toks::Tokenizer::from_dir(snapshot.path()),
         }
         .map_err(|error| LoadFailure::terminal(error.to_string()))?;
+        // A second check that toks parsed the verified buffer. A directory's
+        // digest is its manifest's, which toks does not compute.
         if !pin.is_directory() && tokenizer.source_sha256() != *digest {
             return Err(LoadFailure::terminal(
                 "toks reports a different source digest",
@@ -362,8 +459,12 @@ impl TokenizerSource for PinnedTokenizers {
 
 enum Entry {
     Loading,
+    /// Leaked: bounded by the number of pins, and the meter API hands out
+    /// `&'static` references.
     Ready(&'static ExactTokenMeter),
-    Unavailable { retry_at: Option<Instant> },
+    Unavailable {
+        retry_at: Option<Instant>,
+    },
 }
 
 struct Registry {
@@ -387,6 +488,8 @@ impl Registry {
         })
     }
 
+    /// The exact meter if it is loaded. Never blocks on a load: an absent or
+    /// retry-due tokenizer starts one in the background and answers `None`.
     fn meter(self: &Arc<Self>, digest: [u8; 32]) -> Option<&'static dyn TokenMeter> {
         let mut entries = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
         match entries.get(&digest) {
@@ -476,6 +579,7 @@ fn describe(digest: &[u8; 32]) -> String {
     }
 }
 
+/// How long a failed download waits before the next read retries it.
 const FETCH_RETRY_AFTER: Duration = Duration::from_secs(10 * 60);
 
 fn registry() -> &'static Arc<Registry> {
@@ -493,6 +597,7 @@ fn registry() -> &'static Arc<Registry> {
     })
 }
 
+/// Select a meter from durable or explicitly supplied backend/model metadata.
 pub fn meter_for_backend_model(
     backend: Option<&str>,
     model: Option<&str>,
@@ -500,6 +605,8 @@ pub fn meter_for_backend_model(
     meter_kind_for_backend_model(backend, model).meter()
 }
 
+/// Select the meter for a live process. The run id is the registry boundary:
+/// an absent process deliberately falls through to the Claude default.
 pub fn meter_for_process(
     process_state: &AgentProcessState,
     run_id: &str,
@@ -509,6 +616,9 @@ pub fn meter_for_process(
     meter_for_backend_model(backend.as_deref(), model.as_deref())
 }
 
+/// Resolve the persisted identity for ingestion and historical backfills, where
+/// the live process registry is intentionally not in scope. Backend identity is
+/// canonical on `sessions`; the requested model is retained on the owning job.
 pub async fn meter_for_run_conn(
     conn: &TrackedConnection,
     run_id: &str,
@@ -539,6 +649,8 @@ pub async fn meter_for_run_conn(
 mod tests {
     use super::*;
 
+    /// Text the two tokenizers disagree about, so a meter can be identified by
+    /// what it does. The disagreement is asserted before it is relied on.
     const DIVERGENT: &str =
         "Tokenizer divergence probe: \u{2726} \u{3b1}\u{3b2}\u{3b3} 1234567890, \
          snake_case::path/to/thing, \u{65e5}\u{672c}\u{8a9e}";
@@ -564,6 +676,9 @@ mod tests {
         }
     }
 
+    /// The routing table above is only worth pinning if the public selector
+    /// hands back the meter its decision names, so this crosses the two by
+    /// behavior — the one identity a trait object here can actually carry.
     #[test]
     fn the_public_selector_returns_the_meter_its_decision_names() {
         let claude = CLAUDE_TOKEN_METER.count(DIVERGENT);
@@ -592,6 +707,8 @@ mod tests {
         }
     }
 
+    /// Every o200k backend this target builds: tiktoken-rs always, toks where
+    /// it links. The tests below hold each one to the same answers.
     fn o200k_backends() -> Vec<(&'static str, O200k)> {
         let mut backends = vec![("tiktoken", O200k::Tiktoken)];
         if cairn_toks::NATIVE {
@@ -601,6 +718,8 @@ mod tests {
         backends
     }
 
+    /// o200k's cut with every candidate prefix recounted from the start of the
+    /// text: the definition the split recount must reproduce exactly.
     fn o200k_cut_by_whole_prefix(o200k: O200k, text: &str, budget: u32) -> Cut {
         let token_bytes = o200k.token_bytes(text);
         if token_bytes.len() <= budget as usize {
@@ -631,6 +750,9 @@ mod tests {
         best
     }
 
+    /// The split-point cases cairn/5074 pinned, as numbered multi-line text:
+    /// `/`, `\r\n`, blank and whitespace-only lines, no-break space, next-line,
+    /// ideographic space, tabs, CJK, combining marks and emoji.
     fn split_point_text() -> String {
         let lines = [
             "fn main() {",
@@ -664,6 +786,7 @@ mod tests {
     #[test]
     fn o200k_cut_recounted_from_a_split_matches_a_whole_prefix_recount() {
         let text = split_point_text();
+        // The same lines run together, so only splits inside a line apply.
         let one_line = text.replace(['\r', '\n'], " ");
         for (name, o200k) in o200k_backends() {
             for text in [&text, &one_line] {
@@ -689,6 +812,10 @@ mod tests {
         assert_eq!(o200k_split_before(";\r\n", 3), 0);
     }
 
+    /// Text where the two o200k backends could plausibly part: special-token
+    /// spellings from gpt-oss's file (toks must encode them as text, as
+    /// `encode_ordinary` does), and the pre-tokenizer's whitespace, slash,
+    /// contraction, digit, joiner and control-character boundaries.
     const O200K_EDGES: &[&str] = &[
         "",
         "<|endoftext|>",
@@ -707,6 +834,7 @@ mod tests {
         "\u{e000}\u{f8ff}\u{fffd}\u{10ffff}",
     ];
 
+    /// A small deterministic generator, so a failure reproduces from its seed.
     struct Rng(u64);
 
     impl Rng {
@@ -718,6 +846,8 @@ mod tests {
         }
     }
 
+    /// Short texts of random code points across every UTF-8 length and the
+    /// classes the pattern distinguishes, joined by the edge fragments.
     fn random_o200k_texts(count: usize) -> Vec<String> {
         const RANGES: &[(u32, u32)] = &[
             (0x20, 0x7e),
@@ -754,6 +884,12 @@ mod tests {
             .collect()
     }
 
+    /// What the toks backend is chosen on: exactly tiktoken's
+    /// `encode_ordinary` ids, not only its counts, over cairn-tokenize's
+    /// held-out corpus (Multipl-E and Rosetta), the pinned split-point text,
+    /// the edges above and random text, then the same counts, token byte
+    /// lengths and cuts through each backend's own paths. The whole corpus as
+    /// one text runs toks' part sums against tiktoken's single encode.
     #[test]
     fn the_toks_o200k_backend_is_tiktokens_encoder() {
         if !cairn_toks::NATIVE {
@@ -818,6 +954,9 @@ mod tests {
             );
         }
 
+        // The cut is the same algorithm over the same counts, so it must land
+        // on the same byte; checked on every held-out document and the pinned
+        // split-point text at budgets across each.
         for (index, text) in texts.iter().take(documents).enumerate() {
             let total = tiktoken.count(text);
             for budget in [
@@ -884,6 +1023,7 @@ mod tests {
 
     #[test]
     fn published_catalog_tokenizers_route_by_native_and_catalog_id() {
+        // A provider key no other test publishes, since the index is global.
         let provider = "custom:acc_index_test";
         let gemma = tokenizers::tokenizer_for("x", "y", Some("google/gemma-4-26B-A4B-it")).unwrap();
         set_offer_tokenizers(
@@ -913,6 +1053,7 @@ mod tests {
             MeterKind::Claude
         );
 
+        // Republishing replaces the provider's entries; nothing lingers.
         set_offer_tokenizers(provider, &[offer("gemma-4-26b", None)]);
         assert_eq!(
             meter_kind_for_backend_model(Some(provider), Some("gemma-4-26b")),
@@ -940,6 +1081,7 @@ mod tests {
         "/../cairn-toks/fixtures/bytelevel.json"
     );
 
+    /// Loads the cairn-toks fixture for every digest, or fails as told.
     struct FixtureSource {
         failure: Option<(String, bool)>,
     }

@@ -1,3 +1,15 @@
+//! What closing a pull request retires, so the close can say what it did.
+//!
+//! Closing a PR abandons the attempt. The close resolves the PR's issue as
+//! closed (the terminal cascade stops its live work), and teardown then retires
+//! the issue's branches as discarded work, with no landing proof asked for. The
+//! action contract states those effects, so calling `close` is the decision and
+//! nothing asks again; the reply names the issue it resolved, each branch it
+//! retired with its head, and the live work it stopped.
+//!
+//! The assessment is diagnostic: it only narrates. A close whose assessment
+//! fails still closes, and its reply says the listing was unavailable and why.
+
 use crate::actions::{refresh_pr_for_job, resolution::resolve_pr_node_reporting};
 use cairn_core::github::{api, credentials::get_owner_repo};
 use cairn_core::internal::execution::teardown::{
@@ -5,27 +17,34 @@ use cairn_core::internal::execution::teardown::{
 };
 use cairn_core::internal::issues::status::LiveJob;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::merge_requests::context::{
     db_error, load_mr_issue_id, resolve_merge_mr_context_for_job, resolve_mr_context_for_job,
 };
 use cairn_core::merge_requests::resolution::{PrNodeResolution, PrResolutionAttribution};
 use cairn_core::security::broker::github::installation_authority;
-use cairn_core_base::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
+/// The issue a close would resolve.
 #[derive(Debug, Clone)]
 struct IssueAtStake {
+    /// `PROJECT/NUMBER`, as the reader addresses it.
     reference: String,
     status: String,
 }
 
+/// A branch teardown would retire after the close.
 #[derive(Debug, Clone)]
 struct BranchAtStake {
     name: String,
+    /// The bookmark's commit in the project store, when it has one.
     head: Option<String>,
+    /// The head holds commits not on the PR's target branch. Fails closed: a
+    /// head whose landing cannot be shown counts as unlanded.
     unlanded: bool,
 }
 
+/// Everything a close of one pull request would retire.
 #[derive(Debug, Clone)]
 pub struct CloseRetirement {
     github_pr_number: Option<i32>,
@@ -62,6 +81,7 @@ impl CloseRetirement {
         }
     }
 
+    /// What a close did (`done`) or would do, in one clause per act.
     pub fn outcome(&self, done: bool) -> String {
         let (closed, resolved, retiring, stopped) = if done {
             ("Closed", "resolved", "retired", "stopped")
@@ -93,6 +113,7 @@ impl CloseRetirement {
     }
 }
 
+/// Where the closed work can still be read once its branch is gone.
 fn recovery(github_pr_number: Option<i32>) -> String {
     match github_pr_number {
         Some(number) => format!("recoverable from refs/pull/{number}/head"),
@@ -104,6 +125,10 @@ fn short(commit: &str) -> &str {
     commit.get(..12).unwrap_or(commit)
 }
 
+/// The reply of a close that has run. `assessment` was taken before the close
+/// acted; when it failed, the close still ran and the reply says what it could
+/// not list instead of failing. `github_pr_number` and `had_issue` come from the
+/// close's own reads, so the degraded reply never rests on the failed assessment.
 pub fn close_reply(
     assessment: &Result<CloseRetirement, String>,
     github_pr_number: Option<i32>,
@@ -117,6 +142,7 @@ pub fn close_reply(
                 None => "the local PR".to_string(),
             };
             if !had_issue {
+                // No issue: nothing resolves and teardown never runs.
                 return format!("Closed {pr}.");
             }
             format!(
@@ -127,6 +153,8 @@ pub fn close_reply(
     }
 }
 
+/// The preview of a close: what it would do, or, when that cannot be assessed,
+/// that the close would still run and why its account is unavailable.
 pub fn close_preview(assessment: Result<CloseRetirement, String>, subject: &str) -> String {
     match assessment {
         Ok(retirement) => retirement.outcome(false),
@@ -136,8 +164,14 @@ pub fn close_preview(assessment: Result<CloseRetirement, String>, subject: &str)
     }
 }
 
+/// Work out what closing the PR `job_id` owns would retire.
+///
+/// It reads the same rows the close and its teardown act on: the PR's issue
+/// (resolved only while it is not already terminal), the branches of that
+/// issue's jobs (teardown retires each, never the project default or the PR's
+/// target), and the issue's live work as issue resolution enumerates it.
 pub async fn assess_close(orch: &Orchestrator, job_id: &str) -> Result<CloseRetirement, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let context = resolve_merge_mr_context_for_job(&db, job_id).await?;
@@ -149,6 +183,7 @@ pub async fn assess_close(orch: &Orchestrator, job_id: &str) -> Result<CloseReti
         live_work: Vec::new(),
     };
     let Some(issue_id) = context.issue_id.as_deref() else {
+        // No issue: the close resolves nothing and teardown never runs.
         return Ok(retirement);
     };
     let Some(issue) = issue_at_stake(&db, issue_id).await? else {
@@ -171,22 +206,23 @@ pub async fn assess_close(orch: &Orchestrator, job_id: &str) -> Result<CloseReti
     names.retain(|name| {
         !name.is_empty() && *name != context.default_branch && *name != context.target_branch
     });
-    let store = cairn_core_base::jj::project_store_dir(
+    let store = cairn_core::internal::jj::project_store_dir(
         &orch.config_dir,
         std::path::Path::new(&context.mr.repo_path),
     );
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let target = context.target_branch.clone();
     retirement.branches = tokio::task::spawn_blocking(move || {
-        if !cairn_core_base::jj::is_jj_dir(&store) {
+        // Without a branch store, teardown has nothing it may retire.
+        if !cairn_core::internal::jj::is_jj_dir(&store) {
             return Vec::new();
         }
         names
             .into_iter()
             .map(|name| {
-                let head = cairn_core_base::jj::bookmark_commit(&jj, &store, &name);
+                let head = cairn_core::internal::jj::bookmark_commit(&jj, &store, &name);
                 let unlanded = head.is_some()
-                    && !cairn_core_base::jj::bookmark_landed_in(&jj, &store, &name, &target);
+                    && !cairn_core::internal::jj::bookmark_landed_in(&jj, &store, &name, &target);
                 BranchAtStake {
                     name,
                     head,
@@ -240,16 +276,23 @@ async fn issue_branches(db: &LocalDb, issue_id: &str) -> Result<Vec<String>, Str
     .map_err(|e| db_error("Failed to load the branches a PR close retires", e))
 }
 
+/// Close a PR without merging: abandon the attempt. The `merge_requests` row is
+/// marked closed, the PR's issue resolves as closed (stopping its live work),
+/// and the issue's branches are retired in background teardown. The reply
+/// names what the close did (see [`assess_close`]).
 pub async fn close_pr_for_job(
     orch: &Orchestrator,
     job_id: &str,
     attribution: Option<PrResolutionAttribution>,
 ) -> Result<String, String> {
-    // WHY: runs before the close, because the assessment reads only a non-terminal issue.
+    // Assessed before the close acts: afterwards the issue is terminal and
+    // teardown is already retiring its branches. The assessment only narrates,
+    // so its failure is carried into the reply and never stops the close.
     let assessment = assess_close(orch, job_id).await;
     close_pr_with_assessment(orch, job_id, attribution, assessment).await
 }
 
+/// [`close_pr_for_job`] with the account of what it retires already taken.
 pub async fn close_pr_with_assessment(
     orch: &Orchestrator,
     job_id: &str,
@@ -260,8 +303,9 @@ pub async fn close_pr_with_assessment(
         log::warn!("PR close for job {job_id}: what it retires could not be assessed: {error}");
     }
 
-    // WHY: GitHub credentials live only in the private database.
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    // Route to the owning database (team replica or private DB); the PR's
+    // `merge_requests` row lives there. GitHub credentials stay on the private DB.
+    let db = cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
     let mr_context = resolve_mr_context_for_job(&db, job_id).await?;
@@ -279,8 +323,9 @@ pub async fn close_pr_with_assessment(
     let settlement =
         resolve_pr_node_reporting(orch, job_id, PrNodeResolution::Close, attribution, None).await?;
 
-    // WHY: runs after the cascade stops agents; killing a live agent's terminals first
-    // lets it open new ones.
+    // Release runtime resources and apply the established branch cleanup policy.
+    // This runs after the cascade above has stopped the issue's agents: killing
+    // a live agent's terminals only invites it to open new ones.
     let issue_id = load_mr_issue_id(&db, &mr_id).await?;
     let had_issue = issue_id.is_some();
     if let (Some(issue_id), Some(generation)) = (issue_id, settlement.generation) {
@@ -301,6 +346,7 @@ pub async fn close_pr_with_assessment(
         });
     }
 
+    // Refresh PR details to get closed state.
     let _ = refresh_pr_for_job(orch, job_id).await;
 
     Ok(close_reply(

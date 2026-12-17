@@ -268,9 +268,9 @@ fn load(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::services::{RealFileSystem, RealGitClient};
     #[allow(unused_imports)]
     use cairn_config::library::{LibraryRoots, Origin};
-    use cairn_core_base::services::{RealFileSystem, RealGitClient};
     use tempfile::tempdir;
 
     const GITHUB_MENTION_ID: &str = "github-mention";

@@ -1,18 +1,38 @@
+//! What a subscription account's plan is, and what it costs.
+//!
+//! [`PLAN_PRICES`] is a shipped table of monthly list prices keyed by
+//! (provider, plan key). [`resolve`] reads a provider's own plan signal —
+//! Claude's `subscriptionType` and `rateLimitTier`, ChatGPT's
+//! `chatgpt_plan_type` — into one of those keys, into the set of keys the
+//! signal cannot tell apart, or into a plan the table cannot price.
+//! [`settle`] applies the operator's choice among ambiguous candidates.
+//!
+//! Prices are monthly list prices in exact US cents. The billing cycle is
+//! not observable, so an annually billed Claude Pro still reads 2000 cents, and a
+//! regional or app-store price is not modelled. Each entry names the page its
+//! figure was read from and when; a changed figure updates both.
+
 use serde::{Deserialize, Serialize};
 
 use crate::catalog::{AGY_BACKEND_KEY, OPENCODE_BACKEND_KEY};
 
+/// A provider whose accounts are priced by plan rather than by token.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SubscriptionProvider {
+    /// A Claude subscription, through a Cairn-managed Claude sign-in.
     Claude,
+    /// A ChatGPT subscription, through a Cairn-held Codex sign-in.
     Codex,
+    /// An OpenCode Go subscription, on an OpenCode Zen key.
     OpenCodeGo,
+    /// A Google AI plan serving Antigravity.
     Agy,
 }
 
 impl SubscriptionProvider {
     pub const ALL: [Self; 4] = [Self::Claude, Self::Codex, Self::OpenCodeGo, Self::Agy];
 
+    /// The backend key the subscription's usage is recorded under.
     pub fn backend(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -29,17 +49,22 @@ impl SubscriptionProvider {
     }
 }
 
+/// One plan's monthly list price, and where that figure came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlanPrice {
     pub provider: SubscriptionProvider,
     pub key: &'static str,
     pub label: &'static str,
+    /// `None` where the provider publishes no list price (contact sales, or a
+    /// seat price that excludes usage billed on top).
     pub monthly_usd_cents: Option<u32>,
     pub source: &'static str,
+    /// The day `monthly_usd_cents` was last read from `source`.
     pub as_of: &'static str,
 }
 
 impl PlanPrice {
+    /// Monthly list price in dollars for display and cost calculations.
     pub fn monthly_usd(&self) -> Option<f64> {
         self.monthly_usd_cents.map(|cents| f64::from(cents) / 100.0)
     }
@@ -75,6 +100,7 @@ const fn price(
 
 use SubscriptionProvider::{Agy, Claude, Codex, OpenCodeGo};
 
+/// Every plan Cairn can name, with its monthly list price.
 pub const PLAN_PRICES: &[PlanPrice] = &[
     price(Claude, "pro", "Pro", Some(2000), CLAUDE_PRICING),
     price(Claude, "max_5x", "Max 5x", Some(10000), CLAUDE_MAX),
@@ -87,6 +113,7 @@ pub const PLAN_PRICES: &[PlanPrice] = &[
         Some(12500),
         CLAUDE_PRICING,
     ),
+    // A seat fee plus usage at API rates: the seat alone is not what it costs.
     price(Claude, "enterprise", "Enterprise", None, CLAUDE_PRICING),
     price(Codex, "free", "Free", Some(0), CHATGPT_PRICING),
     price(Codex, "go", "Go", Some(800), CHATGPT_PRICING),
@@ -128,6 +155,7 @@ pub const PLAN_PRICES: &[PlanPrice] = &[
         source: GOOGLE_AI,
         as_of: "2026-12-07",
     },
+    // Ultra has two distinct monthly list prices.
     PlanPrice {
         provider: Agy,
         key: "ultra_5x",
@@ -136,6 +164,9 @@ pub const PLAN_PRICES: &[PlanPrice] = &[
         source: GOOGLE_AI,
         as_of: "2026-12-07",
     },
+    // GOOGLE_AI, rendered "Find the right Google AI plan for you" comparison
+    // table: "Google AI Ultra 20x $199.99/mo" (not Pro annual pricing).
+    // Capture: cairn://p/cairn/8571/images/3; static text may omit these cells.
     PlanPrice {
         provider: Agy,
         key: "ultra_20x",
@@ -146,29 +177,44 @@ pub const PLAN_PRICES: &[PlanPrice] = &[
     },
 ];
 
+/// The table entry for `key` on `provider`.
 pub fn plan_price(provider: SubscriptionProvider, key: &str) -> Option<&'static PlanPrice> {
     PLAN_PRICES
         .iter()
         .find(|entry| entry.provider == provider && entry.key == key)
 }
 
+/// What a provider's plan signal says an account is on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PlanResolution {
+    /// Exactly one priced plan.
     Known(&'static str),
+    /// One of these priced plans; the signal cannot tell them apart. `family`
+    /// is what they share (`Pro`, `Max`).
     Ambiguous {
         family: &'static str,
         candidates: &'static [&'static str],
     },
+    /// A plan the table cannot price, as the provider named it. Empty when
+    /// the provider named none.
     Unpriced(String),
 }
 
 const CLAUDE_MAX_PLANS: &[&str] = &["max_5x", "max_20x"];
 const CLAUDE_TEAM_PLANS: &[&str] = &["team_standard", "team_premium"];
+// ChatGPT's own claim names the $100 tier `prolite` and the $500 tier
+// `promax` (codex-rs/protocol/src/auth.rs displays them as "Pro" and
+// "Pro (Max)"). `pro` is kept open between the two tiers it has been worn by.
 const CHATGPT_PRO_PLANS: &[&str] = &["pro_200", "pro_500"];
 const CHATGPT_BUSINESS_PLANS: &[&str] = &["business_standard", "business_premium"];
-// WHY: one OpenCode Zen key serves both Go plans, and the key does not say which.
+// One OpenCode Zen key serves either Go plan; nothing in it says which.
 const OPENCODE_GO_PLANS: &[&str] = &["go", "go_plus"];
 
+/// Read a provider's plan signal.
+///
+/// `plan` is Claude's `subscriptionType` or ChatGPT's `chatgpt_plan_type`;
+/// `tier` is Claude's `rateLimitTier`, which is what separates Max 5x from
+/// Max 20x. Matching ignores case and surrounding space.
 pub fn resolve(
     provider: SubscriptionProvider,
     plan: Option<&str>,
@@ -216,6 +262,9 @@ pub fn resolve(
     }
 }
 
+/// What an unpriced plan is called: the table's label where it names the
+/// plan, the provider's own display name for the plans it documents, the raw
+/// value otherwise.
 fn unpriced_label(provider: SubscriptionProvider, raw: &str) -> String {
     if raw.is_empty() {
         return "Unknown".to_string();
@@ -235,11 +284,13 @@ fn unpriced_label(provider: SubscriptionProvider, raw: &str) -> String {
 }
 
 impl PlanResolution {
+    /// Whether `key` is a plan the operator may choose here.
     pub fn admits_choice(&self, key: &str) -> bool {
         matches!(self, Self::Ambiguous { candidates, .. } if candidates.contains(&key))
     }
 }
 
+/// One plan an ambiguous account may be on.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanOption {
@@ -248,21 +299,32 @@ pub struct PlanOption {
     pub monthly_usd: Option<f64>,
 }
 
+/// An account's plan as a surface shows it: the resolution with the
+/// operator's choice applied.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccountPlan {
+    /// The backend the subscription serves.
     pub provider: String,
+    /// The plan in effect (`Max 20x`, `Pro 200`), or what an unsettled or
+    /// unpriced plan is called (`Pro`, `Enterprise`).
     pub label: String,
+    /// The priced plan in effect; `None` while ambiguous and unchosen, or
+    /// when the table cannot price the plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monthly_usd: Option<f64>,
+    /// What ambiguous candidates share (`Pro`); absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub family: Option<String>,
+    /// The candidates of an ambiguous plan; empty otherwise.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<PlanOption>,
 }
 
+/// Apply `choice` to `resolution`. A choice that is not among the current
+/// candidates — the plan changed since it was made — is ignored.
 pub fn settle(
     provider: SubscriptionProvider,
     resolution: &PlanResolution,
@@ -537,8 +599,10 @@ mod tests {
         assert_eq!(chosen.key.as_deref(), Some("pro_500"));
         assert_eq!(chosen.monthly_usd, Some(500.0));
 
+        // A choice from a plan the account no longer holds settles nothing.
         assert!(!pro.admits_choice("business_premium"));
         assert_eq!(settle(Codex, &pro, Some("business_premium")), unchosen);
+        // A known plan offers no choice and ignores one.
         let plus = resolve(Codex, Some("plus"), None);
         assert!(!plus.admits_choice("plus"));
         let settled = settle(Codex, &plus, Some("pro_500"));

@@ -84,7 +84,7 @@ use types::RunPayload;
 
 use cairn_core::internal::callback::answer_timeline::{self, AnswerOutcome};
 use cairn_core::internal::orchestrator::acquire_store_lock;
-use cairn_core_base::storage::RowExt;
+use cairn_core::internal::storage::RowExt;
 use cairn_platform::stack::off_frame;
 
 /// The transcript event that issued this batch, by the provider id the call
@@ -92,8 +92,8 @@ use cairn_platform::stack::off_frame;
 /// settled the id before the batch task starts, and a batch it could not
 /// correlate must not pay that bounded retry a second time.
 async fn run_transcript_event_uri(
-    db: &cairn_core_base::storage::LocalDb,
-    context: &cairn_core_base::run_context::RunContext,
+    db: &cairn_core::internal::storage::LocalDb,
+    context: &cairn_core::internal::callback::run_context::RunContext,
     tool_use_id: &str,
 ) -> Option<String> {
     let tool_use_id = tool_use_id.to_string();
@@ -194,9 +194,9 @@ fn a_superseded_residency_refusal_settles_as_not_run_once_it_stops_progressing()
 #[cfg(any(test, feature = "test-utils"))]
 pub mod slot_publication_testing {
     use super::*;
+    use cairn_core::internal::jj::tests::{git, git_stdout};
     use cairn_core::internal::runs::batches::settlement::settle_adopted_result_for_test;
     use cairn_core::internal::runs::publication::testing::*;
-    use cairn_core_base::jj::tests::{git, git_stdout};
 
     /// A committing batch granted and running on `feature`, whose runner is
     /// gone: its result is settled from its durable row, as a restarted runner
@@ -282,7 +282,7 @@ pub mod slot_publication_testing {
     #[tokio::test]
     #[serial_test::serial(jj)]
     async fn a_failed_committing_batch_publishes_its_edits_and_reports_both() {
-        use cairn_core_base::git::commit_report::run_commit_sha;
+        use cairn_core::internal::runs::batches::records::run_commit_sha;
 
         let item = |header: &str, exit_code: i32| {
             serde_json::json!({
@@ -838,9 +838,12 @@ pub mod slot_publication_testing {
             persisted.routed_request.as_ref().unwrap().base_commit,
             sibling_head
         );
-        let context = cairn_core_base::run_context::lookup_run_by_id(&orch.db.local, "run-feature")
-            .await
-            .unwrap();
+        let context = cairn_core::internal::callback::run_context::lookup_run_by_id(
+            &orch.db.local,
+            "run-feature",
+        )
+        .await
+        .unwrap();
         let mut settlement = RunBatchSettlement {
             compile_coordinates: None,
             compile_attempt: None,
@@ -1138,8 +1141,8 @@ pub mod slot_publication_testing {
 #[cfg(test)]
 mod slot_publication_tests {
     use super::*;
+    use cairn_core::internal::jj::tests::git_stdout;
     use cairn_core::internal::runs::publication::testing::*;
-    use cairn_core_base::jj::tests::git_stdout;
 
     /// Concurrent committing captures share an immutable base. The first delta
     /// waits for the foreign hold; the second publication drains it before
@@ -2032,7 +2035,7 @@ fn drop_item_classes_that_do_not_raise(
 async fn resolve_batch_items(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    run_context: Option<&cairn_core_base::run_context::RunContext>,
+    run_context: Option<&cairn_core::internal::callback::run_context::RunContext>,
     payload: &RunPayload,
 ) -> Vec<(String, Result<RunSpec, String>)> {
     let mut resolved = Vec::with_capacity(payload.commands.len());
@@ -2165,10 +2168,8 @@ async fn handle_normalized_run(
     // two commit-capable verbs answer to a single predicate.
     if commit_present {
         if let Some(refusal) =
-            cairn_core::internal::callback::commit_admission::commit_posture_refusal(
-                &orch.db, request,
-            )
-            .await
+            cairn_core::internal::callback::run_context::commit_posture_refusal(&orch.db, request)
+                .await
         {
             return run_envelope(refusal, Vec::new());
         }
@@ -2576,7 +2577,9 @@ async fn prepare_and_run_batch(
     // cwd-scoped operation. Requests without a run ID are separately typed
     // ambient/user operations.
     let (run_context, run_db) = if request.run_id.is_some() {
-        match cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await {
+        match cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+        {
             Ok((context, owning_db)) => (Some(context), Some(owning_db)),
             Err(error) => return run_envelope(error, Vec::new()),
         }
@@ -2586,9 +2589,11 @@ async fn prepare_and_run_batch(
     if let Some(context) = run_context.as_ref() {
         control.set_owner(detached::BatchOwner {
             job_id: context.job_id.clone(),
-            home: cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
-                .await
-                .ok(),
+            home: cairn_core::internal::callback::run_context::lookup_home_uri_routed(
+                &orch.db, request,
+            )
+            .await
+            .ok(),
         });
     }
     let transcript_event_uri = match (
@@ -2833,11 +2838,12 @@ async fn prepare_and_run_batch(
     // Ambient user operations retain a physical VCS observer only for the
     // explicitly supplied checkout. Authenticated jobs never select one by cwd.
     let vcs = if run_context.is_none() && branch_target.is_none() {
-        Some(cairn_core_base::git::worktree_vcs::resolve_worktree_vcs(
-            &orch.config_dir,
-            &orch.jj_binary_path,
-            std::path::Path::new(&cwd),
-        ))
+        Some(
+            cairn_core::internal::git::worktree_vcs::resolve_worktree_vcs(
+                orch,
+                std::path::Path::new(&cwd),
+            ),
+        )
     } else {
         None
     };
@@ -3132,7 +3138,7 @@ async fn prepare_and_run_batch(
                 || matches!(
                     cairn_core::internal::authorization::fence::resolve_run_fence(orch, request).await,
                     cairn_core::internal::authorization::fence::RunFenceResolution::Resolved(_, fence)
-                        if cairn_core_base::services::sandbox::sandbox_applies(fence)
+                        if cairn_core::internal::services::sandbox::sandbox_applies(fence)
                 );
             let mut template = CellRequest {
                 // Minted when the call arrived, so the call's durable record
@@ -3168,15 +3174,18 @@ async fn prepare_and_run_batch(
                         run_context.as_ref().map(|ctx| ctx.run_id.as_str()),
                         match (run_context.as_ref(), run_db.as_deref()) {
                             (Some(ctx), Some(db)) => {
-                                cairn_core_base::jobs::queries::home_uri_for_job(db, &ctx.job_id)
-                                    .await
-                                    .unwrap_or_else(|error| {
-                                        log::warn!(
-                                            "Could not resolve home URI for job {}: {error}",
-                                            ctx.job_id
-                                        );
-                                        None
-                                    })
+                                cairn_core::internal::jobs::queries::home_uri_for_job(
+                                    db,
+                                    &ctx.job_id,
+                                )
+                                .await
+                                .unwrap_or_else(|error| {
+                                    log::warn!(
+                                        "Could not resolve home URI for job {}: {error}",
+                                        ctx.job_id
+                                    );
+                                    None
+                                })
                             }
                             _ => None,
                         }
@@ -3426,7 +3435,7 @@ pub struct HostBatch {
     request: McpCallbackRequest,
     cwd: String,
     tool_use_id: String,
-    run_context: Option<cairn_core_base::run_context::RunContext>,
+    run_context: Option<cairn_core::internal::callback::run_context::RunContext>,
     resolved: Vec<(String, Result<RunSpec, String>)>,
     sequential: bool,
     stop_on_error: bool,
@@ -3887,7 +3896,7 @@ mod item_status_tests {
 
 /// The job's execution home, and what a placement attempt needs to acquire it.
 struct JobEnvironment {
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core::internal::storage::LocalDb>,
     job_id: String,
     base_commit: String,
 }
@@ -5156,9 +5165,10 @@ async fn correlate_batch_call(
     if request.tool_use_id.is_some() || !request.is_model_facing() {
         return None;
     }
-    let (context, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .ok()?;
+    let (context, db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .ok()?;
     let turn_id =
         cairn_core::internal::runs::durable_suspend::suspending_turn_id(orch, &db, &context.run_id)
             .await?;
@@ -5176,7 +5186,7 @@ async fn correlate_batch_call(
 }
 
 pub(super) async fn claim_batch_tool_use_id(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     run_id: &str,
     turn_id: &str,
     payload: &serde_json::Value,
@@ -5397,9 +5407,10 @@ pub(crate) const RUN_BATCH_ALREADY_RUNNING: &str = "This batch is already runnin
 /// call's row is settled once it answers.
 async fn reissue_refusal(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
     request.run_id.as_ref()?;
-    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .ok()?;
+    let (ctx, db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .ok()?;
     let expected = batch_identity(&request.payload)?;
     let expected_text = expected.to_string();
     if let Some(twin) = detached::running_for_job(&db, &ctx.job_id)
@@ -5480,14 +5491,14 @@ enum Durable {
 /// A call held open on its socket under its durable record.
 pub struct HeldCall {
     record: cairn_core::internal::runs::durable_suspend::Record,
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core::internal::storage::LocalDb>,
 }
 
 /// What establishing a durable record yields: the record, its database, and
 /// for a park the handoff its resolver waits on.
 type DurableRecord = (
     cairn_core::internal::runs::durable_suspend::Record,
-    std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    std::sync::Arc<cairn_core::internal::storage::LocalDb>,
     Option<cairn_core::internal::runs::durable_suspend::ParkHandoff>,
 );
 
@@ -5571,9 +5582,10 @@ async fn establish_durable_record(
     if request.run_id.is_none() {
         return Err("it belongs to no agent run");
     }
-    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .map_err(|_| "its run could not be found")?;
+    let (ctx, db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .map_err(|_| "its run could not be found")?;
     // The turn this batch came from, which may already be parked on a sibling
     // call of the same turn.
     let turn_id = durable_suspend::suspending_turn_id(orch, &db, &ctx.run_id)
@@ -5712,7 +5724,7 @@ fn spawn_parked_resolver(
     orch: &Orchestrator,
     control: std::sync::Arc<BatchControl>,
     record: cairn_core::internal::runs::durable_suspend::Record,
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core::internal::storage::LocalDb>,
     handoff: cairn_core::internal::runs::durable_suspend::ParkHandoff,
     answer: ParkedAnswer,
 ) {
@@ -5795,7 +5807,7 @@ fn spawn_parked_resolver(
 /// The `run_batch_detached` row a call wrote for its batch.
 #[derive(Clone)]
 pub struct DetachedRecord {
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core::internal::storage::LocalDb>,
 }
 
 /// Why a call that never parks is detached: the tool call it came from cannot
@@ -5832,17 +5844,20 @@ pub async fn record_detached(
         return Err("it belongs to no agent run".into());
     }
     let pending = control.hold_before_writing(&orch.fleet);
-    let (ctx, db) = match cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await {
-        Ok(found) => found,
-        Err(error) => {
-            // Nothing was written, and no earlier row of this batch exists:
-            // one would have kept its hold, and `pending` would be `None`.
-            if let Some(pending) = pending {
-                pending.withdraw();
+    let (ctx, db) =
+        match cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+        {
+            Ok(found) => found,
+            Err(error) => {
+                // Nothing was written, and no earlier row of this batch exists:
+                // one would have kept its hold, and `pending` would be `None`.
+                if let Some(pending) = pending {
+                    pending.withdraw();
+                }
+                return Err(format!("its run could not be found ({error})"));
             }
-            return Err(format!("its run could not be found ({error})"));
-        }
-    };
+        };
     // A cancelled writer can have committed its row just before its future
     // was dropped. Rejoin that exact durable request rather than inserting a
     // duplicate or exposing a base without authority.
@@ -5965,7 +5980,8 @@ async fn transcript_records_call(
     let Some(run_id) = request.run_id.as_deref() else {
         return false;
     };
-    let Ok((_, db)) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await
+    let Ok((_, db)) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await
     else {
         return false;
     };
@@ -6012,7 +6028,7 @@ async fn cannot_resume_in_place(orch: &Orchestrator, request: &McpCallbackReques
     };
     let backend = match live_backend(orch, run_id) {
         Some(backend) => Some(backend),
-        None => match cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await {
+        None => match cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await {
             Ok((_, db)) => db
                 .query_opt(
                     "SELECT s.backend FROM runs r JOIN sessions s ON s.id = r.session_id WHERE r.id = ?1",
@@ -6355,8 +6371,11 @@ impl CallAnswer {
         let Some(run_id) = self.request.run_id.as_deref() else {
             return false;
         };
-        let Ok((_, db)) =
-            cairn_core_base::run_context::lookup_run_routed(&self.orch.db, &self.request).await
+        let Ok((_, db)) = cairn_core::internal::callback::run_context::lookup_run_routed(
+            &self.orch.db,
+            &self.request,
+        )
+        .await
         else {
             return false;
         };
@@ -7410,7 +7429,7 @@ mod tests {
         use cairn_core::internal::runs::durable_suspend::testing::start_adopted_batch_polling;
 
         async fn row(
-            db: &cairn_core_base::storage::LocalDb,
+            db: &cairn_core::internal::storage::LocalDb,
             request_id: &str,
         ) -> detached::DetachedBatch {
             detached::load(db, request_id).await.unwrap().unwrap()
@@ -8995,9 +9014,10 @@ pub mod host_batch_testing {
             origin: None,
             callback_id: None,
         };
-        let context = cairn_core_base::run_context::lookup_run_by_id(&orch.db.local, "run-1")
-            .await
-            .unwrap();
+        let context =
+            cairn_core::internal::callback::run_context::lookup_run_by_id(&orch.db.local, "run-1")
+                .await
+                .unwrap();
         // A live job's batch settles against its branch resolution, which needs
         // a repository this fixture does not have. Verdict-only settles through
         // the same publication-free tail a host batch's result reaches anyway.
@@ -12443,7 +12463,10 @@ pub(crate) mod host_batch_tests {
     }
 
     /// A wait's state and its resolution text.
-    async fn wait_by_id(db: &cairn_core_base::storage::LocalDb, wait_id: &str) -> (String, String) {
+    async fn wait_by_id(
+        db: &cairn_core::internal::storage::LocalDb,
+        wait_id: &str,
+    ) -> (String, String) {
         let column = |sql: &'static str| async move {
             db.query_opt_text(sql, (wait_id.to_string(),))
                 .await
@@ -12461,7 +12484,7 @@ pub(crate) mod host_batch_tests {
     /// result twice. The wait `wait_id` resolves once with the real output,
     /// both resends are acknowledged, and the turn resumes once.
     async fn next_runner_resumes_once(
-        db: Arc<cairn_core_base::storage::LocalDb>,
+        db: Arc<cairn_core::internal::storage::LocalDb>,
         request_id: &str,
         wait_id: &str,
     ) {

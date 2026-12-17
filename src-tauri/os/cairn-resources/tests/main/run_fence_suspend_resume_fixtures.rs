@@ -1,7 +1,11 @@
+//! Helpers shared by the fence suspend/resume tests in cairn-core and the
+//! routed fence-crossing tests in cairn-resources, which drive the run host.
+
 use std::sync::{Arc, Mutex};
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 
+/// An authenticated desktop operator's approval.
 pub fn operator_approval() -> cairn_core::internal::authorization::permission::OperatorApproval {
     use cairn_common::identity::{
         Address, AppearanceEvidence, AppearanceSnapshot, AppearanceTransport, CredentialRef,
@@ -39,6 +43,8 @@ pub fn operator_approval() -> cairn_core::internal::authorization::permission::O
     OperatorApproval::authenticated(actor, appearance).unwrap()
 }
 
+/// The issue's ledger query: running turns with zero events that no live
+/// process is serving. After any answer this must be empty.
 pub async fn stranded_running_turns(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,

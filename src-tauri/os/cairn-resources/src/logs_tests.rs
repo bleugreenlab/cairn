@@ -3,10 +3,17 @@ use cairn_common::security::{SecretCategory, SecretId, SecretMaterial, SecretReg
 use cairn_mcp::handlers::search::grep_materialized_body;
 
 fn params(query: &str) -> Vec<QueryParam> {
-    if query.is_empty() {
-        return Vec::new();
-    }
-    cairn_common::query::parse_query_params(query).unwrap()
+    query
+        .split('&')
+        .filter(|part| !part.is_empty())
+        .map(|part| {
+            let (key, value) = part.split_once('=').unwrap_or((part, ""));
+            QueryParam {
+                key: key.to_string(),
+                value: value.to_string(),
+            }
+        })
+        .collect()
 }
 
 fn log_line(timestamp: &str, level: &str, target: &str, message: &str) -> String {
@@ -53,6 +60,9 @@ fn grep(
     grep_logs_window(dir, &parsed, &params, &payload, scan, scrub)
 }
 
+/// A day of synthetic entries one second apart from `day`'s midnight, where
+/// every seventh line is stamped 0.9 s before the line ahead of it, the way
+/// concurrent writers interleave. Returns each entry's stamp and message.
 fn synthetic_day(
     dir: &Path,
     prefix: &str,
@@ -70,10 +80,8 @@ fn synthetic_day(
             if i % 7 == 6 {
                 at -= TimeDelta::milliseconds(1_900);
             }
-            (
-                at,
-                format!("{day} entry {i:05} {prefix} {}", "x".repeat(120)),
-            )
+            // Padding gives the file enough bytes that the seek bisects.
+            (at, format!("{day} entry {i:05} {}", "x".repeat(120)))
         })
         .collect();
     let lines: Vec<String> = entries
@@ -118,6 +126,8 @@ fn render_log_entry_appends_extra_fields_sorted_and_escapes_newlines() {
     assert!(render_log_entry("not json").is_none());
 }
 
+/// Span fields are part of the line, so grep finds a run id or a duration
+/// that lives on a span rather than on the event.
 #[test]
 fn render_log_entry_shows_the_span_chain_outermost_first() {
     let line = r#"{"timestamp":"t","level":"INFO","target":"x","fields":{"message":"m"},"span":{"name":"turn","ms":12},"spans":[{"name":"run","run_id":"r-7"},{"name":"turn","ms":12}]}"#;
@@ -126,6 +136,7 @@ fn render_log_entry_shows_the_span_chain_outermost_first() {
         rendered.ends_with("x: m in run{run_id=r-7}:turn{ms=12}"),
         "{rendered}"
     );
+    // A line with only its current span still shows it.
     let line = r#"{"timestamp":"t","level":"INFO","target":"x","fields":{"message":"m"},"span":{"name":"turn"}}"#;
     assert!(render_log_entry(line).unwrap().ends_with("x: m in turn{}"));
 }
@@ -146,6 +157,8 @@ fn tail_read_renders_recent_entries_most_recent_last() {
     assert_eq!(lines.len(), 2);
     assert!(lines[0].contains("first") && lines[1].contains("second"));
 
+    // A model's read takes the file's tail and says that its start is not
+    // shown; a read from code takes the whole file.
     let long: Vec<String> = (0..=LOGS_MAX_ENTRIES)
         .map(|i| log_line("t", "INFO", "x", &format!("entry {i}")))
         .collect();
@@ -192,227 +205,24 @@ fn process_selects_its_file_family_and_date_pins_a_day() {
     assert!(read("process=orch&date=2026-06-12").contains("orch-older"));
     assert!(read("process=exec").contains("exec-entry"));
 
-    for bad in ["process=codex", "process=orch,codex", "process=orch,"] {
-        let refused = body(dir.path(), bad, paged(), &no_secrets()).unwrap_err();
-        assert!(
-            refused.contains("expected app, mcp, server, orch, exec, a comma list of them, or all"),
-            "{bad}: {refused}"
-        );
-    }
-
-    let all = LogsQuery::parse(&params("process=all")).unwrap();
-    assert_eq!(all.processes, LogProcess::ALL);
-    let every = read("process=all");
-    for message in ["app-entry", "mcp-entry", "orch-entry", "exec-entry"] {
-        assert!(every.contains(message), "{every}");
-    }
-    let repeated = LogsQuery::parse(&params("process=orch, orch")).unwrap();
-    assert_eq!(repeated.processes, [LogProcess::Orch]);
-    assert!(!repeated.tagged());
-    assert!(read("process=orch,orch").starts_with("t INFO"));
-    assert_eq!(
-        read("process=server,exec&date=2026-06-01"),
-        format!(
-            "No server, exec log file for 2026-06-01 in {}",
-            dir.path().display()
-        )
-    );
-}
-
-#[test]
-fn a_merged_read_is_the_owners_when_any_family_is() {
-    let owner_only = |query: &str| LogsQuery::parse(&params(query)).unwrap().owner_only();
-    for query in ["process=orch,exec", "process=app,exec", "process=all"] {
-        assert!(owner_only(query), "{query}");
-    }
-    assert!(!owner_only("process=app,mcp"));
-    assert!(!owner_only(""));
-}
-
-#[test]
-fn several_processes_merge_by_timestamp_and_tag_each_line() {
-    let dir = tempfile::tempdir().unwrap();
-    let at = |time: &str| format!("2026-12-11T{time}Z");
-    write_log_file(
-        dir.path(),
-        "cairn-orch.2026-12-11.jsonl",
-        &[
-            log_line(&at("01:00:00"), "INFO", "t", "o1"),
-            log_line(&at("01:00:02"), "INFO", "t", "o2"),
-            log_line(&at("01:00:04"), "INFO", "t", "o3"),
-        ],
-    );
-    write_log_file(
-        dir.path(),
-        "cairn-exec.2026-12-11.jsonl",
-        &[
-            log_line(&at("01:00:01"), "INFO", "t", "e1"),
-            log_line(&at("01:00:02"), "INFO", "t", "e2"),
-            log_line(&at("01:00:05"), "INFO", "t", "e3"),
-        ],
-    );
-    let window = "&since=2026-12-11T01:00:00Z&until=2026-12-11T01:00:10Z";
-    let read = |query: &str| body(dir.path(), query, paged(), &no_secrets()).unwrap();
-    let tags = |rendered: &str| -> Vec<String> {
-        rendered
-            .lines()
-            .map(|line| line.split_once(' ').unwrap().0.to_string())
-            .collect()
-    };
-
-    for rendered in [
-        read(&format!("process=orch,exec{window}")),
-        read("process=orch,exec"),
-    ] {
-        assert_eq!(messages(&rendered), ["o1", "e1", "o2", "e2", "o3", "e3"]);
-        assert_eq!(
-            tags(&rendered),
-            ["[orch]", "[exec]", "[orch]", "[exec]", "[orch]", "[exec]"]
-        );
-    }
-    let reversed = read(&format!("process=exec,orch{window}"));
-    assert_eq!(messages(&reversed), ["o1", "e1", "e2", "o2", "o3", "e3"]);
-
-    let single = read(&format!("process=orch{window}"));
-    assert_eq!(
-        single,
-        ["o1", "o2", "o3"]
-            .iter()
-            .zip(["01:00:00", "01:00:02", "01:00:04"])
-            .map(|(message, time)| format!("{} INFO  t: {message}", at(time)))
-            .collect::<Vec<_>>()
-            .join("\n")
-    );
-
-    let found = grep(
-        dir.path(),
-        &format!("process=orch,exec{window}"),
-        serde_json::json!({"pattern": "t: ", "exclude": "\\[exec\\].*e2", "output_mode": "content"}),
-        ScanLimits::grep(),
-        &no_secrets(),
-    )
-    .unwrap();
-    assert_eq!(found.match_count, Some(5), "{}", found.body);
+    let refused = body(dir.path(), "process=codex", paged(), &no_secrets()).unwrap_err();
     assert!(
-        found.body.contains("[exec]") && !found.body.contains("e2"),
-        "{}",
-        found.body
+        refused.contains("expected app, mcp, server, orch, or exec"),
+        "{refused}"
     );
 }
 
-#[test]
-fn a_merge_orders_a_familys_skewed_lines_in_time() {
-    let dir = tempfile::tempdir().unwrap();
-    write_log_file(
-        dir.path(),
-        "cairn-orch.2026-12-11.jsonl",
-        &[
-            log_line("2026-12-11T01:00:10Z", "INFO", "t", "o10"),
-            log_line("2026-12-11T01:00:08.500Z", "INFO", "t", "o08"),
-        ],
-    );
-    write_log_file(
-        dir.path(),
-        "cairn-exec.2026-12-11.jsonl",
-        &[log_line("2026-12-11T01:00:09Z", "INFO", "t", "e09")],
-    );
-    let read = |query: &str| body(dir.path(), query, paged(), &no_secrets()).unwrap();
-    for query in [
-        "process=orch,exec&since=2026-12-11T01:00:00Z&until=2026-12-11T01:00:20Z",
-        "process=orch,exec",
-    ] {
-        assert_eq!(messages(&read(query)), ["o08", "e09", "o10"], "{query}");
-    }
-    assert_eq!(
-        messages(&read(
-            "process=orch&since=2026-12-11T01:00:00Z&until=2026-12-11T01:00:20Z"
-        )),
-        ["o10", "o08"]
-    );
-}
-
-#[test]
-fn a_merged_tail_keeps_the_last_entries_across_its_processes() {
-    let dir = tempfile::tempdir().unwrap();
-    let lines = |family: &str, offset: usize| -> Vec<String> {
-        (0..LOGS_MAX_ENTRIES)
-            .map(|i| {
-                let at = "2026-12-11T00:00:00Z".parse::<DateTime<Utc>>().unwrap()
-                    + TimeDelta::seconds((2 * i + offset) as i64);
-                log_line(
-                    &at.to_rfc3339_opts(SecondsFormat::Secs, true),
-                    "INFO",
-                    "t",
-                    &format!("{family} {i}"),
-                )
-            })
-            .collect()
-    };
-    write_log_file(dir.path(), "cairn-orch.2026-12-11.jsonl", &lines("orch", 0));
-    write_log_file(dir.path(), "cairn-exec.2026-12-11.jsonl", &lines("exec", 1));
-    let rendered = body(dir.path(), "process=orch,exec", paged(), &no_secrets()).unwrap();
-    let shown = messages(&rendered);
-    assert_eq!(shown.len(), LOGS_MAX_ENTRIES);
-    assert_eq!(
-        shown.first().unwrap(),
-        &format!("orch {}", LOGS_MAX_ENTRIES / 2)
-    );
-    assert_eq!(
-        shown.last().unwrap(),
-        &format!("exec {}", LOGS_MAX_ENTRIES - 1)
-    );
-    assert!(
-        rendered.starts_with("(earlier merged entries are not shown"),
-        "{}",
-        rendered.lines().next().unwrap()
-    );
-}
-
-#[test]
-fn a_merged_window_continues_with_no_gap_or_duplicate() {
-    let dir = tempfile::tempdir().unwrap();
-    let since: DateTime<Utc> = "2026-12-11T00:05:00Z".parse().unwrap();
-    let until: DateTime<Utc> = "2026-12-11T00:35:00Z".parse().unwrap();
-    let mut expected: Vec<String> = ["cairn-orch", "cairn-exec"]
-        .into_iter()
-        .flat_map(|prefix| synthetic_day(dir.path(), prefix, "2026-12-11", 2_400))
-        .filter(|(at, _)| *at >= since && *at <= until)
-        .map(|(_, message)| message)
-        .collect();
-    expected.sort();
-
-    for scan in [
-        ScanLimits {
-            bytes: 40 * 1024,
-            entries: None,
-        },
-        ScanLimits {
-            bytes: LOGS_SCAN_BUDGET_BYTES,
-            entries: Some(97),
-        },
-    ] {
-        let (mut shown, pages) = read_all_pages(
-            dir.path(),
-            "process=orch,exec&since=2026-12-11T00:05:00Z&until=2026-12-11T00:35:00Z",
-            scan,
-        );
-        assert!(pages > 3, "the limit cut the window into pages");
-        let read = shown.len();
-        shown.sort();
-        shown.dedup();
-        assert_eq!(shown.len(), read, "no entry is shown twice");
-        assert_eq!(shown, expected, "every entry is shown once");
-    }
-}
-
-// WHY: the explicit cfg(test) keeps the channels door's origin scan, which reads
-// this file apart from its module, from counting this fixture as a production origin.
+// The explicit cfg(test) keeps the channels door's origin scan, which reads
+// this file apart from its declaring module, from counting this fixture's
+// desktop-operator origin as a production construction.
 #[cfg(test)]
 #[test]
 fn owner_rule_serves_only_readers_acting_for_the_install_owner() {
     assert_eq!(owner_rule(LogReader::DesktopOperator, None), Ok(()));
     assert_eq!(owner_rule(LogReader::JobRun, Some("default")), Ok(()));
 
+    // A team-workspace run stands in for a run acting for a second person
+    // until runs carry who they act for.
     let team = owner_rule(LogReader::JobRun, Some("ws-team")).unwrap_err();
     assert!(
         team.contains("cross-project record") && team.contains("team workspace"),
@@ -479,6 +289,7 @@ fn window_seeks_to_exactly_the_entries_inside_it_despite_out_of_order_lines() {
     assert_eq!(messages(&rendered), expected);
     assert!(continuation(&rendered).is_none(), "{rendered}");
 
+    // The same window written as instants, with no date.
     let rendered = body(
         dir.path(),
         "process=orch&since=2026-12-11T01:00:00Z&until=2026-12-11T01:05:00Z",
@@ -493,7 +304,10 @@ fn window_seeks_to_exactly_the_entries_inside_it_despite_out_of_order_lines() {
 fn a_window_across_utc_midnight_reads_both_daily_files_in_order() {
     let dir = tempfile::tempdir().unwrap();
     let first = synthetic_day(dir.path(), "cairn-exec", "2026-12-10", 86_400 / 60);
+    // Only the first minutes of the second day are needed.
     let second = synthetic_day(dir.path(), "cairn-exec", "2026-12-11", 120);
+    // Push the first day's entries to its last minutes so the window spans the
+    // boundary: rewrite it with stamps near 23:59.
     let late: Vec<String> = first
         .iter()
         .enumerate()
@@ -555,8 +369,6 @@ fn streamed_grep_matches_the_materialized_grep_over_the_same_window() {
         serde_json::json!({"pattern": "entry 0(07|08)\\d", "-C": 2, "head_limit": 5, "output_mode": "content"}),
         serde_json::json!({"pattern": "entry 01", "head_limit": 3, "offset": 4, "output_mode": "content"}),
         serde_json::json!({"pattern": "ENTRY 009", "-i": true, "output_mode": "count"}),
-        serde_json::json!({"pattern": "entry 01", "exclude": "entry 01[2-5]", "head_limit": 4, "offset": 3, "output_mode": "content"}),
-        serde_json::json!({"pattern": "ENTRY 00", "exclude": "ENTRY 00[0-8]", "-i": true, "output_mode": "count"}),
     ] {
         let parsed: GrepPayload = serde_json::from_value(payload.clone()).unwrap();
         let expected = grep_materialized_body(&rendered, &parsed).unwrap();
@@ -572,6 +384,8 @@ fn streamed_grep_matches_the_materialized_grep_over_the_same_window() {
     }
 }
 
+/// Page through a window until it stops offering `continue:`, returning every
+/// page's entries in order.
 fn read_all_pages(dir: &Path, first: &str, scan: ScanLimits) -> (Vec<String>, usize) {
     let mut query = first.to_string();
     let mut shown = Vec::new();
@@ -591,6 +405,8 @@ fn read_all_pages(dir: &Path, first: &str, scan: ScanLimits) -> (Vec<String>, us
     }
 }
 
+/// A page cut between two entries less than a microsecond apart resumes at
+/// the second, never at a rounded instant before the first.
 #[test]
 fn a_cut_inside_one_microsecond_continues_without_repeating_or_stalling() {
     let dir = tempfile::tempdir().unwrap();
@@ -651,6 +467,7 @@ fn an_exhausted_budget_names_its_span_and_continues_with_no_gap_or_duplicate() {
         assert_eq!(shown, expected, "every entry is shown once");
     }
 
+    // A grep over a cut window says which span its counts cover.
     let window = grep(
         dir.path(),
         "process=orch&date=2026-12-11&grep=entry",
@@ -672,47 +489,6 @@ fn an_exhausted_budget_names_its_span_and_continues_with_no_gap_or_duplicate() {
         next.contains("date=2026-12-11") && next.contains("grep=entry"),
         "{next}"
     );
-
-    let window = grep(
-        dir.path(),
-        "process=orch&date=2026-12-11&grep=ENTRY&exclude=ENTRY 000&-i",
-        serde_json::json!({"pattern": "ENTRY", "exclude": "ENTRY 000", "-i": true, "output_mode": "count"}),
-        ScanLimits {
-            bytes: 64 * 1024,
-            entries: None,
-        },
-        &no_secrets(),
-    )
-    .unwrap();
-    let next = continuation(&window.body).unwrap();
-    assert!(
-        next.contains("exclude=ENTRY 000") && next.contains("-i"),
-        "{next}"
-    );
-
-    let query = "process=orch&date=2026-12-11&grep=entry&exclude=noise%26until=01:02";
-    let first = params(query);
-    assert_eq!(
-        first.iter().find(|p| p.key == "exclude").unwrap().value,
-        "noise&until=01:02"
-    );
-    let window = grep(
-        dir.path(),
-        query,
-        serde_json::json!({"pattern": "entry", "exclude": "noise&until=01:02", "output_mode": "count"}),
-        ScanLimits {
-            bytes: 64 * 1024,
-            entries: None,
-        },
-        &no_secrets(),
-    )
-    .unwrap();
-    let next = params(&continuation(&window.body).unwrap());
-    assert_eq!(
-        next.iter().find(|p| p.key == "exclude").unwrap().value,
-        "noise&until=01:02"
-    );
-    assert!(!next.iter().any(|p| p.key == "until"), "{next:?}");
 }
 
 #[test]
@@ -732,6 +508,7 @@ fn entries_are_scrubbed_at_read_and_grep_never_sees_the_raw_value() {
             ),
         ],
     );
+    // Registered after the file was written.
     let registry = SecretRegistry::new();
     let _guard = registry
         .register(
@@ -777,20 +554,6 @@ fn entries_are_scrubbed_at_read_and_grep_never_sees_the_raw_value() {
         "{}",
         marker.body
     );
-
-    let excluded = |exclude: &str| {
-        grep(
-            dir.path(),
-            "process=orch&date=2026-12-11",
-            serde_json::json!({"pattern": "token", "exclude": exclude, "output_mode": "count"}),
-            ScanLimits::grep(),
-            &scrub,
-        )
-        .unwrap()
-        .match_count
-    };
-    assert_eq!(excluded(secret), Some(1));
-    assert_eq!(excluded("\\[REDACTED\\]"), Some(0));
 }
 
 #[test]
@@ -812,11 +575,7 @@ fn malformed_windows_are_refused_naming_the_accepted_forms() {
     assert!(too_long.contains("at most 7"), "{too_long}");
     let bad_date = refuse("process=orch&date=12/11");
     assert!(bad_date.contains("YYYY-MM-DD"), "{bad_date}");
-    let unknown = LogsQuery::parse(&[QueryParam {
-        key: "level".into(),
-        value: "ERROR".into(),
-    }])
-    .unwrap_err();
+    let unknown = refuse("process=orch&level=ERROR");
     assert!(
         unknown.contains("Unsupported query parameter 'level'"),
         "{unknown}"

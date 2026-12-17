@@ -1,6 +1,6 @@
 use crate::common;
 
-use cairn_core_base::account::{queries, DbAccount};
+use cairn_core::account::{queries, DbAccount};
 
 fn account(user_id: &str, plan: &str) -> DbAccount {
     DbAccount {

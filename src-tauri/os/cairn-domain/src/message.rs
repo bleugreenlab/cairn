@@ -1,11 +1,18 @@
+//! Message types for cross-agent communication.
+
 use serde::{Deserialize, Serialize};
 
+/// Canonical delivery urgency for inbound job-bound content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DeliveryUrgency {
+    /// Do not wake; ride along with the next agent-bound payload.
     Passive,
+    /// Wake idle recipients; active recipients receive this at turn boundary.
     Queue,
+    /// Wake idle recipients; active recipients receive this at tool or turn boundary.
     Steer,
+    /// Wake idle recipients; active recipients are interrupted then resumed.
     Interrupt,
 }
 
@@ -34,6 +41,7 @@ impl DeliveryUrgency {
     }
 }
 
+/// Channel type determines delivery behavior.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum ChannelType {
@@ -68,11 +76,18 @@ impl std::str::FromStr for ChannelType {
     }
 }
 
+/// Wake level: where an attention push sits on the wake axis. Ordered by
+/// loudness, so merging two routes to one recipient keeps the louder with `max`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Wake {
+    /// Never wakes an idle agent. On an active agent it still rides along at
+    /// its boundary like any other push — wake level governs idle-waking, not
+    /// whether a running agent sees the push.
     Passive,
+    /// Wakes an idle agent; on an active agent lands at its boundary.
     Wake,
+    /// Breaks the running turn now.
     Interrupt,
 }
 
@@ -94,23 +109,37 @@ impl Wake {
         }
     }
 
+    /// Whether this wake level wakes an *idle* agent — so a push creator should
+    /// nudge the recipient. `Passive` rides along on the next run and never
+    /// wakes; `Wake` and `Interrupt` do. A muted source downgraded to `Passive`
+    /// reports `false` here, which is how a creator skips nudging a muted
+    /// recipient.
     pub fn wakes_idle(self) -> bool {
         matches!(self, Wake::Wake | Wake::Interrupt)
     }
 }
 
+/// One addressee of a direct message, in the order the sender named them
+/// (the append target first, then each `cc` entry).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MessageRecipient {
-    // WHY: rows written before recipients moved off messages, or before wake was
-    // recorded, may lack a run row or a wake, so job_id and wake read as None.
+    /// The addressed session, node or task job. `None` only for history whose
+    /// run row was gone when recipients moved off `messages`.
     pub job_id: Option<String>,
+    /// The recipient's canonical home URI, derived from `job_id` when the
+    /// message is loaded. `None` when the job has no canonical address.
     pub address: Option<String>,
+    /// The recipient's latest run when the message was sent: provenance only.
     pub run_id_at_send: Option<String>,
+    /// What this recipient's own mute made of the sender's urgency. `None` for
+    /// history written before it was recorded.
     pub wake: Option<Wake>,
 }
 
 impl MessageRecipient {
+    /// How this recipient is named to a reader: its address, else the run it
+    /// was sent to.
     pub fn label(&self) -> String {
         match (&self.address, &self.run_id_at_send) {
             (Some(address), _) => address.clone(),
@@ -120,6 +149,8 @@ impl MessageRecipient {
     }
 }
 
+/// A message in the agent chatroom.
+///
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Message {
@@ -128,21 +159,31 @@ pub struct Message {
     pub channel_id: Option<String>,
     pub sender_run_id: Option<String>,
     pub sender_name: String,
+    /// A direct message's addressees in position order; empty for a channel
+    /// message.
     #[serde(default)]
     pub recipients: Vec<MessageRecipient>,
     pub content: String,
     pub created_at: i64,
     pub urgency: Option<DeliveryUrgency>,
+    /// The number the row took in the database that holds it: its address,
+    /// `cairn://p/{project}/messages/{number}`. The `id` stays internal.
     #[serde(default)]
     pub number: u64,
+    /// The enrolled outside agent that sent it, when one did. Decided from
+    /// the appearance stored with the message, never from `sender_name`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sender_client: Option<ClientSender>,
 }
 
+/// An enrolled outside agent (a served-API client) as the sender of a
+/// message: its immutable id, its address, and the name it had when it sent,
+/// which is display text and never identity.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ClientSender {
     pub id: String,
+    /// `cairn://models/clients/<id>`, which is also where it reads replies.
     pub uri: String,
     pub label: String,
 }

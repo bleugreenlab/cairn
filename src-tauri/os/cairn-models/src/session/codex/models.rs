@@ -1,3 +1,6 @@
+//! Codex model discovery: the installed CLI's live `model/list`, and the
+//! model cache a session's hardened catalog is built from.
+
 use crate::interface::session::Secret;
 use crate::types::catalog::{DiscoveredModel, DiscoveredReasoningEffort};
 use serde::Deserialize;
@@ -17,10 +20,13 @@ impl Drop for DiscoveryHome {
 
 struct DiscoveryChild(std::process::Child);
 
+/// How many trailing stderr lines a failed discovery reports.
 const STDERR_TAIL_LINES: usize = 20;
 
-// WHY: an undrained stderr pipe (16 KB on macOS) blocks the app-server's logging and stalls
-// discovery before its first answer.
+/// The discovery app-server's stderr, read on its own thread from the start
+/// and kept as its last lines. Codex can log more than a pipe holds (16 KB on
+/// macOS) before it answers; unread, it would block writing its log, stop
+/// reading its stdin, and stall discovery on its first request.
 struct StderrTail(
     std::sync::Arc<std::sync::Mutex<std::collections::VecDeque<String>>>,
     Option<std::thread::JoinHandle<()>>,
@@ -46,6 +52,7 @@ impl StderrTail {
         Self(lines, reader)
     }
 
+    /// Everything kept, once the process has exited and its stderr closed.
     fn finish(mut self) -> String {
         if let Some(reader) = self.1.take() {
             let _ = reader.join();
@@ -96,8 +103,10 @@ struct CodexReasoningEffortEntry {
     description: Option<String>,
 }
 
-// WHY: discovery and the retention pass spawn Codex outside LocalSessionHost, which otherwise
-// strips FORBIDDEN_LAUNCH_ENV at spawn.
+/// `command` without any credential it would inherit from this runner's
+/// environment (`cairn_common::auth::FORBIDDEN_LAUNCH_ENV`). Discovery and the
+/// home's retention pass spawn Codex themselves, outside the session host, so
+/// they remove them themselves.
 pub(super) fn without_launch_credentials(mut command: Command) -> Command {
     for name in cairn_common::auth::FORBIDDEN_LAUNCH_ENV {
         command.env_remove(name);
@@ -105,12 +114,21 @@ pub(super) fn without_launch_credentials(mut command: Command) -> Command {
     command
 }
 
+/// Ask the Codex CLI at `codex_path` for its models. A cache Codex writes
+/// while answering is published into `codex_home` for
+/// [`super::home::write_codex_config`] to harden. `login` is the
+/// `account/login/start` params, and is exposed only into that request.
 pub fn discover_codex_models(
     codex_path: &str,
     codex_home: &Path,
     login: Option<&Secret<Value>>,
     extra_env: &HashMap<String, String>,
 ) -> Result<Vec<DiscoveredModel>, String> {
+    // Discovery needs the installed runtime's live catalog, not the hardened
+    // static catalog used by agent sessions. Give it an isolated CODEX_HOME so
+    // an earlier session's model_catalog_json cannot freeze model/list and the
+    // user's native MCP configuration is never loaded. It holds no credential:
+    // discovery signs in through `login_params`, as every Codex launch does.
     let discovery_home = DiscoveryHome(std::env::temp_dir().join(format!(
         "cairn-codex-model-discovery-{}-{}",
         std::process::id(),
@@ -184,6 +202,10 @@ pub fn discover_codex_models(
                 "params": login.expose()
             }),
         )?;
+        // model/list sent before the login lands answers from the CLI's
+        // bundled inventory and never fetches the account catalog, which is
+        // what writes models_cache.json. A home without auth.json would then
+        // have no catalog for sessions to harden.
         let Some(response) = read_response(&mut reader, 3)? else {
             return Err(exited_before(
                 &mut child,
@@ -226,6 +248,8 @@ fn send_message(stdin: &mut impl Write, message: &Value) -> Result<(), String> {
         .map_err(|e| format!("Failed to write to Codex app-server stdin: {}", e))
 }
 
+/// Read app-server output up to the response for request `id`, skipping
+/// notifications and other responses. `None` when the app-server exits first.
 fn read_response(reader: &mut impl BufRead, id: i64) -> Result<Option<Value>, String> {
     let mut line = String::new();
     loop {
@@ -265,12 +289,17 @@ fn exited_before(
     }
 }
 
+/// Keep model enumeration usable independently of Codex's optional cache write.
 fn finish_model_discovery(
     result: CodexModelListResult,
     discovery_home: &Path,
     codex_home: &Path,
 ) -> Result<Vec<DiscoveredModel>, String> {
     let discovered_cache = discovery_home.join("models_cache.json");
+    // model/list can return the CLI's bundled inventory without writing a
+    // cache. That inventory still belongs in the provider picker. Publish a
+    // session catalog only when discovery actually supplies one, preserving a
+    // previously published catalog otherwise.
     if discovered_cache.exists() {
         std::fs::create_dir_all(codex_home)
             .map_err(|error| format!("Failed to create Cairn Codex home: {error}"))?;
@@ -317,6 +346,20 @@ fn finish_model_discovery(
     Ok(models)
 }
 
+/// Refresh the published Codex model cache for a session start, tolerating a
+/// transient discovery failure when a cache from a prior successful run is
+/// already on disk.
+///
+/// Session start (including a `continue_job` resume) calls model discovery only
+/// for its side effect: `discover_codex_models` publishes
+/// `<codex_home>/models_cache.json`, which `write_codex_config` then hardens
+/// into the session's catalog. The freshly enumerated model list is discarded.
+/// A live `model/list` refresh keeps that catalog current, but the app-server
+/// can answer `model/list` without writing its cache, or the spawn can fail
+/// transiently (offline, a flaky process). Failing the whole job in that case is
+/// failing closed on a non-fatal hiccup — the previously published cache is a
+/// valid basis for the session. So we fall back to it and only surface the
+/// discovery error when no cache has ever been published.
 pub fn refresh_codex_model_cache(
     codex_path: &str,
     codex_home: &Path,
@@ -328,6 +371,9 @@ pub fn refresh_codex_model_cache(
     resolve_cache_refresh(discovery, published_cache_exists)
 }
 
+/// Session startup requires a published catalog for hardening, even when
+/// model/list succeeded without writing one. A prior catalog remains usable
+/// when refreshing it fails.
 fn resolve_cache_refresh(
     discovery: Result<Vec<DiscoveredModel>, String>,
     published_cache_exists: bool,
@@ -350,6 +396,10 @@ fn resolve_cache_refresh(
 mod tests {
     use super::*;
 
+    /// The installed CLI can answer model/list without writing
+    /// models_cache.json into its isolated discovery home. Its models are
+    /// still offered, but no session catalog is published, so a session start
+    /// with none published before refuses rather than hardening nothing.
     #[test]
     fn cacheless_model_list_publishes_no_session_catalog() {
         let home = tempfile::tempdir().unwrap();
@@ -365,6 +415,8 @@ mod tests {
         assert!(error.contains("no published session catalog exists"));
     }
 
+    /// The picker reads like Codex's own: the CLI's display name, or the slug
+    /// when the CLI names none.
     #[test]
     fn discovery_carries_the_cli_display_name() {
         let home = tempfile::tempdir().unwrap();
@@ -433,6 +485,11 @@ mod tests {
         assert!(resolve_cache_refresh(Ok(models), true).is_ok());
     }
 
+    /// A stand-in `codex app-server` that behaves like codex-cli 0.153: a
+    /// login, whatever its params, lands asynchronously, writing
+    /// `models_cache.json` only when it does, while `model/list` answers at
+    /// once from whatever has landed so far. `FAKE_LOGIN=reject` makes the
+    /// login fail instead.
     #[cfg(unix)]
     fn scripted_app_server(dir: &Path) -> String {
         use std::os::unix::fs::PermissionsExt;
@@ -465,6 +522,8 @@ while IFS= read -r line; do
 done
 "#;
 
+    /// A Codex that logs more than a pipe holds before it reads its first
+    /// request still answers: discovery drains its stderr from the start.
     #[cfg(unix)]
     #[test]
     fn a_codex_that_floods_its_stderr_still_answers_discovery() {
@@ -488,6 +547,8 @@ done
             .unwrap();
     }
 
+    /// Driven through the session host, so the CLI that refreshes the
+    /// catalog is the one the managed resolver installed.
     #[cfg(unix)]
     #[test]
     fn fresh_home_gets_a_session_catalog_from_a_login_message() {
@@ -499,6 +560,8 @@ done
 
         let tools = tempfile::tempdir().unwrap();
         let codex = installed_script(tools.path(), "0.153.3", SCRIPTED_APP_SERVER);
+        // A fresh Codex home: no auth.json and no previously published cache,
+        // so only the login message can make Codex write the catalog.
         let home = tempfile::tempdir().unwrap();
         let host = LocalSessionHost::new(
             Arc::new(cairn_platform::services::process::RealProcessSpawner),
@@ -509,6 +572,8 @@ done
                 agy: Arc::new(ManagedTool::for_host(&crate::managed::agy::AGY)),
             },
         );
+        // The stand-in never reads the params, so they are not subscription-
+        // shaped: real ones come only from `Subscriptions::codex_session_login`.
         let login = Secret::new(json!({"type": "scriptedLogin"}));
         host.prepare_codex_home(CodexModels::Refresh {
             login: Some(&login),
@@ -551,6 +616,9 @@ done
 
     #[test]
     fn cache_refresh_falls_back_to_published_cache_on_transient_failure() {
+        // The regression (CAIRN-3078): a transient discovery failure fails the
+        // whole job even though a valid cache from a prior run is on disk. When
+        // the published cache exists, the session must proceed on it.
         let result = resolve_cache_refresh(
             Err("Codex model/list did not produce models_cache.json".to_string()),
             true,
@@ -563,6 +631,8 @@ done
 
     #[test]
     fn cache_refresh_fails_closed_when_no_cache_was_ever_published() {
+        // With no cache to fall back to (a genuine first-run-offline case) the
+        // discovery error must still surface — there is nothing to harden.
         let result = resolve_cache_refresh(Err("model/list unavailable".to_string()), false);
         assert_eq!(result, Err("model/list unavailable".to_string()));
     }

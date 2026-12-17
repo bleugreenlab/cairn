@@ -1,3 +1,14 @@
+//! The fleet check: every tokenizer Cairn pins, fetched at its pinned revision
+//! through the verified store, loaded by toks, and compared with the reference
+//! counts `fixtures/fleet_golden.py` recorded. Needs the network, so it is
+//! ignored by default:
+//!
+//! ```sh
+//! cargo test -p cairn-toks --test fleet -- --ignored --nocapture
+//! ```
+//!
+//! `FLEET_CACHE` reuses a download directory across runs. The printed table is
+//! the record a toks upgrade or a new pin is judged by.
 #![cfg(toks_native)]
 
 use std::collections::BTreeMap;
@@ -49,6 +60,7 @@ fn check(pin: &TokenizerPin, store: &TokenizerStore, golden: &Golden) -> Result<
         if count != reference {
             mismatches.push(format!("probe {index}: {count} vs {reference}"));
         }
+        // The cut contract on the real file, against a single whole encode.
         for budget in [1, reference / 3, reference.saturating_sub(1)] {
             let cut = tokenizer
                 .cut(&text, budget)

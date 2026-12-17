@@ -1,9 +1,10 @@
+//! Presentation of the runner's single ordered queue.
 use cairn_core::internal::execution::placement::head_of_line::HeadOfLine;
 #[cfg(test)]
 use cairn_core::internal::execution::queue::QueuePlace;
 use cairn_core::internal::execution::queue::{self, Activity, QueueItem};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
+use cairn_core::internal::storage::RowExt;
 
 #[derive(Debug, Clone, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -21,8 +22,11 @@ pub struct QueueRow {
     pub seated_external: bool,
     pub pinned: bool,
     pub placement_reason: Option<String>,
+    /// Distinct other threads whose held work waits on this entry, as the
+    /// last settle derived it; `None` when no one waits.
     pub demand_threads: Option<u32>,
     pub endorsed_by: Vec<String>,
+    /// Why the entry leads the line, as the last settle derived it.
     pub head_of_line: Option<String>,
 }
 
@@ -33,6 +37,8 @@ pub struct QueueView {
     pub global_cap: usize,
 }
 
+/// Metadata and plain states are presentation only; membership, order and
+/// admission always come from the queue authority.
 pub async fn view(orch: &Orchestrator) -> Result<QueueView, String> {
     let state = queue::read(orch).await?;
     view_items(orch, state.items, state.global_cap).await
@@ -150,6 +156,9 @@ async fn view_items(
                                 }
                             }
                         }
+                        // Finished work on an unresolved issue holds its seat
+                        // until someone resolves it: that is review, whoever
+                        // answers it.
                         if !active && waiting.is_none() {
                             let mut complete = conn.query(
                                 "SELECT 1 FROM executions WHERE id = ?1 AND status = 'complete'",
@@ -207,7 +216,7 @@ async fn view_items(
                 let endorsed_by: Vec<String> = stored.map(|row| row.text(1)).transpose()?
                     .filter(|value| !value.is_empty())
                     .map(|value| serde_json::from_str(&value)).transpose()
-                    .map_err(|error| cairn_core_base::storage::DbError::Row(error.to_string()))?
+                    .map_err(|error| cairn_core::internal::storage::DbError::Row(error.to_string()))?
                     .unwrap_or_default();
                 drop(demands);
                 let mut pending = conn.query(
@@ -221,6 +230,7 @@ async fn view_items(
                 if ranking_pending {
                     return Ok((pinned, Some("ranking pending".to_string()), demand, endorsed_by, head));
                 }
+                // The value reason only: demand is a fact read from the row.
                 let mut reasons = conn.query(
                     "SELECT p.reason FROM queue_placements p WHERE p.execution_id=?1
                      AND p.membership_id=(SELECT membership_id FROM run_queue WHERE execution_id=?1)
@@ -266,6 +276,8 @@ pub async fn move_message(
     execution_id: &str,
     change: &queue::QueueChange,
 ) -> String {
+    // The position is the entry's place in the list as every surface shows
+    // it, never its stored rank.
     let shown = change.shown_position(execution_id);
     let mut message = match (shown, change.item(execution_id)) {
         (Some(position), Some(item)) => {
@@ -306,6 +318,7 @@ pub async fn move_message(
         return message;
     }
     message.push('.');
+    // A seat the moved entry gave up goes to whoever the same pass seated.
     let replacements: Vec<&QueueItem> = if gave_up.is_some() {
         change
             .gained_seats
@@ -398,6 +411,7 @@ pub async fn move_message(
     message
 }
 
+/// What an unseated moved entry does next, in the receipt's words.
 fn unseated_outlook(change: &queue::QueueChange, execution_id: &str) -> &'static str {
     match change.item(execution_id).map(|item| item.activity) {
         Some(Activity::Dormant) => "When its work is due, it waits for the next free seat.",
@@ -405,6 +419,8 @@ fn unseated_outlook(change: &queue::QueueChange, execution_id: &str) -> &'static
     }
 }
 
+/// A thread child's question, plan or open pull request is answered by its
+/// thread, so it waits on the thread by name rather than on a person.
 fn answered_by_thread(reason: &str) -> bool {
     matches!(reason, "user_input" | "review" | "artifact")
 }
@@ -447,6 +463,7 @@ pub(super) fn render(view: &QueueView) -> String {
         "# Queue\n\nRunning {running} of {}; {queued} queued",
         view.global_cap
     );
+    // Paced work runs above the seats and is counted apart from them.
     if paced > 0 {
         out.push_str(&format!("; {paced} paced"));
     }
@@ -456,6 +473,9 @@ pub(super) fn render(view: &QueueView) -> String {
          running entry is its seat. Move to position:\"front\" to be first in line without \
          taking a seat.\n",
     );
+    // The number a move names: each unparked row's place in the shown order,
+    // which `view` keeps. Groups below regroup rows, so a Waiting entry
+    // between queued ones still prints its own number.
     let positions: std::collections::HashMap<&str, usize> = view
         .items
         .iter()
@@ -463,6 +483,8 @@ pub(super) fn render(view: &QueueView) -> String {
         .enumerate()
         .map(|(index, row)| (row.item.execution_id.as_str(), index + 1))
         .collect();
+    // Each group keeps the authority's order; a row's state carries a seat or
+    // line number only when the row takes room.
     let groups: [QueueGroup; 5] = [
         ("Running", |item| item.runs),
         ("Paced", |item| item.paced),
@@ -540,6 +562,8 @@ fn issue_label(row: &QueueRow) -> String {
     }
 }
 
+/// The name a queue action takes for this entry: its canonical execution URI,
+/// or the raw id only when its execution record could not be read.
 fn execution_label(row: &QueueRow) -> String {
     match (&row.project_key, row.issue_number, row.seq) {
         (Some(key), Some(number), Some(seq)) => {
@@ -620,6 +644,7 @@ mod tests {
         let text = render(&view);
         assert!(text.contains("Running 2 of 2; 1 queued\n"), "{text}");
         assert!(!text.contains("paced"), "no paced count when none: {text}");
+        // Each entry is named by the execution URI a queue action takes.
         let a = "cairn://p/prj/1/executions/1";
         let b = "cairn://p/prj/1/executions/2";
         let c = "cairn://p/prj/1/executions/3";
@@ -654,6 +679,9 @@ mod tests {
         }
     }
 
+    /// Each unparked row prints the position a move names, which is
+    /// `QueueState::shown_position`, even where grouping prints a waiting
+    /// entry apart from the queued ones it sits between.
     #[test]
     fn every_unparked_row_prints_the_position_a_move_names() {
         let mut queued_two = row("queued-two", 4, Some(4), false, Activity::Wanting);
@@ -690,6 +718,8 @@ mod tests {
                 "{id}: {line}"
             );
         }
+        // Waiting prints after both queued rows, so line order is not the
+        // order of positions; the printed number is.
         let at = |needle: &str| text.find(needle).unwrap();
         assert!(at("/executions/4\n") < at("/executions/3\n"));
         let parked = text
@@ -699,6 +729,8 @@ mod tests {
         assert!(!parked.contains("position"), "{parked}");
     }
 
+    /// A demanded entry says how many other threads wait on it, whether it
+    /// runs or waits for a seat.
     #[test]
     fn a_demanded_entry_says_how_many_threads_wait_on_it() {
         let mut seated = row("seated", 1, Some(1), true, Activity::Active);
@@ -728,6 +760,7 @@ mod tests {
         );
     }
 
+    /// The head-of-line reason leads an entry's facts line.
     #[test]
     fn a_head_of_line_entry_says_why_first() {
         let mut fix = row("fix", 1, Some(1), false, Activity::Wanting);
@@ -743,6 +776,9 @@ mod tests {
         );
     }
 
+    /// A thread whose work is all running or waiting on a person reads with no
+    /// list numbers and no rank: 52 while four run and none is queued was
+    /// the defect.
     #[test]
     fn running_and_waiting_work_reads_with_no_rank() {
         let view = QueueView {
@@ -763,6 +799,11 @@ mod tests {
             .all(|line| !line.starts_with(|c: char| c.is_ascii_digit())));
     }
 
+    /// Hand-worked cases (c) and (e) through the operator's move. A seated
+    /// waiter dropped among working seats still shows with the waiting seats,
+    /// but is stored where it shows at the drop once it works again, not at
+    /// the top of the list. A working entry dropped into the backlog gives its
+    /// seat up, and the receipt names the entry that took it.
     #[tokio::test]
     async fn an_operator_drop_stores_a_waiter_for_its_wake_and_names_who_fills_a_freed_seat() {
         use cairn_core::internal::execution::placement::protection::{Actor, Mutation};
@@ -770,7 +811,7 @@ mod tests {
             seed_execution, seed_job, seed_project, seed_stored_status,
         };
         let orch = crate::test_support::test_orchestrator(
-            cairn_core_base::storage::migrated_test_db("queue-operator-drops.db").await,
+            cairn_core::internal::storage::migrated_test_db("queue-operator-drops.db").await,
         );
         let db = &orch.db.local;
         seed_project(db).await;
@@ -778,6 +819,8 @@ mod tests {
         for (n, id) in ids.iter().enumerate() {
             seed_execution(db, n + 1, id).await;
         }
+        // d1 and d2 wait on review, w1 to w3 work, and q1 is ready. The
+        // waiters rank first, as on the live line the review measured.
         for (id, status) in [
             ("d1", "complete"),
             ("d2", "complete"),
@@ -847,6 +890,7 @@ mod tests {
         let before = queue::read(&orch).await.unwrap();
         assert_eq!(shown(&before), ["w1", "w2", "w3", "d1", "d2", "q1"]);
 
+        // (c) d2 dragged up before w2. It cannot show there while it waits.
         let (change, message) = operator_move("d2", "w2", false).await;
         assert_eq!(shown(&change), ["w1", "w2", "w3", "d1", "d2", "q1"]);
         assert_eq!(message, "Moved to position 5; no seat changed hands.");
@@ -857,6 +901,7 @@ mod tests {
         );
         assert!(change.lost_seats.is_empty() && change.gained_seats.is_empty());
 
+        // (e) w3 dragged to the head of the backlog: q1 takes its seat.
         let (change, message) = operator_move("w3", "q1", true).await;
         assert_eq!(shown(&change), ["w1", "w2", "q1", "d1", "d2", "w3"]);
         assert_eq!(
@@ -865,6 +910,7 @@ mod tests {
              at its next safe boundary. It runs at the next free seat. p/6 took the freed seat."
         );
 
+        // d2 wakes and shows where it was dropped: after w1, before w2.
         db.execute("UPDATE jobs SET status='running' WHERE id='job-d2'", ())
             .await
             .unwrap();

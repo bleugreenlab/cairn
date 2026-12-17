@@ -1,7 +1,13 @@
+//! Thread database write grants: a thread grants an issue row writes on named
+//! tables of its own store, every node of that issue (a re-run, a second node,
+//! a task under a node) writes through the typed row grammar, each write is
+//! attributed in `_cairn_grant_writes`, and the grant ends on revoke or when
+//! the issue resolves, staying ended when it reopens.
+
 use crate::common;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::LocalDb;
 use cairn_core::issues::status::{update_status, ResolutionActor};
-use cairn_core_base::storage::LocalDb;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
@@ -9,8 +15,8 @@ const PROJECT: &str = "grants";
 const OTHER_PROJECT: &str = "elsewhere";
 const THREAD: &str = "ironman";
 
-// WHY: a thread store's test path is process-global and keyed by thread id, so concurrent fixtures
-// sharing an id would share a store.
+/// The thread store's test path is process-global and keyed by thread id, so
+/// each fixture's thread takes a run id no other test in this binary uses.
 fn unique_run() -> String {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -24,6 +30,10 @@ struct Fixture {
     owner: String,
 }
 
+/// Issue 1 is open with two nodes on execution 1 (`builder`, `reviewer`) and
+/// a task under `builder` whose run names no issue, so the gate reaches the
+/// issue through the task's job. Issue 2 is already closed. Project
+/// `elsewhere` has an issue 1 of its own.
 const SEED: &str = "
     INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
       VALUES ('project-elsewhere', 'default', 'Elsewhere', 'elsewhere', '/tmp/elsewhere', 1, 1);
@@ -51,7 +61,7 @@ async fn fixture() -> Fixture {
     let project_id = common::insert_project_with_repo(&db, PROJECT, &repo).await;
     let owner = unique_run();
     common::seed_authenticated_thread_run(&db, &project_id, THREAD, &owner).await;
-    cairn_core_base::threads::store::use_test_path(
+    cairn_core::threads::db_store::use_test_path(
         &format!("thread-{owner}"),
         temp.path().join(format!("{owner}.db")),
     );
@@ -118,6 +128,7 @@ async fn append(fixture: &Fixture, run: &str, target: &str) -> String {
     as_run(fixture, run, target, "append", Some(json!({ "note": "n" }))).await
 }
 
+/// The one applied item's summary, panicking with the report when refused.
 fn applied(rendered: &str) -> String {
     let report: Value =
         serde_json::from_str(rendered).unwrap_or_else(|error| panic!("{error}: {rendered}"));
@@ -127,6 +138,7 @@ fn applied(rendered: &str) -> String {
         .to_string()
 }
 
+/// The one item's refusal text, panicking with the report when it applied.
 fn refused(rendered: &str) -> String {
     let report: Value =
         serde_json::from_str(rendered).unwrap_or_else(|error| panic!("{error}: {rendered}"));
@@ -137,12 +149,14 @@ fn refused(rendered: &str) -> String {
 }
 
 async fn home(fixture: &Fixture, job: &str) -> String {
-    cairn_core_base::jobs::queries::home_uri_for_job(&fixture.db, job)
+    cairn_core::internal::jobs::queries::home_uri_for_job(&fixture.db, job)
         .await
         .unwrap()
         .unwrap()
 }
 
+/// Every `_cairn_grant_writes` row as `node action table key changed`, oldest
+/// first, read the way anyone reads the store: `?sql=`.
 async fn audit(fixture: &Fixture) -> Vec<String> {
     let rendered = crate::callback_fixtures::read_resource(
         &fixture.orch,
@@ -164,6 +178,7 @@ async fn audit(fixture: &Fixture) -> Vec<String> {
         .collect()
 }
 
+/// The first one-line JSON document a `format=json` read renders.
 async fn json_read(fixture: &Fixture, uri: String) -> Value {
     let rendered = crate::callback_fixtures::read_resource(&fixture.orch, uri).await;
     let line = rendered
@@ -177,6 +192,7 @@ async fn rows(fixture: &Fixture, name: &str) -> Value {
     json_read(fixture, format!("{}?format=json", table(name))).await["rows"].clone()
 }
 
+/// The live grants the JSON overview lists.
 async fn grants(fixture: &Fixture) -> Vec<Value> {
     json_read(fixture, format!("{}?format=json", root())).await["grants"]
         .as_array()
@@ -184,6 +200,7 @@ async fn grants(fixture: &Fixture) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+/// The Markdown overview's `## Write grants` section, if it renders one.
 async fn grants_section(fixture: &Fixture) -> Option<String> {
     let rendered = crate::callback_fixtures::read_resource(&fixture.orch, root()).await;
     let start = rendered.find("## Write grants")?;
@@ -194,6 +211,9 @@ async fn grants_section(fixture: &Fixture) -> Option<String> {
     Some(section[..end].to_string())
 }
 
+/// The whole grantee path on one grant: refused before it, then every row
+/// form a node, a second node and a task under a node write, each attributed;
+/// the table, SQL and grant-authority edges of the grant; and the overview.
 #[tokio::test]
 async fn a_grant_admits_every_node_of_the_issue_to_row_writes_on_its_tables_only() {
     let fixture = fixture().await;
@@ -203,6 +223,7 @@ async fn a_grant_admits_every_node_of_the_issue_to_row_writes_on_its_tables_only
     let task = home(&fixture, "job-task").await;
     assert_eq!(builder, format!("cairn://p/{PROJECT}/1/1/builder"));
 
+    // Before any grant, the refusal names the grant payload and this issue.
     let before = refused(&append(&fixture, "run-builder", &children).await);
     assert!(before.contains("{grant:{tables:[...], to:"), "{before}");
     assert!(before.contains(&issue(1)), "{before}");
@@ -214,6 +235,7 @@ async fn a_grant_admits_every_node_of_the_issue_to_row_writes_on_its_tables_only
         "{granted}"
     );
 
+    // Every typed row form, from the node the summary names.
     let inserted = applied(&append(&fixture, "run-builder", &children).await);
     assert!(
         inserted.contains(&format!(
@@ -242,8 +264,12 @@ async fn a_grant_admits_every_node_of_the_issue_to_row_writes_on_its_tables_only
         )
         .await,
     );
+    // Table names compare the way SQLite does: case-insensitively.
     applied(&append(&fixture, "run-builder", &table("COORD_JOURNAL")).await);
 
+    // A second node of the issue and a task under a node write too. A bulk
+    // append records one row per inserted row; an upsert records `upsert`,
+    // never a plain insert, whichever way it landed.
     applied(
         &as_run(
             &fixture,
@@ -289,6 +315,7 @@ async fn a_grant_admits_every_node_of_the_issue_to_row_writes_on_its_tables_only
         json!([{ "id": 1, "name": null, "status": "done", "note": "n" }])
     );
 
+    // The owner's own write is not a grantee write and records nothing.
     let owned = applied(&append(&fixture, &fixture.owner, &table("coord_journal")).await);
     assert!(!owned.contains("'s grant to"), "{owned}");
 
@@ -305,12 +332,15 @@ async fn a_grant_admits_every_node_of_the_issue_to_row_writes_on_its_tables_only
     ];
     assert_eq!(audit(&fixture).await, expected);
 
+    // An ungranted table is refused, listing what the grant covers.
     let other = refused(&append(&fixture, "run-builder", &table("other")).await);
     assert!(
         other.contains("for `coord_children`, `coord_journal`; `other` is not among them"),
         "{other}"
     );
 
+    // Raw SQL, DML or DDL, cannot be scoped to a table, and the grant's
+    // authority is not the grantee's to exercise.
     for statement in [
         "INSERT INTO coord_children(name) VALUES ('sql')",
         "CREATE TABLE sneaky(id INTEGER)",
@@ -350,6 +380,8 @@ async fn a_grant_admits_every_node_of_the_issue_to_row_writes_on_its_tables_only
         "a refused write records nothing"
     );
 
+    // The overview lists the live grant: its issue, tables and granter, and
+    // in JSON its write count and last writer.
     let section = grants_section(&fixture)
         .await
         .expect("a live grant is listed");
@@ -373,6 +405,8 @@ async fn a_grant_admits_every_node_of_the_issue_to_row_writes_on_its_tables_only
     assert_eq!(listed["lastWriter"], reviewer, "{listed}");
 }
 
+/// What a grant may name: existing tables of the agent's own, and one open
+/// issue of this project by its issue URI.
 #[tokio::test]
 async fn a_grant_names_existing_agent_tables_and_an_open_issue_of_this_project() {
     let fixture = fixture().await;
@@ -414,12 +448,16 @@ async fn a_grant_names_existing_agent_tables_and_an_open_issue_of_this_project()
     let resolved = refused(&grant(&fixture, &["coord_children"], &issue(2)).await);
     assert!(resolved.contains(&issue(2)), "{resolved}");
 
+    // Nothing refused above left a grant behind.
     let refusal = refused(&append(&fixture, "run-builder", &table("coord_children")).await);
     assert!(refusal.contains("own store"), "{refusal}");
     assert_eq!(grants_section(&fixture).await, None);
     assert!(grants(&fixture).await.is_empty());
 }
 
+/// A grant ends on the very next write after a revoke, narrows on a partial
+/// revoke, lapses when the issue resolves through the real status path, and
+/// reopening does not revive it: the thread grants again.
 #[tokio::test]
 async fn revocation_and_resolution_end_a_grant_and_reopening_does_not_revive_it() {
     let fixture = fixture().await;
@@ -427,6 +465,7 @@ async fn revocation_and_resolution_end_a_grant_and_reopening_does_not_revive_it(
     let journal = table("coord_journal");
 
     applied(&grant(&fixture, &["coord_children"], &issue(1)).await);
+    // A second grant to the same issue adds tables to the live one.
     applied(&grant(&fixture, &["coord_journal"], &issue(1)).await);
     assert_eq!(grants(&fixture).await.len(), 1);
     applied(&append(&fixture, "run-builder", &journal).await);
@@ -459,6 +498,8 @@ async fn revocation_and_resolution_end_a_grant_and_reopening_does_not_revive_it(
     assert_eq!(grants_section(&fixture).await, None);
     assert!(grants(&fixture).await.is_empty());
 
+    // The issue reopens and a fresh run of it starts: the lapsed grant stays
+    // lapsed until the thread grants again.
     update_status(&fixture.orch, "i-1", "backlog", ResolutionActor::User)
         .await
         .unwrap_or_else(|error| panic!("{error:?}"));
@@ -483,6 +524,9 @@ async fn revocation_and_resolution_end_a_grant_and_reopening_does_not_revive_it(
     assert!(last.starts_with(&format!("{rerun} insert")), "{last}");
 }
 
+/// The owner may drop a granted table: the overview still lists the grant and
+/// marks the table missing, and a grantee write to it is refused in words, not
+/// with the engine's error.
 #[tokio::test]
 async fn a_granted_table_the_owner_drops_is_shown_missing_and_refused_plainly() {
     let fixture = fixture().await;
@@ -516,6 +560,7 @@ async fn a_granted_table_the_owner_drops_is_shown_missing_and_refused_plainly() 
     );
     assert!(audit(&fixture).await.is_empty());
 
+    // Revoking the dropped table still works and leaves the rest granted.
     applied(
         &owner_patch(
             &fixture,

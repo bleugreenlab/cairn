@@ -57,7 +57,7 @@ use super::queue::{Activity, ExecutionFact, Located, QueueState};
 use crate::credentials::{ProviderAccount, ProviderAccountHealth};
 use crate::models::{ExecutionSnapshot, RecipeNodeType};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// The oldest weekly reading a grant is judged on: about twice Claude's
 /// observed refresh cadence. Older readings refuse rather than guess.
@@ -531,7 +531,7 @@ async fn paced_agent(db: &LocalDb, execution_id: &str) -> Option<String> {
     {
         return None;
     }
-    let agent = cairn_core_base::jobs::queries::load_execution_snapshot(db, execution_id)
+    let agent = crate::jobs::queries::load_execution_snapshot(db, execution_id)
         .await
         .ok()
         .and_then(|snapshot| is_paced_shape(&snapshot));
@@ -1083,7 +1083,7 @@ pub(crate) async fn fence(
     // An undelivered turn stamped on an earlier attempt that is now admitted
     // otherwise carries no paced origin: it runs on what admits it now.
     if let (Some(turn_id), false) = (turn_id, admitted == Admitted::Paced) {
-        let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+        let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
             .await
             .map_err(|error| error.to_string())?;
         db.execute(
@@ -1132,7 +1132,7 @@ async fn fence_grant(
         )
     };
     let grant: Grant = serde_json::from_str(&grant).map_err(|error| error.to_string())?;
-    let db = cairn_core_base::routing::owning_db_for_execution(&orch.db, execution_id)
+    let db = crate::execution::routing::owning_db_for_execution(&orch.db, execution_id)
         .await
         .map_err(|error| error.to_string())?;
     let planned = planned(&db, job_id).await?.unwrap_or_default();
@@ -1257,7 +1257,7 @@ async fn stamp(db: &LocalDb, turn_id: &str, grant_id: &str) -> Result<(), String
 /// `Ok(false)` for seated, unlisted, operator-addressed and not-yet-pinned
 /// continuations, which ordinary admission answers as it always has.
 pub(crate) async fn fence_continuation(orch: &Orchestrator, job_id: &str) -> Result<bool, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     // The operator's own message runs the addressed agent wherever it is,
@@ -1307,7 +1307,7 @@ pub(crate) async fn fence_continuation(orch: &Orchestrator, job_id: &str) -> Res
 /// Asked while the call is in flight, the job's head is the run's own turn
 /// (`t.run_id`), never a successor's.
 pub async fn run_paced_origin(orch: &Orchestrator, run_id: &str) -> Result<bool, String> {
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
     db.query_opt_i64(

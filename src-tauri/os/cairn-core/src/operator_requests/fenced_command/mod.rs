@@ -656,12 +656,11 @@ pub(super) async fn run_posture(
     ) {
         return RunPosture::FenceAllows;
     }
-    let repository =
-        cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
-            .await
-            .ok()
-            .and_then(|(path, _key)| path)
-            .unwrap_or_default();
+    let repository = crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+        .await
+        .ok()
+        .and_then(|(path, _key)| path)
+        .unwrap_or_default();
     if crate::runs::batches::sandbox_policy::is_declared_check(
         orch,
         project_id,
@@ -715,7 +714,7 @@ pub(crate) async fn freeze(
         None => Ok(crate::fleet::desktop_executor().to_string()),
     }
     .and_then(|executor_id| executor_floor(orch, &executor_id));
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let resolution = crate::runs::branch::resolve_current_for_read(orch, request).await?;
     derive_act(
         target,
@@ -774,13 +773,12 @@ pub(super) async fn recover_legacy_inputs(
     orch: &Orchestrator,
     acceptance: &cairn_common::requests::RequestAcceptance,
 ) -> Result<(), (cairn_common::requests::HeldRunInputFailure, String)> {
+    use crate::storage::RowExt;
     use cairn_common::requests::HeldRunInputFailure as Failure;
-    use cairn_core_base::storage::RowExt;
     use cairn_db::{storage::requests as store, turso::params};
     let db = &orch.db.local;
-    let temporary = |error: cairn_core_base::storage::DbError| {
-        (Failure::TemporarySyncFailure, error.to_string())
-    };
+    let temporary =
+        |error: crate::storage::DbError| (Failure::TemporarySyncFailure, error.to_string());
     if store::held_run_inputs(db, &acceptance.attempt_id)
         .await
         .map_err(temporary)?

@@ -2,11 +2,11 @@
 use super::create_pr::prose_edit_seam;
 use super::resolution::POST_MERGE_DRAFT_CHAIN;
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
-use cairn_core_base::services::{HttpClient, HttpMethod, HttpResponse};
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core::internal::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
+use cairn_core::internal::services::{HttpClient, HttpMethod, HttpResponse};
+use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use std::future::Future;
 use std::pin::Pin;
@@ -17,7 +17,9 @@ pub const NODE: &str = "cairn://p/seal/1/1/builder";
 pub const SNAPSHOT: &str = r#"{"recipe":{"id":"recipe-1","name":"R","description":null,"trigger":"manual","nodes":[],"edges":[]},"agents":{},"skills":{},"triggerContext":{"issueId":"issue-seal","projectId":"proj-seal","triggerType":"manual"},"createdAt":1}"#;
 type Fut<'a> = Pin<
     Box<
-        dyn Future<Output = Result<HttpResponse, cairn_core_base::services::HttpError>> + Send + 'a,
+        dyn Future<Output = Result<HttpResponse, cairn_core::internal::services::HttpError>>
+            + Send
+            + 'a,
     >,
 >;
 #[derive(Clone)]
@@ -40,6 +42,7 @@ impl HttpClient for GitHub {
     }
 }
 impl GitHub {
+    /// GETs of the pull request itself, not its reviews, files or listing.
     pub fn pull_fetches(&self) -> usize {
         let suffix = format!("/pulls/{PR}");
         self.0
@@ -64,6 +67,7 @@ impl GitHub {
 pub fn json(status: u16, value: serde_json::Value) -> HttpResponse {
     HttpResponse::new(status, serde_json::to_vec(&value).unwrap())
 }
+/// The pull request as GitHub reports it.
 pub struct Pull {
     merged_at: Option<&'static str>,
     closed: bool,
@@ -80,6 +84,7 @@ impl Pull {
         }
     }
 
+    /// Closed without merging.
     pub fn closed() -> Self {
         Self {
             closed: true,
@@ -121,6 +126,8 @@ impl Pull {
         )
     }
 }
+/// GitHub answering for PR #43 with `pulls` in order (the last repeats), and
+/// listing `listed` as recently closed into `main`.
 pub fn github(pulls: Vec<Pull>, listed: &[i32]) -> GitHub {
     let http = MockHttpClient::new()
         .respond_to(
@@ -160,7 +167,7 @@ pub struct Fixture {
 }
 pub async fn fixture(name: &str) -> Fixture {
     let repo = tempfile::tempdir().unwrap();
-    let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+    let db = Arc::new(cairn_core::internal::storage::migrated_test_db(name).await);
     db.execute(
         "INSERT INTO github_app (id, app_id, private_key, installation_id) VALUES ('default', 123, ?1, 999)",
         params![TEST_KEY],
@@ -197,13 +204,14 @@ pub async fn fixture(name: &str) -> Fixture {
     }
 }
 impl Fixture {
+    /// A fresh orchestrator (and so a fresh snapshot cache) talking to `github`.
     pub fn orch(&self, github: &GitHub) -> Orchestrator {
         let mut git = MockGitClient::new();
         git.expect_status()
             .times(0..)
             .returning(|_| Ok(String::new()));
         git.expect_run().times(0..).returning(|_, _| {
-            Ok(cairn_core_base::services::GitOutput {
+            Ok(cairn_core::internal::services::GitOutput {
                 success: true,
                 stdout: String::new(),
                 stderr: String::new(),
@@ -240,6 +248,7 @@ impl Fixture {
             .unwrap();
     }
 
+    /// `(version, title, body)` of every version in `chain`, oldest first.
     pub async fn chain(&self, chain: &str) -> Vec<(i64, String, String)> {
         self.db
             .query_all(
@@ -304,8 +313,14 @@ pub fn write_request_to(name: &str, mode: &str, payload: serde_json::Value) -> M
         origin: None,
     }
 }
+/// GitHub merged at t1. The record was edited at t2 > t1, before anyone saw
+/// the merge, and Cairn pushed that edit to GitHub. The discovery restores the
+/// record as of t1, keeps the t2 version as a labelled draft, and puts the
+/// merged prose back on GitHub. Someone else's prose on GitHub is left alone,
+/// and a record with nothing after t1 is left as it is.
 #[tokio::test(flavor = "current_thread")]
 async fn a_late_merge_discovery_restores_the_merged_version_and_keeps_the_post_merge_draft() {
+    // t0 = 100, t1 = 200, t2 = 300.
     const T1: &str = "1970-01-01T00:03:20Z";
     for (case, with_draft, github_prose) in [
         ("cairn-pushed", true, ("Second PR", "A different change")),
@@ -369,6 +384,10 @@ async fn a_late_merge_discovery_restores_the_merged_version_and_keeps_the_post_m
         }
     }
 }
+/// Origin's `main` advanced past the store with nobody reading PR #43. The
+/// observer lists recently closed pull requests, finds #43, and its refresh
+/// resolves the row on GitHub's word. A pull request the listing does not name
+/// is not fetched.
 #[tokio::test(flavor = "current_thread")]
 async fn an_external_base_advance_observes_a_merge_without_a_reader() {
     for listed in [vec![41, PR], vec![41]] {
@@ -400,18 +419,23 @@ async fn an_external_base_advance_observes_a_merge_without_a_reader() {
     }
 }
 
+// --- GitHub unreachable (cairn/8618) ---------------------------------------
+
+/// GitHub with no route to it: every request fails in transport.
 pub fn unreachable() -> GitHub {
     GitHub(Arc::new(MockHttpClient::new().fail_to(
         "api.github.com",
-        cairn_core_base::services::TransportKind::NoRoute,
+        cairn_core::internal::services::TransportKind::NoRoute,
         RAW_TRANSPORT_ERROR,
     )))
 }
 
+/// The transport's own text, which no reply or stored reason may carry.
 const RAW_TRANSPORT_ERROR: &str = "Request failed: error sending request for \
      https://user:secret@api.github.com/?sig=abc: Network is unreachable (os error 51)";
 
 impl Fixture {
+    /// Direct notices queued for `job` by the forge settlement.
     pub async fn forge_notices(&self, job: &str) -> i64 {
         self.db
             .query_one(
@@ -424,6 +448,7 @@ impl Fixture {
             .unwrap()
     }
 
+    /// A coordinator job that spawned this fixture's issue.
     pub async fn with_parent(&self) {
         self.db
             .execute_script(
@@ -440,12 +465,15 @@ impl Fixture {
     }
 }
 
+/// A merge refused during the outage stays refused and opens with the typed
+/// sentence; when a later forge call succeeds, the merging node is told once.
 #[tokio::test(flavor = "current_thread")]
 async fn a_merge_refused_in_an_outage_tells_the_merging_node_once_github_answers() {
     let fixture = fixture("forge-outage-merge.db").await;
     fixture.with_parent().await;
     let orch = fixture.orch(&unreachable());
 
+    // What the merge's own read of the pull request answers in the outage.
     let error =
         super::refresh::pr_snapshot_for_job(&orch, "job-seal", Some(std::time::Instant::now()))
             .await
@@ -490,6 +518,9 @@ async fn a_merge_refused_in_an_outage_tells_the_merging_node_once_github_answers
     assert_eq!(fixture.forge_notices("job-parent").await, 1);
 }
 
+/// A `pr` node whose publication failed twice because GitHub could not be
+/// reached is re-armed by the settlement once GitHub answers, with no agent
+/// action; before its backoff runs out and with no answer since, it waits.
 #[tokio::test(flavor = "current_thread")]
 async fn a_publication_that_could_not_reach_github_retries_by_itself() {
     const CONNECT: &str = "fatal: unable to access 'https://github.com/octo/widget.git/': Failed \
@@ -560,6 +591,9 @@ async fn a_publication_that_could_not_reach_github_retries_by_itself() {
     );
 }
 
+/// With nothing owed to the forge, the settlement sleeps through any amount
+/// of time: no timed pass, no request to GitHub. It asserts no timed pass and
+/// no HTTP request, not a count of database queries.
 #[tokio::test(flavor = "current_thread", start_paused = true)]
 async fn with_nothing_owed_the_settlement_sleeps_through_time() {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -584,6 +618,7 @@ async fn with_nothing_owed_the_settlement_sleeps_through_time() {
     assert_eq!(github.request_count(), 0, "no request to GitHub");
 }
 
+/// A prior settlement pass queued the writer's notice and stopped.
 pub fn queue_writer_moot_notice(orch: &Orchestrator, artifact: &str) {
     cairn_core::messages::delivery::queue_system_direct_once_to_job(
         orch,
@@ -595,12 +630,14 @@ pub fn queue_writer_moot_notice(orch: &Orchestrator, artifact: &str) {
     .unwrap();
 }
 
+/// Claim the fixture's held version without letting the attempt proceed.
 pub async fn claim_held_prose(db: &LocalDb) -> String {
     super::forge_wait::claim(db, "mr-seal")
         .await
         .expect("A claims")
 }
 
+/// Resume the fixture's claim, even if it was reclaimed in the meantime.
 pub async fn resume_prose_claim(
     orch: &Orchestrator,
     db: &LocalDb,

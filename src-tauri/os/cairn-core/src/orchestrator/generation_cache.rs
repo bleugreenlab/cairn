@@ -27,7 +27,7 @@
 //! retrying it is itself the failure: it serves the last published value, owns
 //! its own rebuild cadence, and announces only changed answers.
 
-use cairn_core_base::services::EventEmitter;
+use crate::services::EventEmitter;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -1715,7 +1715,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::services::testing::CapturingEmitter;
+    use crate::services::testing::CapturingEmitter;
     use std::sync::atomic::AtomicUsize;
     use tokio::sync::Barrier;
 

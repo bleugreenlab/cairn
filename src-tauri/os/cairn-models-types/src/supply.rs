@@ -1,3 +1,33 @@
+//! What running on one account costs right now, as the supply ranking reads
+//! it.
+//!
+//! Cost is marginal and present-tense: an allowance that will expire unused
+//! before it resets costs nothing to spend, other subscription headroom costs
+//! a little of next week, and a metered model costs its price. So a candidate
+//! falls in one of four classes, cheapest first:
+//!
+//! 1. **Expiring**: at the account's current burn rate, at least
+//!    [`EXPIRING_THRESHOLD_PERCENT`] of every window that applies will still be
+//!    unused when it resets. Scored by that projected unused share.
+//! 2. **Headroom**: measured windows, but nothing projected to expire. Scored
+//!    by the tightest window's remaining share.
+//! 3. **Headroom unknown**: a subscription account whose every window rolled
+//!    over since it was measured. (An account never measured at all is a
+//!    fresh sign-in on a fresh allowance, so it competes as Headroom at 100%:
+//!    ranking it after every measured account would starve a new login of the
+//!    sessions that would measure it.)
+//! 4. **Metered**: billed per token. Scored by output price, then input price;
+//!    an unpriced model sorts last.
+//!
+//! For one window, with `elapsed = duration - hours_to_reset`:
+//! `burn = used% / elapsed` and
+//! `projected_unused = max(0, remaining% - burn * hours_to_reset)`. It is
+//! undefined when the duration is unknown or nothing has elapsed. An account's
+//! expiring share is the minimum over its windows, defined only when every
+//! window's is; its headroom is the tightest window's remaining share.
+//!
+//! Every number here comes from what the provider reported; none is guessed.
+
 use std::cmp::Ordering;
 
 use serde::{Deserialize, Serialize};
@@ -5,8 +35,11 @@ use serde::{Deserialize, Serialize};
 use crate::catalog::ModelPricing;
 use crate::usage::{BillingUnit, Charge, ProviderUsageWindow};
 
+/// The projected unused share below which an expiring allowance is noise
+/// rather than a reason to prefer an account.
 pub const EXPIRING_THRESHOLD_PERCENT: f64 = 5.0;
 
+/// The cost classes, cheapest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CostClass {
@@ -16,29 +49,30 @@ pub enum CostClass {
     Metered,
 }
 
+/// The window a subscription cost was read from.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowReading {
+    /// The window's short name (`Week`, `5-hour`, a model family).
     pub name: String,
     pub remaining_percent: f64,
     pub hours_to_reset: Option<f64>,
     pub projected_unused_percent: Option<f64>,
 }
 
+/// What one candidate costs right now.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "class")]
 pub enum Cost {
-    Expiring {
-        percent: f64,
-        window: WindowReading,
-    },
-    Headroom {
-        percent: f64,
-        window: WindowReading,
-    },
-    HeadroomUnknown {
-        measured_before: bool,
-    },
+    /// `percent` of the binding window is projected to expire unused.
+    Expiring { percent: f64, window: WindowReading },
+    /// `percent` of the tightest window is left.
+    Headroom { percent: f64, window: WindowReading },
+    /// No live measurement. `measured_before` says whether one existed and
+    /// rolled over (class [`CostClass::HeadroomUnknown`]); an account never
+    /// measured competes in [`CostClass::Headroom`] as if full.
+    HeadroomUnknown { measured_before: bool },
+    /// USD per million tokens, when priced.
     Metered {
         output_per_mtok: Option<f64>,
         input_per_mtok: Option<f64>,
@@ -60,11 +94,10 @@ impl Cost {
         }
     }
 
+    /// The share a Headroom-class cost competes with.
     fn headroom(&self) -> Option<f64> {
         match self {
             Self::Headroom { percent, .. } => Some(*percent),
-            // WHY: a never-measured account is a fresh sign-in, and ranking it below
-            // measured accounts would starve the sessions that measure it.
             Self::HeadroomUnknown {
                 measured_before: false,
             } => Some(100.0),
@@ -72,6 +105,9 @@ impl Cost {
         }
     }
 
+    /// `Less` when `self` is cheaper than `other`: class first, then the
+    /// class's score (more expiring or more headroom is cheaper; a lower price
+    /// is cheaper, and unpriced is dearest).
     pub fn compare(&self, other: &Self) -> Ordering {
         self.class()
             .cmp(&other.class())
@@ -98,6 +134,8 @@ impl Cost {
             })
     }
 
+    /// The cost as one clause of a provenance line, after the account's
+    /// name: `Week 64% left, resets in 14h, ~31% would expire unused`.
     pub fn describe(&self) -> String {
         match self {
             Self::Expiring { percent, window } => format!(
@@ -153,6 +191,8 @@ fn describe_hours(hours: f64) -> String {
     }
 }
 
+/// The share of `window` projected to be unused when it resets, at the burn
+/// rate so far, or `None` when that cannot be told.
 pub fn projected_unused(window: &ProviderUsageWindow, now: i64) -> Option<f64> {
     let duration_h = f64::from(window.window_duration_mins?) / 60.0;
     let hours_to_reset = (window.resets_at? - now) as f64 / 3600.0;
@@ -175,6 +215,10 @@ fn reading(window: &ProviderUsageWindow, now: i64) -> WindowReading {
     }
 }
 
+/// What a subscription account costs for `requested_model` at `now`, from
+/// its usage windows, or `None` when an applicable window is empty (the
+/// account cannot serve). `windows` is `None` for an account never measured.
+/// Blocks and holds are the caller's to apply first.
 pub fn account_cost(
     windows: Option<(&[ProviderUsageWindow], i64)>,
     requested_model: Option<&str>,
@@ -220,6 +264,7 @@ pub fn account_cost(
     })
 }
 
+/// What a metered model costs, from its catalog price.
 pub fn metered_cost(pricing: Option<&ModelPricing>) -> Cost {
     let per_mtok = |charge: Charge| {
         pricing
@@ -272,6 +317,8 @@ mod tests {
 
     #[test]
     fn a_slow_burn_late_in_the_week_is_expiring() {
+        // 36% used over 154h elapsed, 14h to go: ~3.3% more will be used, so
+        // ~60.7% of the week would be unused at reset.
         let cost = cost(&[week(36.0, 14)]).unwrap();
         let Cost::Expiring { percent, .. } = cost else {
             panic!("{cost:?}")
@@ -281,7 +328,7 @@ mod tests {
 
     #[test]
     fn claude_weekly_usage_beats_codex_when_more_allowance_would_expire() {
-        // WHY: matches the `weekly_all` window the Claude OAuth limits parser emits.
+        // Shape emitted by the Claude OAuth limits parser for weekly_all.
         let claude = ProviderUsageWindow {
             id: "weekly_all".into(),
             label: "Current week (all models)".into(),
@@ -302,8 +349,11 @@ mod tests {
 
     #[test]
     fn a_fast_burn_is_headroom_and_the_tightest_window_binds() {
+        // 78% used in 2 days of 7 will run out before reset: nothing expires.
         let fast = cost(&[week(78.0, 120)]).unwrap();
         assert_eq!(fast.class(), CostClass::Headroom);
+        // The minimum across windows binds: a week that would expire is held
+        // back by a five-hour window burning fast.
         let both = cost(&[week(36.0, 14), five_hour(60.0, 2)]).unwrap();
         let Cost::Headroom { percent, window } = both else {
             panic!("{both:?}")
@@ -316,6 +366,7 @@ mod tests {
         let mut unknown = week(10.0, 14);
         unknown.window_duration_mins = None;
         assert_eq!(cost(&[unknown]).unwrap().class(), CostClass::Headroom);
+        // Nothing elapsed yet.
         assert_eq!(
             cost(&[week(0.0, 168)]).unwrap().class(),
             CostClass::Headroom

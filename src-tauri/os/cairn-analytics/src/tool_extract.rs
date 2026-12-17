@@ -1,3 +1,16 @@
+//! Pure event -> tool-invocation extraction and URI-shape classification.
+//!
+//! No DB, no I/O: [`extract_run_invocations`] takes a run's reconstructed events
+//! and returns one [`ToolInvocation`] per tool use, with `is_error` and
+//! `result_ts` linked from the matching `tool_result` event (by tool-use id).
+//! Shared by the backfill and
+//! unit-tested in isolation.
+//!
+//! "Target shape" is the tuple (verb, scheme, kind) parsed from a tool's target:
+//! the coarse verb (read/write/run) from the tool name, the URI scheme
+//! (file/cairn/http/shell), and a resource kind (file extension, cairn resource
+//! kind, host, or shell command).
+
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
@@ -7,7 +20,8 @@ use cairn_db::models::Event;
 
 use crate::tool_failure::ToolFailure;
 
-// WHY: This projection must match stored transcript events during reconstruction.
+/// Analytics-owned wire projection kept structurally identical to the stored
+/// transcript event so extraction preserves the existing deserialization boundary.
 #[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -37,8 +51,10 @@ struct TranscriptEvent {
     raw: Option<Value>,
 }
 
+/// Max stored length of a representative target path.
 const MAX_TARGET_LEN: usize = 300;
 
+/// One extracted tool invocation, ready to upsert into `tool_invocations`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ToolInvocation {
     pub(crate) event_id: String,
@@ -52,6 +68,7 @@ pub struct ToolInvocation {
     pub(crate) target_path: Option<String>,
     pub(crate) is_error: bool,
     pub(crate) result_ts: Option<i64>,
+    /// What the failure said; present exactly when `is_error`.
     pub(crate) failure: Option<ToolFailure>,
 }
 
@@ -66,11 +83,20 @@ impl ToolInvocation {
         self.failure.as_ref().map(|failure| failure.shape.as_str())
     }
 
+    /// Stable upsert key: one row per (event, tool use).
     pub(crate) fn id(&self) -> String {
         format!("{}:{}", self.event_id, self.tool_use_id)
     }
 }
 
+/// Extract every tool invocation from a run's reconstructed events.
+///
+/// Two passes, composed from the per-event primitives so the run-level backfill
+/// and the per-event live maintenance share one extraction/classification path:
+/// first [`tool_result_link`] over every `tool_result` event builds the
+/// tool-use-id -> (result link, result timestamp) map, then
+/// [`extract_event_invocations`] over every assistant event yields the rows
+/// (result fields linked from the map).
 pub(crate) fn extract_run_invocations(events: &[Event]) -> Vec<ToolInvocation> {
     let mut results: HashMap<String, (ToolResultLink, i64)> = HashMap::new();
     for event in events {
@@ -101,6 +127,11 @@ pub(crate) fn extract_run_invocations(events: &[Event]) -> Vec<ToolInvocation> {
     out
 }
 
+/// Extract the tool invocations carried by a SINGLE assistant event's `data`
+/// JSON, with `is_error = false` (the matching `tool_result` arrives as its own
+/// later event). The per-event counterpart of [`extract_run_invocations`]'s
+/// second pass, used by the live insert-time Tier B maintenance so a streamed
+/// assistant event's tool uses are indexed without reconstructing the whole run.
 pub(crate) fn extract_event_invocations(
     event_id: &str,
     run_id: &str,
@@ -136,13 +167,19 @@ pub(crate) fn extract_event_invocations(
     out
 }
 
+/// What a SINGLE `tool_result` event says about the tool use it answers.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ToolResultLink {
     pub(crate) tool_use_id: String,
     pub(crate) is_error: bool,
+    /// Present exactly when `is_error`, read from the result's text (the
+    /// transcript stores a result's text parts already joined).
     pub(crate) failure: Option<ToolFailure>,
 }
 
+/// The [`ToolResultLink`] a SINGLE `tool_result` event carries, or `None` when
+/// its data carries no tool-use id. Used both by the run-level result map and
+/// by the per-event Tier B maintenance (which updates the matching row).
 pub(crate) fn tool_result_link(data: &str) -> Option<ToolResultLink> {
     let parsed = serde_json::from_str::<TranscriptEvent>(data).ok()?;
     let tool_use_id = parsed.tool_use_id?;
@@ -156,6 +193,7 @@ pub(crate) fn tool_result_link(data: &str) -> Option<ToolResultLink> {
     })
 }
 
+/// Strip an MCP prefix (`mcp__cairn__read` -> `read`) and lowercase.
 fn normalize_base(name: &str) -> String {
     name.rsplit("__")
         .next()
@@ -163,6 +201,7 @@ fn normalize_base(name: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// Coarse verb for a normalized base tool name.
 fn verb_for(base: &str) -> &'static str {
     match base {
         "read" | "grep" | "glob" | "webfetch" | "websearch" | "notebookread" => "read",
@@ -172,6 +211,7 @@ fn verb_for(base: &str) -> &'static str {
     }
 }
 
+/// Classify a tool use's target into (scheme, kind, path).
 fn classify(base: &str, input: &Value) -> (String, String, Option<String>) {
     match extract_target(base, input) {
         Some((raw, true)) => classify_shell(&raw),
@@ -180,6 +220,8 @@ fn classify(base: &str, input: &Value) -> (String, String, Option<String>) {
     }
 }
 
+/// Pull a representative target string from a tool input. The bool marks a raw
+/// shell command (no URI) versus a URI/path target.
 fn extract_target(base: &str, input: &Value) -> Option<(String, bool)> {
     if matches!(
         base,
@@ -200,19 +242,24 @@ fn extract_target(base: &str, input: &Value) -> Option<(String, bool)> {
         }
         return None;
     }
+    // write: changes[0].target
     if let Some(arr) = input.get("changes").and_then(Value::as_array) {
         if let Some(target) = arr.first().and_then(|c| str_field(c, "target")) {
             return Some((target, false));
         }
     }
+    // read: paths[0]
     if let Some(arr) = input.get("paths").and_then(Value::as_array) {
         if let Some(first) = arr.first().and_then(Value::as_str) {
             return Some((first.to_string(), false));
         }
     }
+    // native web fetch/search
     if let Some(url) = str_field(input, "url") {
         return Some((url, false));
     }
+    // native file tools carry a bare filesystem path; normalize to a `file:`
+    // URI so it classifies through the same path as cairn read targets.
     for key in ["file_path", "path", "notebook_path"] {
         if let Some(value) = str_field(input, key) {
             let normalized = if value.contains("://")
@@ -226,6 +273,7 @@ fn extract_target(base: &str, input: &Value) -> Option<(String, bool)> {
             return Some((normalized, false));
         }
     }
+    // generic single target field (may already be a file:/cairn: URI)
     if let Some(value) = str_field(input, "target") {
         return Some((value, false));
     }
@@ -240,6 +288,7 @@ fn str_field(value: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// A raw shell command: scheme `shell`, kind = the invoked program basename.
 fn classify_shell(command: &str) -> (String, String, Option<String>) {
     let program = command.split_whitespace().next().unwrap_or("");
     let base = program.rsplit('/').next().unwrap_or(program);
@@ -271,6 +320,7 @@ fn classify_uri(raw: &str) -> (String, String, Option<String>) {
     )
 }
 
+/// File kind = lowercase extension, or `dir` for a directory-looking path.
 fn file_kind(path: &str) -> String {
     if path.is_empty() || path.ends_with('/') {
         return "dir".to_string();
@@ -289,6 +339,8 @@ fn file_kind(path: &str) -> String {
     }
 }
 
+/// Resource kind for a `cairn:` URI: a known segment keyword, else a depth-based
+/// fallback (project / issue / node).
 fn cairn_kind(path: &str) -> String {
     let body = path
         .trim_start_matches("cairn://")
@@ -312,7 +364,8 @@ fn cairn_kind(path: &str) -> String {
         "create-pr",
         "plan",
         "issues",
-        // WHY: Match dev before db so cairn://dev/db is grouped with other dev targets.
+        // `dev` must precede `db` so cairn://dev/db and cairn://dev/pid bucket
+        // as the dev family, not as the host-db `db` kind.
         "dev",
         "db",
         "bug",
@@ -352,6 +405,7 @@ fn truncate(s: &str) -> String {
     if s.len() <= MAX_TARGET_LEN {
         s.to_string()
     } else {
+        // Cut on a char boundary at or below the limit.
         let mut end = MAX_TARGET_LEN;
         while end > 0 && !s.is_char_boundary(end) {
             end -= 1;

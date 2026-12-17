@@ -1,3 +1,5 @@
+//! Moved from cairn-core `orchestrator/inference_run.rs` (`tests`).
+
 use cairn_core::internal::fleet::models;
 use cairn_core::internal::fleet::models::requests::RequestState;
 use cairn_core::internal::fleet::pools::PoolKey;
@@ -8,7 +10,7 @@ use cairn_inference::DeploymentId;
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core_base::storage::migrated_test_db("inference-run-cancel").await,
+        cairn_core::internal::storage::migrated_test_db("inference-run-cancel").await,
     );
     let db = &orch.db.local;
     let request_for = |run: i64, pool: &'static str| async move {
@@ -31,6 +33,7 @@ async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {
             .state
     };
 
+    // Choosing: nothing bound yet.
     let (choosing, _) = claim(db, "org/Model", "box", None, "operator", now_ms(), None)
         .await
         .unwrap();
@@ -43,6 +46,7 @@ async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {
         .unwrap_err()
         .contains("already ended"));
 
+    // Waiting on placement: its request is cancelled with it.
     let (waiting, _) = claim(db, "org/Model", "halo", None, "operator", now_ms(), None)
         .await
         .unwrap();
@@ -55,6 +59,7 @@ async fn cancel_ends_a_choosing_waiting_or_ready_run_cancelled() {
     let ended = get_run(db, waiting.id).await.unwrap().unwrap();
     assert_eq!(view(&orch, ended).await.unwrap().stage, RunStage::Cancelled);
 
+    // Ready: the answered request has nothing left to cancel.
     let (ready, _) = claim(db, "org/Model", "box", None, "operator", now_ms(), None)
         .await
         .unwrap();

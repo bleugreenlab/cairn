@@ -15,7 +15,6 @@ use cairn_platform::stack::off_frame;
 
 mod answer_deadline;
 mod js;
-mod js_ask;
 pub use answer_deadline::{answer_deadline, race_answer, DeadlineAnswer, Raced};
 
 /// The least of a write's report kept beside its reminders: its failure line,
@@ -189,7 +188,9 @@ pub fn observe_callback_arrival(
             let arrived_at = chrono::Utc::now().timestamp();
             let dbs = orch.db.clone();
             cairn_common::task::spawn(async move {
-                if let Ok(db) = cairn_core_base::routing::owning_db_for_run(&dbs, &run_id).await {
+                if let Ok(db) =
+                    cairn_core::internal::execution::routing::owning_db_for_run(&dbs, &run_id).await
+                {
                     if let Err(error) =
                         cairn_core::internal::orchestrator::lifecycle::record_late_callback(
                             &db, &run_id, tool, &id, arrived_at,
@@ -613,8 +614,8 @@ async fn read_job_runs(
     job_id: &str,
     claimed: Option<&str>,
 ) -> Result<Option<JobRuns>, UnreadableRunRecord> {
-    use cairn_core_base::storage::RowExt;
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    use cairn_core::internal::storage::RowExt;
+    let db = cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(UnreadableRunRecord::new)?;
     let job_id = job_id.to_string();
@@ -849,7 +850,7 @@ async fn read_run_ownership(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     run_id: &str,
 ) -> Result<Option<RunOwnership>, UnreadableRunRecord> {
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+    let db = cairn_core::internal::execution::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .map_err(UnreadableRunRecord::new)?;
     load_run_ownership(&db, run_id)
@@ -878,12 +879,13 @@ async fn refuse_superseded_execution(
         .run_id
         .as_deref()
         .filter(|run_id| !run_id.is_empty())?;
-    let fence = match cairn_core_base::routing::routing_db_for_id(&orch.db, run_id).await {
-        Ok(db) => cairn_core::internal::execution::canonical::fence_for_run(&db, run_id)
-            .await
-            .map_err(UnreadableRunRecord::new),
-        Err(error) => Err(UnreadableRunRecord::new(error)),
-    };
+    let fence =
+        match cairn_core::internal::execution::routing::routing_db_for_id(&orch.db, run_id).await {
+            Ok(db) => cairn_core::internal::execution::canonical::fence_for_run(&db, run_id)
+                .await
+                .map_err(UnreadableRunRecord::new),
+            Err(error) => Err(UnreadableRunRecord::new(error)),
+        };
     let fence = match fence {
         Ok(fence) => fence,
         Err(unreadable) => return Some(unreadable.refuse("canonical_fence", request, run_id)),
@@ -1008,10 +1010,10 @@ fn disowned_reason(ownership: &RunOwnership, boot_at: i64) -> Option<Disowned> {
 
 /// Read one run's ownership columns. `Ok(None)` when the row is absent.
 async fn load_run_ownership(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     run_id: &str,
-) -> cairn_core_base::storage::DbResult<Option<RunOwnership>> {
-    use cairn_core_base::storage::RowExt;
+) -> cairn_core::internal::storage::DbResult<Option<RunOwnership>> {
+    use cairn_core::internal::storage::RowExt;
     let run_id = run_id.to_string();
     db.read(|conn| {
         let run_id = run_id.clone();
@@ -1348,13 +1350,13 @@ mod job_process_tests {
     /// between turns: both its runs exited, its head turn on `r-2`. Job `j-old`
     /// (on `e1`) is the superseded execution's builder, its run `r-old`.
     async fn world() -> cairn_core::internal::orchestrator::Orchestrator {
+        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::Orchestrator;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::SearchIndex;
         use std::sync::Arc;
 
-        let db = cairn_core_base::storage::migrated_test_db("dispatch_job_process.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("dispatch_job_process.db").await;
         db.execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES('p','w','P','p','/tmp',1,1);

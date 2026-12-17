@@ -111,7 +111,7 @@ impl LedgerSignals {
     }
 }
 
-fn ledger_signals(db: &cairn_core_base::storage::LocalDb) -> Arc<LedgerSignals> {
+fn ledger_signals(db: &crate::storage::LocalDb) -> Arc<LedgerSignals> {
     LEDGER_SIGNALS
         .get_or_init(Mutex::default)
         .lock()
@@ -122,14 +122,14 @@ fn ledger_signals(db: &cairn_core_base::storage::LocalDb) -> Arc<LedgerSignals> 
 }
 
 /// A committed write to `channel_conversation_binding` on this ledger.
-pub(crate) fn announce_binding_change(db: &cairn_core_base::storage::LocalDb) {
+pub(crate) fn announce_binding_change(db: &crate::storage::LocalDb) {
     let signals = ledger_signals(db);
     signals.binding.fetch_add(1, Ordering::AcqRel);
     signals.wake_all();
 }
 
 /// Committed outbound work `channel`'s sweep owes: a pending message or route.
-pub(crate) fn announce_outbound(db: &cairn_core_base::storage::LocalDb, channel: &str) {
+pub(crate) fn announce_outbound(db: &crate::storage::LocalDb, channel: &str) {
     let signals = ledger_signals(db);
     *signals
         .outbound
@@ -141,7 +141,7 @@ pub(crate) fn announce_outbound(db: &cairn_core_base::storage::LocalDb, channel:
 }
 
 /// Committed outbound work any channel may owe.
-pub fn announce_outbound_all(db: &cairn_core_base::storage::LocalDb) {
+pub fn announce_outbound_all(db: &crate::storage::LocalDb) {
     let signals = ledger_signals(db);
     signals.outbound_all.fetch_add(1, Ordering::AcqRel);
     signals.wake_all();
@@ -149,7 +149,7 @@ pub fn announce_outbound_all(db: &cairn_core_base::storage::LocalDb) {
 
 /// A committed claim on an ask's domain action. `channel_ask_action` is not
 /// channel-scoped, so every router on the ledger may be the one to run it.
-pub(crate) fn announce_ask_action(db: &cairn_core_base::storage::LocalDb) {
+pub(crate) fn announce_ask_action(db: &crate::storage::LocalDb) {
     let signals = ledger_signals(db);
     signals.ask_action.fetch_add(1, Ordering::AcqRel);
     signals.wake_all();
@@ -195,7 +195,7 @@ pub struct RouterWake {
 
 impl RouterWake {
     /// Registers `provider`'s router on `db`, replacing any earlier registration.
-    pub fn register(db: &cairn_core_base::storage::LocalDb, provider: &'static str) -> Self {
+    pub fn register(db: &crate::storage::LocalDb, provider: &'static str) -> Self {
         let signals = ledger_signals(db);
         let notify = Arc::new(tokio::sync::Notify::new());
         signals
@@ -871,7 +871,7 @@ pub use cairn_channels::{
 /// Ensure the provider projection for a new top-level thread when Discord is enabled.
 pub async fn ensure_discord_thread_surface(
     orch: &crate::orchestrator::Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     project_id: &str,
     thread_name: &str,
 ) -> Result<(), String> {
@@ -897,8 +897,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn presence_change_is_retained_until_the_router_waits() {
-        let db =
-            cairn_core_base::storage::migrated_test_db("channel-presence-wake-retained.db").await;
+        let db = crate::storage::migrated_test_db("channel-presence-wake-retained.db").await;
         let wake = RouterWake::register(&db, "imessage");
         set_operator_presence_mode(OperatorPresenceMode::Idle);
         tokio::time::timeout(Duration::from_millis(50), wake.notify().notified())
@@ -915,10 +914,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn a_presence_change_reaches_every_router() {
-        let db =
-            cairn_core_base::storage::migrated_test_db("channel-presence-wake-fanout.db").await;
-        let other =
-            cairn_core_base::storage::migrated_test_db("channel-presence-wake-fanout-2.db").await;
+        let db = crate::storage::migrated_test_db("channel-presence-wake-fanout.db").await;
+        let other = crate::storage::migrated_test_db("channel-presence-wake-fanout-2.db").await;
         let routers = [
             RouterWake::register(&db, "imessage"),
             RouterWake::register(&db, "discord"),
@@ -941,9 +938,8 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn ledger_announcements_wake_only_the_routers_that_read_them() {
-        let db = cairn_core_base::storage::migrated_test_db("channel-ledger-wake-scope.db").await;
-        let other =
-            cairn_core_base::storage::migrated_test_db("channel-ledger-wake-scope-2.db").await;
+        let db = crate::storage::migrated_test_db("channel-ledger-wake-scope.db").await;
+        let other = crate::storage::migrated_test_db("channel-ledger-wake-scope-2.db").await;
         let imessage = RouterWake::register(&db, "imessage");
         let discord = RouterWake::register(&db, "discord");
         let elsewhere = RouterWake::register(&other, "imessage");

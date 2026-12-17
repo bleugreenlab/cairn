@@ -11,7 +11,7 @@ use crate::backends::{
 };
 use crate::models::{Model, Preset, PresetOptionValue};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::NewResponseInvocation;
+use crate::storage::NewResponseInvocation;
 use cairn_models::types::catalog::VerbKind;
 
 #[derive(Debug, Clone)]
@@ -322,30 +322,6 @@ pub struct ResponseOutcome {
     pub output_tokens: Option<u64>,
     pub cached_input_tokens: Option<u64>,
     pub reasoning_tokens: Option<u64>,
-    /// What a first answer the output contract rejected consumed. The token
-    /// counts above are the accepted answer's alone.
-    pub rejected: Option<AttemptTokens>,
-}
-
-/// Tokens one provider request consumed, as far as it reported them.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct AttemptTokens {
-    pub input_tokens: Option<u64>,
-    pub output_tokens: Option<u64>,
-    pub cached_input_tokens: Option<u64>,
-    pub reasoning_tokens: Option<u64>,
-}
-
-impl AttemptTokens {
-    fn of(usage: &cairn_models::types::usage::MeteredUsage) -> Self {
-        use cairn_models::types::usage::{BillingUnit, Charge};
-        Self {
-            input_tokens: usage.prompt_tokens(),
-            output_tokens: usage.quantity(Charge::Output, BillingUnit::Tokens),
-            cached_input_tokens: usage.quantity(Charge::CacheRead, BillingUnit::Tokens),
-            reasoning_tokens: usage.quantity(Charge::Reasoning, BillingUnit::Tokens),
-        }
-    }
 }
 
 /// A caller's bound on a whole model call, and what decided it.
@@ -619,8 +595,6 @@ pub struct ResponseTestOutcome {
     cached_input_tokens: Option<u64>,
     #[serde(skip)]
     reasoning_tokens: Option<u64>,
-    #[serde(skip)]
-    rejected: Option<AttemptTokens>,
     /// The account that served it, for the journal.
     #[serde(skip)]
     account_id: Option<String>,
@@ -878,7 +852,7 @@ async fn record_attempt(
     let now = chrono::Utc::now().timestamp_millis();
     match attempt.result {
         Ok(outcome) => {
-            let record = cairn_core_base::storage::insert_response_invocation(
+            let record = crate::storage::insert_response_invocation(
                 &orch.db.local,
                 NewResponseInvocation {
                     response_id: response_id.to_string(),
@@ -919,11 +893,10 @@ async fn record_attempt(
                 output_tokens: outcome.output_tokens,
                 cached_input_tokens: outcome.cached_input_tokens,
                 reasoning_tokens: outcome.reasoning_tokens,
-                rejected: outcome.rejected,
             })
         }
         Err(AttemptFailure { error, account_id }) => {
-            let journaled = cairn_core_base::storage::insert_response_invocation(
+            let journaled = crate::storage::insert_response_invocation(
                 &orch.db.local,
                 NewResponseInvocation {
                     response_id: response_id.to_string(),
@@ -1178,7 +1151,6 @@ async fn execute_completion(
     let mut terminal_error: Option<AttemptFailure> = None;
     let mut accepted = None;
     let mut detached = None;
-    let mut rejected = None;
     for attempt in 0..=1 {
         if let Some(interruption) = interrupt.as_ref().and_then(InvocationInterrupt::fired) {
             terminal_error = Some(interrupted(interruption).into());
@@ -1260,7 +1232,6 @@ async fn execute_completion(
                             ValidatedOutput::Text(_) => None,
                             ValidatedOutput::Json(value) => Some(value),
                         };
-                        let tokens = AttemptTokens::of(&outcome.usage);
                         accepted = Some(ResponseTestOutcome {
                             text: outcome.text,
                             reasoning: outcome.reasoning,
@@ -1269,17 +1240,24 @@ async fn execute_completion(
                             backend: backend_name.clone(),
                             latency_ms: outcome.latency_ms,
                             cost: outcome.usage.cost_usd,
-                            input_tokens: tokens.input_tokens,
-                            output_tokens: tokens.output_tokens,
-                            cached_input_tokens: tokens.cached_input_tokens,
-                            reasoning_tokens: tokens.reasoning_tokens,
-                            rejected: rejected.take(),
+                            input_tokens: outcome.usage.prompt_tokens(),
+                            output_tokens: outcome.usage.quantity(
+                                cairn_models::types::usage::Charge::Output,
+                                cairn_models::types::usage::BillingUnit::Tokens,
+                            ),
+                            cached_input_tokens: outcome.usage.quantity(
+                                cairn_models::types::usage::Charge::CacheRead,
+                                cairn_models::types::usage::BillingUnit::Tokens,
+                            ),
+                            reasoning_tokens: outcome.usage.quantity(
+                                cairn_models::types::usage::Charge::Reasoning,
+                                cairn_models::types::usage::BillingUnit::Tokens,
+                            ),
                             account_id: outcome.account_id,
                         });
                         break;
                     }
                     Err(error) if attempt == 0 => {
-                        rejected = Some(AttemptTokens::of(&outcome.usage));
                         request.messages.push(CompletionMessage {
                             role: CompletionRole::Assistant,
                             content: outcome.text,
@@ -1629,11 +1607,11 @@ impl ResponseDefinition {
             }
         }
         let mut rendered = String::new();
-        for token in cairn_core_base::text_template::tokens(&self.template) {
+        for token in crate::text_template::tokens(&self.template) {
             match token {
-                cairn_core_base::text_template::Token::Literal(text) => rendered.push_str(text),
-                cairn_core_base::text_template::Token::Placeholder { name, source } => {
-                    if cairn_core_base::text_template::is_response_name(name) {
+                crate::text_template::Token::Literal(text) => rendered.push_str(text),
+                crate::text_template::Token::Placeholder { name, source } => {
+                    if crate::text_template::is_response_name(name) {
                         rendered.push_str(values.get(name).map(String::as_str).unwrap_or_default());
                     } else {
                         rendered.push_str(source);
@@ -1704,11 +1682,11 @@ fn example_output_text(output: &Value, schema: Option<&Value>) -> Result<String,
 }
 
 fn template_variables(template: &str) -> Vec<String> {
-    cairn_core_base::text_template::tokens(template)
+    crate::text_template::tokens(template)
         .into_iter()
         .filter_map(|token| match token {
-            cairn_core_base::text_template::Token::Placeholder { name, .. }
-                if cairn_core_base::text_template::is_response_name(name) =>
+            crate::text_template::Token::Placeholder { name, .. }
+                if crate::text_template::is_response_name(name) =>
             {
                 Some(name.to_owned())
             }
@@ -1753,9 +1731,9 @@ pub mod test_completion {
 mod tests {
     use super::*;
     use crate::backends::CompletionOutcome;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::db::DbState;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use serde_json::json;
     use std::sync::Mutex;
 
@@ -1843,7 +1821,7 @@ mod tests {
         // catalog seeded below (a failed Codex discovery marks the entry
         // errored, hiding its models) and fetch real provider listings.
         let mut store = orch.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir)
+            crate::identity::local::credential_store_from_git_config(&orch.config_dir)
         });
         store.add_account(
             crate::credentials::ApiProvider::OpenAI,
@@ -1909,7 +1887,7 @@ mod tests {
             }
             other => panic!("expected selection's refusal, got {other:?}"),
         }
-        let journal = cairn_core_base::storage::list_response_invocations(
+        let journal = crate::storage::list_response_invocations(
             &orch.db.local,
             "workspace",
             "image-pinned",
@@ -2097,7 +2075,7 @@ mod tests {
             }))
         );
 
-        assert!(cairn_core_base::storage::list_response_invocations(
+        assert!(crate::storage::list_response_invocations(
             &orch.db.local,
             "workspace",
             "draft",
@@ -2106,15 +2084,12 @@ mod tests {
         .await
         .unwrap()
         .is_empty());
-        assert!(cairn_core_base::storage::list_route_firings(
-            &orch.db.local,
-            "workspace",
-            "draft",
-            10,
-        )
-        .await
-        .unwrap()
-        .is_empty());
+        assert!(
+            crate::storage::list_route_firings(&orch.db.local, "workspace", "draft", 10,)
+                .await
+                .unwrap()
+                .is_empty()
+        );
     }
 
     fn pinned(timeout_secs: u64) -> ResponseDefinition {
@@ -2299,7 +2274,7 @@ mod tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         };
         assert_eq!(lines_for("tail-detached").len(), 1, "exactly one line");
-        let journal = cairn_core_base::storage::list_response_invocations(
+        let journal = crate::storage::list_response_invocations(
             &orch.db.local,
             "workspace",
             "tail-detached",
@@ -2437,14 +2412,10 @@ mod tests {
         let journaled = |id: &'static str| {
             let orch = orch.clone();
             async move {
-                let mut rows = cairn_core_base::storage::list_response_invocations(
-                    &orch.db.local,
-                    "workspace",
-                    id,
-                    10,
-                )
-                .await
-                .unwrap();
+                let mut rows =
+                    crate::storage::list_response_invocations(&orch.db.local, "workspace", id, 10)
+                        .await
+                        .unwrap();
                 assert_eq!(rows.len(), 1, "{id}");
                 rows.remove(0)
             }

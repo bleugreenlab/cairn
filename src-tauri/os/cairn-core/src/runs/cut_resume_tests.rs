@@ -12,7 +12,7 @@ use cairn_db::turso::params;
 
 /// A ledger attempt on `turn`, as a pass records it.
 async fn attempt(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job: &str,
     turn: &str,
     n: i64,
@@ -47,7 +47,7 @@ async fn attempt(
 
 /// Job `job` on issue `number`, resting Pending on a crash whose provider
 /// could not be reached (the specimen's ENOTFOUND).
-async fn seed_unreachable_cut(db: &cairn_core_base::storage::LocalDb, job: &str, number: i64) {
+async fn seed_unreachable_cut(db: &crate::storage::LocalDb, job: &str, number: i64) {
     seed_node_job(db, job, number, "active").await;
     let turn = format!("turn-{job}");
     let run = format!("r-{job}");
@@ -76,13 +76,13 @@ async fn seed_unreachable_cut(db: &cairn_core_base::storage::LocalDb, job: &str,
 
 /// Job `j` resting Pending on a cut head: its run crashed, its turns seeded
 /// by the caller.
-async fn rest_pending(db: &cairn_core_base::storage::LocalDb, job: &str) {
+async fn rest_pending(db: &crate::storage::LocalDb, job: &str) {
     rest_on_cut(db, job, "pending").await;
 }
 
 /// Job `j` resting in `status` on a cut head: its run crashed, its turns
 /// seeded by the caller. A delivery builder rests Idle on a cut.
-async fn rest_on_cut(db: &cairn_core_base::storage::LocalDb, job: &str, status: &str) {
+async fn rest_on_cut(db: &crate::storage::LocalDb, job: &str, status: &str) {
     db.execute(
         "UPDATE runs SET status = 'crashed' WHERE job_id = ?1",
         params![job],
@@ -97,7 +97,7 @@ async fn rest_on_cut(db: &cairn_core_base::storage::LocalDb, job: &str, status: 
     .unwrap();
 }
 
-async fn link(db: &cairn_core_base::storage::LocalDb, turn: &str, predecessor: &str) {
+async fn link(db: &crate::storage::LocalDb, turn: &str, predecessor: &str) {
     db.execute(
         "UPDATE turns SET predecessor_id = ?2 WHERE id = ?1",
         params![turn, predecessor],
@@ -106,7 +106,7 @@ async fn link(db: &cairn_core_base::storage::LocalDb, turn: &str, predecessor: &
     .unwrap();
 }
 
-async fn head_cut(db: &cairn_core_base::storage::LocalDb, job: &str) -> bool {
+async fn head_cut(db: &crate::storage::LocalDb, job: &str) -> bool {
     let job = job.to_string();
     db.read(move |conn| {
         let job = job.clone();
@@ -118,7 +118,7 @@ async fn head_cut(db: &cairn_core_base::storage::LocalDb, job: &str) -> bool {
 
 /// The cut turns `job`'s work head rests on, as the cut notices read them.
 async fn cut_turns_at_head(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job: &str,
 ) -> Option<cairn_db::job_head::CutTurns> {
     let job = job.to_string();

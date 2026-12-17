@@ -1,3 +1,8 @@
+//! Condition node evaluation for recipe execution.
+//!
+//! Handles conditional branching logic in recipes by evaluating conditions
+//! against upstream artifact context.
+
 use cairn_common::ids;
 
 use crate::db_records::{DbRecipeEdge, DbRecipeNode};
@@ -7,6 +12,7 @@ use crate::runtime::{DecisionRequest, WorkflowHost};
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_platform::services::emitter::EventEmitter;
 
+/// Load a condition node from an execution snapshot.
 pub async fn load_condition_node(
     db: &LocalDb,
     execution_id: &str,
@@ -23,6 +29,7 @@ pub async fn load_condition_node(
         .ok_or_else(|| format!("Condition node not found in execution snapshot: {node_id}"))
 }
 
+/// Gather context from upstream artifacts for condition evaluation.
 pub async fn gather_condition_context(
     db: &LocalDb,
     execution_id: &str,
@@ -108,13 +115,21 @@ pub async fn gather_condition_context(
     Ok(serde_json::Value::Object(context))
 }
 
+/// What evaluating a condition or decision node decided.
+///
+/// `decision` is the typed answer a decision node routed on (or refused,
+/// abstained, or fell below its threshold with). It is stored on the
+/// evaluation row, which is the decision's audit record.
 #[derive(Debug, Clone, PartialEq)]
 pub enum ConditionVerdict {
+    /// Routed to `port`. `error` is set when a condition's evaluation failed
+    /// and `useDefault` took the configured default port instead.
     Routed {
         port: String,
         error: Option<String>,
         decision: Option<Decision>,
     },
+    /// Routed nowhere; `reason` is shown verbatim wherever the row renders.
     Blocked {
         reason: String,
         decision: Option<Decision>,
@@ -137,6 +152,10 @@ fn blocked(reason: impl Into<String>) -> ConditionVerdict {
     }
 }
 
+/// Evaluate a condition or decision node to a verdict.
+///
+/// Every failure that does not end on a port is a `Blocked` verdict, so the
+/// caller always has something to record.
 pub async fn evaluate_condition_node(
     host: &dyn WorkflowHost,
     execution_id: &str,
@@ -189,6 +208,13 @@ pub async fn evaluate_condition_node(
     }
 }
 
+/// Evaluate a decision node: ask its one routing question through the host,
+/// and route on the pick.
+///
+/// The recipe failure contract: a refusal, a pick below the node's threshold
+/// for its measuring method, or a failed call routes nowhere and blocks. A
+/// decision node has no default port, because an abstention routed to one
+/// would be a guess presented as an answer.
 async fn evaluate_decision_node(
     host: &dyn WorkflowHost,
     execution_id: &str,
@@ -238,8 +264,13 @@ async fn evaluate_decision_node(
     }
 }
 
+/// Bounds each gathered string sent to a decision model's input. This is an
+/// input bound, unrelated to an agent client's tool-result delivery limit.
+/// The expression's context and the stored source records remain whole.
 const DECISION_INPUT_BYTE_LIMIT: usize = 45_000;
 
+/// Bound strings before serialization so cuts fall on the original text's
+/// lines rather than inside the JSON line that quotes it.
 fn decision_input(context: &serde_json::Value) -> String {
     let mut bounded = context.clone();
     bound_strings(&mut bounded, DECISION_INPUT_BYTE_LIMIT);
@@ -265,6 +296,20 @@ fn bound_strings(value: &mut serde_json::Value, budget: usize) {
     }
 }
 
+/// Store a condition evaluation row, re-project the owning issue's status, and
+/// emit db-change events.
+///
+/// A blocked verdict stores `result_port = ''` because the column is NOT NULL;
+/// readers map that to no port (see the `condition_evaluation_outcome`
+/// migration). The issue recompute runs in
+/// the same write because a blocked condition puts the issue in `waiting` and a
+/// routed re-evaluation takes it back out, and no job transition will.
+///
+/// The insert is guarded, and the guard is what makes a decision final: it is
+/// refused when the node already has a routed row, or when the execution is no
+/// longer live (superseded, or its issue resolved). So at most one routed row
+/// exists per node however evaluations interleave, an evaluation that finishes
+/// after its execution was fenced records nothing, and nothing advances on it.
 pub async fn store_condition_evaluation(
     db: &LocalDb,
     execution_id: &str,
@@ -287,6 +332,7 @@ pub async fn store_condition_evaluation(
             (String::new(), Some(reason.clone()), decision)
         }
     };
+    // A decision node's typed answer is the row's raw result.
     let raw_result = decision
         .as_ref()
         .map(serde_json::to_string)
@@ -344,8 +390,9 @@ pub async fn store_condition_evaluation(
                         issue_id,
                     });
                 }
-                // WHY: no job transition re-projects when a condition blocks or routes, so the
-                // execution and its issue are recomputed in this write.
+                // A still-blocked condition keeps a live execution running, and
+                // the execution may already have been marked complete before the
+                // condition was evaluated.
                 crate::transitions::outcome::recompute_execution_status_conn(conn, &execution_id)
                     .await?;
                 if let Some(issue_id) = issue_id.as_deref() {
@@ -379,8 +426,11 @@ pub async fn store_condition_evaluation(
     Ok(stored)
 }
 
+/// What [`store_condition_evaluation`] did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredEvaluation {
+    /// False when the guard refused the row: the node had already routed, or the
+    /// execution was no longer live. Nothing was written and nothing may advance.
     pub accepted: bool,
     pub issue_id: Option<String>,
 }
@@ -529,6 +579,9 @@ fn condition_db_error(error: DbError) -> String {
     error.to_string()
 }
 
+/// Outcome of running a programmatic checkpoint command. Carries the captured
+/// output so a failing checkpoint can record its run history and wake the
+/// upstream agent with the actual failure (not just a pass/fail bit).
 #[derive(Debug, Clone)]
 pub struct CheckpointRunOutput {
     pub passed: bool,

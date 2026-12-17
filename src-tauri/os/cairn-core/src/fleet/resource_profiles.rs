@@ -2,6 +2,7 @@ use super::placement_facts::MemoryFit;
 use super::profile_reads::{Lookup, Writing};
 use super::{ResourceReservation, ResourceReservationSource};
 use crate::execution::selection::MemoryClass;
+use crate::storage::LocalDb;
 #[cfg(test)]
 use cairn_common::executor_protocol::BuildJobProcesses;
 use cairn_common::executor_protocol::{
@@ -14,7 +15,6 @@ use cairn_common::executor_protocol::{
     DURATION_SAMPLE_WINDOW, MEASURED_RESERVATION_HEADROOM_PERCENT, MIN_CONFIDENT_DURATION_SAMPLES,
     MIN_CONFIDENT_RESERVATION_SAMPLES,
 };
-use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use std::sync::Arc;
 
@@ -2571,11 +2571,11 @@ impl PeakRows<'_> {
 /// lowered to it, an identity's recorded victims are retired, and every row's
 /// streak and age start over.
 async fn fold_process_peak(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     rows: PeakRows<'_>,
     context: &ProfileContext,
     reading: &PeakReading,
-) -> cairn_core_base::storage::DbResult<PeakStep> {
+) -> crate::storage::DbResult<PeakStep> {
     use cairn_db::turso::Value;
     let table = rows.table();
     let standing = rows.standing();
@@ -4241,9 +4241,7 @@ mod process_peak_tests {
 
     #[tokio::test]
     async fn unreadable_memory_queries_preserve_independent_evidence() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("unreadable-memory-queries.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("unreadable-memory-queries.db").await);
         let here = context("device:executor");
         let id = identity("unreadable");
         let prior = ResourceReservation {
@@ -4437,7 +4435,7 @@ mod process_peak_tests {
     #[tokio::test]
     async fn a_suites_tree_is_learned_at_its_slot_width() {
         use cairn_common::executor_protocol::{BuildJobs, ExecutionAllocation, NoCapReason};
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("slot-evidence.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("slot-evidence.db").await);
         let suite = suite_key(
             "cairn",
             Some(&identity("rust-tests-w")),
@@ -4555,7 +4553,7 @@ mod process_peak_tests {
         use cairn_common::executor_protocol::{
             BuildJobs, ExecutionAllocation, JobsSetBy, NoCapReason,
         };
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("pinned-jobs.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("pinned-jobs.db").await);
         let suite = suite_key(
             "cairn",
             Some(&identity("rust-tests-p")),
@@ -4835,8 +4833,7 @@ mod process_peak_tests {
     /// lower it.
     #[tokio::test]
     async fn the_largest_process_is_learned_and_only_rises() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-rises.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-rises.db").await);
         let fedora = context("fedora:fedora");
         let id = identity("rust-tests-a");
         let suite = suite_key("cairn", Some(&id), CellCommandClass::CargoTest);
@@ -4925,8 +4922,7 @@ mod process_peak_tests {
     /// identity used to get on each small machine.
     #[tokio::test]
     async fn a_never_seen_identity_inherits_its_suites_process() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-suite.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-suite.db").await);
         let fedora = context("fedora:fedora");
         let seen = identity("rust-tests-a");
         let suite = suite_key("cairn", Some(&seen), CellCommandClass::CargoTest);
@@ -4988,8 +4984,7 @@ mod process_peak_tests {
     /// nothing, said as such, and only for a Rust compile.
     #[tokio::test]
     async fn an_unmeasured_platform_borrows_then_falls_to_the_class_prior() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-borrow.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-borrow.db").await);
         let ub = context("bgsrv-ub-device:bgsrv-ub");
         let spark = ProfileContext {
             arch: "aarch64".into(),
@@ -5122,8 +5117,7 @@ mod process_peak_tests {
     /// in for an identity that has measured nothing.
     #[tokio::test]
     async fn a_class_suite_stands_in_only_for_an_unmeasured_identity() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-class.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-class.db").await);
         let fedora = context("fedora:fedora");
         let class = suite_key("cairn", None, CellCommandClass::CargoTest);
         assert_eq!(suite_key("cairn", None, CellCommandClass::Other), None);
@@ -5216,8 +5210,7 @@ mod process_peak_tests {
     /// measured itself ignores both.
     #[tokio::test]
     async fn an_unmeasured_narrow_compile_stands_on_narrow_compiles() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-narrow.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-narrow.db").await);
         let fedora = context("fedora:fedora");
         let class = CellCommandClass::CargoTest;
         let heavy_suite = suite_key("cairn", None, class).unwrap();
@@ -5365,8 +5358,7 @@ mod process_peak_tests {
     /// raises the small one.
     #[tokio::test]
     async fn a_compound_shell_line_is_not_the_cargo_command_it_starts_with() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-compound.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-compound.db").await);
         let fedora = context("fedora:fedora");
         let class = suite_key("cairn", None, CellCommandClass::CargoTest);
         observe_suite(
@@ -5449,8 +5441,7 @@ mod process_peak_tests {
     /// command measured nowhere.
     #[tokio::test]
     async fn a_command_measured_on_linux_speaks_for_itself_on_windows() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-ad-hoc.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-ad-hoc.db").await);
         let fedora = context("fedora:fedora");
         let windows = ProfileContext {
             os: "windows".into(),
@@ -5511,8 +5502,7 @@ mod process_peak_tests {
     /// starts the count again.
     #[tokio::test]
     async fn kills_are_counted_per_machine_total() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-kills.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-kills.db").await);
         let ub = context("bgsrv-ub-device:bgsrv-ub");
         let id = identity("rust-tests-a");
         let suite = suite_key("cairn", Some(&id), CellCommandClass::CargoTest);
@@ -5616,8 +5606,7 @@ mod process_peak_tests {
     /// that ends fit. A later successful run of the suite here clears both.
     #[tokio::test]
     async fn crowded_kills_are_kept_apart_and_a_clean_run_clears_every_kill() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("suite-kills-crowded.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("suite-kills-crowded.db").await);
         let sp1 = context("bginf-sp1-device:bginf-sp1");
         let suite = "cairn/rust-tests";
         let total = 130_663_231_488;
@@ -5739,8 +5728,7 @@ mod process_peak_tests {
 
     #[tokio::test]
     async fn clean_release_requires_a_census_only_for_compile_classes() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("suite-clean-classes.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("suite-clean-classes.db").await);
         let host = context("device:executor");
         for class in [CellCommandClass::CargoCheck, CellCommandClass::Vitest] {
             let suite = format!("cairn/{}", class.as_str());
@@ -5796,8 +5784,7 @@ mod process_peak_tests {
     /// not show them, so a kill beside them is crowded.
     #[tokio::test]
     async fn a_kill_beside_batch_siblings_is_crowded() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("suite-kills-siblings.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("suite-kills-siblings.db").await);
         let ub = context("bgsrv-ub-device:bgsrv-ub");
         observe_suite(
             db.clone(),
@@ -5823,7 +5810,7 @@ mod process_peak_tests {
     /// reads with none.
     #[tokio::test]
     async fn alone_kills_count_only_under_the_brake_state_they_happened_in() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("suite-kills-brake.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("suite-kills-brake.db").await);
         let ub = context("bgsrv-ub-device:bgsrv-ub");
         let total = 13_000_000_000;
         for (memory_brake, at) in [(false, 1), (false, 2), (true, 3)] {
@@ -5867,8 +5854,7 @@ mod process_peak_tests {
     /// any device context, and no other machine's.
     #[tokio::test]
     async fn repaired_forgets_the_machines_kills_and_only_its() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("suite-kills-repaired.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("suite-kills-repaired.db").await);
         let sp1 = context("bginf-sp1-device:bginf-sp1");
         let sp2 = context("bginf-sp2-device:bginf-sp2");
         for machine in [&sp1, &sp2] {
@@ -5904,8 +5890,7 @@ mod process_peak_tests {
     #[tokio::test]
     #[allow(clippy::single_element_loop)]
     async fn an_unnamed_peak_is_unattributed_never_a_single_process() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-unnamed.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-unnamed.db").await);
         let peak = 16_751_935_488;
         let unnamed = CellExecutionMeta {
             peak_process: Some(PeakProcess {
@@ -6393,9 +6378,7 @@ mod process_peak_tests {
     /// fragment of its job processes still cannot.
     #[tokio::test]
     async fn only_a_rust_compile_is_held_to_the_job_floor_to_lower_a_peak() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("process-peak-class-floor.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-class-floor.db").await);
         let fedora = context("fedora:fedora");
         let fixed = 105 << 20;
         let cold = |peak, census, at| CellExecutionMeta {
@@ -6465,9 +6448,7 @@ mod process_peak_tests {
     /// keeps the old figure until then, and is lowered with the rest.
     #[tokio::test]
     async fn a_suite_whose_largest_process_fell_is_judged_on_the_new_figure() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("process-peak-superseded.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-superseded.db").await);
         let (fedora, bbs, ub) = (
             context("fedora:fedora"),
             context("bbs:bbs"),
@@ -6553,9 +6534,7 @@ mod process_peak_tests {
     /// next one must come from source newer than the reading that raised it.
     #[tokio::test]
     async fn a_raise_starts_the_streak_over_from_its_source() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("process-peak-raise-restarts.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-raise-restarts.db").await);
         let fedora = context("fedora:fedora");
         let id = identity("rust-tests-raise");
         learn(&db, &fedora, &id, &from_nothing(10 * GIB, 1), dated(DAY_MS)).await;
@@ -6672,7 +6651,7 @@ mod process_peak_tests {
     /// at once.
     #[tokio::test]
     async fn a_kill_is_retired_by_clean_runs_built_from_nothing_on_other_machines() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("kill-retired.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("kill-retired.db").await);
         let (ub3, ub2, fedora, bbs) = (
             context("bgsrv-ub3-device:bgsrv-ub3"),
             context("bgsrv-ub2-device:bgsrv-ub2"),
@@ -6727,8 +6706,7 @@ mod process_peak_tests {
     /// however many there are once the runs after it are added.
     #[tokio::test]
     async fn clean_runs_before_a_kill_never_retire_it() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("kill-restarts-streak.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("kill-restarts-streak.db").await);
         let (ub3, fedora) = (
             context("bgsrv-ub3-device:bgsrv-ub3"),
             context("fedora-device:fedora"),
@@ -6773,9 +6751,7 @@ mod process_peak_tests {
     /// does, and the heavy prior follows it down.
     #[tokio::test]
     async fn a_class_suites_largest_process_falls_only_by_age() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("process-peak-class-suite.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-class-suite.db").await);
         let fedora = context("fedora:fedora");
         let class = suite_key("cairn", None, CellCommandClass::CargoTest);
         let observe = |meta: CellExecutionMeta, source| {
@@ -6851,9 +6827,7 @@ mod process_peak_tests {
     /// after it cannot complete a week begun before it.
     #[tokio::test]
     async fn a_kill_without_a_size_starts_a_class_suites_age_over() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("process-peak-unsized-kill.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-unsized-kill.db").await);
         let fedora = context("fedora:fedora");
         let class = suite_key("cairn", None, CellCommandClass::CargoClippy);
         let observe = |meta: CellExecutionMeta, kind, source| {
@@ -6937,7 +6911,7 @@ mod process_peak_tests {
     /// compile, however many of them run.
     #[tokio::test]
     async fn a_sustained_reduction_lowers_a_figure_by_age_and_a_warm_no_op_never_does() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-aged.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-aged.db").await);
         let fedora = context("fedora:fedora");
         let base = 10 * DAY_MS;
         let n = u64::from(PEAK_AGED_AFTER_COMPILES);
@@ -6981,8 +6955,7 @@ mod process_peak_tests {
     /// figure; a week after it can, and retires the victim with the figure.
     #[tokio::test]
     async fn a_kill_inside_the_week_starts_the_age_over() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("process-peak-aged-kill.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("process-peak-aged-kill.db").await);
         let (fedora, ub3) = (
             context("fedora-device:fedora"),
             context("bgsrv-ub3-device:bgsrv-ub3"),
@@ -7037,7 +7010,7 @@ mod process_peak_tests {
     /// never at its freshest.
     #[tokio::test]
     async fn a_retired_suite_yields_the_class_prior_to_fresh_suites() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("class-prior-fresh.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("class-prior-fresh.db").await);
         let fedora = context("fedora:fedora");
         let observe = |suite: &'static str, peak: u64, at: u64| {
             let (db, fedora) = (db.clone(), fedora.clone());
@@ -7283,9 +7256,7 @@ mod tests {
     /// apart on the decision record.
     #[tokio::test]
     async fn a_cold_start_names_which_kind_of_nothing_it_found() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-rationale.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("resource-profile-rationale.db").await);
         let context = ProfileContext {
             executor_class: "device:executor".into(),
             os: "linux".into(),
@@ -7370,9 +7341,7 @@ mod tests {
     /// below stays exact, and the borrowing goes through its own path.
     #[tokio::test]
     async fn a_profile_learned_on_one_platform_does_not_answer_for_another() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-context.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("resource-profile-context.db").await);
         let identity = CommandResourceIdentity {
             version: 1,
             key: "check:rust".into(),
@@ -7586,9 +7555,8 @@ mod tests {
     /// without ever claiming to be the first (CAIRN-4365).
     #[tokio::test]
     async fn a_cold_machine_borrows_the_fleets_evidence_without_calling_it_measured() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-fleet-prior.db").await,
-        );
+        let db =
+            Arc::new(crate::storage::migrated_test_db("resource-profile-fleet-prior.db").await);
         let identity = CommandResourceIdentity {
             version: 1,
             key: "test:rust".into(),
@@ -7718,8 +7686,8 @@ mod tests {
     /// threads.
     #[test]
     fn concurrent_observations_increment_without_lost_updates() {
-        let runtime = cairn_core_base::storage::race_runtime();
-        let db = Arc::new(runtime.block_on(cairn_core_base::storage::migrated_test_db(
+        let runtime = crate::storage::race_runtime();
+        let db = Arc::new(runtime.block_on(crate::storage::migrated_test_db(
             "resource-profile-concurrency.db",
         )));
         let context = ProfileContext {
@@ -7768,7 +7736,7 @@ mod tests {
             };
             let (rt, db, identity, context, metadata) =
                 (&runtime, &db, &identity, &context, &metadata);
-            for observed in cairn_core_base::storage::race_on_threads((0..2).map(|_| {
+            for observed in crate::storage::race_on_threads((0..2).map(|_| {
                 move || {
                     rt.block_on(update_profile(
                         db.clone(),
@@ -7795,8 +7763,7 @@ mod tests {
     #[tokio::test]
     async fn unavailable_disk_still_learns_duration_and_memory() {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-unavailable-disk.db")
-                .await,
+            crate::storage::migrated_test_db("resource-profile-unavailable-disk.db").await,
         );
         let identity = CommandResourceIdentity {
             version: 1,
@@ -7908,8 +7875,7 @@ mod tests {
     async fn a_near_machine_total_memory_peak_is_quarantined_with_a_labeled_prior() {
         const GIB: u64 = 1024 * 1024 * 1024;
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-memory-quarantine.db")
-                .await,
+            crate::storage::migrated_test_db("resource-profile-memory-quarantine.db").await,
         );
         let identity = CommandResourceIdentity {
             version: 1,
@@ -7974,7 +7940,7 @@ mod tests {
         samples: u64,
         peak: u64,
     ) -> ResolvedResourceProfile {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
         let identity = CommandResourceIdentity {
             version: 1,
             key: "test:rust".into(),
@@ -8078,8 +8044,7 @@ mod tests {
     #[tokio::test]
     async fn a_borrowed_tree_peak_prices_the_work_and_never_decides_its_fit() {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-ceiling-borrowed.db")
-                .await,
+            crate::storage::migrated_test_db("resource-profile-ceiling-borrowed.db").await,
         );
         let identity = CommandResourceIdentity {
             version: 1,
@@ -8252,8 +8217,7 @@ mod tests {
     #[tokio::test]
     async fn a_quarantined_machine_is_not_judged_by_the_fleets_tree_total() {
         let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-quarantined-borrows.db")
-                .await,
+            crate::storage::migrated_test_db("resource-profile-quarantined-borrows.db").await,
         );
         let identity = CommandResourceIdentity {
             version: 1,
@@ -8346,9 +8310,8 @@ mod tests {
     /// is charged.
     #[tokio::test]
     async fn a_kill_beside_other_work_floors_the_demand_the_quarantine_discarded() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-oom-crowded.db").await,
-        );
+        let db =
+            Arc::new(crate::storage::migrated_test_db("resource-profile-oom-crowded.db").await);
         let (identity, context) = killed_here();
         let mut killed = oom_killed_for_test(CROWDED_VICTIM, Some(SPECIMEN_TOTAL), 1, 10);
         killed.peak_rss_bytes = Some(SPECIMEN_BUDGET);
@@ -8440,9 +8403,7 @@ mod tests {
     /// events remain separate when a later kill has a smaller victim.
     #[tokio::test]
     async fn start_alone_unit_kill_retains_victim_and_exact_events_not_host_floor() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-oom-alone.db").await,
-        );
+        let db = Arc::new(crate::storage::migrated_test_db("resource-profile-oom-alone.db").await);
         let (identity, context) = killed_here();
         let victim = 6_871_947_673;
         for (at, rss, bound) in [
@@ -8485,9 +8446,8 @@ mod tests {
     /// kill records nothing.
     #[tokio::test]
     async fn only_an_out_of_memory_kill_with_nothing_beside_it_is_alone() {
-        let db = Arc::new(
-            cairn_core_base::storage::migrated_test_db("resource-profile-oom-siblings.db").await,
-        );
+        let db =
+            Arc::new(crate::storage::migrated_test_db("resource-profile-oom-siblings.db").await);
         let (identity, context) = killed_here();
         let mut not_killed = oom_killed_for_test(CROWDED_VICTIM, Some(SPECIMEN_TOTAL), 0, 5);
         not_killed.stop = None;
@@ -8584,7 +8544,7 @@ mod tests {
     /// its cold-start speed, nor an empty one at its warm speed.
     #[tokio::test]
     async fn warm_and_cold_observations_of_one_command_never_mix() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-warmth.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-warmth.db").await);
         let identity = duration_identity();
         let context = duration_context();
 
@@ -8654,7 +8614,7 @@ mod tests {
         use cairn_common::executor_protocol::{
             BuildJobs, ExecutionAllocation, JobsSetBy, NoCapReason,
         };
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-own-jobs.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-own-jobs.db").await);
         let identity = duration_identity();
         let context = duration_context();
         for (finished, set_by) in [
@@ -8746,7 +8706,7 @@ mod tests {
     /// speeds nobody ever measured.
     #[tokio::test]
     async fn a_duration_learned_in_one_context_does_not_answer_for_another() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-context.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-context.db").await);
         let identity = duration_identity();
         let here = duration_context();
         for finished in 1..=3 {
@@ -8803,7 +8763,7 @@ mod tests {
     /// bounded window rejects it, and later observations push it out entirely.
     #[tokio::test]
     async fn one_extreme_observation_never_becomes_the_prediction() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-outlier.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-outlier.db").await);
         let identity = duration_identity();
         let context = duration_context();
         let predict = |db: Arc<LocalDb>,
@@ -8885,7 +8845,7 @@ mod tests {
     /// is a number presented as a measurement.
     #[tokio::test]
     async fn every_absent_duration_is_a_named_prior() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-absences.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-absences.db").await);
         let identity = duration_identity();
         let context = duration_context();
 
@@ -9000,8 +8960,7 @@ mod tests {
     /// exactly how warm and cold profiles contaminate each other.
     #[tokio::test]
     async fn an_execution_without_a_warmth_claim_teaches_the_predictor_nothing() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("duration-unclaimed.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-unclaimed.db").await);
         let identity = duration_identity();
         let context = duration_context();
         for finished in 1..=5 {
@@ -9051,8 +9010,7 @@ mod tests {
 
     #[tokio::test]
     async fn contention_curve_falls_back_from_machine_to_global_to_labeled_prior() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("contention-fallback.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("contention-fallback.db").await);
         let load = ExecutionLoadContext {
             co_resident_compile_jobs: 2,
             co_resident_light_jobs: 0,
@@ -9164,7 +9122,7 @@ mod tests {
     /// and the reservation keeps it.
     #[tokio::test]
     async fn a_failed_completion_never_teaches_the_predictor() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-failed.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-failed.db").await);
         let identity = duration_identity();
         let context = duration_context();
         let warmth = ExecutionWarmth::PreparedWarmSlot;
@@ -9236,7 +9194,7 @@ mod tests {
     /// mark toward the footprint of a script deciding to do nothing.
     #[tokio::test]
     async fn a_lane_that_selected_nothing_teaches_nothing() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("duration-no-op.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-no-op.db").await);
         let identity = duration_identity();
         let context = duration_context();
         let warmth = ExecutionWarmth::PreparedWarmSlot;
@@ -9296,7 +9254,7 @@ mod tests {
     /// succeeding. It records nothing; a success under the same load does.
     #[tokio::test]
     async fn a_failed_run_under_load_records_no_contention_sample() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("contention-failed.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("contention-failed.db").await);
         let identity = duration_identity();
         let context = duration_context();
         let warmth = ExecutionWarmth::PreparedWarmSlot;
@@ -9373,8 +9331,7 @@ mod tests {
     /// count-only model, unchanged, and unmeasured never read as unstalled.
     #[tokio::test]
     async fn a_stalled_run_teaches_the_speed_the_machine_has_unstalled() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("duration-destalled.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-destalled.db").await);
         let identity = duration_identity();
         let warmth = ExecutionWarmth::PreparedWarmSlot;
         let measuring = duration_context();
@@ -9461,8 +9418,7 @@ mod tests {
     /// memory was real demand, and the reservation keeps it.
     #[tokio::test]
     async fn a_run_begun_on_a_stale_stall_reading_teaches_no_speed() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("duration-stale-stall.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-stale-stall.db").await);
         let identity = duration_identity();
         let context = duration_context();
         let warmth = ExecutionWarmth::PreparedWarmSlot;
@@ -9512,8 +9468,7 @@ mod tests {
     /// the run made no warmth claim.
     #[tokio::test]
     async fn a_runs_expectation_is_its_learned_speed_priced_for_its_start() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("duration-expectation.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("duration-expectation.db").await);
         let identity = duration_identity();
         let context = duration_context();
         let warmth = ExecutionWarmth::PreparedWarmSlot;

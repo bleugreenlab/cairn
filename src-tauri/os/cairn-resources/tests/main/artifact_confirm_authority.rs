@@ -1,3 +1,14 @@
+//! Who may confirm a gated artifact, through the real `write` dispatcher.
+//!
+//! Issue `cfa/1` runs the bundled build recipe: its planner holds an
+//! unconfirmed `plan`, the planner has a delegated task, and the builder is a
+//! sibling node on the same issue. Around it sit thread `design` (the child's
+//! filing parent in most cases), an unrelated thread `other`, and, for the
+//! coordinator case, issue `cfa/2` whose coordinator node filed `cfa/1`.
+//! Only the gate owner, through the parent edges as they stand however they
+//! were made, or the operator may confirm, and never the chain that produced
+//! the artifact; every refusal is journaled and leaves the gate pending.
+
 use crate::common;
 
 use std::collections::HashMap;
@@ -5,14 +16,16 @@ use std::sync::Arc;
 
 use cairn_core::internal::execution::checkpoints::{confirm_gated_artifact, Confirmed, Confirmer};
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_core::models::{
     ExecutionSnapshot, RecipeFile, RecipeNodeType, RecipeSnapshot, TriggerContext, TriggerType,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
 use serde_json::json;
 
 const PLAN_URI: &str = "cairn://p/cfa/1/1/planner/plan";
 
+/// The bundled build recipe as `exec-1`'s snapshot, plus the imported
+/// node id of each agent keyed by agent config.
 fn build_snapshot() -> (String, HashMap<String, String>) {
     let file = RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
         .expect("build parses");
@@ -48,6 +61,8 @@ fn build_snapshot() -> (String, HashMap<String, String>) {
     (snapshot.to_json().unwrap(), agents)
 }
 
+/// How `cfa/1` was filed: its parent edge and creating job, written in the
+/// issue's own INSERT as a real filing writes them.
 #[derive(Clone, Copy)]
 struct Filing {
     parent_issue: Option<&'static str>,
@@ -55,18 +70,22 @@ struct Filing {
     creator_job: Option<&'static str>,
 }
 
+/// Filed by thread `design`, its session job recorded as the filer.
 const THREAD_FILED: Filing = Filing {
     parent_issue: None,
     parent_thread: Some("thread-design"),
     creator_job: Some("job-design"),
 };
 
+/// Filed by `cfa/2`'s coordinator node.
 const COORDINATOR_FILED: Filing = Filing {
     parent_issue: Some("i-2"),
     parent_thread: None,
     creator_job: Some("job-coord"),
 };
 
+/// Under thread `design` with no recorded filer: a legacy child, or one adopted
+/// rather than filed.
 const THREAD_ADOPTED: Filing = Filing {
     parent_issue: None,
     parent_thread: Some("thread-design"),
@@ -77,6 +96,7 @@ fn sql_text(value: Option<&str>) -> String {
     value.map_or_else(|| "NULL".to_string(), |value| format!("'{value}'"))
 }
 
+/// A thread with a live session job and run.
 fn thread_sql(name: &str) -> String {
     format!(
         "INSERT INTO threads(id, project_id, name, status, attention, created_at, updated_at)
@@ -92,6 +112,7 @@ fn thread_sql(name: &str) -> String {
     )
 }
 
+/// An issue-hosted job with a live session and run on `issue`/`exec`.
 fn node_sql(
     job: &str,
     exec: &str,
@@ -119,6 +140,8 @@ async fn seed(db: &LocalDb, filing: Filing) {
     );
     sql.push_str(&thread_sql("design"));
     sql.push_str(&thread_sql("other"));
+    // `cfa/2`, driven by its coordinator node, exists before `cfa/1` so it can
+    // be named as `cfa/1`'s filing parent.
     sql.push_str(
         "INSERT INTO issues(id, project_id, number, title, status, attention, created_at, updated_at)
            VALUES ('i-2', 'p-cfa', 2, 'Mission', 'active', 'none', 1, 1);
@@ -217,6 +240,8 @@ async fn refusals(db: &LocalDb) -> i64 {
     .unwrap()
 }
 
+/// `run_id`'s confirmation is refused naming `may_confirm`, journaled, and
+/// leaves the plan unconfirmed.
 async fn assert_refused(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -239,6 +264,7 @@ async fn assert_refused(
     );
 }
 
+/// `run_id` reads the plan and then confirms it.
 async fn assert_confirms(orch: &Orchestrator, db: &LocalDb, run_id: &str) {
     read_plan_as(orch, run_id).await;
     let result = confirm_as(orch, Some(run_id)).await;
@@ -251,6 +277,7 @@ async fn read_plan_as(orch: &Orchestrator, run_id: &str) {
     assert!(read.contains("# Plan"), "{run_id}: {read}");
 }
 
+/// The planner writes plan version `version` with `content`.
 async fn write_plan_version(db: &LocalDb, version: i64, content: &str) {
     db.execute(
         format!(
@@ -264,6 +291,7 @@ async fn write_plan_version(db: &LocalDb, version: i64, content: &str) {
     .unwrap();
 }
 
+/// The plan version that is confirmed, if any.
 async fn confirmed_version(db: &LocalDb) -> Option<i64> {
     db.query_one(
         "SELECT MAX(version) FROM artifacts WHERE job_id = 'job-planner' AND confirmed = 1",
@@ -283,6 +311,9 @@ async fn confirm_version_as(orch: &Orchestrator, run_id: &str, version: i64) -> 
     .await
 }
 
+/// `result` refused the confirmation, showing the diff from `from` to `to`
+/// (`removed` and `added` being the content lines that differ) and saying how
+/// to confirm `to`.
 fn assert_shows_diff(result: &str, from: i64, to: i64, removed: &str, added: &str) {
     for needle in [
         format!("Here is what changed from v{from} to v{to}"),
@@ -299,6 +330,9 @@ fn assert_shows_diff(result: &str, from: i64, to: i64, removed: &str, added: &st
     assert!(!result.contains("gate resolved"), "{result}");
 }
 
+/// A node reads v1, the producer writes v2, and the node's confirmation is
+/// refused with the v1 to v2 diff. That reply counts as reading v2, so the
+/// next confirmation applies and names v2.
 #[tokio::test]
 async fn a_confirmation_of_a_version_newer_than_the_one_read_shows_what_changed() {
     let (_temp, db, orch) = fixture(THREAD_FILED).await;
@@ -334,6 +368,8 @@ async fn a_confirmation_of_the_version_read_applies_at_once() {
     assert_eq!(confirmed_version(&db).await, Some(2));
 }
 
+/// A named version wins over what was read: it confirms exactly that version
+/// while it is current, and is refused with the diff when it is not.
 #[tokio::test]
 async fn a_named_version_confirms_only_while_it_is_current() {
     let (_temp, db, orch) = fixture(THREAD_FILED).await;
@@ -355,6 +391,8 @@ async fn a_named_version_confirms_only_while_it_is_current() {
     assert_eq!(confirmed_version(&db).await, Some(2));
 }
 
+/// A version written between the refusal and the next confirmation is
+/// refused again, showing only what changed since the refusal showed.
 #[tokio::test]
 async fn a_version_written_after_the_diff_reply_is_refused_again() {
     let (_temp, db, orch) = fixture(THREAD_FILED).await;
@@ -380,6 +418,8 @@ async fn a_version_written_after_the_diff_reply_is_refused_again() {
     assert_eq!(confirmed_version(&db).await, Some(3));
 }
 
+/// A confirmer that never read the artifact is shown the whole of it, and
+/// confirms with its next `confirmed:true`.
 #[tokio::test]
 async fn a_blind_confirmation_is_shown_the_whole_artifact() {
     let (_temp, db, orch) = fixture(THREAD_FILED).await;
@@ -409,6 +449,7 @@ async fn the_producer_and_its_own_tasks_cannot_confirm_its_plan() {
     let (_temp, db, orch) = fixture(THREAD_FILED).await;
     assert_refused(&orch, &db, Some("run-job-planner"), DESIGN_OR_OPERATOR).await;
     assert_refused(&orch, &db, Some("run-job-task"), DESIGN_OR_OPERATOR).await;
+    // Still pending and answerable: the real gate owner confirms it after.
     assert_confirms(&orch, &db, "run-design").await;
 }
 
@@ -416,6 +457,7 @@ async fn the_producer_and_its_own_tasks_cannot_confirm_its_plan() {
 async fn an_unrelated_thread_a_sibling_node_and_an_unrun_caller_cannot_confirm() {
     let (_temp, db, orch) = fixture(THREAD_FILED).await;
     assert_refused(&orch, &db, None, DESIGN_OR_OPERATOR).await;
+    // Forging a confirmer in the payload changes nothing.
     let before = refusals(&db).await;
     let forged = crate::callback_fixtures::change_resource_as_run(
         &orch,
@@ -469,6 +511,9 @@ async fn the_coordinator_node_that_filed_the_child_confirms_its_plan() {
     assert_confirms(&orch, &db, "run-job-coord").await;
 }
 
+/// How the edge was made does not matter: a thread that adopted the child, or
+/// one it was routed to with no recorded filer, confirms like one that filed
+/// it.
 #[tokio::test]
 async fn an_adopted_childs_parent_thread_confirms_its_plan() {
     let (_temp, db, orch) = fixture(THREAD_ADOPTED).await;
@@ -476,6 +521,8 @@ async fn an_adopted_childs_parent_thread_confirms_its_plan() {
     assert_confirms(&orch, &db, "run-design").await;
 }
 
+/// A child filed by one coordinator and reparented to a thread answers to its
+/// new parent thread; the filer that no longer parents it is refused.
 #[tokio::test]
 async fn a_reparented_childs_new_parent_thread_confirms_its_plan() {
     let (_temp, db, orch) = fixture(COORDINATOR_FILED).await;
@@ -504,6 +551,8 @@ async fn with_no_parent_only_the_operator_confirms() {
     operator_confirms(&orch, &db).await;
 }
 
+/// The operator's confirmation, as the `approve_job` invoke makes it once
+/// `has_operator_authority` has proven the caller.
 async fn operator_confirms(orch: &Orchestrator, db: &LocalDb) {
     let before = refusals(db).await;
     let operator = Confirmer::Operator(cairn_common::identity::PrincipalRef::Machine {
@@ -514,6 +563,8 @@ async fn operator_confirms(orch: &Orchestrator, db: &LocalDb) {
         .expect("the operator confirms any gate");
     assert!(plan_confirmed(db).await);
     assert_eq!(refusals(db).await, before);
+    // Confirming a confirmed gate asks for what is already so: it succeeds,
+    // writes nothing, and names when the gate was confirmed.
     let again = confirm_gated_artifact(orch, "job-planner", &operator, None).await;
     assert!(
         matches!(&again, Ok(Confirmed::Already { at }) if *at > 1_000_000_000),

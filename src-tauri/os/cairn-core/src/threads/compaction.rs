@@ -22,7 +22,7 @@
 
 use cairn_db::turso::params;
 
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// What made a compaction fire.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -549,7 +549,7 @@ mod tests {
     /// resume would have re-sent, and where the record's bytes went.
     #[tokio::test]
     async fn a_generation_records_its_prefix_and_record_sections() {
-        let db = cairn_core_base::storage::migrated_test_db("thread-generation-sections.db").await;
+        let db = crate::storage::migrated_test_db("thread-generation-sections.db").await;
         seed_job(&db).await;
         persist_generation(&db, "j", &applied(Vec::new(), Vec::new()), 1_000)
             .await
@@ -576,7 +576,7 @@ mod tests {
         // same child can be finalized against the same thread repeatedly. The
         // second delivery must not duplicate the mark or rewrite its first
         // observation.
-        let db = cairn_core_base::storage::migrated_test_db("thread-mark-idempotent.db").await;
+        let db = crate::storage::migrated_test_db("thread-mark-idempotent.db").await;
         seed_job(&db).await;
 
         mark_child_terminal(&db, "j", &mark("c1", 100))
@@ -598,7 +598,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_rotated_generation_consumes_its_marks_and_leaves_the_rest() {
-        let db = cairn_core_base::storage::migrated_test_db("thread-mark-consumption.db").await;
+        let db = crate::storage::migrated_test_db("thread-mark-consumption.db").await;
         seed_job(&db).await;
         mark_child_terminal(&db, "j", &mark("c1", 100))
             .await
@@ -631,7 +631,7 @@ mod tests {
         // A child that is finalized twice — once before a compaction and once
         // after — must not re-enter the queue, or the same range would be
         // compacted again in the next generation.
-        let db = cairn_core_base::storage::migrated_test_db("thread-mark-no-resurrect.db").await;
+        let db = crate::storage::migrated_test_db("thread-mark-no-resurrect.db").await;
         seed_job(&db).await;
         mark_child_terminal(&db, "j", &mark("c1", 100))
             .await
@@ -660,7 +660,7 @@ mod tests {
 
     #[tokio::test]
     async fn generations_advance_and_the_latest_table_of_contents_wins() {
-        let db = cairn_core_base::storage::migrated_test_db("thread-generations.db").await;
+        let db = crate::storage::migrated_test_db("thread-generations.db").await;
         seed_job(&db).await;
 
         persist_generation(
@@ -711,7 +711,7 @@ mod tests {
         // its whole live prefix until the one-hour expiry), and the chapters
         // must not count as compacted (or those turns would vanish from the
         // next seed without anything having summarized them).
-        let db = cairn_core_base::storage::migrated_test_db("thread-pending-generation.db").await;
+        let db = crate::storage::migrated_test_db("thread-pending-generation.db").await;
         seed_job(&db).await;
         mark_child_terminal(&db, "j", &mark("c1", 100))
             .await

@@ -51,7 +51,7 @@ async fn changed_files(db: &LocalDb, id: &str) -> Option<i64> {
 #[tokio::test]
 async fn fills_merged_rows_from_the_first_parent_once_and_leaves_the_unreadable_unknown() {
     let (repo, tip) = repository();
-    let db = cairn_core_base::storage::migrated_test_db("changed-files-backfill.db").await;
+    let db = crate::storage::migrated_test_db("changed-files-backfill.db").await;
     db.execute_script(format!(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)

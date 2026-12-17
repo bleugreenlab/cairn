@@ -220,7 +220,7 @@ pub(crate) fn is_fleet(config_dir: &Path, key: &MachineServiceKey) -> bool {
 /// every machine's selection of it.
 pub fn delete_pack_service(orch: &Orchestrator, pack_id: &str, id: &str) -> Result<(), String> {
     pack::lock::record_removal_from(
-        &cairn_core_base::services::RealFileSystem,
+        &crate::services::RealFileSystem,
         &orch.config_dir,
         pack_id,
         PackItemKind::Service,

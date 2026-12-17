@@ -72,6 +72,7 @@ fn extra_body_adds_fields_but_never_replaces_a_typed_one() {
     });
     assert_eq!(body["lang_code"], "a");
     assert_eq!(body["normalization_options"]["normalize"], false);
+    // The admitted contract stands: PCM, raw audio, the segment's own text.
     assert_eq!(body["response_format"], "pcm");
     assert_eq!(body["input"], "The commander casts Lightning Bolt.");
     assert_eq!(body["model"], "tts-1");
@@ -132,6 +133,7 @@ fn error_bodies_map_by_status_and_keep_it_in_the_message() {
         classify_error("OpenAI", 400, ERROR_REFUSAL),
         SpeechWireError::Refused(_)
     ));
+    // A body that is not the documented shape is quoted as it came.
     let plain = classify_error("Kokoro", 502, "Bad Gateway");
     assert!(
         matches!(&plain, SpeechWireError::Upstream { status: 502, message } if message == "Kokoro speech (HTTP 502): Bad Gateway"),
@@ -139,6 +141,7 @@ fn error_bodies_map_by_status_and_keep_it_in_the_message() {
     );
 }
 
+/// Read one HTTP request and return its JSON body.
 fn read_request(stream: &mut TcpStream) -> (String, Value) {
     let mut reader = BufReader::new(stream.try_clone().unwrap());
     let mut head = String::new();
@@ -189,6 +192,7 @@ fn a_raw_chunked_stream_is_read_as_it_arrives() {
             )
             .unwrap();
         chunk(&mut stream, &[1, 2, 3]).unwrap();
+        // The second chunk waits until the first has been read.
         release.recv_timeout(Duration::from_secs(5)).unwrap();
         chunk(&mut stream, &[4, 5]).unwrap();
         stream.write_all(b"0\r\n\r\n").unwrap();
@@ -274,18 +278,28 @@ fn an_error_status_is_classified_as_the_streams_first_item() {
     assert!(clip.next().is_none());
 }
 
+/// The stall bound the silent-server tests run with: short, so the bound a
+/// silent connection is held to can be observed.
 const BOUND: Duration = Duration::from_millis(500);
+/// Scheduling slack on top of [`BOUND`], counted from the moment the request
+/// reached the server, before the server must see the close.
 const SLACK: Duration = Duration::from_millis(1500);
-// WHY: only stops a broken test hanging; the wait before the request leaves is not
-// server silence and joins no bound.
+/// How long a test waits for its request to reach the server at all. It only
+/// stops a broken test hanging: the time before the request leaves (building
+/// the first client loads the platform's root certificates) is not the
+/// server's silence and is no part of any bound.
 const HANG_GUARD: Duration = Duration::from_secs(20);
 
+/// What a silent server reports: when the request reached it, and that it saw
+/// the client close the connection.
 struct Silent {
     arrived: mpsc::Receiver<Instant>,
     saw_closed: mpsc::Receiver<()>,
 }
 
 impl Silent {
+    /// When the request (or the TLS ClientHello) reached the server, the
+    /// moment the stall bound is measured from. Blocks until it has.
     fn arrival(&self) -> Instant {
         self.arrived
             .recv_timeout(HANG_GUARD)
@@ -300,6 +314,8 @@ impl Silent {
     }
 }
 
+/// A server that answers with `head` (nothing at all when empty), then sends
+/// nothing more.
 fn silent_server(head: &'static [u8]) -> (std::net::SocketAddr, Silent) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -314,6 +330,7 @@ fn silent_server(head: &'static [u8]) -> (std::net::SocketAddr, Silent) {
             stream.flush().unwrap();
         }
         let _ = arrive.send(at);
+        // Block until the client goes away: a read returns 0 or fails then.
         stream
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
@@ -352,6 +369,7 @@ fn dropping_a_silent_clip_closes_within_the_bound() {
     server.closes_within_the_bound(arrived);
 }
 
+/// A server that takes a TLS ClientHello and never answers it.
 fn silent_tls_server() -> (OpenAiSpeechEndpoint, Silent) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -363,6 +381,7 @@ fn silent_tls_server() -> (OpenAiSpeechEndpoint, Silent) {
             .set_read_timeout(Some(Duration::from_secs(20)))
             .unwrap();
         let mut hello = [0u8; 4096];
+        // The ClientHello arrives; nothing is ever sent back.
         assert!(stream.read(&mut hello).unwrap() > 0, "a ClientHello");
         let _ = arrive.send(Instant::now());
         loop {
@@ -405,6 +424,8 @@ fn dropping_a_clip_during_the_tls_handshake_closes_within_the_bound() {
     server.closes_within_the_bound(arrived);
 }
 
+/// A stalled clip fails with a transport error: the stream's own stall
+/// deadline or the worker's per-operation timeout, whichever fires first.
 fn assert_stalled(error: &SpeechWireError) {
     assert!(
         matches!(error, SpeechWireError::Transport(m) if m.contains("stalled") || m.contains("timed out")),
@@ -428,6 +449,10 @@ fn the_stall_bound_covers_the_tls_handshake() {
     server.closes_within_the_bound(arrived);
 }
 
+/// The stall bound is the server's silence. However long the worker takes to
+/// get the request out (the first client in a process loads the platform's
+/// root certificates, 600-700 ms on a macOS host), that wait is not charged;
+/// silence once the request has left is.
 #[test]
 fn preparing_the_request_is_not_charged_to_the_stall_bound() {
     use super::http::Piece;
@@ -437,6 +462,7 @@ fn preparing_the_request_is_not_charged_to_the_stall_bound() {
         thread::sleep(BOUND * 3);
         sender.send(Piece::Sent).unwrap();
         sender.send(Piece::Audio(b"abc".to_vec())).unwrap();
+        // Then silence, holding the channel open so it reads as a stall.
         let _ = finished.recv_timeout(HANG_GUARD);
     });
     let mut clip = ClipStream::new(
@@ -457,6 +483,9 @@ fn preparing_the_request_is_not_charged_to_the_stall_bound() {
     worker.join().unwrap();
 }
 
+/// A request that never leaves (a wedged client build) fails at the setup
+/// bound, counted from the stream's creation, and reads as our side failing,
+/// not as the server stalling.
 #[test]
 fn a_request_never_sent_fails_at_the_setup_bound_not_as_a_stall() {
     use super::http::Piece;
@@ -491,6 +520,7 @@ fn a_cancel_mid_stream_closes_the_connection() {
                 b"HTTP/1.1 200 OK\r\ncontent-type: audio/pcm\r\ntransfer-encoding: chunked\r\n\r\n",
             )
             .unwrap();
+        // Keep streaming until the client goes away.
         let started = Instant::now();
         while started.elapsed() < Duration::from_secs(10) {
             if chunk(&mut stream, &[0u8; 512]).is_err() {

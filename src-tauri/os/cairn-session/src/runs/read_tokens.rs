@@ -1,15 +1,36 @@
+//! Token counting for `read` tool-result bodies (CAIRN-1593).
+//!
+//! The transcript list renders read rows as a per-target token count instead of
+//! shipping the full read body to the frontend. Counts are computed here with
+//! the meter selected for the run's backend and model. Counts remain surfaced in
+//! the UI as `~N tok` because every local tokenizer is an approximation of the
+//! provider's request framing.
+//!
+//! Section parsing mirrors the frontend grammar in
+//! `src/components/toolFormatters/read.tsx` (`parseReadSections`,
+//! `HEADER_SUFFIX_RE`): a composed batch read is split on `=== uri [suffix] ===`
+//! headers, and a single-target read with no header falls back to one segment
+//! covering the whole body. Segments come out in input order because the batch
+//! assembler composes targets in input order.
+
 use cairn_common::token_meter::TokenMeter;
 use regex::Regex;
 use std::sync::OnceLock;
 
+/// Per-target token count for one section of a composed read result. The type
+/// lives in `models::run` (serialized onto `Event.read_segments`); this module
+/// owns the token-counting logic that produces it.
 pub use cairn_domain::ReadSegmentTokens;
 
-// WHY: must agree with the frontend normalizeToolName on which tool names are reads.
+/// True when `name` denotes the unified `read` tool, matching the frontend's
+/// `normalizeToolName` (strip an `mcp__<server>__` prefix, case-insensitive).
 pub fn is_read_tool(name: &str) -> bool {
     let base = name.rsplit("__").next().unwrap_or(name);
     base.eq_ignore_ascii_case("read")
 }
 
+/// Extract the `paths` array from a read tool-call input, ignoring per-target
+/// query scoping (kept intact — headers carry the full target string).
 pub fn extract_paths(input: &serde_json::Value) -> Vec<String> {
     input
         .get("paths")
@@ -24,7 +45,7 @@ pub fn extract_paths(input: &serde_json::Value) -> Vec<String> {
 
 fn header_suffix_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
-    // WHY: the read composer writes an en dash (U+2013) in "lines A–B", so the header pattern must match it.
+    // U+2013 (en dash) is the separator the backend emits in `lines A\u{2013}B`.
     RE.get_or_init(|| {
         Regex::new(
             r" \[(?:lines \d+\u{2013}\d+ of \d+|\d+ matches(?: in \d+ files)?|\d+ files|truncated)\]$",
@@ -37,6 +58,7 @@ fn strip_header_suffix(target: &str) -> String {
     header_suffix_re().replace(target, "").into_owned()
 }
 
+/// The inner `<uri> [suffix]` of a `=== ... ===` header line, suffix intact.
 fn header_inner(line: &str) -> Option<&str> {
     let inner = line.strip_prefix("=== ")?.strip_suffix(" ===")?;
     if inner.is_empty() {
@@ -46,16 +68,26 @@ fn header_inner(line: &str) -> Option<&str> {
     }
 }
 
+/// A header URI is the input target plus an optional enriched ` [suffix]`, so a
+/// target matches its header when the inner equals the target or is the target
+/// followed by ` [`. (A glob URI's own `[abc]` brackets never collide — they are
+/// not preceded by ` [`.)
 fn header_matches_target(inner: &str, target: &str) -> bool {
     inner == target || inner.starts_with(&format!("{target} ["))
 }
 
+/// Whether a header's (suffix-stripped) inner looks like a read target URI. Used
+/// to tell a real section frame from a content line that merely looks like
+/// `=== something ===`. Callers may supply home-relative resource targets, so
+/// `cairn:~` remains a valid header scheme alongside canonical Cairn URIs.
 fn is_uri_shaped(inner: &str) -> bool {
     const SCHEMES: [&str; 5] = ["cairn://", "cairn:~", "file:", "http://", "https://"];
     let stripped = strip_header_suffix(inner);
     SCHEMES.iter().any(|scheme| stripped.starts_with(scheme))
 }
 
+/// A `=== … ===` line is a section frame when its inner matches one of the input
+/// targets or is itself shaped like a target URI.
 fn is_frame_header(inner: &str, expected: &[String]) -> bool {
     expected
         .iter()
@@ -63,6 +95,10 @@ fn is_frame_header(inner: &str, expected: &[String]) -> bool {
         || is_uri_shaped(inner)
 }
 
+/// Whether the body is a framed batch: its first non-empty line is a frame
+/// header. Single-target reads are emitted unframed (no header), so a bare
+/// URI-shaped `=== … ===` line *inside* such a body is content, not a frame —
+/// this guard keeps it whole instead of mis-splitting on it.
 fn is_framed(output: &str, expected: &[String]) -> bool {
     output
         .lines()
@@ -72,6 +108,8 @@ fn is_framed(output: &str, expected: &[String]) -> bool {
         .unwrap_or(false)
 }
 
+/// Split a composed read body into framed `(header_inner, body)` sections, in
+/// document order, trimming each section's trailing batch-truncation notes.
 fn split_framed_sections(output: &str, expected: &[String]) -> Vec<(String, String)> {
     let mut sections: Vec<(String, Vec<String>)> = Vec::new();
     let mut current: Option<String> = None;
@@ -110,6 +148,12 @@ fn is_batch_truncated(line: &str) -> bool {
     line.starts_with("--- batch truncated: ") && line.ends_with(" ---")
 }
 
+/// The markdown reference the read composer appends for a promoted image
+/// (`storage::render::image_reference_trailer`): a whole line that is exactly one
+/// markdown image whose target is a stored image. Requiring the whole line keeps
+/// ordinary prose containing a markdown image link from being mistaken for one,
+/// and the URI itself is recognized by the canonical parser rather than a second
+/// spelling of the URI grammar here.
 fn image_reference_line_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
@@ -117,6 +161,9 @@ fn image_reference_line_re() -> &'static Regex {
     })
 }
 
+/// The durable image this section's read promoted, when it read one. Lifted onto
+/// the segment metadata because the list projection strips read bodies: without
+/// it a read row has no way to render the image it just made durable.
 fn stored_image_uri(body: &str) -> Option<String> {
     image_reference_line_re()
         .captures_iter(body)
@@ -129,7 +176,9 @@ fn stored_image_uri(body: &str) -> Option<String> {
         })
 }
 
-// WHY: mirrors the frontend extractOutput; an MCP text-array body is unwrapped the same way on both sides.
+/// Mirror of the frontend `extractOutput` for the cases a read body hits: an
+/// MCP `[{type:"text", text}]` array is unwrapped and joined; anything else
+/// (the common composed-batch text) is returned as-is.
 fn extract_output(result: &str) -> String {
     if let Ok(value) = serde_json::from_str::<serde_json::Value>(result) {
         if let Some(arr) = value.as_array() {
@@ -147,6 +196,13 @@ fn extract_output(result: &str) -> String {
     result.to_string()
 }
 
+/// Split a composed read result into per-target token segments. `expected` is
+/// the read's input `paths`. The batch is assembled in input order with one
+/// frame per target, so when the framed-section count matches the input count,
+/// **position** decides each segment's target. This remains correct when a
+/// producer's header spelling differs from the caller's input path. When the counts disagree
+/// (a stray content frame, say), fall back to matching each header against the
+/// input paths. A single unframed read yields one whole-body segment.
 pub fn read_segment_tokens(
     result_body: &str,
     expected: &[String],
@@ -203,6 +259,9 @@ mod tests {
 
     #[test]
     fn divergent_resource_header_maps_to_input_path_positionally() {
+        // A file read + a resource read in one batch, where the resource header
+        // differs from the canonical input path. Positional mapping
+        // must still give the resource row its own segment keyed to the input.
         let body = "=== file:a.rs [lines 1\u{2013}2 of 2] ===\nfn a() {}\n=== cairn:~/issues?limit=2 [2 of 9 issues] ===\nissue list here";
         let segs = read_segment_tokens(
             body,
@@ -217,6 +276,8 @@ mod tests {
 
     #[test]
     fn unframed_single_read_with_internal_uri_line_stays_whole() {
+        // A single read is unframed; a bare `=== file:… ===` line in its content
+        // must not be treated as a frame and mis-split the body.
         let body = "intro line\n=== file:other.rs ===\nmore content";
         let segs = read_segment_tokens(
             body,
@@ -230,6 +291,7 @@ mod tests {
             &["file:a.rs".into()],
             &crate::token_meters::O200K_TOKEN_METER,
         );
+        // The count covers the whole body, internal pseudo-header included.
         assert!(segs[0].tokens >= whole[0].tokens);
     }
 
@@ -257,6 +319,8 @@ mod tests {
 
     #[test]
     fn unexpected_header_line_in_content_is_not_a_boundary() {
+        // The file content contains a `=== x ===` line that is not an input path;
+        // with expected targets it must stay inside the section, not split it.
         let body = "=== file:a.rs ===\nprefix\n=== not a target ===\nsuffix";
         let segs = read_segment_tokens(
             body,
@@ -272,6 +336,8 @@ mod tests {
 
     #[test]
     fn image_reference_is_lifted_onto_the_segment_that_read_it() {
+        // The list projection strips read bodies, so the reference has to reach
+        // the row through the segment metadata or the image is invisible again.
         let body =
             format!("=== file:a.rs ===\nfn a() {{}}\n=== file:plot.png ===\n![plot.png]({STORED})");
         let segs = read_segment_tokens(
@@ -297,6 +363,8 @@ mod tests {
 
     #[test]
     fn a_markdown_image_in_file_content_is_not_a_durable_reference() {
+        // Reading a README full of markdown image links must not make the row
+        // claim it read an image; only the anchored stable-URI shape counts.
         let body =
             "=== file:README.md ===\n![logo](docs/logo.png)\n![remote](https://example.com/x.png)";
         let segs = read_segment_tokens(

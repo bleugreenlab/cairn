@@ -1,3 +1,5 @@
+//! Project and project-issues resource readers.
+
 use cairn_db::turso::params;
 
 use super::common::{lookup_project_by_key, read_resource, storage_error};
@@ -5,9 +7,9 @@ use cairn_core::internal::resource_support::paging::{sql_limit, sql_offset, Read
 use cairn_core::internal::resource_support::query::find_query_value;
 
 use cairn_common::query::QueryParam;
+use cairn_core::attachments::{AttachmentKind, AttachmentRow};
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::attachments::{AttachmentKind, AttachmentRow};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_uri::{
     build_issue_uri, build_project_issues_uri, build_project_reference_uri,
     build_project_references_uri, build_project_terminal_uri, build_project_uri,
@@ -102,7 +104,10 @@ struct ProjectIssueSummary {
     title: String,
     status: String,
     labels: Vec<String>,
+    /// Gate-census lines for this issue's held executions.
     held: Vec<String>,
+    /// Gate-census lines for its gated executions that can never start,
+    /// printed after the held ones and reading `won't start: ...`.
     wont_start: Vec<String>,
 }
 
@@ -122,6 +127,7 @@ enum ProjectIssuesSortDir {
 struct ProjectIssuesQuery {
     statuses: Option<Vec<String>>,
     ignored_statuses: Vec<String>,
+    /// `None`: every matching issue past `offset`.
     limit: Option<usize>,
     offset: i64,
     sort_field: ProjectIssuesSortField,
@@ -130,6 +136,8 @@ struct ProjectIssuesQuery {
     labels: Option<Vec<String>>,
 }
 
+/// Query keys this reader once accepted or advertised, each with the refusal
+/// that points the caller at what replaced it.
 const PROJECT_ISSUES_RETIRED_PARAMS: &[(&str, &str)] = &[
     (
         "ready",
@@ -145,6 +153,9 @@ const PROJECT_ISSUES_RETIRED_PARAMS: &[(&str, &str)] = &[
     ),
 ];
 
+/// The accepted query keys are exactly the filters the resource contract
+/// advertises, so the affordance block and this reader's refusal cannot name
+/// different sets.
 fn project_issues_supported_params() -> impl Iterator<Item = &'static str> {
     cairn_common::contract::contract_for(cairn_uri::ResourceKind::ProjectIssues)
         .map(|contract| contract.read_projections)
@@ -160,6 +171,7 @@ fn project_issue_status_names() -> Vec<String> {
         .collect()
 }
 
+/// A model's `/issues` page when it names no `limit`.
 const PROJECT_ISSUES_DEFAULT_LIMIT: usize = 20;
 
 impl Default for ProjectIssuesQuery {
@@ -298,6 +310,10 @@ fn quoted_sql_literal(value: &str) -> String {
     format!("'{}'", value.replace('\'', "''"))
 }
 
+/// Build the dynamic `WHERE` filter suffix (everything after
+/// `WHERE i.project_id = ?1`) shared by the page query and its `COUNT(*)`. All
+/// filter values are inlined as quoted SQL literals; only `project_id` (?1),
+/// `limit` (?2), and `offset` (?3) are bound.
 fn issue_filter_clause(query: &ProjectIssuesQuery) -> String {
     let mut clause = String::new();
     if let Some(statuses) = &query.statuses {
@@ -322,6 +338,9 @@ fn issue_filter_clause(query: &ProjectIssuesQuery) -> String {
     clause
 }
 
+/// Load one page of issue summaries plus the total matching count, both over the
+/// same filter clause. `limit`/`offset` push down to SQL so the producer can
+/// report a truthful `[N of M issues]` header and a paging continue URI.
 async fn load_project_issue_summaries(
     conn: &cairn_db::storage::TrackedConnection,
     project_id: &str,
@@ -508,6 +527,9 @@ fn render_recent_project_issue_entries(
     output
 }
 
+/// One item-windowed page of a project's `/issues` collection: the rendered
+/// list body plus the natural-unit counts the producer needs for a `Record`
+/// segment (`[shown of total issues]` header + paging continue URI).
 pub(super) struct ProjectIssuesPage {
     pub body: String,
     pub total: usize,
@@ -515,6 +537,9 @@ pub(super) struct ProjectIssuesPage {
     pub offset: usize,
 }
 
+/// Produce one page of issues with pushdown paging and a true total count. The
+/// affordance is attached centrally by the resource producer, so the body here
+/// is content only.
 pub(super) async fn produce_project_issues(
     db: &LocalDb,
     project_key: &str,
@@ -566,6 +591,7 @@ pub(super) async fn produce_project_issues(
     })
 }
 
+/// Body-only `/issues` render for the flattened-String resource path.
 pub(super) async fn read_project_issues(
     db: &LocalDb,
     project_key: &str,
@@ -577,6 +603,7 @@ pub(super) async fn read_project_issues(
         .map(|page| page.body)
 }
 
+/// How an attachment scope reads in prose.
 fn attachment_scope_label(project_key: &str, scope: &AttachmentScopeRef) -> String {
     let project = cairn_uri::canonical_project(project_key);
     match scope {
@@ -591,13 +618,23 @@ async fn scope_rows(
     project_key: &str,
     scope: &AttachmentScopeRef,
 ) -> Result<(String, Vec<AttachmentRow>), String> {
-    let project_id = cairn_core_base::run_context::project_id_by_key(db, project_key).await?;
-    let rows = cairn_core_base::attachments::list_attachments(db, &project_id, scope)
+    let project_id =
+        cairn_core::internal::callback::run_context::project_id_by_key(db, project_key).await?;
+    let rows = cairn_core::attachments::list_attachments(db, &project_id, scope)
         .await
         .map_err(|error| error.to_string())?;
     Ok((project_id, rows))
 }
 
+/// The enumeration behind an image scope.
+///
+/// Every member's address is this collection's URI plus `/{ordinal}`, and the
+/// listing says so, because the point of a scoped ordinal is that an agent can
+/// construct a sibling's address without asking. The rows are the reference
+/// rows, not the objects: an image's bytes are fetched by reading its own URI.
+///
+/// Images and files share one ordinal sequence, so this collection is a filtered
+/// view of the attachment collection beside it and its ordinals are not dense.
 pub(super) async fn read_project_images(
     db: &LocalDb,
     project_key: &str,
@@ -609,6 +646,8 @@ pub(super) async fn read_project_images(
     };
     let images: Vec<_> = rows
         .into_iter()
+        // A removed image stays listed as its tombstone: its address still
+        // answers, with the record of its removal.
         .filter(|row| {
             row.kind == AttachmentKind::Image && (row.retired_at.is_none() || row.removal.is_some())
         })
@@ -642,6 +681,12 @@ pub(super) async fn read_project_images(
     Ok(body)
 }
 
+/// The enumeration behind an attachment scope: every durable object uploaded
+/// into this issue, thread, or project, in ordinal order.
+///
+/// A retired reference is listed as retired rather than omitted. Ordinals are
+/// never reused, so hiding one would make the sequence lie about what its
+/// neighbours mean.
 pub(super) async fn read_project_attachments(
     db: &LocalDb,
     project_key: &str,
@@ -689,6 +734,7 @@ pub(super) async fn read_project_attachments(
     Ok(body)
 }
 
+/// A listed row's tombstone, when its bytes were removed.
 fn removal_note(row: &AttachmentRow) -> String {
     match &row.removal {
         Some(removal) => format!(
@@ -713,6 +759,11 @@ fn human_bytes(bytes: i64) -> String {
     }
 }
 
+// ============================================================================
+// Project Readers
+// ============================================================================
+
+/// Read project overview with stats, recent activity, and terminals
 fn render_upstream_ledger(
     project_key: &str,
     summary: cairn_core::upstream_contributions::ledger::LedgerSummary,
@@ -769,6 +820,10 @@ fn render_upstream_ledger(
 }
 
 pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Result<String, String> {
+    // Route to the project's owning database: the private DB for a local project,
+    // the team replica for a shared one. PR #1953 refactored read_project to take
+    // `orch` and read `orch.db.local`; resolving the owning DB by key here keeps
+    // CAIRN-2129 read-routing so a team project's overview reads from its replica.
     let routed_db = orch.db.for_project(project_key).await;
     let db = &*routed_db;
     let requested_key = project_key.to_owned();
@@ -813,9 +868,9 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
 
             let issue_stats = load_project_issue_stats(conn, &project_id).await;
             let recent_issues = load_recent_project_issue_summaries(conn, &project_id, 5).await;
-            let labels = cairn_core_base::labels::crud::list_labels_conn(
+            let labels = cairn_core::labels::crud::list_labels_conn(
                 conn,
-                cairn_core_base::labels::crud::DEFAULT_WORKSPACE_ID,
+                cairn_core::labels::crud::DEFAULT_WORKSPACE_ID,
             )
             .await
             .unwrap_or_default();
@@ -856,9 +911,13 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
                 .await
                 .map_err(|error| error.to_string());
 
+            // Active only, the same set the threads collection offers: a closed
+            // thread is not somewhere to address.
             let mut threads: Vec<String> = Vec::new();
             if let Ok(mut rows) = conn
                 .query(
+                    // Top-level threads: a child thread is listed under its
+                    // parent at the threads collection.
                     "SELECT name FROM threads WHERE project_id = ?1 AND status = 'active' AND parent_thread_id IS NULL ORDER BY name",
                     (project_id.as_str(),),
                 )
@@ -891,6 +950,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
         Err(error) => return Err(error),
     };
 
+    // Format as markdown
     let mut output = format!("# {}\n\n", project_name);
 
     if let Some(ctx) = project_context {
@@ -926,7 +986,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
     output.push_str(&render_held_executions(held, &canonical_key));
 
     output.push_str(&render_main_attestation(orch, &project_id));
-    if let Some(project) = cairn_core_base::projects::crud::get_db(db, &project_id)
+    if let Some(project) = cairn_core::projects::crud::get_db(db, &project_id)
         .await
         .map_err(|error| error.to_string())?
         .filter(|project| project.upstream_full_name.is_some())
@@ -987,6 +1047,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
         "\nManage references: `{}`\n\n",
         build_project_references_uri(&canonical_key)
     ));
+    // Shared comparison evidence is not an executor's ref-maintenance sample.
     let comparison_health =
         cairn_core::internal::orchestrator::base_advance::replay_comparisons::health(
             db,
@@ -1016,6 +1077,7 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
             chrono::Utc::now().timestamp(),
         ));
     }
+    // Project terminals section (if any)
     if !terminals.is_empty() {
         output.push_str("## Terminals\n\n");
         for (slug, title, _description, status) in &terminals {
@@ -1054,6 +1116,9 @@ pub(super) async fn read_project(orch: &Orchestrator, project_key: &str) -> Resu
     Ok(output)
 }
 
+/// The `## Threads` section: every active thread by name, linked, with the
+/// collection that carries their jurisdictions. Thread names are chosen, not
+/// numbered, so without this listing a caller can only guess them.
 fn render_project_threads(project_key: &str, threads: &[String]) -> String {
     let collection = cairn_uri::build_project_threads_uri(project_key);
     let mut out = String::from("## Threads\n\n");
@@ -1080,6 +1145,10 @@ fn render_project_threads(project_key: &str, threads: &[String]) -> String {
     out
 }
 
+/// The `## Repository ref store` section: how big the project's shared ref
+/// store is on this machine, how fast it is growing, and what maintenance last
+/// did about it. Every state is said in words; a prune never renders as a bare
+/// status code.
 pub(super) fn render_ref_store(
     overview: &cairn_core::internal::vcs_maintenance::RefStoreOverview,
     project_key: &str,
@@ -1257,7 +1326,7 @@ pub(super) fn render_ref_store(
                     ));
                 }
                 Some(("partial", refusal))
-                    if refusal.starts_with(cairn_core_base::jj::TRUNCATION_DEADLINE) =>
+                    if refusal.starts_with(cairn_core::internal::jj::TRUNCATION_DEADLINE) =>
                 {
                     out.push_str(&format!(
                         "{attempt} and only partly succeeded, in {took}. It removed {removed}, but \
@@ -1318,6 +1387,8 @@ pub(super) fn render_ref_store(
         }
         _ => {}
     }
+    // Ref sweeps can keep succeeding while the operation log, and with it every
+    // hidden head it pins, goes untruncated; that is the larger bound.
     if overview.last_ok_prune_at.is_some() {
         match overview.last_truncation_at {
             None => out.push_str(
@@ -1361,6 +1432,9 @@ pub(super) fn render_ref_store(
     out
 }
 
+/// The object-store paragraph of the ref-store section: how many packs and
+/// loose objects the store holds, when it was last compacted and reclaimed,
+/// and, when something is wrong, what.
 fn render_object_store(
     overview: &cairn_core::internal::vcs_maintenance::RefStoreOverview,
     awaiting_confirmation: bool,
@@ -1515,6 +1589,7 @@ fn render_object_store(
     out
 }
 
+/// A step's duration in words, to the second below a minute.
 fn duration_words(ms: i64) -> String {
     if ms < 60_000 {
         format!("{}s", ms.max(0) / 1000)
@@ -1563,12 +1638,23 @@ fn difference(now: u64, then: u64) -> String {
     }
 }
 
+/// Every held execution on an open issue, each naming what it waits on and what
+/// the evidence says, and apart from them every gated execution on an open
+/// issue that can never start (superseded while it waited).
+///
+/// A held execution has no jobs and its issue derives Backlog, so it appears in
+/// no activity listing and raises no attention — a gate that never comes true is
+/// otherwise silent. This section is how the project overview keeps it visible.
+/// The won't-start list is what keeps a dead execution from posing as a
+/// waiting one. Silent only when there is neither.
 fn render_held_executions(
     held: Result<Vec<cairn_core::internal::execution::gates::census::ProjectHeldExecution>, String>,
     project_key: &str,
 ) -> String {
     let held = match held {
         Ok(held) => held,
+        // Saying the census could not be read is better than omitting it:
+        // an absent section reads as "nothing is held".
         Err(error) => {
             return format!("## Held executions\n\nCould not read held executions: {error}\n\n")
         }
@@ -1608,6 +1694,27 @@ fn render_held_executions(
     out
 }
 
+// ============================================================================
+// Projects collection + project settings readers
+// ============================================================================
+
+/// The main-cadence work running right now, if any.
+///
+/// A lane records nothing until its whole-suite run returns — most of an hour
+/// for the Rust suite — so for that whole window the store holds no cadence
+/// observation of that lane for the freshly advanced head. Read alone, that is
+/// the same emptiness a cadence that never ran would leave behind, and
+/// CAIRN-3823 was filed on exactly that reading. The lines below are the
+/// difference: while a lane is listed, the absence of its rows for the current
+/// head is a run still working, not a gap.
+///
+/// Beside the running work, each lane whose passes runner restarts keep
+/// cancelling, as one incident line that holds until its next complete row.
+///
+/// Below the running work, every lane's last report since this runner started:
+/// a short lane (a typecheck) runs for a minute or two after each merge, and
+/// would otherwise appear here only in that window. Silent when no lane is
+/// running or has reported.
 fn render_main_attestation(orch: &Orchestrator, project_id: &str) -> String {
     let in_flight = cairn_core::internal::execution::checks_main::in_flight(orch, project_id);
     let outcomes = cairn_core::internal::execution::checks_main::last_outcomes(orch, project_id);
@@ -1797,6 +1904,8 @@ fn render_configured_reference(
     out
 }
 
+/// Resolve project identity in a short read before loading its selected source.
+/// Snapshot/filesystem access happens after the database read completes.
 async fn project_id_row(db: &LocalDb, project_key: &str) -> Result<String, String> {
     let project_key = project_key.to_owned();
     read_resource(db, move |conn| {
@@ -1892,6 +2001,7 @@ pub(super) async fn read_project_reference(
     ))
 }
 
+/// The tracking and ahead/behind lines under a settings read's `- upstream:`.
 fn render_upstream_status(
     status: &cairn_core::internal::orchestrator::upstream_sync::UpstreamStatus,
 ) -> String {
@@ -2163,6 +2273,10 @@ pub(super) async fn read_project_settings(
     Ok(out)
 }
 
+/// The checks in force for new work: what the default branch's tip commit
+/// declares in its committed `.cairn/config.yaml`. Read from that tree rather
+/// than the checkout, because the commit's tree is where every check run reads
+/// them; an uncommitted checkout edit is not in force anywhere.
 async fn render_declared_checks(
     orch: &Orchestrator,
     project_id: &str,
@@ -2271,7 +2385,7 @@ mod declared_check_list_tests {
         let mut rendered = String::new();
         render_declared_check_list(&mut rendered, &declared, |name| match name {
             "fedora" => Some(diagnostic.into()),
-            "bginf-halo" => None,
+            "bginf-halo" => None, // Enrolled even while offline.
             _ => panic!("unexpected executor name {name}"),
         });
         let lines: Vec<_> = rendered.lines().collect();
@@ -2290,12 +2404,12 @@ mod declared_check_list_tests {
 #[cfg(test)]
 mod project_issues_query_tests {
     use super::*;
-    use cairn_core::models::CreateLabel;
-    use cairn_core_base::labels::{
+    use cairn_core::internal::storage::LocalDb;
+    use cairn_core::labels::{
         attach::replace_issue_labels,
         crud::{create_label_conn, DEFAULT_WORKSPACE_ID},
     };
-    use cairn_core_base::storage::LocalDb;
+    use cairn_core::models::CreateLabel;
     use tempfile::tempdir;
 
     fn param(key: &str, value: &str) -> QueryParam {
@@ -2349,6 +2463,10 @@ mod project_issues_query_tests {
         ProjectIssuesQuery::parse(&[param("foo", "bar")], ReadLimits::Paged).unwrap_err();
     }
 
+    /// Every filter the affordance block advertises must be accepted by this
+    /// reader and change the query it builds. A key added to the contract
+    /// without a parser arm would be accepted and silently ignored; one listed
+    /// without a sample here fails the key-set comparison first.
     #[test]
     fn every_advertised_filter_is_accepted_and_takes_effect() {
         let samples: &[(&str, &str)] = &[
@@ -2515,21 +2633,25 @@ mod project_issues_query_tests {
         assert!(error.contains(&project_issue_status_names().join(", ")));
     }
 
+    /// A held execution's gates and their evidence reach both the project
+    /// overview and the `/issues` collection, and an issue whose execution
+    /// finished normally reads as nothing held.
     #[tokio::test]
     async fn held_executions_reach_the_project_overview_and_issue_list() {
+        use cairn_core::internal::db::DbState;
         use cairn_core::internal::execution::gates::census::test_support::{
             hold_execution, HELD_SUMMARY,
         };
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::SearchIndex;
         use std::sync::Arc;
 
         let db = test_db().await;
         db.write(|conn| {
             Box::pin(async move {
                 seed_project(conn).await;
+                // Project lookup is by canonical (lowercase) key.
                 conn.execute("UPDATE projects SET key = 'lbl'", ()).await?;
                 seed_issue(conn, "i-held", 1, "Rerun after the fix").await;
                 seed_issue(conn, "i-done", 2, "Finished work").await;
@@ -2581,12 +2703,15 @@ mod project_issues_query_tests {
         assert!(!overview.contains("Finished work —"), "{overview}");
     }
 
+    /// Thread names are chosen rather than numbered, so the project page is
+    /// where a caller with no prior knowledge learns them: every active thread
+    /// linked by name, and the collection that describes them.
     #[tokio::test]
     async fn the_project_page_lists_active_threads_and_links_the_collection() {
+        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::SearchIndex;
         use std::sync::Arc;
 
         let db = test_db().await;
@@ -2716,11 +2841,14 @@ mod project_issues_query_tests {
                     }
                 };
 
+                // The window is one issue but the total counts them all.
                 let windowed = [param("limit", "1"), param("offset", "1")];
                 for limits in [ReadLimits::Paged, ReadLimits::Whole] {
                     let (issues, total) = page(&windowed, limits).await;
                     assert_eq!((issues.len(), total), (1, seeded));
                 }
+                // Unwindowed, a model gets its default page and code gets
+                // every issue; a code caller's own limit is exact.
                 let (issues, _) = page(&[], ReadLimits::Paged).await;
                 assert_eq!(issues.len(), PROJECT_ISSUES_DEFAULT_LIMIT);
                 let (issues, _) = page(&[], ReadLimits::Whole).await;
@@ -2765,12 +2893,12 @@ mod project_issues_query_tests {
 #[cfg(test)]
 mod ref_store_render_tests {
     use super::*;
+    use cairn_core::internal::db::DbState;
+    use cairn_core::internal::services::testing::TestServicesBuilder;
+    use cairn_core::internal::storage::SearchIndex;
     use cairn_core::internal::vcs_maintenance::{
         ObjectStepSample, PruneSample, RefStoreOverview, RefStoreSample,
     };
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
     use cairn_db::turso::params;
     use std::sync::Arc;
 
@@ -2802,6 +2930,9 @@ mod ref_store_render_tests {
         assert!(text.contains("cairn://p/CAIRN"));
     }
 
+    /// A truncation a live workspace refused is partial maintenance, never a
+    /// success: the page names the refusal and the workspaces, and says the
+    /// history is not being bounded even though the ref sweeps keep succeeding.
     #[test]
     fn a_refused_truncation_is_partial_and_names_the_workspaces() {
         let refusal = "operation-log truncation refused: workspaces other than the store's own \
@@ -2829,8 +2960,12 @@ mod ref_store_render_tests {
 
     const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
 
-    fn objects(packs: u64, kept_packs: u64, gib: f64) -> cairn_core_base::jj::ObjectStoreCensus {
-        cairn_core_base::jj::ObjectStoreCensus {
+    fn objects(
+        packs: u64,
+        kept_packs: u64,
+        gib: f64,
+    ) -> cairn_core::internal::jj::ObjectStoreCensus {
+        cairn_core::internal::jj::ObjectStoreCensus {
             packs,
             kept_packs,
             pack_bytes: (gib * GIB) as u64,
@@ -2844,8 +2979,8 @@ mod ref_store_render_tests {
         started_at: i64,
         outcome: &str,
         duration_ms: i64,
-        before: cairn_core_base::jj::ObjectStoreCensus,
-        after: cairn_core_base::jj::ObjectStoreCensus,
+        before: cairn_core::internal::jj::ObjectStoreCensus,
+        after: cairn_core::internal::jj::ObjectStoreCensus,
     ) -> ObjectStepSample {
         ObjectStepSample {
             started_at,
@@ -2945,6 +3080,8 @@ mod ref_store_render_tests {
         );
     }
 
+    /// The section reaches the project page from what the maintenance pass
+    /// recorded, not from a hand-built overview.
     #[tokio::test]
     async fn the_project_page_renders_recorded_samples() {
         let temp = tempfile::tempdir().unwrap();
@@ -2969,7 +3106,7 @@ mod ref_store_render_tests {
         .await
         .unwrap();
         let now = chrono::Utc::now().timestamp();
-        let store = cairn_core_base::jj::project_store_dir(temp.path(), &repo);
+        let store = cairn_core::internal::jj::project_store_dir(temp.path(), &repo);
         db.execute(
             "INSERT INTO ref_store_samples
                (id, project_id, store_path, kind, started_at, finished_at, outcome, packed_bytes,

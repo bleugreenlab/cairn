@@ -1,3 +1,5 @@
+//! All-platform, all-features metadata for dependency-boundary tests.
+//! Included as source so even leaf crates' dev graphs gain no workspace edge.
 use serde_json::Value;
 use std::path::Path;
 
@@ -30,6 +32,8 @@ fn resolve_with(mut run: impl FnMut(&[&str]) -> Result<Vec<u8>, String>) -> Resu
         Ok(bytes) => bytes,
         Err(err) if cold_cache(&err) => {
             let fetch = run(&["fetch", "--locked"]);
+            // Retry exactly once, even if fetch failed: another process may have
+            // populated the cache meanwhile. Preserve fetch's cause if it did not.
             run(&args).map_err(|retry| {
                 let fetch_error = fetch.err().map(|err| format!("\ncargo fetch: {err}")).unwrap_or_default();
                 format!("cargo metadata could not resolve the workspace after cargo fetch --locked: {retry}{fetch_error}")
@@ -46,7 +50,8 @@ fn resolve_with(mut run: impl FnMut(&[&str]) -> Result<Vec<u8>, String>) -> Resu
 }
 
 fn cold_cache(stderr: &str) -> bool {
-    // WHY: the same cold-cache patterns as scripts/lib/lockfile-check.ts; change both together.
+    // Keep the same three Cargo diagnostics as scripts/lib/lockfile-check.ts:
+    // missing registry archives, git checkouts, and registry index entries.
     [
         "--offline was specified",
         "offline mode (--offline)",

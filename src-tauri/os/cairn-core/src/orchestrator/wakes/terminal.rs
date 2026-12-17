@@ -1,6 +1,6 @@
+pub use crate::execution_outputs::RetainedNotice;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-pub use cairn_core_base::execution_outputs::RetainedNotice;
 
 use super::routing::{route_wake, route_wake_sync};
 use super::types::*;
@@ -327,9 +327,7 @@ fn terminal_slug_from_uri(uri: &str) -> &str {
 /// watchers are registered, which is the common case for every terminal.
 pub fn scan_and_route_terminal_output(
     orch: &Orchestrator,
-    watchers: &std::sync::Arc<
-        std::sync::Mutex<Vec<cairn_core_base::services::TerminalOutputWatcher>>,
-    >,
+    watchers: &std::sync::Arc<std::sync::Mutex<Vec<crate::services::TerminalOutputWatcher>>>,
     data: &str,
 ) {
     // Collect matches under the lock, then route after releasing it so wake
@@ -343,8 +341,7 @@ pub fn scan_and_route_terminal_output(
         }
         let mut matched = Vec::new();
         guard.retain_mut(|watcher| {
-            let scan =
-                cairn_core_base::services::scan_for_phrase(&watcher.carry, data, &watcher.phrase);
+            let scan = crate::services::scan_for_phrase(&watcher.carry, data, &watcher.phrase);
             match scan.matched_excerpt {
                 Some(excerpt) => {
                     matched.push((

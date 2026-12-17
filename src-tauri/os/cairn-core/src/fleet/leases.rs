@@ -31,7 +31,7 @@ use super::runner_events::{RunnerEvent, RunnerEventKind};
 use super::{unix_time_ms, ExecutorConnectionState, Fleet};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// How long a lease stands without renewal unless its acquire asks otherwise.
 pub const DEFAULT_TTL_MINUTES: u64 = 30;
@@ -363,7 +363,7 @@ pub async fn job_for_node_uri(db: &LocalDb, uri: &str) -> Option<String> {
         } => (project, number, exec_seq, node_id, Some(task_name)),
         _ => return None,
     };
-    cairn_core_base::jobs::queries::job_id_for_node_coordinate(
+    crate::jobs::queries::job_id_for_node_coordinate(
         db,
         &cairn_uri::canonical_project(&project),
         number,

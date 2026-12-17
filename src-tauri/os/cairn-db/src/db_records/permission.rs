@@ -1,3 +1,5 @@
+//! Permission request models for database records
+
 #[derive(Debug)]
 pub struct DbPermissionRequest {
     pub id: String,

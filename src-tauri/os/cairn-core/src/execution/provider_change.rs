@@ -19,7 +19,7 @@ use cairn_models::types::catalog::VerbKind;
 use crate::models::{Model, ModelSelection, SessionStatus};
 use crate::orchestrator::Orchestrator;
 use crate::sessions::queries::RotationCommit;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// The selection a model edit stores for `requested`: the session offer the
 /// catalog resolves it to, with the native id and provider as the catalog
@@ -203,10 +203,10 @@ async fn set_job_model(db: &LocalDb, job_id: &str, model: Option<&str>) -> Resul
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use cairn_models::types::catalog::{
         claude_models, DiscoveredModel, ProviderModelCatalog, ServedVerb, Wire,
     };

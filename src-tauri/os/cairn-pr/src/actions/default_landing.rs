@@ -1,3 +1,5 @@
+//! Approval-gated execution and recovery for PR landings.
+
 use std::sync::Arc;
 
 use cairn_core::github::api;
@@ -6,11 +8,10 @@ use cairn_core::internal::orchestrator::landing::record::{comment_on_issue, inse
 use cairn_core::internal::orchestrator::landing::request_branch::LANDING_RESERVATION_WAIT;
 use cairn_core::internal::orchestrator::landing::store_merge::prepared_landing_holds;
 use cairn_core::internal::orchestrator::{BranchReservation, Orchestrator};
+use cairn_core::internal::storage::LocalDb;
 use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext};
-use cairn_core::merge_requests::landing_journal::PublicationOutcome;
+use cairn_core::merge_requests::landing_journal::{Publication, PublicationOutcome};
 use cairn_core::security::broker::github::installation_authority;
-use cairn_core_base::landing::Publication;
-use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 
 use super::human_approval::{
@@ -24,14 +25,24 @@ pub(super) use cairn_core::internal::orchestrator::landing::transaction::*;
 pub(super) use cairn_core::merge_requests::landing_journal::PublicationInFlight;
 pub(super) use cairn_core::merge_requests::landing_journal::PublishedLanding;
 
+// ─── The approval-gated landing ────────────────────────────────────────────────────────
+
+/// What an approval-gated landing needs beyond an ordinary one.
 pub(super) struct ApprovalGate<'a> {
     pub db: &'a LocalDb,
     pub enrollment_id: &'a str,
     pub description: Option<String>,
     pub attempt: MergeAttemptJournal<'a>,
+    /// The submitted head the source must be before preparation, for a
+    /// submission-gated agent merge.
     pub submitted_head: Option<&'a str>,
 }
 
+/// Land on the default branch only on the selected phone's approval of exactly
+/// this act. The full prepare-and-prospect loop runs, but the landing executes
+/// once: an approval binds one act, so a moved coordinate ends the attempt
+/// rather than retrying it. Returns a notice when the landing could not yet be
+/// proven to the approvals service.
 pub(super) async fn land_on_default_with_approval(
     orch: &Orchestrator,
     job_id: &str,
@@ -40,7 +51,7 @@ pub(super) async fn land_on_default_with_approval(
     gate: ApprovalGate<'_>,
 ) -> Result<(DefaultLanding, Option<String>), String> {
     let journal = human_approval::AttemptJournal::new(gate.db, gate.attempt, 1);
-    let credential = match cairn_core_base::api::runner_credential() {
+    let credential = match cairn_core::api::runner_credential() {
         Ok(credential) => credential,
         Err(error) => {
             journal
@@ -103,6 +114,7 @@ pub(super) async fn land_on_default_with_approval(
     Ok((approved.landing, notice))
 }
 
+/// The default-branch landing as the approval ceremony drives it.
 struct GatedLanding<'a> {
     orch: &'a Orchestrator,
     job_id: &'a str,
@@ -112,9 +124,16 @@ struct GatedLanding<'a> {
     owner: String,
     repo: String,
     prospect: Option<Prospect>,
+    /// Whether the observed merge result's diff is previewable, for the
+    /// adoption metric; `None` when it could not be judged.
     preview_relevant: Option<bool>,
+    /// The configuration notice judged on the observed merge result.
     config_notice: Option<String>,
+    /// The approval attempt, which names the landing pin.
     attempt_id: &'a str,
+    /// The submitted head the source must be before preparation. Checked at
+    /// observation; execution rebuilds from the observed preparation and
+    /// requires the approved tree, so it lands the same source.
     submitted_head: Option<String>,
 }
 
@@ -162,6 +181,8 @@ impl<'a> GatedLanding<'a> {
     }
 }
 
+/// The approval route of a landing published to origin by a leased
+/// fast-forward of its target, whose evidence is origin's target history.
 const ORIGIN_ROUTE: &str = "origin";
 
 impl LandingWorld for GatedLanding<'_> {
@@ -178,6 +199,8 @@ impl LandingWorld for GatedLanding<'_> {
     async fn observe(&mut self) -> Result<Observation, String> {
         let source = self.merge_context.source_branch.as_str();
         let target = self.merge_context.target_branch.as_str();
+        // Held only while preparing: the approval wait that follows may take
+        // minutes, and `execute` reserves again and compares.
         let reservation = self
             .orch
             .reserve_branches(
@@ -188,10 +211,14 @@ impl LandingWorld for GatedLanding<'_> {
             )
             .await?;
         let reservation = Arc::new(reservation);
+        // Protect only this computation. Approval waiting retains neither a
+        // reclamation lease nor writer authority; execute computes again.
         let _lease = object_lease(&self.store, &self.merge_context)?;
         let mut prospect = None;
         for attempt in 0..MAX_LANDING_ATTEMPTS {
             super::merge_metrics::landing_attempt();
+            // Origin is read up front: a lease refused after the approval
+            // voids the approval itself, which costs far more than a fetch.
             match prepare_prospect(
                 self.orch,
                 self.job_id,
@@ -229,6 +256,8 @@ impl LandingWorld for GatedLanding<'_> {
         })?;
         self.preview_relevant =
             validate_prospect(self.orch, &self.store, &self.merge_context, &prospect).await?;
+        // Judged on the merge result the approval binds; execute lands exactly
+        // that tree or refuses.
         self.config_notice =
             cairn_core::internal::orchestrator::landing::config_preflight::preflight_landing_config(
                 self.orch,
@@ -238,6 +267,7 @@ impl LandingWorld for GatedLanding<'_> {
             )
             .await?;
         let strategy = approval_strategy(self.method, false)?;
+        // Everything below runs with no store lock held.
         let auth = installation_authority(&self.orch.db.local, &self.owner).await?;
         let repository =
             api::fetch_repository(&*self.orch.services.http, &auth, &self.owner, &self.repo)
@@ -268,7 +298,7 @@ impl LandingWorld for GatedLanding<'_> {
             .ok_or_else(|| {
                 format!("`{source}` has no commits to merge that the base does not already hold")
             })?;
-        let merge_base_oid = cairn_core_base::jj::revset_commit_checked(
+        let merge_base_oid = cairn_core::internal::jj::revset_commit_checked(
             &self.store.jj,
             &self.store.path,
             &format!("heads(::{target_tip} & ::{source_tip})"),
@@ -285,10 +315,12 @@ impl LandingWorld for GatedLanding<'_> {
             source_message,
             source_commit_count,
             merge_base_oid,
+            // Approval binds the tree. Execution recomputes detached objects
+            // after the wait, without retaining a reclamation lease through it.
             candidate_oid: None,
             result_tree_oid: prospect.merge.tree_hash.clone(),
             strategy,
-            // WHY: worktree teardown owns deleting the source branch.
+            // Nothing deletes the source branch: worktree teardown owns it.
             deletes_branch: false,
             checks: gate_checks(statuses.as_deref(), &source_tip),
         };
@@ -322,6 +354,7 @@ impl LandingWorld for GatedLanding<'_> {
             Ok(lease) => lease,
             Err(error) => return Execution::Refused(error),
         };
+        // ── The final comparison and the local landing, under the store lock ──
         let wait = super::merge_metrics::time(super::merge_metrics::Phase::LockWait);
         let guard = self
             .orch
@@ -332,6 +365,9 @@ impl LandingWorld for GatedLanding<'_> {
             )
             .await;
         drop(wait);
+        // The approval binds the prepared coordinate: it must still hold in
+        // full (source, target and the relationship). Origin's target is held
+        // to it by the publication's lease.
         let moved = coordinate_moved(store, &self.merge_context, &prospect.prepared);
         let holds = match prepared_landing_holds(
             self.orch,
@@ -351,12 +387,15 @@ impl LandingWorld for GatedLanding<'_> {
         {
             return Execution::BoundStateChanged {
                 observed: serde_json::json!({
-                    "sourceOid": cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, source),
-                    "targetOid": cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target),
+                    "sourceOid": cairn_core::internal::jj::bookmark_commit(&store.jj, &store.path, source),
+                    "targetOid": cairn_core::internal::jj::bookmark_commit(&store.jj, &store.path, target),
                     "moved": moved,
                 }),
             };
         }
+        // The approval wait owns no reclamation lease. Recompute from the
+        // still-exact prepared source, on another unpublished index, rather
+        // than depending on an unattached object surviving that wait.
         let prospect = match build_prospect(
             self.orch,
             &self.merge_context,
@@ -397,7 +436,7 @@ impl LandingWorld for GatedLanding<'_> {
             shape: publication_shape(self.method),
             merge_parent: None,
         };
-        let db = match cairn_core_base::routing::owning_db_for_project(
+        let db = match cairn_core::execution::routing::owning_db_for_project(
             &self.orch.db,
             &self.merge_context.project_id,
         )
@@ -458,6 +497,7 @@ impl LandingWorld for GatedLanding<'_> {
             },
         };
         if !self.remote() {
+            // The durable intent precedes the first live coordinate change.
             let moves = [
                 (target, approved.target_oid.as_str(), commit.as_str()),
                 (
@@ -485,12 +525,13 @@ impl LandingWorld for GatedLanding<'_> {
             }
             return landed(commit, reservation, None);
         }
+        // Pin the immutable candidate; both live refs still name preparation.
         let repo_path = self.merge_context.repo_path.as_str();
         if let Err(error) = pin_landing(repo_path, self.attempt_id, &commit) {
             return Execution::Refused(error);
         }
-        // WHY: the publication intent outlives the approval ceremony, so an outcome not recorded
-        // after the ceremony settles stays recoverable.
+        // The exact publication intent also keeps recording failure recoverable
+        // after the ceremony itself has truthfully settled the transport.
         if let Err(error) = reservation_covers(&reservation, store, &self.merge_context) {
             unpin_landing(repo_path, self.attempt_id);
             return Execution::Refused(error);
@@ -505,6 +546,8 @@ impl LandingWorld for GatedLanding<'_> {
             PublishRefs::Target,
         )
         .await;
+        // The store holds the outcome now; nothing below restores operations.
+        // Only an unknown outcome keeps the pin, for recovery.
         if !matches!(publish, Publish::Unknown(_)) {
             unpin_landing(repo_path, self.attempt_id);
         }
@@ -572,6 +615,10 @@ impl LandingWorld for GatedLanding<'_> {
     }
 }
 
+/// Reconcile every approved merge whose outcome was never settled: prove it
+/// landed, find definitive evidence it did not, or leave it `indeterminate`.
+/// Runs at startup and on a slow timer; an attempt still running in this
+/// process is left to the call driving it.
 pub async fn reconcile_approved_merges(orch: &Orchestrator) {
     let db = &orch.db.local;
     let attempts = match human_approval::unsettled_attempts(db).await {
@@ -584,7 +631,7 @@ pub async fn reconcile_approved_merges(orch: &Orchestrator) {
     if attempts.is_empty() {
         return;
     }
-    let credential = match cairn_core_base::api::runner_credential() {
+    let credential = match cairn_core::api::runner_credential() {
         Ok(credential) => credential,
         Err(error) => {
             log::warn!(
@@ -635,6 +682,8 @@ async fn landing_evidence(
         Err(error) => return LandingEvidence::Unknown(error),
     };
     if attempt.route == ORIGIN_ROUTE {
+        // Published by a leased fast-forward: GitHub's merged flag says
+        // nothing about it. Origin's target history is the evidence.
         return super::landing_record::remote_target_evidence(
             orch,
             &context.mr.repo_path,
@@ -644,6 +693,7 @@ async fn landing_evidence(
         )
         .await;
     }
+    // Attempts made before landings left GitHub's merge API.
     if attempt.route == "github" {
         let Some(pr_number) = context.mr.github_pr_number else {
             return LandingEvidence::Unknown("the pull request has no number".to_string());
@@ -681,9 +731,12 @@ async fn landing_evidence(
             Err(error) => LandingEvidence::Unknown(error),
         };
     }
+    // The store fold runs in this process under the store lock and its jj
+    // operation is atomic, so once no call is driving it the target either
+    // advanced with this attempt's fold or did not.
     let store = store_of(orch, &LandingSubject::from(&context));
     let Some(tip) =
-        cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, &context.target_branch)
+        cairn_core::internal::jj::bookmark_commit(&store.jj, &store.path, &context.target_branch)
     else {
         return LandingEvidence::Unknown("the target bookmark is unreadable".to_string());
     };
@@ -692,6 +745,10 @@ async fn landing_evidence(
     })
 }
 
+/// Record what a landing bound: one `landing_allocations` row per value, and a
+/// comment on the issue saying what the branch landed as. Written only after
+/// the landing succeeded; a failure is logged and never undoes the landing,
+/// whose commit already says what it bound.
 pub(super) async fn record_allocations(
     orch: &Orchestrator,
     db: &LocalDb,

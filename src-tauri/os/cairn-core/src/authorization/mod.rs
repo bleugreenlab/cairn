@@ -27,7 +27,6 @@
 //! containment (kernel sandbox denials, sensitive host reads, writes escaping
 //! the project namespace); it no longer stands in for authority.
 
-pub mod attachment_removal;
 pub mod authority_prompt;
 pub mod buckets;
 pub mod containment_grants;
@@ -57,7 +56,7 @@ use cairn_db::storage::authority::NewAuthorizationEvent;
 
 use crate::callback::types::McpCallbackRequest;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 pub use normalize::WORKSPACE_ID;
 
@@ -104,11 +103,11 @@ pub async fn resolve_actor(
     // The run's own rows may live in a team replica, so identity is resolved
     // through the router; the grants are not, so they are read from the private
     // database.
-    let (ctx, run_db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+    let (ctx, run_db) = crate::callback::run_context::lookup_run_routed(&orch.db, request)
         .await
         .ok()?;
     let run_id = ctx.run_id.clone();
-    let node_uri = cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
+    let node_uri = crate::callback::run_context::lookup_home_uri_routed(&orch.db, request)
         .await
         .ok();
     let session_id = session_id_for_run(&run_db, &run_id).await;
@@ -152,7 +151,7 @@ pub async fn mutation_principal(
              who made it, and the request carries no authenticated run or operator identity. \
              Nothing changed: send it from an agent's run, or make the change in the app.",
         )?;
-        let node = cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
+        let node = crate::callback::run_context::lookup_home_uri_routed(&orch.db, request)
             .await
             .map_err(|error| {
                 format!("Refused: the calling run's identity could not be resolved: {error}")
@@ -1102,7 +1101,7 @@ mod tests {
     /// deliberate: the matcher is the part that must be right, and it should be
     /// testable without the machinery around it.
     async fn actor(name: &str) -> AuthorityActor {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         AuthorityActor {
             principal: AuthorityPrincipal {
                 node_uri: Some("cairn://p/cairn/1/1/builder".to_string()),
@@ -1292,7 +1291,7 @@ mod tests {
     /// operator approved "for this turn".
     #[tokio::test]
     async fn the_turn_anchor_comes_from_the_durable_row() {
-        let db = cairn_core_base::storage::migrated_test_db("authz-turn-anchor.db").await;
+        let db = crate::storage::migrated_test_db("authz-turn-anchor.db").await;
         db.write(|conn| {
             Box::pin(async move {
                 conn.execute(

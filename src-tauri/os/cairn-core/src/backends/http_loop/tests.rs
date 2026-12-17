@@ -8,7 +8,7 @@ use super::tools::{
 use super::{HttpUsageExt, TurnToolCall, TurnUsage};
 use crate::agent_process::stream::{TokenCounts, TranscriptEvent};
 use crate::callback::dispatch_types::DispatchOutput;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -336,10 +336,10 @@ fn prepare_tool_call_unrecoverable_truncated_gives_split_guidance() {
 /// layer takes the adapter's backend key explicitly (here `"openrouter"`).
 #[tokio::test]
 async fn streamed_reasoning_then_tool_call_persists_both_events() {
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use cairn_db::turso::params;
 
     let db_dir = tempfile::tempdir().unwrap();
@@ -506,10 +506,10 @@ async fn streamed_reasoning_then_tool_call_persists_both_events() {
 /// only land if what is stored stays byte-for-byte the same.
 #[tokio::test]
 async fn each_familys_usage_persists_as_its_golden() {
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use cairn_db::turso::params;
     use cairn_models::wire::stream::{StreamSink, StreamSummary};
 

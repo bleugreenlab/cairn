@@ -1,5 +1,10 @@
 use super::*;
 
+/// Advance an execution's DAG: claim every pending job whose control-deps are now
+/// satisfied by transitioning it `pending → running` (the single claim point —
+/// scanning only `pending` guarantees each job is claimed exactly once). Emits
+/// db-change events and returns the claimed jobs for the host to spawn / for
+/// `reduce_dag` to dispatch by node type.
 pub fn advance_execution_impl(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -41,6 +46,8 @@ pub fn advance_execution_impl(
     })?;
 
     if !newly_ready.is_empty() {
+        // Emit one fully-scoped set per newly-ready job; the frontend's 75 ms
+        // batch dedupes jobs in the same execution/project to the minimal keys.
         for job in &newly_ready {
             let _ = runtime
                 .emitter

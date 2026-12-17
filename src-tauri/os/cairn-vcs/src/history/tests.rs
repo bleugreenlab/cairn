@@ -30,6 +30,16 @@ fn lines(range: std::ops::Range<usize>, tag: &str) -> String {
     range.map(|n| format!("{tag} {n}\n")).collect()
 }
 
+/// The graph every test reads:
+///
+/// ```text
+/// c0 ─ c1 ─ c2 ─ merge     (main)
+///   ╲ f1 ─ f2 ╱            (feature)
+/// ```
+///
+/// `c0` adds `a.txt` (ten lines) and `b.txt`; `c1` edits `b.txt`; `c2`
+/// rewrites the first five lines of `a.txt`; `f1` and `f2` add and edit
+/// `dir/c.txt`.
 struct Fixture {
     dir: tempfile::TempDir,
     c0: String,
@@ -128,6 +138,8 @@ async fn ancestry_reports_fork_point_containment_and_both_counts() {
     assert!(!capped.behind.capped);
 }
 
+/// The candidates an ambiguous prefix could mean are every visible commit
+/// under it, in either case.
 #[tokio::test]
 async fn commits_with_prefix_names_every_visible_commit_under_it() {
     let f = fixture().await;
@@ -315,6 +327,9 @@ async fn annotate_refuses_what_it_should_not_attribute() {
     ));
 }
 
+/// The path a compiler prints is relative to its own workspace, so it is a
+/// tracked path with its leading directories missing. One tracked file ending
+/// in it is that file; several are named rather than guessed between.
 #[tokio::test]
 async fn annotate_reads_a_missing_path_as_the_one_tracked_file_ending_in_it() {
     let dir = tempfile::tempdir().unwrap();
@@ -374,6 +389,9 @@ async fn a_walk_past_its_deadline_times_out_instead_of_answering_partially() {
     );
 }
 
+/// A path that never matches walks the whole range without yielding a single
+/// entry, so the deadline must be consulted per commit walked, not per commit
+/// returned; otherwise a typo'd path is an unbounded walk.
 #[tokio::test]
 async fn a_path_that_never_matches_is_still_bounded_by_the_deadline() {
     let f = fixture().await;

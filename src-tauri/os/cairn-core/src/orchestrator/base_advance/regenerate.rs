@@ -12,7 +12,7 @@
 //!
 //! When every conflict of a replay falls inside declared globs, preparation
 //! recomputes with the engine taking the branch's bytes for those paths
-//! ([`cairn_core_base::jj::RegenerablePaths`]), inside the replay's own compute budget.
+//! ([`crate::jj::RegenerablePaths`]), inside the replay's own compute budget.
 //! Before installing, it writes one `pending` row per rule under the store lock
 //! ([`record_pending`]), so a branch never carries a taken side without its
 //! marker. A conflict anywhere outside the globs stays a conflict exactly as
@@ -83,7 +83,7 @@ use crate::fleet::{CellPriority, MutationPolicy};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::merge_queue::seal::RegeneratedPaths;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 pub(crate) const PENDING: &str = "pending";
 pub(crate) const RUNNING: &str = "running";
@@ -261,11 +261,9 @@ const COLUMNS: &str =
      base_commit, state, request_id, failure_json, commit_id, dispatches, created_ms, updated_ms, \
      install_group";
 
-fn parse_row(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Regeneration> {
+fn parse_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<Regeneration> {
     let decode = |column: &str, json: String| {
-        cairn_core_base::storage::DbError::internal(format!(
-            "branch_regenerations.{column}: {json}"
-        ))
+        crate::storage::DbError::internal(format!("branch_regenerations.{column}: {json}"))
     };
     let rule_json = row.text(4)?;
     let stale_json = row.text(5)?;
@@ -402,7 +400,7 @@ pub(crate) async fn record_install(
                     match rows.next().await? {
                         Some(row) => ids.push(row.get::<i64>(0)?),
                         None => {
-                            return Err(cairn_core_base::storage::DbError::internal(
+                            return Err(crate::storage::DbError::internal(
                                 "the inserted regeneration has no id",
                             ))
                         }
@@ -906,11 +904,10 @@ async fn tree_at(
     store: &Path,
     commit: &str,
 ) -> Result<HashMap<String, String>, String> {
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (store, commit) = (store.to_path_buf(), commit.to_string());
     tokio::task::spawn_blocking(move || {
-        cairn_core_base::jj::tree_entries(&jj, &store, &commit)
-            .map(|entries| entries.into_iter().collect())
+        crate::jj::tree_entries(&jj, &store, &commit).map(|entries| entries.into_iter().collect())
     })
     .await
     .map_err(|error| error.to_string())?
@@ -922,12 +919,12 @@ async fn read_head(
     store: &Path,
     branch: &str,
 ) -> Result<(String, HashMap<String, String>), String> {
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (store, name) = (store.to_path_buf(), branch.to_string());
     tokio::task::spawn_blocking(move || {
-        let head = cairn_core_base::jj::bookmark_commit(&jj, &store, &name)
+        let head = crate::jj::bookmark_commit(&jj, &store, &name)
             .ok_or_else(|| format!("`{name}` has no bookmark"))?;
-        let entries = cairn_core_base::jj::tree_entries(&jj, &store, &head)?;
+        let entries = crate::jj::tree_entries(&jj, &store, &head)?;
         Ok((head, entries.into_iter().collect()))
     })
     .await
@@ -1024,9 +1021,9 @@ pub async fn merging_head(
     branch: &str,
 ) -> Option<String> {
     let row = latest(db, project_id, branch).await.ok().flatten()?;
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (store, name) = (PathBuf::from(&row.store_path), branch.to_string());
-    tokio::task::spawn_blocking(move || cairn_core_base::jj::bookmark_commit(&jj, &store, &name))
+    tokio::task::spawn_blocking(move || crate::jj::bookmark_commit(&jj, &store, &name))
         .await
         .ok()
         .flatten()
@@ -1167,7 +1164,7 @@ pub(crate) async fn failed_lane_lines(
     if failed_lanes.is_empty() {
         return Vec::new();
     }
-    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
         return Vec::new();
     };
     let found = db
@@ -1200,7 +1197,7 @@ pub(crate) async fn failed_lane_lines(
         .iter()
         .map(|(row, _)| (row.store_path.clone(), row.base_commit.clone()))
         .collect();
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let contracts = tokio::task::spawn_blocking(move || {
         use crate::config::project_source::{resolve, Revision};
         use crate::config::tree_readers::JjStoreTree;
@@ -1326,15 +1323,13 @@ pub async fn redispatch(
              regenerable path"
         ));
     };
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (path, name) = (store.to_path_buf(), branch.to_string());
-    let head = tokio::task::spawn_blocking(move || {
-        cairn_core_base::jj::bookmark_commit(&jj, &path, &name)
-    })
-    .await
-    .ok()
-    .flatten()
-    .ok_or_else(|| format!("`{branch}` has no head in the project store"))?;
+    let head = tokio::task::spawn_blocking(move || crate::jj::bookmark_commit(&jj, &path, &name))
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| format!("`{branch}` has no head in the project store"))?;
     let ids = record_install(
         &db,
         project_id,
@@ -2009,7 +2004,7 @@ fn released(orch: &Orchestrator, row: &Regeneration) {
         return;
     };
     cairn_common::task::spawn_on(&runtime, async move {
-        let Ok(db) = cairn_core_base::routing::owning_db_for_project(&orch.db, &project_id).await
+        let Ok(db) = crate::execution::routing::owning_db_for_project(&orch.db, &project_id).await
         else {
             return;
         };
@@ -2063,13 +2058,13 @@ pub(crate) async fn candidate_job(
     orch: &Orchestrator,
     project_id: &str,
 ) -> Result<CandidateRegenerationJob, String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let (project_key, repository) = project_repository(&db, project_id).await?;
     Ok(CandidateRegenerationJob {
         project_id: project_id.to_string(),
-        store: cairn_core_base::jj::project_store_dir(&orch.config_dir, &repository),
+        store: crate::jj::project_store_dir(&orch.config_dir, &repository),
         repository,
         project_key,
         owner_job_id: None,
@@ -2240,7 +2235,7 @@ pub(crate) async fn regenerate_at(
 /// regenerating the same commit never share a lease's identity.
 fn candidate_requester(rule: &LandingRegenerateRule) -> String {
     let rule = serde_json::to_string(rule).unwrap_or_else(|_| rule.paths.join("\n"));
-    let digest = cairn_codec::transfer::content_sha256(rule.as_bytes());
+    let digest = crate::orchestrator::object_plane::content_sha256(rule.as_bytes());
     format!("merge-queue-regenerate:{}", &digest[..16])
 }
 
@@ -2270,7 +2265,7 @@ async fn run_lease(
     job: &CandidateRegenerationJob,
     lease: &LeaseAt<'_>,
 ) -> Result<LeaseRan, String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &job.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &job.project_id)
         .await
         .map_err(|error| {
             format!(
@@ -2516,7 +2511,7 @@ async fn placement_platforms(
     )
     .await
     .map_err(|error| format!("the project's config source is unavailable: {error}"))?;
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (store, commit) = (store.to_path_buf(), commit.to_string());
     let checks =
         tokio::task::spawn_blocking(move || checks_at(&context.source(), &jj, &store, &commit))
@@ -2528,7 +2523,7 @@ async fn placement_platforms(
 /// The checks `source` declares at `commit` in `store`.
 fn checks_at(
     source: &crate::config::project_source::ProjectConfigSource<'_>,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     commit: &str,
 ) -> Result<HashMap<String, CheckCommand>, String> {
@@ -2704,7 +2699,7 @@ mod tests {
     const BRANCH: &str = "agent/regen";
 
     async fn db(name: &str) -> Arc<LocalDb> {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, \
              created_at, updated_at) VALUES ('proj-1', 'default', 'P', 'proj', '/r', 'main', 1, 1);"
@@ -2771,7 +2766,7 @@ mod tests {
             "a Workspace project without its store refuses: {storeless:?}"
         );
 
-        cairn_core_base::project_config_store::ProjectConfigStore::initialize(
+        crate::config::project_config_store::ProjectConfigStore::initialize(
             home.path(),
             PROJECT,
             &cairn_common::identity::PrincipalRef::Machine {

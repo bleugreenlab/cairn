@@ -1,3 +1,14 @@
+//! `cairn://posts` — the workspace post corpus, and the windows onto it.
+//!
+//! Scope is a relevance tag, not a confidentiality boundary. It decides what an
+//! UNADDRESSED read of the whole corpus is worth showing — the same judgement
+//! that decides which feeds a post lands in, which project timelines render it,
+//! and which homes it may wake. It is not an ACL: a post named deliberately
+//! stays readable from anywhere, exactly as another project's issues do.
+//! [`read_corpus`] applies the window; [`read_posts`] with
+//! [`PostScope::Project`] and [`read_post`] are the addressed surfaces, and
+//! neither narrows by caller.
+
 use cairn_core::internal::resource_support::posts::{
     find_post_comment, render_comment, render_post, PostContext, PostForm,
 };
@@ -6,8 +17,10 @@ use cairn_common::query::QueryParam;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core_base::storage::{LocalDb, PostScope};
+use cairn_core::internal::storage::{LocalDb, PostScope};
 
+/// The page a model-facing read of a posts collection gets without `limit`,
+/// and the most it gets with one.
 const DEFAULT_LIMIT: usize = 50;
 const MAX_LIMIT: usize = 100;
 
@@ -18,8 +31,12 @@ fn value<'a>(params: &'a [QueryParam], key: &str) -> Option<&'a str> {
         .map(|param| param.value.as_str())
 }
 
+/// A posts read: its page (`offset` posts skipped, at most `limit` shown),
+/// and whether `format=json` was asked for.
 struct PostsQuery {
     offset: usize,
+    /// The requested `limit` (never zero); the read's [`ReadLimits`] decide
+    /// what an absent one means.
     limit: Option<usize>,
     json: bool,
 }
@@ -62,6 +79,26 @@ fn options(params: &[QueryParam]) -> Result<PostsQuery, String> {
     })
 }
 
+/// The project whose window a caller of `cairn://posts` reads the corpus
+/// through, or `None` when the caller stands in no project at all.
+///
+/// An agent stands in exactly one project, so its corpus is the workspace-wide
+/// posts plus its own project's — the same window `list_project_post_timeline`
+/// renders for the desktop and the same rule wake routing applies at delivery.
+/// A request carrying no run identity is the operator's own (the desktop app and
+/// `cairn read` from a shell carry no `CAIRN_RUN_ID`); an operator holds no
+/// project jurisdiction, so there is no other project's post to leave out and
+/// the whole corpus is theirs.
+///
+/// Fail-closed on identity: a request that DOES claim a run must resolve to a
+/// project or the read errors. Degrading an unresolvable agent identity to the
+/// unfiltered corpus would make a broken run row indistinguishable from an
+/// operator, which is precisely the direction that must never be guessed. A run
+/// that resolves always carries a project — [`lookup_run_routed`] reaches its
+/// project through an inner join on `jobs.project_id` — so "resolved but
+/// project-less" is not a reachable state and is not special-cased into one.
+///
+/// [`lookup_run_routed`]: cairn_core::internal::callback::run_context::lookup_run_routed
 async fn corpus_window(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -73,14 +110,19 @@ async fn corpus_window(
     {
         return Ok(None);
     }
-    let (run, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
-    // WHY: posts are workspace-private and never sync, so the scope id comes
-    // from the local database `create_post` stamped it from, not the routed one.
-    cairn_core_base::run_context::project_id_by_key(&orch.db.local, &run.project_key)
+    let (run, _) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    // A post's scope is a `projects` row in the LOCAL database — posts are
+    // workspace-private and do not sync — so the id the window compares against
+    // must come from the same database `create_post` stamped it from, not from
+    // the (possibly team) replica that owns the run's rows. Same derivation the
+    // feed uses, for the same reason.
+    cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, &run.project_key)
         .await
         .map(Some)
 }
 
+/// `cairn://posts` — the corpus as the caller may see it.
 pub(super) async fn read_corpus(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -92,6 +134,7 @@ pub(super) async fn read_corpus(
         .map(|page| page.body)
 }
 
+/// [`read_corpus`] as a page of posts the read view continues in posts.
 pub(super) async fn corpus_page(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -102,13 +145,23 @@ pub(super) async fn corpus_page(
         Ok(Some(project_id)) => {
             posts_page(
                 &orch.db.local,
+                Some(orch),
                 PostScope::VisibleTo(&project_id),
                 params,
                 limits,
             )
             .await
         }
-        Ok(None) => posts_page(&orch.db.local, PostScope::Corpus, params, limits).await,
+        Ok(None) => {
+            posts_page(
+                &orch.db.local,
+                Some(orch),
+                PostScope::Corpus,
+                params,
+                limits,
+            )
+            .await
+        }
         Err(error) => Err(format!(
             "Failed to read posts: this request carries a run identity Cairn cannot resolve to a \
              project, so the corpus window it may see is unknown. A read is not widened to the \
@@ -119,17 +172,22 @@ pub(super) async fn corpus_page(
 
 pub(super) async fn read_posts(
     db: &LocalDb,
+    orch: Option<&Orchestrator>,
     scope: PostScope<'_>,
     params: &[QueryParam],
     limits: ReadLimits,
 ) -> Result<String, String> {
-    posts_page(db, scope, params, limits)
+    posts_page(db, orch, scope, params, limits)
         .await
         .map(|page| page.body)
 }
 
+/// One page of a posts collection, newest first. A limited page reads one post
+/// past itself so the footer can say whether more follow, without counting the
+/// scope; an unlimited one is every post past `offset`.
 pub(super) async fn posts_page(
     db: &LocalDb,
+    orch: Option<&Orchestrator>,
     scope: PostScope<'_>,
     params: &[QueryParam],
     limits: ReadLimits,
@@ -155,7 +213,7 @@ pub(super) async fn posts_page(
     } else if posts.is_empty() {
         ("# Posts\n\nNo posts found.".to_string(), Some(Vec::new()))
     } else {
-        let context = PostContext::resolve(db, &posts).await;
+        let context = PostContext::resolve(db, orch, &posts).await;
         let mut body = "# Posts\n\n".to_string();
         let mut ends = Vec::with_capacity(shown);
         for (index, post) in posts.iter().enumerate() {
@@ -205,11 +263,13 @@ pub async fn read_post(
     if json {
         return Ok(serde_json::json!({"post": post, "comments": comments}).to_string());
     }
-    let context = PostContext::resolve(db, std::slice::from_ref(&post)).await;
+    let context = PostContext::resolve(db, orch, std::slice::from_ref(&post)).await;
     let mut post = post;
     if let Some(orch) = orch {
         cairn_core::posts::attach_routing(orch, std::slice::from_mut(&mut post)).await;
     }
+    // How routes delivered the post, by reference to their firings; a post no
+    // route delivered says nothing rather than claiming it was not relevant.
     let routing: String = post
         .routing
         .iter()
@@ -224,7 +284,7 @@ pub async fn read_post(
         .collect();
     let mut output = format!("# {}\n\n{}\n\n- Post: cairn://posts/{id}\n- Scope: {}\n- Author: {}\n- Created: {}\n{routing}\n## Comments\n",
         post.title.as_deref().unwrap_or("Untitled"), post.content,
-        context.scope(post.project_id.as_deref()),
+        context.scope(post.project_id.as_deref(), post.camp_id.as_deref()),
         context.author(&post.author, &post.appearance), cairn_core::internal::clock::age(post.created_at));
     if comments.is_empty() {
         output.push_str("\nNo comments.\n");
@@ -236,6 +296,8 @@ pub async fn read_post(
     Ok(output)
 }
 
+/// `cairn://posts/{id}/comments/{cid}` — one comment, under the header of the
+/// post it answers, so a cited comment reads with its context.
 pub(super) async fn read_post_comment(
     db: &LocalDb,
     post_id: i64,
@@ -255,7 +317,7 @@ pub(super) async fn read_post_comment(
         }
         Err(error) => return Err(error),
     };
-    let context = PostContext::resolve(db, std::slice::from_ref(&post)).await;
+    let context = PostContext::resolve(db, None, std::slice::from_ref(&post)).await;
     Ok(format!(
         "# On [{}](cairn://posts/{post_id})\n\n{}",
         post.title.as_deref().unwrap_or("Untitled"),
@@ -275,8 +337,11 @@ mod tests {
 
     const NODE: &str = "cairn://p/cairn/4198/1/builder";
     const RUN: &str = "d575806b-1a4d-4a1e-9b0e-2f3c4d5e6f70";
+    /// A project row id, in the shape the scope column actually holds.
     const PROJECT: &str = "00ace0d0-24a5-4700-83ba-cc719c63f43c";
 
+    /// The principal and appearance an agent's own post is stamped with — the
+    /// same shape `mutations::dispatch::posts` mints from a live run.
     fn agent() -> (PrincipalRef, AppearanceSnapshot) {
         let author = PrincipalRef::Agent {
             node: NODE.to_string(),
@@ -309,7 +374,7 @@ mod tests {
     }
 
     async fn fixture() -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db("posts-rendering.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("posts-rendering.db").await;
         db.execute_script(format!(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
              VALUES ('{PROJECT}', 'default', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);"
@@ -323,6 +388,7 @@ mod tests {
         let (author, appearance) = agent();
         db.create_post(CreatePost {
             project_id: project_id.map(str::to_string),
+            camp_id: None,
             title: Some(title.to_string()),
             content: format!("{title} body"),
             author,
@@ -333,6 +399,9 @@ mod tests {
         .id
     }
 
+    /// The epoch is what a machine consumer wants, so `format=json` keeps it
+    /// numeric. Rendering for a person and projecting for a program are
+    /// different jobs, and this change is only the first one.
     #[tokio::test]
     async fn the_json_projection_keeps_the_epoch_a_number() {
         let db = fixture().await;
@@ -354,6 +423,9 @@ mod tests {
         assert_eq!(parsed["post"]["createdAt"], created_at);
     }
 
+    /// One post and its comments resolve the same way the collection does, and
+    /// `format=json` stays the lossless projection of what is persisted — the
+    /// run id and the row-id scope included.
     #[tokio::test]
     async fn a_single_post_resolves_its_comments_while_json_stays_lossless() {
         let db = fixture().await;

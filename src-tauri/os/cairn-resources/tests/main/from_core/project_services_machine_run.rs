@@ -1,20 +1,34 @@
+//! Moved from cairn-core `project_services/supervisor_tests.rs`: a
+//! machine-service call made as a `run` item, through the run handler, to a
+//! scripted service the supervisor places on its serving machines. The
+//! supervisor harness is core's test-utils fixture, on an orchestrator with
+//! this binary's colocated test executor attached.
+
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::project_services::supervisor::testing::*;
 use cairn_core::internal::project_services::supervisor::*;
 use serde_json::{json, Value};
 use std::sync::{Arc, Mutex as StdMutex};
 
+/// The probe pack's native service on `machines`, supervised on an
+/// orchestrator with this binary's colocated test executor attached.
 async fn machine_harness(transport: &str, machines: &[&str]) -> MachineHarness {
     let (temp, _db, orch) = crate::common::resource_orchestrator_fixture().await;
     crate::common::attach_test_executor(&orch);
     machine_harness_on(harness_on(orch, temp).await, transport, machines)
 }
 
+/// A gateway that answers every placed call at once and records which
+/// machine's facade each one went to, with the bound it was handed.
 #[derive(Default)]
 struct PlacedCalls {
     calls: StdMutex<Vec<(String, String, Option<u32>)>>,
+    /// How long each call takes. It holds `slot` meanwhile, as the real
+    /// gateway holds a machine's one connection for the whole call.
     delay: StdMutex<std::time::Duration>,
     slot: tokio::sync::Mutex<()>,
+    /// A call whose future was dropped before it answered, which is what
+    /// cancels the request at a real resident.
     abandoned: std::sync::atomic::AtomicBool,
 }
 
@@ -24,6 +38,7 @@ impl PlacedCalls {
     }
 }
 
+/// Marks its call abandoned when dropped before it is disarmed.
 struct Unanswered<'a>(&'a std::sync::atomic::AtomicBool, bool);
 
 impl Drop for Unanswered<'_> {
@@ -103,6 +118,9 @@ impl cairn_core::internal::gateway::McpGateway for PlacedCalls {
     async fn close_session(&self, _: &str) {}
 }
 
+/// The pack `kit`, installed in the workspace from a bundle, shipping the
+/// MCP-speaking service `probe` and the machine-service entry `probe-mcp`
+/// that reaches it, selected and running on each of `serving`.
 async fn served_harness(
     machines: &[&str],
     serving: &[&str],
@@ -127,8 +145,8 @@ async fn served_harness(
     )
     .unwrap();
     cairn_packs::sync_one_pack(
-        &cairn_core_base::services::RealGitClient,
-        &cairn_core_base::services::RealFileSystem,
+        &cairn_core::internal::services::RealGitClient,
+        &cairn_core::internal::services::RealFileSystem,
         resources.path(),
         &m.h.orch.config_dir,
         "kit",
@@ -146,6 +164,7 @@ async fn served_harness(
     (m, resources, gateway)
 }
 
+/// The text of a `run` call's envelope.
 async fn run_batch(h: &Harness, payload: Value) -> String {
     let envelope = cairn_mcp::handlers::run::handle_run(
         &h.orch,
@@ -171,6 +190,8 @@ async fn one_serving_machine_takes_a_call_with_no_selector() {
     )
     .await;
     assert!(out.contains("look answered on kit/probe@alpha"), "{out}");
+    // The declared bound reaches the resident unclamped: a machine-service
+    // call runs to its own timeout like any MCP-tool item, past the window.
     assert_eq!(
         gateway.calls(),
         [(
@@ -181,6 +202,8 @@ async fn one_serving_machine_takes_a_call_with_no_selector() {
     );
 }
 
+/// Two serving machines and no selector: refused naming both, and nothing
+/// reaches either resident, not even the items the refusal would not need.
 #[tokio::test]
 async fn several_serving_machines_and_no_selector_run_nothing() {
     let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha", "beta"]).await;
@@ -209,9 +232,15 @@ async fn several_serving_machines_and_no_selector_run_nothing() {
     assert_eq!(machines, ["kit/probe@beta", "kit/probe@beta"]);
 }
 
+/// A machine named by a string serves the batch its object would: the same
+/// resident takes every call, the string's reply carries one shorthand note,
+/// and a name no machine answers to reaches no resident.
 #[tokio::test]
 async fn a_named_string_routes_machine_service_calls_as_its_object_does() {
     let (m, _resources, gateway) = served_harness(&["alpha", "beta"], &["alpha", "beta"]).await;
+    // The harness's machines are a machine-service view only; in production a
+    // serving machine is a fleet executor, which is where a string selector's
+    // name is confirmed.
     let _beta = m.h.orch.fleet.attach_reported_machine_for_test("beta", &[]);
     let commands = json!([
         {"target": "cairn://mcp/probe-mcp/look"},
@@ -255,6 +284,7 @@ async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those
     .await;
     assert!(gateway.calls().is_empty());
 
+    // The selector chooses a machine only for machine-service calls.
     run_batch(
         &m.h,
         json!({
@@ -269,6 +299,7 @@ async fn a_selector_naming_a_machine_that_does_not_serve_is_refused_naming_those
     assert!(gateway.calls().is_empty());
 }
 
+/// A call to a server no machine serves reaches no resident.
 #[tokio::test]
 async fn a_machine_service_with_no_serving_machine_reads_and_refuses_by_machine() {
     let (m, _resources, gateway) = served_harness(&["alpha"], &[]).await;
@@ -281,6 +312,10 @@ async fn a_machine_service_with_no_serving_machine_reads_and_refuses_by_machine(
     assert!(gateway.calls().is_empty());
 }
 
+/// Option A of cairn/5991: a machine-service call declared longer than the
+/// synchronous window parks its batch, keeps running on the resident while the
+/// turn is parked, and the parked call resumes with its result. It is never
+/// cut at the window, and the resident is handed the declared bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_long_machine_service_call_parks_and_resumes_with_its_result() {
     use cairn_mcp::handlers::run::host_batch_testing as batches;
@@ -334,6 +369,9 @@ async fn a_long_machine_service_call_parks_and_resumes_with_its_result() {
     );
 }
 
+/// A machine waiting for its operator has its resident up, so a call that
+/// names it reaches it (Axon's `permit`, which asks for the grant). It never
+/// serves a call that does not name it.
 #[tokio::test]
 async fn a_machine_waiting_for_its_operator_takes_a_call_that_names_it() {
     let (m, _resources, gateway) = served_harness(&["alpha"], &[]).await;

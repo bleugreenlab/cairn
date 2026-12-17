@@ -302,14 +302,13 @@ pub async fn submit_merge_queue_batch(
     let project = project_facts(&db, &project_id).await?;
     let repository = std::path::PathBuf::from(&project.repo_path);
     let tree = {
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         let config_dir = orch.config_dir.clone();
         let repository = repository.clone();
         let candidate = candidate_sha.clone();
         tokio::task::spawn_blocking(move || {
-            let coordinated =
-                cairn_core_base::jj::coordinate_repository(&jj, &config_dir, &repository)?;
-            cairn_core_base::jj::logical_tree_hash(&jj, &coordinated, &candidate)
+            let coordinated = crate::jj::coordinate_repository(&jj, &config_dir, &repository)?;
+            crate::jj::logical_tree_hash(&jj, &coordinated, &candidate)
         })
         .await
         .map_err(|error| format!("resolve the candidate's tree: {error}"))?

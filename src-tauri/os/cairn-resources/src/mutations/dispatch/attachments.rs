@@ -1,3 +1,21 @@
+//! The two actions on one durable attachment: materialize, and remove.
+//!
+//! Reading an attachment gives an agent its bytes, which is what a read is for.
+//! Some tools want a filesystem path instead, and the honest way to give them one
+//! is to copy the immutable object into whichever cell the calling run actually
+//! holds — local or remote, the run's own — and hand back that cell-local path,
+//! stated as ephemeral. Materialization follows placement. It never asks a run to
+//! pin itself to the machine the upload happened on, which is the whole defect
+//! this family exists to close.
+//!
+//! Removal deletes the stored bytes and leaves a tombstone on every address
+//! (`attachments::remove_attachment`). It is the operator's to allow: an agent's
+//! delete names its authority request ahead of any side effect
+//! ([`attachment_removal_authority`], called from `authorization::prepare`), the
+//! write handler raises the operator's card when no grant covers it, and the
+//! dispatch arm re-derives the same request and authorizes it, consuming a once
+//! grant, just before the removal. The tombstone cites the journal row.
+
 use super::super::{build_failure, payload_non_empty_str, target_resource_for_request};
 use cairn_common::authorization::AuthorityDecision;
 use cairn_core::authorization::normalize;
@@ -5,9 +23,10 @@ use cairn_core::authorization::prepare::Prepared;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_uri::{AttachmentRef, AttachmentScopeRef, CairnResource};
 
+/// One stored object, by either spelling of its address.
 fn stored_object(resource: &CairnResource) -> Option<(&str, &AttachmentRef)> {
     match resource {
         CairnResource::ProjectAttachment { project, reference }
@@ -69,9 +88,12 @@ async fn materialize(
              attachments/{n} address, which names the record that carries the file name",
         ));
     };
-    let (run, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .map_err(|error| build_failure(index, item, error))?;
+    // The run is what binds this write to a cell: materialization lands where the
+    // caller executes, and a caller with no run has no cell to land in.
+    let (run, db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .map_err(|error| build_failure(index, item, error))?;
     if !run.project_key.eq_ignore_ascii_case(project) {
         return Err(build_failure(
             index,
@@ -80,7 +102,7 @@ async fn materialize(
         ));
     }
     let fetched =
-        cairn_core_base::attachments::fetch_attachment(&db, &run.project_id, project, reference)
+        cairn_core::attachments::fetch_attachment(&db, &run.project_id, project, reference)
             .await
             .map_err(|error| build_failure(index, item, error.to_string()))?;
 
@@ -103,6 +125,8 @@ async fn materialize(
     )
     .await
     .map_err(|error| build_failure(index, item, error))?;
+    // Acquisition is idempotent, so this joins the cell the run's batches,
+    // REPLs, and terminals already share rather than creating a second one.
     let fence = cairn_core::internal::fleet::residency::acquire(orch, acquisition)
         .await
         .map_err(|refusal| build_failure(index, item, refusal.diagnostic))?;
@@ -128,6 +152,8 @@ async fn materialize(
     ))
 }
 
+/// A delete on a stored object, as asked: the record, the reason, and whether
+/// other references to the same bytes go too.
 struct RemovalAsk {
     scope: AttachmentScopeRef,
     ordinal: i32,
@@ -176,10 +202,18 @@ async fn owning_db(
     project: &str,
 ) -> Result<(std::sync::Arc<LocalDb>, String), String> {
     let db = orch.db.for_project(project).await;
-    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
+    let project_id =
+        cairn_core::internal::callback::run_context::project_id_by_key(&db, project).await?;
     Ok((db, project_id))
 }
 
+/// The authority a delete on a stored object crosses, for
+/// `authorization::prepare`: `None` unless the change is one.
+///
+/// Everything no approval could change is settled here first, so the operator
+/// is never asked to approve a removal that would then be refused: a missing
+/// reason, a permalink, an unregistered address, shared bytes not included. An
+/// address already removed crosses nothing, and the dispatch arm reports it.
 pub(crate) async fn attachment_removal_authority(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -200,7 +234,7 @@ pub(crate) async fn attachment_removal_authority(
         Ok(resolved) => resolved,
         Err(error) => return Some(Prepared::Invalid(error)),
     };
-    match cairn_core_base::attachments::removal_preflight(
+    match cairn_core::attachments::removal_preflight(
         &db,
         &orch.db.local,
         &project_id,
@@ -235,7 +269,7 @@ async fn remove(
     let (db, project_id) = owning_db(orch, project)
         .await
         .map_err(|error| build_failure(index, item, error))?;
-    let preflight = cairn_core_base::attachments::removal_preflight(
+    let preflight = cairn_core::attachments::removal_preflight(
         &db,
         &orch.db.local,
         &project_id,
@@ -282,6 +316,9 @@ async fn remove(
         .map_err(|error| build_failure(index, item, error))?;
     match decision {
         AuthorityDecision::AllowedByGrant { .. } => {}
+        // Policy classifies every stored object as a boundary, so a direct
+        // decision means classification and this door disagree. Refused rather
+        // than trusted: a removal is not undoable.
         AuthorityDecision::Direct => {
             return Err(build_failure(
                 index,
@@ -310,14 +347,14 @@ async fn remove(
                 .map(|run| format!("run {run}"))
         })
         .unwrap_or_else(|| "an agent run".to_string());
-    let outcome = cairn_core_base::attachments::remove_attachment(
+    let outcome = cairn_core::attachments::remove_attachment(
         &db,
         &orch.db.local,
         &project_id,
         project,
         &ask.scope,
         ask.ordinal,
-        &cairn_core_base::attachments::RemovalRequest {
+        &cairn_core::attachments::RemovalRequest {
             removed_by: format!("{remover}, with the operator's approval"),
             reason: ask.reason,
             decision_id,

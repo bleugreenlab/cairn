@@ -72,7 +72,7 @@ pub mod models;
 mod models_aliases;
 pub mod object_plane;
 pub mod parent_wake;
-pub(crate) mod pipe_floor;
+mod pipe_floor;
 pub mod provider_pool;
 pub mod recipes;
 pub mod replay_base;
@@ -118,9 +118,11 @@ use tokio::sync::broadcast;
 use tokio::sync::Mutex as TokioMutex;
 
 use crate::agent_process::process::AgentProcessState;
+use crate::api::ApiConfig;
 use crate::backends::backend_for_name;
 use crate::callback::auth::McpAuthState;
 use crate::credentials::{CredentialStore, CredentialStoreHandle};
+use crate::db::DbState;
 use crate::effects::executor::EffectExecutor;
 use crate::effects::types::WorkflowEffect;
 use crate::embeddings::{
@@ -130,15 +132,13 @@ use crate::embeddings::{
 use crate::gateway::McpGateway;
 use crate::models::{get_latest_context_token_event, ContextTokenState, TriggerEvent};
 use crate::notify::Notifier;
-use cairn_core_base::api::ApiConfig;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::{ChildProcess, PtyState, Services};
+use crate::services::{ChildProcess, PtyState, Services};
 use cairn_models::types::catalog::ProviderModelCatalog;
 use cairn_models::types::usage::ProviderUsageSnapshot;
 
+pub use crate::account::AnonDeviceManager;
 pub use account_manager::AccountManager;
 pub use attention::{AttentionEvent, AttentionFact, AttentionFactKey};
-pub use cairn_core_base::account::AnonDeviceManager;
 
 type CallSettlementLocks = HashMap<(String, String), Arc<Mutex<()>>>;
 
@@ -165,8 +165,6 @@ pub(crate) type ProviderUsageCaptures = Arc<Mutex<HashSet<(String, String)>>>;
 
 pub struct OrchestratorBuilder {
     db: Arc<DbState>,
-    bucket_store: Option<Arc<crate::buckets::BucketBlobStore>>,
-    remote_archive: Option<Arc<cairn_core_base::archival::remote::RemoteArchive>>,
     services: Arc<Services>,
     surfaces: crate::surface_ports::SurfacePorts,
     process_state: Arc<AgentProcessState>,
@@ -178,7 +176,7 @@ pub struct OrchestratorBuilder {
     run_completions: broadcast::Sender<String>,
     prompt_responses: broadcast::Sender<(String, crate::resource_support::values::AnsweredPrompt)>,
     browser_bridge_responses: broadcast::Sender<(String, String)>,
-    browser_nav_events: broadcast::Sender<cairn_core_base::browsers::BrowserNavEvent>,
+    browser_nav_events: broadcast::Sender<crate::browsers::BrowserNavEvent>,
     trigger_events: broadcast::Sender<TriggerEvent>,
     attention_changed: broadcast::Sender<AttentionEvent>,
     containment_grants: Arc<crate::authorization::containment_grants::ContainmentGrants>,
@@ -200,7 +198,7 @@ pub struct OrchestratorBuilder {
     hold_sources: Arc<crate::notifications::HoldRegistry>,
     api_config: ApiConfig,
     effect_tx: Option<tokio::sync::mpsc::UnboundedSender<WorkflowEffect>>,
-    browser_command_tx: Option<cairn_core_base::browsers::BrowserCommandTx>,
+    browser_command_tx: Option<crate::browsers::BrowserCommandTx>,
     model_catalog: Arc<RwLock<HashMap<String, ProviderModelCatalog>>>,
     catalog_rediscovery: bool,
     host_memory: Arc<dyn crate::agent_process::memory::MemoryProbe>,
@@ -214,7 +212,7 @@ pub struct OrchestratorBuilder {
     automatic_compute_budget: std::time::Duration,
     boot_at: i64,
     startup_readiness: startup_readiness::StartupReadiness,
-    host_network: Arc<cairn_core_base::services::host_network::HostNetwork>,
+    host_network: Arc<crate::services::host_network::HostNetwork>,
     library: crate::library::LibraryContext,
 }
 
@@ -414,8 +412,6 @@ impl OrchestratorBuilder {
 
         Self {
             db,
-            bucket_store: None,
-            remote_archive: None,
             services,
             surfaces,
             process_state,
@@ -462,7 +458,7 @@ impl OrchestratorBuilder {
             context_token_snapshots: Arc::new(RwLock::new(HashMap::new())),
             recent_turn_end_check_requests,
             artifact_revision_quiet: crate::execution::artifact_revisions::DEFAULT_QUIET_PERIOD,
-            automatic_compute_budget: cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET,
+            automatic_compute_budget: crate::jj::BACKGROUND_RECONCILE_BUDGET,
             boot_at: chrono::Utc::now().timestamp(),
             startup_readiness: startup_readiness::StartupReadiness::ready(),
             host_network: Arc::default(),
@@ -474,22 +470,9 @@ impl OrchestratorBuilder {
     /// it reports. Nothing samples it unless the host starts its workers.
     pub fn host_network(
         mut self,
-        host_network: Arc<cairn_core_base::services::host_network::HostNetwork>,
+        host_network: Arc<crate::services::host_network::HostNetwork>,
     ) -> Self {
         self.host_network = host_network;
-        self
-    }
-
-    pub fn bucket_store(mut self, store: Option<Arc<crate::buckets::BucketBlobStore>>) -> Self {
-        self.bucket_store = store;
-        self
-    }
-
-    pub fn remote_archive(
-        mut self,
-        archive: Option<Arc<cairn_core_base::archival::remote::RemoteArchive>>,
-    ) -> Self {
-        self.remote_archive = archive;
         self
     }
 
@@ -715,7 +698,7 @@ impl OrchestratorBuilder {
 
     pub fn browser_command_tx(
         mut self,
-        browser_command_tx: Option<cairn_core_base::browsers::BrowserCommandTx>,
+        browser_command_tx: Option<crate::browsers::BrowserCommandTx>,
     ) -> Self {
         self.browser_command_tx = browser_command_tx;
         self
@@ -822,7 +805,6 @@ impl OrchestratorBuilder {
         });
         let orchestrator = Orchestrator {
             db: self.db,
-            remote_archive: self.remote_archive,
             services: self.services,
             #[cfg(any(test, feature = "test-utils"))]
             replacement_lifecycle_hook: None,
@@ -833,12 +815,9 @@ impl OrchestratorBuilder {
             project_services: Arc::new(crate::project_services::ProjectServices::default()),
             warm_gc: self.warm_gc,
             pty_state: self.pty_state,
-            bucket_store: self.bucket_store,
             execution_output_writers: Arc::default(),
             repl_state: self.repl_state,
-            project_overlays: Arc::new(
-                cairn_core_base::git::overlay::ProjectOverlayRegistry::default(),
-            ),
+            project_overlays: Arc::new(crate::git::overlay::ProjectOverlayRegistry::default()),
             park_slots: Arc::new(crate::orchestrator::lifecycle::ParkSlots::default()),
             turn_end_tails: Arc::default(),
             permission_waiters: Arc::default(),
@@ -867,9 +846,7 @@ impl OrchestratorBuilder {
             prompt_responses: self.prompt_responses,
             browser_bridge_responses: self.browser_bridge_responses,
             browser_nav_events: self.browser_nav_events,
-            browser_network: Arc::new(
-                cairn_core_base::browser_network::BrowserNetworkArchive::default(),
-            ),
+            browser_network: Arc::new(crate::browser_network::BrowserNetworkArchive::default()),
             fact_log: crate::routes::FactLogHandle::default(),
             trigger_events: self.trigger_events,
             attention_changed: self.attention_changed,
@@ -992,9 +969,7 @@ impl OrchestratorBuilder {
             invoke_authority: Arc::new(std::sync::Mutex::new(Some(
                 crate::operator_requests::InvokeAuthority::new(),
             ))),
-            codex_pool: Arc::new(crate::backends::codex::pool::CodexAppServerPool::new(
-                self.boot_at,
-            )),
+            codex_pool: Arc::new(crate::backends::codex::pool::CodexAppServerPool::default()),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             // The sidebar caches rebuild on the runner's own runtime, whatever
@@ -1570,7 +1545,6 @@ struct AttachedUi {
 pub struct Orchestrator {
     /// Database connection state.
     pub db: Arc<DbState>,
-    pub remote_archive: Option<Arc<cairn_core_base::archival::remote::RemoteArchive>>,
     /// Service abstractions (event emitter, process spawner, clock, filesystem)
     pub services: Arc<Services>,
     #[cfg(any(test, feature = "test-utils"))]
@@ -1592,12 +1566,11 @@ pub struct Orchestrator {
     pub warm_gc: Option<Arc<crate::agent_process::gc::WarmProcessGC>>,
     /// Active PTY sessions (terminals)
     pub pty_state: Arc<PtyState>,
-    pub(crate) bucket_store: Option<Arc<crate::buckets::BucketBlobStore>>,
-    pub(crate) execution_output_writers: Arc<cairn_core_base::execution_outputs::WriterBook>,
+    pub(crate) execution_output_writers: Arc<crate::execution_outputs::WriterBook>,
     pub repl_state: Arc<crate::execution::repl::state::ReplState>,
     /// Runner-owned immutable base tables and SHA-keyed corrections for
     /// store-native branch tree projections.
-    project_overlays: Arc<cairn_core_base::git::overlay::ProjectOverlayRegistry>,
+    project_overlays: Arc<crate::git::overlay::ProjectOverlayRegistry>,
 
     /// Per-run debounce for the deferred durable-wait park, so a turn suspending
     /// several of its calls at once is interrupted once, after the last of them
@@ -1649,8 +1622,8 @@ pub struct Orchestrator {
     pub startup_readiness: startup_readiness::StartupReadiness,
     /// Whether this machine has a usable network route: the one authority
     /// admission holds network-dependent launches on. See
-    /// [`cairn_core_base::services::host_network`].
-    pub host_network: Arc<cairn_core_base::services::host_network::HostNetwork>,
+    /// [`crate::services::host_network`].
+    pub host_network: Arc<crate::services::host_network::HostNetwork>,
     runner_storage: Arc<runner_storage::RunnerStorage>,
     /// How far each start through ordinary admission got: its handshake, and
     /// whether its input reached the provider. See
@@ -1683,17 +1656,17 @@ pub struct Orchestrator {
     pub browser_bridge_responses: broadcast::Sender<(String, String)>,
 
     /// Inline-browser navigation lifecycle broadcast. The app's `on_navigation`
-    /// and `on_page_load` handlers publish a [`BrowserNavEvent`](cairn_core_base::browsers::BrowserNavEvent)
+    /// and `on_page_load` handlers publish a [`BrowserNavEvent`](crate::browsers::BrowserNavEvent)
     /// on nav start / load finish; the interaction path subscribes BEFORE a
     /// click (or submit-typing) to confirm whether it navigated, and the
     /// `waitForNavigation`/`waitForLoad` actions await the next event. Hosts
     /// without a webview never publish on it.
-    pub browser_nav_events: broadcast::Sender<cairn_core_base::browsers::BrowserNavEvent>,
+    pub browser_nav_events: broadcast::Sender<crate::browsers::BrowserNavEvent>,
 
     /// Runtime-only, bounded archive of sanitized browser network captures. It
     /// survives page navigation and is cleared when the browser closes or the
     /// runner restarts; payloads are never written to the database.
-    pub browser_network: Arc<cairn_core_base::browser_network::BrowserNetworkArchive>,
+    pub browser_network: Arc<crate::browser_network::BrowserNetworkArchive>,
 
     /// The durable fact log's lane signals and trigger index. Producers mint
     /// rows and poke it; the fact log worker consumes them.
@@ -1938,11 +1911,11 @@ pub struct Orchestrator {
     pub(crate) execution_sweeps: Arc<cairn_workflow::advancement::ExecutionSweeps>,
 
     /// Sender into the app-side browser drain task. Core dispatch and execution
-    /// teardown push [`BrowserCommand`](cairn_core_base::browsers::BrowserCommand)s here;
+    /// teardown push [`BrowserCommand`](crate::browsers::BrowserCommand)s here;
     /// the app applies them to its `BrowserRegistry` (which holds the live
     /// `Webview` handles — a Tauri type cairn-core cannot name). `None` on hosts
     /// without a webview layer (headless/server).
-    pub browser_command_tx: Option<cairn_core_base::browsers::BrowserCommandTx>,
+    pub browser_command_tx: Option<crate::browsers::BrowserCommandTx>,
 
     /// In-memory per-browser page-loading flag, keyed by browser id. The
     /// app-side nav handlers set it `true` on navigation start / page-load start
@@ -2249,14 +2222,6 @@ fn default_host_memory() -> Arc<dyn crate::agent_process::memory::MemoryProbe> {
 }
 
 impl Orchestrator {
-    pub fn output_access(&self) -> cairn_core_base::execution_outputs::OutputAccess<'_> {
-        cairn_core_base::execution_outputs::OutputAccess {
-            db: &self.db,
-            writers: &self.execution_output_writers,
-            config_dir: &self.config_dir,
-        }
-    }
-
     /// Hand out the invoke authority, exactly once for this orchestrator and
     /// all its clones. The transport's state takes it as it is built and
     /// refuses to start without it, so no later caller can obtain one.
@@ -2303,7 +2268,7 @@ impl Orchestrator {
         self.spawn_blocking_detached(move || {
             crate::execution::jobs::promote_private_lanes_blocking(&orch);
             crate::execution::jobs::promote_call_lanes(&orch);
-            if let Err(error) = cairn_core_base::storage::run_db_blocking(|| async {
+            if let Err(error) = crate::storage::run_db_blocking(|| async {
                 crate::execution::queue::settle(&orch).await
             }) {
                 log::warn!("Startup queue settlement failed: {error}");
@@ -2315,7 +2280,7 @@ impl Orchestrator {
     /// promoter last decided against. Cached decisions, never a fresh probe.
     pub async fn private_lane_budgets(
         &self,
-    ) -> cairn_core_base::storage::DbResult<Vec<cairn_core_base::storage::LaneBudget>> {
+    ) -> crate::storage::DbResult<Vec<crate::storage::LaneBudget>> {
         crate::execution::jobs::private_lane_budgets(self).await
     }
 
@@ -2633,7 +2598,7 @@ impl Orchestrator {
     }
 
     /// The runner's immutable Git tree and blob cache.
-    pub fn project_overlays(&self) -> &cairn_core_base::git::overlay::ProjectOverlayRegistry {
+    pub fn project_overlays(&self) -> &crate::git::overlay::ProjectOverlayRegistry {
         &self.project_overlays
     }
 
@@ -3018,14 +2983,13 @@ impl Orchestrator {
     /// watch handler can render the specific content. Fact construction is
     /// shared with the turn-end emit via [`attention::idle_fact_for_issue`].
     pub async fn wake_for_issue(&self, issue_id: &str) {
-        let db =
-            match cairn_core_base::issues::queries::owning_db_for_issue(&self.db, issue_id).await {
-                Ok(db) => db,
-                Err(e) => {
-                    log::debug!("wake_for_issue skip ({}): {}", issue_id, e);
-                    return;
-                }
-            };
+        let db = match crate::issues::crud::owning_db_for_issue(&self.db, issue_id).await {
+            Ok(db) => db,
+            Err(e) => {
+                log::debug!("wake_for_issue skip ({}): {}", issue_id, e);
+                return;
+            }
+        };
         let ctx = match attention::read_issue_for_attention(&db, issue_id).await {
             Ok(ctx) => ctx,
             Err(e) => {
@@ -3166,7 +3130,7 @@ impl Orchestrator {
                 ticks.tick().await;
                 let home = config_dir.clone();
                 match tokio::task::spawn_blocking(move || {
-                    cairn_core_base::project_config_store::sweep_views(&home, Default::default())
+                    crate::config::project_config_store::sweep_views(&home, Default::default())
                 })
                 .await
                 {
@@ -3554,7 +3518,7 @@ impl Orchestrator {
     /// file-size reclamation is a separate offline swap (see the
     /// `archival::sweep` module docs and docs/database.md).
     pub async fn run_archival_maintenance(&self) {
-        match cairn_core_base::archival::run_archival_sweep(&self.db.local).await {
+        match crate::archival::run_archival_sweep(&self.db.local).await {
             Ok(summary) => log::info!(
                 "archival sweep: {} executions archived, {} failed ({})",
                 summary.executions,
@@ -3569,9 +3533,9 @@ impl Orchestrator {
     /// range packs and segment blobs it still holds inline into its file
     /// archive. Team replicas hold none.
     pub async fn run_archive_offload(&self) {
-        let report = cairn_core_base::archival::offload::run_offload_pass(
+        let report = crate::archival::offload::run_offload_pass(
             &self.db.local,
-            cairn_core_base::archival::offload::OffloadBudget::PRODUCTION,
+            crate::archival::offload::OffloadBudget::PRODUCTION,
         )
         .await;
         if report.error.is_some() {
@@ -3603,13 +3567,13 @@ impl Orchestrator {
         if window.pressure {
             log::info!("history pack: storage pressure, {window}");
         }
-        let report = cairn_core_base::archival::pack::run_pack_pass(
+        let report = crate::archival::pack::run_pack_pass(
             &self.db.local,
-            cairn_core_base::archival::pack::PackPolicy {
+            crate::archival::pack::PackPolicy {
                 window_secs: window.window_secs,
                 bytes_per_row: settings.estimate_bytes_per_event_row,
             },
-            cairn_core_base::archival::pack::PackBudget::PRODUCTION,
+            crate::archival::pack::PackBudget::PRODUCTION,
         )
         .await;
         if report.halted || !report.failed.is_empty() || report.has_sha_mismatches() {
@@ -3788,24 +3752,20 @@ impl Orchestrator {
     }
 
     /// Spawn the archival sweep on its own task: one pass now, then one every
-    /// [`cairn_core_base::archival::sweep::SWEEP_INTERVAL`]. Detached because the first
+    /// [`crate::archival::sweep::SWEEP_INTERVAL`]. Detached because the first
     /// pass on an install with a backlog is a long catch-up that no other
     /// startup work should wait behind.
     pub fn spawn_archival_maintenance(&self) {
-        cairn_core_base::execution_outputs::spawn_maintenance(
-            self.db.clone(),
-            self.config_dir.clone(),
-        );
+        crate::execution_outputs::spawn_maintenance(self.clone());
         // The archive offload runs after each sweep, moving bytes still inline in
         // the private database into its file archive. The operator can stop it
         // without a rebuild, and the boot log says which way it went.
-        use cairn_core_base::archival::offload::OFFLOAD_ENV;
+        use crate::archival::offload::OFFLOAD_ENV;
         let offload_setting = std::env::var(OFFLOAD_ENV).ok();
-        let offload = cairn_core_base::archival::switch_enabled(offload_setting.as_deref());
+        let offload = crate::archival::switch_enabled(offload_setting.as_deref());
         let orch = self.clone();
         cairn_common::task::spawn(async move {
-            let mut interval =
-                tokio::time::interval(cairn_core_base::archival::sweep::SWEEP_INTERVAL);
+            let mut interval = tokio::time::interval(crate::archival::sweep::SWEEP_INTERVAL);
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 interval.tick().await;
@@ -3817,15 +3777,15 @@ impl Orchestrator {
         // and a first pass over a backlog moves gigabytes. It and the sweep
         // serialize on the archival permit, so neither waits on the other's
         // schedule.
-        use cairn_core_base::archival::offload::FIRST_PASS_DELAY;
+        use crate::archival::offload::FIRST_PASS_DELAY;
         if offload {
             log::info!(
                 "archive offload: on ({OFFLOAD_ENV}={offload_setting:?}), first pass in {FIRST_PASS_DELAY:?}, then every {:?}",
-                cairn_core_base::archival::sweep::SWEEP_INTERVAL
+                crate::archival::sweep::SWEEP_INTERVAL
             );
             let orch = self.clone();
             cairn_common::task::spawn(async move {
-                let period = cairn_core_base::archival::sweep::SWEEP_INTERVAL;
+                let period = crate::archival::sweep::SWEEP_INTERVAL;
                 let mut interval = tokio::time::interval_at(
                     tokio::time::Instant::now() + FIRST_PASS_DELAY,
                     period,
@@ -3846,19 +3806,19 @@ impl Orchestrator {
         // their packs to the archive, deleting nothing. It serializes with the
         // sweep, the offload and teardown on the archival permit, one execution
         // at a time.
-        use cairn_core_base::archival::pack::{PACK_ENV, PACK_FIRST_PASS_DELAY};
+        use crate::archival::pack::{PACK_ENV, PACK_FIRST_PASS_DELAY};
         let pack_setting = std::env::var(PACK_ENV).ok();
-        if cairn_core_base::archival::switch_enabled(pack_setting.as_deref()) {
+        if crate::archival::switch_enabled(pack_setting.as_deref()) {
             let window_days =
                 crate::config::settings::load_archive_settings(&self.config_dir).hot_window_days();
             log::info!(
                 "history pack: on ({PACK_ENV}={pack_setting:?}), scopes resolved executions and pre-compaction thread ranges, hot window {window_days} d, first pass in {}s, then every {}s",
                 PACK_FIRST_PASS_DELAY.as_secs(),
-                cairn_core_base::archival::sweep::SWEEP_INTERVAL.as_secs()
+                crate::archival::sweep::SWEEP_INTERVAL.as_secs()
             );
             let orch = self.clone();
             cairn_common::task::spawn(async move {
-                let period = cairn_core_base::archival::sweep::SWEEP_INTERVAL;
+                let period = crate::archival::sweep::SWEEP_INTERVAL;
                 let mut interval = tokio::time::interval_at(
                     tokio::time::Instant::now() + PACK_FIRST_PASS_DELAY,
                     period,
@@ -3877,11 +3837,11 @@ impl Orchestrator {
         // The archive drain, only under an S3 backend with a file archive to
         // empty: hourly while objects remain, then on the sweep's cadence to
         // re-check. It serializes with the other passes on the archival permit.
-        use cairn_core_base::archival::remote_migration::{
+        use crate::archival::remote_migration::{
             should_spawn, MIGRATE_ENV, MIGRATE_FIRST_PASS_DELAY, MIGRATE_INTERVAL,
         };
         let migrate_setting = std::env::var(MIGRATE_ENV).ok();
-        if let Some(archive) = self.remote_archive.clone() {
+        if let Some(archive) = self.db.remote_archive().cloned() {
             if should_spawn(Some(&archive), migrate_setting.as_deref()) {
                 log::info!(
                     "archive migration: on ({MIGRATE_ENV}={migrate_setting:?}), draining {} to {}, first pass in {}s",
@@ -3889,15 +3849,14 @@ impl Orchestrator {
                     archive.description(),
                     MIGRATE_FIRST_PASS_DELAY.as_secs(),
                 );
-                self.db.mark_archive_drain_spawned();
                 let db = self.db.local.clone();
                 cairn_common::task::spawn(async move {
                     tokio::time::sleep(MIGRATE_FIRST_PASS_DELAY).await;
                     loop {
-                        let report = cairn_core_base::archival::remote_migration::run_migration_pass(
+                        let report = crate::archival::remote_migration::run_migration_pass(
                             &db,
                             &archive,
-                            cairn_core_base::archival::remote_migration::MigrateBudget::PRODUCTION,
+                            crate::archival::remote_migration::MigrateBudget::PRODUCTION,
                         )
                         .await;
                         if report.halted.is_some()
@@ -3909,7 +3868,7 @@ impl Orchestrator {
                             log::info!("archive migration: {report}");
                         }
                         tokio::time::sleep(if report.settled {
-                            cairn_core_base::archival::sweep::SWEEP_INTERVAL
+                            crate::archival::sweep::SWEEP_INTERVAL
                         } else {
                             MIGRATE_INTERVAL
                         })
@@ -4497,11 +4456,9 @@ impl Orchestrator {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = T>,
     {
-        cairn_core_base::storage::run_db_blocking(
-            move || async move { Ok::<_, String>(lookup().await) },
-        )
-        .map_err(|error| log::error!("GC: database lookup failed: {error}"))
-        .ok()
+        crate::storage::run_db_blocking(move || async move { Ok::<_, String>(lookup().await) })
+            .map_err(|error| log::error!("GC: database lookup failed: {error}"))
+            .ok()
     }
 
     #[cfg(feature = "test-utils")]
@@ -4772,9 +4729,6 @@ impl Orchestrator {
                 // A session's containment grants end with it, whichever writer
                 // closed it.
                 crate::authorization::containment_grants::prune_ended_sessions(&orch).await;
-                // Merge-queue repairs: a passed budget, a declined or failed
-                // repair, and a launch a crash cut off (tenet 1547).
-                crate::orchestrator::merge_queue::repair::sweep(&orch).await;
                 let orch = orch.clone();
                 // Off the async worker: the eviction lookup and kills block on
                 // DB round-trips, so keep the runtime responsive.
@@ -4949,7 +4903,8 @@ impl Orchestrator {
         // replica is not open yields no snapshot (the token meter stays empty)
         // rather than reading the private DB's empty result. A local session
         // short-circuits on the always-open private DB — behavior unchanged.
-        let db = match cairn_core_base::routing::owning_db_for_session(&self.db, session_id).await {
+        let db = match crate::execution::routing::owning_db_for_session(&self.db, session_id).await
+        {
             Ok(db) => db,
             Err(error) => {
                 log::warn!("Failed to resolve owning database for context token state: {error}");
@@ -5373,10 +5328,10 @@ pub mod typesafe_testing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::account::jwt::encrypt_jwt_for_storage;
-    use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
-    use cairn_core_base::services::EventEmitter;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::account::jwt::encrypt_jwt_for_storage;
+    use crate::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use crate::services::EventEmitter;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_models::types::catalog::DiscoveredModel;
 
     #[test]

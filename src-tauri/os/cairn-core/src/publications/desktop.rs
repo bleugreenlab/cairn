@@ -207,11 +207,7 @@ pub(crate) trait ReleaseEffects: Send + Sync {
         &self,
         tag: String,
         commit: String,
-        for_mirror: bool,
-    ) -> futures_util::future::BoxFuture<
-        '_,
-        Result<(cairn_core_base::jj::ReleaseTag, Vec<u8>), String>,
-    >;
+    ) -> futures_util::future::BoxFuture<'_, Result<crate::jj::ReleaseTag, String>>;
     /// Tell the notify thread once per `key`: a replay of the same key (a
     /// re-queued run of the same accepted act) delivers nothing more.
     fn notify(
@@ -235,24 +231,13 @@ impl ReleaseEffects for FleetEffects {
         &self,
         tag: String,
         commit: String,
-        for_mirror: bool,
-    ) -> futures_util::future::BoxFuture<
-        '_,
-        Result<(cairn_core_base::jj::ReleaseTag, Vec<u8>), String>,
-    > {
-        let jj = cairn_core_base::jj::environment(&self.orch.jj_binary_path, &self.orch.config_dir);
+    ) -> futures_util::future::BoxFuture<'_, Result<crate::jj::ReleaseTag, String>> {
+        let jj = crate::jj::environment(&self.orch.jj_binary_path, &self.orch.config_dir);
         let store = self.store.clone();
         Box::pin(async move {
             tokio::task::spawn_blocking(move || {
                 let message = format!("Cairn {tag}");
-                let outcome =
-                    cairn_core_base::jj::push_release_tag(&jj, &store, &tag, &commit, &message)?;
-                let bytes = if for_mirror {
-                    cairn_core_base::jj::read_release_tag(&jj, &store, &tag, &commit)?
-                } else {
-                    Vec::new()
-                };
-                Ok((outcome, bytes))
+                crate::jj::push_release_tag(&jj, &store, &tag, &commit, &message)
             })
             .await
             .map_err(|error| format!("the tag push panicked: {error}"))?
@@ -299,7 +284,7 @@ pub(super) async fn deliver_notice(
     urgency: DeliveryUrgency,
     key: &str,
 ) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| error.to_string())?;
     let uri = thread.to_string();
@@ -611,7 +596,7 @@ impl Release<'_> {
     /// A version this pipeline already made public at this commit: confirm
     /// the tag (a no-op at the same commit), then verify it publicly.
     async fn resume(&self) -> Result<Option<String>, String> {
-        if self.tag(false).await?.is_none() {
+        if self.tag().await? != LegVerdict::Succeeded {
             return Ok(Some("the tag was not pushed".into()));
         }
         self.verify().await
@@ -660,9 +645,9 @@ impl Release<'_> {
             }
             return self.combine_and_verify(&expectation).await;
         }
-        let Some(tag_bytes) = self.tag(true).await? else {
-            return Ok(Some("the release tag was not ready for mirroring".into()));
-        };
+        if self.tag().await? != LegVerdict::Succeeded {
+            return Ok(Some("the tag was not pushed".into()));
+        }
         let (fleet, windows) = futures_util::future::join(
             futures_util::future::join_all(
                 FLEET_TARGETS
@@ -692,16 +677,9 @@ impl Release<'_> {
                 ALL_TARGETS,
                 "mirror",
                 &[],
-                mirror_command(
-                    &format!("v{}", self.version()),
-                    self.commit,
-                    &self.command("mirror", None),
-                ),
+                self.command("mirror", None),
                 SHORT_TIMEOUT_MS,
-                vec![(
-                    "CAIRN_RELEASE_TAG_B64".into(),
-                    base64::Engine::encode(&base64::engine::general_purpose::STANDARD, tag_bytes),
-                )],
+                Vec::new(),
             )
             .await?;
         if mirror[0] != LegVerdict::Succeeded {
@@ -816,10 +794,7 @@ impl Release<'_> {
         env: Vec<(String, String)>,
         poll: bool,
     ) -> Result<(Vec<LegVerdict>, Vec<Value>), String> {
-        let builders = self
-            .actor
-            .builders(&self.publication.id, machine, CUSTODY)
-            .await;
+        let builders = plan::builders_for(machine, &self.actor.machines, CUSTODY, now_unix_ms());
         if builders.eligible.is_empty() {
             let verdict = plan_deferral(target, machine, &builders);
             let mut verdicts = Vec::new();
@@ -902,7 +877,7 @@ impl Release<'_> {
 
     /// The tag leg, run by the actor itself: it needs origin's credential,
     /// which the orchestrator host holds, and no publisher secret.
-    async fn tag(&self, for_mirror: bool) -> Result<Option<Vec<u8>>, String> {
+    async fn tag(&self) -> Result<LegVerdict, String> {
         let log_ref = cairn_uri::build_project_publication_leg_log_uri(
             &self.actor.project_key,
             &self.publication.id,
@@ -925,22 +900,16 @@ impl Release<'_> {
         .await
         .map_err(|error| error.to_string())?;
         let tag = format!("v{}", self.version());
-        let (verdict, line, bytes) = match self
-            .effects
-            .tag(tag.clone(), self.commit.to_string(), for_mirror)
-            .await
-        {
-            Ok((cairn_core_base::jj::ReleaseTag::Pushed, bytes)) => (
+        let (verdict, line) = match self.effects.tag(tag.clone(), self.commit.to_string()).await {
+            Ok(crate::jj::ReleaseTag::Pushed) => (
                 LegVerdict::Succeeded,
                 format!("pushed {tag} at {} to origin", self.commit),
-                Some(bytes),
             ),
-            Ok((cairn_core_base::jj::ReleaseTag::AlreadyThere, bytes)) => (
+            Ok(crate::jj::ReleaseTag::AlreadyThere) => (
                 LegVerdict::Succeeded,
                 format!("origin already holds {tag} at {}", self.commit),
-                Some(bytes),
             ),
-            Err(error) => (LegVerdict::Failed(error.clone()), error, None),
+            Err(error) => (LegVerdict::Failed(error.clone()), error),
         };
         let log = leg_log_path(
             &self.actor.config_dir,
@@ -961,7 +930,7 @@ impl Release<'_> {
         }
         settle_leg(self.actor, self.publication, ALL_TARGETS, "tag", &verdict).await?;
         self.note(ALL_TARGETS, "tag", &verdict).await;
-        Ok(bytes)
+        Ok(verdict)
     }
 
     async fn fleet_target(
@@ -1168,124 +1137,15 @@ pub(super) fn phase_verdicts(
     verdicts
 }
 
-// WHY: The release actor validates the tag and commit before they reach shell interpolation.
-fn mirror_command(tag: &str, commit: &str, command: &str) -> String {
-    format!(
-        r#"oid=$(bun -e '
-const encoded = process.env.CAIRN_RELEASE_TAG_B64;
-if (!encoded) throw new Error("missing release tag payload");
-const bytes = Buffer.from(encoded, "base64");
-if (bytes.toString("base64") !== encoded) throw new Error("invalid release tag payload");
-const tag = Bun.spawnSync(["git", "mktag"], {{ stdin: bytes, stderr: "inherit" }});
-if (tag.exitCode !== 0) process.exit(1);
-process.stdout.write(tag.stdout);
-') &&
-peeled=$(git rev-parse --verify "$oid^{{}}") &&
-{{ test "$peeled" = '{commit}' || {{ echo 'release tag does not peel to {commit}' >&2; exit 1; }}; }} &&
-git update-ref 'refs/tags/{tag}' "$oid" &&
-{command}"#
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[test]
-    fn mirror_tag_prefix_replays_exact_bytes_before_running_the_script() {
-        use base64::{engine::general_purpose::STANDARD, Engine};
-
-        let source = tempfile::tempdir().unwrap();
-        let cell = tempfile::tempdir().unwrap();
-        let git = |dir: &std::path::Path, args: &[&str]| {
-            let output = cairn_platform::env::git()
-                .current_dir(dir)
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                output.status.success(),
-                "{args:?}: {}",
-                String::from_utf8_lossy(&output.stderr)
-            );
-            output.stdout
-        };
-        let git_text = |dir: &std::path::Path, args: &[&str]| {
-            String::from_utf8(git(dir, args)).unwrap().trim().to_owned()
-        };
-        let src = source.path();
-        git(src, &["init", "-q", "-b", "main"]);
-        git(
-            src,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "commit",
-                "--allow-empty",
-                "-qm",
-                "release",
-            ],
-        );
-        let commit = git_text(src, &["rev-parse", "HEAD"]);
-        git(cell.path(), &["init", "-q", "-b", "main"]);
-        git(
-            cell.path(),
-            &["fetch", "--no-tags", src.to_str().unwrap(), "HEAD"],
-        );
-        assert!(git(cell.path(), &["remote"]).is_empty());
-        let tag = "v1.2.3";
-        let full = "refs/tags/v1.2.3";
-        git(
-            src,
-            &[
-                "-c",
-                "user.name=Test",
-                "-c",
-                "user.email=test@example.invalid",
-                "tag",
-                "-a",
-                tag,
-                "-m",
-                "Release\n\nNotes",
-            ],
-        );
-        let oid = git_text(src, &["rev-parse", full]);
-        let payload = STANDARD.encode(git(src, &["cat-file", "tag", &oid]));
-        let run = |payload: &str, pinned: &str| {
-            std::process::Command::new("/bin/sh")
-                .current_dir(cell.path())
-                .env("CAIRN_RELEASE_TAG_B64", payload)
-                .args(["-c", &mirror_command(tag, pinned, "touch published")])
-                .output()
-                .unwrap()
-        };
-        for result in [run("invalid!", &commit), run(&payload, &"0".repeat(40))] {
-            assert!(!result.status.success());
-            assert!(!cell.path().join("published").exists());
-            assert!(git(cell.path(), &["tag", "--list"]).is_empty());
-        }
-        let result = run(&payload, &commit);
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        assert!(cell.path().join("published").exists());
-        assert_eq!(git_text(cell.path(), &["rev-parse", full]), oid);
-        assert_eq!(
-            git_text(cell.path(), &["rev-parse", &format!("{full}^{{}}")]),
-            commit
-        );
-    }
 
     /// A notice replayed under its key (a re-queued run of the same act
     /// failing the same leg again) lands in the thread's session once.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_replayed_notice_is_delivered_once() {
-        let db = cairn_core_base::storage::migrated_test_db("desktop-release-notice").await;
+        let db = crate::storage::migrated_test_db("desktop-release-notice").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'Cairn', 'cairn', '/tmp/prj', 1, 1);

@@ -22,7 +22,7 @@ use cairn_db::turso::params;
 use super::read::answerer_label;
 use super::{tenet_uri, AnswerSource, TenetRow, TenetStatus, Verdict, TENET_GATE_FACT};
 use crate::messages::queued::DeliveryUrgency;
-use cairn_core_base::storage::{DbResult, RowExt};
+use crate::storage::{DbResult, RowExt};
 
 /// What delivering a verdict wrote.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -83,7 +83,7 @@ pub(crate) async fn ensure_decision_comment_conn(
         return Ok(false);
     }
     let id = decision_comment_id(&tenet.id, issue_id);
-    if cairn_core_base::storage::query_opt_text_conn(
+    if crate::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM comments WHERE id = ?1",
         params![id.as_str()],
@@ -95,7 +95,7 @@ pub(crate) async fn ensure_decision_comment_conn(
     }
     let label = answerer_label(tenet.answer_source, tenet.answered_by.as_ref())
         .unwrap_or_else(|| "unattributed".to_string());
-    cairn_core_base::issues::comments::insert_conn(
+    crate::issues::comments::insert_conn(
         conn,
         &id,
         issue_id,
@@ -111,7 +111,7 @@ pub(crate) async fn ensure_decision_comment_conn(
 /// names, in the database that holds the gated issue. Returns whether it
 /// wrote; a tenet this database cannot see delivers nothing.
 pub(crate) async fn ensure_decision_comment(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     clause: &crate::routes::TriggerClause,
     issue_id: &str,
     now: i64,
@@ -315,7 +315,7 @@ async fn message_proposer_conn(
     key: &str,
 ) -> DbResult<Option<String>> {
     let message_id = message_id(key);
-    if cairn_core_base::storage::query_opt_text_conn(
+    if crate::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM messages WHERE id = ?1",
         params![message_id.as_str()],
@@ -336,7 +336,7 @@ async fn message_proposer_conn(
     }
     let session =
         crate::threads::ensure_thread_session_conn(conn, &tenet.proposing_thread_id, None).await?;
-    let Some(run) = cairn_core_base::storage::query_opt_text_conn(
+    let Some(run) = crate::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
         params![session.as_str()],
@@ -382,7 +382,7 @@ pub(super) async fn deliver_rewording_conn(
     tenet: &TenetRow,
     rewording: &Rewording<'_>,
 ) -> DbResult<Delivered> {
-    let Some(project_key) = cairn_core_base::storage::query_opt_text_conn(
+    let Some(project_key) = crate::storage::query_opt_text_conn(
         conn,
         "SELECT key FROM projects WHERE id = ?1",
         params![tenet.project_id.as_str()],

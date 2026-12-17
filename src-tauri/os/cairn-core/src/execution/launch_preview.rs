@@ -14,18 +14,16 @@
 
 use std::collections::HashMap;
 
-use cairn_config::allotment::{model_ref, parse_model_ref, AllotmentEntry};
+use cairn_config::allotment::{model_ref, AllotmentEntry};
 use cairn_db::turso::params;
-use cairn_models::interface::{ModelScope, Models, OfferQuery};
 use cairn_models::types::catalog::VerbKind;
 
 use crate::execution::model_selection::{
     effective_allotment, ResolvedConstraints, SelectionRecord,
 };
 use crate::models::{ExecutionSnapshot, ModelSelection, RecipeNodeType, RecipeSnapshot};
-use crate::orchestrator::model_selection::LadderView;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// One agent step to preview.
 #[derive(Debug, Clone)]
@@ -274,72 +272,6 @@ pub(crate) fn session_admitter<'a>(
     }
 }
 
-/// Models the composer can pin: band members, then unplaced models, each once.
-/// Both catalog pin resolution and provider session admission must accept them.
-pub fn session_offers(
-    orch: &Orchestrator,
-    project_id: &str,
-) -> Result<Vec<ModelSelection>, String> {
-    let ladder = orch.models_ladder(Some(project_id))?;
-    ladder_session_offers(
-        orch,
-        project_id,
-        &ladder,
-        &session_admitter(orch, project_id),
-    )
-}
-
-/// Apply both checks to an already loaded ladder, reusing the provider session admitter.
-pub(crate) fn ladder_session_offers(
-    orch: &Orchestrator,
-    project_id: &str,
-    ladder: &LadderView,
-    serves_session: &impl Fn(&ModelSelection) -> Result<(), String>,
-) -> Result<Vec<ModelSelection>, String> {
-    let catalog = orch
-        .catalog(&ModelScope {
-            project_id: Some(project_id.to_string()),
-        })
-        .map_err(|error| format!("the model catalog is unavailable: {error}"))?;
-    let models = ladder
-        .bands
-        .iter()
-        .flat_map(|band| &band.members)
-        .map(|member| member.model.as_str())
-        .chain(
-            ladder
-                .unplaced
-                .iter()
-                .map(|unplaced| unplaced.model.as_str()),
-        );
-    Ok(admitted_offers(models, &|selection| {
-        catalog
-            .pinned_offer(OfferQuery {
-                requested: Some(selection.model.as_str()),
-                provider: Some(selection.backend.as_str()),
-                ..OfferQuery::new(VerbKind::Session)
-            })
-            .is_ok()
-            && serves_session(selection).is_ok()
-    }))
-}
-
-/// Parse and de-duplicate references in order, keeping only those that pass `admit`.
-fn admitted_offers<'a>(
-    models: impl Iterator<Item = &'a str>,
-    admit: &impl Fn(&ModelSelection) -> bool,
-) -> Vec<ModelSelection> {
-    let mut offered: Vec<ModelSelection> = Vec::new();
-    for raw in models {
-        if let Ok(selection) = parse_model_ref(raw) {
-            if !offered.contains(&selection) && admit(&selection) {
-                offered.push(selection);
-            }
-        }
-    }
-    offered
-}
-
 /// One node's live job, as the launch reads it.
 struct NodeJob {
     model: Option<String>,
@@ -492,38 +424,4 @@ fn preview_with_jobs(
         },
         serves_session,
     ))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn selection(backend: &str, model: &str) -> ModelSelection {
-        ModelSelection {
-            backend: backend.to_string(),
-            model: model.into(),
-        }
-    }
-
-    #[test]
-    fn offers_drop_what_the_door_refuses_and_repeat_nothing() {
-        let offered = admitted_offers(
-            [
-                "claude/sonnet",
-                "codex/gpt-5",
-                "claude/sonnet",
-                "ollama/gemma4:e4b",
-                "not a model ref",
-            ]
-            .into_iter(),
-            &|selection: &ModelSelection| selection.backend != "codex",
-        );
-        assert_eq!(
-            offered,
-            vec![
-                selection("claude", "sonnet"),
-                selection("ollama", "gemma4:e4b")
-            ]
-        );
-    }
 }

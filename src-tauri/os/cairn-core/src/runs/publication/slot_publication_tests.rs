@@ -2,7 +2,7 @@ use super::testing::*;
 use super::*;
 use crate::runs::batches::{cancel, detached, BatchControl};
 
-use cairn_core_base::jj::tests::{git, git_stdout};
+use crate::jj::tests::{git, git_stdout};
 
 use std::sync::Arc;
 
@@ -93,7 +93,7 @@ fn exact_delta(fx: &Straddle, slot: PreparedSlot) -> OwnDelta<'_> {
     }
 }
 fn published_paths(patch: &str) -> Vec<String> {
-    cairn_core_base::jj::parse_git_diff(patch)
+    crate::jj::parse_git_diff(patch)
         .into_iter()
         .map(|change| change.path)
         .collect()
@@ -225,12 +225,12 @@ async fn a_head_that_moves_after_preparation_is_prepared_again_under_the_lock() 
     );
 
     let sibling = side_commit(&fx, &fx.base, &[("advanced.rs", "after the advance\n")]);
-    let moved = cairn_core_base::jj::publish_logical_head_exported(
+    let moved = crate::jj::publish_logical_head_exported(
         &fx.jj,
         fx.store(),
         "feature",
         &fx.base,
-        cairn_core_base::jj::ProposedPublication::DeltaCommit(sibling.into()),
+        crate::jj::ProposedPublication::DeltaCommit(sibling.into()),
         None,
         cairn_vcs::PublicationMode::Child {
             description: "a sibling lands".into(),
@@ -291,7 +291,7 @@ async fn a_cancelled_publication_keeps_the_store_guard_until_it_finishes() {
     };
     let fx = Arc::new(fx);
     let orch = orchestrator(&fx).await;
-    let pause = cairn_core_base::jj::testing::pause_publication_after_landing(fx.store());
+    let pause = crate::jj::testing::pause_publication_after_landing(fx.store());
     let caller = cairn_common::task::spawn({
         let (orch, fx) = (orch.clone(), fx.clone());
         async move {
@@ -310,9 +310,7 @@ async fn a_cancelled_publication_keeps_the_store_guard_until_it_finishes() {
         }
     });
     assert!(
-        cairn_core_base::jj::in_place_blocking(
-            || pause.wait_until_paused(std::time::Duration::from_secs(60))
-        ),
+        crate::jj::in_place_blocking(|| pause.wait_until_paused(std::time::Duration::from_secs(60))),
         "the publication reached the pause between its legs"
     );
     caller.abort();
@@ -781,12 +779,12 @@ async fn a_durable_check_fold_recovers_its_publication_before_supersession() {
     assert_eq!(fx.bookmark(), first.commit);
 
     let removal = side_commit(&fx, &first.commit, &[("mine.rs", "")]);
-    let moved = cairn_core_base::jj::publish_logical_head_exported(
+    let moved = crate::jj::publish_logical_head_exported(
         &fx.jj,
         fx.store(),
         "feature",
         &first.commit,
-        cairn_core_base::jj::ProposedPublication::DeltaCommit(removal.into()),
+        crate::jj::ProposedPublication::DeltaCommit(removal.into()),
         None,
         cairn_vcs::PublicationMode::Child {
             description: "remove formatted line".into(),
@@ -940,12 +938,12 @@ async fn a_check_fold_prepared_before_a_removal_is_withdrawn_at_landing() {
         .unwrap();
     assert_eq!(prepared.plan.as_ref().unwrap().head, fx.base);
     let sibling = side_commit(&fx, &fx.base, &[("mine.rs", "")]);
-    let moved = cairn_core_base::jj::publish_logical_head_exported(
+    let moved = crate::jj::publish_logical_head_exported(
         &fx.jj,
         fx.store(),
         "feature",
         &fx.base,
-        cairn_core_base::jj::ProposedPublication::DeltaCommit(sibling.into()),
+        crate::jj::ProposedPublication::DeltaCommit(sibling.into()),
         None,
         cairn_vcs::PublicationMode::Child {
             description: "remove line".into(),
@@ -1152,12 +1150,12 @@ async fn a_failed_check_publication_cannot_be_replayed_after_a_removal() {
     assert!(!ref_exists(&fx, "refs/cairn/stranded/attempt-3231"));
 
     let sibling = side_commit(&fx, &fx.base, &[("mine.rs", "")]);
-    let moved = cairn_core_base::jj::publish_logical_head_exported(
+    let moved = crate::jj::publish_logical_head_exported(
         &fx.jj,
         fx.store(),
         "feature",
         &fx.base,
-        cairn_core_base::jj::ProposedPublication::DeltaCommit(sibling.into()),
+        crate::jj::ProposedPublication::DeltaCommit(sibling.into()),
         None,
         cairn_vcs::PublicationMode::Child {
             description: "remove line".into(),
@@ -1494,12 +1492,12 @@ async fn a_held_commit_already_on_the_branch_still_owes_its_push() {
     // sanctioned barrier, as a drain that never got to settle its row would
     // have landed it.
     create_bookmark(&fx, "later", &fx.base);
-    cairn_core_base::jj::publish_logical_head_exported(
+    crate::jj::publish_logical_head_exported(
         &fx.jj,
         fx.store(),
         "later",
         &fx.base,
-        cairn_core_base::jj::ProposedPublication::DeltaCommit(fx.delta.delta_commit.clone().into()),
+        crate::jj::ProposedPublication::DeltaCommit(fx.delta.delta_commit.clone().into()),
         None,
         cairn_vcs::PublicationMode::Child {
             description: "the batch".into(),
@@ -1957,12 +1955,12 @@ async fn publish_over_a_rewritten_carried_parent(
     }
     let drained_head = bookmark_at(fx, "later");
     let rewrite = side_commit(fx, &drained_head, &[("mine.rs", "the sibling's rewrite\n")]);
-    let written = cairn_core_base::jj::publish_logical_head_exported(
+    let written = crate::jj::publish_logical_head_exported(
         &fx.jj,
         fx.store(),
         "later",
         &drained_head,
-        cairn_core_base::jj::ProposedPublication::DeltaCommit(rewrite.into()),
+        crate::jj::ProposedPublication::DeltaCommit(rewrite.into()),
         None,
         cairn_vcs::PublicationMode::Child {
             description: "a sibling writes".into(),

@@ -1,7 +1,14 @@
+//! A sibling's file `write` lands while another job's committing batch is
+//! granted and running on the same branch (cairn/8614), through the real
+//! handlers: the batch is bound at grant exactly as the fleet binds it, the
+//! sibling's call goes through `handle_write`, and the batch's result is
+//! settled from its durable record the way a restarted runner adopts it, which
+//! reaches the same `settle_run_batch` publication a live result does.
+
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::jj::tests::git_stdout;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::publication::testing::*;
-use cairn_core_base::jj::tests::git_stdout;
 use cairn_mcp::handlers::run::slot_publication_testing::{
     bind_adoptable_batch, finish_adopted_batch,
 };
@@ -9,6 +16,8 @@ use cairn_mcp::handlers::run::slot_publication_testing::{
 const SECOND_JOB: &str = "job-second";
 const THIRD_JOB: &str = "job-third";
 
+/// Two more live jobs on `feature`, each with its own run, beside
+/// `FEATURE_JOB`: siblings sharing the branch the way parallel tasks do.
 async fn seed_sibling_jobs(orch: &Orchestrator) {
     seed_publisher_agent(orch).await;
     orch.db
@@ -28,6 +37,8 @@ async fn seed_sibling_jobs(orch: &Orchestrator) {
         .unwrap();
 }
 
+/// A committing `write` of one file through the real handler, by `run`'s job,
+/// which must answer without a failure.
 async fn write_lands(orch: &Orchestrator, fx: &Straddle, run: &str, file: &str, content: &str) {
     let report = cairn_mcp::handlers::write::handle_write(
         orch,
@@ -59,6 +70,8 @@ async fn write_lands(orch: &Orchestrator, fx: &Straddle, run: &str, file: &str, 
     assert_eq!(fx.blob(&fx.bookmark(), file), content.trim_end());
 }
 
+/// A sealed delta parented at `parent`, whose tree is `parent`'s with `files`.
+/// Built through a side index, never the colocated checkout jj owns.
 fn delta_on(fx: &Straddle, parent: &str, files: &[(&str, &str)]) -> String {
     let index = tempfile::tempdir().unwrap();
     let index = index.path().join("index");
@@ -110,6 +123,9 @@ fn changed_paths(fx: &Straddle, from: &str, to: &str) -> Vec<String> {
         .collect()
 }
 
+/// Plan §6.1 and §6.4 (clean): a sibling job's write of another file lands
+/// at once while the batch runs, with nothing held; the batch then publishes
+/// as a child of the write carrying both changes and only its own patch.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_sibling_write_of_another_file_lands_and_the_batch_publishes_onto_it() {
@@ -190,6 +206,9 @@ async fn a_sibling_write_of_another_file_lands_and_the_batch_publishes_onto_it()
     );
 }
 
+/// Plan §6.2 and §6.4 (conflicting): a sibling's write of the batch's own
+/// lines still lands at once; the batch then strands under a named ref, says
+/// where the branch moved, and leaves the write's head in place.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_sibling_write_of_the_same_lines_lands_and_the_batch_strands_named() {
@@ -233,6 +252,11 @@ async fn a_sibling_write_of_the_same_lines_lands_and_the_batch_strands_named() {
     assert_eq!(fx.blob(&written, "mine.rs"), "the sibling's version");
 }
 
+/// Plan §6.3: three jobs on one branch alternate writes and overlapping
+/// committing batches. No write is refused; a batch that finishes while
+/// another runs is held (batch versus batch is unchanged) and lands at the
+/// next write's drain or a later barrier; at the end every change is on the
+/// branch and nothing is left held.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn three_jobs_alternating_writes_and_overlapping_batches_lose_nothing() {
@@ -247,10 +271,12 @@ async fn three_jobs_alternating_writes_and_overlapping_batches_lose_nothing() {
     let b = bind_adoptable_batch(&orch, &fx, "run-second", SECOND_JOB, "batch-b").await;
     write_lands(&orch, &fx, "run-third", "three.rs", "third\n").await;
 
+    // A finishes while B still runs: held behind it, not refused.
     let (text, _) =
         finish_adopted_batch(&orch, &a, &delta_on(&fx, &a.base, &[("a.rs", "a\n")])).await;
     assert_eq!(held_publication_count(&orch, "held").await, 1, "{text}");
 
+    // A write beside B drains A's held commit under its file-write admission.
     write_lands(&orch, &fx, "run-feature", "one.rs", "one\n").await;
     assert_eq!(
         held_publication_count(&orch, "held").await,
@@ -262,10 +288,12 @@ async fn three_jobs_alternating_writes_and_overlapping_batches_lose_nothing() {
     let c = bind_adoptable_batch(&orch, &fx, "run-third", THIRD_JOB, "batch-c").await;
     write_lands(&orch, &fx, "run-second", "two.rs", "two\n").await;
 
+    // B finishes while C runs: held again.
     let (text, _) =
         finish_adopted_batch(&orch, &b, &delta_on(&fx, &b.base, &[("b.rs", "b\n")])).await;
     assert_eq!(held_publication_count(&orch, "held").await, 1, "{text}");
 
+    // C, the last holder, lands B at its own barrier and then itself.
     let (text, verdict) =
         finish_adopted_batch(&orch, &c, &delta_on(&fx, &c.base, &[("c.rs", "c\n")])).await;
     assert_eq!(verdict, "succeeded", "{text}");

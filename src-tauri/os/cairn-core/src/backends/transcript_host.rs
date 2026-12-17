@@ -1,7 +1,6 @@
 //! Transcript publication shared by native session drivers.
-use crate::orchestrator::Orchestrator;
 use crate::transcripts::stream_store::{finalize_stream_emit, process_post_commit_outbox};
-use cairn_core_base::storage::LocalDb;
+use crate::{orchestrator::Orchestrator, storage::LocalDb};
 use cairn_session::{
     agent_process::stream::{TokenCounts, TranscriptEvent},
     transcripts::{stream_store::EventInsert, TranscriptHost},
@@ -9,7 +8,7 @@ use cairn_session::{
 use std::sync::Arc;
 pub(super) struct SessionTranscriptHost {
     pub(super) orch: Orchestrator,
-    pub(super) emitter: Arc<dyn cairn_core_base::services::EventEmitter>,
+    pub(super) emitter: Arc<dyn crate::services::EventEmitter>,
     pub(super) run_id: String,
     pub(super) session_id: Option<String>,
     pub(super) run_db: Arc<LocalDb>,

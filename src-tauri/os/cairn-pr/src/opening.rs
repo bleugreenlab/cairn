@@ -1,8 +1,9 @@
+//! Bounded observation of publication already owned by the recipe.
+use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::merge_requests::context::{
     query_mr_context_for_job, try_resolve_mr_context_for_job, MrContext,
 };
 use cairn_core::models::{ExecutionSnapshot, RecipeNodeType};
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::time::Duration;
 
@@ -63,6 +64,7 @@ async fn target(db: &LocalDb, job_id: &str) -> Result<Option<Target>, String> {
                         })
                 })
                 .collect();
+            // Multiple directly connected PR steps do not identify one publication.
             if targets.len() != 1 {
                 return Ok(None);
             }
@@ -157,16 +159,16 @@ async fn opening(db: &LocalDb, job_id: &str, target: &Target) -> Result<Opening,
     .map_err(|e| format!("Could not inspect PR publication: {e}"))
 }
 
-// WHY: publication attempts settled within 39 seconds when measured; the bound
-// leaves room for the tail.
-const PUBLICATION_OBSERVATION_BOUND: Duration = Duration::from_secs(60);
-
+/// Resolve a stable existing PR immediately, or observe its exact publication
+/// for at most sixty seconds. Observation never starts or retries publication.
+/// The caller supplies the database that owns the producing job.
 pub async fn resolve_artifact_pr_context(
     db: &LocalDb,
     job_id: &str,
     wait: bool,
 ) -> Result<(MrContext, Option<String>), String> {
-    resolve_with_timeout(db, job_id, wait, PUBLICATION_OBSERVATION_BOUND).await
+    // Recent publication attempts settled within 39 seconds; allow room for the tail.
+    resolve_with_timeout(db, job_id, wait, Duration::from_secs(60)).await
 }
 
 async fn resolve_with_timeout(
@@ -200,8 +202,8 @@ async fn resolve_observing(
     loop {
         let node = opening(db, job_id, &target).await?;
         let pending = matches!(node.status.as_str(), "pending" | "running");
-        // WHY: a row is inserted before the opener settles; acting in that window lets
-        // late settlement overwrite the resolution.
+        // A row is inserted before the opener fires ports and settles the node.
+        // Acting in that window lets late opening settlement overwrite resolution.
         if !pending {
             if let Some(context) = node.context {
                 let note = if waited {
@@ -250,14 +252,15 @@ async fn resolve_observing(
         }
         waited = true;
         on_wait();
+        // Each database read above has released its connection before this sleep.
         tokio::time::sleep(Duration::from_millis(200).min(deadline - now)).await;
     }
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_core::internal::storage::migrated_test_db;
     use cairn_core::merge_requests::testing::seed_pr_node_merge_request_for_artifact_job;
-    use cairn_core_base::storage::migrated_test_db;
 
     async fn migrated_db() -> LocalDb {
         migrated_test_db("reconcile-test.db").await

@@ -1,3 +1,24 @@
+//! A delivery producer's PR submissions, on the shipped Chore graph (a builder
+//! publishing to its PR, no review node), driven through the paths that
+//! open, rewrite, check and land a pull request (docs/recipe-execution.md,
+//! "Submission").
+//!
+//! The fixture is a real project: a git repository with a bare `origin`, a jj
+//! store with the builder's workspace on `feature`, and a `.cairn/config.yaml`
+//! declaring a `when: write` gate suite and a `when: handoff` suite. The builder
+//! is a submission-gated delivery job wired to its PR node by `publish`, with a
+//! live run whose turns end through the warm turn-end transition. GitHub is a
+//! scripted HTTP client, `gh pr edit` is the prose-edit seam, and a scripted
+//! machine answers check lanes only when the test lets it.
+//!
+//! The recipe's PR step opens the pull request with `gh pr create`, which no
+//! fixture can run. First open is therefore the step's own effects in order:
+//! the push through the managed-branch funnel, the merge-request row, then
+//! `complete_action_run` with the head the push answered, which is the
+//! settlement that records the submission. Every later step goes through the
+//! MCP write handler, the turn-end tail, the forge settlement or the merge
+//! action.
+
 use crate::common;
 use crate::pr_actions_fixtures::{
     add_fetchable_github_origin, check_runs_response, create_project, empty_array_response,
@@ -5,16 +26,16 @@ use crate::pr_actions_fixtures::{
 };
 use cairn_common::executor_protocol::{CellOutcome, ExecutorMessage, ProcessBatchItemOutcome};
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::services::testing::{MockHttpClient, TestServicesBuilder};
+use cairn_core::internal::services::{RealGitClient, TransportKind};
+use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_core::merge_requests::resolution::PrResolutionAttribution;
 use cairn_core::models::{
     AgentSnapshot, ExecutionSnapshot, Fence, RecipeFile, RecipeNode, RecipeNodeType,
     RecipeSnapshot, TriggerContext, TriggerType,
 };
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::{MockHttpClient, TestServicesBuilder};
-use cairn_core_base::services::{RealGitClient, TransportKind};
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::storage::pr_submissions::{self, Submission};
 use cairn_db::turso::params;
 use cairn_pr::actions::create_pr::prose_edit_seam;
@@ -41,8 +62,12 @@ const PR: i64 = 7;
 const NODE_URI: &str = "cairn://p/sub/2/1/builder";
 const CREATE_PR: &str = "cairn://p/sub/2/1/builder/create-pr";
 const REVIEW_KEY: &str = "review:cairn://p/sub/2";
+/// A deadlock guard, never an oracle: every wait is for work the fixture
+/// finishes in well under a second.
 const DEADLINE: Duration = Duration::from_secs(60);
 
+/// `unit` is the gate an agent's landing judges; `review-pass` is what a
+/// handoff files at the submitted head.
 const CHECKS: &str = "checks:
   unit:
     command: echo unit
@@ -76,6 +101,9 @@ fn git(repo: &Path, args: &[&str]) {
 
 const CHORE_YAML: &str = include_str!("../../../../packs/core/recipes/chore.yaml");
 
+/// The shipped Chore recipe, with its builder and PR nodes keyed by the ids the
+/// fixture's rows name (`into_recipe` mints fresh ones). Its topology, handles
+/// and PR input schema are the bundled file's own.
 fn chore_recipe() -> RecipeSnapshot {
     let recipe = RecipeFile::from_yaml(CHORE_YAML)
         .expect("chore parses")
@@ -121,6 +149,7 @@ fn pr_node() -> RecipeNode {
         .expect("chore has a PR node")
 }
 
+/// The builder's agent, with the fence its file writes are judged under.
 fn builder_agent() -> AgentSnapshot {
     AgentSnapshot {
         edited_keys: Default::default(),
@@ -143,6 +172,7 @@ fn builder_agent() -> AgentSnapshot {
     }
 }
 
+/// The delivery shape: the builder opens its PR from `create-pr` mid-session.
 fn snapshot(project_id: &str) -> String {
     ExecutionSnapshot::new(
         chore_recipe(),
@@ -160,6 +190,7 @@ fn snapshot(project_id: &str) -> String {
     .unwrap()
 }
 
+/// GitHub with PR #7 open.
 fn github() -> MockHttpClient {
     MockHttpClient::new()
         .respond_to("access_tokens", token_response())
@@ -174,6 +205,7 @@ fn github() -> MockHttpClient {
         )
 }
 
+/// GitHub with no route to it.
 fn unreachable_github() -> MockHttpClient {
     MockHttpClient::new().fail_to(
         "api.github.com",
@@ -194,10 +226,15 @@ struct Fixture {
     project_id: String,
 }
 
+/// The project, its origin and store, the filer's coordinator on the parent
+/// issue, and the gated builder mid-way through its first turn. `None` when jj
+/// is not resolvable.
 async fn fixture() -> Option<Fixture> {
     fixture_with(|project| (snapshot(project), "builder".to_string())).await
 }
 
+/// [`fixture`] running `recipe`, which answers the execution snapshot JSON
+/// for a project id and the recipe node the gated builder job runs.
 async fn fixture_with(recipe: impl FnOnce(&str) -> (String, String)) -> Option<Fixture> {
     common::jj_bin()?;
     let root = tempfile::tempdir().unwrap();
@@ -243,6 +280,8 @@ async fn fixture_with(recipe: impl FnOnce(&str) -> (String, String)) -> Option<F
 }
 
 async fn seed(db: &LocalDb, project: &str, base: &str, snapshot: &str, builder_node: &str) {
+    // The filer: the coordinator driving the parent issue, mid-turn, so what
+    // it is told queues rather than resuming it.
     db.execute_script(format!(
         "INSERT INTO issues (id, project_id, number, title, status, progress, attention, created_at, updated_at)
            VALUES ('issue-parent', '{project}', 1, 'Parent', 'active', 'active', 'none', 1, 1),
@@ -293,6 +332,9 @@ async fn seed(db: &LocalDb, project: &str, base: &str, snapshot: &str, builder_n
 }
 
 impl Fixture {
+    /// An orchestrator over this project's database and store talking to
+    /// `github`. A second one over the same fixture is a restart, or the same
+    /// host once the forge answers differently.
     fn orch(&self, github: MockHttpClient) -> Orchestrator {
         let search = Arc::new(
             SearchIndex::open_or_create(
@@ -315,17 +357,19 @@ impl Fixture {
             cairn_core::surface_testing::surface_ports(),
         )
         .build();
-        // WHY: outside cairn-core's own tests the fleet stays closed until its settings are
+        // Outside core's own tests the fleet is closed until its settings are
         // published, as a booting host publishes them.
         orch.fleet
             .publish_drain_projection(&cairn_config::fleet::FleetConfig::default());
         orch
     }
 
+    /// Commit `content` to `file` on the builder's branch; the new head.
     async fn commit(&self, orch: &Orchestrator, file: &str, content: &str) -> String {
         std::fs::write(self.workspace.join(file), content).unwrap();
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &self.config_dir);
-        cairn_core_base::jj::seal(&jj, &self.workspace, &format!("edit {file}"), None).unwrap();
+        let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &self.config_dir);
+        cairn_core::internal::jj::seal(&jj, &self.workspace, &format!("edit {file}"), None)
+            .unwrap();
         logical_head(orch).await
     }
 }
@@ -336,6 +380,8 @@ async fn logical_head(orch: &Orchestrator) -> String {
         .expect("the builder's head reads")
 }
 
+/// The builder's live process, warm on its run, so its turns end through the
+/// warm transition and a steer is delivered into it.
 fn attach_builder_process(orch: &Orchestrator, turn: &str) {
     let mut handle = cairn_core::internal::agent_process::process::RunHandle::new(
         Arc::new(std::sync::Mutex::new(None)),
@@ -356,6 +402,7 @@ fn attach_builder_process(orch: &Orchestrator, turn: &str) {
     orch.process_state.set_current_turn_id(RUN, Some(turn));
 }
 
+/// Start the builder's next turn, as a message to it would.
 async fn open_turn(orch: &Orchestrator, turn: &str) {
     let sequence = orch
         .db
@@ -385,6 +432,8 @@ async fn open_turn(orch: &Orchestrator, turn: &str) {
     orch.process_state.set_current_turn_id(RUN, Some(turn));
 }
 
+/// The turn the idle flush resumed the builder into once the provider started
+/// it.
 async fn resumed_turn(orch: &Orchestrator, after: &str) -> String {
     let started = std::time::Instant::now();
     let turn = loop {
@@ -418,6 +467,8 @@ async fn resumed_turn(orch: &Orchestrator, after: &str) -> String {
     turn
 }
 
+/// End the builder's head turn cleanly through the warm transition, and wait
+/// for its turn-end tail.
 async fn end_turn(orch: &Orchestrator) {
     cairn_core::internal::execution::delegation::runtime::return_followup_tests::end_turn_without_return(
         orch, RUN,
@@ -425,16 +476,8 @@ async fn end_turn(orch: &Orchestrator) {
     .await;
 }
 
+/// A write the builder makes from its own session, through the write handler.
 async fn write_as_builder(orch: &Orchestrator, cwd: &str, payload: serde_json::Value) -> String {
-    write_as_builder_call(orch, cwd, payload, None).await
-}
-
-async fn write_as_builder_call(
-    orch: &Orchestrator,
-    cwd: &str,
-    payload: serde_json::Value,
-    tool_use_id: Option<&str>,
-) -> String {
     let request = McpCallbackRequest {
         callback_id: None,
         answer_bound_ms: None,
@@ -443,7 +486,7 @@ async fn write_as_builder_call(
         run_id: Some(RUN.to_string()),
         tool: "write".to_string(),
         payload,
-        tool_use_id: tool_use_id.map(str::to_string),
+        tool_use_id: None,
         origin: None,
     };
     cairn_mcp::handlers::write::handle_write(orch, &request).await
@@ -458,6 +501,8 @@ async fn write_create_pr(orch: &Orchestrator, mode: &str, payload: serde_json::V
     .await
 }
 
+/// The builder commits H1 mid-turn and writes `create-pr`, which dispatches
+/// its PR step. Answers H1 and the step's action run.
 async fn write_at_h1(f: &Fixture, orch: &Orchestrator) -> (String, String) {
     let h1 = f.commit(orch, "feature.txt", "h1\n").await;
     let reply = write_create_pr(
@@ -488,8 +533,11 @@ async fn write_at_h1(f: &Fixture, orch: &Orchestrator) -> (String, String) {
     (h1, dispatched[0].clone())
 }
 
+/// What the PR step does before it settles: push the branch through the
+/// managed-branch funnel and record the pull request it opened. Answers the
+/// head origin holds.
 async fn push_and_open(f: &Fixture, orch: &Orchestrator) -> String {
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &f.repo);
+    let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, &f.repo);
     let pushed = cairn_core::internal::orchestrator::base_advance::publish_managed_branch_head(
         orch,
         &store,
@@ -520,6 +568,7 @@ async fn push_and_open(f: &Fixture, orch: &Orchestrator) -> String {
     pushed
 }
 
+/// The PR step's settlement, with the head its push answered.
 async fn settle_pr_step(
     orch: &Orchestrator,
     action_run: &str,
@@ -537,6 +586,7 @@ async fn settle_pr_step(
     .await
 }
 
+/// The builder has handed off at H1 and its PR is open: generation 1.
 async fn opened_at_h1(f: &Fixture, orch: &Orchestrator) -> String {
     let (h1, action_run) = write_at_h1(f, orch).await;
     let pushed = push_and_open(f, orch).await;
@@ -563,6 +613,7 @@ async fn count(db: &LocalDb, sql: &str) -> i64 {
         .unwrap()
 }
 
+/// One check request the builder's node holds.
 #[derive(Debug, Clone, PartialEq)]
 struct Lane {
     id: String,
@@ -604,6 +655,8 @@ async fn lanes_at(db: &LocalDb, head: &str) -> Vec<Lane> {
         .collect()
 }
 
+/// Which rows were filed, without the in-flight `state` a lane's driver keeps
+/// rewriting in the background (`running`, `queued`, ...).
 fn filed_rows(lanes: &[Lane]) -> Vec<(&str, &str, Option<&str>, Option<&str>)> {
     lanes
         .iter()
@@ -645,6 +698,7 @@ async fn await_recorded(db: &LocalDb, head: &str) {
     }
 }
 
+/// The filer's review notices, oldest first, as `(id, fingerprint)`.
 async fn reviews(db: &LocalDb) -> Vec<(String, String)> {
     db.query_all(
         format!(
@@ -659,6 +713,7 @@ async fn reviews(db: &LocalDb) -> Vec<(String, String)> {
     .unwrap()
 }
 
+/// The filer's `child-unhanded:` notices.
 async fn unhanded_notices(db: &LocalDb) -> Vec<String> {
     db.query_all(
         format!(
@@ -672,6 +727,7 @@ async fn unhanded_notices(db: &LocalDb) -> Vec<String> {
     .unwrap()
 }
 
+/// Every steer to the builder that names an unsubmitted head.
 async fn unsubmitted_steers(db: &LocalDb) -> Vec<String> {
     db.query_all(
         format!(
@@ -698,6 +754,7 @@ async fn set_cached_head(db: &LocalDb, head: &str) {
     .unwrap();
 }
 
+/// The filer lands the builder's PR, as an agent.
 async fn merge_as_agent(orch: &Orchestrator) -> Result<String, String> {
     cairn_pr::actions::merge_pr_for_job(
         orch,
@@ -711,6 +768,8 @@ async fn merge_as_agent(orch: &Orchestrator) -> Result<String, String> {
     .await
 }
 
+/// A colocated machine that claims check lanes only while it is answering,
+/// and reports each one it is granted as passed.
 struct Machine {
     answering: Arc<AtomicBool>,
     wake: Arc<tokio::sync::Notify>,
@@ -771,6 +830,8 @@ impl Machine {
     }
 }
 
+/// A one-item batch that ran and exited zero, made with this host's check
+/// toolchain, as a real colocated machine reports it.
 fn passed(
     request: &cairn_common::executor_protocol::CellRequest,
     header: &str,
@@ -794,6 +855,19 @@ fn passed(
     outcome
 }
 
+/// The approved lifecycle, in order, on one builder:
+///
+/// 1. Publish at H1 mid-turn: the PR opens, generation 1 at H1, one handoff
+///    wave at H1, and one filer notice once the builder rests.
+/// 2. A conversational turn: no notice, and the H1 wave is neither superseded
+///    nor cancelled.
+/// 3. Commit H2 without writing: no notice; a clean turn end steers once,
+///    then the filer is told H2 is unsubmitted.
+/// 4. Write at H2: generation 2, one new notice, a wave at H2, H1's verdicts
+///    kept.
+/// 5. A title-only rewrite: unchanged, nothing filed.
+/// 6. Land: refused while the cached PR head is not H2, and while H2's gate
+///    lane has no verdict; lands once it passes.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() {
@@ -806,6 +880,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
     attach_builder_process(&orch, "turn-1");
     let machine = Machine::attach(&orch);
 
+    // 1. Publish at H1 mid-turn; the PR opens.
     let (h1, action_run) = write_at_h1(&f, &orch).await;
     let pushed = push_and_open(&f, &orch).await;
     assert_eq!(
@@ -832,7 +907,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         "the builder is mid-turn, so the issue has not rested"
     );
     end_turn(&orch).await;
-    let announced = await_review(&f.db, &first.fingerprint(), "submission 1").await;
+    let announced = reviews(&f.db).await;
     assert_eq!(
         announced
             .iter()
@@ -846,6 +921,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         "a builder resting at its submitted head owes nothing"
     );
 
+    // 2. A conversational turn, no commit.
     open_turn(&orch, "turn-2").await;
     end_turn(&orch).await;
     assert_eq!(reviews(&f.db).await, announced, "no notice");
@@ -861,12 +937,14 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         "the H1 wave is neither superseded nor cancelled: {h1_lanes:?}"
     );
 
+    // H1's lanes run to verdicts.
     machine.answer(true);
     await_recorded(&f.db, &h1).await;
     machine.answer(false);
     let h1_verdicts = lanes_at(&f.db, &h1).await;
     assert!(h1_verdicts.iter().all(|lane| lane.observation.is_some()));
 
+    // 3. Commit H2 without writing create-pr.
     open_turn(&orch, "turn-3").await;
     let h2 = f.commit(&orch, "feature.txt", "h2\n").await;
     assert_ne!(h2, h1);
@@ -918,6 +996,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
     assert_eq!(reviews(&f.db).await, announced, "still no review notice");
     assert_eq!(current(&f.db).await.unwrap().head.head_oid, h1);
 
+    // 4. Write create-pr at H2.
     open_turn(&orch, "turn-5").await;
     let reply = write_create_pr(
         &orch,
@@ -960,7 +1039,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
     );
     assert_eq!(reviews(&f.db).await, announced, "mid-turn, nothing yet");
     end_turn(&orch).await;
-    let reannounced = await_review(&f.db, &second.fingerprint(), "submission 2").await;
+    let reannounced = reviews(&f.db).await;
     assert_eq!(
         reannounced.last().map(|(_, fp)| fp.clone()),
         Some(second.fingerprint()),
@@ -982,6 +1061,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
     );
     assert_eq!(unsubmitted_steers(&f.db).await.len(), 1);
 
+    // 5. A title-only rewrite.
     open_turn(&orch, "turn-6").await;
     let filed = lanes(&f.db).await;
     let reply = write_create_pr(&orch, "patch", json!({"title": "Feature, retitled"})).await;
@@ -1019,6 +1099,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         2
     );
 
+    // 6. Land.
     set_cached_head(&f.db, &h1).await;
     let refused = merge_as_agent(&orch)
         .await
@@ -1072,6 +1153,10 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
     );
 }
 
+/// The head moves between the write and the push: one write stores
+/// `create-pr` at H1, then seals a file edit as H2 and pushes H2. The sync
+/// publishes H2, which is not the head the version was written at, so nothing
+/// is submitted and the reply says it was superseded.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_head_that_moves_before_the_push_is_not_submitted() {
@@ -1124,6 +1209,9 @@ async fn a_head_that_moves_before_the_push_is_not_submitted() {
     );
 }
 
+/// Stands in for `gh pr edit`: while version A's edit runs, create-pr version B
+/// is written at the head A's push left on origin. B's own edit answers
+/// `newer_edit`. Answers the edits and whether B was written.
 fn newer_version_lands_during_as_edit(
     f: &Fixture,
     newer_edit: Result<(), String>,
@@ -1168,6 +1256,8 @@ fn newer_version_lands_during_as_edit(
     (edits, wrote_newer)
 }
 
+/// The builder rewrites create-pr as version A and, in the same write, commits
+/// a file that moves its head after the push. Answers the write's reply.
 async fn rewrite_as_a(f: &Fixture, orch: &Orchestrator) -> String {
     write_as_builder(
         orch,
@@ -1184,6 +1274,10 @@ async fn rewrite_as_a(f: &Fixture, orch: &Orchestrator) -> String {
     .await
 }
 
+/// GitHub refuses a newer version's prose edit for a reason other than
+/// reachability, after the rewrite's own sync settled. The rewrite still
+/// reports its own outcome, superseded, and names the newer version's failure
+/// beside it, never as its own.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_newer_versions_refused_edit_leaves_the_rewrite_its_own_outcome() {
@@ -1227,6 +1321,11 @@ async fn a_newer_versions_refused_edit_leaves_the_rewrite_its_own_outcome() {
     );
 }
 
+/// A rewrite moves the head before its push, and while it edits the PR a newer
+/// create-pr version is written at the pushed head. The rewrite's reply is its
+/// own: superseded by the newer version. Its follow-up puts the newer prose on
+/// the PR but submits nothing with its own push; the newer version's own sync
+/// submits that head.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_rewrite_reports_its_own_outcome_when_a_newer_version_lands_during_its_edit() {
@@ -1290,6 +1389,10 @@ async fn a_rewrite_reports_its_own_outcome_when_a_newer_version_lands_during_its
     );
 }
 
+/// Cairn restarts after the PR step pushed and opened the PR but before the
+/// step settled. The restarted host files nothing for an unsubmitted head;
+/// the settlement, and a replay of it, record one submission, and the lanes
+/// it owes are filed once however often recovery runs.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_restart_between_push_and_settlement_submits_once() {
@@ -1344,6 +1447,9 @@ async fn a_restart_between_push_and_settlement_submits_once() {
     );
 }
 
+/// A rewrite while GitHub is unreachable stores its version and holds its
+/// publication: nothing is pushed and nothing is submitted. When GitHub
+/// answers, the settlement publishes the held version and submits its head.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_held_publication_submits_only_when_its_retry_publishes() {
@@ -1411,6 +1517,7 @@ fn node_id(nodes: &[RecipeNode], name: &str) -> String {
         .clone()
 }
 
+/// The validated Lead recipe as an execution snapshot, and the Lead's node.
 fn lead_snapshot(project_id: &str) -> (String, String) {
     let file = cairn_core::models::RecipeFile::from_yaml(LEAD_RECIPE).expect("lead recipe parses");
     let validation = file.validate();
@@ -1439,6 +1546,16 @@ fn lead_snapshot(project_id: &str) -> (String, String) {
     (snapshot.to_json().unwrap(), lead)
 }
 
+/// A Lead's round, end to end on one branch:
+///
+/// 1. A delegated task commits H1 in the Lead's workspace; the Lead writes
+///    `create-pr` and the PR opens with exactly H1 submitted.
+/// 2. The reviewer, launched on the Lead's branch, is handed the Lead's
+///    `context-self` plan by reference at its latest version.
+/// 3. Its `changes_requested` verdict steers the Lead's own job.
+/// 4. A task commits the fix as H2 and the Lead resubmits exactly H2, which
+///    the reviewer approves.
+/// 5. A later task commit, H3, does not inherit that approval.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_head() {
@@ -1460,6 +1577,7 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         .expect("the execution's snapshot");
     let review_node = node_id(&snapshot.recipe.nodes, "Review");
 
+    // The Lead's confirmed plan, revised once.
     f.db.execute_script(format!(
         "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
            VALUES ('plan-v1', '{BUILDER}', 'plan', 1, '{{\"title\":\"Plan\",\"content\":\"first\"}}', 1, 'plan', 4, 4),
@@ -1468,8 +1586,10 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
     .await
     .unwrap();
 
+    // 1. The PR opens at the task's commit.
     let h1 = opened_at_h1(&f, &orch).await;
 
+    // 2. The reviewer follows the Lead on its branch, in round 1 at H1.
     f.db.execute_script(format!(
         "INSERT INTO jobs (id, execution_id, recipe_node_id, parent_job_id, issue_id, project_id,
                            node_name, uri_segment, status, branch, rounds_run,
@@ -1529,6 +1649,7 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         Some("verdict")
     );
 
+    // 3. Findings go back to the Lead.
     let verdict = |payload: serde_json::Value| {
         cairn_core::artifacts::writes::store_artifact(
             &orch,
@@ -1559,6 +1680,7 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         .unwrap();
     assert_eq!(routed, vec![(BUILDER.to_string(), "steer".to_string())]);
 
+    // 4. The fix is resubmitted at exactly its head, and approved there.
     let h2 = f.commit(&orch, "feature.txt", "h2\n").await;
     let reply = write_create_pr(&orch, "patch", json!({"title": "Feature", "body": "Fixed"})).await;
     assert!(
@@ -1574,6 +1696,8 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
     .unwrap();
     verdict(json!({"verdict": "approved"})).await.unwrap();
 
+    // 5. The approval gate resolves its review as a stewarding round shapes
+    // the graph: the PR step pruned and the reviewer following the Lead.
     let mut stewarding = snapshot.clone();
     cairn_workflow::branch_target::prune_for_contribution(&mut stewarding).unwrap();
     f.db.execute(
@@ -1582,7 +1706,7 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
     )
     .await
     .unwrap();
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &f.repo);
+    let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, &f.repo);
     let require_approval = |head: String| {
         let (db, store, project) = (f.db.clone(), store.clone(), f.project_id.clone());
         async move {
@@ -1604,305 +1728,4 @@ async fn a_leads_reviewer_reads_its_plan_and_approval_binds_to_the_submitted_hea
         stale.contains(&format!("approved `{h2}`, not head `{h3}`")),
         "{stale}"
     );
-}
-
-const PLAN: &str = "cairn://p/sub/2/1/builder/plan";
-
-async fn write_plan(orch: &Orchestrator, mode: &str, content: &str, call: &str) -> String {
-    write_as_builder_call(
-        orch,
-        "",
-        json!({"changes": [{"target": PLAN, "mode": mode,
-                            "payload": {"title": "Plan", "content": content}}]}),
-        Some(call),
-    )
-    .await
-}
-
-async fn await_review(db: &LocalDb, prefix: &str, context: &str) -> Vec<(String, String)> {
-    let found = tokio::time::timeout(DEADLINE, async {
-        loop {
-            let found = reviews(db).await;
-            if found.iter().any(|(_, fp)| fp.starts_with(prefix)) {
-                return found;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-    })
-    .await;
-    match found {
-        Ok(found) => found,
-        Err(_) => panic!(
-            "the filer was never told `{prefix}`: {:?} ({context})",
-            reviews(db).await
-        ),
-    }
-}
-
-async fn content_ref(db: &LocalDb, push: &str) -> Option<String> {
-    text(
-        db,
-        &format!("SELECT content_ref FROM attention_pushes WHERE id = '{push}'"),
-    )
-    .await
-}
-
-async fn seed_plan_version(db: &LocalDb, version: i64, confirmed: bool) {
-    db.execute(
-        "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, resumes_producer, data, version,
-                                output_name, created_at, updated_at)
-         VALUES (?1, ?2, 'plan', ?3, 1, '{\"title\":\"Plan\",\"content\":\"seeded\"}', ?4, 'plan', 30, 30)",
-        params![
-            format!("plan-v{version}"),
-            BUILDER,
-            i64::from(confirmed),
-            version
-        ],
-    )
-    .await
-    .unwrap();
-}
-
-async fn seed_wait(db: &LocalDb, id: &str, gate: Option<i64>) {
-    let (kind, condition) = match gate {
-        Some(version) => (
-            "artifact_gate",
-            json!({"kind": "artifact_gate", "artifact_job_id": BUILDER, "output_name": "plan",
-                   "version": version, "artifact_uri": PLAN}),
-        ),
-        None => (
-            "run_batch",
-            json!({"kind": "run_batch", "request_id": "req-1"}),
-        ),
-    };
-    db.execute_script(
-        "UPDATE turns SET state = 'yielded', yield_reason = 'wait' WHERE id = 'turn-1';",
-    )
-    .await
-    .unwrap();
-    db.execute(
-        "INSERT INTO agent_waits (id, job_id, run_id, session_id, predecessor_turn_id, tool_use_id,
-                                  condition_json, state, created_at, kind)
-         VALUES (?1, ?2, ?3, ?4, 'turn-1', ?5, ?6, 'pending', 30, ?7)",
-        params![
-            id,
-            BUILDER,
-            RUN,
-            SESSION,
-            format!("call-{id}"),
-            condition.to_string(),
-            kind
-        ],
-    )
-    .await
-    .unwrap();
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn a_leads_plan_parked_at_its_gate_wakes_the_filer_before_any_pr() {
-    let Some(f) = fixture_with(lead_snapshot).await else {
-        eprintln!("skipping: jj not resolvable");
-        return;
-    };
-    let orch = f.orch(github());
-    attach_builder_process(&orch, "turn-1");
-
-    let reply = write_plan(&orch, "create", "first", "call-plan-1").await;
-    let announced = await_review(&f.db, "artifact:1:", &reply).await;
-    assert_eq!(announced.len(), 1, "{announced:?}");
-    assert!(
-        announced[0].1.starts_with("artifact:1:"),
-        "the notice names plan v1: {announced:?}"
-    );
-    assert_eq!(
-        content_ref(&f.db, &announced[0].0).await.as_deref(),
-        Some(PLAN)
-    );
-    assert_eq!(
-        count(&f.db, "SELECT COUNT(*) FROM pr_submissions").await,
-        0,
-        "nothing was submitted"
-    );
-
-    cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE).await;
-    assert_eq!(
-        reviews(&f.db).await,
-        announced,
-        "the same park is one notice"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn the_startup_rearm_announces_a_parked_gate_once() {
-    let Some(f) = fixture_with(lead_snapshot).await else {
-        eprintln!("skipping: jj not resolvable");
-        return;
-    };
-    seed_plan_version(&f.db, 1, false).await;
-    seed_wait(&f.db, "gate", Some(1)).await;
-
-    let orch = f.orch(github());
-    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
-    let announced = reviews(&f.db).await;
-    assert_eq!(
-        announced
-            .iter()
-            .filter(|(_, fp)| fp.starts_with("artifact:1:"))
-            .count(),
-        1,
-        "{announced:?}"
-    );
-    assert_eq!(announced.len(), 1, "{announced:?}");
-
-    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
-    assert_eq!(
-        reviews(&f.db).await,
-        announced,
-        "a second boot adds nothing"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn only_a_lone_gate_park_at_a_stored_version_is_announced() {
-    let Some(f) = fixture_with(lead_snapshot).await else {
-        eprintln!("skipping: jj not resolvable");
-        return;
-    };
-    let orch = f.orch(github());
-    let evaluate =
-        || cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE);
-    seed_plan_version(&f.db, 1, false).await;
-    seed_wait(&f.db, "gate", Some(2)).await;
-    evaluate().await;
-    assert!(reviews(&f.db).await.is_empty(), "an unstored version");
-
-    f.db.execute("DELETE FROM agent_waits", ()).await.unwrap();
-    seed_wait(&f.db, "batch", None).await;
-    evaluate().await;
-    assert!(reviews(&f.db).await.is_empty(), "an ordinary wait is work");
-
-    f.db.execute("DELETE FROM artifacts WHERE id = 'plan-v1'", ())
-        .await
-        .unwrap();
-    seed_plan_version(&f.db, 1, false).await;
-    seed_wait(&f.db, "gate", Some(1)).await;
-    evaluate().await;
-    assert!(
-        reviews(&f.db).await.is_empty(),
-        "a batch beside the gate is work"
-    );
-
-    f.db.execute("DELETE FROM agent_waits WHERE id = 'batch'", ())
-        .await
-        .unwrap();
-    evaluate().await;
-    let announced = reviews(&f.db).await;
-    assert!(
-        announced.len() == 1 && announced[0].1.starts_with("artifact:1:"),
-        "the lone gate park is announced: {announced:?}"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn a_revised_plan_after_submission_is_announced_and_its_confirmation_is_not() {
-    let Some(f) = fixture_with(lead_snapshot).await else {
-        eprintln!("skipping: jj not resolvable");
-        return;
-    };
-    let _edits = prose_edit_seam::install(&f.repo, |_| Ok(()));
-    let orch = f.orch(github());
-    attach_builder_process(&orch, "turn-1");
-    seed_plan_version(&f.db, 1, true).await;
-
-    opened_at_h1(&f, &orch).await;
-    end_turn(&orch).await;
-    let first = current(&f.db).await.unwrap();
-    let submitted = await_review(&f.db, &first.fingerprint(), "submission 1").await;
-    assert_eq!(
-        submitted
-            .iter()
-            .map(|(_, fp)| fp.clone())
-            .collect::<Vec<_>>(),
-        vec![first.fingerprint()]
-    );
-
-    open_turn(&orch, "turn-2").await;
-    let reply = write_plan(&orch, "replace", "revised", "call-plan-2").await;
-    let announced = await_review(&f.db, "artifact:2:", &reply).await;
-    let latest = announced.last().expect("a notice");
-    assert!(
-        latest.1.starts_with("artifact:2:"),
-        "the newest notice names plan v2, not submission 1: {announced:?}"
-    );
-    assert_eq!(content_ref(&f.db, &latest.0).await.as_deref(), Some(PLAN));
-
-    let v2 = text(
-        &f.db,
-        &format!("SELECT id FROM artifacts WHERE job_id = '{BUILDER}' AND output_name = 'plan' AND version = 2"),
-    )
-    .await
-    .expect("plan v2 was stored");
-    let operator = cairn_core::internal::execution::checkpoints::Confirmer::Operator(
-        cairn_common::identity::PrincipalRef::Machine {
-            device_id: "desk".into(),
-        },
-    );
-    cairn_core::internal::execution::checkpoints::confirm_gated_artifact_as(
-        &orch,
-        BUILDER,
-        &operator,
-        cairn_core::internal::execution::checkpoints::ConfirmTarget {
-            artifact_id: Some(v2),
-            ..Default::default()
-        },
-    )
-    .await
-    .expect("the parked version confirms");
-    resumed_turn(&orch, "turn-2").await;
-    end_turn(&orch).await;
-    assert_eq!(
-        reviews(&f.db).await,
-        announced,
-        "submission 1 was already announced"
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(jj)]
-async fn a_newer_reviewable_job_does_not_hide_a_parked_plan() {
-    let Some(f) = fixture_with(lead_snapshot).await else {
-        eprintln!("skipping: jj not resolvable");
-        return;
-    };
-    f.db.execute_script(format!(
-        "INSERT INTO jobs (id, execution_id, issue_id, project_id, node_name, uri_segment, status,
-                           created_at, updated_at)
-           VALUES ('job-other', '{EXECUTION}', '{ISSUE}', '{project}', 'other', 'other', 'complete', 50, 50);
-         INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name,
-                                created_at, updated_at)
-           VALUES ('notes-v1', 'job-other', 'notes', 0, '{{}}', 1, 'notes', 50, 50);",
-        project = f.project_id,
-    ))
-    .await
-    .unwrap();
-    seed_plan_version(&f.db, 1, false).await;
-    seed_wait(&f.db, "gate", Some(1)).await;
-
-    let orch = f.orch(github());
-    cairn_core::internal::orchestrator::lifecycle::rearm_review_checks_on_startup(&orch).await;
-    let announced = reviews(&f.db).await;
-    assert!(
-        announced.len() == 1 && announced[0].1.starts_with("artifact:1:"),
-        "{announced:?}"
-    );
-    assert_eq!(
-        content_ref(&f.db, &announced[0].0).await.as_deref(),
-        Some(PLAN)
-    );
-    cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness(&orch, ISSUE).await;
-    assert_eq!(reviews(&f.db).await, announced);
 }

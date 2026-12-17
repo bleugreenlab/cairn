@@ -30,7 +30,7 @@ use cairn_uri::{parse_uri, CairnResource};
 
 use crate::execution::handoff_followup::{UnhandedNode, UnwrittenReason};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 use super::child_attention::{tell_child_watchers, wake_recipients, ChildFact};
 
@@ -89,8 +89,8 @@ pub(crate) fn tell_parent_unhanded(orch: &Orchestrator, job_id: &str, node: &Unh
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     let owned = node.clone();
-    let told = cairn_core_base::storage::run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+    let told = crate::storage::run_db_blocking(move || async move {
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         tell_child_watchers(
@@ -183,7 +183,7 @@ async fn unhanded_facts(
     recipient: &str,
     key: &str,
 ) -> Option<UnhandedFacts> {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     use cairn_db::storage::QueryConn as _;
     use cairn_db::turso::params;
     let owned = (job_id.to_string(), recipient.to_string(), key.to_string());
@@ -252,7 +252,7 @@ async fn unhanded_facts(
                             params![turn_id.as_str()],
                         )
                         .await?
-                        .map(|row| -> cairn_core_base::storage::DbResult<_> {
+                        .map(|row| -> crate::storage::DbResult<_> {
                             let reason = row
                                 .opt_text(1)?
                                 .and_then(|reason| {
@@ -276,7 +276,7 @@ async fn unhanded_facts(
                         .flatten(),
                     None => None,
                 };
-                Ok::<_, cairn_core_base::storage::DbError>(Some((
+                Ok::<_, crate::storage::DbError>(Some((
                     facts.0,
                     facts.1,
                     facts.2,
@@ -437,7 +437,7 @@ fn short_oid(oid: &str) -> &str {
 /// reader never lists it; what it owes is a submission of its head. `None`
 /// for a child outside the submission contract, or one no longer marked.
 async fn unsubmitted(db: &LocalDb, job_id: &str) -> Option<Unhanded> {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     let head = db
         .query_opt(
             concat!(
@@ -530,7 +530,7 @@ pub async fn render_unhanded_push_body(
     node_uri: &str,
 ) -> Option<String> {
     use crate::execution::approvals::ApprovalScope;
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, recipient_job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, recipient_job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let standing = match job_for_node_uri(&db, node_uri).await {

@@ -13,7 +13,7 @@ use cairn_db::turso::params;
 
 use crate::models::IssueStatus;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbResult, RowExt};
+use crate::storage::{DbResult, RowExt};
 
 /// The facts a holder is matched against for `run_id`, or `None` for a run
 /// with no row or no project.
@@ -106,7 +106,7 @@ pub async fn holder_facts_for_run(
     orch: &Orchestrator,
     run_id: &str,
 ) -> Result<HolderFacts, String> {
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
     let run_id = run_id.to_string();

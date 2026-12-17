@@ -1,22 +1,21 @@
+//! Moved from cairn-core `orchestrator/wakes/conditions.rs` (`integration_tests`).
+
 use cairn_core::internal::orchestrator::wakes::conditions::*;
-use cairn_core_base::storage::RowExt;
+use cairn_core::internal::storage::RowExt;
 use cairn_db::turso::params;
 use std::sync::Arc;
 
 #[tokio::test]
 async fn committed_thread_write_notifies_evaluator_and_lands_push() {
+    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use cairn_core::internal::services::testing::TestServicesBuilder;
+    use cairn_core::internal::storage::SearchIndex;
 
     let thread_id = format!("condition-integration-{}", uuid::Uuid::new_v4());
     let thread_store = tempfile::tempdir().unwrap();
-    cairn_core_base::threads::store::use_test_path(
-        &thread_id,
-        thread_store.path().join("thread.db"),
-    );
-    cairn_core_base::threads::store::open(&thread_id)
+    cairn_core::threads::db_store::use_test_path(&thread_id, thread_store.path().join("thread.db"));
+    cairn_core::threads::db_store::open(&thread_id)
         .await
         .unwrap()
         .exclusive(|conn| {
@@ -31,7 +30,8 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
         })
         .await
         .unwrap();
-    let local = cairn_core_base::storage::migrated_test_db("wake-condition-integration.db").await;
+    let local =
+        cairn_core::internal::storage::migrated_test_db("wake-condition-integration.db").await;
     local
         .execute_script(format!(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -100,7 +100,7 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
             params: Vec::new(),
             row: None,
         }],
-        &cairn_core_base::services::testing::CapturingEmitter::new(),
+        &cairn_core::internal::services::testing::CapturingEmitter::new(),
         &db.local,
     )
     .await
@@ -132,7 +132,7 @@ async fn committed_thread_write_notifies_evaluator_and_lands_push() {
         .pop()
         .unwrap();
     assert_eq!(condition.last_outcome.as_deref(), Some("matched"));
-    cairn_core_base::threads::store::remove(&thread_id)
+    cairn_core::threads::db_store::remove(&thread_id)
         .await
         .unwrap();
 }

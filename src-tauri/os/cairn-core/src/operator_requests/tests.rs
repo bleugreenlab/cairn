@@ -1,14 +1,14 @@
 use super::*;
+use crate::db::DbState;
 use crate::orchestrator::OrchestratorBuilder;
 use crate::runs::branch::CommitRefusal;
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{LocalDb, SearchIndex};
 use async_trait::async_trait;
 use cairn_common::identity::{
     Address, AppearanceEvidence, CredentialRef, VerificationMethod, VerificationRecord,
     VerificationStatus, VerificationStrength,
 };
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, SearchIndex};
 use registry::ExecutorTarget;
 use std::sync::Mutex;
 
@@ -211,9 +211,9 @@ async fn fixture() -> Orchestrator {
 /// The fixture, with the events it emits to the desktop.
 async fn capturing_fixture() -> (
     Orchestrator,
-    Arc<cairn_core_base::services::testing::CapturingEmitter>,
+    Arc<crate::services::testing::CapturingEmitter>,
 ) {
-    let emitter = Arc::new(cairn_core_base::services::testing::CapturingEmitter::new());
+    let emitter = Arc::new(crate::services::testing::CapturingEmitter::new());
     let root = tempfile::tempdir().unwrap().keep();
     let local = LocalDb::open_migrated_for_test(root.join("requests.db"))
         .await
@@ -360,7 +360,7 @@ async fn a_request_carries_the_headline_written_about_it() {
         sql(&orch, statement).await;
     }
     let dir = tempfile::tempdir().unwrap();
-    cairn_core_base::threads::store::use_test_path("hl-writer", dir.path().join("hl-writer.db"));
+    crate::threads::db_store::use_test_path("hl-writer", dir.path().join("hl-writer.db"));
     register(&orch, RequestKind::Rebuild);
     let request = file_rebuild(&orch, "hl-run", "ship the fix").await;
     assert_eq!(request.requesters[0].origin_uri, "cairn://p/project/writer");
@@ -370,9 +370,7 @@ async fn a_request_carries_the_headline_written_about_it() {
     };
     assert_eq!(read(request.id.clone()).await, None);
 
-    let store = cairn_core_base::threads::store::open("hl-writer")
-        .await
-        .unwrap();
+    let store = crate::threads::db_store::open("hl-writer").await.unwrap();
     for (ts, line, link) in [
         ("2026-11-10T01:00:00Z", "Older word.", request.uri.as_str()),
         (
@@ -470,7 +468,7 @@ async fn production_unavailable_refuses_filing_and_acceptance_without_authorizin
 
 /// The home of the run's node, task or thread: where its outcome wakes it.
 async fn home(orch: &Orchestrator, run: &str) -> String {
-    cairn_core_base::run_context::lookup_home_uri_by_run_id(&orch.db.local, run)
+    crate::callback::run_context::lookup_home_uri_by_run_id(&orch.db.local, run)
         .await
         .unwrap()
 }
@@ -1598,7 +1596,7 @@ async fn agent_appearance_and_mismatched_operator_cannot_accept_or_decline() {
     register(&orch, RequestKind::Rebuild);
     let card = file_rebuild(&orch, "run", "needs operator").await;
     let request = callback("run");
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, &request)
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, &request)
         .await
         .unwrap();
     let (principal, appearance) = agent.appearance(1).unwrap();
@@ -4046,7 +4044,7 @@ mod fenced_command_acceptance {
         let (card, consumer) = filed_with(&orch, act()).await;
         let shown = card.facts.as_ref().unwrap().version;
         delivery::drain_once(&orch).await.unwrap();
-        let heard = |emitter: &cairn_core_base::services::testing::CapturingEmitter| {
+        let heard = |emitter: &crate::services::testing::CapturingEmitter| {
             emitter
                 .events_named("db-change")
                 .iter()
@@ -6187,52 +6185,6 @@ mod secret_slot_supply {
         )
     }
 
-    /// The storage settings page's slot list names a storage-backend slot by
-    /// its label, reference and scope, filters by the audience its grant
-    /// binds, and carries nothing else about the slot.
-    #[tokio::test]
-    async fn eligible_backend_slots_name_only_label_reference_and_project() {
-        use crate::object_storage::{eligible_backend_slots, EligibleSlots};
-        let orch = installed().await;
-        let name = "s3.eligible";
-        let filed = file_slot(&orch, name, false).await;
-        supply(&orch, &filed.request, SECRET).await.unwrap();
-        let listed = |origin: Option<&'static str>| {
-            let db = orch.db.local.clone();
-            async move {
-                match eligible_backend_slots(&db, origin).await.unwrap() {
-                    EligibleSlots::Ready(slots) => slots,
-                    EligibleSlots::Unavailable(reason) => panic!("{reason}"),
-                }
-            }
-        };
-        let all = listed(None).await;
-        let slot = all
-            .iter()
-            .find(|slot| slot.credential_ref == name)
-            .expect("the supplied slot is listed");
-        assert_eq!(slot.label, "bglab S3");
-        assert_eq!(slot.project, None);
-        let json = serde_json::to_value(slot).unwrap();
-        let mut keys: Vec<_> = json.as_object().unwrap().keys().cloned().collect();
-        keys.sort();
-        assert_eq!(keys, ["credentialRef", "label", "project"]);
-        assert!(!json.to_string().contains(SECRET) && !json.to_string().contains(ACCESS));
-        assert!(listed(Some(AUDIENCE))
-            .await
-            .iter()
-            .any(|slot| slot.credential_ref == name));
-        assert!(!listed(Some("http://other.lan:9000"))
-            .await
-            .iter()
-            .any(|slot| slot.credential_ref == name));
-        assert!(
-            eligible_backend_slots(&orch.db.local, Some("not an origin"))
-                .await
-                .is_err()
-        );
-    }
-
     /// While this Mac's key is active a fresh device-owner timestamp supplies
     /// nothing and stores nothing; once the key is removed the same supply
     /// stores the values.
@@ -7365,7 +7317,7 @@ mod secret_slot_supply {
                     slot: name.into(),
                     project: project.map(str::to_string),
                 },
-                &cairn_core_base::object_storage::S3Target {
+                &crate::security::broker::slot::S3Target {
                     endpoint: url::Url::parse(AUDIENCE).unwrap(),
                     bucket: "cairn".into(),
                     region: "us-east-1".into(),
@@ -7506,7 +7458,7 @@ mod secret_slot_supply {
         orch.db
             .local
             .query_opt("SELECT COUNT(*) FROM authorization_events", (), |row| {
-                cairn_core_base::storage::RowExt::i64(row, 0)
+                crate::storage::RowExt::i64(row, 0)
             })
             .await
             .unwrap()
@@ -7516,7 +7468,7 @@ mod secret_slot_supply {
     /// Every journal row, every column this change could touch, in order:
     /// an earlier snapshot must stay a prefix of every later one.
     async fn journal_snapshot(orch: &Orchestrator) -> Vec<String> {
-        use cairn_core_base::storage::RowExt;
+        use crate::storage::RowExt;
         orch.db
             .local
             .query_all(
@@ -7572,7 +7524,7 @@ mod secret_slot_supply {
 
     /// The journal rows of the storage backend's uses of `name`, in order.
     async fn storage_uses(orch: &Orchestrator, name: &str) -> Vec<UseRow> {
-        use cairn_core_base::storage::RowExt;
+        use crate::storage::RowExt;
         orch.db
             .local
             .query_all(
@@ -7978,11 +7930,13 @@ mod secret_slot_supply {
             cairn_storage::s3::S3Options::default(),
         )
         .unwrap();
-        let store = Arc::new(crate::buckets::BucketBlobStore::s3(
-            urls,
-            "tenant/buckets/",
-            binding,
-        ));
+        assert!(orch
+            .db
+            .set_bucket_store(Arc::new(crate::buckets::BucketBlobStore::s3(
+                urls,
+                "tenant/buckets/",
+                binding
+            ))));
         sql(
             &orch,
             "INSERT INTO buckets(id,project_id,thread_id,name,max_bytes,retention_policy_json,sensitivity,
@@ -7993,7 +7947,9 @@ mod secret_slot_supply {
         let actor = crate::buckets::BucketActor::from_request(&orch, &callback("thread-run"))
             .await
             .unwrap();
-        let grant = crate::buckets::BucketService::new(&orch, store)
+        let grant = orch
+            .buckets()
+            .unwrap()
             .begin_upload(
                 &actor,
                 "bucket",
@@ -9207,7 +9163,7 @@ mod secret_slot_supply {
                     slot: name.into(),
                     project: None,
                 },
-                &cairn_core_base::object_storage::S3Target {
+                &crate::security::broker::slot::S3Target {
                     endpoint: s3.endpoint().clone(),
                     bucket: BUCKET.into(),
                     region: REGION.into(),
@@ -9276,10 +9232,9 @@ mod secret_slot_supply {
     /// remote saw.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_drain_pass_journals_two_rows_however_many_requests() {
-        use crate::startup::SignedArchive;
-        use cairn_core_base::archival::remote::RemoteArchive;
-        use cairn_core_base::archival::remote_migration::{run_migration_pass, MigrateBudget};
-        use cairn_core_base::storage::content_store::{content_hash, ContentStore};
+        use crate::archival::remote::{RemoteArchive, SignedArchive};
+        use crate::archival::remote_migration::{run_migration_pass, MigrateBudget};
+        use crate::storage::content_store::{content_hash, ContentStore};
         use cairn_storage::testing::{MockS3, BUCKET, REGION};
         let orch = installed().await;
         let s3 = MockS3::start_with_secret(SECRET).await;
@@ -9306,7 +9261,7 @@ mod secret_slot_supply {
                     slot: name.into(),
                     project: None,
                 },
-                &cairn_core_base::object_storage::S3Target {
+                &crate::security::broker::slot::S3Target {
                     endpoint: s3.endpoint().clone(),
                     bucket: BUCKET.into(),
                     region: REGION.into(),
@@ -9329,7 +9284,7 @@ mod secret_slot_supply {
         let dir = tempfile::tempdir().unwrap();
         let base = dir.path().canonicalize().unwrap();
         let root = base.join("archive");
-        let legacy = cairn_core_base::storage::FileContentStore::open(&root);
+        let legacy = crate::storage::FileContentStore::open(&root);
         let large = |seed: u32| -> Vec<u8> {
             (0..6 * 1024 * 1024u32)
                 .map(|i| ((i + seed) % 251) as u8)
@@ -9351,12 +9306,10 @@ mod secret_slot_supply {
         .unwrap();
         let archive = RemoteArchive::new(
             tiered,
-            Some(cairn_core_base::storage::FileContentStore::open_existing(
-                &root,
-            )),
+            Some(crate::storage::FileContentStore::open_existing(&root)),
             "test".into(),
-            Some(Arc::new(SignedArchive { backend, signer })),
         );
+        archive.attach_signer(SignedArchive { backend, signer });
         s3.clear_requests();
         let budget = MigrateBudget {
             pass_time: std::time::Duration::from_secs(3600),
@@ -9737,7 +9690,7 @@ mod secret_slot_supply {
                 .query_all(
                     format!("SELECT name FROM pragma_table_info('{table}')"),
                     (),
-                    |row| cairn_core_base::storage::RowExt::text(row, 0),
+                    |row| crate::storage::RowExt::text(row, 0),
                 )
                 .await
                 .unwrap();
@@ -9750,7 +9703,7 @@ mod secret_slot_supply {
                 .db
                 .local
                 .query_all(format!("SELECT {joined} FROM {table}"), (), |row| {
-                    cairn_core_base::storage::RowExt::text(row, 0)
+                    crate::storage::RowExt::text(row, 0)
                 })
                 .await
                 .unwrap();

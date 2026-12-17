@@ -30,7 +30,7 @@ fn attention_fact(
     event: AttentionEvent,
     project: &str,
     labels: &[Label],
-    origin: cairn_core_base::issues::authorship::IssueAuthorship,
+    origin: crate::issues::crud::IssueAuthorship,
 ) -> RouteFact {
     let key = event.fact.key();
     let fact_json = serde_json::to_string(&event.fact).unwrap_or_default();
@@ -75,17 +75,16 @@ fn attention_fact(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
     use crate::models::{IssueAttention, IssueStatus};
     use crate::orchestrator::AttentionFact;
     use crate::routes::Presence;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{migrated_test_db, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{migrated_test_db, SearchIndex};
     use std::sync::Arc;
 
-    fn test_origin() -> cairn_core_base::issues::authorship::IssueAuthorship {
-        cairn_core_base::issues::authorship::installation_machine_authorship("test-device", 1)
-            .unwrap()
+    fn test_origin() -> crate::issues::crud::IssueAuthorship {
+        crate::issues::crud::installation_machine_authorship("test-device", 1).unwrap()
     }
 
     #[test]
@@ -159,17 +158,15 @@ mod tests {
             .query_opt(
                 "SELECT author_principal_json, appearance_snapshot_json FROM issues WHERE id != 'i' ORDER BY created_at DESC LIMIT 1",
                 (),
-                |row| Ok((cairn_core_base::storage::RowExt::text(row, 0)?, cairn_core_base::storage::RowExt::text(row, 1)?)),
+                |row| Ok((crate::storage::RowExt::text(row, 0)?, crate::storage::RowExt::text(row, 1)?)),
             )
             .await
             .unwrap()
             .expect("the real attention producer must reach the issue sink");
-        let authorship = cairn_core_base::issues::authorship::decode_issue_authorship(
-            Some(author),
-            Some(appearance),
-        )
-        .unwrap()
-        .unwrap();
+        let authorship =
+            crate::issues::crud::decode_issue_authorship(Some(author), Some(appearance))
+                .unwrap()
+                .unwrap();
         assert_eq!(
             authorship.author,
             cairn_common::identity::PrincipalRef::Machine {
@@ -473,7 +470,7 @@ pub async fn mint_attention(orch: &Orchestrator, event: AttentionEvent) -> Resul
         .query_opt(
             "SELECT p.id FROM issues i JOIN projects p ON p.id=i.project_id WHERE i.id=?1",
             (event.issue_id.clone(),),
-            |row| cairn_core_base::storage::RowExt::text(row, 0),
+            |row| crate::storage::RowExt::text(row, 0),
         )
         .await
         .map_err(|error| error.to_string())?
@@ -484,9 +481,9 @@ pub async fn mint_attention(orch: &Orchestrator, event: AttentionEvent) -> Resul
     let issue_id = event.issue_id.clone();
     let labels = db
         .read(move |conn| {
-            Box::pin(async move {
-                cairn_core_base::labels::attach::list_labels_for_issue(conn, &issue_id).await
-            })
+            Box::pin(
+                async move { crate::labels::attach::list_labels_for_issue(conn, &issue_id).await },
+            )
         })
         .await
         .map_err(|error| error.to_string())?;

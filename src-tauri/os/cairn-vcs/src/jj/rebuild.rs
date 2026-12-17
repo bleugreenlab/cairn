@@ -1,3 +1,5 @@
+//! Explicit, loss-checked recovery of a conflicted branch from a clean source.
+//! No commits are rewritten: descendants and sibling bookmarks stay untouched.
 use crate::ancestry::CheckedAncestry as _;
 use futures::StreamExt as _;
 use jj_lib::backend::CommitId;
@@ -79,6 +81,8 @@ fn parent(commit: &Commit) -> Result<Commit, String> {
         .map_err(|e| e.to_string())
 }
 
+/// Native publication is authoritative even when the subsequent Git export fails.
+/// Callers must accept branch metadata for `Accepted` before reporting export errors.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RebuildOutcome {
     Preview {
@@ -93,6 +97,13 @@ pub enum RebuildOutcome {
     },
 }
 
+/// Rebuild only the owning bookmark, under the caller's store lock. The source
+/// must be a clean incarnation of a change still on the flagged tip's linear
+/// ancestry. The owner explicitly attests the original source_base boundary;
+/// every source commit above it must match its complete rewritten counterpart. Later deltas may change only resolved, ordinary
+/// paths; native conflict edits and scaffold edits require human recovery.
+/// A recovery Git ref is pinned before publication, outside heads/tags so no
+/// ordinary import/export can turn the flagged tree into a publishable branch.
 #[allow(clippy::too_many_arguments)]
 pub fn rebuild_flagged_branch(
     jj: &super::JjEnv,
@@ -131,6 +142,7 @@ pub fn rebuild_flagged_branch(
             return Err("rebuild refuses to replace the base branch".to_string());
         }
         if target.as_normal() != Some(&expected_id) {
+            // A retry of a failed export must not create another rebuilt head.
             if let Some(actual) = target.as_normal() {
                 let current = repo.store().get_commit(actual).map_err(|e| e.to_string())?;
                 let marker = format!("Cairn rebuild request: {request_record}");
@@ -261,6 +273,7 @@ pub fn rebuild_flagged_branch(
         if dry_run {
             return Ok(RebuildOutcome::Preview { summary: format!("Would rebuild `{branch}` onto {} from owner-attested {source_base}..{source_commit} (paths: {recovered_paths}), preserving {} later commits; proved {prefix_length} source pairs; provenance: {source_base_reason}; source diff: cairn:@/vcs/diff?from={source_base}&to={source_commit}&base=from&view=patch; flagged tip would be pinned at {recovery}", base_id.hex(), later.len()) });
         }
+        // A failed publication may leave this extra safety pin, never lose one.
         let git_repo = jj_lib::git::get_git_repo(repo.store()).map_err(|e| e.to_string())?;
         pin_ref(jj, git_repo.path(), &recovery, expected_tip)?;
         let mut tx = repo.start_transaction();
@@ -269,8 +282,8 @@ pub fn rebuild_flagged_branch(
             .write().await.map_err(|e| e.to_string())?;
         pin_ref(jj, git_repo.path(), &format!("refs/cairn/rebuild-result/{branch}/{}", rebuilt.id().hex()), &rebuilt.id().hex())?;
         tx.repo_mut().set_local_bookmark_target(RefName::new(branch), RefTarget::normal(rebuilt.id().clone()));
-        // WHY: native authority commits before the Git export, so a failed publication never
-        // leaves Git ahead of the native bookmark.
+        // Native authority commits first. A failed publication must never leave
+        // Git ahead of an uncommitted native bookmark.
         #[cfg(test)]
         if FAIL_BEFORE_NATIVE_COMMIT.with(|fail| fail.replace(false)) {
             return Err("injected native rebuild commit failure".to_string());
@@ -443,6 +456,7 @@ mod tests {
     fn rebuild_preserves_source_current_base_and_later_edits_and_pins_flagged_tip() {
         let Some(mut f) = Fixture::new() else { return };
         f.add_later("later.txt", "legitimate later work\n");
+        // A sibling pinned at the flagged tip must not follow this recovery.
         f.jj.run(
             &f.store,
             &[
@@ -641,6 +655,7 @@ mod tests {
     fn rebuild_scoped_export_does_not_export_flagged_sibling_bookmarks() {
         let Some(f) = Fixture::new() else { return };
         let repo = f.project.path();
+        // Make the sibling exist only in native state.
         f.jj.run(
             &f.store,
             &[
@@ -671,6 +686,7 @@ mod tests {
     #[serial_test::serial(jj)]
     fn rebuild_export_failure_reports_committed_native_state_and_keeps_recovery() {
         let Some(f) = Fixture::new() else { return };
+        // Git moved independently. Scoped export must not overwrite it.
         let other = bookmark_commit_checked(&f.jj, &f.store, "main")
             .unwrap()
             .unwrap();
@@ -711,6 +727,8 @@ mod tests {
             ),
             f.flagged
         );
+        // Clear only the independently moved Git ref back to jj's prior export.
+        // The same request must then export the existing native head, not rebuild.
         let prior_git = git_stdout(f.project.path(), &["rev-parse", &f.source]);
         git(
             f.project.path(),

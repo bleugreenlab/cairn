@@ -5,10 +5,10 @@ use cairn_db::turso::params;
 
 /// Read a single raw text column from the `default` github_app row.
 async fn raw_column(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     column: &'static str,
 ) -> Option<String> {
-    use cairn_core_base::storage::RowExt;
+    use cairn_core::internal::storage::RowExt;
     let sql = format!("SELECT {column} FROM github_app WHERE id = 'default'");
     db.read(move |conn| {
         let sql = sql.clone();

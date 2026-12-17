@@ -2,8 +2,8 @@
 use crate::{
     error::CairnError,
     models::{RunTodos, TodoItem},
+    storage::LocalDb,
 };
-use cairn_core_base::storage::LocalDb;
 pub use cairn_session::runs::queries::*;
 use std::sync::Arc;
 pub fn get_job_todos(db: Arc<LocalDb>, job_id: &str) -> Result<Vec<TodoItem>, CairnError> {
@@ -40,7 +40,7 @@ pub fn get_job_todos_by_run(db: Arc<LocalDb>, job_id: &str) -> Result<Vec<RunTod
 /// [`crate::agent_process::orphan`]).
 pub fn reconcile_stale_runs(
     orch: &crate::orchestrator::Orchestrator,
-    emitter: &dyn cairn_core_base::services::EventEmitter,
+    emitter: &dyn crate::services::EventEmitter,
     boot_at: i64,
     processes: &dyn crate::agent_process::orphan::ProcessTable,
 ) {
@@ -66,7 +66,7 @@ pub fn reconcile_stale_runs(
     let admitted = run_query_db({
         let local = orch.db.local.clone();
         async move {
-            cairn_core_base::storage::pending_launch_run_ids(&local)
+            crate::storage::pending_launch_run_ids(&local)
                 .await
                 .map_err(|error| CairnError::Internal(error.to_string()))
         }
@@ -120,7 +120,7 @@ pub fn reconcile_stale_runs(
         // nothing behind it, and so does a sweep it owed and never ran. This
         // sweep settles no run of either, so they are found from the ended
         // head and the finished run instead.
-        let behind = cairn_core_base::storage::run_db_blocking({
+        let behind = crate::storage::run_db_blocking({
             let db = orch.db.local.clone();
             move || async move { jobs_running_with_nothing_behind(&db, i64::MAX).await }
         })
@@ -290,7 +290,7 @@ pub fn resume_jobs_interrupted_by_restart(
     if orch.startup_readiness.is_ready() {
         let recovery = orch.clone();
         let boot_at = orch.boot_at;
-        if let Err(error) = cairn_core_base::storage::run_db_blocking(move || async move {
+        if let Err(error) = crate::storage::run_db_blocking(move || async move {
             crate::authorization::permission::recover_permission_answers(&recovery, boot_at)
                 .await
                 .map_err(|error| error.to_string())
@@ -386,7 +386,7 @@ pub fn resume_owed_restart_turns(
         return RestartResumeSummary::default();
     }
     let db = orch.db.local.clone();
-    if let Err(error) = cairn_core_base::storage::run_db_blocking(move || async move {
+    if let Err(error) = crate::storage::run_db_blocking(move || async move {
         cut_resume_ledger::hydrate_packed_history(&db)
             .await
             .map_err(|error| error.to_string())
@@ -444,7 +444,7 @@ fn recover_message_replacements(
     orch: &crate::orchestrator::Orchestrator,
     boot_at: i64,
 ) -> Result<(), CairnError> {
-    use cairn_core_base::storage::RowExt as _;
+    use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
     let reservations = run_query_db(async move {
         cairn_db::storage::message_replacements::invalidate_native_starts_on_start(&db, boot_at)
@@ -493,12 +493,12 @@ fn recover_message_replacements(
 /// launch derives its delivery from the operation; one already queued for
 /// admission is refused there, so the correction is never sent twice.
 fn launch_installed_replacements(orch: &crate::orchestrator::Orchestrator) {
-    use cairn_core_base::storage::RowExt as _;
+    use crate::storage::RowExt as _;
     if !orch.startup_readiness.is_ready() {
         return;
     }
     let db = orch.db.local.clone();
-    let jobs = cairn_core_base::storage::run_db_blocking(move || async move {
+    let jobs = crate::storage::run_db_blocking(move || async move {
         db.query_all(
             "SELECT DISTINCT m.job_id FROM message_replacements m
              JOIN turns t ON t.id = m.new_turn_id
@@ -667,8 +667,8 @@ pub(crate) struct CutTurn {
 fn select_owed_resumes(
     orch: &crate::orchestrator::Orchestrator,
 ) -> Result<Vec<OwedResume>, String> {
-    use cairn_core_base::jobs::queries::JOB_HEAD_JOIN_SQL;
-    use cairn_core_base::storage::RowExt as _;
+    use crate::jobs::queries::JOB_HEAD_JOIN_SQL;
+    use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
     let sql = format!(
         "SELECT j.id, ht.id, ht.end_reason, ht.predecessor_id, j.status, j.current_session_id
@@ -680,7 +680,7 @@ fn select_owed_resumes(
         cut = cut_turn_sql("ht"),
         stranded = WATCHDOG_STRANDED_JOB_SQL.as_str(),
     );
-    let heads = cairn_core_base::storage::run_db_blocking({
+    let heads = crate::storage::run_db_blocking({
         let db = db.clone();
         move || async move {
             db.query_all(&sql, (), |row| {
@@ -705,7 +705,7 @@ fn select_owed_resumes(
         .filter(|(_, _, _, _, status, session)| warm_or_resting(orch, status, session.as_deref()))
         .map(|(job_id, head, reason, predecessor, _, _)| (job_id, head, reason, predecessor))
         .collect();
-    cairn_core_base::storage::run_db_blocking(move || async move {
+    crate::storage::run_db_blocking(move || async move {
         let mut owed = Vec::new();
         for (job_id, head_turn_id, end_reason, predecessor) in heads {
             let cut_turn_id = if end_reason == "launch_refused" {
@@ -730,10 +730,10 @@ fn select_owed_resumes(
 
 /// The first turn behind a chain of refused launches, if it was cut.
 async fn cut_turn_behind_refusals(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     mut predecessor: Option<String>,
 ) -> Result<Option<String>, String> {
-    use cairn_core_base::storage::RowExt as _;
+    use crate::storage::RowExt as _;
     static LINK_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
             "SELECT COALESCE(t.end_reason, '') = 'launch_refused', t.predecessor_id, {}
@@ -764,11 +764,11 @@ async fn cut_turn_behind_refusals(
 /// be kept on. A job that never had a run was a claim the restart left
 /// unlaunched, which `relaunch_never_launched_jobs` owns.
 async fn cut_turn(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
     turn_id: &str,
 ) -> Result<Option<CutTurn>, String> {
-    use cairn_core_base::storage::RowExt as _;
+    use crate::storage::RowExt as _;
     db.query_opt(
         "SELECT t.session_id,
                 COALESCE(t.run_id, (SELECT r.id FROM runs r WHERE r.job_id = ?2
@@ -849,7 +849,7 @@ pub(crate) struct GivenUp {
 }
 
 pub(crate) async fn resume_ledger(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     turn_id: &str,
 ) -> Result<ResumeLedger, String> {
     resume_ledger_if_ready(db, turn_id)
@@ -858,12 +858,12 @@ pub(crate) async fn resume_ledger(
 }
 
 pub(crate) async fn resume_ledger_if_ready(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     turn_id: &str,
 ) -> Result<Option<ResumeLedger>, String> {
     let rows = match cut_resume_ledger::ordered_transitions(db, turn_id).await {
         Ok(rows) => rows,
-        Err(cairn_core_base::storage::DbError::CutResumePackPending(_)) => return Ok(None),
+        Err(crate::storage::DbError::CutResumePackPending(_)) => return Ok(None),
         Err(error) => return Err(error.to_string()),
     };
     let mut ledger = ResumeLedger::default();
@@ -980,7 +980,7 @@ fn attend_owed_resume(
     let guard = launch_lock
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    let mut ledger = cairn_core_base::storage::run_db_blocking({
+    let mut ledger = crate::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let turn_id = owed.cut.id.clone();
         move || async move { resume_ledger(&db, &turn_id).await }
@@ -1009,7 +1009,7 @@ fn attend_owed_resume(
     {
         return Ok(Attended::Skipped);
     }
-    let (chain, earlier) = cairn_core_base::storage::run_db_blocking({
+    let (chain, earlier) = crate::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let turn_id = owed.cut.id.clone();
         move || async move {
@@ -1173,11 +1173,8 @@ impl ChainCut {
 /// The episode `turn_id` ends: it and every cut before it, stepping back over
 /// refused launches, until a turn that ended any other way. Newest first; the
 /// last is the episode's first cut.
-async fn cut_chain(
-    db: &cairn_core_base::storage::LocalDb,
-    turn_id: &str,
-) -> Result<Vec<ChainCut>, String> {
-    use cairn_core_base::storage::RowExt as _;
+async fn cut_chain(db: &crate::storage::LocalDb, turn_id: &str) -> Result<Vec<ChainCut>, String> {
+    use crate::storage::RowExt as _;
     static CHAIN_SQL: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
         format!(
             "SELECT COALESCE(t.end_reason, ''), t.predecessor_id, t.started_at IS NOT NULL,
@@ -1357,8 +1354,8 @@ fn outage_now(
         cut.ended_at,
         cut.overloaded,
     );
-    cairn_core_base::storage::run_db_blocking(move || async move {
-        use cairn_core_base::storage::RowExt as _;
+    crate::storage::run_db_blocking(move || async move {
+        use crate::storage::RowExt as _;
         let host_episode = db
             .query_opt_i64(
                 "SELECT 1 FROM host_network_episodes
@@ -1415,7 +1412,7 @@ fn arm_unreachable_provider_hold(
         now,
     };
     let db = orch.db.local.clone();
-    cairn_core_base::storage::run_db_blocking(move || async move {
+    crate::storage::run_db_blocking(move || async move {
         crate::orchestrator::wakes::arm_supply_hold(&db, refused)
             .await
             .map(|_| ())
@@ -1426,7 +1423,7 @@ fn arm_unreachable_provider_hold(
 
 /// How a cut came about, in the words the party told about a give-up reads:
 /// `its provider failed the turn (API Error: ...)`.
-pub(crate) async fn describe_cut(db: &cairn_core_base::storage::LocalDb, turn_id: &str) -> String {
+pub(crate) async fn describe_cut(db: &crate::storage::LocalDb, turn_id: &str) -> String {
     let cut = cut_chain(db, turn_id)
         .await
         .ok()
@@ -1464,7 +1461,7 @@ fn resume_hold(
 ) -> Result<Option<String>, String> {
     let db = orch.db.local.clone();
     let job_id = job_id.to_string();
-    cairn_core_base::storage::run_db_blocking(move || async move {
+    crate::storage::run_db_blocking(move || async move {
         Ok(crate::orchestrator::wakes::active_supply_hold(&db, &job_id)
             .await?
             .filter(|hold| hold.kind == crate::orchestrator::wakes::HoldKind::Resume)
@@ -1481,7 +1478,7 @@ fn permanent_refusal(
 ) -> Result<Option<String>, String> {
     let db = orch.db.local.clone();
     let job_id = job_id.to_string();
-    cairn_core_base::storage::run_db_blocking(move || async move {
+    crate::storage::run_db_blocking(move || async move {
         Ok(crate::messages::delivery::delivery_refusal(&db, &job_id)
             .await?
             .map(|refusal| refusal.describe().to_string()))
@@ -1607,13 +1604,13 @@ fn insert_ledger_event(
     let event = ledger_event(id, cut, kind, raw, now);
     let db = orch.db.local.clone();
     let turn = cut.id.clone();
-    cairn_core_base::storage::run_db_blocking(move || async move {
+    crate::storage::run_db_blocking(move || async move {
         db.write(|conn| {
             let event = event.clone();
             let transition = transition.clone();
             let turn = turn.clone();
             Box::pin(async move {
-                use cairn_core_base::storage::RowExt as _;
+                use crate::storage::RowExt as _;
                 let mut existing = conn
                     .query(
                         "SELECT 1 FROM cut_resume_ledger WHERE source_event_id = ?1",
@@ -1632,7 +1629,7 @@ fn insert_ledger_event(
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    cairn_core_base::storage::DbError::Row(
+                    crate::storage::DbError::Row(
                         "inserted cut-resume audit event is missing".into(),
                     )
                 })?;
@@ -1740,9 +1737,9 @@ fn deliver_give_up(
 type UntoldGiveUp = (String, String, String, String, Option<String>);
 
 pub(crate) async fn untold_give_ups(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
 ) -> Result<Vec<UntoldGiveUp>, String> {
-    use cairn_core_base::storage::RowExt as _;
+    use crate::storage::RowExt as _;
     db.query_all(
         "SELECT t.job_id, e.turn_id, e.reason, j.status, j.current_turn_id
            FROM cut_resume_ledger e
@@ -1764,9 +1761,9 @@ pub(crate) async fn untold_give_ups(
 /// (a message resumed it, it resolved) owes nothing, and is marked told so it
 /// is not read again.
 fn deliver_untold_give_ups(orch: &crate::orchestrator::Orchestrator, now: i64) {
-    use cairn_core_base::storage::RowExt as _;
+    use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
-    let untold = cairn_core_base::storage::run_db_blocking(move || async move {
+    let untold = crate::storage::run_db_blocking(move || async move {
         let rows = untold_give_ups(&db).await?;
         let mut owed = Vec::new();
         for (job_id, turn_id, reason, status, head) in rows {
@@ -1842,7 +1839,7 @@ fn settle_admitted_resume(
     // The funnel writes Running before it launches. Should that write have been
     // refused, re-derive from the run it just inserted, so the job cannot sit
     // Pending beside a launch and be claimed a second time by the DAG.
-    let status = cairn_core_base::storage::run_db_blocking({
+    let status = crate::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let job_id = job_id.to_string();
         move || async move {
@@ -1866,8 +1863,8 @@ fn restart_head_still_matches(
     job_id: &str,
     turn_id: &str,
 ) -> Result<bool, String> {
-    use cairn_core_base::jobs::queries::JOB_HEAD_JOIN_SQL;
-    use cairn_core_base::storage::RowExt as _;
+    use crate::jobs::queries::JOB_HEAD_JOIN_SQL;
+    use crate::storage::RowExt as _;
     let db = orch.db.local.clone();
     let job_id = job_id.to_string();
     let turn_id = turn_id.to_string();
@@ -1875,7 +1872,7 @@ fn restart_head_still_matches(
         "SELECT j.status, j.current_session_id FROM jobs j {JOB_HEAD_JOIN_SQL}
          WHERE j.id = ?1 AND {OWED_RESTING_SQL} AND ht.id = ?2"
     );
-    let resting = cairn_core_base::storage::run_db_blocking(move || async move {
+    let resting = crate::storage::run_db_blocking(move || async move {
         db.query_opt(&sql, (job_id, turn_id), |row| {
             Ok((row.text(0)?, row.opt_text(1)?))
         })
@@ -1930,10 +1927,10 @@ pub(crate) static RUNNING_WITH_NOTHING_BEHIND_SQL: std::sync::LazyLock<String> =
 /// Every job [`RUNNING_WITH_NOTHING_BEHIND_SQL`] finds whose head ended at or
 /// before `ended_before`, with its execution.
 pub(crate) async fn jobs_running_with_nothing_behind(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     ended_before: i64,
 ) -> Result<Vec<(String, Option<String>)>, String> {
-    use cairn_core_base::storage::RowExt as _;
+    use crate::storage::RowExt as _;
     db.query_all(
         RUNNING_WITH_NOTHING_BEHIND_SQL.as_str(),
         (ended_before,),
@@ -1970,7 +1967,7 @@ pub(crate) fn rederive_through_execution_sweeps(
 }
 
 fn execution_id_of(orch: &crate::orchestrator::Orchestrator, job_id: &str) -> Option<String> {
-    cairn_core_base::storage::run_db_blocking({
+    crate::storage::run_db_blocking({
         let db = orch.db.local.clone();
         let job_id = job_id.to_string();
         move || async move {

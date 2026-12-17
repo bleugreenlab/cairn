@@ -2,8 +2,10 @@
 
 use crate::common;
 use cairn_core::credentials::{ClaudeAuth, CredentialStore};
+use cairn_core::identity::{CredentialStoreExt, UserIdentity};
 use cairn_core::internal::agent_process::process::AgentProcessState;
 use cairn_core::internal::backends::claude::{claude_runtime, dispatch_claude_result};
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::execution::advancement::recompute_job_status_conn;
 use cairn_core::internal::execution::jobs::{continue_job_impl, promote_private_lanes_for_test};
 use cairn_core::internal::orchestrator::lifecycle::{finalize_run, stop_job};
@@ -12,16 +14,14 @@ use cairn_core::internal::orchestrator::wakes::{
     supersede_orphaned_provider_limit_holds, ProviderLimitHold, SUPPLY_RECHECK_SECS,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::models::{JobStatus, RunStatus};
-use cairn_core_base::db::DbState;
-use cairn_core_base::identity::{CredentialStoreExt, UserIdentity};
-use cairn_core_base::services::testing::{
+use cairn_core::internal::services::testing::{
     MockGitClient, RecordingProcessSpawner, TestServicesBuilder,
 };
-use cairn_core_base::services::{
+use cairn_core::internal::services::{
     ChildProcess, CommandOutput, GitOutput, ProcessSpawner, SpawnConfig,
 };
-use cairn_core_base::storage::{LocalDb, SearchIndex};
+use cairn_core::internal::storage::{LocalDb, SearchIndex};
+use cairn_core::models::{JobStatus, RunStatus};
 use cairn_db::turso::params;
 use cairn_models::subscription::testing::TempHomes;
 use serde_json::json;
@@ -359,70 +359,6 @@ async fn a_failed_hold_write_never_leaves_an_unowned_provider_yield() {
         text(&db, "SELECT end_reason FROM turns WHERE id=?1", "turn").await,
         "provider_depleted"
     );
-    if let Err(error) = system_wake_after_failed_hold(&orch, &db).await {
-        assert!(
-            !error.contains("requires an explicit continuation"),
-            "a failed hold with no tool in flight must stay wake-resumable: {error}"
-        );
-    }
-}
-
-#[tokio::test]
-async fn a_failed_hold_write_with_a_tool_in_flight_waits_for_an_explicit_continue() {
-    let (_temp, db, orch, _recorder) = fixture().await;
-    two_accounts(&orch, &db).await;
-    db.execute("UPDATE jobs SET current_turn_id=NULL WHERE id='a'", ())
-        .await
-        .unwrap();
-    read_stream(&orch, &db, TOOL_IN_FLIGHT);
-
-    assert!(load_active_provider_limit_holds(&db)
-        .await
-        .unwrap()
-        .is_empty());
-    assert_eq!(
-        text(&db, "SELECT state FROM turns WHERE id=?1", "turn").await,
-        "interrupted"
-    );
-    assert_eq!(
-        text(&db, "SELECT end_reason FROM turns WHERE id=?1", "turn").await,
-        "provider_depleted_tool_in_flight"
-    );
-    let error = system_wake_after_failed_hold(&orch, &db)
-        .await
-        .expect_err("a system wake must not resume a turn whose tool call may have run");
-    assert_eq!(
-        error,
-        "a tool call may already have run when the provider limit cut the turn; \
-         this job requires an explicit continuation."
-    );
-    assert_eq!(turns(&db).await, 1);
-
-    continue_job_impl(
-        cairn_core::models::WakeCause::Addressed,
-        &orch,
-        "a",
-        None,
-        None,
-        None,
-    )
-    .unwrap();
-    assert_eq!(turns(&db).await, 2);
-}
-
-async fn system_wake_after_failed_hold(orch: &Orchestrator, db: &LocalDb) -> Result<(), String> {
-    db.execute("UPDATE jobs SET current_turn_id='turn' WHERE id='a'", ())
-        .await
-        .unwrap();
-    continue_job_impl(
-        cairn_core::models::WakeCause::System,
-        orch,
-        "a",
-        None,
-        None,
-        None,
-    )
-    .map(|_| ())
 }
 
 async fn text(db: &LocalDb, sql: &'static str, id: &str) -> String {

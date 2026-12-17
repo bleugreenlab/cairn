@@ -1,3 +1,9 @@
+//! Credential-only scrubber for emitted Rep S prompts.
+//!
+//! Redacts PEM private keys, known provider/VCS/chat tokens, and high-entropy
+//! quoted secrets while preserving Rust lifetimes, normal string literals,
+//! attributes, comments, and file paths.
+
 use std::sync::OnceLock;
 
 use regex::Regex;
@@ -72,11 +78,13 @@ fn is_opaque_secret(val: &str) -> bool {
     has_digit && has_upper && has_lower
 }
 
+/// Scrub PEM keys, known token shapes, and high-entropy quoted secrets from `text`.
 pub fn scrub(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
 
+    // 1. PEM private-key blocks, preserving line count.
     let step1 = pem_re().replace_all(text, |caps: &regex::Captures<'_>| {
         let full = caps.get(0).map(|m| m.as_str()).unwrap_or("");
         let label = caps.get(1).map(|m| m.as_str()).unwrap_or("");
@@ -93,6 +101,7 @@ pub fn scrub(text: &str) -> String {
         out
     });
 
+    // 2. Known token shapes with manual non-[\w./-] boundary checks.
     let mut step2 = String::with_capacity(step1.len());
     let mut last = 0usize;
     for m in token_re().find_iter(&step1) {
@@ -112,6 +121,7 @@ pub fn scrub(text: &str) -> String {
     }
     step2.push_str(&step1[last..]);
 
+    // 3. Quoted opaque high-entropy literals (double-quoted and single-quoted).
     let step3 = opaque_double_re().replace_all(&step2, |caps: &regex::Captures<'_>| {
         let inner = caps.get(1).map(|m| m.as_str()).unwrap_or("");
         if is_opaque_secret(inner) {

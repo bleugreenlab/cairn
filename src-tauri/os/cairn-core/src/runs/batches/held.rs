@@ -31,7 +31,7 @@ use crate::runs::publication::{
     DeltaPublication, LandingRungs, PreparationKey, PublishFailure, RoutedLanding,
     SlotPublicationOutcome,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_vcs::PublicationIdentity;
 use std::path::{Path, PathBuf};
 
@@ -51,8 +51,8 @@ async fn held_ref_transaction(
         .chain(args.iter().copied())
         .map(str::to_string)
         .collect();
-    cairn_core_base::jj::with_packed_refs_patience_async(
-        cairn_core_base::jj::PackedRefs::Checkout(repository),
+    crate::jj::with_packed_refs_patience_async(
+        crate::jj::PackedRefs::Checkout(repository),
         context,
         move || {
             let command: Vec<&str> = command.iter().map(String::as_str).collect();
@@ -683,7 +683,7 @@ fn verify_row_for_drain(row: &HeldRow, prepared: &PreparedBranch) -> Result<(), 
             row.store_path.display()
         ));
     }
-    let backend = cairn_core_base::jj::store_git_dir(&prepared.store)
+    let backend = crate::jj::store_git_dir(&prepared.store)
         .ok_or_else(|| "this branch's store has no Git backend".to_string())?;
     let common = PathBuf::from(crate::runs::publication::git_output(
         &row.repository_path,
@@ -745,9 +745,6 @@ async fn unattributed_row_authority(
         crate::runs::branch::PublicationAuthority::Retired(retired) => {
             Err(PublishFailure::Retired(retired))
         }
-        crate::runs::branch::PublicationAuthority::Frozen(frozen) => {
-            Err(PublishFailure::Failed(frozen.to_string()))
-        }
         crate::runs::branch::PublicationAuthority::Unknown(error) => Err(PublishFailure::Failed(
             format!("could not confirm this held commit may still publish: {error}"),
         )),
@@ -772,7 +769,7 @@ async fn republish(
     verify_row_for_drain(row, prepared).map_err(PublishFailure::Failed)?;
     // The objects were installed when the delta was held; this re-pins them
     // for the transaction the way a fresh install is pinned.
-    let _pin = cairn_core_base::jj::pin_validated_delta(
+    let _pin = crate::jj::pin_validated_delta(
         &row.repository_path,
         &row.base_commit,
         &row.delta_commit,
@@ -870,7 +867,7 @@ async fn settle_landed(
         already,
     } = landed;
     let db = match row.job_id.as_deref() {
-        Some(job_id) => cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        Some(job_id) => crate::execution::routing::owning_db_for_job(&orch.db, job_id)
             .await
             .ok(),
         None => None,
@@ -920,7 +917,7 @@ async fn settle_landed(
             format!(
                 "⚠️ Republished held commit ({}): {}{}",
                 row.origin(),
-                cairn_core_base::git::unpublished_commit_message(&head, &error),
+                crate::git::unpublished_commit_message(&head, &error),
                 report.warnings
             )
         }
@@ -1197,7 +1194,7 @@ async fn commit_barrier(
 /// [`pr_commit_barrier`] for the branch a job commits to.
 pub async fn job_commit_barrier(orch: &Orchestrator, job_id: &str) -> PrBarrier {
     let located = async {
-        let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+        let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
             .await
             .map_err(|error| error.to_string())?;
         db.query_opt(
@@ -1350,7 +1347,7 @@ mod tests {
     /// A push settles the branch's owed rows through the branch index alone.
     #[tokio::test]
     async fn the_push_settle_is_keyed_by_the_branch_index() {
-        let db = cairn_core_base::storage::migrated_test_db("held-settle-plan.db").await;
+        let db = crate::storage::migrated_test_db("held-settle-plan.db").await;
         let plan = db
             .query_all(
                 format!("EXPLAIN QUERY PLAN {SETTLE_UNPUBLISHED_SQL}"),
@@ -1384,7 +1381,7 @@ mod tests {
     }
 
     async fn unattributed_held_delta_is_stranded(attempt: &str, held_at: i64) {
-        let db = cairn_core_base::storage::migrated_test_db("held-unattributed.db").await;
+        let db = crate::storage::migrated_test_db("held-unattributed.db").await;
         db.execute_script(format!(
             "
             INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w', 'W', 1, 1);
@@ -1409,19 +1406,12 @@ mod tests {
         .await
         .unwrap();
         let search = std::sync::Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(
-                tempfile::tempdir().unwrap().keep(),
-            )
-            .unwrap(),
+            crate::storage::SearchIndex::open_or_create(tempfile::tempdir().unwrap().keep())
+                .unwrap(),
         );
         let orch = crate::orchestrator::OrchestratorBuilder::new(
-            std::sync::Arc::new(cairn_core_base::db::DbState::new(
-                std::sync::Arc::new(db),
-                search,
-            )),
-            std::sync::Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new().build(),
-            ),
+            std::sync::Arc::new(crate::db::DbState::new(std::sync::Arc::new(db), search)),
+            std::sync::Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             tempfile::tempdir().unwrap().keep(),
             crate::surface_testing::surface_ports(),
         )

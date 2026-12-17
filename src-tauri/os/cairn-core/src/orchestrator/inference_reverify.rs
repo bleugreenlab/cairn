@@ -40,7 +40,7 @@ use super::inference::{
 };
 use super::inference_generate::promotion::{surface_of, Gate};
 use super::inference_verify::{self, digest, load_verifications, VerificationRow};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// A re-verify whose candidate is being verified.
 pub const VERIFYING: &str = "verifying";

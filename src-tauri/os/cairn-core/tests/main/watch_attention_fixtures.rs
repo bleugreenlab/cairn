@@ -3,8 +3,8 @@
 
 #![allow(dead_code, unused_imports)]
 
-use cairn_core_base::storage::DbError;
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::DbError;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
 
 pub async fn insert_issue(

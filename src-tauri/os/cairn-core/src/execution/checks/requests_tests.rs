@@ -1,6 +1,6 @@
 pub use super::testing::*;
 use super::*;
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 const AGENT_BRANCH: &str = "agent/proj-7-builder-0";
 const FOREIGN_NODE_URI: &str = "cairn://p/other/8/1/builder";
 /// A project whose managed store holds `main` and one agent branch a commit
@@ -50,7 +50,7 @@ async fn branch_fixture_from(
     setup: impl FnOnce(&std::path::Path),
     extra_sql: &str,
 ) -> BranchFixture {
-    use cairn_core_base::jj::testing::{git, git_stdout, init_project};
+    use crate::jj::testing::{git, git_stdout, init_project};
     let root = tempfile::tempdir().unwrap();
     let repo = root.path().join("repo");
     std::fs::create_dir_all(&repo).unwrap();
@@ -64,7 +64,7 @@ async fn branch_fixture_from(
     setup(&repo);
     let main = git_stdout(&repo, &["rev-parse", "main"]);
 
-    let db = cairn_core_base::storage::migrated_test_db("check-request-branch.db").await;
+    let db = crate::storage::migrated_test_db("check-request-branch.db").await;
     let repo_path = repo.to_string_lossy();
     db.execute_script(format!(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
@@ -94,21 +94,20 @@ async fn branch_fixture_from(
 
     let config_dir = root.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
-    let search = Arc::new(
-        cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
-    );
+    let search =
+        Arc::new(crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap());
     let orch = Orchestrator::builder(
-        Arc::new(cairn_core_base::db::DbState::new(Arc::new(db), search)),
-        Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+        Arc::new(crate::db::DbState::new(Arc::new(db), search)),
+        Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
         config_dir,
         crate::surface_testing::surface_ports(),
     )
     .fixture_compute_budgets()
     .jj_binary_path(bin.to_string())
     .build();
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &repo);
-    cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = crate::jj::project_store_dir(&orch.config_dir, &repo);
+    crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
     BranchFixture {
         _root: root,
         orch,
@@ -129,8 +128,7 @@ async fn captured(
     {
         ManualCheckRevision::Captured(captured) => Ok(*captured),
         ManualCheckRevision::Managed(revision) => {
-            let store =
-                cairn_core_base::jj::project_store_dir(&orch.config_dir, &revision.project_path);
+            let store = crate::jj::project_store_dir(&orch.config_dir, &revision.project_path);
             crate::runs::branch::capture_revision(
                 orch,
                 *revision,
@@ -147,7 +145,7 @@ async fn captured(
 /// each lands on the commit that form names.
 #[tokio::test]
 async fn branch_takes_a_branch_name_a_commit_id_and_a_node_uri() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
@@ -171,7 +169,7 @@ async fn branch_takes_a_branch_name_a_commit_id_and_a_node_uri() {
 #[tokio::test]
 async fn only_a_managed_name_or_node_authorizes_preparation() {
     use crate::runs::branch::{ExactRevisionKind, RevisionAuthority};
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
@@ -216,7 +214,7 @@ async fn only_a_managed_name_or_node_authorizes_preparation() {
 /// names the forms `--branch` takes.
 #[tokio::test]
 async fn an_unresolvable_branch_is_refused_before_anything_is_filed() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
@@ -239,7 +237,7 @@ async fn an_unresolvable_branch_is_refused_before_anything_is_filed() {
 /// its branch name happens to exist here.
 #[tokio::test]
 async fn a_node_of_another_project_is_refused() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
@@ -255,7 +253,7 @@ async fn a_node_of_another_project_is_refused() {
 /// so nothing that moves afterwards can change what the request judges.
 #[tokio::test]
 async fn an_exact_revision_is_resolved_at_acceptance() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
@@ -281,7 +279,7 @@ async fn an_exact_revision_is_resolved_at_acceptance() {
 /// such; one naming an older commit is not.
 #[tokio::test]
 async fn an_explicit_revision_is_marked_when_it_is_the_filers_head() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
@@ -392,7 +390,7 @@ async fn identical_filings_racing_each_other_get_one_request() {
 /// that carried commit, without preparing again, even once the head moved on.
 #[tokio::test]
 async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = behind_base_fixture(&bin).await;
@@ -615,7 +613,7 @@ async fn an_own_head_request_behind_its_base_judges_the_carried_head() {
 async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
     use crate::fleet::seat::CheckSeat;
     use seat::SeatReason::{MissingVerdictOnHandedOffHead, NotANodeHead};
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = declared_behind_base_fixture(&bin).await;
@@ -660,10 +658,7 @@ async fn an_exact_commit_on_a_handed_off_head_is_seated_without_a_carry() {
         "nothing was carried"
     );
 
-    let fork = cairn_core_base::jj::testing::git_stdout(
-        &fixture.repo,
-        &["rev-parse", &format!("{agent}~1")],
-    );
+    let fork = crate::jj::testing::git_stdout(&fixture.repo, &["rev-parse", &format!("{agent}~1")]);
     for other in [&fork, &fixture.main] {
         let (revision, _) = accepted_revision(orch, SUBJECT_JOB, Some(other.as_str()))
             .await
@@ -904,7 +899,7 @@ async fn hand_off(orch: &Orchestrator) {
 /// records that seat with the carried commit.
 #[tokio::test]
 async fn a_carried_request_is_seated_on_its_carried_head() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     for busy in [HeadBusy::Wave, HeadBusy::Held] {
@@ -918,7 +913,7 @@ async fn carried_request_seat(bin: &str, busy: HeadBusy) {
     let fixture = declared_behind_base_fixture(bin).await;
     let orch = &fixture.orch;
     hand_off(orch).await;
-    let fork = cairn_core_base::jj::testing::git_stdout(
+    let fork = crate::jj::testing::git_stdout(
         &fixture.repo,
         &["rev-parse", &format!("{}~1", fixture.agent)],
     );
@@ -1010,7 +1005,7 @@ async fn carried_request_seat(bin: &str, busy: HeadBusy) {
 /// is neither seated nor resolved.
 #[tokio::test]
 async fn an_uncarried_request_is_seated_by_its_own_head() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     for busy in [HeadBusy::Wave, HeadBusy::Held] {
@@ -1101,7 +1096,7 @@ async fn behind_base_fixture_with_platforms(bin: &str, first: &str, second: &str
 
 /// Commit the `unit`, `unit-macos`, `main-only` and `outside-impact` suites.
 fn declare_suites(repo: &std::path::Path, first: &str, second: &str) {
-    use cairn_core_base::jj::testing::git;
+    use crate::jj::testing::git;
     std::fs::create_dir_all(repo.join(".cairn")).unwrap();
     std::fs::write(
         repo.join(".cairn/config.yaml"),
@@ -1115,7 +1110,7 @@ fn declare_suites(repo: &std::path::Path, first: &str, second: &str) {
 /// The suites declared where the agent branch forks, and `main` one commit
 /// past that: a branch behind its base whose own head declares `unit`.
 async fn declared_behind_base_fixture(bin: &str) -> BranchFixture {
-    use cairn_core_base::jj::testing::git;
+    use crate::jj::testing::git;
     branch_fixture_from(
         bin,
         |repo| declare_suites(repo, "linux", "macos"),
@@ -1149,7 +1144,7 @@ async fn carry_notes(orch: &Orchestrator) -> Vec<String> {
 /// re-drive judges the carried commit and tells the owner nothing more.
 #[tokio::test]
 async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = behind_base_fixture(&bin).await;
@@ -1287,7 +1282,7 @@ async fn a_request_on_another_nodes_branch_tells_its_owner_and_its_requester() {
 /// managed revision too, and its capture rewrites nothing.
 #[tokio::test]
 async fn an_own_head_request_at_its_base_rewrites_nothing() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = branch_fixture(&bin).await;
@@ -1703,7 +1698,7 @@ async fn readiness_fixture_with(bin: &str, policy: &str) -> BranchFixture {
     branch_fixture_with(
         bin,
         move |repo| {
-            use cairn_core_base::jj::testing::git;
+            use crate::jj::testing::git;
             std::fs::create_dir_all(repo.join(".cairn")).unwrap();
             std::fs::write(
                 repo.join(".cairn/config.yaml"),
@@ -1741,7 +1736,7 @@ fn sealed(lanes: &[(&str, &str, Option<&str>)]) -> Vec<SealedLane> {
 /// and an open batch found under the lane key its row was filed with.
 #[tokio::test]
 async fn readiness_models_each_sealed_lane_as_submission_files_it() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = readiness_fixture(&bin).await;
@@ -1794,7 +1789,7 @@ async fn readiness_models_each_sealed_lane_as_submission_files_it() {
 /// colocated routing as they were, since no lane may ever be filed.
 #[tokio::test]
 async fn readiness_records_nothing_a_revisions_policy_would_route_by() {
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = readiness_fixture_with(
@@ -1827,7 +1822,7 @@ async fn readiness_records_nothing_a_revisions_policy_would_route_by() {
 #[tokio::test]
 async fn readiness_prices_a_lane_by_its_learned_need_and_batch_admission() {
     const GIB: u64 = 1 << 30;
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     let fixture = readiness_fixture(&bin).await;
@@ -1966,8 +1961,8 @@ fn an_edit_or_an_interrupt_leaves_a_request_to_its_verdict() {
 }
 fn request_survives_session_act(act: SessionAct, at: LaneAt) {
     use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
+    use crate::jj::tests::{init_project, jj_bin};
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core_base::jj::tests::{init_project, jj_bin};
     let Some(bin) = jj_bin() else {
         return;
     };
@@ -1988,11 +1983,9 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
         move || async move {
             let config_dir = home.path().to_path_buf();
             let local = Arc::new(
-                cairn_core_base::storage::LocalDb::open_migrated_for_test(
-                    config_dir.join("checks.db"),
-                )
-                .await
-                .unwrap(),
+                crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+                    .await
+                    .unwrap(),
             );
             local
             .execute_script(format!(
@@ -2007,12 +2000,11 @@ fn request_survives_session_act(act: SessionAct, at: LaneAt) {
             .unwrap();
             crate::projects::library_trust::trust_for_test(&local, "p").await;
             let search = Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
-                    .unwrap(),
+                crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
             );
             let orch = Orchestrator::builder(
-                Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-                Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+                Arc::new(crate::db::DbState::new(local.clone(), search)),
+                Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
                 config_dir.clone(),
                 crate::surface_testing::surface_ports(),
             )
@@ -2192,8 +2184,8 @@ fn a_filed_request_places_one_lane_and_survives_a_restart_before_its_grant() {
 }
 fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer, end: RunnerEnd) {
     use crate::execution::checks::write_check_stack_headroom::{commit, passed_batch};
+    use crate::jj::tests::{init_project, jj_bin};
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core_base::jj::tests::{init_project, jj_bin};
     let Some(bin) = jj_bin() else {
         return;
     };
@@ -2212,7 +2204,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
     crate::stack_headroom::within_budget("check request end to end", move || async move {
         let config_dir = home.path().to_path_buf();
         let local = Arc::new(
-            cairn_core_base::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+            crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
                 .await
                 .unwrap(),
         );
@@ -2230,12 +2222,11 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
         crate::projects::library_trust::trust_for_test(&local, "p").await;
         let runner = |search: &str| {
             let search = Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join(search))
-                    .unwrap(),
+                crate::storage::SearchIndex::open_or_create(config_dir.join(search)).unwrap(),
             );
             Orchestrator::builder(
-                Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-                Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+                Arc::new(crate::db::DbState::new(local.clone(), search)),
+                Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
                 config_dir.clone(),
                 crate::surface_testing::surface_ports(),
             )
@@ -2301,7 +2292,7 @@ fn filed_request_restart_before_grant_for(consumer: super::super::CheckConsumer,
                 producer,
                 project_id: "p".into(),
                 repository: contract.repository_path.clone(),
-                store_dir: cairn_core_base::jj::project_store_dir(
+                store_dir: crate::jj::project_store_dir(
                     &first.config_dir,
                     std::path::Path::new(&contract.repository_path),
                 ),
@@ -2608,7 +2599,7 @@ async fn requested_checks_keep_the_running_machine_link_and_slot() {
 }
 #[tokio::test]
 async fn issue_resolution_only_selects_handoff_and_carried_requests() {
-    let db = cairn_core_base::storage::migrated_test_db("cadence-cancellation.db").await;
+    let db = crate::storage::migrated_test_db("cadence-cancellation.db").await;
     db.execute_script(
         "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
          INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at)
@@ -3141,8 +3132,8 @@ fn a_recorded_red_at_the_exact_commit_answers_a_request_unless_retried_or_infras
 
 fn request_against_recorded(recorded: Recorded) {
     use crate::execution::checks::write_check_stack_headroom::commit;
+    use crate::jj::tests::{init_project, jj_bin};
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core_base::jj::tests::{init_project, jj_bin};
     let Some(bin) = jj_bin() else {
         return;
     };
@@ -3161,7 +3152,7 @@ fn request_against_recorded(recorded: Recorded) {
     crate::stack_headroom::within_budget("check request against the record", move || async move {
         let config_dir = home.path().to_path_buf();
         let local = Arc::new(
-            cairn_core_base::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+            crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
                 .await
                 .unwrap(),
         );
@@ -3188,12 +3179,11 @@ fn request_against_recorded(recorded: Recorded) {
             .unwrap();
         crate::projects::library_trust::trust_for_test(&local, "p").await;
         let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
-                .unwrap(),
+            crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(local.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             config_dir.clone(),
             crate::surface_testing::surface_ports(),
         )
@@ -3309,8 +3299,8 @@ fn a_whole_suite_green_at_the_tree_answers_a_related_request() {
 
 fn related_request_against_whole_suite(recorded: WholeSuite) {
     use crate::execution::checks::write_check_stack_headroom::commit;
+    use crate::jj::tests::{git, init_project, jj_bin};
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core_base::jj::tests::{git, init_project, jj_bin};
     let Some(bin) = jj_bin() else {
         return;
     };
@@ -3338,11 +3328,9 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
         move || async move {
             let config_dir = home.path().to_path_buf();
             let local = Arc::new(
-                cairn_core_base::storage::LocalDb::open_migrated_for_test(
-                    config_dir.join("checks.db"),
-                )
-                .await
-                .unwrap(),
+                crate::storage::LocalDb::open_migrated_for_test(config_dir.join("checks.db"))
+                    .await
+                    .unwrap(),
             );
             local
                 .execute_script(format!(
@@ -3357,12 +3345,11 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
                 .unwrap();
             crate::projects::library_trust::trust_for_test(&local, "p").await;
             let search = Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(config_dir.join("search"))
-                    .unwrap(),
+                crate::storage::SearchIndex::open_or_create(config_dir.join("search")).unwrap(),
             );
             let orch = Orchestrator::builder(
-                Arc::new(cairn_core_base::db::DbState::new(local.clone(), search)),
-                Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+                Arc::new(crate::db::DbState::new(local.clone(), search)),
+                Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
                 config_dir.clone(),
                 crate::surface_testing::surface_ports(),
             )
@@ -3503,7 +3490,7 @@ fn related_request_against_whole_suite(recorded: WholeSuite) {
 #[test]
 fn newer_own_head_filing_withdraws_an_unclaimed_offer() {
     use cairn_common::executor_protocol::ExecutorMessage;
-    let Some(bin) = cairn_core_base::jj::testing::jj_bin() else {
+    let Some(bin) = crate::jj::testing::jj_bin() else {
         return;
     };
     crate::stack_headroom::within_budget("supersede a queued check request", move || async move {

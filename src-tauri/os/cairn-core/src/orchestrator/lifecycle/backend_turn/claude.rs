@@ -5,7 +5,7 @@ use crate::models::{RunStatus, TurnEndReason, TurnState};
 use crate::orchestrator::lifecycle::{finalize_run, transition_to_warm_state};
 use crate::orchestrator::session::insert_error_event;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::services::EventEmitter;
+use crate::services::EventEmitter;
 use std::sync::Arc;
 
 pub use cairn_session::agent_process::completion::ClaudeTurnContext;

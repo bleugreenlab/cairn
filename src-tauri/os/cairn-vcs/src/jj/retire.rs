@@ -1,3 +1,15 @@
+//! Retiring a branch's local copy by compare-and-swap.
+//!
+//! A branch is retired only as the caller saw it. The bookmark (the store's
+//! answer) and the git ref (what the backing repository holds, which an
+//! unexported store move can leave behind) are read together, from one settled
+//! operation, and the delete re-reads both and refuses, before changing
+//! anything, when either moved. The bookmark is removed by one jj-lib
+//! transaction that touches nothing else, never through the jj CLI, which can
+//! import or export refs as a side effect and so overwrite a git ref the caller
+//! has not judged. The git ref is then deleted against the exact value read. A
+//! failure after the bookmark is gone is reported as partial, never undone.
+
 use jj_lib::object_id::ObjectId as _;
 use jj_lib::op_store::RefTarget;
 use jj_lib::ref_name::{RefName, RemoteRefSymbol};
@@ -7,21 +19,35 @@ use std::sync::Arc;
 
 use super::store_git_dir;
 
+/// What one branch's local copies hold.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBranchState {
+    /// The store bookmark.
     pub bookmark: Option<String>,
+    /// `refs/heads/<branch>` in the store's backing repository.
     pub git_ref: Option<String>,
+    /// The store's tracked `<branch>@origin`: the old value a remote delete of
+    /// the branch leases on. `None` when it is absent or untracked.
     pub tracked_origin: Option<String>,
+    /// The store's recorded `<branch>@origin`, tracked or not: the last value
+    /// this store pushed there or took from there, and so the exact lease a
+    /// publication of the branch sends. `None` when it is absent or conflicted.
     pub origin: Option<String>,
 }
 
+/// How a retirement ended.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Retirement {
+    /// Both local copies are gone.
     Retired,
+    /// A local copy moved since the caller's read; nothing was changed.
     Refused(String),
+    /// The bookmark was removed but the git ref could not be; the ref stays.
     Partial(String),
 }
 
+/// Read `branch`'s bookmark, git ref and tracked origin copy. The caller holds
+/// the store's object lease.
 pub fn read_local_branch_state(store: &Path, branch: &str) -> Result<LocalBranchState, String> {
     block_on(async {
         let repo = settled_repo(store).await?;
@@ -29,6 +55,8 @@ pub fn read_local_branch_state(store: &Path, branch: &str) -> Result<LocalBranch
     })
 }
 
+/// Every local bookmark the store's one settled operation records, read from
+/// its view without a jj process. The caller holds the store's object lease.
 pub fn local_bookmark_names(store: &Path) -> Result<std::collections::BTreeSet<String>, String> {
     block_on(async {
         let repo = settled_repo(store).await?;
@@ -40,8 +68,9 @@ pub fn local_bookmark_names(store: &Path) -> Result<std::collections::BTreeSet<S
     })
 }
 
-// WHY: one jj-lib transaction, never the jj CLI, which can import or export refs
-// as a side effect and overwrite a git ref the caller has not judged.
+/// Remove `branch`'s bookmark and git ref if they still hold exactly what
+/// `expected` says. The caller holds the branch reserved and the store lock,
+/// so no Cairn writer moves either between this read and the removal.
 pub fn retire_bookmark_expecting(
     store: &Path,
     branch: &str,
@@ -61,9 +90,11 @@ pub fn retire_bookmark_expecting(
             transaction
                 .repo_mut()
                 .set_local_bookmark_target(RefName::new(branch), RefTarget::absent());
-            // WHY: a `<branch>@git` record left behind makes the next export of a branch
-            // recreated under this name read the absent ref as moved outside the store
-            // and refuse to publish it.
+            // The git ref is deleted below, so the store's record of what it
+            // last exported there (`<branch>@git`) goes with the bookmark.
+            // Left behind, the next export of a branch created again under
+            // this name reads the absent ref as one moved outside the store
+            // and refuses to publish it.
             transaction.repo_mut().set_remote_bookmark(
                 RefName::new(branch).to_remote_symbol(jj_lib::git::REMOTE_NAME_FOR_LOCAL_GIT_REPO),
                 jj_lib::op_store::RemoteRef::absent_ref().clone(),
@@ -84,6 +115,15 @@ pub fn retire_bookmark_expecting(
     })
 }
 
+/// Create `branch` at `commit` only while it has neither a bookmark nor a git
+/// ref: one jj-lib transaction that sets that one bookmark and touches nothing
+/// else. A name that exists in either copy is refused with nothing changed, so
+/// a creation can never take over a branch something else already wrote. The
+/// git ref follows at the branch's next export. `commit` may be one the store
+/// has never seen (written into the backing repository directly): it is added
+/// to the view in the same transaction, so the index holds it before any
+/// revset meets the bookmark. The caller holds the branch reserved and the
+/// store lock.
 pub fn create_bookmark_expecting_absent(
     store: &Path,
     branch: &str,
@@ -121,6 +161,9 @@ pub fn create_bookmark_expecting_absent(
     })
 }
 
+/// The store at its one operation head. A store whose operation log is split
+/// is refused rather than merged: retiring from a merged view would publish a
+/// reconciliation nobody judged.
 async fn settled_repo(store: &Path) -> Result<Arc<ReadonlyRepo>, String> {
     crate::repo_cache::settled_repo(store)
         .await
@@ -182,8 +225,8 @@ fn git_ref_commit(store: &Path, branch: &str) -> Result<Option<String>, String> 
     if output.status.success() && !stdout.is_empty() {
         return Ok(Some(stdout));
     }
-    // WHY: `--verify --quiet` reports a missing ref as exit 1 with empty stderr;
-    // any other failure is an unreadable ref, not an absence.
+    // `--verify --quiet` reports a missing ref as exit 1 with nothing on
+    // stderr; anything else is a failure to read, not an absence.
     if output.status.code() == Some(1) && output.stderr.is_empty() {
         return Ok(None);
     }
@@ -212,9 +255,10 @@ fn delete_git_ref(store: &Path, branch: &str, expected: &str) -> Result<(), Stri
     }
 }
 
-// WHY: a futures executor rather than Tokio's, because callers may already be
-// inside a Tokio runtime, where entering another one panics; jj-lib's local
-// I/O needs no reactor.
+/// Run jj-lib's async API to completion from synchronous code. jj-lib's local
+/// repository I/O needs no reactor, so a plain executor drives it; unlike a
+/// Tokio runtime, it may be entered from a thread already inside one (an async
+/// caller, or a section handed off with `block_in_place`).
 fn block_on<T>(future: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
     futures::executor::block_on(future)
 }
@@ -223,6 +267,7 @@ fn block_on<T>(future: impl std::future::Future<Output = Result<T, String>>) -> 
 mod tests {
     use super::*;
 
+    /// The case that panicked: called from inside a running Tokio runtime.
     #[test]
     fn the_executor_runs_inside_a_tokio_runtime() {
         let runtime = tokio::runtime::Builder::new_current_thread()

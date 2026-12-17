@@ -1,4 +1,8 @@
-// WHY: hand-mirrored from the pinned include/toks.h (ABI 0.4) rather than bindgen-generated; the layout tests below hold it to the 0.3.2 header.
+//! The slice of toks' C ABI (`include/toks.h`, ABI 0.4) this crate calls.
+//!
+//! Hand-written rather than generated: the surface is ten functions and three
+//! structs, the header is pinned with the library, and the layout tests below
+//! hold the mirror to the sizes clang reports for the 0.3.2 header.
 
 use std::ffi::{c_char, c_void};
 use std::marker::{PhantomData, PhantomPinned};
@@ -15,6 +19,7 @@ pub const TOKS_CONTINUATION: u32 = 8;
 pub const TOKS_NO_TRUNCATE: u32 = 16;
 pub const TOKS_NO_PAD: u32 = 32;
 
+/// Bytes per encode call (SPEC §8.3).
 pub const TOKS_MAX_TEXT: u64 = 1 << 29;
 
 #[repr(C)]
@@ -124,19 +129,15 @@ mod tests {
     use super::*;
     use std::mem::{offset_of, size_of};
 
+    /// The sizes and offsets clang reports for toks 0.3.2's header on LP64.
     #[test]
-    fn struct_layout_matches_the_pinned_header_on_lp64() {
+    fn struct_layout_matches_the_pinned_header() {
         assert_eq!(size_of::<toks_diag>(), 256);
         assert_eq!(size_of::<toks_load_opts>(), 24);
         assert_eq!(size_of::<toks_info>(), 240);
         assert_eq!(offset_of!(toks_info, source_sha256), 56);
         assert_eq!(offset_of!(toks_info, name), 120);
         assert_eq!(offset_of!(toks_info, trunc_on), 184);
-    }
-
-    #[test]
-    fn max_text_mirrors_the_c_limit() {
-        assert_eq!(TOKS_MAX_TEXT, crate::MAX_TEXT as u64);
     }
 
     #[test]

@@ -54,10 +54,10 @@ use cairn_common::executor_protocol::{
 use super::{
     decode_component, encode_component, is_job_dir_name, RESPONSE_SCRATCH_DIR, SCRATCH_MAP_DIR,
 };
+use crate::db::DbState;
 use crate::node_scratch::owner::{owner_fate, OwnerFate};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// How often the maintenance pass runs. Its first tick is at runner start,
 /// which is what catches nodes that ended while the runner was down.
@@ -379,7 +379,7 @@ async fn job_fate(
     job_id: &str,
     owners: &mut HashMap<(Option<String>, Option<String>), OwnerFate>,
 ) -> JobFate {
-    let db = match cairn_core_base::routing::routing_db_for_id(dbs, job_id).await {
+    let db = match crate::execution::routing::routing_db_for_id(dbs, job_id).await {
         Ok(db) => db,
         Err(error) => return JobFate::Owner(OwnerFate::Unknown(error.to_string())),
     };

@@ -203,7 +203,7 @@ const RECORDED: &str = "SELECT number,check_name,commit_sha,tree_hash,input_hash
    FROM check_result_observations
   WHERE complete=1 AND reusable=1 AND failure_kind IS NULL AND number IS NOT NULL";
 
-fn recorded(row: &cairn_db::turso::Row) -> cairn_core_base::storage::DbResult<Recorded> {
+fn recorded(row: &cairn_db::turso::Row) -> crate::storage::DbResult<Recorded> {
     Ok(Recorded {
         number: u64::try_from(row.i64(0)?).unwrap_or_default(),
         check_name: row.text(1)?,

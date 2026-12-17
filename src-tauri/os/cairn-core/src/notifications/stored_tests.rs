@@ -6,10 +6,10 @@
 //! its rows.
 
 use super::*;
+use crate::db::DbState;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{migrated_test_db, LocalDb, SearchIndex};
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{migrated_test_db, LocalDb, SearchIndex};
 use cairn_db::stored_status::notifications as stored;
 use std::sync::Arc;
 
@@ -104,10 +104,8 @@ fn shown(entries: Vec<OperatorNotification>) -> Vec<Shown> {
 /// Stored equals derived, and every job's counters equal their rows, and the
 /// sidebar rows read from them equal the old read-time derivation.
 async fn assert_stored_is_derived(db: &LocalDb, step: &str) {
-    cairn_core_base::jobs::queries::sidebar_oracle::assert_thread_status_is_derived(db, "p", step)
-        .await;
-    cairn_core_base::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(db, "p", step)
-        .await;
+    crate::jobs::queries::sidebar_oracle::assert_thread_status_is_derived(db, "p", step).await;
+    crate::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(db, "p", step).await;
     // The oracle reads an issue's resolution time from `issues.updated_at`; the
     // store records the real one (`merged_at` / `closed_at`). They are equal
     // when the resolve writes them, but any later write to the issue row (an
@@ -624,7 +622,7 @@ async fn answer_permission(orch: &Orchestrator, id: &str) {
 async fn resolve_issue(orch: &Orchestrator) {
     crate::issues::crud::resolve(
         &orch.db.local,
-        &cairn_core_base::services::RealClock,
+        &crate::services::RealClock,
         "i",
         crate::transitions::Resolution::Merged,
         "device",
@@ -634,7 +632,7 @@ async fn resolve_issue(orch: &Orchestrator) {
 }
 
 async fn unresolve_issue(orch: &Orchestrator) {
-    crate::issues::crud::unresolve(&orch.db.local, &cairn_core_base::services::RealClock, "i")
+    crate::issues::crud::unresolve(&orch.db.local, &crate::services::RealClock, "i")
         .await
         .unwrap();
 }
@@ -912,10 +910,8 @@ async fn a_random_sequence_on_a_thread_job_keeps_its_thread_row_derived() {
     let check = |step: String| {
         let db = db.clone();
         async move {
-            cairn_core_base::jobs::queries::sidebar_oracle::assert_thread_status_is_derived(
-                &db, "p", &step,
-            )
-            .await
+            crate::jobs::queries::sidebar_oracle::assert_thread_status_is_derived(&db, "p", &step)
+                .await
         }
     };
     check("seed".into()).await;
@@ -969,7 +965,7 @@ async fn a_random_sequence_on_a_thread_job_keeps_its_thread_row_derived() {
             }
         };
         check(format!("step {step}: {label}")).await;
-        cairn_core_base::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(
+        crate::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(
             &db,
             "p",
             &format!("thread walk step {step}: {label}"),
@@ -1010,7 +1006,7 @@ async fn boot_clears_the_checks_glyph_an_attempt_left_by_a_dead_process_shows() 
     .await
     .unwrap();
     let checks_running = |db: Arc<LocalDb>| async move {
-        let rows = cairn_core_base::jobs::queries::issue_status_indicators(&db, "p")
+        let rows = crate::jobs::queries::issue_status_indicators(&db, "p")
             .await
             .unwrap();
         serde_json::to_value(&rows).unwrap()[0]["checksRunning"] == true
@@ -1019,22 +1015,14 @@ async fn boot_clears_the_checks_glyph_an_attempt_left_by_a_dead_process_shows() 
         checks_running(db.clone()).await,
         "in flight before the restart"
     );
-    cairn_core_base::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(
-        &db,
-        "p",
-        "in flight",
-    )
-    .await;
+    crate::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(&db, "p", "in flight")
+        .await;
 
     crate::execution::checks_turn_end::reconcile_turn_end_attempts_on_startup(&orch).await;
 
     assert!(!checks_running(db.clone()).await, "boot cleared it");
-    cairn_core_base::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(
-        &db,
-        "p",
-        "after boot",
-    )
-    .await;
+    crate::jobs::queries::sidebar_oracle::assert_issue_status_is_derived(&db, "p", "after boot")
+        .await;
 }
 
 /// A setter inside a write that then fails leaves nothing behind: no row, no
@@ -1067,7 +1055,7 @@ async fn a_rolled_back_write_stores_and_announces_nothing() {
                     false,
                 )
                 .await?;
-                Err::<(), _>(cairn_core_base::storage::DbError::internal("the write fails after its setter"))
+                Err::<(), _>(crate::storage::DbError::internal("the write fails after its setter"))
             })
         })
         .await;
@@ -2064,14 +2052,9 @@ async fn operator_messages_to_a_child_reach_its_parent_as_one_passive_line() {
         .unwrap()
         .unwrap();
 
-    cairn_core_base::jobs::queries::mark_thread_viewed(
-        &db,
-        &child_id,
-        0,
-        chrono::Utc::now().timestamp(),
-    )
-    .await
-    .unwrap();
+    crate::jobs::queries::mark_thread_viewed(&db, &child_id, 0, chrono::Utc::now().timestamp())
+        .await
+        .unwrap();
     composer_message(&db, &child_job, "anyone", false).await;
     composer_message(&db, &top, "to-the-parent", true).await;
     assert!(

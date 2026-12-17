@@ -93,10 +93,6 @@ text_enum!(
         FilerRequested => "filer_requested",
         OperatorDirectMerge => "operator_direct_merge",
         IssueClosed => "issue_closed",
-        /// The PR closed without landing, in Cairn or on the forge.
-        PullRequestClosed => "pull_request_closed",
-        /// The PR's head moved off the checked-in head.
-        HeadMoved => "head_moved",
     }
 );
 
@@ -1603,43 +1599,6 @@ pub async fn get_entry(db: &LocalDb, entry_id: &str) -> DbResult<Option<QueueEnt
         map_entry,
     )
     .await
-}
-
-/// The issue's active entry. At most one exists: `check_in_tx` keys the
-/// active entry by issue, since an issue has one PR at a time.
-pub async fn active_entry_for_issue_conn(
-    conn: &TrackedConnection,
-    issue_id: &str,
-) -> DbResult<Option<QueueEntry>> {
-    let mut rows = conn
-        .query(
-            format!(
-                "SELECT {ENTRY_COLUMNS} FROM merge_queue_entries \
-                 WHERE issue_id = ?1 AND state IN ('queued', 'batched') LIMIT 1"
-            ),
-            vec![text(issue_id)],
-        )
-        .await?;
-    rows.next().await?.map(|row| map_entry(&row)).transpose()
-}
-
-pub async fn active_entry_for_issue(db: &LocalDb, issue_id: &str) -> DbResult<Option<QueueEntry>> {
-    db.query_opt(
-        format!(
-            "SELECT {ENTRY_COLUMNS} FROM merge_queue_entries \
-             WHERE issue_id = ?1 AND state IN ('queued', 'batched') LIMIT 1"
-        ),
-        vec![text(issue_id)],
-        map_entry,
-    )
-    .await
-}
-
-pub async fn get_entry_conn(
-    conn: &TrackedConnection,
-    entry_id: &str,
-) -> DbResult<Option<QueueEntry>> {
-    entry_conn(conn, entry_id).await
 }
 
 /// A project's active entries, oldest check-in first.

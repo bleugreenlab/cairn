@@ -1,9 +1,14 @@
-// WHY: common, test_litter and the *_fixtures modules are compiled into cairn-core's test binary
-// too, which cannot reach cairn-mcp's callback surface; fixtures that need it live in
-// callback_fixtures.
+//! cairn-resources' integration-test binary: tests that drive the engine through
+//! the tool surface and so reach the resource surface. They shared cairn-core's
+//! `tests/main` binary until that surface left cairn-core, and still share its
+//! fixtures: `common`, `test_litter` and the `*_fixtures` modules are compiled
+//! into both binaries. Each binary installs the surface hosts its fixtures use.
+
 #[path = "../../../cairn-core/tests/main/common/mod.rs"]
 mod common;
 
+/// The tests `test_litter` runs in a child: this one provisions a project
+/// repository for a file change.
 #[cfg(unix)]
 pub const LITTER_PROBES: &[&str] =
     &["mcp_file_changes::change_rejects_malformed_diff_before_apply"];
@@ -12,17 +17,21 @@ pub const LITTER_PROBES: &[&str] =
 #[path = "../../../cairn-core/tests/main/test_litter.rs"]
 mod test_litter;
 
+// Seal this binary away from every live Cairn home before any test runs (see
+// `cairn_common::test_seal`).
 ctor::declarative::ctor! {
     #[ctor(unsafe)]
     fn seal_test_process() {
-        // WHY: the embedded executor relaunches this binary as its helper, and dispatching after
-        // the seal would change the workload's environment.
+        // The embedded executor relaunches this binary as its authenticated
+        // helper. Dispatch before the seal changes the workload's environment.
         #[cfg(unix)]
         if let Some(exit) = cairn_exec::launch_broker::dispatch_helper() {
             std::process::exit(if exit == std::process::ExitCode::SUCCESS { 0 } else { 1 });
         }
         cairn_common::test_seal::seal_process();
         cairn_checkenv::install_test_identity();
+        // cairn-core's test-utils fixtures build their orchestrators with
+        // `surface_testing::surface_ports()`; here that is the real surface.
         cairn_core::surface_testing::install_surface_ports(cairn_resources::testing::test_surface_ports());
     }
 }

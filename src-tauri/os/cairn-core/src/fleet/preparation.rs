@@ -20,7 +20,7 @@
 //! so a repair can never be overtaken by an earlier recording, and startup
 //! hydration never restores a row memory has since recorded or forgotten.
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use std::collections::{HashMap, HashSet};
 use tokio::sync::{mpsc, oneshot};
 
@@ -291,7 +291,7 @@ mod tests {
 
     #[tokio::test]
     async fn refusals_round_trip_replace_and_forget_per_machine() {
-        let db = cairn_core_base::storage::migrated_test_db("preparation-refusals.db").await;
+        let db = crate::storage::migrated_test_db("preparation-refusals.db").await;
         assert!(load_all(&db).await.unwrap().is_empty());
 
         record(&db, "bgsrv-ub2", &refusal("cairn", "a"))

@@ -5,7 +5,7 @@ use serde_json::Value;
 
 use crate::execution::gates::ask_conditions::{assess_until, UntilStanding};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 fn pattern(project: &str) -> String {
     format!("cairn://p/{project}/*/*/*/rebase")
@@ -249,7 +249,7 @@ pub async fn render_project(orch: &Orchestrator, project: &str) -> Result<String
 }
 
 pub(crate) async fn render_for_job(orch: &Orchestrator, db: &LocalDb, job_id: &str) -> String {
-    match cairn_core_base::jobs::queries::home_uri_for_job(db, job_id).await {
+    match crate::jobs::queries::home_uri_for_job(db, job_id).await {
         Ok(Some(home)) => render_for(orch, &format!("{home}/rebase")).await,
         Ok(None) => String::new(),
         Err(error) => display(Err(error.to_string())),

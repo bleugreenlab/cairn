@@ -1,28 +1,52 @@
+//! Tool-result formatting: char-capping, augmentation-reminder assembly, and
+//! change-report failure rendering, plus the shared `CallbackOutcome`.
 use rmcp::model::{CallToolResult, ContentBlock};
 
 #[derive(Debug, Clone, Default)]
 pub struct CallbackOutcome {
     pub result: String,
+    /// `<system-reminder>` bodies from the callback response, in delivery order.
+    /// Assembled into the model-visible text at the transport edge by
+    /// [`assemble_reminders`]; never spliced into `result`, which stays
+    /// parseable as data (e.g. the read-batch envelope, a change report).
     pub reminders: Vec<String>,
     pub transport_ok: bool,
+    /// What went wrong when the callback did not deliver a host answer: the
+    /// class the sink observed and how long it waited. Set by the sink at the
+    /// point of failure, so nothing downstream has to recover the class from
+    /// rendered text.
     pub failure: Option<CallbackFailure>,
+    /// Set when the host answered with a refusal no handler produced
+    /// ([`cairn_common::protocol::CallbackResponse::refusal`]): nothing the
+    /// call asked for was done, and `result` is the refusal's sentence.
     pub refusal: Option<cairn_common::protocol::RefusalClass>,
 }
 
+/// The ways a callback can fail to deliver the host's answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallbackFailureKind {
+    /// The HTTP client could not be built; nothing was sent.
     ClientBuild,
+    /// The connection was never established; the host never saw the request.
     Connect,
+    /// The client's own socket bound expired while waiting for the answer.
     Timeout,
+    /// The connection was reset or closed by the other side mid-request.
     Reset,
+    /// Writing the request body failed.
     RequestBody,
+    /// Any other send failure.
     Request,
+    /// The host (or a relay) answered with a non-2xx status.
     HttpStatus(u16),
+    /// The answer's body could not be read.
     ResponseBody,
+    /// The answer's body was not a callback response.
     ResponseParse,
 }
 
 impl CallbackFailureKind {
+    /// The class word rendered in failure text and the transport-error header.
     pub fn word(self) -> &'static str {
         match self {
             Self::ClientBuild => "client_build",
@@ -38,18 +62,28 @@ impl CallbackFailureKind {
     }
 }
 
+/// A failed callback: its class, and how long after sending the sink gave up.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CallbackFailure {
     pub kind: CallbackFailureKind,
     pub elapsed: std::time::Duration,
 }
 
+/// Whether a `waitFor` whose callback failed could have armed its durable wait.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WaitArming {
+    /// The host had not reached the point where a wait arms: either the
+    /// request never arrived, or it failed inside the inline phase, and a
+    /// dropped connection aborts the host's handling with it.
     NotArmed,
+    /// The wait may have armed before the answer was lost.
     MaybeArmed,
 }
 
+/// Whether a failed `waitFor` callback could have armed its wait. A wait
+/// writes its durable row only after
+/// [`INLINE_DURABLE_WAIT_BUDGET`](cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET)
+/// of inline waiting, so a failure sooner than that means nothing was armed.
 pub fn wait_arming(failure: Option<&CallbackFailure>) -> WaitArming {
     use cairn_common::callback_contract::INLINE_DURABLE_WAIT_BUDGET;
     match failure {
@@ -62,8 +96,11 @@ pub fn wait_arming(failure: Option<&CallbackFailure>) -> WaitArming {
     }
 }
 
+/// The opening of a `run` verdict for a callback that failed after grace.
 const RUN_MAY_BE_HELD: &str = "The runner may still be holding this batch durably: if it is, this turn is parked and resumes with its result, and a reissue is refused while the batch is held or parked.";
 
+/// What the batch behind a failed `run` callback may have done, and the safe
+/// next move: the one line an agent needs instead of "the runner is down".
 pub fn run_transport_verdict(
     failure: Option<&CallbackFailure>,
     is_wait: bool,
@@ -86,6 +123,10 @@ pub fn run_transport_verdict(
             }),
             _,
         ) => "The batch never reached the runner; nothing ran. Reissue it.".to_string(),
+        // Past grace the call may have been held or parked, but it may as
+        // well have answered (a held call settles its row before the reply
+        // leaves) or never been bound, so a refused reissue is the only proof
+        // the batch is still running, and an unrefused one may run it twice.
         (Some(failure), Some(subject)) if failure.elapsed >= grace => format!(
             "{RUN_MAY_BE_HELD} If a reissue is not refused, the batch may have run and committed: read `cairn:@/vcs/log?limit=5` for `{subject}` before re-running."
         ),
@@ -99,10 +140,18 @@ pub fn run_transport_verdict(
     }
 }
 
+/// The largest text this server composes itself: an MCP `resources/read` body,
+/// which bypasses the read composer, and a transport failure. This process
+/// cannot tell which backend's client it serves, so it holds to the smallest
+/// limit any backend declares, its own footer included. A tool result the host
+/// answered is already held to the calling run's own limit, reminders
+/// included, and passes through unchanged.
 const MAX_RESULT_BYTES: usize = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
 
+/// Bytes kept under [`MAX_RESULT_BYTES`] for [`cap_text_result`]'s footer.
 const CAP_FOOTER_RESERVE: usize = 160;
 
+/// Redact common secret patterns from a command string for safe logging.
 pub fn redact_command(command: &str) -> String {
     use std::sync::LazyLock;
 
@@ -131,6 +180,8 @@ pub fn redact_command(command: &str) -> String {
     result
 }
 
+/// If text exceeds [`MAX_RESULT_BYTES`], truncate at a line boundary and append
+/// continuation info.
 #[allow(
     clippy::string_slice,
     reason = "safe_end is walked back to a char boundary, and rfind('\\n') returns one"
@@ -140,11 +191,13 @@ pub fn cap_text_result(text: &str, offset: usize) -> String {
         return text.to_string();
     }
 
+    // Find a safe byte position on a char boundary (avoids panic on multi-byte UTF-8)
     let mut safe_end = MAX_RESULT_BYTES - CAP_FOOTER_RESERVE;
     while safe_end > 0 && !text.is_char_boundary(safe_end) {
         safe_end -= 1;
     }
 
+    // Find last newline before the safe limit
     let truncation_point = text[..safe_end].rfind('\n').unwrap_or(safe_end);
 
     let truncated = &text[..truncation_point];
@@ -164,6 +217,18 @@ pub fn cap_text_result(text: &str, offset: usize) -> String {
     )
 }
 
+/// Append each system-reminder body to `content`, wrapped in the
+/// `<system-reminder>` envelope. This is the single assembly point for
+/// augmentation reminders across every verb: the backend ships them as data on
+/// the callback response (`CallbackResponse::reminders`) and the CLI renders
+/// them into the model-visible text here, reproducing the legacy wrapping and
+/// ordering byte-for-byte. Handler content therefore stays parseable as data
+/// end-to-end — no JSON payload is ever followed by trailing reminder text.
+/// A composed read or run result as MCP content blocks: its text, with the
+/// turn's reminders appended, split around each image at the place the host
+/// put it ([`AnchoredText::blocks`]). A text-only result is one text block, and
+/// an image with nothing after it in the host's text arrives after the
+/// reminders, as every image did before images had places.
 pub fn tool_result_blocks(
     text: String,
     images: Vec<cairn_common::read::ImageBlock>,
@@ -237,6 +302,10 @@ fn transport_error_message(outcome: &CallbackOutcome, callback_url: &str, tool: 
     )
 }
 
+/// Whether a failed callback provably never left this process: its HTTP
+/// client could not be built, or its connection was never established. No
+/// other class proves the host did not receive the request; a timeout, a
+/// reset, or an HTTP error may all follow work the host began.
 fn proven_not_sent(failure: Option<&CallbackFailure>) -> bool {
     matches!(
         failure,
@@ -247,13 +316,20 @@ fn proven_not_sent(failure: Option<&CallbackFailure>) -> bool {
     )
 }
 
+/// The most recovery reads a failed write names; the rest are counted.
 const MAX_RECOVERY_READS: usize = 8;
 
-// WHY: a longer target is counted as omitted, never cut: a truncated address reads something else.
+/// The longest target a recovery read names. A longer one is counted as
+/// omitted rather than cut, since a truncated address reads something else;
+/// together with [`MAX_RECOVERY_READS`] this bounds the verdict well inside
+/// [`MAX_RESULT_BYTES`].
 const MAX_RECOVERY_TARGET_BYTES: usize = 512;
 
+/// Segments whose child is one object in a collection an agent can list, so a
+/// create there is checked both at the object and in its collection.
 const LISTED_COLLECTIONS: [&str; 3] = ["terminal", "tasks", "questions"];
 
+/// The node a canonical or home-relative target belongs to, when it names one.
 fn owning_node(target: &str) -> Option<String> {
     if target == "cairn:~" || target.starts_with("cairn:~/") {
         return Some("cairn:~".to_string());
@@ -270,6 +346,7 @@ fn owning_node(target: &str) -> Option<String> {
     }
 }
 
+/// Whether the node's branch has landed in its base: the store's ancestry.
 fn landing_evidence(node: &str) -> String {
     match node
         .strip_prefix("cairn://p/")
@@ -280,6 +357,11 @@ fn landing_evidence(node: &str) -> String {
     }
 }
 
+/// The bounded reads that establish what a write whose answer was lost did,
+/// chosen per target from the changes it submitted: the exact resource it
+/// touched (and the listing it joins), a merge's pull request, node and
+/// landing ancestry, and the branch's log and diff for file edits. Returns the
+/// reads in submission order, deduplicated, and how many were left out.
 pub fn write_recovery_reads(submitted: &serde_json::Value) -> (Vec<String>, usize) {
     let mut reads: Vec<String> = Vec::new();
     let mut oversized = 0;
@@ -299,10 +381,12 @@ pub fn write_recovery_reads(submitted: &serde_json::Value) -> (Vec<String>, usiz
         let Some(target) = change.get("target").and_then(serde_json::Value::as_str) else {
             continue;
         };
+        // A write's query keys are not a read's: observe the bare address.
         let target = target.split(['?', '#']).next().unwrap_or(target);
         if target.starts_with("file:") {
             push("cairn:@/vcs/log?limit=5".to_string());
             push("cairn:@/vcs/diff".to_string());
+            // A path outside the worktree is in no commit; read it directly.
             if target.starts_with("file:/") {
                 push(target.to_string());
             }
@@ -335,6 +419,16 @@ pub fn write_recovery_reads(submitted: &serde_json::Value) -> (Vec<String>, usiz
     (reads, omitted)
 }
 
+/// What a `write` whose callback failed may have done, and how to find out.
+/// Only a provably unsent request may be reissued; any other failure may have
+/// followed effects the host applied, so the answer forbids a repeat until the
+/// recovery reads settle it, and never treats an absent item or a matching
+/// commit subject alone as proof either way.
+///
+/// `callback_id` is the outcome handle this call carried. The host keeps an
+/// outcome record under it only if the call reached a ledger row, which this
+/// side cannot know, so the lookup it names is offered as one that may find
+/// nothing, never as a confirmed address.
 pub fn write_transport_verdict(
     failure: Option<&CallbackFailure>,
     submitted: &serde_json::Value,
@@ -377,6 +471,8 @@ pub fn write_transport_verdict(
     verdict
 }
 
+/// A `write` callback that delivered no host answer, as a tool error carrying
+/// the transport detail and [`write_transport_verdict`].
 fn write_transport_error_result(
     outcome: &CallbackOutcome,
     callback_url: &str,
@@ -393,8 +489,10 @@ fn write_transport_error_result(
     ))])
 }
 
-// WHY: cut with a note, never cap_text_result's footer: its "call again" would undo a no-repeat
-// verdict.
+/// A transport failure and its verdict within [`MAX_RESULT_BYTES`], the
+/// verdict whole. The diagnostic gets what the verdict leaves and is cut
+/// with a note, never with [`cap_text_result`]'s footer: an instruction to
+/// call again, after a failure whose verdict forbids a repeat, would undo it.
 #[allow(
     clippy::string_slice,
     reason = "the cut is walked back to a char boundary before slicing"
@@ -430,6 +528,9 @@ fn failure_with_verdict(
     )
 }
 
+/// A `read` callback that delivered no host answer: the transport detail and
+/// the verdict that it is safe to observe again. It claims nothing about the
+/// host's side of the call, which the transport failure cannot prove stopped.
 pub fn read_transport_error_text(outcome: &CallbackOutcome, callback_url: &str) -> String {
     failure_with_verdict(
         outcome,
@@ -439,6 +540,9 @@ pub fn read_transport_error_text(outcome: &CallbackOutcome, callback_url: &str) 
     )
 }
 
+/// A `run` callback that delivered no host answer, as a tool error carrying
+/// the transport detail and the one verdict line for what the batch may have
+/// done ([`run_transport_verdict`]).
 pub fn run_transport_error_result(
     outcome: &CallbackOutcome,
     callback_url: &str,
@@ -453,6 +557,13 @@ pub fn run_transport_error_result(
     CallToolResult::error(vec![ContentBlock::text(cap_text_result(&message, 0))])
 }
 
+/// The answer to a tool call whose handler panicked (`panic_guard`). A call
+/// that never reached the runner did nothing and is safe to retry. One that
+/// did may have had its effect: a `read` is still safe to retry, a `write`
+/// gets the same effect-unknown verdict and recovery reads as a write whose
+/// answer the transport lost, naming the outcome lookup for `callback_id`, the
+/// handle the call was sent with; a `run` is told where to look before
+/// reissuing. The shim never retries the call itself.
 pub(crate) fn handler_panic_result(
     tool: &str,
     panic_message: &str,
@@ -485,10 +596,16 @@ pub(crate) fn handler_panic_result(
     ))])
 }
 
+/// Truncate to at most `max` characters on a char boundary. Response/error
+/// bodies are arbitrary bytes; slicing by byte offset (`&s[..n]`) panics when a
+/// multi-byte char straddles the cut, so clamp by chars instead.
 pub fn truncate_chars(text: &str, max: usize) -> String {
     text.chars().take(max).collect()
 }
 
+/// Build the user-facing message for a non-2xx MCP callback response. HTTP 413
+/// gets actionable guidance about the body-size limit; other statuses report
+/// the status and the request size so the failure is diagnosable.
 pub fn http_status_error_message(status: u16, reason: &str, request_bytes: usize) -> String {
     let mut message = format!(
         "Cairn's MCP callback gateway returned HTTP {status} {reason}. Request body was {request_bytes} bytes."
@@ -502,12 +619,18 @@ pub fn http_status_error_message(status: u16, reason: &str, request_bytes: usize
     message
 }
 
+/// The `_meta` key under which a refused call's tool result names its
+/// [`cairn_common::protocol::RefusalClass`].
 pub const REFUSAL_META_KEY: &str = "cairn/refusal";
 
+/// A call the host refused before any handler ran, as a tool error carrying
+/// the refusal's sentence and, in `_meta`, its class: nothing it asked for was
+/// done, whatever the sentence looks like.
 pub fn refused_callback_result(
     outcome: CallbackOutcome,
     class: cairn_common::protocol::RefusalClass,
 ) -> CallToolResult {
+    // The host held the sentence to the calling run's limit.
     let body = assemble_reminders(outcome.result, &outcome.reminders);
     let mut result = CallToolResult::error(vec![ContentBlock::text(body)]);
     let mut meta = serde_json::Map::new();
@@ -516,11 +639,15 @@ pub fn refused_callback_result(
     result
 }
 
+/// The refusal class a tool result carries, when the host refused the call.
 pub fn refusal_class(result: &CallToolResult) -> Option<cairn_common::protocol::RefusalClass> {
     let class = result.meta.as_ref()?.get(REFUSAL_META_KEY)?;
     serde_json::from_value(class.clone()).ok()
 }
 
+/// A `write` callback's outcome as a tool result. `submitted` is the change
+/// payload that was sent, from which a lost answer's recovery reads are drawn;
+/// `callback_id` is the outcome handle the call carried, if any.
 pub fn change_callback_result(
     outcome: CallbackOutcome,
     callback_url: &str,
@@ -535,7 +662,10 @@ pub fn change_callback_result(
         return refused_callback_result(outcome, class);
     }
 
-    // WHY: never re-cut: a footer inviting another call would invite the write to run again.
+    // The report renders exactly as the host measured it when it held this
+    // result to the calling run's limit: led by its failure line, then the
+    // reminders. Never re-cut here: a footer inviting another call would
+    // invite the write to run again.
     let report = cairn_common::delivery::change_result_text(&outcome.result);
     let body = vec![ContentBlock::text(assemble_reminders(
         report.text,
@@ -604,6 +734,7 @@ mod tests {
                 && !write.contains("cairn:~/writes/"),
             "{write}"
         );
+        // A sent write names its outcome lookup, as a lost transport answer does.
         let with_id = text(&handler_panic_result(
             "write",
             "boom",
@@ -617,6 +748,7 @@ mod tests {
                 && with_id.contains(r#"recovery: read({paths:["cairn:~/todos"]})"#),
             "{with_id}"
         );
+        // One that never left says only that it was not sent.
         let unsent = text(&handler_panic_result(
             "write",
             "boom",
@@ -628,6 +760,7 @@ mod tests {
             unsent.contains("Not sent") && !unsent.contains("cairn:~/writes/"),
             "{unsent}"
         );
+        // The panic text is redacted and cut on a character boundary.
         let long = text(&handler_panic_result(
             "run",
             &format!("Bearer abcdef {}", "✗".repeat(400)),
@@ -641,11 +774,13 @@ mod tests {
 
     #[test]
     fn truncate_chars_does_not_panic_on_multibyte_boundary() {
-        let body = "é".repeat(400);
+        // A run of multi-byte chars whose byte length exceeds the limit but whose
+        // char count is under it: byte slicing would panic mid-codepoint.
+        let body = "é".repeat(400); // 400 chars, 800 bytes
         let truncated = truncate_chars(&body, 500);
         assert_eq!(truncated.chars().count(), 400);
 
-        let long = "€".repeat(1000);
+        let long = "€".repeat(1000); // 1000 chars, 3000 bytes
         let clamped = truncate_chars(&long, 200);
         assert_eq!(clamped.chars().count(), 200);
     }
@@ -659,6 +794,7 @@ mod tests {
 
     #[test]
     fn test_cap_text_result_truncates_at_line_boundary() {
+        // Build text that exceeds MAX_RESULT_BYTES
         let line = "x".repeat(100);
         let lines: Vec<&str> =
             std::iter::repeat_n(line.as_str(), MAX_RESULT_BYTES / 100 + 100).collect();
@@ -667,10 +803,14 @@ mod tests {
 
         let result = cap_text_result(&text, 0);
 
+        // Should be truncated
         assert!(result.len() < text.len());
+        // Should contain continuation hint
         assert!(result.contains("--- truncated"));
         assert!(result.contains("Call again with offset="));
+        // The truncated content should end at a line boundary (before the hint)
         let content_part = result.split("\n\n--- truncated").next().unwrap();
+        // Each line is 100 chars, so content should be made of complete lines
         assert!(content_part.lines().all(|l| l.len() == 100));
     }
 
@@ -682,15 +822,18 @@ mod tests {
         let text = lines.join("\n");
 
         let result = cap_text_result(&text, 50);
+        // Continuation hint should show offset-based line numbers
         assert!(result.contains("lines 51-"));
         assert!(result.contains("Call again with offset="));
     }
 
     #[test]
     fn test_cap_text_result_no_newlines() {
+        // A single long line with no newlines should still truncate
         let text = "x".repeat(MAX_RESULT_BYTES + 1000);
         let result = cap_text_result(&text, 0);
         assert!(result.contains("--- truncated"));
+        // With no newline it cuts where its footer still fits under the limit.
         let kept = MAX_RESULT_BYTES - CAP_FOOTER_RESERVE;
         assert!(result.starts_with(&"x".repeat(kept)));
         assert!(!result.starts_with(&"x".repeat(kept + 1)));
@@ -699,19 +842,27 @@ mod tests {
 
     #[test]
     fn test_cap_text_result_multibyte_utf8_boundary() {
+        // Build text where the cut point falls inside a multi-byte char.
+        // U+00E9 (é) is 2 bytes in UTF-8 (0xC3 0xA9).
+        // Fill with ASCII up to one byte before the cut, then a 2-byte char
+        // so the cut lands on the second byte of the é.
         let prefix = "a".repeat(MAX_RESULT_BYTES - CAP_FOOTER_RESERVE - 1);
         let text = format!("{}é{}", prefix, "b".repeat(2000));
         assert!(text.len() > MAX_RESULT_BYTES);
 
+        // Before the fix this would panic with "byte index is not a char boundary"
         let result = cap_text_result(&text, 0);
         assert!(result.contains("--- truncated"));
+        // The é should be excluded (boundary rounds down), so content is just the prefix
         assert!(result.starts_with(&prefix));
     }
 
     #[test]
     fn test_cap_text_result_multibyte_utf8_with_newlines() {
+        // Mix multi-byte chars with newlines to test both boundary + line truncation
+        // Each line: 99 ASCII chars + é (2 bytes) + newline = 102 bytes per line
         let line = format!("{}é", "z".repeat(99));
-        assert_eq!(line.len(), 101);
+        assert_eq!(line.len(), 101); // 99 + 2 bytes for é
         let num_lines = MAX_RESULT_BYTES / 101 + 100;
         let text = std::iter::repeat_n(line.as_str(), num_lines)
             .collect::<Vec<_>>()
@@ -720,6 +871,7 @@ mod tests {
 
         let result = cap_text_result(&text, 0);
         assert!(result.contains("--- truncated"));
+        // Content before the truncation marker should end at a complete line
         let content_part = result.split("\n\n--- truncated").next().unwrap();
         for line in content_part.lines() {
             assert!(line.ends_with('é'), "Line should be intact: {:?}", line);
@@ -748,6 +900,7 @@ mod tests {
         ];
         for (kind, class) in cases {
             let outcome = CallbackOutcome {
+                // The text no longer decides the class.
                 result: "Error calling Tauri: anything".to_string(),
                 failure: Some(failure(kind, 1)),
                 ..Default::default()
@@ -795,6 +948,9 @@ mod tests {
         );
         let early_no_commit = run_transport_verdict(Some(&failure(Reset, 30)), false, None);
         assert!(!early_no_commit.contains("vcs/log"), "{early_no_commit}");
+        // Past grace the batch may be held, but it may as well have answered
+        // or never been bound, so a committing batch keeps its vcs/log advice
+        // and a reissue is promised refused only while the batch is held.
         let late = run_transport_verdict(Some(&failure(Timeout, 195)), false, Some("fix parser"));
         assert!(
             late.contains("may still be holding this batch durably"),
@@ -821,6 +977,7 @@ mod tests {
         assert!(not_armed.contains("NOT armed"), "{not_armed}");
         let maybe = run_transport_verdict(Some(&failure(Reset, 60)), true, None);
         assert!(maybe.contains("refuses the reissue"), "{maybe}");
+        // Every verdict is distinct: the next move differs for each.
         let all = [
             never,
             early,
@@ -880,6 +1037,9 @@ mod tests {
         );
     }
 
+    /// Only a request that provably never left may be reissued; every class
+    /// that could follow host-side work is answered as unknown, never as
+    /// not-sent, and forbids a repeat.
     #[test]
     fn only_a_proven_pre_send_failure_says_the_write_was_not_sent() {
         use CallbackFailureKind::*;
@@ -919,6 +1079,7 @@ mod tests {
         let reads = |changes: serde_json::Value| {
             write_recovery_reads(&serde_json::json!({ "changes": changes })).0
         };
+        // An append or create reads back its exact resource or collection.
         assert_eq!(
             reads(serde_json::json!([
                 {"target": "cairn://p/CAIRN/messages", "mode": "append"},
@@ -933,6 +1094,7 @@ mod tests {
                 "cairn:~/create-pr",
             ]
         );
+        // A known object in a listed collection reads both.
         assert_eq!(
             reads(serde_json::json!([
                 {"target": "cairn:~/terminal/dev", "mode": "create"},
@@ -945,6 +1107,8 @@ mod tests {
                 "cairn://p/CAIRN/9/1/builder/tasks",
             ]
         );
+        // A merge reads its pull request, whether its branch landed, and the
+        // node, from a canonical or a home-relative target.
         assert_eq!(
             reads(serde_json::json!([{
                 "target": "cairn://p/CAIRN/12/1/builder/create-pr",
@@ -965,6 +1129,8 @@ mod tests {
             }])),
             ["cairn:~/create-pr", "cairn:@/vcs/ancestry", "cairn:~"]
         );
+        // Files read the branch's log and diff once, and a path outside the
+        // worktree directly; repeats collapse.
         assert_eq!(
             reads(serde_json::json!([
                 {"target": "file:src/a.rs", "mode": "patch"},
@@ -1002,6 +1168,7 @@ mod tests {
             verdict.contains("Also read the 4 other target(s)"),
             "{verdict}"
         );
+        // Nothing recognizable to read still forbids a repeat.
         let bare = write_transport_verdict(None, &serde_json::Value::Null, None);
         assert!(
             bare.contains("Do not repeat") && !bare.contains("recovery:"),
@@ -1013,6 +1180,9 @@ mod tests {
         text.contains("offset=") || text.contains("Call again")
     }
 
+    /// However long the diagnostic or the targets, the no-repeat verdict
+    /// arrives whole within the delivery budget, and nothing invites the
+    /// write to be sent again.
     #[test]
     fn the_no_repeat_verdict_survives_an_oversized_failure() {
         let huge_diagnostic = CallbackOutcome {
@@ -1076,6 +1246,8 @@ mod tests {
         );
     }
 
+    /// A committing file write names its subject, and says a match alone is
+    /// not proof; a resource-only write never mentions a commit.
     #[test]
     fn a_matching_commit_subject_is_not_proof() {
         let timeout = failure(CallbackFailureKind::Timeout, 195);
@@ -1122,6 +1294,8 @@ mod tests {
         assert!(!text.contains("u:p") && !text.contains("t=s"), "{text}");
     }
 
+    /// A refused write is an error carrying its class, even when the refusal's
+    /// sentence is not a change report and names no failure.
     #[test]
     fn a_refused_change_is_a_tool_error_naming_its_class() {
         let outcome = CallbackOutcome {
@@ -1160,6 +1334,8 @@ mod tests {
 
     #[test]
     fn test_change_report_failure_becomes_tool_error() {
+        // Mirrors the real failure shape: empty/null/false fields are omitted,
+        // but genuine `failures` and `partial_success: true` are still present.
         let report = serde_json::json!({
             "applied": [],
             "failures": [{
@@ -1193,6 +1369,9 @@ mod tests {
         assert!(text.contains("partial_success"));
     }
 
+    /// A stopped write whose only unfinished items are `unsettled` is still a
+    /// tool error, as it was when they were listed as failures, but its text
+    /// never calls them failed.
     #[test]
     fn test_stopped_change_report_is_a_tool_error_without_failures() {
         let report = serde_json::json!({
@@ -1263,6 +1442,8 @@ mod tests {
 
     #[test]
     fn test_change_commit_failure_becomes_tool_error() {
+        // Mirrors the real shape: `failure`, `partial_success`, and
+        // `transactional` are omitted; the failing `commit` carries the signal.
         let report = serde_json::json!({
             "applied": [{
                 "index": 0,
@@ -1301,6 +1482,7 @@ mod tests {
 
     #[test]
     fn test_successful_change_report_remains_success() {
+        // Mirrors a clean commit success: only `applied` and `commit` remain.
         let report = serde_json::json!({
             "applied": [],
             "commit": {
@@ -1330,6 +1512,10 @@ mod tests {
     }
     #[test]
     fn read_envelope_parses_clean_with_reminders_as_data() {
+        // CAIRN-1590 regression: the callback response carries the read-batch
+        // envelope JSON in `result` and the system-reminder bodies separately
+        // in `reminders`. The JSON parses cleanly (no trailing text to split)
+        // and the assembled model-visible text contains every reminder.
         let envelope = cairn_common::read::ReadBatchEnvelope {
             text: "=== file:a.rs [lines 1\u{2013}1 of 1] ===\n     1\ta".to_string(),
             images: vec![],
@@ -1347,10 +1533,12 @@ mod tests {
             refusal: None,
         };
 
+        // Content is pure JSON: it deserializes as the envelope with no leftover.
         let parsed: ReadBatchEnvelope = serde_json::from_str(&response.result)
             .expect("handler content stays parseable as the bare envelope");
         assert_eq!(parsed.text, envelope.text);
 
+        // Assembly appends every reminder, each wrapped in a system-reminder block.
         let assembled = assemble_reminders(parsed.text, &response.reminders);
         assert!(assembled.contains("[Direct message from planner] hello mid-turn"));
         assert!(assembled.contains("The worktree has uncommitted changes"));
@@ -1359,6 +1547,10 @@ mod tests {
 
     #[test]
     fn run_envelope_image_becomes_a_content_block() {
+        // The run tool parses a RunBatchEnvelope and lifts each image into its
+        // own content block, so an image-bearing MCP tool result (e.g. an Axon
+        // look screenshot) reaches the agent. A text-then-image result keeps
+        // the shape it always had: one text block, then the image.
         let envelope = RunBatchEnvelope {
             text: "=== look ===\nAX tree".to_string(),
             images: vec![cairn_common::read::ImageBlock::inline("image/png", "b64")],
@@ -1382,6 +1574,7 @@ mod tests {
         assert_eq!(image_block.data, "b64");
     }
 
+    /// Blocks as `T:<text>` / `I:<data>` labels, for order assertions.
     fn shape(blocks: &[ContentBlock]) -> Vec<String> {
         blocks
             .iter()

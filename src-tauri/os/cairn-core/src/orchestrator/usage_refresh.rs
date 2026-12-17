@@ -480,10 +480,10 @@ fn health_snapshot(
 pub mod testing {
     use super::*;
     use crate::credentials::{ApiProvider, ProviderAuth};
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_models::subscription::testing::TempHomes;
     use cairn_models::types::usage::{ProviderUsageScope, ProviderUsageWindow};
     use std::path::Path;

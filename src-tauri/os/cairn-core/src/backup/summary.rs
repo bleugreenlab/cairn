@@ -79,7 +79,7 @@ pub struct BackupSummary {
 pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
     let db = orch.db.local.clone();
     let allowed = orch.backups.allowed();
-    let settings = super::in_force(orch);
+    let settings = cairn_config::storage::load_storage_settings(&orch.config_dir);
     let active = settings
         .as_ref()
         .is_ok_and(|settings| settings.backup_active());
@@ -101,7 +101,7 @@ pub async fn summary(orch: &Orchestrator) -> Result<BackupSummary, String> {
         .query_opt(
             "SELECT instance_id FROM backup_instance WHERE singleton = 1",
             (),
-            |row| cairn_core_base::storage::RowExt::text(row, 0),
+            |row| crate::storage::RowExt::text(row, 0),
         )
         .await
         .map_err(|error| error.to_string())?;

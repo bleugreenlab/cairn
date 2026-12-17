@@ -1075,7 +1075,7 @@ pub async fn resolve_project_ids(
     for key in keys {
         let mut matches = Vec::new();
         for db in orch.db.all_dbs().await {
-            for project in cairn_core_base::projects::crud::list_db(&db)
+            for project in crate::projects::crud::list_db(&db)
                 .await
                 .map_err(|error| error.to_string())?
             {
@@ -1803,8 +1803,8 @@ pub async fn thread_drain_actor(
     {
         return Err("drain writes require an authenticated thread run; page, service and runless calls cannot own a drain".into());
     }
-    let (context, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await?;
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
+    let (context, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request).await?;
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let thread_id = owning_drain_thread(&db, &context.job_id).await?;
     let (principal, _) = agent.appearance(drain_timestamp_ms(orch.services.clock.now())?)?;
     Ok(ThreadDrainActor {
@@ -3591,10 +3591,10 @@ pub fn ensure_current_generation(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_common::executor_protocol::ExecutorMessage;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
 
     /// A removed Mac may have run under the LaunchDaemon root registered for
     /// its account, which outlives the removal; the report says so, with the
@@ -4525,8 +4525,8 @@ mod tests {
         .unwrap();
         std::fs::write(root.join("services/probe/service.yaml"), FLEET_PROBE).unwrap();
         cairn_packs::sync_one_pack(
-            &cairn_core_base::services::RealGitClient,
-            &cairn_core_base::services::RealFileSystem,
+            &crate::services::RealGitClient,
+            &crate::services::RealFileSystem,
             resources.path(),
             config_dir,
             "kit",

@@ -38,7 +38,7 @@ use cairn_db::turso::params;
 use crate::fleet::{RequestReport, UnboundResult};
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend::{self, Condition, Record};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 use super::{detached, PersistedSettlement, PlacedOn};
 
@@ -217,12 +217,8 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
     } = result.clone();
     // Check claims precede run-batch claims: an unavailable store cannot be
     // interpreted as permission to discard the executor's retained result.
-    match cairn_core_base::storage::check_lane_adoptions::lookup(
-        &orch.db.local,
-        &request_id,
-        &attempt_id,
-    )
-    .await
+    match crate::storage::check_lane_adoptions::lookup(&orch.db.local, &request_id, &attempt_id)
+        .await
     {
         Ok(Some(claim)) if claim.state == "recorded" || claim.state == "lost" => {
             orch.fleet
@@ -239,7 +235,7 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
             return Adoption::HeldForCheckLane;
         }
         Ok(Some(claim)) => {
-            let waiters = match cairn_core_base::storage::check_lane_adoptions::waiters(
+            let waiters = match crate::storage::check_lane_adoptions::waiters(
                 &orch.db.local,
                 &request_id,
                 &attempt_id,
@@ -310,7 +306,7 @@ pub(crate) async fn adopt(orch: &Orchestrator, result: UnboundResult) -> Adoptio
                         claim.consumer,
                     )
                 });
-            let settled = cairn_core_base::storage::check_lane_adoptions::settle_failure(
+            let settled = crate::storage::check_lane_adoptions::settle_failure(
                 &orch.db.local,
                 &request_id,
                 &attempt_id,
@@ -653,7 +649,7 @@ pub async fn record_settlement(
         row.attempt_id.clone(),
         incarnation.to_string(),
         text.to_string(),
-        cairn_core_base::git::commit_report::run_commit_sha(text),
+        super::records::run_commit_sha(text),
     );
     db.write(move |c| {
         let (request_id, attempt_id, incarnation, text, commit) = values.clone();
@@ -822,9 +818,7 @@ async fn seal_unreported_captures(
     reason: &str,
     note: &str,
 ) {
-    use cairn_core_base::execution_outputs::{
-        finish_batch, live_batch_writers, CaptureEnd, CaptureSummary,
-    };
+    use crate::execution_outputs::{finish_batch, live_batch_writers, CaptureEnd, CaptureSummary};
 
     let rows = match live_batch_writers(db, request_id).await {
         Ok(rows) => rows,
@@ -866,9 +860,7 @@ async fn seal_unreported_captures(
                 ..Default::default()
             }),
         };
-        if let Err(error) =
-            finish_batch(orch.output_access(), &owner, attempt.as_deref(), end).await
-        {
+        if let Err(error) = finish_batch(orch, &owner, attempt.as_deref(), end).await {
             log::warn!("could not reconcile output for gone request {request_id}: {error}");
         }
     }
@@ -881,10 +873,8 @@ async fn settle_captures(
     attempt_id: &str,
     outcome: &CellOutcome,
 ) {
+    use crate::execution_outputs::{finish_batch, live_batch_writers, CaptureEnd, CaptureSummary};
     use cairn_common::executor_protocol::ProcessBatchItemOutcome;
-    use cairn_core_base::execution_outputs::{
-        finish_batch, live_batch_writers, CaptureEnd, CaptureSummary,
-    };
     use cairn_uri::OutputOwner;
 
     let owners = match live_batch_writers(db, request_id).await {
@@ -926,8 +916,7 @@ async fn settle_captures(
                 unreported: false,
             }),
         };
-        if let Err(error) = finish_batch(orch.output_access(), &owner, Some(attempt_id), end).await
-        {
+        if let Err(error) = finish_batch(orch, &owner, Some(attempt_id), end).await {
             log::warn!("could not settle adopted output {}: {error}", owner.uri());
         }
     }
@@ -1422,12 +1411,11 @@ pub mod parked_cancel_testing {
                 .await
                 .unwrap(),
         );
-        let search = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(root.join("search")).unwrap(),
-        );
+        let search =
+            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search")).unwrap());
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(db.clone(), search)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::db::DbState::new(db.clone(), search)),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root.join("config"),
             crate::surface_testing::surface_ports(),
         )
@@ -1461,7 +1449,7 @@ mod parked_cancel_tests {
     use super::*;
     #[tokio::test]
     async fn an_unenrolled_holder_seals_only_its_local_capture() {
-        use cairn_core_base::execution_outputs::{
+        use crate::execution_outputs::{
             accept_batch_attempt, append_batch, read_owner, BatchCapture, OutputState,
         };
         use cairn_uri::OutputOwner;
@@ -1477,18 +1465,10 @@ mod parked_cancel_tests {
             request_id: "request-unenrolled".into(),
             item: 0,
         };
-        let registration = BatchCapture::prepare(
-            &cairn_core_base::execution_outputs::CaptureRoots::configured(&orch.config_dir),
-            &owner,
-            "p",
-            "job-1",
-        );
+        let registration = BatchCapture::prepare(&orch, &owner, "p", "job-1");
         db.write(move |conn| {
             let registration = registration.clone();
-            Box::pin(async move {
-                crate::execution::resolution_cleanups::register_output_capture(conn, &registration)
-                    .await
-            })
+            Box::pin(async move { registration.register_in(conn).await })
         })
         .await
         .unwrap();
@@ -1502,17 +1482,13 @@ mod parked_cancel_tests {
         )
         .await
         .unwrap();
-        assert!(
-            accept_batch_attempt(orch.output_access(), &owner, "attempt")
-                .await
-                .unwrap()
-        );
-        assert!(
-            append_batch(orch.output_access(), &owner, "attempt", b"retained tail\n")
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(accept_batch_attempt(&orch, &owner, "attempt")
+            .await
+            .unwrap());
+        assert!(append_batch(&orch, &owner, "attempt", b"retained tail\n")
+            .await
+            .unwrap()
+            .is_some());
 
         settle_gone_captures(
             &orch,
@@ -1522,28 +1498,20 @@ mod parked_cancel_tests {
             false,
         )
         .await;
-        let live = read_owner(orch.output_access(), &owner, None)
-            .await
-            .unwrap()
-            .unwrap();
+        let live = read_owner(&orch, &owner, None).await.unwrap().unwrap();
         assert_eq!(live.state, OutputState::Live);
 
         settle_gone_captures(&orch, &db, "request-unenrolled", Some("old-holder"), false).await;
-        let settled = read_owner(orch.output_access(), &owner, None)
-            .await
-            .unwrap()
-            .unwrap();
+        let settled = read_owner(&orch, &owner, None).await.unwrap().unwrap();
         assert_eq!(settled.state, OutputState::Settled);
         assert_eq!(settled.capture, "incomplete");
         assert_eq!(settled.exit_code, None);
         assert_eq!(settled.bytes, b"retained tail\n");
         assert!(settled.capture_note.unwrap().contains("no longer enrolled"));
-        assert!(
-            append_batch(orch.output_access(), &owner, "attempt", b"late")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(append_batch(&orch, &owner, "attempt", b"late")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     /// A parked call's pending wait on `request_id`, carrying `settlement`.

@@ -106,12 +106,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use cairn_db::turso::params;
 use serde_json::json;
 
-use crate::orchestrator::Orchestrator;
-use cairn_core_base::jj::{
+use crate::jj::{
     ObjectStoreCensus, ObjectStoreCompaction, OperationLogTruncation, PackedRefs, RefStoreCensus,
     RefTarget, StoreGarbageCollection,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::orchestrator::Orchestrator;
+use crate::storage::{LocalDb, RowExt};
 
 const DAY: u64 = 24 * 60 * 60;
 
@@ -152,9 +152,8 @@ const FINISH_ATTEMPTS: u32 = 3;
 // A prepared truncation's operations are unreachable until its head swap, so
 // the collection's grace must outlive every prepared truncation.
 const _: () = assert!(
-    TRUNCATION_BUDGET.as_secs() <= cairn_core_base::jj::PREPARED_TRUNCATION_LIFETIME.as_secs()
-        && cairn_core_base::jj::PREPARED_TRUNCATION_LIFETIME.as_secs()
-            < OP_STORE_GC_GRACE.as_secs()
+    TRUNCATION_BUDGET.as_secs() <= crate::jj::PREPARED_TRUNCATION_LIFETIME.as_secs()
+        && crate::jj::PREPARED_TRUNCATION_LIFETIME.as_secs() < OP_STORE_GC_GRACE.as_secs()
 );
 
 /// The longest one uncontended hold of the store lock retiring finished
@@ -352,9 +351,9 @@ pub(crate) fn reclaim_is_due(last_reclaim: Option<i64>, now: i64) -> bool {
 async fn compact_if_due(db: &LocalDb, project: &ProjectStore) {
     let store = project.store.clone();
     let census = blocking(move || {
-        let git_dir = cairn_core_base::jj::store_git_dir(&store)
+        let git_dir = crate::jj::store_git_dir(&store)
             .ok_or_else(|| "the store has no git repository behind it".to_string())?;
-        let census = cairn_core_base::jj::census_object_store(&git_dir)?;
+        let census = crate::jj::census_object_store(&git_dir)?;
         Ok((git_dir, census))
     })
     .await;
@@ -384,7 +383,7 @@ pub(crate) async fn compact(
         Some(lock) => Err(format!("skipped:operator-git-busy:{lock}")),
         None => blocking({
             let git_dir = git_dir.to_path_buf();
-            move || cairn_core_base::jj::compact_object_store(&git_dir)
+            move || crate::jj::compact_object_store(&git_dir)
         })
         .await
         .map_err(failed),
@@ -546,8 +545,7 @@ async fn project_stores(orch: &Orchestrator) -> Vec<ProjectStore> {
             continue;
         };
         for (project_id, repo_path, base) in rows {
-            let store =
-                cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+            let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
             if !store.join(".jj").is_dir() {
                 continue;
             }
@@ -578,11 +576,11 @@ async fn census_store(
 ) -> Result<Option<(PathBuf, RefStoreCensus, ObjectStoreCensus)>, String> {
     let store = store.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        let Some(git_dir) = cairn_core_base::jj::store_git_dir(&store) else {
+        let Some(git_dir) = crate::jj::store_git_dir(&store) else {
             return Ok(None);
         };
-        let census = cairn_core_base::jj::census_ref_store(&git_dir)?;
-        let objects = cairn_core_base::jj::census_object_store(&git_dir)?;
+        let census = crate::jj::census_ref_store(&git_dir)?;
+        let objects = crate::jj::census_object_store(&git_dir)?;
         Ok(Some((git_dir, census, objects)))
     })
     .await
@@ -801,8 +799,8 @@ struct PruneReport {
     bookmarks: Option<Result<BookmarkRetirements, String>>,
     /// Finished branches whose origin tracking ref the view sweep retired, or
     /// why it could not.
-    tracking_refs: Option<Result<cairn_core_base::jj::RetiredTrackingRefs, String>>,
-    view: Option<cairn_core_base::jj::StoreViewSweep>,
+    tracking_refs: Option<Result<crate::jj::RetiredTrackingRefs, String>>,
+    view: Option<crate::jj::StoreViewSweep>,
     /// The operation log was cut at this unix time.
     truncation_cutoff: Option<i64>,
     truncation: Option<OperationLogTruncation>,
@@ -876,7 +874,7 @@ async fn run_prune(
     settle: Duration,
 ) -> Result<(), String> {
     let store = project.store.clone();
-    let git_dir = cairn_core_base::jj::store_git_dir(&store)
+    let git_dir = crate::jj::store_git_dir(&store)
         .ok_or_else(|| "failed:the store has no git repository behind it".to_string())?;
     if reconcile_in_flight(orch, &store).await {
         return Err("skipped:reconcile-in-flight".into());
@@ -889,7 +887,7 @@ async fn run_prune(
         let (git_dir, store) = (git_dir.clone(), store.clone());
         move || {
             Ok((
-                cairn_core_base::jj::census_ref_store(&git_dir)?,
+                crate::jj::census_ref_store(&git_dir)?,
                 directory_bytes(&store.join(".jj")),
             ))
         }
@@ -980,7 +978,7 @@ async fn run_prune(
         let store = store.clone();
         move || {
             let now = SystemTime::now();
-            cairn_core_base::jj::collect_store_garbage(
+            crate::jj::collect_store_garbage(
                 &store,
                 now - OP_STORE_GC_GRACE,
                 now - RETENTION,
@@ -993,7 +991,7 @@ async fn run_prune(
         Ok(gc) => report.gc = Some(gc),
         // Nothing was deleted, and the keep refs the reclaim relies on were
         // not recreated, so the reclaim waits for the next prune too.
-        Err(error) if error.starts_with(cairn_core_base::jj::RECLAMATION_DEFERRED) => {
+        Err(error) if error.starts_with(crate::jj::RECLAMATION_DEFERRED) => {
             report.collection_deferred = Some(error);
         }
         Err(error) => return Err(failed(error)),
@@ -1021,7 +1019,7 @@ async fn run_prune(
                 let reclaim = blocking({
                     let git_dir = git_dir.clone();
                     move || {
-                        cairn_core_base::jj::reclaim_unreachable_objects(
+                        crate::jj::reclaim_unreachable_objects(
                             &git_dir,
                             SystemTime::now() - RETENTION,
                             settle,
@@ -1038,8 +1036,8 @@ async fn run_prune(
                     // `--expire-to`, or rescued: nothing was dropped, and the
                     // next prune retries.
                     Err(error)
-                        if error.starts_with(cairn_core_base::jj::RECLAMATION_DEFERRED)
-                            || error.starts_with(cairn_core_base::jj::RECLAIM_SKIPPED) =>
+                        if error.starts_with(crate::jj::RECLAMATION_DEFERRED)
+                            || error.starts_with(crate::jj::RECLAIM_SKIPPED) =>
                     {
                         log_object_step(&store, "reclaim", &Err(format!("skipped:{error}")));
                         report.reclaim_skipped = Some(error);
@@ -1055,7 +1053,7 @@ async fn run_prune(
 
     let (census, bytes) = blocking(move || {
         Ok((
-            cairn_core_base::jj::census_ref_store(&git_dir)?,
+            crate::jj::census_ref_store(&git_dir)?,
             directory_bytes(&store.join(".jj")),
         ))
     })
@@ -1077,7 +1075,7 @@ async fn truncate_operation_log(
     let prepared = blocking({
         let store = store.to_owned();
         move || {
-            cairn_core_base::jj::prepare_operation_log_truncation(
+            crate::jj::prepare_operation_log_truncation(
                 &store,
                 cutoff,
                 Instant::now() + TRUNCATION_BUDGET,
@@ -1109,14 +1107,12 @@ async fn truncate_operation_log(
             return Err("skipped:reconcile-in-flight".into());
         }
         let deadline = Instant::now() + LOCKED_BUDGET;
-        let result = cairn_core_base::jj::in_place_blocking(|| {
-            truncate_under_lock(&guard, &mut prepared, deadline)
-        });
+        let result =
+            crate::jj::in_place_blocking(|| truncate_under_lock(&guard, &mut prepared, deadline));
         drop(guard);
         match result {
             Err(error)
-                if error.starts_with(cairn_core_base::jj::TRUNCATION_BUSY)
-                    && attempt < FINISH_ATTEMPTS =>
+                if error.starts_with(crate::jj::TRUNCATION_BUSY) && attempt < FINISH_ATTEMPTS =>
             {
                 attempt += 1;
                 let catch_up = move || {
@@ -1139,7 +1135,7 @@ async fn truncate_operation_log(
 /// with nothing changed, unless `guard` covers the store.
 pub(crate) fn truncate_under_lock(
     guard: &crate::orchestrator::JjStoreGuard,
-    prepared: &mut cairn_core_base::jj::PreparedTruncation,
+    prepared: &mut crate::jj::PreparedTruncation,
     deadline: Instant,
 ) -> Result<OperationLogTruncation, String> {
     if !guard.covers(prepared.store()) {
@@ -1154,7 +1150,7 @@ pub(crate) fn truncate_under_lock(
 
 /// Each step of the head swap is a named phase of the hold, so a long one
 /// says which step took it.
-impl cairn_core_base::jj::TruncationPhases for crate::orchestrator::JjStoreGuard {
+impl crate::jj::TruncationPhases for crate::orchestrator::JjStoreGuard {
     fn phase<T>(&self, name: &'static str, work: impl FnOnce() -> T) -> T {
         self.blocking_phase(name, work)
     }
@@ -1277,8 +1273,8 @@ async fn retire_finished_bookmarks(
     let local = blocking({
         let store = store.clone();
         move || {
-            let _lease = cairn_core_base::jj::StoreObjectLease::for_store(&store)?;
-            cairn_core_base::jj::local_bookmark_names(&store)
+            let _lease = crate::jj::StoreObjectLease::for_store(&store)?;
+            crate::jj::local_bookmark_names(&store)
         }
     })
     .await?;
@@ -1420,8 +1416,8 @@ async fn sweep_view(
     project: &ProjectStore,
 ) -> Result<
     (
-        Result<cairn_core_base::jj::RetiredTrackingRefs, String>,
-        cairn_core_base::jj::StoreViewSweep,
+        Result<crate::jj::RetiredTrackingRefs, String>,
+        crate::jj::StoreViewSweep,
     ),
     String,
 > {
@@ -1448,19 +1444,14 @@ async fn sweep_view(
                 .map(|branch| branch.name)
                 .collect::<Vec<_>>()
         });
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let store = project.store.clone();
     let bases = project.base_branches.clone();
     blocking(move || {
         let tracking = finished.and_then(|finished| {
-            cairn_core_base::jj::retire_remote_tracking_refs(
-                &jj,
-                &store,
-                TRACKING_REMOTE,
-                &finished,
-            )
+            crate::jj::retire_remote_tracking_refs(&jj, &store, TRACKING_REMOTE, &finished)
         });
-        let sweep = cairn_core_base::jj::sweep_store_view(&jj, &store, &bases, VIEW_SWEEP_GRACE)?;
+        let sweep = crate::jj::sweep_store_view(&jj, &store, &bases, VIEW_SWEEP_GRACE)?;
         Ok((tracking, sweep))
     })
     .await
@@ -1587,7 +1578,7 @@ async fn finished_branches(
         *serves_store
             .entry(repo_path.to_string())
             .or_insert_with(|| {
-                cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(repo_path))
+                crate::jj::project_store_dir(&orch.config_dir, Path::new(repo_path))
                     == project.store
             })
     };
@@ -1794,9 +1785,9 @@ async fn sweep_cairn_refs(
         let git_dir = git_dir.to_path_buf();
         move || {
             Ok((
-                cairn_core_base::jj::list_refs(&git_dir, CHECK_PREFIX)?,
-                cairn_core_base::jj::list_refs(&git_dir, STRANDED_PREFIX)?,
-                cairn_core_base::jj::list_refs(&git_dir, RESCUED_PREFIX)?,
+                crate::jj::list_refs(&git_dir, CHECK_PREFIX)?,
+                crate::jj::list_refs(&git_dir, STRANDED_PREFIX)?,
+                crate::jj::list_refs(&git_dir, RESCUED_PREFIX)?,
             ))
         }
     })
@@ -1835,9 +1826,7 @@ async fn sweep_cairn_refs(
         }
         let retired = blocking({
             let (store, git_dir) = (store.to_path_buf(), git_dir.to_path_buf());
-            move || {
-                cairn_core_base::jj::retire_refs(PackedRefs::JjStore(&store), &git_dir, &expired)
-            }
+            move || crate::jj::retire_refs(PackedRefs::JjStore(&store), &git_dir, &expired)
         })
         .await?;
         *count = retired.removed;
@@ -1871,18 +1860,18 @@ fn unheld_check_refs(git_dir: &Path, checks: Vec<RefTarget>, now: SystemTime) ->
 async fn retire_unheld_check_refs(project: &ProjectStore) {
     let store = project.store.clone();
     let retired = blocking(move || {
-        let Some(git_dir) = cairn_core_base::jj::store_git_dir(&store) else {
+        let Some(git_dir) = crate::jj::store_git_dir(&store) else {
             return Ok(None);
         };
         if operator_git_busy(&git_dir) {
             return Ok(None);
         }
-        let checks = cairn_core_base::jj::list_refs(&git_dir, CHECK_PREFIX)?;
+        let checks = crate::jj::list_refs(&git_dir, CHECK_PREFIX)?;
         let expired = unheld_check_refs(&git_dir, checks, SystemTime::now());
         if expired.is_empty() {
             return Ok(None);
         }
-        cairn_core_base::jj::retire_refs(PackedRefs::JjStore(&store), &git_dir, &expired).map(Some)
+        crate::jj::retire_refs(PackedRefs::JjStore(&store), &git_dir, &expired).map(Some)
     })
     .await;
     match retired {
@@ -2269,9 +2258,7 @@ pub struct PruneSample {
 const SAMPLE_COLUMNS: &str =
     "finished_at, packed_bytes, packed_entries, loose_refs, ref_locks, namespaces_json";
 
-fn sample_from_row(
-    row: &cairn_db::turso::Row,
-) -> cairn_core_base::storage::DbResult<RefStoreSample> {
+fn sample_from_row(row: &cairn_db::turso::Row) -> crate::storage::DbResult<RefStoreSample> {
     let namespaces = row
         .opt_text(5)?
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
@@ -2322,7 +2309,7 @@ pub async fn ref_store_overview(
     repo_path: &Path,
 ) -> RefStoreOverview {
     let db = &orch.db.local;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo_path);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo_path);
     let now = unix_now();
     let last_prune = db
         .query_opt(

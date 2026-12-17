@@ -225,7 +225,7 @@ use crate::orchestrator::inference_control::{
 };
 use crate::orchestrator::inference_generate::promotion::Gate;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// How often the pass runs when nothing wakes it. It stands in for a timer
 /// set to the next window's end, and keeps every window to within seconds.

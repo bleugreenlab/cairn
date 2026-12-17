@@ -1,3 +1,7 @@
+//! OpenRouter's Image API request and replies, pinned against its documented
+//! shapes (openrouter.ai/docs, Image Generation and Images › Generate an
+//! image) and the live discovery records captured on 2026-10-17.
+
 use std::time::Duration;
 
 use serde_json::{json, Map, Value};
@@ -8,7 +12,9 @@ use super::*;
 use crate::http::loopback::serve_once;
 use crate::sniff::fixtures::{PNG_2X3, SVG_4X4};
 
+/// A slice of the live `images/models` listing.
 pub const IMAGE_MODELS: &str = include_str!("../../testdata/openrouter/image_models.json");
+/// The endpoint records of the same models, keyed by model id.
 pub const ENDPOINTS: &str = include_str!("../../testdata/openrouter/endpoints.json");
 
 fn generation<'a>() -> Generation<'a> {
@@ -84,6 +90,8 @@ fn the_documented_replies_decode_with_and_without_their_media_type_and_cost() {
     .unwrap();
     assert_eq!(svg.data[0].media_type.as_deref(), Some("image/svg+xml"));
     assert_eq!(svg.usage, None);
+    // The API reference's own example names no media type and no cost-free
+    // usage fields are required.
     let bare = read(&format!(
         r#"{{"created":1,"data":[{{"b64_json":"{PNG_2X3}"}}],"usage":{{"completion_tokens":10}}}}"#
     ))
@@ -185,6 +193,7 @@ fn the_listing_decodes_every_descriptor_type() {
         .find(|model| model.id == "meta/muse-image")
         .unwrap();
     assert!(muse.supported_parameters.is_empty());
+    // A descriptor type this crate does not know does not fail the listing.
     let novel: ImageModels = read_image_models(
         r#"{"data":[{"id":"x/y","supported_parameters":{"style":{"type":"palette","colors":3}}}]}"#,
     )

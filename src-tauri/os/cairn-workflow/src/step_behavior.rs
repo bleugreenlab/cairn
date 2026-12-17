@@ -1,15 +1,26 @@
+//! Node behavior resolution
+//!
+//! Resolves node configuration to determine execution behavior.
+
 use crate::db_records::DbRecipeNode;
 use crate::models::{AgentGitConfig, BranchMode};
 
+/// Resolved behavior for executing a recipe node
 #[derive(Debug, Clone)]
 pub struct StepBehavior {
+    /// Whether this node mints an isolated child branch.
     pub mints_branch: bool,
+    /// Whether this node inherits the upstream branch coordinate.
     pub inherits_branch: bool,
+    /// Whether inheritance must land on the parent branch's live head. Only
+    /// meaningful alongside `inherits_branch`; see [`AgentGitConfig`].
     pub requires_parent_head: bool,
 }
 
+/// Resolve behavior for a recipe node (DAG-based execution).
 pub fn resolve_node_behavior(node: &DbRecipeNode) -> StepBehavior {
     match node.node_type.as_str() {
+        // Agent nodes run backend sessions; git_config selects their branch policy.
         "agent" => {
             let git_config = parse_git_config(node).unwrap_or_default();
 
@@ -32,6 +43,7 @@ pub fn resolve_node_behavior(node: &DbRecipeNode) -> StepBehavior {
             }
         }
 
+        // Non-agent nodes do not own a branch coordinate.
         _ => StepBehavior {
             mints_branch: false,
             inherits_branch: false,
@@ -40,6 +52,7 @@ pub fn resolve_node_behavior(node: &DbRecipeNode) -> StepBehavior {
     }
 }
 
+/// Parse the `gitConfig` block out of a recipe node's config JSON.
 fn parse_git_config(node: &DbRecipeNode) -> Option<AgentGitConfig> {
     node.config
         .as_ref()
@@ -105,6 +118,8 @@ mod tests {
         assert!(behavior.requires_parent_head);
     }
 
+    /// The requirement is meaningless without inheritance, and must not leak
+    /// into a mode that never reads a parent.
     #[test]
     fn requiring_the_parent_head_is_inert_without_inheritance() {
         let node = make_node(

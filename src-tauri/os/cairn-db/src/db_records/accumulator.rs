@@ -1,3 +1,5 @@
+//! Trigger accumulator state models for database records.
+
 #[derive(Debug)]
 pub struct DbAccumulatorState {
     pub id: String,

@@ -13,7 +13,7 @@
 
 use cairn_db::turso::params;
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Where a job's work lands, as its own row and its execution declare it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -167,7 +167,7 @@ mod tests {
     use super::*;
 
     async fn seed(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
                VALUES ('p','default','P','prj','/tmp/p','main',1,1);

@@ -1,3 +1,42 @@
+//! The arithmetic and starting points a profile-generating agent works with
+//! (tenet 1364).
+//!
+//! There is one way Cairn generates a profile: an ordinary issue agent
+//! gathers the model's facts and the machines' hardware, researches how
+//! the model is best run there, asks the operator,
+//! writes a profile and has verification measure it. Nothing here chooses a
+//! profile. What it offers the agent, through `cairn://inference/fit` and
+//! `cairn://inference/templates`, is:
+//!
+//! - [`fit`]: whether weights of a size fit a pool, on how many machines, and
+//!   with how much context. A prediction; verification decides. The size is
+//!   what the engine keeps resident ([`crate::hf::WeightSource::resident_bytes`]):
+//!   lookup tables it maps from disk (oMLX's Engram tables) need disk, not
+//!   memory, and are reported beside the fit rather than in it. Each of `k`
+//!   machines carries `weights / k × 1.05` plus a reserve for activations, in
+//!   the memory an engine may use there: 0.90 of a discrete card's VRAM, 0.85
+//!   of a unified machine's memory, or on Apple silicon what Metal lets its GPU
+//!   wire, its `recommendedMaxWorkingSetSize` as the executor reports it
+//!   ([`MachineHw::wired_limit`]). macOS's default share grows with the
+//!   memory installed, so an Apple machine that reports no figure is refused,
+//!   never given a guessed share. That is a bound, never a claim: an engine that
+//!   sizes itself (llama.cpp, MLX) needs only its weights, KV cache and the
+//!   reserve, on unified memory as anywhere (tenet 1363). More than one machine needs a linked
+//!   pool, and `k` must divide the attention heads. The context is the
+//!   model's, clamped to what the memory left over holds in KV cache when the
+//!   model's KV geometry is known, and floored to a multiple of 1024; below
+//!   8192 nothing fits. With the geometry unknown nothing is clamped here, and
+//!   verification clamps to the cache the engine measures.
+//! - The templates (`templates.yaml`, each running the engine
+//!   [`crate::engine_pins`] pins for it): engines known to work, each an image
+//!   pinned by digest or, where no container reaches the GPU (Apple), a
+//!   native artifact pinned by hash, with the server it runs, the hardware it
+//!   serves and the weight formats it reads, and [`starting_profile`], one of them made into
+//!   a whole profile for a weight source on a pool, which the agent may take
+//!   as it is or change. A template serves a pool only on the pool's
+//!   accelerator ([`PoolHw::accelerator`], read from its machines' hardware
+//!   and never assumed) and its machines' CPU ([`Template::serves`]).
+
 use std::collections::BTreeMap;
 use std::sync::OnceLock;
 
@@ -15,12 +54,18 @@ use crate::profile::{
 };
 
 const GIB: u64 = 1 << 30;
+/// What an engine needs beyond its weights and KV cache: activations, CUDA
+/// graphs, the runtime itself.
 pub const RESERVE_BYTES: u64 = 2 * GIB;
 pub const DISCRETE_USABLE: f64 = 0.90;
 pub const UNIFIED_USABLE: f64 = 0.85;
 pub const WEIGHT_OVERHEAD: f64 = 1.05;
 pub const MIN_CONTEXT: u64 = 8_192;
 
+/// A template as `templates.yaml` writes it: everything but which release of
+/// its engine it runs, which [`crate::engine_pins`] fills in. A container
+/// template has a `command`; a native one has `args`, what its pinned
+/// program is given.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub(crate) struct TemplateBase {
@@ -39,6 +84,8 @@ pub(crate) struct TemplateBase {
     pub notes: Option<String>,
 }
 
+/// `templates.yaml`, compiled in. Each template is a container's (with a
+/// `command`) or a native engine's (with `args`), never both.
 pub(crate) fn base_templates() -> &'static [TemplateBase] {
     static BASES: OnceLock<Vec<TemplateBase>> = OnceLock::new();
     BASES.get_or_init(|| {
@@ -55,6 +102,9 @@ pub(crate) fn base_templates() -> &'static [TemplateBase] {
     })
 }
 
+/// One engine known to work: a starting point, not a rule. A template as
+/// offered is its `templates.yaml` entry with the engine its pin names
+/// ([`crate::engine_pins::EnginePins::templates`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Template {
@@ -62,19 +112,28 @@ pub struct Template {
     pub server: Server,
     pub family: AcceleratorFamily,
     pub runtime: AcceleratorRuntime,
+    /// `None` serves either CPU architecture.
     #[serde(default)]
     pub arch: Option<Arch>,
+    /// A container template's image, pinned by digest.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image: Option<String>,
+    /// A native template's artifact, which `command`'s first word is the
+    /// program of.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub artifact: Option<Artifact>,
     pub formats: Vec<WeightFormat>,
     pub command: Vec<String>,
+    /// What the research behind the template found worth knowing when running
+    /// it: the GPUs its image is built for, known issues and their workarounds.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notes: Option<String>,
 }
 
 impl Template {
+    /// Whether this template's image runs on every machine of `pool`, or why
+    /// not: the pool's accelerator must be the template's family, and every
+    /// machine's CPU the template's architecture when it names one.
     pub fn serves(&self, pool: &PoolHw) -> Result<(), String> {
         let family = pool.accelerator()?;
         if self.family != family {
@@ -100,6 +159,7 @@ impl Template {
         Ok(())
     }
 
+    /// Whether this template's server reads weights of `format`, or why not.
     pub fn reads(&self, format: WeightFormat) -> Result<(), String> {
         if self.formats.contains(&format) {
             return Ok(());
@@ -125,6 +185,7 @@ pub enum Arch {
 }
 
 impl Arch {
+    /// An executor's `arch` (`aarch64`, `arm64`, `x86_64`, `amd64`).
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "aarch64" | "arm64" => Some(Self::Aarch64),
@@ -141,6 +202,8 @@ impl Arch {
     }
 }
 
+/// The `templates` that serve `pool`, or why the pool's accelerator cannot
+/// choose any.
 pub fn templates_for<'t>(
     templates: &'t [Template],
     pool: &PoolHw,
@@ -152,23 +215,41 @@ pub fn templates_for<'t>(
         .collect())
 }
 
+/// One machine's hardware.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MachineHw {
     pub name: MachineName,
     pub family: AcceleratorFamily,
+    /// The GPU's marketing name (`NVIDIA GB10`, `NVIDIA GeForce RTX 4090`).
     pub gpu: String,
     pub memory: HwMemory,
     pub arch: Arch,
+    /// On Apple silicon, what Metal lets the GPU wire of the machine's memory
+    /// (`recommendedMaxWorkingSetSize`), as the executor read it: macOS's
+    /// default share, or the ceiling the operator set with
+    /// `iogpu.wired_limit_mb`. A load past it fails rather than pages.
+    /// `None` from an executor that predates the reading, a hardware
+    /// statement, and every other family.
     pub wired_limit: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HwMemory {
-    Unified { total: u64 },
-    Discrete { vram: u64 },
+    /// The machine's memory is the GPU's.
+    Unified {
+        total: u64,
+    },
+    Discrete {
+        vram: u64,
+    },
 }
 
 impl MachineHw {
+    /// What an engine may take on this machine, or why that is unknown. On
+    /// Apple silicon it is the wired limit, never more than the machine's
+    /// memory (a sysctl above the RAM installed does not add any), and with
+    /// no limit reported it is unknown: macOS's default is no one fraction,
+    /// and a guessed one overstates a small Mac, whose load then fails.
     pub fn usable_bytes(&self) -> Result<u64, String> {
         match self.family {
             AcceleratorFamily::Apple => match self.wired_limit {
@@ -182,6 +263,8 @@ impl MachineHw {
         }
     }
 
+    /// The GPU's memory: the machine's on a unified machine, the card's VRAM
+    /// on a discrete one.
     pub fn memory_bytes(&self) -> u64 {
         match self.memory {
             HwMemory::Unified { total } => total,
@@ -189,6 +272,8 @@ impl MachineHw {
         }
     }
 
+    /// The share of [`Self::memory_bytes`] an engine may take, or why it is
+    /// unknown ([`Self::usable_bytes`]).
     pub fn usable_fraction(&self) -> Result<f64, String> {
         match (self.family, self.memory) {
             (AcceleratorFamily::Apple, _) => {
@@ -203,7 +288,7 @@ impl MachineHw {
         }
     }
 
-    // WHY: matched by marketing name, since GB10 and THOR name no architecture.
+    /// NVIDIA Blackwell, which FP4 kernels need.
     pub fn blackwell(&self) -> bool {
         let gpu = self.gpu.to_ascii_uppercase();
         [
@@ -220,13 +305,21 @@ impl MachineHw {
     }
 }
 
+/// A pool's machines.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolHw {
     pub machines: Vec<MachineHw>,
+    /// Whether its machines are joined by a link fast enough to split a model
+    /// across them.
     pub linked: bool,
 }
 
 impl PoolHw {
+    /// The accelerator family every machine of the pool has, which decides the
+    /// engine images that can serve it. Each machine's family comes from its
+    /// hardware read or the operator's statement of it; a machine whose
+    /// accelerator is unknown never becomes a [`MachineHw`]. Refused, naming
+    /// each machine's, when they differ.
     pub fn accelerator(&self) -> Result<AcceleratorFamily, String> {
         let Some(first) = self.machines.first() else {
             return Err("the pool has no machines, so its accelerator is unknown".into());
@@ -245,18 +338,24 @@ impl PoolHw {
     }
 }
 
+/// What [`fit`] predicts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Predicted {
     pub machines: u32,
+    /// The resident weights the fit was asked about.
     pub weight_bytes: u64,
+    /// Each machine's share: weights, overhead and reserve.
     pub per_machine_bytes: u64,
     pub context: u64,
+    /// The KV cache the memory left over holds, when the geometry is known.
     pub kv_tokens: Option<u64>,
 }
 
-// WHY: a native engine's id carries its runtime, since the same server and weights also
-// run in a container.
+/// A profile id from what distinguishes it: `<model>-<quant>-<server>-x<k>`,
+/// with the runtime after the server for an engine that runs natively
+/// (`-llamacpp-metal-`), since the same server and weights also run in a
+/// container.
 pub fn profile_id(
     model: &str,
     quantization: Option<&str>,
@@ -286,6 +385,7 @@ pub fn profile_id(
     id
 }
 
+/// A checkpoint dtype as a quantization label (`bfloat16` is `bf16`).
 pub fn dtype_label(dtype: &str) -> String {
     match dtype {
         "bfloat16" => "bf16".into(),
@@ -295,6 +395,8 @@ pub fn dtype_label(dtype: &str) -> String {
     }
 }
 
+/// Bits per weight a quantization label stands for, roughly; higher is more
+/// precise.
 pub fn precision(label: &str) -> u32 {
     let label = label.to_ascii_lowercase();
     if label.starts_with("f32") || label == "fp32" {
@@ -305,6 +407,7 @@ pub fn precision(label: &str) -> u32 {
         .strip_suffix("bit")
         .and_then(|bits| bits.parse::<u32>().ok())
     {
+        // MLX's affine quantizations (`4bit`, `8bit`).
         bits
     } else if label == "fp8" || label == "mxfp8" || label.starts_with("q8") {
         8
@@ -324,10 +427,12 @@ pub fn precision(label: &str) -> u32 {
     }
 }
 
+/// Bytes of KV cache one token takes on one machine of `k`.
 fn kv_bytes_per_token(model: &Model, k: u32) -> Option<u64> {
-    // WHY: a latent-attention cache is replicated on every tensor-parallel rank, while
-    // grouped-query attention shards its KV heads.
     let elements = model.facts.kv_elements_per_token()?;
+    // Latent attention keeps one vector per layer that every rank holds;
+    // grouped-query attention shards its KV heads across tensor-parallel
+    // ranks, as far as there are heads to shard.
     let shards = if model.facts.kv_lora_rank.is_some() {
         1
     } else {
@@ -344,6 +449,8 @@ fn gib(bytes: u64) -> f64 {
     bytes as f64 / GIB as f64
 }
 
+/// The machine count, per-machine share and context for `weight_bytes` of
+/// `model`'s weights kept resident on `pool`, or why they do not fit.
 pub fn fit(model: &Model, weight_bytes: u64, pool: &PoolHw) -> Result<Predicted, String> {
     pool.accelerator()?;
     let usable = pool
@@ -403,6 +510,15 @@ fn embeds(model: &Model) -> bool {
         .is_some_and(|verbs| verbs.contains(&cairn_models_types::catalog::VerbKind::Embed))
 }
 
+/// `template` made into a whole profile for `source` on `pool` as `fit`
+/// predicted it. On llama.cpp a `projector` is pinned beside the weights and
+/// passed as `--mmproj`; without one the profile takes text alone, so it
+/// never claims an image input it cannot serve. mlx_lm.server takes text
+/// alone; oMLX keeps the model's own inputs. Every shard of a split source is pinned and `-m` names the first,
+/// which llama.cpp loads the rest beside. A native template makes a native
+/// profile, which reads the pinned files from the machine's own Hugging Face
+/// cache (`{cache}`); a container template mounts them. Refused only where
+/// the machine's usable memory is unknown ([`MachineHw::usable_bytes`]).
 pub fn starting_profile(
     template: &Template,
     source: &WeightSource,
@@ -420,8 +536,6 @@ pub fn starting_profile(
         (None, Server::Vllm) => "/root/.cache/huggingface",
         (None, _) => "/models",
     };
-    // WHY: every shard is pinned, and llama.cpp opens a split GGUF from its first shard,
-    // which `{weights}` names.
     let mut weights: Vec<WeightFile> = source
         .files
         .iter()
@@ -469,10 +583,11 @@ pub fn starting_profile(
                 weights.push(file);
             }
         }
-        // WHY: MLX takes no context flag; it sizes its KV cache by each request.
+        // MLX sizes its KV cache by each request and takes no context limit.
         Server::MlxLm | Server::Omlx => {}
     }
     let need = match template.server {
+        // vLLM takes its whole memory share up front.
         Server::Vllm => machine.usable_bytes()?,
         Server::LlamaCpp | Server::MlxLm | Server::Omlx => {
             predicted.per_machine_bytes
@@ -538,6 +653,8 @@ pub fn starting_profile(
                 Server::LlamaCpp => Vec::new(),
             },
         },
+        // oMLX names a model by one folder, so it serves the repository's
+        // own name without its owner.
         served_name: match template.server {
             Server::Omlx => model
                 .name
@@ -572,6 +689,8 @@ pub fn starting_profile(
     })
 }
 
+/// A container template's engine running `command`, with the rendezvous of a
+/// profile spanning `k` machines.
 fn container_engine(template: &Template, command: Vec<String>, k: u32, mount_to: &str) -> Engine {
     let (entrypoint, args, ranks) = if k > 1 {
         let quoted: Vec<String> = command
@@ -626,11 +745,22 @@ fn container_engine(template: &Template, command: Vec<String>, k: u32, mount_to:
     })
 }
 
+/// The share of a device's memory vLLM before 0.34 pre-allocates when the
+/// profile sets no `--gpu-memory-utilization`.
 pub const VLLM_SHARE_BEFORE_EXTENSIBLE_KV: f64 = 0.90;
+/// vLLM 0.34 and later's default share with its extensible KV cache, which
+/// it turns on by default on CUDA and ROCm and sizes from measured memory:
+/// the whole device.
 pub const VLLM_SHARE_EXTENSIBLE_KV: f64 = 1.0;
+/// vLLM 0.34 and later's default share with the extensible KV cache turned
+/// off (`--no-enable-extensible-kv-cache`).
 pub const VLLM_SHARE_FIXED_KV: f64 = 0.92;
+/// The first vLLM release (major, minor) whose default share is decided by
+/// its extensible KV cache.
 const VLLM_EXTENSIBLE_KV_SINCE: (u32, u32) = (0, 34);
 
+/// A vLLM release's major and minor from its version (`0.34.0`,
+/// `0.33.0-rocm100`, `0.34.0rc1`).
 fn vllm_release(version: &str) -> Option<(u32, u32)> {
     let (major, rest) = version.split_once('.')?;
     let minor = &rest[..rest
@@ -639,16 +769,23 @@ fn vllm_release(version: &str) -> Option<(u32, u32)> {
     Some((major.parse().ok()?, minor.parse().ok()?))
 }
 
+/// The vLLM release an image tag names: vLLM's own `v<version>` tags. NGC's
+/// (`26.05.post1-py3`) number NVIDIA's releases, not vLLM's, so name none.
 fn tagged_vllm_release(tag: &str) -> Option<(u32, u32)> {
     vllm_release(tag.strip_prefix('v')?)
 }
 
+/// An image reference's tag, if it carries one.
 fn image_tag(image: &str) -> Option<&str> {
     let name = image.split_once('@').map_or(image, |(name, _)| name);
     let (_, tag) = name.rsplit_once(':')?;
     (!tag.contains('/')).then_some(tag)
 }
 
+/// The vLLM release a profile runs, as far as it shows: a container image's
+/// own tag, else the tag of the engine pin whose image it is; a native
+/// engine's artifact version; a vLLM image named by tag in a command's start
+/// line or description.
 fn vllm_release_of(
     profile: &InferenceProfile,
     words: &[&str],
@@ -679,6 +816,9 @@ fn vllm_release_of(
     }
 }
 
+/// The share vLLM pre-allocates when the profile sets none, and whose default
+/// it is. An unknown release is taken to be 0.34 or later: its whole-device
+/// default over-predicts an older one's, the safe side for placement.
 fn vllm_default_share(release: Option<(u32, u32)>, words: &[&str]) -> (f64, String) {
     let fixed_kv = words.contains(&"--no-enable-extensible-kv-cache");
     match release {
@@ -705,24 +845,39 @@ fn vllm_default_share(release: Option<(u32, u32)>, words: &[&str]) -> (f64, Stri
     }
 }
 
+/// A memory need predicted, per machine, for a profile that states none, from
+/// what it runs. Placement reserves a stated need or a measured load in
+/// preference to this; it exists so no profile reaches placement without one.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PredictedNeed {
+    /// The engine pre-allocates this share of each machine's memory whatever
+    /// it loads (vLLM's `--gpu-memory-utilization`, SGLang's
+    /// `--mem-fraction-static`).
     Share {
         engine: &'static str,
         flag: &'static str,
         fraction: f64,
+        /// Whose default the share is, when the profile sets none of its own.
         defaulted: Option<String>,
     },
+    /// Each machine's split of the weights times [`WEIGHT_OVERHEAD`], the KV
+    /// cache its context takes where the model's geometry is known, and
+    /// [`RESERVE_BYTES`].
     Sized {
         bytes: u64,
         weight_bytes: u64,
+        /// Where the weights' size came from.
         weights_from: String,
         machines: u32,
+        /// The context's tokens and the KV cache they take on one machine.
         kv: Option<(u64, u64)>,
     },
 }
 
 impl PredictedNeed {
+    /// The need on one machine with `total` bytes of the memory the engine
+    /// lives in (system memory on a unified machine, VRAM on a discrete card).
+    /// A share of a machine that has not reported its memory is unknown.
     pub fn bytes_on(&self, total: Option<u64>) -> Option<u64> {
         match self {
             Self::Share { fraction, .. } => total.map(|total| (total as f64 * fraction) as u64),
@@ -730,6 +885,7 @@ impl PredictedNeed {
         }
     }
 
+    /// How it was predicted, in a clause.
     pub fn describe(&self) -> String {
         match self {
             Self::Share {
@@ -779,15 +935,18 @@ impl PredictedNeed {
     }
 }
 
+/// The engine a profile runs, as far as the profile shows it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Runs {
     Vllm,
     LlamaCpp,
+    /// mlx-lm's or oMLX's server, which take no context limit.
     Mlx,
     Sglang,
     Unknown,
 }
 
+/// The engine a run of words names, if any does.
 fn named_engine<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<Runs> {
     words.into_iter().find_map(|word| {
         let word = word.to_ascii_lowercase();
@@ -806,13 +965,17 @@ fn named_engine<'a>(words: impl IntoIterator<Item = &'a str>) -> Option<Runs> {
     })
 }
 
+/// Shell-ish words: whitespace-split with surrounding quotes and separators
+/// dropped. Enough to find an engine's flags in a start line or an argument.
 fn words_of(text: &str) -> impl Iterator<Item = &str> {
     text.split_whitespace()
         .map(|word| word.trim_matches(|c| matches!(c, '\'' | '"' | ';' | ',' | '(' | ')')))
         .filter(|word| !word.is_empty())
 }
 
-// WHY: an engine takes the last of a repeated flag.
+/// The last value of any of `names` that parses, as `--flag value` or
+/// `--flag=value`: the last one given is the one an engine takes, and a value
+/// that does not parse (`bash -c '...'` is no context size) is not one.
 fn flag<T: std::str::FromStr>(words: &[&str], names: &[&str]) -> Option<T> {
     let mut found = None;
     for (i, word) in words.iter().enumerate() {
@@ -831,6 +994,9 @@ fn flag<T: std::str::FromStr>(words: &[&str], names: &[&str]) -> Option<T> {
     found
 }
 
+/// The words of what a profile runs (a container's entrypoint, arguments and
+/// environment, a native engine's program, arguments and environment, a
+/// command's start line) and the free text describing it, if any.
 fn engine_words(profile: &InferenceProfile) -> (Vec<&str>, Option<&str>) {
     match &profile.engine {
         Engine::Container(container) => (
@@ -858,6 +1024,11 @@ fn engine_words(profile: &InferenceProfile) -> (Vec<&str>, Option<&str>) {
     }
 }
 
+/// The size of a profile's weights and where it came from: its listed weight
+/// files when every one states its size, else its model's parameter count at
+/// the profile's quantization (or the model's, or its checkpoint dtype). A
+/// quantization label this crate does not know is read as 16 bits, so an
+/// unknown never shrinks the need.
 fn weight_size(profile: &InferenceProfile, model: Option<&Model>) -> Option<(u64, String)> {
     let listed = &profile.model.weights;
     if !listed.is_empty() && listed.iter().all(|file| file.size.is_some()) {
@@ -882,6 +1053,26 @@ fn weight_size(profile: &InferenceProfile, model: Option<&Model>) -> Option<(u64
     ))
 }
 
+/// Predict what `profile` needs on each of its machines from what it runs, for
+/// a profile that states no memory. `model` is its model's record, whose facts
+/// size the weights when the profile lists no sizes and give the KV geometry.
+///
+/// vLLM pre-allocates `--gpu-memory-utilization` of each machine's memory
+/// whatever the weights. Its default depends on the release the profile runs
+/// (`pins` name the release of an image the profile shows only by digest):
+/// 0.90 before 0.34; from 0.34, 1.0 with the extensible KV cache and 0.92
+/// with it turned off; an unknown release is taken as 0.34 or later. SGLang its
+/// `--mem-fraction-static` when set. Otherwise, llama.cpp and anything
+/// unrecognised take their weights split across the machines times
+/// [`WEIGHT_OVERHEAD`], plus [`RESERVE_BYTES`]; llama.cpp adds the KV cache for
+/// its `-c` context (the total its `--parallel` slots share), or the model's
+/// trained context when it sets none, and MLX, which takes no context limit,
+/// the model's trained context. The engine is a container's or native
+/// engine's server, else one its start line or arguments name, else one its
+/// description names.
+///
+/// Refused, naming what is missing, when the profile shows neither a share
+/// nor a size for its weights.
 pub fn predict_need(
     profile: &InferenceProfile,
     model: Option<&Model>,
@@ -1049,6 +1240,8 @@ mod tests {
         profile.engine.args()
     }
 
+    /// A Mac Studio: an M5 Ultra's 256 GiB, of which Metal lets the GPU wire
+    /// 222.7 GiB at macOS's default (iolaSay, 2026-11-11).
     fn studio() -> PoolHw {
         PoolHw {
             machines: vec![MachineHw {
@@ -1063,6 +1256,9 @@ mod tests {
         }
     }
 
+    /// bgsrv-mac: an M4 Pro's 24 GiB, of which Metal recommends
+    /// 19,069,665,280 bytes (0.74) with `iogpu.wired_limit_mb` at 0 on macOS
+    /// 26.6, read through its executor on 11-30.
     fn mini(wired_limit: Option<u64>) -> PoolHw {
         PoolHw {
             machines: vec![MachineHw {
@@ -1077,6 +1273,9 @@ mod tests {
         }
     }
 
+    /// 16 GiB of weights need 18.8 GiB with overhead and the reserve: under
+    /// the 20.2 GiB a fixed 0.84 would have claimed of 24 GiB, over the
+    /// 17.8 GiB Metal actually lets the M4 Pro wire.
     #[test]
     fn an_apple_fit_is_bounded_by_the_working_set_metal_reports() {
         let model = Model::named("m");
@@ -1089,6 +1288,9 @@ mod tests {
         assert!(predicted.per_machine_bytes <= 19_069_665_280);
     }
 
+    /// An executor that predates the reading says nothing of the working set,
+    /// and the fit refuses rather than taking a share that overstates a small
+    /// Mac.
     #[test]
     fn an_apple_machine_without_a_working_set_is_refused_not_guessed() {
         let why = fit(&Model::named("m"), GIB, &mini(None)).unwrap_err();
@@ -1102,6 +1304,8 @@ mod tests {
 
     #[test]
     fn an_apple_pool_is_served_natively_within_metal_s_working_set() {
+        // oMLX first: on Apple silicon it is the engine unless it cannot
+        // serve the model (tenet 1480).
         assert_eq!(
             ids(&studio()),
             vec!["omlx-metal", "llamacpp-metal", "mlxlm-metal"]
@@ -1117,6 +1321,8 @@ mod tests {
         template("mlxlm-metal").reads(WeightFormat::Mlx).unwrap();
     }
 
+    /// Tenet 1363 on unified memory: the embedder's need is what it loads,
+    /// a few GiB of a 256 GiB machine, never a share of it.
     #[test]
     fn the_embedder_on_a_mac_is_native_llama_cpp_needing_only_what_it_loads() {
         let own = repo!("Qwen--Qwen3-Embedding-4B");
@@ -1232,6 +1438,9 @@ mod tests {
         assert_eq!(Some(tokens), model.facts.context, "its trained context");
     }
 
+    /// Also the Engram split: a shard holding only lookup tables, as the first
+    /// two of every DeepSeek V4.1 oQ build do, is mapped from disk and left
+    /// out of the fit, yet still pinned for oMLX to read.
     #[test]
     fn an_omlx_starting_profile_serves_the_repository_s_own_name() {
         let base = repo!("Qwen--Qwen3.6-35B-A3B");
@@ -1258,6 +1467,9 @@ mod tests {
         assert_eq!(source.mapped_bytes(), 5_288_196_018);
         assert_eq!(source.resident_bytes(), source.bytes() - 5_288_196_018);
         let predicted = fit(&model, source.resident_bytes(), &studio()).unwrap();
+        // DeepSeek V4.1 Flash oQ2e-mtp at 411a8514: 291.8 GiB on disk of which
+        // 114.4 GiB is Engram, refused whole and fitting resident, beside the
+        // ~178 GiB oMLX was measured holding.
         let (whole, engram) = (313_268_000_000_u64, 122_884_000_000_u64);
         fit(&model, whole, &studio()).unwrap_err();
         let deepseek = fit(&model, whole - engram, &studio()).unwrap();
@@ -1310,6 +1522,9 @@ mod tests {
         );
     }
 
+    /// oMLX serves images and embeddings on Apple, so no Apple template's
+    /// notes may hand either to llama.cpp, and oMLX's own notes say it
+    /// serves them.
     #[test]
     fn no_apple_template_note_gives_images_or_embeddings_to_llama_cpp() {
         let apple: Vec<&Template> = EnginePins::embedded()
@@ -1399,6 +1614,8 @@ mod tests {
             .contains("its accelerator is unknown"));
     }
 
+    /// The live case: the embedder bginf-halo serves today by hand, generated
+    /// from the ROCm template and rendered as its head would run it.
     #[test]
     fn the_embedder_on_halo_starts_with_rocm_s_devices_and_no_nvidia_flags() {
         let own = repo!("Qwen--Qwen3-Embedding-4B");
@@ -1460,6 +1677,8 @@ mod tests {
         assert!(!start.contains(crate::render::EVERY_INTERFACE));
     }
 
+    /// Every template's server listens on `{host}`, the machine's own
+    /// address, and none on every interface.
     #[test]
     fn every_template_listens_on_its_machine_s_address() {
         for base in base_templates() {
@@ -1650,6 +1869,7 @@ mod tests {
         fit(&model, bytes, &card(11)).unwrap_err();
     }
 
+    /// A generated profile with its stated memory taken away.
     fn unstated(mut profile: InferenceProfile) -> InferenceProfile {
         profile.requirements.memory = None;
         profile
@@ -1715,6 +1935,8 @@ mod tests {
         );
         assert_eq!(need.bytes_on(None), None, "a share of nothing reported");
 
+        // Without the flag, vLLM's default is its release's: read from the
+        // image's tag, else the tag of the pin whose image it is.
         let mut file = crate::engine_pins::EnginePinFile::from(EnginePins::embedded().clone());
         let pinned = format!("docker.io/vllm/vllm-openai@sha256:{}", "a".repeat(64));
         let openai = file.engines.get_mut("vllm-openai").unwrap();
@@ -1760,6 +1982,7 @@ mod tests {
             defaulted("docker.io/vllm/vllm-openai-rocm:v0.33.0-rocm100", &[]).0,
             0.90
         );
+        // NGC's `26.05.post1-py3` is NVIDIA's release, not vLLM's.
         let (fraction, why) = defaulted(template("vllm-ngc").image.as_deref().unwrap(), &[]);
         assert_eq!(fraction, 1.0, "{why}");
         assert!(why.contains("does not show which vLLM release"), "{why}");
@@ -1808,6 +2031,8 @@ mod tests {
         );
     }
 
+    /// `qwen3-embed-4b` as adopted from bginf: a raw start line running the
+    /// llama.cpp image, no weight sizes, its model registered.
     #[test]
     fn a_command_is_read_for_its_engine_and_sized_from_its_model_s_parameters() {
         let own = repo!("Qwen--Qwen3-Embedding-4B");
@@ -1837,6 +2062,7 @@ mod tests {
             (weight_bytes as f64 * WEIGHT_OVERHEAD) as u64 + kv_bytes + RESERVE_BYTES
         );
 
+        // `bash -c '...'` is no context size: the model's trained one is.
         let wrapped = command("bash -c 'llama-server -m /models/x.gguf'", None);
         let PredictedNeed::Sized { kv, .. } = predict_need(
             &InferenceProfile {
@@ -1852,6 +2078,9 @@ mod tests {
         assert_eq!(kv.map(|(tokens, _)| tokens), model.facts.context);
     }
 
+    /// `qwen36-fast` and `dsv4f-tp2` as adopted: a script whose engine only
+    /// the description names, so vLLM's default share is the need, and with
+    /// its release unknown (NGC's tag numbers NVIDIA's), 0.34's whole device.
     #[test]
     fn an_opaque_script_described_as_vllm_needs_vllm_s_default_share() {
         let pins = EnginePins::embedded();
@@ -1870,6 +2099,7 @@ mod tests {
             Some("vllm (nvcr.io/nvidia/vllm:26.05.post1-py3, marlin moe, 128k ctx, util 0.45)"),
         );
         assert_eq!(default_of(&profile), VLLM_SHARE_EXTENSIBLE_KV);
+        // A start line naming vLLM's image by its release tag.
         let tagged = command(
             "podman run -d docker.io/vllm/vllm-openai:v0.32.0 --model x",
             None,
@@ -1892,6 +2122,7 @@ mod tests {
     fn a_profile_showing_neither_a_share_nor_a_weight_size_is_refused_naming_why() {
         let pins = EnginePins::embedded();
         predict_need(&command("./start.sh", None), None, pins).unwrap_err();
+        // A model with no parameter count sizes nothing either.
         assert!(
             predict_need(&command("./start.sh", None), Some(&Model::named("m")), pins).is_err()
         );

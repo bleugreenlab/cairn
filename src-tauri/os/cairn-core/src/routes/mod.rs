@@ -4,7 +4,6 @@ pub mod decision;
 mod definition;
 pub mod dispatcher;
 pub mod feedback;
-pub mod file_changes;
 mod graph;
 mod index;
 mod lifecycle;
@@ -60,8 +59,8 @@ tokio::task_local! {
 /// provenance later from mutable fact fields or ambient identity.
 pub fn installation_machine_origin(
     orch: &crate::orchestrator::Orchestrator,
-) -> Result<cairn_core_base::issues::authorship::IssueAuthorship, String> {
-    cairn_core_base::issues::authorship::installation_machine_authorship(
+) -> Result<crate::issues::crud::IssueAuthorship, String> {
+    crate::issues::crud::installation_machine_authorship(
         orch.anon_device_manager.device_id(),
         orch.services.clock.now(),
     )
@@ -92,7 +91,7 @@ pub struct RouteFact {
     /// It is skipped from route journals and outbound channel records because
     /// the full appearance snapshot is storage-internal provenance.
     #[serde(skip)]
-    pub origin: Option<cairn_core_base::issues::authorship::IssueAuthorship>,
+    pub origin: Option<crate::issues::crud::IssueAuthorship>,
     /// What this fact says, in the producer's own words. Identity is a key and
     /// `fields` can hold a serialized envelope, so neither is readable on its
     /// own; the producer knows what the fact meant and renders it here for the

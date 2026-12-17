@@ -151,8 +151,7 @@ fn a_held_serving_claim_refuses_a_second_without_releasing_the_first() {
 async fn an_explicit_resolved_replay_lands_past_the_bound_session_shortcut_on_its_branch_only() {
     let h = harness_or_skip!("explicit_lands");
     let sibling_ws = h.workspaces.path().join("dormant");
-    cairn_core_base::jj::add_workspace(&h.jj, &h.store, &sibling_ws, SIBLING, "main", None)
-        .unwrap();
+    crate::jj::add_workspace(&h.jj, &h.store, &sibling_ws, SIBLING, "main", None).unwrap();
     h.db.execute_script(format!(
         "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, branch, base_branch, created_at, updated_at)
            VALUES ('job-dormant', 'exec-1', 'dormant', 'issue-1', 'proj-1', 'running', '{SIBLING}', NULL, 2, 2);"
@@ -293,10 +292,7 @@ async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computin
         (sample.head.as_str(), sample.base.as_str()),
         (head.as_str(), base.as_str())
     );
-    assert_eq!(
-        sample.engine_version,
-        cairn_core_base::jj::REPLAY_ENGINE_VERSION
-    );
+    assert_eq!(sample.engine_version, crate::jj::REPLAY_ENGINE_VERSION);
     assert!(sample.compute_allowance_ms.unwrap() >= 30_000, "{sample:?}");
     assert!(sample.phases.proof_ms.is_some() && sample.phases.capture_ms.is_some());
     assert!(
@@ -361,10 +357,7 @@ async fn an_explicit_compute_timeout_refuses_an_identical_repeat_before_computin
     let landed = newest_sample(&h).await;
     assert_eq!(landed.outcome, CostOutcome::Installed);
     assert!(landed.phases.install_ms.is_some() && landed.phases.export_ms.is_some());
-    assert_eq!(
-        landed.observed.phase,
-        Some(cairn_core_base::jj::ComputePhase::Done)
-    );
+    assert_eq!(landed.observed.phase, Some(crate::jj::ComputePhase::Done));
 }
 
 /// The execution thread's binding: a timeout under the 10 s background budget
@@ -375,7 +368,7 @@ async fn a_background_timeout_never_blocks_an_explicit_replay() {
     let h = harness_or_skip!("background_timeout_explicit");
     let head = h.commit(&h.branch_ws, BRANCH, "own.txt", "one\n");
     let base = h.advance_main("incoming.txt", "theirs\n");
-    let before = cairn_core_base::jj::operation_id(&h.jj, &h.store).unwrap();
+    let before = crate::jj::operation_id(&h.jj, &h.store).unwrap();
     let budget =
         cairn_vcs::jj::testing::ReplayBudget::expire_at(&h.store, "advance: before classification");
     let refusal = h.prepare(PreparationPurpose::Run).await.unwrap_err();
@@ -389,10 +382,7 @@ async fn a_background_timeout_never_blocks_an_explicit_replay() {
     );
     assert_eq!(h.tip(BRANCH), head);
     assert_eq!(git(&h.repo, &["rev-parse", BRANCH]), head);
-    assert_eq!(
-        cairn_core_base::jj::operation_id(&h.jj, &h.store).unwrap(),
-        before
-    );
+    assert_eq!(crate::jj::operation_id(&h.jj, &h.store).unwrap(), before);
     assert!(
         conflict_session::load_latest_session(&h.db, BRANCH)
             .await
@@ -408,16 +398,13 @@ async fn a_background_timeout_never_blocks_an_explicit_replay() {
         .await
         .unwrap()
         .expect("a background timeout records its cooldown");
-    assert_eq!(
-        quarantine.failure_kind,
-        cairn_core_base::jj::RECONCILE_TIMEOUT
-    );
+    assert_eq!(quarantine.failure_kind, crate::jj::RECONCILE_TIMEOUT);
     let sample = newest_sample(&h).await;
     assert_eq!(sample.budget_class, BudgetClass::Background);
     assert_eq!(sample.outcome, CostOutcome::ComputeExhausted);
     assert_eq!(
         sample.observed.phase,
-        Some(cairn_core_base::jj::ComputePhase::Validate)
+        Some(crate::jj::ComputePhase::Validate)
     );
     assert!(
         branch_blockers(&h.db, "proj-1", &h.store, BRANCH)
@@ -461,10 +448,7 @@ async fn an_owner_commit_passes_an_automatic_timeout_cooldown_with_the_advance_p
     assert!(timed_out_at(&first, &head), "{first}");
     assert_eq!(
         quarantine(&h).await,
-        Some(format!(
-            "{}={head}:{base}",
-            cairn_core_base::jj::RECONCILE_TIMEOUT
-        ))
+        Some(format!("{}={head}:{base}", crate::jj::RECONCILE_TIMEOUT))
     );
     let second = h.prepare(PreparationPurpose::Run).await.unwrap_err();
     assert!(
@@ -514,10 +498,7 @@ async fn an_owner_commit_meeting_a_fresh_timeout_publishes_with_the_advance_pend
     owner.advance_pending.as_deref().unwrap();
     assert_eq!(
         quarantine(&h).await,
-        Some(format!(
-            "{}={head}:{base}",
-            cairn_core_base::jj::RECONCILE_TIMEOUT
-        )),
+        Some(format!("{}={head}:{base}", crate::jj::RECONCILE_TIMEOUT)),
         "automatic preparation of this head still cools down"
     );
     assert_eq!(
@@ -669,8 +650,7 @@ async fn a_merge_mode_owner_commit_passes_a_cooldown_without_a_session() {
 async fn an_unrelated_branch_installs_while_a_detached_computation_runs() {
     let h = harness_or_skip!("unrelated_during_compute");
     let sibling_ws = h.workspaces.path().join("dormant");
-    cairn_core_base::jj::add_workspace(&h.jj, &h.store, &sibling_ws, SIBLING, "main", None)
-        .unwrap();
+    crate::jj::add_workspace(&h.jj, &h.store, &sibling_ws, SIBLING, "main", None).unwrap();
     h.db.execute_script(format!(
         "INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, branch, base_branch, created_at, updated_at)
            VALUES ('job-dormant', 'exec-1', 'dormant', 'issue-1', 'proj-1', 'running', '{SIBLING}', NULL, 2, 2);"
@@ -1008,19 +988,19 @@ async fn a_fold_that_withholds_the_conflict_leaves_the_resolution_for_take_commi
     let fix = git(&worktree, &["rev-parse", "HEAD"]);
     git(&h.repo, &["worktree", "remove", "--force", &worktree_arg]);
 
-    let cairn_core_base::jj::WithheldDelta::Narrowed { commit, paths } =
-        cairn_core_base::jj::withhold_delta_paths(&h.repo, &resolution, &fix, &withheld).unwrap()
+    let crate::jj::WithheldDelta::Narrowed { commit, paths } =
+        crate::jj::withhold_delta_paths(&h.repo, &resolution, &fix, &withheld).unwrap()
     else {
         panic!("the fix to fixed.txt remains");
     };
     assert_eq!(paths, vec!["shared.txt".to_string()]);
     assert_eq!(show(&h, &commit, "shared.txt"), "original\nA\nX");
-    cairn_core_base::jj::publish_logical_head_exported(
+    crate::jj::publish_logical_head_exported(
         &h.jj,
         &h.store,
         BRANCH,
         &resolution,
-        cairn_core_base::jj::ProposedPublication::DeltaCommit(commit.into()),
+        crate::jj::ProposedPublication::DeltaCommit(commit.into()),
         None,
         cairn_vcs::PublicationMode::Child {
             description: "fix: apply write-check changes".into(),

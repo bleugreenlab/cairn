@@ -30,7 +30,7 @@ use cairn_db::storage::served_api::{self as store, ServedApiClient};
 use sha2::{Digest, Sha256};
 
 use crate::authorization::{self, WORKSPACE_ID};
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// The principal provider and verification issuer every served-API client
 /// carries.
@@ -785,7 +785,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_minted_or_imported_key_authenticates_until_revoked() {
-        let db = cairn_core_base::storage::migrated_test_db("served-api-auth.db").await;
+        let db = crate::storage::migrated_test_db("served-api-auth.db").await;
         let (dig, key) = mint(&db, "dig").await.unwrap();
         assert_eq!(dig.key_hint.as_deref(), Some(&key[key.len() - 4..]));
         let imported = import(
@@ -828,7 +828,7 @@ mod tests {
 
     #[tokio::test]
     async fn remote_use_is_a_standing_grant_bound_to_the_client() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("served-api-grant.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("served-api-grant.db").await);
         let (dig, _) = mint(&db, "dig").await.unwrap();
         let (sitrep, _) = mint(&db, "sitrep").await.unwrap();
         let scope = remote_scope("openrouter", "acc_or");
@@ -894,8 +894,7 @@ mod tests {
     /// label it was handed, and reports a client revoked since or never there.
     #[tokio::test]
     async fn the_operator_revokes_a_client_and_its_grants_once() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("served-api-op-revoke.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("served-api-op-revoke.db").await);
         let (dig, key) = mint(&db, "dig").await.unwrap();
         let grant = grant_remote(&db, &dig, "openrouter", "acc_or", provenance())
             .await
@@ -935,8 +934,7 @@ mod tests {
     #[tokio::test]
     async fn correspondence_is_two_standing_grants_revoked_with_the_client() {
         use cairn_common::authorization::AuthorityReason;
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("served-api-correspond.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("served-api-correspond.db").await);
         let (dig, _) = mint(&db, "dig").await.unwrap();
         let (sitrep, _) = mint(&db, "sitrep").await.unwrap();
         let reason = AuthorityReason::ApiClientCorrespondence;
@@ -984,8 +982,7 @@ mod tests {
     /// the winner's to revoke, under the winner's name.
     #[tokio::test]
     async fn a_revoke_of_a_client_no_longer_live_revokes_nothing() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("served-api-lost-race.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("served-api-lost-race.db").await);
         let (dig, _) = mint(&db, "dig").await.unwrap();
         // The stale copy a loser would hold, read before the winner revoked.
         let stale = dig.clone();
@@ -1006,7 +1003,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_minted_key_reaches_the_operator_through_an_owner_only_file() {
-        let db = cairn_core_base::storage::migrated_test_db("served-api-keyfile.db").await;
+        let db = crate::storage::migrated_test_db("served-api-keyfile.db").await;
         let config = tempfile::tempdir().unwrap();
         let (client, key) = mint(&db, "open-webui").await.unwrap();
         let path = write_key_file(config.path(), &client, &key).unwrap();

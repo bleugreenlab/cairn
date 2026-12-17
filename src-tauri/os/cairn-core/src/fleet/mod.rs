@@ -6,7 +6,6 @@
 
 pub mod absence;
 mod assignments;
-pub mod batch_progress;
 pub use assignments::ParkedRequest;
 mod check_adoptions;
 mod operator_adoptions;
@@ -238,9 +237,7 @@ use selection::{
     queued_placement_evidence, repository_is_transferable, selected_executor, survey_candidates,
     waits_on_machine, Placement, PlacementRejectionLog, ReservationPlan, SelectedExecutor,
 };
-pub(crate) use selection::{
-    project_config_refusal, publication_role_rejection, publish_kind_refusal, PlacementScope,
-};
+pub(crate) use selection::{project_config_refusal, publication_role_rejection, PlacementScope};
 
 #[cfg(test)]
 use cairn_common::executor_protocol::{
@@ -1066,7 +1063,7 @@ pub(crate) struct PureVerdictBatchItem {
 }
 
 async fn register_manual_check_publications(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     project_id: String,
     publications: Vec<(String, String)>,
 ) -> Result<(), String> {
@@ -1090,7 +1087,7 @@ async fn register_manual_check_publications(
                     )
                     .await?;
                 if changed != 1 {
-                    return Err(cairn_core_base::storage::DbError::internal(format!(
+                    return Err(crate::storage::DbError::internal(format!(
                         "manual check publication registration failed for {handle}"
                     )));
                 }
@@ -1491,9 +1488,6 @@ pub struct Fleet {
     /// Moves whenever merge-queue room may have changed
     /// ([`Fleet::merge_queue_room_changes`]).
     merge_queue_room: merge_queue_readiness::MergeQueueRoomChanges,
-    /// Moves whenever a publisher's evidence may have changed
-    /// ([`Fleet::publisher_changes`]).
-    publisher_changes: publishers::PublisherChanges,
     /// Whether this fleet's placement deadline task has been started.
     placing_task: Arc<std::sync::atomic::AtomicBool>,
     /// Every execution this runner has admitted but not yet settled: waiting to
@@ -2006,7 +2000,7 @@ impl Fleet {
     /// which is what every test builds -- journals nothing and needs no database.
     pub(crate) fn attach_queue_journal(
         &self,
-        db: Arc<cairn_core_base::storage::LocalDb>,
+        db: Arc<crate::storage::LocalDb>,
         runner_incarnation: String,
     ) {
         queue::spawn_queue_journal(db, runner_incarnation, self.queue.clone());
@@ -2028,7 +2022,7 @@ impl Fleet {
     /// the first this incarnation writes anywhere.
     pub(crate) fn attach_runner_event_journal(
         &self,
-        db: Arc<cairn_core_base::storage::LocalDb>,
+        db: Arc<crate::storage::LocalDb>,
         runner_incarnation: String,
     ) {
         if let Err(error) = self
@@ -2176,7 +2170,6 @@ struct ExecutorConnectionState {
     /// joined onto the rows of `snapshot` whenever the snapshot is read rather
     /// than written into it, which would clone the whole snapshot every sample.
     live_usage: load::LiveUsageIndex,
-    batch_progress: batch_progress::BatchProgressIndex,
     executor_build_id: Option<String>,
     last_update: Option<UpdateReport>,
     /// The protocol version this generation's Hello spoke, which the runner

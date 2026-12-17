@@ -1,7 +1,31 @@
+//! Scheduling priority for the threads that orchestrate work, relative to the
+//! work they place on their own host.
+//!
+//! A runner shares its machine with the builds and test binaries its colocated
+//! executor runs. Those are lowered (nice 10, with throttled disk I/O on macOS
+//! and the idle-adjacent I/O class on Linux; see the executor's child spawn),
+//! and the runner's own runtime threads are raised here, so under
+//! a saturated host the scheduler keeps choosing the process every agent's tool
+//! call is waiting on. On 10-16 the runner competed on equal terms with the
+//! rustc processes it placed and lost for minutes at a time.
+//!
+//! Raising a thread's QoS needs no privilege on macOS. Linux has no
+//! unprivileged way to raise a thread above the default, so there the lowering
+//! of bulk work is the whole mechanism.
+//!
+//! The agent CLIs the runner launches (every Claude CLI and Codex app-server)
+//! sit between the two: below the runner, above the builds. They spend most of
+//! their lives waiting on their provider, so a lower CPU priority costs them
+//! little, while one preempted runner stalls every agent's tool calls at once.
+//! Only CPU priority is lowered for them, never I/O or a background QoS, which
+//! would also throttle the disk and network their streaming and tool results
+//! ride on.
+
 use std::fmt;
 
 use serde::Serialize;
 
+/// macOS `QOS_CLASS_USER_INITIATED`: work a person is waiting on.
 #[cfg(target_os = "macos")]
 const QOS_CLASS_USER_INITIATED: u32 = 0x19;
 
@@ -13,8 +37,9 @@ extern "C" {
     fn qos_class_self() -> u32;
 }
 
-// WHY: Linux has no unprivileged way to raise a thread above the default, so
-// lowering bulk work is the whole mechanism there.
+/// Run the calling thread ahead of bulk work on the same host: user-initiated
+/// QoS on macOS, nothing elsewhere. Best effort; a refusal leaves the thread
+/// at the default and is not worth failing a runtime over.
 pub fn raise_current_thread_for_orchestration() {
     #[cfg(target_os = "macos")]
     // SAFETY: sets only the calling thread's own QoS; no pointers.
@@ -23,10 +48,24 @@ pub fn raise_current_thread_for_orchestration() {
     }
 }
 
+/// How many nice steps below the spawning process an agent CLI runs.
+///
+/// From a runner at nice 0 that is nice 5, halfway to the executor's build
+/// cells at nice 10. Under Linux's CFS each step is a 1.25x weight, so five
+/// steps give the runner about three times an agent's CPU share and an agent
+/// about three times a cell's. On macOS each step lowers the base scheduling
+/// priority by about one level (measured: 31 at nice 0, 26 at nice 5, 21 for a
+/// cell at nice 10), with the runner's runtime threads
+/// raised above all of them to user-initiated QoS.
+///
+/// Relative rather than absolute, so an agent is below its runner whatever
+/// nice the runner itself was started at.
 pub const AGENT_NICE_STEPS: i32 = 5;
 
+/// The lowest Unix scheduling priority every supported kernel accepts.
 const NICE_MAX: i32 = 19;
 
+/// The nice an agent spawned by a process at `spawner` runs at.
 pub fn agent_nice(spawner: i32) -> i32 {
     spawner
         .saturating_add(AGENT_NICE_STEPS)
@@ -34,20 +73,30 @@ pub fn agent_nice(spawner: i32) -> i32 {
         .max(spawner)
 }
 
+/// The CPU priority a spawn starts its process at.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SpawnPriority {
+    /// The spawning process's own, as any child gets it.
     #[default]
     Inherited,
+    /// [`AGENT_NICE_STEPS`] below the spawner on Unix, the below-normal
+    /// priority class on Windows. Every descendant inherits it: through fork
+    /// and exec on Unix, and on Windows because a below-normal process's
+    /// children default to its class.
     Agent,
 }
 
+/// A process's CPU scheduling priority, as the OS reports it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase", tag = "kind", content = "value")]
 pub enum CpuPriority {
+    /// A Unix nice value: 0 is the default, higher runs later.
     Nice(i32),
+    /// A Windows priority class.
     Class(PriorityClass),
 }
 
+/// The Windows process priority classes, lowest first.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub enum PriorityClass {
@@ -75,10 +124,14 @@ impl fmt::Display for CpuPriority {
     }
 }
 
+/// `pid`'s CPU priority now, or `None` when it cannot be read (the process is
+/// gone, or not this user's).
 pub fn of_process(pid: u32) -> Option<CpuPriority> {
     imp::of_process(pid)
 }
 
+/// This process's own CPU priority: on Unix, the calling thread's nice, which
+/// is what a child spawned from it starts with.
 pub fn of_current_process() -> Option<CpuPriority> {
     imp::of_current_process()
 }
@@ -92,7 +145,7 @@ pub(crate) use imp::creation_flags;
 mod imp {
     use super::{agent_nice, CpuPriority, SpawnPriority};
 
-    // WHY: -1 is a legal nice, so only errno tells failure apart.
+    /// A `getpriority` result, told apart from its error: -1 is a legal nice.
     fn checked(read: impl FnOnce() -> libc::c_int) -> std::io::Result<i32> {
         nix::errno::Errno::clear();
         let value = read();
@@ -119,9 +172,18 @@ mod imp {
         own_nice().ok().map(CpuPriority::Nice)
     }
 
-    // WHY: runs after the spawn, never in `pre_exec`, which forces `fork()`. It
-    // targets `PRIO_PGRP` because a Linux nice belongs to a thread and the child
-    // may already have forked.
+    /// Apply `priority` to the process group a spawn just started, which
+    /// `pgid` leads.
+    ///
+    /// After the spawn rather than inside it, because a `pre_exec` hook would
+    /// push the spawn onto `fork()` (see `docs/environment.md`, "Spawning
+    /// without fork"). The whole group rather than the leader, so anything the
+    /// child forked before this call is lowered with it, and on Linux, where a
+    /// nice belongs to a thread, so is every thread of every member.
+    /// Descendants started afterwards inherit it through fork and exec.
+    ///
+    /// Only ever lowers: a spawner already at the floor leaves its child where
+    /// it is, since raising one needs privilege.
     pub(crate) fn apply_to_spawned_group(
         pgid: u32,
         priority: SpawnPriority,
@@ -192,6 +254,10 @@ mod imp {
         own_class().map(CpuPriority::Class)
     }
 
+    /// The priority-class creation flag a spawn at `priority` carries, or 0.
+    /// Set at creation, so the child never runs a moment above it. A spawner
+    /// already below normal passes its own class on by default, which is
+    /// already below it.
     pub(crate) fn creation_flags(priority: SpawnPriority) -> u32 {
         match (priority, own_class()) {
             (SpawnPriority::Inherited, _) => 0,
@@ -257,6 +323,10 @@ mod tests {
         );
     }
 
+    /// A shell that waits for a line on stdin, then starts a `sleep` in the
+    /// background and prints its pid: the grandchild is started only after
+    /// the spawn has returned, so it shows what a CLI's own tool subprocess
+    /// inherits.
     #[cfg(unix)]
     fn parent_of_a_sleeper() -> SpawnConfig {
         SpawnConfig::new("/bin/sh")
@@ -264,6 +334,7 @@ mod tests {
             .stdin(true)
     }
 
+    /// The pids of `child` and the grandchild it starts once told to.
     #[cfg(unix)]
     fn child_and_grandchild(
         child: &mut Box<dyn crate::services::process::ChildProcess>,
@@ -276,6 +347,10 @@ mod tests {
         (child.id(), line.trim().parse().expect("the sleeper's pid"))
     }
 
+    /// An agent spawn, by either Unix spawn path (std's, and the direct
+    /// `posix_spawn` a Claude CLI's descriptor credential takes), runs below
+    /// this process, and so does what it starts; this process stays where it
+    /// was.
     #[cfg(unix)]
     #[test]
     fn an_agent_spawn_and_its_descendants_run_below_the_spawner_on_unix() {
@@ -318,6 +393,8 @@ mod tests {
         let _ = child.kill();
     }
 
+    /// A below-normal process's children default to its class, so the
+    /// PowerShell `cmd` starts reports the agent's class as its own.
     #[cfg(windows)]
     #[test]
     fn an_agent_spawn_and_its_descendants_run_below_the_spawner_on_windows() {

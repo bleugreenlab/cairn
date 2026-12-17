@@ -40,7 +40,7 @@ use crate::execution::approvals::{
 };
 use crate::orchestrator::Orchestrator;
 use crate::routes::TriggerClause;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// The one effect artifact deferrals run when they fire.
 pub const EFFECT_RESURFACE: &str = "resurface";
@@ -172,7 +172,7 @@ pub async fn question_moot_when(
 /// Record a question's `moot_when`, in the transaction that inserts its prompt.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn insert_question_condition_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     prompt_id: &str,
     job_id: &str,
     issue_id: Option<&str>,
@@ -356,7 +356,7 @@ pub async fn defer(
                 .await?;
                 let _ = cairn_db::stored_status::notifications::review_deferred(conn, &ask_id, &id)
                     .await?;
-                cairn_core_base::storage::query_opt_text_conn(
+                crate::storage::query_opt_text_conn(
                     conn,
                     "SELECT project_id FROM jobs WHERE id = ?1",
                     params![job_id.as_str()],
@@ -658,7 +658,7 @@ async fn deliver_question_foreclosure(
                     return Ok(Delivery::Done(None));
                 }
                 // Still open: an answer since the latch leaves nothing to decide.
-                let open = cairn_core_base::storage::query_opt_text_conn(
+                let open = crate::storage::query_opt_text_conn(
                     conn,
                     "SELECT uri_segment FROM prompts WHERE id = ?1 AND response IS NULL AND withdrawn_at IS NULL",
                     params![prompt_id.as_str()],
@@ -671,7 +671,7 @@ async fn deliver_question_foreclosure(
                 let Some(run) = super::sweep::recipient_run_conn(conn, &asker).await? else {
                     return Ok(Delivery::Owed);
                 };
-                let address = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &asker)
+                let address = crate::jobs::queries::home_uri_for_job_conn(conn, &asker)
                     .await?
                     .and_then(|home| {
                         crate::authorization::prompts::question_uri_under_home(&home, &segment)
@@ -884,7 +884,7 @@ enum Delivery {
 }
 
 async fn stamp_delivered_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     id: &str,
     now: i64,
 ) -> DbResult<()> {

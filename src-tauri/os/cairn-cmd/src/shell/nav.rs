@@ -1,38 +1,67 @@
+//! The cursor: what a typed line means at the current location.
+//!
+//! This is the whole shell minus its terminal. A line becomes an [`Intent`] with
+//! no input, no output, and no network, so the behaviour the operator's sketch
+//! describes is testable as data. The loop in the parent module supplies the
+//! terminal and the client and does as it is told.
+//!
+//! A failed read must not move the cursor, so navigation is two steps:
+//! [`Shell::dispatch`] proposes a target, and [`Shell::arrive`] commits it only
+//! once the read succeeded.
+
 use cairn_common::read::AffordanceSpec;
 use cairn_uri::{build_issue_uri, parse_uri, resolve_relative, ROOT_URI};
 use serde_json::Value;
 
 use super::actions;
 
+/// The commands colon dispatch resolves before any resource action, so a
+/// resource action can never be reached by one of these words.
 pub(crate) const BUILTINS: &[&str] = &["help", "ls", "pwd", "quit", "exit", "read", "watch"];
 
+/// What the loop should do with one understood line.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum Intent {
+    /// Read `target`; on success move the cursor there. `remember` is false when
+    /// the move is itself a step backwards, so retreating does not re-record the
+    /// place being retreated from.
     Navigate {
         target: String,
         remember: bool,
     },
+    /// Read `target` and print it, leaving the cursor where it is. Files, web
+    /// pages, and `:read` are lookups, not places.
     Peek {
         target: String,
     },
+    /// Send one resource mutation. `confirm` carries the question to ask first,
+    /// for the modes a keystroke cannot take back.
     Mutate {
         target: String,
         mode: String,
         payload: Value,
         confirm: Option<String>,
     },
+    /// Print text at the prompt: help, `:pwd`, and every refusal.
     Print(String),
+    /// Stream attention for the issue containing the cursor until interrupted.
     Watch {
         uri: String,
     },
     Quit,
+    /// A blank line with no continuation to follow.
     Noop,
 }
 
 pub(crate) struct Shell {
     cwd: String,
+    /// Locations left behind, most recent last. `-` walks it.
     back: Vec<String>,
+    /// The affordances of the last resource rendered — that is, the command set
+    /// in force at the prompt.
     spec: Option<AffordanceSpec>,
+    /// The last text rendered, which is where completion candidates and the
+    /// bare-enter continuation come from.
     last_text: String,
 }
 
@@ -54,6 +83,11 @@ impl Shell {
         format!("{} > ", self.cwd)
     }
 
+    /// The target a read at the root actually resolves to.
+    ///
+    /// No resource lives at `cairn://`; the workspace's projects are what is
+    /// there to see. Keeping this a display-versus-read distinction is what lets
+    /// the root be the empty segment path rather than a new resource.
     pub(crate) fn read_target(&self, target: &str) -> String {
         if target == ROOT_URI {
             "cairn://projects".to_string()
@@ -62,15 +96,22 @@ impl Shell {
         }
     }
 
+    /// Record what a successful read rendered.
     pub(crate) fn record(&mut self, text: String, spec: Option<AffordanceSpec>) {
         self.last_text = text;
         self.spec = spec;
     }
 
+    /// Record a read that did not move the cursor.
+    ///
+    /// The command set belongs to where the cursor stands, so looking at a file
+    /// or paging further into a listing must not silently disarm `:comment`.
     pub(crate) fn record_peek(&mut self, text: String) {
         self.last_text = text;
     }
 
+    /// Commit a navigation once its read succeeded. Any `?query` is scoping for
+    /// that one read, not part of the location, so the cursor keeps the identity.
     pub(crate) fn arrive(&mut self, target: &str, remember: bool) {
         let identity = target.split('?').next().unwrap_or(target).to_string();
         if identity == self.cwd {
@@ -83,6 +124,11 @@ impl Shell {
         }
     }
 
+    /// The continuation target the last render footered, if it offered one.
+    ///
+    /// Pressing enter on a paged read is the obvious gesture, and the footer
+    /// already carries a complete, valid next target — so following it needs no
+    /// paging state of the shell's own.
     #[allow(clippy::string_slice, reason = "the end comes from find(']')")]
     fn continuation(&self) -> Option<String> {
         let (_, tail) = self.last_text.rsplit_once("continue: ")?;
@@ -115,6 +161,8 @@ impl Shell {
         if let Some(rest) = line.strip_prefix(':') {
             return self.colon(rest.trim());
         }
+        // A file or a web page is something to look at from here, not a place to
+        // stand: the cursor navigates the resource graph only.
         if line.starts_with("file:") || line.starts_with("http://") || line.starts_with("https://")
         {
             return Intent::Peek {
@@ -156,6 +204,10 @@ impl Shell {
         }
     }
 
+    /// What is reachable from here, named the way it would be typed.
+    ///
+    /// `prefix` narrows exactly as a half-typed word does, and a leading `:`
+    /// lists commands instead of places — the same call a completer makes.
     fn listing(&self, prefix: &str) -> String {
         let candidates =
             super::complete::candidates(&self.cwd, &self.last_text, self.spec.as_ref(), prefix);
@@ -166,6 +218,8 @@ impl Shell {
         }
     }
 
+    /// Watching is issue-scoped, so a cursor anywhere inside an issue — a node, a
+    /// task, an artifact — watches the issue it belongs to.
     fn watch(&self) -> Intent {
         let issue = parse_uri(&self.cwd).and_then(|resource| {
             let project = resource.project()?;
@@ -191,6 +245,8 @@ impl Shell {
             Ok(action) => action,
             Err(message) => return Intent::Print(message),
         };
+        // An action whose template names a resource this location cannot bind is
+        // advertised as a pointer, not as something to do from here.
         let Some(target) = action.uri.clone() else {
             return Intent::Print(format!(
                 "`{}` acts on {}, which this location does not name",
@@ -198,6 +254,8 @@ impl Shell {
                 action.uri_template
             ));
         };
+        // The shell's actions are writes; a run target is invoked, so say how
+        // rather than send it as a write the gate would refuse.
         if action.mode == "run" {
             return Intent::Print(format!(
                 "`{}` is invoked with run, not written: {}",
@@ -217,6 +275,10 @@ impl Shell {
         }
     }
 
+    /// The current resource's affordances, printed as the commands they are.
+    ///
+    /// Each action is named by its canonical slug, the same name completion and
+    /// every error message use; an unambiguous shorthand rides along after it.
     fn help(&self) -> Intent {
         let mut out = String::new();
         match self.spec.as_ref() {
@@ -316,8 +378,9 @@ mod tests {
         }
     }
 
-    // WHY: the affordance projection lives in cairn-core, met only over the wire, so its shape is
-    // written out here.
+    /// The actions an issue read advertises. The projection from the contract
+    /// table lives in cairn-core, which this crate only meets over the wire,
+    /// so the wire shape is written out here.
     fn issue_spec() -> AffordanceSpec {
         AffordanceSpec {
             facts: Default::default(),
@@ -389,6 +452,7 @@ mod tests {
         let mut shell = Shell::new();
         navigate(&mut shell, "p/cairn");
         navigate(&mut shell, "4279");
+        // Climbing is a move like any other, so the first `-` undoes it.
         navigate(&mut shell, "..");
         assert_eq!(navigate(&mut shell, "-"), "cairn://p/cairn/4279");
         assert_eq!(navigate(&mut shell, "-"), "cairn://p/cairn");
@@ -420,12 +484,19 @@ mod tests {
         let mut shell = Shell::new();
         navigate(&mut shell, "p/cairn");
         navigate(&mut shell, "4279");
+        // The line has to be one the grammar actually closes off: a bare name
+        // directly under a project is a thread address, so an unresolvable
+        // example belongs one level deeper.
         assert!(matches!(shell.dispatch("zz/builder"), Intent::Print(_)));
         assert_eq!(shell.cwd(), "cairn://p/cairn/4279");
     }
 
     #[test]
     fn a_bare_name_under_a_project_is_a_thread_address() {
+        // Threads live at cairn://p/PROJECT/NAME, so the grammar cannot tell a
+        // thread from a typo here and resolution is deliberately generous. The
+        // read is what reports a name nothing is stored under, and the cursor
+        // moves only once that read succeeds.
         let mut shell = Shell::new();
         navigate(&mut shell, "p/cairn");
         assert_eq!(
@@ -486,6 +557,8 @@ mod tests {
                 confirm: None,
             }
         );
+        // An apostrophe is prose, not a quote. Nothing between the typed line
+        // and the payload reads a comment body as a value to be delimited.
         assert_eq!(
             shell.dispatch(":comment it's green now"),
             Intent::Mutate {
@@ -529,11 +602,15 @@ mod tests {
         let Intent::Print(text) = shell.dispatch("?") else {
             panic!("expected help")
         };
+        // Every advertised action appears under the name completion and the
+        // dispatcher's own messages use for it.
         for action in &spec.actions {
             let command = format!(":{}", actions::verb_slug(&action.label));
             assert!(text.contains(&command), "{command} missing from\n{text}");
         }
         assert!(text.contains("content(str)"), "{text}");
+        // The shorthand is offered beside the slug, and only one that dispatches
+        // to the same action.
         assert!(text.contains("or :comment"), "{text}");
         assert!(!text.contains("or :append"), "{text}");
         assert_eq!(

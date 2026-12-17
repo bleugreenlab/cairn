@@ -45,9 +45,10 @@ impl McpCaller {
     /// Reads tolerate a missing run context (workspace-only servers, pooled
     /// under the request's cwd), exactly as tool calls do.
     pub async fn resolve(orch: &Orchestrator, request: &McpCallbackRequest) -> Self {
-        let run_context = cairn_core_base::run_context::lookup_run(&orch.db.local, request)
-            .await
-            .ok();
+        let run_context =
+            cairn_core::internal::callback::run_context::lookup_run(&orch.db.local, request)
+                .await
+                .ok();
         let session_key = run_context
             .as_ref()
             .map(|c| c.job_id.clone())

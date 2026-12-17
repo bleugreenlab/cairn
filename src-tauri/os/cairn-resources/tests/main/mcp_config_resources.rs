@@ -1,3 +1,10 @@
+//! Resource-URI read + write parity for recipes, agents, and actions.
+//!
+//! Recipes and agents are file-backed (`~/.cairn/...` workspace,
+//! `<repo>/.cairn/...` project); actions are DB-backed (`action_configs`). Each
+//! kind is exercised over its `cairn://` URI: read collection + item, create /
+//! patch / delete via `write`, and project-vs-workspace scope resolution.
+
 use crate::common;
 
 use std::sync::Arc;
@@ -11,7 +18,7 @@ use crate::common::register_project_library;
 use crate::common::resource_orchestrator_fixture;
 use crate::common::trust_project_library;
 use crate::common::untrusted_refusal;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;
 
@@ -37,6 +44,10 @@ async fn action_id_by_name(db: &LocalDb, name: &str) -> Option<String> {
     .ok()
     .flatten()
 }
+
+// ============================================================================
+// Recipes (file-backed)
+// ============================================================================
 
 #[tokio::test]
 async fn recipe_workspace_create_read_patch_delete_roundtrip() {
@@ -79,6 +90,7 @@ async fn recipe_create_rejects_malformed_yaml() {
     let (temp, db) = common::migrated_db().await;
     let orch = orchestrator(&temp, Arc::new(db));
 
+    // Missing required fields (trigger/nodes/edges) -> from_yaml fails.
     let bad = change(
         &orch,
         json!([{ "target": "cairn://recipes", "mode": "create", "payload": { "content": "cairnVersion: 1\nname: Broken\n" } }]),
@@ -104,6 +116,7 @@ async fn recipe_project_scope_roundtrip_and_guard() {
     let item = read(&orch, "cairn://p/proj/recipes/deploy-flow").await;
     assert!(item.contains("A deploy recipe"), "read: {item}");
 
+    // A workspace-only recipe must not resolve behind an explicit project URI.
     change(
         &orch,
         json!([{ "target": "cairn://recipes", "mode": "create", "payload": { "content": RECIPE_YAML, "id": "ws-only" } }]),
@@ -159,6 +172,10 @@ async fn recipe_project_scope_create_while_untrusted_says_not_in_force() {
     assert!(body.contains("An UPDATED deploy recipe"), "body: {body}");
 }
 
+// ============================================================================
+// Agents (file-backed)
+// ============================================================================
+
 #[tokio::test]
 async fn agent_workspace_create_read_patch_delete_roundtrip() {
     let (temp, db) = common::migrated_db().await;
@@ -211,6 +228,9 @@ async fn agent_workspace_create_read_patch_delete_roundtrip() {
 
 const COLON_DESCRIPTION: &str = "Owns one issue from plan to merge: plans, reviews";
 
+/// A patch re-renders the whole file from the parsed agent, so a description
+/// that needs YAML quoting must be quoted again on the way out even when the
+/// patch touches another field.
 #[tokio::test]
 async fn agent_patch_preserves_a_description_with_colon_space() {
     use cairn_config::agent_markdown::parse_agent_markdown;
@@ -295,11 +315,13 @@ async fn agent_project_scope_create_read_roundtrip() {
         repo.join(".cairn/agents/builder-helper.md").exists(),
         "project agent file"
     );
+    // In a trusted project a new agent is in force at once.
     assert!(!created.contains("Not in force"), "create: {created}");
 
     let item = read(&orch, "cairn://p/proj/agents/builder-helper").await;
     assert!(item.contains("Origin: @"), "read: {item}");
 
+    // Rewording keeps it in force with no note.
     let reworded = change(
         &orch,
         json!([{ "target": "cairn://p/proj/agents/builder-helper", "mode": "patch", "payload": { "prompt": "p, carefully" } }]),
@@ -308,6 +330,7 @@ async fn agent_project_scope_create_read_roundtrip() {
     assert!(reworded.contains("\"applied\""), "reword: {reworded}");
     assert!(!reworded.contains("Not in force"), "reword: {reworded}");
 
+    // Widening the allotment in a trusted project takes effect without asking.
     let widened = change(
         &orch,
         json!([{ "target": "cairn://p/proj/agents/builder-helper", "mode": "patch", "payload": { "models": ["md", "lg"] } }]),
@@ -359,6 +382,10 @@ async fn agent_project_scope_create_while_untrusted_says_not_in_force() {
     let body = std::fs::read_to_string(&file).unwrap();
     assert!(body.contains("patched while untrusted"), "body: {body}");
 }
+
+// ============================================================================
+// Actions (DB-backed)
+// ============================================================================
 
 #[tokio::test]
 async fn action_workspace_create_read_patch_delete_roundtrip() {

@@ -24,7 +24,7 @@ use crate::orchestrator::merge_queue::ports::{
 };
 use crate::orchestrator::merge_queue::seal::{CandidateRegenerator, RegeneratedPaths};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// What the scripted ports answer and what they were given.
 #[derive(Debug)]
@@ -47,8 +47,6 @@ pub struct Script {
     pub promoted: Vec<(String, TargetReceipt)>,
     pub outcomes: Vec<(String, QueueOutcome)>,
     pub risk: Vec<VerifiedOutcome>,
-    /// What `backstop_wired` answers.
-    pub backstop_wired: bool,
 }
 
 impl Default for Script {
@@ -65,7 +63,6 @@ impl Default for Script {
             promoted: Vec::new(),
             outcomes: Vec::new(),
             risk: Vec::new(),
-            backstop_wired: true,
         }
     }
 }
@@ -276,7 +273,7 @@ impl MergeQueuePromotion for Port {
     }
 
     fn backstop_wired(&self, _: &Orchestrator) -> bool {
-        self.0.with(|script| script.backstop_wired)
+        true
     }
 }
 

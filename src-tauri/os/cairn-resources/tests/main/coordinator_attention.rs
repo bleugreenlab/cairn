@@ -1,14 +1,17 @@
+//! The coordinator_attention tests that reach the resource surface; the rest stay in
+//! cairn-core's `tests/main/coordinator_attention.rs`.
+
 use crate::common;
 use crate::coordinator_attention_fixtures::*;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::lifecycle::evaluate_review_readiness;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::LocalDb;
 use cairn_core::models::{
     AgentNodeConfig, ArtifactNodeConfig, ConfirmPolicy, ExecutionSnapshot, NodePosition,
     RecipeEdge, RecipeEdgeType, RecipeNode, RecipeNodeType, RecipeSnapshot, RecipeTrigger,
     TriggerContext, TriggerType,
 };
-use cairn_core_base::storage::LocalDb;
 use cairn_mcp::dispatch::dispatch_tool;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -61,8 +64,9 @@ async fn settled_child_review_wakes_idle_coordinator_while_checks_are_running() 
 
 const ADOPTED_URI: &str = "cairn://p/coord/3";
 
-// WHY: a run created before the orchestrator booted belongs to an exited runner, and its tool calls
-// are refused.
+/// A live run's creation time: after this test's orchestrator boots, as a run
+/// that runner spawned is, so its tool calls are served (a run older than the
+/// boot belonged to an exited runner and is refused).
 fn live_since() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -71,6 +75,8 @@ fn live_since() -> i64 {
         + 60
 }
 
+/// A project with one thread, `arb`, whose session is live in a turn, and one
+/// issue that hangs from nothing: no parent of either kind, no subscription.
 async fn seed_thread_and_unparented_issue(db: &LocalDb, root: &std::path::Path) {
     let root = root.to_string_lossy().to_string();
     let live = live_since();
@@ -98,6 +104,8 @@ async fn seed_thread_and_unparented_issue(db: &LocalDb, root: &std::path::Path) 
     .unwrap();
 }
 
+/// The bundled build recipe and the agents it names, so the filing runs
+/// the recipe a real thread would start.
 fn install_build(temp: &TempDir) {
     let config = temp.path().join("config");
     std::fs::write(
@@ -138,6 +146,11 @@ async fn write_as(orch: &Orchestrator, run_id: &str, changes: serde_json::Value)
     dispatch_tool(orch, &request).await.into_inner().content
 }
 
+/// Report 302 (arb/37): a thread started build on an issue that hung from
+/// nothing, so no watcher existed, the plan gate minted no wake, and the issue
+/// sat ten hours on a confirmation nobody was told about. The thread's filing
+/// now adopts the issue, so the gate reaches the thread that asked for the
+/// work, through the same parent-derived routing every thread child has.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
     let (temp, db) = common::migrated_db().await;
@@ -146,6 +159,7 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
     let (orch, recorder) = orchestrator(&temp, db.clone());
     install_build(&temp);
 
+    // The thread's own live run files the work through the write dispatcher.
     let filed = write_as(
         &orch,
         "arb-run",
@@ -199,6 +213,7 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
             .await
             .expect("the planner has an address");
 
+    // The thread's turn ends, and it goes idle with nothing subscribed.
     db.execute_script(
         "UPDATE turns SET state='complete' WHERE id='arb-turn';
          UPDATE runs SET status='complete' WHERE id='arb-run';
@@ -214,6 +229,8 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
         "nothing watches the issue: the parent edge alone must route the gate"
     );
 
+    // The planner's turn: it writes its plan through the artifact write, and
+    // the turn ends.
     let live = live_since();
     db.execute_script(format!(
         "UPDATE jobs SET status='running' WHERE id='{planner}';
@@ -300,6 +317,7 @@ async fn a_thread_filing_on_an_unparented_issue_hears_its_plan_gate() {
         1,
         "the idle thread is resumed, once"
     );
+    // By set, not recency: the filing run is dated past the boot.
     assert_eq!(
         common::query_i64(
             &db,
@@ -382,6 +400,22 @@ fn ctx_edge(id: &str, from: &str, to: &str) -> RecipeEdge {
         target_handle: "context-in".to_string(),
     }
 }
+/// A build child parked at its plan gate:
+/// `planner --context-out-> plan(user) --context-out-> builder`, with the
+/// planner's plan artifact written but unconfirmed, its builder still pending,
+/// and no PR anywhere.
+///
+/// The planner's `context-out` terminates in an artifact consumed by the
+/// builder, so its branch ships no PR and the turn-end check cadence skips it;
+/// no PR exists, so the PR-open edge cannot fire either. The recompute
+/// review-readiness hook is the only edge left, and the planner's turn ends by
+/// deriving **Blocked** under the `user` confirm gate rather than any terminal
+/// status.
+///
+/// The builder job is seeded exactly as a real execution leaves it — `pending`,
+/// no turn, not DAG-ready behind the blocked planner — so it contributes no
+/// status change of its own: a sibling transition into a status the hook
+/// already accepted would mask the gate.
 async fn seed_plan_gate_child(db: &LocalDb) {
     let snapshot = ExecutionSnapshot::new(
         RecipeSnapshot {
@@ -438,6 +472,10 @@ async fn seed_plan_gate_child(db: &LocalDb) {
     .await
     .unwrap();
 }
+/// A build child parks at its plan gate — the planner's turn ends
+/// **Blocked** (plan present, unconfirmed, `user` confirm policy) — and the
+/// review-readiness hook must treat that transition as settling, minting a wake
+/// for the coordinator that actually resumes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_plan_gate_wakes_idle_coordinator() {
     let (temp, db) = common::migrated_db().await;
@@ -446,6 +484,8 @@ async fn child_plan_gate_wakes_idle_coordinator() {
     let db = Arc::new(db);
     let (orch, recorder) = orchestrator(&temp, db.clone());
 
+    // The production edge: the planner's turn has ended, so its status is
+    // recomputed. Nothing else is invoked — no check cadence, no PR.
     cairn_core::internal::execution::advancement::recompute_job(&orch, "child-planner").unwrap();
 
     assert_eq!(
@@ -475,6 +515,8 @@ async fn child_plan_gate_wakes_idle_coordinator() {
         "the coordinator is pointed at the plan awaiting its confirmation, got {content_ref}"
     );
 
+    // The nudge trails push creation inside the same detached evaluation, so give
+    // it the same bounded window the push itself got.
     await_spawn_count(&recorder, 1).await;
     assert_eq!(
         recorder.spawn_count(),

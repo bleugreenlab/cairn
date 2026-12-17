@@ -2,7 +2,7 @@ use crate::models::{
     AgentGitConfig, AgentNodeConfig, BranchMode, DelegatedOutputContract, DelegatedStatus,
     DelegatedWorkPacket, NodePosition, RecipeNode, RecipeNodeType,
 };
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::path::PathBuf;
 

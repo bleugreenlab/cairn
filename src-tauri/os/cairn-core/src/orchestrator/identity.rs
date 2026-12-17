@@ -4,7 +4,7 @@ use crate::credentials::{
     AccountInfo, AccountOverrides, ApiProvider, CredentialStore, CredentialStoreHandle,
     ProviderAuth, RoutedProvider,
 };
-use cairn_core_base::identity::{CredentialStoreExt, GitIdentity, UserIdentity};
+use crate::identity::{CredentialStoreExt, GitIdentity, UserIdentity};
 
 use super::Orchestrator;
 
@@ -217,7 +217,7 @@ impl Orchestrator {
         excluded_account_id: Option<&str>,
         requested_model: Option<&str>,
     ) -> Option<(String, UserIdentity)> {
-        let assignments = cairn_core_base::storage::run_db_blocking({
+        let assignments = crate::storage::run_db_blocking({
             let db = self.db.local.clone();
             move || async move { crate::sessions::queries::account_assignments(&db).await }
         })
@@ -385,7 +385,7 @@ impl Orchestrator {
         project_id: Option<String>,
     ) -> Result<AccountInfo, String> {
         let mut store = self.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
+            crate::identity::local::credential_store_from_git_config(&self.config_dir)
         });
         let info = store.add_account(
             api_provider,
@@ -423,7 +423,7 @@ impl Orchestrator {
         target: &cairn_models::subscription::SignInTarget,
     ) -> Result<AccountInfo, cairn_models::subscription::SignInRecordError> {
         let mut store = self.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
+            crate::identity::local::credential_store_from_git_config(&self.config_dir)
         });
         let info = cairn_models::subscription::store_codex_sign_in(
             &mut store,
@@ -895,7 +895,7 @@ impl Orchestrator {
         email: String,
     ) -> Result<GitIdentity, String> {
         let mut store = self.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
+            crate::identity::local::credential_store_from_git_config(&self.config_dir)
         });
 
         let max_sort = store
@@ -998,7 +998,7 @@ impl Orchestrator {
         overrides: Option<AccountOverrides>,
     ) -> Result<(), String> {
         let mut store = self.get_credential_store().unwrap_or_else(|| {
-            cairn_core_base::identity::local::credential_store_from_git_config(&self.config_dir)
+            crate::identity::local::credential_store_from_git_config(&self.config_dir)
         });
 
         match overrides {
@@ -1123,10 +1123,10 @@ mod tests {
     use super::*;
     use crate::credentials::store;
     use crate::credentials::ProviderAccount;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_models::subscription::testing::TempHomes;
     use cairn_models::subscription::{ModelHost, Unsubscribed};
     use std::sync::Arc;
@@ -1636,8 +1636,7 @@ mod tests {
     async fn an_opted_in_test_orchestrator_rediscovers_its_enabled_providers() {
         use crate::credentials::{CustomModelPolicy, CustomProtocol, CustomSampling};
         let orch = test_builder().await.catalog_rediscovery(true).build();
-        let mut store =
-            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir);
+        let mut store = crate::identity::local::credential_store_from_git_config(&orch.config_dir);
         store.add_account(
             ApiProvider::Anthropic,
             "Key".to_string(),
@@ -1777,9 +1776,9 @@ fi"#,
     async fn saving_stamps_the_config_root_onto_the_in_memory_store() {
         let orch = test_orchestrator().await;
 
-        orch.save_credential_store(
-            cairn_core_base::identity::local::credential_store_from_git_config(&orch.config_dir),
-        )
+        orch.save_credential_store(crate::identity::local::credential_store_from_git_config(
+            &orch.config_dir,
+        ))
         .expect("saving the identity store should succeed");
 
         let stored = orch
@@ -1889,14 +1888,14 @@ done"#,
         assert_eq!(before.refreshed_at, None, "no successful discovery yet");
 
         let (settled, completed) = std::sync::mpsc::channel();
-        let mut emitter = cairn_core_base::services::testing::MockEventEmitter::new();
+        let mut emitter = crate::services::testing::MockEventEmitter::new();
         emitter.expect_emit().returning(move |event, payload| {
             if event == "config-changed" && payload["entity_type"] == "model_catalog" {
                 let _ = settled.send(());
             }
             Ok(())
         });
-        orch.services = Arc::new(cairn_core_base::services::Services {
+        orch.services = Arc::new(crate::services::Services {
             emitter: Arc::new(emitter),
             ..(*orch.services).clone()
         });

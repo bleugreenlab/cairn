@@ -1,3 +1,6 @@
+//! `inference:` in `settings.yaml`: the operator's word on what each
+//! inference profile's model serves and takes.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_models_types::catalog::{Modality, VerbKind};
@@ -6,10 +9,18 @@ use serde::{Deserialize, Deserializer, Serialize};
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InferenceSettings {
+    /// The operator's word on what each profile's model serves and takes, by
+    /// profile id. It lies over the profile record wherever the record is read.
+    /// A file written before inference recipes were renamed profiles names the
+    /// section `recipes`; it is read as this one and written back as
+    /// `profiles`, since refusing it would fail the whole settings file.
     #[serde(default, alias = "recipes", skip_serializing_if = "BTreeMap::is_empty")]
     pub profiles: BTreeMap<String, InferenceProfileDeclaration>,
-    // WHY: the retired `bginf` key is parsed and dropped, since refusing it under
-    // deny_unknown_fields would fail the whole settings file.
+    /// Whether the file still names the retired bginf link (`bginf:`).
+    /// Accepted and dropped, as `fleet`'s retired `tunnelPort` is: refusing
+    /// it would fail the whole settings file under `deny_unknown_fields`, and
+    /// every section read from it would fall back to its default. Nothing
+    /// reads the link, and the next write of the section drops it.
     #[serde(
         default,
         rename = "bginf",
@@ -23,11 +34,16 @@ fn present<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error>
     serde::de::IgnoredAny::deserialize(deserializer).map(|_| true)
 }
 
+/// What one profile's model serves and takes, as the operator declares it.
+/// Each part that is present replaces the record's own; an absent part
+/// leaves the record's word (or its silence) alone.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct InferenceProfileDeclaration {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub verbs: Option<BTreeSet<VerbKind>>,
+    /// What the model takes in, in OpenRouter's modality names (`text`,
+    /// `image`, `audio`, ...). Declared together with `output_modalities`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_modalities: Option<Vec<Modality>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

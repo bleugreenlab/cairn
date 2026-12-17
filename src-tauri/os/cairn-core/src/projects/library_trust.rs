@@ -39,11 +39,10 @@ use cairn_common::identity::PrincipalRef;
 use serde::Serialize;
 
 use crate::config::library::{self, LibraryRoots, ProjectLayer, ProjectTrust};
-use crate::config::project_source_context::ProjectSourceContext;
+use crate::config::project_source_context::{ConfigSourceKind, ProjectSourceContext};
 use crate::config::{project_definitions, ProjectDefinition};
-use cairn_config::project_source::ConfigSourceKind;
-use cairn_core_base::db::DbState;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::db::DbState;
+use crate::storage::{LocalDb, RowExt};
 
 /// One trusted project as stored.
 #[derive(Debug, Clone, PartialEq)]
@@ -329,10 +328,9 @@ async fn project_checkout(
     dbs: &DbState,
     project_id: &str,
 ) -> Result<(String, Option<String>), String> {
-    let (path, key) =
-        cairn_core_base::projects::crud::resolve_local_repo_path_and_key(dbs, project_id)
-            .await
-            .map_err(|error| error.to_string())?;
+    let (path, key) = crate::projects::crud::resolve_local_repo_path_and_key(dbs, project_id)
+        .await
+        .map_err(|error| error.to_string())?;
     Ok((key, path.filter(|path| !path.is_empty())))
 }
 
@@ -363,7 +361,7 @@ async fn workspace_context(
     config_dir: &Path,
     project_id: &str,
 ) -> Result<Option<ProjectSourceContext>, String> {
-    let db = cairn_core_base::projects::crud::owning_db(dbs, project_id)
+    let db = crate::projects::crud::owning_db(dbs, project_id)
         .await
         .map_err(|e| e.to_string())?;
     let value = db
@@ -414,7 +412,7 @@ pub async fn status(
     };
     let configuration = match &path {
         Some(_) => {
-            let db = cairn_core_base::projects::crud::owning_db(dbs, project_id)
+            let db = crate::projects::crud::owning_db(dbs, project_id)
                 .await
                 .map_err(|e| e.to_string())?;
             declared_commands(&ProjectSourceContext::load_in(&db, config_dir, project_id).await?)

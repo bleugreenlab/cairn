@@ -32,7 +32,7 @@ use cairn_models::interface::relay::RelayDoor;
 use cairn_models::interface::{ModelScope, Models};
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::run_db_blocking;
+use crate::storage::run_db_blocking;
 
 /// The `/v1/models` body `client` sees. Blocking: it measures deployments,
 /// reads placement's residents and requests, and reads the client's grants.

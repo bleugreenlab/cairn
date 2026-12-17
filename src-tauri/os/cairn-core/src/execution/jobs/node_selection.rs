@@ -72,7 +72,7 @@ pub(crate) fn probe_launch(orch: &Orchestrator, job_id: &str) -> Result<LaunchPr
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())
         }

@@ -44,10 +44,11 @@ pub async fn current_run_project(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Option<(String, Option<PathBuf>)> {
-    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .ok()?;
-    let path = cairn_core_base::run_context::project_path(&db, &ctx.project_id)
+    let (ctx, db) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .ok()?;
+    let path = cairn_core::internal::callback::run_context::project_path(&db, &ctx.project_id)
         .await
         .ok()
         .flatten()
@@ -72,7 +73,7 @@ pub async fn project_path_by_key(
         .await
         .map_err(|e| format!("Failed to load project: {e}"))?
         .ok_or_else(|| format!("No project found with key '{key}'"))?;
-    cairn_core_base::run_context::project_path(&orch.db.local, &id)
+    cairn_core::internal::callback::run_context::project_path(&orch.db.local, &id)
         .await?
         .map(PathBuf::from)
         .ok_or_else(|| format!("Project '{key}' has no repository path"))
@@ -85,7 +86,8 @@ pub(crate) async fn current_run_source(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
 ) -> Result<Option<ProjectSourceContext>, String> {
-    let Ok((ctx, _)) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request).await
+    let Ok((ctx, _)) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request).await
     else {
         return Ok(None);
     };
@@ -99,7 +101,9 @@ pub(crate) async fn project_source_by_key(
     orch: &Orchestrator,
     project_key: &str,
 ) -> Result<ProjectSourceContext, String> {
-    let id = cairn_core_base::run_context::project_id_by_key(&orch.db.local, project_key).await?;
+    let id =
+        cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, project_key)
+            .await?;
     ProjectSourceContext::load_in(&orch.db.local, &orch.config_dir, &id).await
 }
 

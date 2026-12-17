@@ -1,5 +1,6 @@
-// WHY: the load is process-global, so this test needs its own binary to start
-// with the store unloaded.
+//! However many clients are built, of whatever kind, the platform root store
+//! is loaded once. Its own test binary, so the count starts at zero.
+
 #[test]
 fn every_client_kind_shares_one_root_store_load() {
     let first = cairn_tls::client_builder().build().unwrap();

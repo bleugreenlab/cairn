@@ -17,10 +17,10 @@ use cairn_core::artifacts::writes::{
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::inference_generate::profile as inference_profile;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core::models::ConfirmPolicy;
-use cairn_core_base::text_edits::text_replacement::{
+use cairn_core::internal::text_edits::text_replacement::{
     FieldNoun, FieldSearch, FieldsEdited, TextReplacement,
 };
+use cairn_core::models::ConfirmPolicy;
 
 // ============================================================================
 // Handlers
@@ -313,7 +313,7 @@ pub async fn write_artifact_change(
         {
             forge_unreachable = Some(unreachable);
         }
-        let job = cairn_core_base::jobs::queries::get_job(&db, &job_id)
+        let job = cairn_core::internal::jobs::queries::get_job(&db, &job_id)
             .await
             .map_err(|e| {
                 format!(
@@ -420,13 +420,16 @@ pub async fn write_artifact_change(
     // the write never waits on head resolution or filing. A submission-gated
     // job's wave is filed by its submission instead, at the exact head Cairn
     // observed published.
-    let submission_gated =
-        match cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id).await {
-            Ok(db) => cairn_db::storage::pr_submissions::job_is_gated(&db, &job_id)
-                .await
-                .unwrap_or(false),
-            Err(_) => false,
-        };
+    let submission_gated = match cairn_core::internal::execution::routing::owning_db_for_job(
+        &orch.db, &job_id,
+    )
+    .await
+    {
+        Ok(db) => cairn_db::storage::pr_submissions::job_is_gated(&db, &job_id)
+            .await
+            .unwrap_or(false),
+        Err(_) => false,
+    };
     if is_create_pr_write && !submission_gated {
         let (orch, job_id) = (orch.clone(), job_id.clone());
         cairn_common::task::spawn(async move {
@@ -550,9 +553,10 @@ pub async fn write_artifact_change(
         seen_at: None,
         confirmed,
     };
-    let artifact_db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
-        .await
-        .map_err(|e| e.to_string())?;
+    let artifact_db =
+        cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, &job_id)
+            .await
+            .map_err(|e| e.to_string())?;
     orch.notifier.artifact(&artifact_db, &artifact).await;
 
     let _ = services.emitter.emit(
@@ -664,7 +668,7 @@ pub async fn write_artifact_change(
     // the producing job was already Complete, so no status transition occurred.
     // Living documents never advance the DAG. Both create and patch are inputs.
     if !contract.is_ctx_self() {
-        let job = cairn_core_base::jobs::queries::get_job(&db, &job_id)
+        let job = cairn_core::internal::jobs::queries::get_job(&db, &job_id)
             .await
             .map_err(|error| format!("Failed to load artifact producer: {error}"))?;
         if let (Some(execution_id), Some(_)) =
@@ -806,12 +810,12 @@ async fn publication_suffix(
     artifact_id: &str,
     submission_line: Option<String>,
 ) -> String {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core::internal::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok();
     let (branch, captured, open_pr) = match &db {
         Some(db) => (
-            cairn_core_base::jobs::queries::get_job(db, job_id)
+            cairn_core::internal::jobs::queries::get_job(db, job_id)
                 .await
                 .ok()
                 .and_then(|job| job.branch),
@@ -1134,7 +1138,7 @@ async fn writing_agent_job(orch: &Orchestrator, request: &McpCallbackRequest) ->
     if request.speaks_for_no_run() {
         return None;
     }
-    cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+    cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .ok()
         .map(|agent| agent.job_id)
@@ -1487,20 +1491,21 @@ mod terminal_handoff_tests {
     use cairn_core::internal::agent_process::process::{GoalPause, RunHandle};
     use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_core::internal::orchestrator::Orchestrator;
-    use cairn_core_base::storage::{LocalDb, RowExt};
+    use cairn_core::internal::storage::{LocalDb, RowExt};
     use serde_json::json;
     use std::sync::Arc;
 
     async fn orch_with_db() -> (Orchestrator, Arc<LocalDb>, tempfile::TempDir) {
         let local =
-            Arc::new(cairn_core_base::storage::migrated_test_db("terminal-handoff.db").await);
+            Arc::new(cairn_core::internal::storage::migrated_test_db("terminal-handoff.db").await);
         let dir = tempfile::tempdir().unwrap();
         let index = Arc::new(
-            cairn_core_base::storage::SearchIndex::open_or_create(dir.path().join("idx")).unwrap(),
+            cairn_core::internal::storage::SearchIndex::open_or_create(dir.path().join("idx"))
+                .unwrap(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(local.clone(), index)),
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(cairn_core::internal::db::DbState::new(local.clone(), index)),
+            Arc::new(cairn_core::internal::services::testing::TestServicesBuilder::new().build()),
             dir.path().to_path_buf(),
             cairn_core::surface_testing::surface_ports(),
         )

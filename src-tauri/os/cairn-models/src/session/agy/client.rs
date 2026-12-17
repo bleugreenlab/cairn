@@ -1,3 +1,10 @@
+//! JSON-RPC 2.0 stdio client for one `agy acp` process.
+//!
+//! Follows the `cairn-models/src/codex/app_server.rs` threading pattern: a
+//! mutex-protected stdin writer, a stdout reader thread that routes responses,
+//! server-to-client permission requests, and `session/update` notifications,
+//! and a rolling stderr tail thread for diagnostics and EOF refusal checks.
+
 use std::collections::HashMap;
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -20,6 +27,8 @@ use crate::wire::agy_acp::{
 const STDERR_TAIL_LIMIT: usize = 40;
 const STDERR_EOF_SETTLE: Duration = Duration::from_millis(50);
 
+/// Shared turn lifecycle state coordinated between [`AcpClient`]'s reader
+/// thread and [`super::AgyControl`].
 #[derive(Debug, Default)]
 pub(crate) struct TurnState {
     pub in_flight: bool,
@@ -27,15 +36,18 @@ pub(crate) struct TurnState {
     pub interrupt_cause: Option<InterruptCause>,
     pub retired: Option<String>,
     pub session_id: Option<String>,
+    // Audit history includes warm-up requests; only an active real turn owns a failure.
     pub denied_permission: Option<String>,
 }
 
+/// One `session/request_permission` observed by [`AcpClient`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedPermission {
     pub tool_name: Option<String>,
     pub allowed: bool,
 }
 
+/// Failure from a synchronous [`AcpClient::request`] call.
 #[derive(Debug)]
 pub(crate) enum AcpRpcError {
     Rpc(JsonRpcError),
@@ -248,6 +260,9 @@ impl AcpClient {
         }
     }
 
+    /// Dispatch a real turn's `session/prompt`, registering `active_prompt_id`
+    /// before writing the JSON-RPC frame so a fast response cannot race ahead
+    /// of registration.
     pub(crate) fn start_prompt(&self, params: Value) -> Result<u64, String> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         {
@@ -492,6 +507,7 @@ fn run_stdout_loop(
         }
     }
 
+    // Stdout closed: fail all pending RPC waiters and settle any in-flight turn.
     let had_active = {
         let state = turn_state.lock().unwrap_or_else(|e| e.into_inner());
         state.in_flight || state.active_prompt_id.is_some()

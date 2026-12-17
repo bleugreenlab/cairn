@@ -1,3 +1,6 @@
+//! Writes to `cairn://operator`: an agent sending the operator a message, and
+//! the operator answering one, or marking it seen, from the app.
+
 use cairn_db::turso::{params, Value};
 use cairn_uri::{parse_uri, CairnResource};
 
@@ -8,9 +11,9 @@ use cairn_core::channels::{agent_message, operator_message, provider_notify_fit}
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
+use cairn_core::internal::storage::RowExt;
 use cairn_core::operator::messages::{self, HeadlineLink, NewDelivery, NewMessage, MAX_CHARS};
 use cairn_core::operator::{AnsweredVia, MessageFilter, SeenVia, Via};
-use cairn_core_base::storage::RowExt;
 
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -50,6 +53,8 @@ pub(super) async fn dispatch(
     }
 }
 
+/// A text field held to the message limit: refused by name and by how far
+/// over, never truncated.
 fn bounded_text<'a>(
     payload: &'a serde_json::Value,
     key: &str,
@@ -75,6 +80,8 @@ fn bounded_text<'a>(
     Ok(Some(text))
 }
 
+/// The channel `via` names, admitted only when the operator offers it: a
+/// purpose line, and for a phone channel his own conversation configured.
 async fn admit_via(orch: &Orchestrator, via: &str) -> Result<Via, String> {
     const VIAS: &str =
         "cairn://channels/app, cairn://channels/imessage, or cairn://channels/telegram";
@@ -115,6 +122,7 @@ async fn admit_via(orch: &Orchestrator, via: &str) -> Result<Via, String> {
     Ok(channel)
 }
 
+/// The sender's own thread, by project and name, with its ids.
 struct SenderThread {
     thread_id: String,
     project_id: String,
@@ -131,10 +139,9 @@ async fn sender_thread(orch: &Orchestrator, home: &str) -> Result<Option<SenderT
     };
     let project = cairn_uri::canonical_project(&project);
     let db = orch.db.for_project(&project).await;
-    let Some(thread_id) =
-        cairn_core_base::threads::address::thread_id_by_home(&db, &project, &home)
-            .await
-            .map_err(|error| error.to_string())?
+    let Some(thread_id) = cairn_core::threads::thread_id_by_home(&db, &project, &home)
+        .await
+        .map_err(|error| error.to_string())?
     else {
         return Ok(None);
     };
@@ -154,6 +161,7 @@ async fn sender_thread(orch: &Orchestrator, home: &str) -> Result<Option<SenderT
     }))
 }
 
+/// What `headline` asks for, validated before anything is written.
 enum HeadlineRequest {
     Existing(HeadlineLink),
     New {
@@ -198,7 +206,7 @@ async fn headline_request(
                 return Err(refusal());
             }
             let row_id = pk.parse::<i64>().map_err(|_| refusal())?;
-            let store = cairn_core_base::threads::store::open_existing(&thread.thread_id)
+            let store = cairn_core::threads::db_store::open_existing(&thread.thread_id)
                 .await?
                 .ok_or_else(|| format!("{uri} names no headline: your thread has written none"))?;
             let live = store
@@ -255,6 +263,11 @@ async fn headline_request(
     }
 }
 
+/// Write a new headline through the thread store's one write path, so its
+/// table triggers hold it to the ref and until rules and its change is
+/// announced like any other headline's. Past the live cap it retires the
+/// oldest line the thread's reader (the operator, or a child's parent) has
+/// read, as a row append does, and returns the `Adjusted:` line saying which.
 async fn write_headline(
     orch: &Orchestrator,
     thread: &SenderThread,
@@ -328,6 +341,8 @@ async fn write_headline(
     ))
 }
 
+/// The operator's own conversation on a phone channel, exactly as that
+/// provider's router is built with it.
 fn operator_conversation(orch: &Orchestrator, via: Via) -> String {
     let channels = cairn_core::config::settings::load_settings(&orch.config_dir).channels;
     match via {
@@ -337,6 +352,10 @@ fn operator_conversation(orch: &Orchestrator, via: Via) -> String {
     }
 }
 
+/// The fit of the message as it will go on the wire. The running provider's
+/// own renderer answers when it can; while it is not running, the declared
+/// Telegram limit is checked against the header and body together, as
+/// Telegram's renderer budgets them.
 fn transport_fit(via: Via, header: &str, body: &str) -> Result<(), String> {
     let (overflow, limit) =
         provider_notify_fit(via.as_str(), header, body).unwrap_or_else(|| match via {
@@ -350,6 +369,13 @@ fn transport_fit(via: Via, header: &str, body: &str) -> Result<(), String> {
     check_send_length(via.as_str(), overflow, limit)
 }
 
+/// An agent sending the operator a message.
+///
+/// Every refusal comes before anything is written, in a fixed order: the
+/// sender (a live agent, never the payload), the content and default, the
+/// channel, the transport's limit, then the headline. A new headline is
+/// written first and the message second, so a failure between them leaves a
+/// valid headline and no message, never a message linking nothing.
 async fn send(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -362,7 +388,7 @@ async fn send(
     {
         return Err("Refused: a message to the operator is sent by a live thread or issue node, and this request speaks for no run.".to_string());
     }
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a live agent node may send the operator a message: {error}")
@@ -485,6 +511,13 @@ async fn send(
     ))
 }
 
+/// A child thread's claim (tenet 1510), carried to its parent instead of the
+/// operator: one message to the parent with the content, the default and the
+/// headline it links, from the child's own run. It comes before channel
+/// admission, so a child needs no phone channel to reach its parent, and it
+/// mints no operator message and no phone delivery. `via` is not consulted, so
+/// a child need not send it (the contract leaves it optional and the operator
+/// path below requires it); one it does send is reported as not used.
 #[allow(clippy::too_many_arguments)]
 async fn claim_to_parent(
     orch: &Orchestrator,
@@ -555,6 +588,15 @@ async fn claim_to_parent(
     ))
 }
 
+/// The operator answering a message from the app: recorded as the answer,
+/// then delivered to its sender as his own words (a thread through its
+/// append, an issue node through its job), headed by the message it answers.
+///
+/// Recorded first so that only the write that closes the entry delivers: a
+/// record that fails, or a concurrent answer that won, delivers nothing. A
+/// delivery that fails after the record is this write's failure, naming that
+/// the entry stays answered; the row is not reopened, since reopening could
+/// race a second answer into a double delivery.
 async fn answer(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -629,6 +671,10 @@ async fn answer(
     ))
 }
 
+/// The operator having seen a message in the app. The app writes this after
+/// it has rendered the message, so the door's read stays a pure read; the
+/// transition and its one passive notice to the sender are `record_seen`'s,
+/// shared with the read receipt and the headline cursor.
 async fn mark_seen(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -682,19 +728,22 @@ async fn mark_seen(
 mod tests {
     use super::super::dispatch_resource_change;
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
+    use cairn_core::internal::services::testing::{CapturingEmitter, TestServicesBuilder};
+    use cairn_core::internal::storage::{LocalDb, SearchIndex};
     use cairn_core::operator::{messages, SeenVia, State};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
     const SETTINGS: &str = "channels:\n  app:\n    purpose: everything else\n  imessage:\n    enabled: true\n    to: '+15551234567'\n    purpose: blocking me or costing by the hour\n  telegram:\n    enabled: true\n    chatId: '-100'\n";
 
+    /// A project `prj` with threads `general` and `other`, each with a live
+    /// run, their stores in a temporary directory, and `SETTINGS`.
     async fn orchestrator(name: &str) -> Orchestrator {
         orchestrator_capturing(name).await.0
     }
 
+    /// [`orchestrator`], handing back the emitter it announces through.
     async fn orchestrator_capturing(name: &str) -> (Orchestrator, Arc<CapturingEmitter>) {
         let general_id = format!("operator-general-{}", uuid::Uuid::new_v4());
         let other_id = format!("operator-other-{}", uuid::Uuid::new_v4());
@@ -718,7 +767,7 @@ mod tests {
             (general_id.as_str(), "r-live"),
             (other_id.as_str(), "r-other"),
         ] {
-            cairn_core_base::threads::store::use_test_path(
+            cairn_core::threads::db_store::use_test_path(
                 thread,
                 dir.join(format!("{name}-{thread}.db")),
             );
@@ -794,6 +843,7 @@ mod tests {
             .map_err(|failure| failure.error)
     }
 
+    /// The storage id of the message a send's numbered address names.
     async fn stored_id(orch: &Orchestrator, number: &str) -> String {
         cairn_db::storage::address_numbers::id_for_number(
             &orch.db.local,
@@ -814,6 +864,7 @@ mod tests {
             .uri()
     }
 
+    /// The number a successful send reports in its address.
     fn sent_id(summary: &str) -> String {
         summary
             .split("cairn://operator/messages/")
@@ -1013,6 +1064,9 @@ mod tests {
         }
     }
 
+    /// `headline: {line, ref, until}` writes the row in the sender's store and
+    /// links it; the cursor passing it marks the message seen once, with one
+    /// passive notice to the sender.
     #[tokio::test]
     async fn a_new_headline_is_linked_and_the_cursor_passing_it_sees_the_message() {
         let orch = orchestrator("cursor").await;
@@ -1039,7 +1093,7 @@ mod tests {
             message.headline.as_deref(),
             Some("cairn://p/prj/general/db/headlines/1")
         );
-        let store = cairn_core_base::threads::store::open_existing(&general_thread_id(&orch).await)
+        let store = cairn_core::threads::db_store::open_existing(&general_thread_id(&orch).await)
             .await
             .unwrap()
             .unwrap();
@@ -1104,6 +1158,8 @@ mod tests {
         .is_empty());
     }
 
+    /// A read receipt fed to a sent row stamps `read_at` once and sees the
+    /// message, without touching its delivery state.
     #[tokio::test]
     async fn a_read_receipt_sees_the_message() {
         let orch = orchestrator("receipt").await;
@@ -1164,6 +1220,8 @@ mod tests {
         assert_eq!((row.status.as_str(), row.attempts), ("sent", 0));
     }
 
+    /// Through the door the operator opens a message (seen in the app) and
+    /// answers it; an agent's read sees nothing and its append is refused.
     #[tokio::test]
     async fn the_operator_opens_and_answers_through_the_door() {
         let orch = orchestrator("door").await;
@@ -1242,6 +1300,10 @@ mod tests {
         assert!(entries(&orch).await.iter().all(|entry| !entry.is_open()));
     }
 
+    /// The operator's read through the door writes nothing: no `seen_at`, no
+    /// notice to the sender, no announcement. The app's `patch {seen:true}`
+    /// after it renders records seen in the app once, with one passive notice;
+    /// a repeat moves nothing, and an agent may not write it.
     #[tokio::test]
     async fn the_operator_read_writes_nothing_and_the_seen_write_records_it_once() {
         let (orch, emitter) = orchestrator_capturing("pure-read").await;
@@ -1334,6 +1396,7 @@ mod tests {
         assert_eq!(notices().await, 1, "one notice, however often it is opened");
     }
 
+    /// The thread messages that carry an answer to `uri`.
     async fn replies(orch: &Orchestrator, uri: &str) -> i64 {
         orch.db
             .local
@@ -1346,6 +1409,9 @@ mod tests {
             .unwrap_or_default()
     }
 
+    /// A thread sender is addressed by name, so a thread whose session has no
+    /// run when he sees the message still holds the passive notice for its
+    /// next turn.
     #[tokio::test]
     async fn a_thread_with_no_run_holds_its_seen_notice_for_its_next_turn() {
         let orch = orchestrator("seen-runless").await;
@@ -1401,7 +1467,7 @@ mod tests {
                 "SELECT recipient_job_id, recipient_run_id FROM message_recipients WHERE message_id = ?1",
                 cairn_db::turso::params![notice.clone()],
                 |row| {
-                    use cairn_core_base::storage::RowExt;
+                    use cairn_core::internal::storage::RowExt;
                     Ok((row.text(0)?, row.opt_text(1)?))
                 },
             )
@@ -1428,6 +1494,9 @@ mod tests {
         );
     }
 
+    /// The answer is recorded before it is delivered: a record that fails
+    /// delivers nothing, and a delivery that fails after the record is the
+    /// write's failure and leaves the entry answered.
     #[tokio::test]
     async fn an_answer_is_recorded_before_it_is_delivered() {
         let orch = orchestrator("answer-order").await;

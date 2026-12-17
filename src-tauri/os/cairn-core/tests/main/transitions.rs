@@ -3,11 +3,11 @@
 use crate::common;
 use std::sync::Arc;
 
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::{CapturingEmitter, TestServicesBuilder};
-use cairn_core_base::services::EventEmitter;
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core::internal::services::testing::{CapturingEmitter, TestServicesBuilder};
+use cairn_core::internal::services::EventEmitter;
+use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use serde_json::{json, Value};
 use tempfile::{tempdir, TempDir};

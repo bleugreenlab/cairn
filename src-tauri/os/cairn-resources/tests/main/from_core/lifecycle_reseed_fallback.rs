@@ -1,3 +1,5 @@
+//! Moved from cairn-core `orchestrator/lifecycle/reseed_fallback_tests.rs`.
+
 use cairn_core::internal::orchestrator::lifecycle::handle_session_crash;
 use cairn_core::internal::orchestrator::lifecycle::reseed_fallback_tests::*;
 use cairn_core::internal::orchestrator::lifecycle::run_digest_reseed_fallback;
@@ -35,6 +37,9 @@ async fn unresolvable_resume_plans_a_reseed_and_records_the_notice() {
     );
 }
 
+/// A fork whose source the CLI could not resolve crashed before its own
+/// conversation was confirmed. The backstop rebuilds it from the job's
+/// history, so the seed carries the parent session's conversation.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_unresolvable_fork_is_reseeded_from_its_parents_conversation() {
     const MARKER: &str = "MARKER-9394-forked-parent";

@@ -9,7 +9,7 @@ use crate::judgment::token_forecast::{
     contract::{ForecastOutcome, ForecastRequest, IssueRef, UnavailableReason},
 };
 use crate::orchestrator::{DecisionAccounting, Orchestrator};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -467,7 +467,7 @@ async fn enrich_admitted(
 }
 
 async fn owning_db(orch: &Orchestrator, project_id: &str) -> Result<Arc<LocalDb>, String> {
-    cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())
 }

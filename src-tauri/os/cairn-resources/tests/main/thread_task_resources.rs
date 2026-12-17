@@ -1,5 +1,20 @@
+//! A thread-spawned task writing to its own home.
+//!
+//! A task under a thread is addressed at `cairn://p/{project}/{thread}/task/
+//! {segment}`, which every one of its `cairn:~/` writes resolves to. Those
+//! writes reached the resource contract (which advertises them) and then fell
+//! off the end of dispatch, so a thread-spawned task could not write the
+//! artifact it was spawned to produce: its job stayed `blocked` on the missing
+//! output, its delegated packet never went terminal, and the thread suspended on
+//! it waited forever (CAIRN-3755).
+//!
+//! The existing parity test covers one URI per resource KIND, and every thread
+//! descendant collapses into the single `Thread` kind — which is how a whole
+//! writable subtree shipped with no dispatch behind it. These tests walk the
+//! paths themselves.
+
 use crate::common;
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::turso::params;
 use serde_json::json;
 
@@ -7,6 +22,9 @@ const PROJECT: &str = "cairn";
 const THREAD: &str = "thread-ux";
 const TASK: &str = "probe";
 
+/// A thread with a live session and one task hanging off it — the shape
+/// delegation leaves behind, with the task reached through its parent rather
+/// than by a denormalized thread id.
 async fn seed_thread_with_task(db: &LocalDb) {
     db.execute(
         "INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at)
@@ -53,7 +71,7 @@ async fn artifact_owner(db: &LocalDb, output_name: &str) -> Option<String> {
                 .await?;
             rows.next()
                 .await?
-                .map(|row| cairn_core_base::storage::RowExt::opt_text(&row, 0))
+                .map(|row| cairn_core::internal::storage::RowExt::opt_text(&row, 0))
                 .transpose()
         })
     })
@@ -62,12 +80,19 @@ async fn artifact_owner(db: &LocalDb, output_name: &str) -> Option<String> {
     .flatten()
 }
 
+/// The completion contract of a thread-spawned task: the `return` artifact it
+/// was spawned to produce lands on the TASK's job. Without it the job's derived
+/// status is `blocked` on a missing required output, which is exactly where the
+/// live acceptance run stalled.
 #[tokio::test]
 async fn a_thread_task_writes_the_artifact_it_was_spawned_to_produce() {
     let (_temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     seed_thread_with_task(&db).await;
 
-    let home = cairn_core_base::jobs::queries::home_uri_for_job(&db, "j-task")
+    // The address under test is the one the task is actually handed: its home
+    // URI is what every `cairn:~/` write it makes resolves to, so writing
+    // anywhere else would prove nothing about the live failure.
+    let home = cairn_core::internal::jobs::queries::home_uri_for_job(&db, "j-task")
         .await
         .unwrap();
     assert_eq!(
@@ -92,6 +117,8 @@ async fn a_thread_task_writes_the_artifact_it_was_spawned_to_produce() {
     );
 }
 
+/// The task's other job-owned writes land on the task too. A thread's session
+/// and its tasks are different jobs; addressing one must never mutate the other.
 #[tokio::test]
 async fn a_thread_task_owns_its_todos_and_its_session_keeps_its_own() {
     let (_temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
@@ -120,6 +147,8 @@ async fn a_thread_task_owns_its_todos_and_its_session_keeps_its_own() {
     );
 }
 
+/// A task that is not there is reported as missing, by name, under its thread —
+/// not as a lookup for issue zero.
 #[tokio::test]
 async fn an_unknown_thread_task_is_refused_by_its_own_address() {
     let (_temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;

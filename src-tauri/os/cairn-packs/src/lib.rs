@@ -1,3 +1,18 @@
+//! Resource packs: the unit of offering and installing Cairn resources.
+//!
+//! Installing a pack stages its items under `packs/<id>/`, at the same paths
+//! they have in the pack's source, and they are read there (tenet 1434). A
+//! pack's files are never copied out into the workspace and never edited; a
+//! user's own definition is a different file in front of the pack's, resolved
+//! nearest-first by `cairn_config::library`.
+//!
+//! - [`manifest`] describes a pack at its source (native `cairn-pack.yaml`, an
+//!   ingested Claude Code plugin, a bare `SKILL.md`, or bare conventions).
+//! - [`lock`] records what an install put in the workspace, at what version,
+//!   from where.
+//! - [`mcp`] carries a pack's MCP server definitions and the layer they form
+//!   beneath the user's own settings.
+
 pub mod agent_plugin;
 pub mod install;
 pub mod instructions;
@@ -21,6 +36,7 @@ pub use manifest::{ItemRuns, PackFormat, PackItem, PackItemKind, PackManifest};
 use crate::server_config::McpServerConfig;
 use cairn_platform::services::{guarded_resolve_file, guarded_tree_files};
 
+/// Hashing distinguishes absent content from a present empty file or tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContentHash {
     Missing,
@@ -54,6 +70,12 @@ pub fn hash_tree(root: &Path) -> Result<ContentHash, String> {
     Ok(ContentHash::Present(hash_tree_present(root, false)?))
 }
 
+/// Whether a package-relative path is metadata a file browser or archiver
+/// drops into any directory it touches (`.DS_Store`, `__MACOSX/`).
+///
+/// Such files are never content: opening a pack skill in Finder must not fork
+/// it, and exporting a skill must not ship them. `.meta.json` is deliberately
+/// NOT metadata in this sense — it records the provenance of an agent's edit.
 pub fn is_os_metadata_path(relative_path: &Path) -> bool {
     relative_path.components().any(|component| {
         matches!(
@@ -82,6 +104,7 @@ pub fn hash_item_path(kind: PackItemKind, root: &Path, path: &Path) -> Result<Co
     }
 }
 
+/// Hash one MCP definition after recursively sorting every map key.
 pub fn hash_mcp_definition(config: &McpServerConfig) -> Result<String, String> {
     let value = serde_json::to_value(config)
         .map_err(|e| format!("Failed to serialize MCP server definition: {e}"))?;
@@ -91,6 +114,8 @@ pub fn hash_mcp_definition(config: &McpServerConfig) -> Result<String, String> {
     Ok(sha256_bytes(&bytes))
 }
 
+/// Recursively sort every object key, so a value holding `HashMap`s serializes
+/// to the same bytes on every run.
 pub fn canonical_json(value: serde_json::Value) -> serde_json::Value {
     match value {
         serde_json::Value::Array(values) => {
@@ -107,6 +132,9 @@ pub fn canonical_json(value: serde_json::Value) -> serde_json::Value {
     }
 }
 
+/// Content directories a pack may ship. Each is also a directory a user's own
+/// definitions live in, in the workspace or a project, except `services`: a
+/// machine service only ever runs from the app bundle's declaration.
 pub const CONTENT_DIRS: [&str; 7] = [
     "agents",
     "recipes",
@@ -117,12 +145,18 @@ pub const CONTENT_DIRS: [&str; 7] = [
     "workflows",
 ];
 
+/// Content directories a pack may ship that only ever live in a pack: no
+/// user layer defines a credential or provider (see
+/// [`PackItemKind::in_pack_layer`]).
 pub const PACK_LAYER_DIRS: [&str; 2] = [provider::CREDENTIALS_DIR, provider::PROVIDERS_DIR];
 
+/// Where an installed file item lives, relative to the workspace config home:
+/// `packs/<id>/<its path in the pack>`, for every kind.
 pub fn item_destination_rel(pack_id: &str, _kind: PackItemKind, path: &str) -> String {
     format!("{}/{pack_id}/{path}", lock::PACKS_DIR)
 }
 
+/// [`item_destination_rel`] joined onto `config_dir`.
 pub fn item_destination(
     config_dir: &Path,
     pack_id: &str,
@@ -132,10 +166,20 @@ pub fn item_destination(
     config_dir.join(item_destination_rel(pack_id, kind, path))
 }
 
+/// Subdirectory of the app's resource directory holding shipped packs.
 pub const PACKS_SOURCE_DIR: &str = "packs";
 
+/// Machine-local record of the app resource directory the last sync ran from.
+///
+/// Only the desktop resolves the app bundle's resource directory, but the runner
+/// — which owns every `cairn://` read and write — needs it to answer "what does
+/// this app ship?". Recording it here is how the catalog resource finds the
+/// available packs without new cross-process plumbing. It is a path on THIS
+/// machine, so it lives outside the workspace repo's tracked allowlist.
 const SOURCE_DIR_MARKER: &str = ".pack-source";
 
+/// Record `resource_dir` as this workspace's pack source. Written only when it
+/// changes, so a re-sync does not touch the file.
 pub fn record_source_dir(
     fs: &dyn cairn_platform::services::FileSystem,
     resource_dir: &Path,
@@ -153,12 +197,18 @@ pub fn record_source_dir(
     fs.write_str(&marker, &format!("{value}\n"))
 }
 
+/// The app resource directory the last sync of `config_dir` ran from, if it is
+/// still present on this machine.
 pub fn source_dir(config_dir: &Path) -> Option<PathBuf> {
     let recorded = std::fs::read_to_string(config_dir.join(SOURCE_DIR_MARKER)).ok()?;
     let path = PathBuf::from(recorded.trim());
     path.join(PACKS_SOURCE_DIR).is_dir().then_some(path)
 }
 
+/// Every pack shipped in `resource_dir/packs/`, sorted by id.
+///
+/// A directory that fails to resolve as a pack is logged and skipped rather than
+/// failing startup: one malformed pack must not cost a user the rest of them.
 pub fn discover_available_packs(resource_dir: &Path) -> Vec<PackManifest> {
     let root = resource_dir.join(PACKS_SOURCE_DIR);
     let Ok(entries) = std::fs::read_dir(&root) else {
@@ -183,6 +233,12 @@ pub fn discover_available_packs(resource_dir: &Path) -> Vec<PackManifest> {
     packs
 }
 
+/// Record that the user removed an item from whichever installed pack ships
+/// it, so the pack keeps updating around the gap.
+///
+/// Best-effort and side-effect-only: an item no installed pack claims is simply
+/// the user's own content, and a lock that cannot be written is logged rather
+/// than failing a deletion the filesystem has already performed.
 pub fn note_removed_item(config_dir: &Path, kind: PackItemKind, id: &str) {
     if let Some(pack_id) = lock::record_item_removal(
         &cairn_platform::services::RealFileSystem,
@@ -194,16 +250,22 @@ pub fn note_removed_item(config_dir: &Path, kind: PackItemKind, id: &str) {
     }
 }
 
+/// One shipped pack by id, if present.
 pub fn available_pack(resource_dir: &Path, id: &str) -> Option<PackManifest> {
     discover_available_packs(resource_dir)
         .into_iter()
         .find(|pack| pack.id == id)
 }
 
+/// Content hash of every file under `root`, path-and-length framed so a rename
+/// cannot collide with an edit. An unchanged hash is how a sync knows a
+/// pack's source has not moved.
 pub fn content_hash(root: &Path) -> Result<String, String> {
     hash_tree_present(root, false)
 }
 
+/// Every file under `root` as `(prefix/relative path, bytes)`, OS metadata
+/// left out unless asked for.
 pub(crate) fn tree_entries(
     root: &Path,
     prefix: &str,
@@ -233,6 +295,7 @@ pub(crate) fn hash_tree_present(root: &Path, include_os_metadata: bool) -> Resul
     Ok(hash_entries(tree_entries(root, "", include_os_metadata)?))
 }
 
+/// The framed hash of a set of `(path, bytes)` entries, in path order.
 pub(crate) fn hash_entries(mut entries: Vec<(String, Vec<u8>)>) -> String {
     entries.sort_by(|(left, _), (right, _)| left.cmp(right));
 
@@ -297,6 +360,9 @@ mod tests {
         assert!(available_pack(resources, "linear").is_none());
     }
 
+    /// A shipped pack names every service it ships and ships every service it
+    /// names, so a bundle that drops a declaration is caught by the manifest it
+    /// still carries.
     #[test]
     fn shipped_packs_name_exactly_the_services_they_ship() {
         let resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");

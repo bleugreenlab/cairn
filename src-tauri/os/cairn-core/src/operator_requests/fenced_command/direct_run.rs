@@ -140,7 +140,7 @@ pub async fn plan(
         Err(error) => return Some(Err(error)),
     };
     let command = run_command(&target.command, &cwd);
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+    let agent = crate::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .ok()?;
     let resolution = crate::runs::branch::resolve_current_for_read(orch, request)

@@ -1,5 +1,8 @@
+//! Artifact types - typed outputs from jobs.
+
 use serde::{Deserialize, Serialize};
 
+/// Artifact - typed, versioned output from an agent job
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Artifact {

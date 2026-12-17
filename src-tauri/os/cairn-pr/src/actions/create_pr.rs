@@ -1,9 +1,13 @@
+//! Sync an edited `create-pr` artifact's prose into the PR it already produced.
+
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 use cairn_core::merge_requests::context::{db_error, query_mr_context_for_create_pr_artifact_job};
 
+/// Update the local merge-request prose cache after a create-pr artifact edit
+/// has become the PR's source of truth.
 async fn update_merge_request_title_body(
     db: &LocalDb,
     mr_id: &str,
@@ -54,6 +58,7 @@ async fn edit_github_pr_title_body(
     ))
 }
 
+/// The branch a merge-request row publishes from.
 async fn source_branch_for_merge_request(db: &LocalDb, mr_id: &str) -> Result<String, String> {
     db.query_text(
         "SELECT source_branch FROM merge_requests WHERE id = ?1",
@@ -65,14 +70,20 @@ async fn source_branch_for_merge_request(db: &LocalDb, mr_id: &str) -> Result<St
     .ok_or_else(|| format!("merge request {mr_id} has no source branch to publish"))
 }
 
+/// Resolve the branch a merge request publishes from and push it through the
+/// recovering wrapper every managed push uses. Returns the branch published
+/// and the head origin holds for it after the push (`None` without an
+/// origin); the error names the branch.
 async fn publish_merge_request_branch(
     orch: &Orchestrator,
     repo_path: &str,
     mr_id: &str,
 ) -> Result<(String, Option<String>), String> {
     let branch = source_branch_for_merge_request(&orch.db.local, mr_id).await?;
-    let store =
-        cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(repo_path));
+    let store = cairn_core::internal::jj::project_store_dir(
+        &orch.config_dir,
+        std::path::Path::new(repo_path),
+    );
     let head = cairn_core::internal::orchestrator::base_advance::publish_managed_branch_from_host(
         orch, &store, &branch,
     )
@@ -81,6 +92,18 @@ async fn publish_merge_request_branch(
     Ok((branch, head))
 }
 
+/// Publish the branch behind an already-open PR before its prose is re-synced.
+///
+/// Re-writing a `create-pr` artifact is the sanctioned trigger for publishing a
+/// builder's branch, and the affordance docs tell agents so. Without this the
+/// artifact edit moved only the PR's title and body: a builder that pushed
+/// review fixes and re-saved its artifact left the PR presenting the pre-fix
+/// tree as its reviewable, mergeable version, and a coordinator merging on first
+/// sight of the artifact ships code the review already invalidated.
+///
+/// Fails closed. This is external state other people and agents act on, so
+/// "could not publish" must not be reported as a completed sync. Answers the
+/// head origin holds after the push.
 async fn publish_branch_for_artifact_sync(
     orch: &Orchestrator,
     repo_path: &str,
@@ -97,6 +120,9 @@ async fn publish_branch_for_artifact_sync(
         })
 }
 
+/// What a failed `action:"publish"` leaves to do. A convergence refusal means
+/// origin holds history this branch does not share, which Cairn will not
+/// overwrite on its own; anything else is a cause the reply has just named.
 fn publish_failure_remedy(error: &str) -> &'static str {
     if error.contains("stale publication recovery refused") {
         "GitHub holds a copy of this branch whose history this branch does not share, so Cairn \
@@ -108,6 +134,10 @@ fn publish_failure_remedy(error: &str) -> &'static str {
     }
 }
 
+/// How a node's pull request was resolved. A resolved pull request's create-pr
+/// artifact is sealed: it is the record of what merged (or closed), so nothing
+/// writes a new version of it or pushes its prose or branch again. A reopened
+/// pull request stays sealed; its follow-up is a new execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Sealed {
     Merged,
@@ -115,6 +145,9 @@ pub enum Sealed {
 }
 
 impl Sealed {
+    /// The seal a row's recorded status and last-fetched GitHub state imply.
+    /// Either side saying merged is a merge; GitHub can merge a pull request
+    /// the row recorded closed.
     fn of(status: Option<&str>, github_state: Option<&str>) -> Option<Self> {
         let github = github_state.map(str::to_ascii_lowercase);
         if status == Some("merged") || github.as_deref() == Some("merged") {
@@ -135,6 +168,8 @@ impl Sealed {
     }
 }
 
+/// The merge request's recorded lifecycle, read before anything is written,
+/// pushed or edited.
 pub(super) async fn recorded_seal(db: &LocalDb, mr_id: &str) -> Result<Option<Sealed>, String> {
     db.query_opt(
         "SELECT status, github_state FROM merge_requests WHERE id = ?1",
@@ -146,6 +181,7 @@ pub(super) async fn recorded_seal(db: &LocalDb, mr_id: &str) -> Result<Option<Se
     .map(|row| row.and_then(|(status, github)| Sealed::of(status.as_deref(), github.as_deref())))
 }
 
+/// `cairn://p/KEY/N` for a node URI `cairn://p/KEY/N/EXEC/NODE`.
 pub(super) fn issue_uri_of(node_uri: &str) -> Option<String> {
     let rest = node_uri.strip_prefix("cairn://p/")?;
     let mut parts = rest.splitn(3, '/');
@@ -158,6 +194,9 @@ pub use cairn_core::merge_requests::artifact_sync::{
     DeferredPrSync, DeferredPrSyncOutcome, GatedAct, DEFERRED_PR_SYNC_PENDING,
 };
 
+/// The one refusal of a write to a sealed create-pr artifact. It names the
+/// route a follow-up takes, because a second pull request from the node whose
+/// pull request already resolved is exactly what the seal exists to stop.
 pub(crate) fn sealed_refusal(
     node_uri: Option<&str>,
     pr_number: Option<i32>,
@@ -188,19 +227,41 @@ pub(crate) fn sealed_refusal(
     )
 }
 
+/// What [`ensure_pr_artifact_writable`] established, when it did not refuse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrGate {
+    /// Nothing stands in the way: there is no pull request yet, it is local,
+    /// only the record was asked and calls it open, or GitHub confirmed it open.
     Writable,
+    /// GitHub could not be reached, so whether the pull request is still open
+    /// is unknown. Only a local act gets this answer; the caller stores and
+    /// holds publication ([`super::forge_wait`]) instead of publishing.
     Unreachable(cairn_core::github::reachability::ForgeUnreachable),
 }
 
+/// The one gate on every write of a create-pr artifact: a new version, a
+/// publish of its branch, or a sync of its prose into the pull request.
+///
+/// The recorded state answers first and costs no network call. A pull request
+/// the record calls open is then read live from GitHub when `live` is set,
+/// unconditionally: `github_fetched_at` dates the last fetch that changed
+/// something, not the last look, so no stored timestamp can say the record is
+/// fresh. A read GitHub answered with a merge or close refuses, because a
+/// stale "open" is how a merged pull request's record came to be rewritten.
+/// A read that never reached GitHub refuses only an act on GitHub; a local act
+/// is told [`PrGate::Unreachable`]. `live` is unset only where network I/O must
+/// not run (under a store lock); the deferred sync re-gates live.
+///
+/// A job with no merge request yet is writable: its first pull request has not
+/// opened. `act` is what the caller was about to do, which a refusal says did
+/// not happen.
 pub async fn ensure_pr_artifact_writable(
     orch: &Orchestrator,
     job_id: &str,
     live: bool,
     act: GatedAct,
 ) -> Result<PrGate, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let owned_job_id = job_id.to_string();
@@ -222,8 +283,9 @@ pub async fn ensure_pr_artifact_writable(
     let Some(pr_number) = mr.github_pr_number.filter(|_| live && !mr.is_local) else {
         return Ok(PrGate::Writable);
     };
-    // WHY: the read uses the GitHub App; a missing installation is refused here,
-    // not parked as a forge wait.
+    // The live read goes through the GitHub App even though the prose edit runs
+    // through `gh`. A missing installation is fixed in GitHub's settings, where
+    // retrying does nothing, so it is told apart before the read is attempted.
     let owner = cairn_core::github::credentials::get_owner_repo_for_pr(&mr.pr_url, &mr.repo_path)
         .map(|(owner, _)| owner)
         .map_err(|error| unconfirmed_refusal(pr_number, Unconfirmed::UnknownOwner(error), act))?;
@@ -236,8 +298,8 @@ pub async fn ensure_pr_artifact_writable(
             act,
         ));
     }
-    // WHY: the snapshot records any merge or close it observes, and the refusal below
-    // depends on that write.
+    // The snapshot's own observation of a merge or close records it, so the
+    // refusal below and the row agree.
     let snapshot = match crate::actions::refresh::pr_snapshot_for_job(
         orch,
         &mr.job_id,
@@ -247,6 +309,14 @@ pub async fn ensure_pr_artifact_writable(
     {
         Ok(snapshot) => snapshot,
         Err(error) => {
+            // Where the two cases part. Storing a version, or syncing one
+            // already stored, changes nothing on GitHub until it is published,
+            // so a read that never reached GitHub lets it store and hold its
+            // publication; the forge settlement publishes it only once GitHub
+            // confirms the pull request open, and never over a merged or
+            // closed one. Publishing the branch acts on GitHub at once and
+            // stays refused, as does `action:"merge"`, whose landing refuses
+            // on its own when the pull request's state cannot be read.
             let unreachable = cairn_core::github::reachability::ForgeUnreachable::find_in(&error);
             if let (Some(unreachable), GatedAct::NewVersion | GatedAct::ProseSync) =
                 (unreachable, act)
@@ -266,9 +336,15 @@ pub async fn ensure_pr_artifact_writable(
     }
 }
 
+/// Why a pull request the record calls open could not be confirmed open. Each
+/// cause carries its own remedy, because the gate fails closed on all of them.
 enum Unconfirmed {
+    /// The pull request's URL named no repository owner.
     UnknownOwner(String),
+    /// No GitHub App installation covers the owner, so there is no credential
+    /// to read the pull request with.
     NotInstalled { owner: String, detail: String },
+    /// The read was attempted and GitHub did not answer it.
     Unanswered(String),
 }
 
@@ -311,6 +387,7 @@ fn unconfirmed_refusal(pr_number: i32, cause: Unconfirmed, act: GatedAct) -> Str
     )
 }
 
+/// [`sealed_refusal`] addressed from the node `job_id` belongs to.
 async fn refusal_for_job(
     db: &LocalDb,
     job_id: &str,
@@ -322,11 +399,21 @@ async fn refusal_for_job(
     sealed_refusal(node_uri.as_deref(), pr_number, sealed, act)
 }
 
+/// What a live re-read after the push establishes about the pull request.
 struct RefreshedAfterPublish<'a> {
     summary: String,
+    /// The refresh's own comparison of the PR head with the branch head. It is
+    /// `Unknown` for a pull request no longer open, and whenever the comparison
+    /// could not run.
     heads: &'a crate::publication::HeadComparison,
 }
 
+/// The reply to a successful push. It claims the pull request holds the
+/// branch only when the refresh's comparison found the heads `Equal`; otherwise
+/// it says what the push did and keeps the divergence, or the uncertainty, the
+/// refresh found. The branch can move again between the push and the re-read
+/// (a seal, a base advance), so the pushed commit is named from origin, not
+/// from the bookmark.
 fn publish_outcome_message(
     branch: &str,
     origin_tip: Option<&str>,
@@ -369,6 +456,22 @@ fn publish_outcome_message(
     }
 }
 
+/// `action:"publish"` on a PR artifact: publish the branch behind the job's
+/// OPEN pull request at its current head, then re-read the pull request and
+/// report what it verifiably holds.
+///
+/// This is the lever an agent reaches for when the artifact warns that the pull
+/// request holds an older head than the branch, instead of committing again to
+/// force a push. The publish self-heals a stale or untracked origin copy of the
+/// branch that shares its history, and refuses one that does not.
+///
+/// Refused without pushing unless the pull request is bound and open, both as
+/// recorded and as GitHub reports it live ([`ensure_pr_artifact_writable`]):
+/// publishing the branch of a merged or closed pull request could recreate a
+/// remote branch removed on purpose.
+///
+/// A commit barrier first: commits earlier batches sealed on the branch but
+/// could not publish are republished, so the push carries them.
 pub async fn publish_pr_branch_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -409,7 +512,7 @@ async fn publish_pr_branch_past_barrier(
         .await
         .map_err(|error| format!("{error}. {}", publish_failure_remedy(&error)))?;
 
-    let origin_tip = cairn_core_base::git::origin_branch_tip(
+    let origin_tip = cairn_core::internal::git::origin_branch_tip(
         &*orch.services.git,
         std::path::Path::new(&mr.repo_path),
         &branch,
@@ -436,6 +539,17 @@ async fn publish_pr_branch_past_barrier(
     ))
 }
 
+/// Sync an edited `create-pr` artifact into the already-open PR it produced:
+/// publish the branch, then update the prose.
+///
+/// A builder can rewrite its `create-pr` artifact after a PR node/action has
+/// opened the live PR. In that case the artifact is the source of truth the
+/// reviewer should see — both its *tree* and its prose — so the branch is
+/// published to origin first and only then are GitHub and the local
+/// `merge_requests` cache updated.
+///
+/// `artifact_id` is the stored `create-pr` version whose `title` and `body`
+/// these are.
 pub async fn sync_create_pr_artifact_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -448,12 +562,15 @@ pub async fn sync_create_pr_artifact_for_job(
         .map(Option::flatten)
 }
 
+/// A branch a write already pushed, and the head origin held after its push.
 #[derive(Debug, Clone, Copy)]
 pub struct PublishedBranch<'a> {
     pub branch: &'a str,
     pub head: Option<&'a str>,
 }
 
+/// How many times [`complete_deferred_pr_sync`] re-syncs when a newer artifact
+/// version lands while it is editing the pull request.
 const DEFERRED_PR_SYNC_ATTEMPTS: usize = 3;
 
 pub(super) async fn latest_artifact_version(
@@ -461,7 +578,7 @@ pub(super) async fn latest_artifact_version(
     job_id: &str,
     output_name: &str,
 ) -> Result<(String, i32, serde_json::Value), String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = cairn_core::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let (job_id, output_name) = (job_id.to_string(), output_name.to_string());
@@ -491,6 +608,23 @@ pub(super) async fn latest_artifact_version(
     Ok((row.0, row.1, data))
 }
 
+/// Sync a deferred create-pr artifact into its pull request. Runs with no store
+/// lock or branch reservation held. `published` is a branch the write already
+/// pushed after releasing the lock; it is not pushed again, and the head its
+/// push left on origin is the one submitted.
+///
+/// The pull request always receives the artifact's latest version, and only
+/// while the deferred one is still the latest when the sync starts: a newer
+/// version is that version's own write to sync. A version that lands during the
+/// edit is followed, a bounded number of times, so an older edit never has the
+/// last word on the pull request's prose.
+///
+/// The outcome is the deferred version's own, and once its sync has settled
+/// nothing that happens to a newer version replaces it. Following a newer
+/// version edits its prose only: that version's write publishes its branch and
+/// records its submission, and this write's push is no evidence for it. A
+/// newer version that does not reach the pull request is named beside the
+/// outcome.
 pub async fn complete_deferred_pr_sync(
     orch: &Orchestrator,
     deferral: &DeferredPrSync,
@@ -503,6 +637,10 @@ pub async fn complete_deferred_pr_sync(
             by_version: version,
         });
     }
+    // The version was stored under a store lock, where only the recorded
+    // state could be checked. GitHub answers before its prose is pushed;
+    // a merge seen here restores the record and keeps this version as a
+    // post-merge draft.
     if let PrGate::Unreachable(unreachable) =
         ensure_pr_artifact_writable(orch, &deferral.job_id, true, GatedAct::ProseSync).await?
     {
@@ -535,6 +673,10 @@ pub async fn complete_deferred_pr_sync(
     })
 }
 
+/// Put on the pull request each `create-pr` version written after `synced_id`
+/// while its sync ran, a bounded number of times. Prose only: a newer version's
+/// hold, publication and submission are its own write's. The error says why
+/// the latest version is not on the pull request.
 async fn follow_newer_versions(
     orch: &Orchestrator,
     deferral: &DeferredPrSync,
@@ -565,6 +707,7 @@ async fn follow_newer_versions(
                          to sync it"
                     ));
                 };
+                // Held, it is synced once GitHub answers.
                 return super::forge_wait::hold_prose_for_job(
                     orch,
                     &deferral.job_id,
@@ -615,6 +758,10 @@ async fn hold_deferred(
         .map(|reply| DeferredPrSyncOutcome::Held { reply })
 }
 
+/// Publish the branch behind `job_id`'s pull request and edit its prose to
+/// `title` and `body`, the content of `create-pr` version `artifact_id`. The
+/// submission it then records cites that version and the head this sync's push
+/// (or `published`'s) left on origin.
 pub(super) async fn sync_pr_prose(
     orch: &Orchestrator,
     job_id: &str,
@@ -639,8 +786,9 @@ pub(super) async fn sync_pr_prose(
     let Some(published_head) = edited.published_head else {
         return Ok(Some(None));
     };
-    // WHY: the head this push answered, not a later read of origin, which a concurrent
-    // write may have moved.
+    // The head this sync's push answered becomes the job's submission, never a
+    // later read of origin or the bookmark, which a concurrent write may have
+    // moved since; and only while `artifact_id` is still the latest version.
     let outcome = cairn_core::merge_requests::submission::submit_after_publish(
         orch,
         &orch.db.local,
@@ -652,17 +800,27 @@ pub(super) async fn sync_pr_prose(
     Ok(Some(Some(outcome)))
 }
 
+/// Whether a prose edit publishes the branch first.
 #[derive(Clone, Copy)]
 enum BranchPush<'a> {
+    /// Push the branch, or take `published`'s push, and report the head it
+    /// left on origin.
     Publish(Option<PublishedBranch<'a>>),
+    /// Edit the prose only.
     Leave,
 }
 
+/// A pull request whose prose was edited.
 struct EditedProse {
+    /// The job owning the merge request.
     owner_job_id: String,
+    /// What the publish left on origin; `None` when the branch was left alone.
     published_head: Option<cairn_core::merge_requests::submission::PublishedHead>,
 }
 
+/// Edit the prose of `job_id`'s pull request on GitHub and in its row, after
+/// publishing its branch when `push` asks. `None` when the job has no pull
+/// request.
 async fn edit_pr_prose(
     orch: &Orchestrator,
     job_id: &str,
@@ -686,7 +844,9 @@ async fn edit_pr_prose(
     else {
         return Ok(None);
     };
-    // WHY: a merge can be recorded between the gate and this edit.
+    // Every caller has passed the gate already; the recorded seal is checked
+    // again here because a merge can be recorded between the gate and this
+    // edit, and an edit of a merged pull request rewrites its record.
     if let Some(sealed) = recorded_seal(&orch.db.local, &mr_context.mr_id).await? {
         return Err(refusal_for_job(
             &orch.db.local,
@@ -698,6 +858,8 @@ async fn edit_pr_prose(
         .await);
     }
 
+    // Only a bound remote PR has a head to advance; a local-only change has no
+    // origin to publish to and nothing external reading it.
     let mut published_head = match push {
         BranchPush::Publish(_) => {
             Some(cairn_core::merge_requests::submission::PublishedHead::Local)
@@ -708,6 +870,8 @@ async fn edit_pr_prose(
         if let BranchPush::Publish(published) = push {
             let source = source_branch_for_merge_request(&orch.db.local, &mr_context.mr_id).await?;
             let already_published = published.filter(|published| published.branch == source);
+            // A settlement's claim is re-read before each act on GitHub; once
+            // another pass has taken it, this one stops without acting.
             if let Some(fence) = fence {
                 fence.check().await?;
             }
@@ -755,6 +919,7 @@ async fn edit_pr_prose(
     }))
 }
 
+/// Edit a bound pull request's title and body on GitHub.
 async fn edit_pull_request_prose(
     orch: &Orchestrator,
     repo_path: &str,
@@ -776,6 +941,9 @@ async fn edit_pull_request_prose(
     }
 }
 
+/// Put a resolved pull request's merged prose back on GitHub and in its row,
+/// after Cairn itself pushed a post-merge draft over it. The seal's gate never
+/// sees this edit: it restores the record the gate protects.
 pub(super) async fn restore_pull_request_prose(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -789,11 +957,14 @@ pub(super) async fn restore_pull_request_prose(
     update_merge_request_title_body(db, mr_id, title, body, chrono::Utc::now().timestamp()).await
 }
 
+/// Lets an integration test stand in for `gh pr edit` on one repository and
+/// observe the locks held at the moment the pull request would be edited.
 #[cfg(any(test, feature = "test-utils"))]
 pub mod prose_edit_seam {
     use std::collections::HashMap;
     use std::sync::{Arc, LazyLock, Mutex};
 
+    /// What was held when a pull-request edit ran.
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub struct ProseEditProbe {
         pub pr_number: i32,
@@ -807,6 +978,7 @@ pub mod prose_edit_seam {
     type Installed = (Script, Arc<Mutex<Vec<ProseEditProbe>>>);
     static SEAMS: LazyLock<Mutex<HashMap<String, Installed>>> = LazyLock::new(Default::default);
 
+    /// The installed stand-in; dropping it removes it.
     pub struct ProseEdits {
         repo_path: String,
         probes: Arc<Mutex<Vec<ProseEditProbe>>>,
@@ -824,6 +996,8 @@ pub mod prose_edit_seam {
         }
     }
 
+    /// Answer every pull-request edit for the checkout at `repo_path` with
+    /// `script` instead of running `gh`.
     pub fn install(
         repo_path: &std::path::Path,
         script: impl Fn(&ProseEditProbe) -> Result<(), String> + Send + Sync + 'static,
@@ -846,7 +1020,7 @@ pub mod prose_edit_seam {
         body: Option<&str>,
     ) -> Option<Result<(), String>> {
         let (script, probes) = SEAMS.lock().unwrap().get(repo_path).cloned()?;
-        let store = cairn_core_base::jj::project_store_dir(
+        let store = cairn_core::internal::jj::project_store_dir(
             &orch.config_dir,
             std::path::Path::new(repo_path),
         );
@@ -874,8 +1048,8 @@ mod tests {
         migrated_db, seed_local_open_merge_request, seed_remote_open_merge_request,
         test_orchestrator,
     };
-    use cairn_core_base::services::testing::MockGitClient;
-    use cairn_core_base::storage::RowExt;
+    use cairn_core::internal::services::testing::MockGitClient;
+    use cairn_core::internal::storage::RowExt;
 
     #[tokio::test(flavor = "current_thread")]
     async fn sync_create_pr_artifact_updates_local_merge_request_cache() {
@@ -915,6 +1089,11 @@ mod tests {
         assert_eq!(row.1, "Updated PR body");
     }
 
+    /// Re-saving the artifact is the sanctioned trigger for publishing a
+    /// builder's branch, so a sync that cannot publish must NOT report success.
+    /// Reporting `Ok` here is how two pull requests came to present their
+    /// pre-review trees as the reviewable version while their branches carried
+    /// the fixes.
     #[tokio::test(flavor = "current_thread")]
     async fn sync_create_pr_artifact_fails_closed_when_the_branch_cannot_be_published() {
         let db = migrated_db().await;
@@ -927,6 +1106,10 @@ mod tests {
             .expect_err("an unpublishable branch must not report a completed sync");
     }
 
+    /// A merged or closed pull request's branch is never published: the refusal
+    /// comes from the recorded state, before any push is attempted (reaching
+    /// the push here would fail with "could not publish", since the fixture has
+    /// no store). It is the seal's one refusal, route included.
     #[tokio::test(flavor = "current_thread")]
     async fn publish_refuses_a_merged_or_closed_pull_request_without_pushing() {
         for (column, value, outcome) in [
@@ -960,6 +1143,7 @@ mod tests {
         }
     }
 
+    /// Without a bound pull request there is no head to advance.
     #[tokio::test(flavor = "current_thread")]
     async fn publish_refuses_an_unbound_change_without_pushing() {
         let db = migrated_db().await;

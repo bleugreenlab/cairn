@@ -1,9 +1,9 @@
 use super::payload::Patch;
 use super::*;
+use crate::db::DbState;
 use crate::orchestrator::OrchestratorBuilder;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::SearchIndex;
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::SearchIndex;
 use cairn_db::storage::metrics::{AlertOp, ReadingStatus};
 
 const CADENCE_MS: i64 = 300_000;
@@ -22,7 +22,7 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
 /// `storage` (active, never run), `old` (closed, with a session and a run)
 /// and `idle` (active, never run).
 async fn fixture(name: &str) -> (Orchestrator, Arc<LocalDb>) {
-    let local = cairn_core_base::storage::migrated_test_db(name).await;
+    let local = crate::storage::migrated_test_db(name).await;
     local
         .execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -935,7 +935,7 @@ async fn documented_queue_metrics_read_through_the_typed_evaluator() {
         let db = db.clone();
         async move {
             crate::resource_support::sql_policy::validate_read_only_sql(&sql).unwrap();
-            let read = cairn_core_base::storage::AdHocRead {
+            let read = crate::storage::AdHocRead {
                 bound: std::time::Duration::from_secs(5),
                 on_behalf_of: None,
             };

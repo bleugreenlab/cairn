@@ -1,9 +1,14 @@
+//! Project metrics through the real resource surface: a definition is
+//! validated by the database and by one trial read as its definer, a
+//! scheduled read runs as the owner thread's own read-only `cairn://db` read,
+//! and the collection and the metric render what was kept.
+
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::orchestrator::wakes::measures::thread_read_request;
 use cairn_core::internal::orchestrator::wakes::metrics::*;
 use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core::internal::services::testing::TestServicesBuilder;
+use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use std::sync::Arc;
 
@@ -17,8 +22,10 @@ fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
     .build()
 }
 
+/// Project `p` with an active thread `execution` that has a run, and a
+/// `samples` table with two rows.
 async fn fixture(name: &str) -> (Orchestrator, Arc<LocalDb>) {
-    let local = cairn_core_base::storage::migrated_test_db(name).await;
+    let local = cairn_core::internal::storage::migrated_test_db(name).await;
     local
         .execute_script(
             "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);
@@ -95,6 +102,7 @@ async fn an_sql_metric_is_checked_when_defined_and_read_as_its_owner_on_schedule
         .unwrap_err();
         assert!(error.contains(refusal), "{sql}: {error}");
     }
+    // The trial read is not stored.
     define_metric(
         &orch,
         &request,
@@ -132,6 +140,8 @@ async fn an_sql_metric_is_checked_when_defined_and_read_as_its_owner_on_schedule
         vec![("ok".to_string(), Some(2.0), Some(2), None)]
     );
 
+    // A statement that would write is refused at evaluation too, and writes
+    // nothing: the read is the owner's own read-only read, never more.
     db.execute(
         "UPDATE metrics SET sql = 'DELETE FROM samples', next_due_at_ms = 0 WHERE name = 'samples.count'",
         (),
@@ -257,6 +267,8 @@ async fn metric_projection_bounds_trends_and_seeks_past_reading_ties() {
     assert_eq!(older["readings"][0]["value"], 23.0);
     assert_eq!(older["readings"][1]["value"], 22.0);
 
+    // Retired metrics still expose their recorded events, without inventing a
+    // current rule. Ties are resolved by event ID, independent of chart range.
     db.execute_script(
         "UPDATE metrics SET status = 'retired', retired_at_ms = 9999 WHERE name = 'beta';
          WITH RECURSIVE events(i) AS (
@@ -294,6 +306,9 @@ async fn metric_projection_bounds_trends_and_seeks_past_reading_ties() {
     assert!(next["alerts"]["cursor"].is_null());
 }
 
+/// A thread's service pushes as its owning thread by stable id: after the
+/// owner is renamed and another thread takes its old name, the service can
+/// push only to its own thread's metric, never to the new namesake's.
 #[tokio::test]
 async fn a_services_push_follows_its_owner_by_id_not_by_name() {
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
@@ -339,6 +354,7 @@ async fn a_services_push_follows_its_owner_by_id_not_by_name() {
     .await
     .unwrap();
 
+    // The service's run still carries the owner's old name beside its id.
     orch.project_services.runs.insert(
         "service-run",
         ServiceRun {
@@ -385,6 +401,8 @@ async fn a_services_push_follows_its_owner_by_id_not_by_name() {
     );
 }
 
+/// Only the desktop operator's origin writes as the operator: a request with
+/// no run, or an unverified local one, may neither define nor push.
 #[tokio::test]
 async fn only_the_desktop_operator_writes_without_a_run() {
     use cairn_common::protocol::DispatchOrigin;
@@ -463,6 +481,7 @@ mod pending_validation {
     const CONTAINING: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const OLDER: &str = "cccccccccccccccccccccccccccccccccccccccc";
 
+    /// `CONTAINING` contains `MERGED`; `OLDER` contains nothing.
     struct Graph;
 
     impl Containment for Graph {
@@ -488,6 +507,7 @@ mod pending_validation {
         }
     }
 
+    /// The metrics fixture, with issue 7 merged as `MERGED`.
     async fn merged_fixture(name: &str) -> (Orchestrator, Arc<LocalDb>) {
         let (orch, db) = fixture(name).await;
         let job = db
@@ -509,6 +529,8 @@ mod pending_validation {
         (orch, db)
     }
 
+    /// Accepted as a definition naming issue 7 is when the running build
+    /// lacks what `sql` reads.
     async fn insert_pending(db: &LocalDb, name: &str, sql: &str) -> i64 {
         let new = NewMetric {
             project_id: "p".into(),
@@ -597,7 +619,7 @@ mod pending_validation {
     }
 
     struct At(i64);
-    impl cairn_core_base::services::Clock for At {
+    impl cairn_core::internal::services::Clock for At {
         fn now(&self) -> i64 {
             self.0
         }
@@ -606,6 +628,8 @@ mod pending_validation {
         }
     }
 
+    /// The real SQL resource reads only after deployment and captures the
+    /// frozen criterion's baseline in the same write as the first reading.
     #[tokio::test]
     async fn a_pending_metric_baselines_its_frozen_criterion_on_the_first_reading() {
         use cairn_core::internal::orchestrator::wakes::measures::{
@@ -757,6 +781,9 @@ mod pending_validation {
         assert!(owner_messages(&db).await.is_empty());
     }
 
+    /// At the boot containing its issue, a query that still does not prepare,
+    /// or that prepares but whose trial read fails, is marked invalid, tells
+    /// its owner once with the error, and is never read.
     #[tokio::test]
     async fn a_pending_metric_still_invalid_at_its_boot_tells_its_owner_once() {
         let (orch, db) = merged_fixture("metrics-pending-fail.db").await;

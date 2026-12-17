@@ -1,9 +1,30 @@
+//! Whether a file still parses: the gate a replay or a landing passes before any
+//! tree reaches a branch tip.
+//!
+//! A line merge cannot see syntax. Two branches that each append to the same
+//! bracketed list can merge "cleanly" into a file that closes the list twice,
+//! and nothing downstream of the merge notices until a build fails on the
+//! default branch. This module answers the one question a merge cannot: does the
+//! merged text still parse in its own language?
+//!
+//! Parsing is in process and exact. Rust goes through `syn`, which implements
+//! the real grammar; JSON, YAML, and TOML go through their serde parsers. A path
+//! in any other language is not gated, which is a statement about what this
+//! instrument can see, not a verdict that the file is fine.
+//!
+//! Formatting is deliberately out of scope: a merge that leaves a file parseable
+//! but unformatted is the advisory `rust-fmt` lane's business, and refusing a
+//! replay over whitespace would be a gate that stops work it cannot justify.
+
 use std::fmt;
 
+/// One file that does not parse, located at the parser's first error.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParseFailure {
     pub path: String,
+    /// 1-based line of the first error.
     pub line: usize,
+    /// 1-based column of the first error.
     pub column: usize,
     pub message: String,
 }
@@ -18,6 +39,7 @@ impl fmt::Display for ParseFailure {
     }
 }
 
+/// The languages the gate can parse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Language {
     Rust,
@@ -37,10 +59,13 @@ fn language_of(path: &str) -> Option<Language> {
     }
 }
 
+/// Whether the gate can say anything about this path at all.
 pub fn is_gated(path: &str) -> bool {
     language_of(path).is_some()
 }
 
+/// The first parse error in `text`, read as the language `path` names. `None`
+/// when it parses, and also when the path's language is not gated.
 pub fn parse_failure(path: &str, text: &str) -> Option<ParseFailure> {
     let (line, column, message) = match language_of(path)? {
         Language::Rust => {
@@ -71,6 +96,10 @@ pub fn parse_failure(path: &str, text: &str) -> Option<ParseFailure> {
     })
 }
 
+/// `syn` lexes before it parses, and a lex failure carries proc-macro2's
+/// generic wording. Its span still points at the offending token, so the
+/// message is the only thing worth rewording: a doubled or missing bracket is
+/// by far the likeliest cause after a merge.
 fn rust_message(error: &syn::Error) -> String {
     let message = error.to_string();
     if message == "cannot parse string into token stream" {
@@ -80,6 +109,11 @@ fn rust_message(error: &syn::Error) -> String {
     }
 }
 
+/// JSON with comments and trailing commas (a `tsconfig.json`, editor settings)
+/// read as the JSON it denotes. Comments and trailing commas become spaces, so
+/// every line and column stays where it was; strict JSON is unchanged. A merge
+/// that splices a bracket is still caught, and a branch that adds a comment to
+/// such a file is not refused for it.
 fn jsonc_as_json(text: &str) -> String {
     let bytes = text.as_bytes();
     let mut out = bytes.to_vec();
@@ -138,6 +172,7 @@ fn jsonc_as_json(text: &str) -> String {
     String::from_utf8(out).unwrap_or_else(|_| text.to_string())
 }
 
+/// YAML may carry several `---` documents; each must parse.
 fn yaml_failure(text: &str) -> Option<(usize, usize, String)> {
     use serde::Deserialize as _;
     for document in serde_yaml::Deserializer::from_str(text) {
@@ -152,6 +187,7 @@ fn yaml_failure(text: &str) -> Option<(usize, usize, String)> {
     None
 }
 
+/// 1-based line and column of a byte offset.
 fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
     let before = &text[..offset.min(text.len())];
     let line = before.matches('\n').count() + 1;
@@ -164,6 +200,7 @@ fn line_and_column(text: &str, offset: usize) -> (usize, usize) {
     (line, column)
 }
 
+/// Parser messages can run to several lines; a refusal names the first.
 fn first_line(message: &str) -> String {
     message
         .lines()
@@ -192,6 +229,7 @@ mod tests {
             "fn pins() {\n    check(&[\n        \"a\",\n    ],\n        \"b\",\n    ]);\n}\n";
         let failure =
             parse_failure("src/lib.rs", text).expect("the doubled closing must not parse");
+        // The lexer stops at the closing bracket with nothing left to close.
         assert_eq!((failure.line, failure.column), (6, 5), "{failure}");
     }
 

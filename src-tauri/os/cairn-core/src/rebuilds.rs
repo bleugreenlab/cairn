@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use cairn_db::storage::rebuilds::{self as ledger, IngestionFault, RebuildRecord, RebuildStall};
 use serde_json::Value;
 
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 // Slice one's journals are intentionally readable, but only their owner writes.
 // Owner rw[x] is required; group/world may read (and traverse directories),

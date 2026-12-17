@@ -1070,10 +1070,10 @@ mod tests {
     /// subtree `project_store_dir` keys off). No jj binary required: the lock key
     /// is pure path + map logic.
     async fn orch_with_config(db_name: &str, config_dir: std::path::PathBuf) -> Orchestrator {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
-        let db = cairn_core_base::storage::migrated_test_db(db_name).await;
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
+        let db = crate::storage::migrated_test_db(db_name).await;
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().build());
@@ -1718,7 +1718,7 @@ impl Orchestrator {
     }
 
     /// Admission for a git import into `guard`'s store. Returns the bookmarks
-    /// the import must preserve ([`cairn_core_base::jj::JjEnv::preserving_import_bookmarks`]):
+    /// the import must preserve ([`crate::jj::JjEnv::preserving_import_bookmarks`]):
     /// every one reserved by someone other than `owned`.
     ///
     /// A preserving import neither reads a preserved name's Git ref nor
@@ -1735,7 +1735,7 @@ impl Orchestrator {
         owned: Option<&BranchReservation>,
     ) -> Result<Vec<String>, ReservedElsewhere> {
         let store = guard.store_path();
-        if !cairn_core_base::jj::is_jj_dir(store) {
+        if !crate::jj::is_jj_dir(store) {
             self.reserved_elsewhere(guard, owned)?;
             return Ok(Vec::new());
         }
@@ -1831,7 +1831,7 @@ impl Orchestrator {
 // refuse foreign reservations before anything is mutated.
 
 use crate::orchestrator::base_advance::preparation::{self, BusyReason, PreparationRefusal};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Witness that, under the borrowed store guard, `branch` is reserved by the
 /// caller and owes no acceptance. Minted only by
@@ -2195,7 +2195,7 @@ async fn read_owed_bookmarks(store: &Path, owed: &[(String, String)]) -> Vec<Owe
     let read = tokio::task::spawn_blocking(move || {
         rows.into_iter()
             .map(|(acceptance_id, branch)| OwedBranch {
-                copies: cairn_core_base::jj::read_local_branch_state(&store, &branch)
+                copies: crate::jj::read_local_branch_state(&store, &branch)
                     .map(|state| (state.bookmark, state.git_ref)),
                 acceptance_id,
                 branch,

@@ -1,3 +1,5 @@
+//! Moved from cairn-core `orchestrator/decide.rs` (`tests`).
+
 use cairn_core::internal::orchestrator::decide::testing::*;
 use cairn_core::internal::orchestrator::decide::OfferView;
 use cairn_core::models::decision::MeasuredBy;

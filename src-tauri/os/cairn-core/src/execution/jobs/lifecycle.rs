@@ -43,7 +43,7 @@ pub(super) fn deliver_prepared_warm_continuation(
     orch: &Orchestrator,
     owning_db: &Arc<LocalDb>,
     run_id: &str,
-    launch: &cairn_core_base::storage::PreparedOrdinaryLaunch,
+    launch: &crate::storage::PreparedOrdinaryLaunch,
     project_id: &str,
 ) -> Result<(), String> {
     let turn_id = launch.turn_id.as_str();
@@ -71,7 +71,7 @@ pub(super) fn deliver_prepared_warm_continuation(
     })?;
     let image_project_id = project_id.to_string();
     let prompt = launch.prompt.clone();
-    let resolved = cairn_core_base::storage::run_db_blocking(move || async move {
+    let resolved = crate::storage::run_db_blocking(move || async move {
         crate::agent_process::stdin::resolve_stable_images(
             &orch.db,
             &image_project_id,
@@ -293,7 +293,7 @@ impl SessionBoundary {
 }
 
 fn adopt_successor_turn(
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<crate::storage::LocalDb>,
     turn_id: &str,
     session_id: &str,
 ) -> Result<(), String> {
@@ -347,7 +347,7 @@ fn emit_resume_step(
 /// one by one so a partial event-storage failure never duplicates them.
 struct ClaimedMessagesLaunchGuard<'a> {
     orch: &'a Orchestrator,
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<crate::storage::LocalDb>,
     pending_ids: Vec<String>,
 }
 
@@ -382,7 +382,7 @@ impl Drop for ClaimedMessagesLaunchGuard<'_> {
 /// leaving the job permanently unsendable.
 pub struct PendingLaunchTurnGuard<'a> {
     orch: &'a Orchestrator,
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<crate::storage::LocalDb>,
     turn_id: Option<String>,
     run_id: Option<crate::agent_process::process::ProcessTurnOwner>,
     inserted_run_id: Option<String>,
@@ -753,7 +753,7 @@ const CANCELLED_JOB_REFUSAL: &str = "This node's work was cancelled, so it canno
 ///
 /// [`DeliveryRefusal`]: crate::messages::delivery::DeliveryRefusal
 fn launch_refusal(
-    owning_db: &Arc<cairn_core_base::storage::LocalDb>,
+    owning_db: &Arc<crate::storage::LocalDb>,
     job_id: &str,
     session_id: &str,
     refusal: crate::messages::delivery::DeliveryRefusal,
@@ -788,7 +788,7 @@ fn launch_refusal(
 /// side effects so a delivery path can decline to nudge a job no launch could
 /// serve. A read failure answers `false`: the launch funnel refuses on its own.
 pub(crate) async fn current_session_refuses_turns(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
 ) -> bool {
     let session_id = match db
@@ -1068,7 +1068,7 @@ async fn push_job_coordinate_exists(
                     node,
                     task,
                 } => {
-                    let job_id = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
+                    let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
                         conn,
                         &project,
                         number,
@@ -1237,7 +1237,7 @@ pub async fn on_job_complete_impl(orch: &Orchestrator, job_id: &str) -> Result<V
     }
 
     let job_id = job_id.to_string();
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, &job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, &job_id)
         .await
         .map_err(|e| e.to_string())?;
     let (execution_id, recipe_node_id): (Option<String>, Option<String>) = run_db(async move {
@@ -1292,7 +1292,7 @@ pub async fn on_job_complete_impl(orch: &Orchestrator, job_id: &str) -> Result<V
 /// so a parent whose branch has vanished entirely degrades to a real coordinate
 /// instead of refusing to start.
 pub fn inherited_head<F>(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     branch: &str,
     recorded_base: Option<&str>,
@@ -1302,11 +1302,11 @@ pub fn inherited_head<F>(
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(live) = cairn_core_base::jj::bookmark_commit(jj, store, branch) {
+    if let Some(live) = crate::jj::bookmark_commit(jj, store, branch) {
         return live;
     }
     if let Some(recorded) = recorded_base {
-        if cairn_core_base::jj::revset_resolves(jj, store, recorded) {
+        if crate::jj::revset_resolves(jj, store, recorded) {
             log::warn!(
                 "[prepare_job] inherited branch {branch} does not resolve in the store; starting \
                  from the parent's recorded base {recorded}, which the store can still produce"
@@ -1324,7 +1324,7 @@ where
              has no recorded base; falling back to {base_ref}"
         );
     }
-    cairn_core_base::jj::resolve_base_rev(jj, store, base_ref, git_rev_parse)
+    crate::jj::resolve_base_rev(jj, store, base_ref, git_rev_parse)
 }
 
 /// The parent's durable coordinate, as an inheriting child needs to see it.
@@ -1398,7 +1398,7 @@ pub struct CoordinateRequest<'a> {
 pub fn select_job_coordinate<P, M, F>(
     behavior: &crate::execution::step_behavior::StepBehavior,
     request: CoordinateRequest<'_>,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     load_parent: P,
     mint_name: M,
@@ -1419,27 +1419,20 @@ where
         })?;
         let parent = load_parent(parent_job_id)?;
         let Some(branch) = parent.branch else {
-            let base =
-                cairn_core_base::jj::resolve_base_rev(jj, store, request.base_ref, git_rev_parse);
-            cairn_core_base::jj::require_clean_tree(jj, store, &base, "Starting an inherited job")?;
+            let base = crate::jj::resolve_base_rev(jj, store, request.base_ref, git_rev_parse);
+            crate::jj::require_clean_tree(jj, store, &base, "Starting an inherited job")?;
             return Ok((None, Some(base)));
         };
         if behavior.requires_parent_head {
-            let head =
-                cairn_core_base::jj::bookmark_commit(jj, store, &branch).ok_or_else(|| {
-                    format!(
+            let head = crate::jj::bookmark_commit(jj, store, &branch).ok_or_else(|| {
+                format!(
                     "Job {job_id} cannot start: the branch {branch} it inherits from parent job \
                      {parent_job_id} does not resolve in the store, so its logical head cannot \
                      be seeded. Starting from the base branch would run this job against code \
                      its parent has already moved past."
                 )
-                })?;
-            cairn_core_base::jj::require_clean_tree(
-                jj,
-                store,
-                &branch,
-                "Starting an inherited job",
-            )?;
+            })?;
+            crate::jj::require_clean_tree(jj, store, &branch, "Starting an inherited job")?;
             return Ok((Some(branch), Some(head)));
         }
         let head = inherited_head(
@@ -1450,7 +1443,7 @@ where
             request.base_ref,
             git_rev_parse,
         );
-        cairn_core_base::jj::require_clean_tree(
+        crate::jj::require_clean_tree(
             jj,
             store,
             &head,
@@ -1459,15 +1452,15 @@ where
         return Ok((Some(branch), Some(head)));
     }
 
-    let base = cairn_core_base::jj::resolve_base_rev(jj, store, request.base_ref, git_rev_parse);
+    let base = crate::jj::resolve_base_rev(jj, store, request.base_ref, git_rev_parse);
     if !behavior.mints_branch {
-        cairn_core_base::jj::require_clean_tree(jj, store, &base, "Starting a branchless job")?;
+        crate::jj::require_clean_tree(jj, store, &base, "Starting a branchless job")?;
         return Ok((None, Some(base)));
     }
 
     if let (Some(branch), Some(recorded_base)) = (request.existing_branch, request.recorded_base) {
         let job_id = request.job_id;
-        if cairn_core_base::jj::bookmark_commit(jj, store, branch).is_none() {
+        if crate::jj::bookmark_commit(jj, store, branch).is_none() {
             return Err(format!(
                 "Job {job_id} cannot restart: the branch {branch} this job owns does not \
                  resolve in the store, so its committed work cannot be found. Creating it \
@@ -1475,7 +1468,7 @@ where
                  same name."
             ));
         }
-        cairn_core_base::jj::require_clean_tree(jj, store, branch, "Restarting a job")?;
+        crate::jj::require_clean_tree(jj, store, branch, "Restarting a job")?;
         return Ok((Some(branch.to_string()), Some(recorded_base.to_string())));
     }
 
@@ -1488,20 +1481,20 @@ where
     // below is for a name this preparation is about to create: one already in
     // the store at another commit belongs to something else.
     let mint_point = request.adopt_head.unwrap_or(base.as_str());
-    cairn_core_base::jj::require_clean_tree(
+    crate::jj::require_clean_tree(
         jj,
         store,
         mint_point,
         &format!("Starting new branch `{branch}`"),
     )?;
-    match cairn_core_base::jj::bookmark_commit(jj, store, &branch) {
+    match crate::jj::bookmark_commit(jj, store, &branch) {
         Some(existing) if existing != mint_point => {
             return Err(format!(
                 "Branch {branch} already exists at a different commit"
             ));
         }
         Some(_) => {}
-        None => cairn_core_base::jj::create_bookmark_at(jj, store, &branch, mint_point)?,
+        None => crate::jj::create_bookmark_at(jj, store, &branch, mint_point)?,
     }
     // The recorded base stays the BASE even when the mint point is ahead of it.
     // `jobs.base_commit` is the coordinate the job's change is measured against
@@ -1522,7 +1515,7 @@ where
 /// either. This function is only the seam that joins them.
 pub fn resolve_continuation<F>(
     orch: &Orchestrator,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     job: &DbJob,
     base_ref: &str,
@@ -1545,7 +1538,7 @@ where
         let dbs = orch.db.clone();
         let job_id = job.id.clone();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -1619,10 +1612,10 @@ where
         return Ok(Continuation::Fresh { prior: Vec::new() });
     }
 
-    let base = cairn_core_base::jj::resolve_base_rev(jj, store, base_ref, git_rev_parse);
+    let base = crate::jj::resolve_base_rev(jj, store, base_ref, git_rev_parse);
     let prior = continuity::resolve_heads(jj, store, candidates);
     let continuation = continuity::decide(&mode, &base, prior, |tip, dest| {
-        cairn_core_base::jj::revset_descends_from(jj, store, tip, dest)
+        crate::jj::revset_descends_from(jj, store, tip, dest)
     });
     log::info!(
         "[continuity] job {} (issue {issue_id}, execution {execution_id}) resolved {mode}: {}",
@@ -1694,7 +1687,7 @@ impl std::fmt::Display for CoordinateRefusal {
 /// seal) rolls back by restoring the store's local view to the operation it
 /// snapshotted, which rewinds every local bookmark at once. That restore is an
 /// exact undo only when every local-view write since the snapshot was the lock
-/// holder's own (see [`cairn_core_base::jj::restore_operation`]). A mint made beside such
+/// holder's own (see [`crate::jj::restore_operation`]). A mint made beside such
 /// a writer is erased by its rollback, and the job then runs against a branch
 /// that no longer exists: on cairn/4897 the builder's branch was created while
 /// a conflicting sibling rebase held the lock, the rebase rolled back, and every
@@ -1702,7 +1695,7 @@ impl std::fmt::Display for CoordinateRefusal {
 #[allow(clippy::too_many_arguments)]
 pub fn prepare_store_coordinate<F, P, M>(
     orch: &Orchestrator,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     repo_path: &Path,
     job: &DbJob,
@@ -1718,7 +1711,7 @@ where
 {
     // Routed before the store lock: the journal the import is bracketed against.
     let db = run_db_borrowed(async {
-        cairn_core_base::routing::owning_db_for_project(&orch.db, &job.project_id)
+        crate::execution::routing::owning_db_for_project(&orch.db, &job.project_id)
             .await
             .map_err(|error| error.to_string())
     })?;
@@ -1750,7 +1743,7 @@ where
         store_guard,
         db,
         &job.project_id,
-        move || cairn_core_base::jj::ensure_project_store(&import_jj, &import_store, &import_repo),
+        move || crate::jj::ensure_project_store(&import_jj, &import_store, &import_repo),
     ))?;
     let jj = &scoped;
 
@@ -1758,8 +1751,7 @@ where
     // same guard: a name the acceptance journal still owes (a deleted branch
     // re-created) is refused rather than inheriting its rows.
     let admit_new = |name: &str| -> Result<(), String> {
-        if behavior.mints_branch && cairn_core_base::jj::bookmark_commit(jj, store, name).is_none()
-        {
+        if behavior.mints_branch && crate::jj::bookmark_commit(jj, store, name).is_none() {
             run_db_borrowed(async {
                 store_guard
                     .branch_create_permit(&journal, &job.project_id, name)
@@ -1790,12 +1782,8 @@ where
             base_ref,
         ))?;
     if let Some(upstream) = &upstream_base {
-        if cairn_core_base::jj::remote_bookmark_target(
-            store,
-            cairn_core_base::jj::READ_ONLY_REMOTE,
-            upstream.branch(),
-        )?
-        .is_none()
+        if crate::jj::remote_bookmark_target(store, crate::jj::READ_ONLY_REMOTE, upstream.branch())?
+            .is_none()
         {
             return Err(format!(
                 "`{base_ref}` is not in the store yet: upstream tracking has not imported \
@@ -1881,9 +1869,9 @@ where
         contribution_branch.as_deref(),
         &upstream_base,
     ) {
-        let reviewed_through = cairn_core_base::jj::remote_bookmark_target(
+        let reviewed_through = crate::jj::remote_bookmark_target(
             store,
-            cairn_core_base::jj::READ_ONLY_REMOTE,
+            crate::jj::READ_ONLY_REMOTE,
             upstream.branch(),
         )?
         .ok_or_else(|| format!("`{base_ref}` left the store during preparation"))?;
@@ -1910,15 +1898,15 @@ where
 /// act's observation ref, which is deleted either way. The caller holds the
 /// store lock.
 fn mint_contribution_branch(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     branch: &str,
     adopted: &crate::execution::contribution_branch::AdoptedTip,
 ) -> Result<(), String> {
-    if cairn_core_base::jj::revset_commit(jj, store, &adopted.tip).is_some() {
-        let created = cairn_core_base::jj::create_bookmark_at(jj, store, branch, &adopted.tip);
+    if crate::jj::revset_commit(jj, store, &adopted.tip).is_some() {
+        let created = crate::jj::create_bookmark_at(jj, store, branch, &adopted.tip);
         if let Err(error) =
-            cairn_core_base::jj::delete_contribution_observation(store, &adopted.contribution_id)
+            crate::jj::delete_contribution_observation(store, &adopted.contribution_id)
         {
             log::warn!(
                 "contribution observation for {} not deleted: {error}",
@@ -1927,13 +1915,7 @@ fn mint_contribution_branch(
         }
         return created;
     }
-    cairn_core_base::jj::import_agent_ref_at(
-        jj,
-        store,
-        branch,
-        &adopted.tip,
-        &adopted.contribution_id,
-    )
+    crate::jj::import_agent_ref_at(jj, store, branch, &adopted.tip, &adopted.contribution_id)
 }
 
 /// Sync the shared store with the project's git under the per-store lock, for a
@@ -1948,9 +1930,9 @@ fn mint_contribution_branch(
 /// import is bracketed against (see [`Orchestrator::bracket_store_mutation`]).
 pub fn import_project_store_locked(
     orch: &Orchestrator,
-    db: &std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: &std::sync::Arc<crate::storage::LocalDb>,
     project_id: &str,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     repo_path: &Path,
     operation: &str,
@@ -1980,7 +1962,7 @@ pub fn import_project_store_locked(
         store_guard,
         db.clone(),
         project_id,
-        move || cairn_core_base::jj::ensure_project_store(&import_jj, &import_store, &import_repo),
+        move || crate::jj::ensure_project_store(&import_jj, &import_store, &import_repo),
     ))
     .map(|(_guard, ())| ())
 }
@@ -2051,7 +2033,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -2146,8 +2128,8 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         _ => None,
     };
 
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
     let git_rev_parse = |revision: &str| {
         orch.services
             .git
@@ -2211,7 +2193,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
     // Log the prepared head before any agent runs so replay attribution has an
     // immutable first-launch coordinate, including across resumed sessions.
     let agent_start_commit = match branch.as_deref() {
-        Some(branch) => match cairn_core_base::jj::bookmark_commit_checked(&jj, &store, branch) {
+        Some(branch) => match crate::jj::bookmark_commit_checked(&jj, &store, branch) {
             Ok(commit) => commit,
             Err(error) => {
                 log::warn!("[prepare_job] job {job_id}: start coordinate unavailable: {error}");
@@ -2472,7 +2454,7 @@ pub fn prepare_job(orch: &Orchestrator, job_id: &str) -> Result<JobPreparation, 
         start_reason: TurnStartReason::Initial,
         // A cold start is background work unless the operator's own start
         // command marks it otherwise (the transport's `start_job` handler).
-        origin: cairn_core_base::storage::LaunchOrigin::Background,
+        origin: crate::storage::LaunchOrigin::Background,
         launch_claim: Some(launch_claim),
     })))
 }
@@ -2587,7 +2569,7 @@ pub struct OperatorBoundary {
 pub(crate) fn continue_job_launch_locked_for_operator_compact<'a>(
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     boundary: Option<OperatorBoundary>,
     launch_guard: std::sync::MutexGuard<'a, ()>,
     held_resume_json: Option<String>,
@@ -2737,7 +2719,7 @@ pub(crate) fn compose_replacement_seed_at(
 pub fn resume_job_from_digest(
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
 ) -> Result<Run, String> {
     force_digest_reseed(WakeCause::Addressed, orch, job_id, identity_override, None)
 }
@@ -2762,14 +2744,14 @@ fn force_digest_reseed(
     cause: WakeCause,
     orch: &Orchestrator,
     job_id: &str,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     reason: Option<&'static str>,
 ) -> Result<Run, String> {
     let owning_db = run_db({
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -2855,7 +2837,7 @@ pub fn preview_job_digest(orch: &Orchestrator, job_id: &str) -> Result<DigestPre
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -2883,7 +2865,7 @@ pub fn continue_job_or_enqueue(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     request_id: Option<&str>,
 ) -> Result<Option<Run>, String> {
     continue_job_or_enqueue_inner(orch, job_id, message, identity_override, request_id, || {})
@@ -2916,7 +2898,7 @@ fn continue_job_or_enqueue_inner(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<&str>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     request_id: Option<&str>,
     before_resume: impl FnOnce(),
 ) -> Result<Option<Run>, String> {
@@ -2930,7 +2912,7 @@ fn continue_job_or_enqueue_inner(
             let dbs = orch.db.clone();
             let job_id = job_id.to_string();
             async move {
-                cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+                crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                     .await
                     .map_err(|e| e.to_string())
             }
@@ -3324,7 +3306,7 @@ pub fn continue_job_impl(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<ResumeMessage<'_>>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     prompt_resume: Option<ResumeContext>,
 ) -> Result<Run, String> {
     continue_job_impl_with_intent(
@@ -3361,7 +3343,7 @@ fn continue_job_impl_with_intent(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<ResumeMessage<'_>>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
 ) -> Result<Run, String> {
@@ -3378,7 +3360,7 @@ fn continue_job_impl_with_intent(
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -3489,7 +3471,7 @@ fn in_flight_launch(orch: &Orchestrator, job_id: &str) -> Result<Option<Run>, St
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -3637,7 +3619,7 @@ fn continue_job_launch_locked(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<ResumeMessage<'_>>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
     trace: ResumeTrace<'_>,
@@ -3655,7 +3637,7 @@ fn continue_job_launch_locked(
     // on that mutex and then finds the head turn moved, so it stands down.
     let addressed_hold = if cause == WakeCause::Addressed {
         run_db_borrowed(async {
-            let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+            let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
                 .await
                 .map_err(|e| e.to_string())?;
             crate::orchestrator::wakes::active_supply_hold(&db, job_id).await
@@ -3716,7 +3698,7 @@ fn continue_job_launch_locked(
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -3743,9 +3725,6 @@ fn continue_job_launch_locked(
                 Some(crate::models::TurnEndReason::ProviderRetryTerminal) => {
                     Some("Codex retries ended")
                 }
-                Some(crate::models::TurnEndReason::ProviderDepletedToolInFlight) => Some(
-                    "a tool call may already have run when the provider limit cut the turn",
-                ),
                 Some(_) => Some("its Codex session was interrupted and waits for Continue"),
                 None => match run_reason.as_deref() {
                     Some(reason)
@@ -3785,7 +3764,7 @@ fn continue_job_launch_locked(
         .and_then(|c| c.resolving_hold_id.clone());
     if let Some(hold_id) = &hold_id {
         let matches=run_db_borrowed(async {
-            let db=cairn_core_base::routing::owning_db_for_job(&orch.db,job_id).await.map_err(|e|e.to_string())?;
+            let db=crate::execution::routing::owning_db_for_job(&orch.db,job_id).await.map_err(|e|e.to_string())?;
             let successor=prompt_resume.as_ref().and_then(|c|c.preclaimed_successor_turn_id.clone());
             db.query_opt_i64("SELECT 1 FROM provider_limit_holds h JOIN jobs j ON j.id=h.job_id WHERE h.id=?1 AND h.state='resolved' AND h.kind='resume' AND (j.current_turn_id=h.turn_id OR (j.current_turn_id=?2 AND EXISTS (SELECT 1 FROM turns t WHERE t.id=?2 AND t.job_id=j.id AND t.predecessor_id=h.turn_id AND t.state='pending')))",(hold_id.clone(),successor)).await.map_err(|e|e.to_string())
         })?.is_some();
@@ -3821,7 +3800,7 @@ fn continue_job_launch_locked(
         };
         if let Some(hold_id) = hold_id {
             if let Err(error) = run_db_borrowed(async {
-                let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+                let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
                     .await
                     .map_err(|e| e.to_string())?;
                 crate::orchestrator::wakes::restore_resume_hold_after_launch_failure(
@@ -3840,7 +3819,7 @@ fn continue_job_launch_locked(
     if result.is_ok() {
         if let Some(hold) = addressed_hold {
             if let Err(error) = run_db_borrowed(async {
-                let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+                let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
                     .await
                     .map_err(|e| e.to_string())?;
                 let now = orch.services.clock.now();
@@ -3880,7 +3859,7 @@ fn continue_job_launch_locked_inner(
     orch: &Orchestrator,
     job_id: &str,
     message: Option<ResumeMessage<'_>>,
-    identity_override: Option<cairn_core_base::identity::UserIdentity>,
+    identity_override: Option<crate::identity::UserIdentity>,
     prompt_resume: Option<ResumeContext>,
     continuation_intent: ContinuationIntent,
     trace: ResumeTrace<'_>,
@@ -3896,7 +3875,7 @@ fn continue_job_launch_locked_inner(
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -4187,14 +4166,13 @@ fn continue_job_launch_locked_inner(
             let local = orch.db.local.clone();
             let session_id = current_session_id.to_string();
             async move {
-                let awaiting =
-                    cairn_core_base::storage::awaiting_launch_run_for_session(&db, &session_id)
-                        .await
-                        .map_err(|error| error.to_string())?;
+                let awaiting = crate::storage::awaiting_launch_run_for_session(&db, &session_id)
+                    .await
+                    .map_err(|error| error.to_string())?;
                 if awaiting.is_some() || Arc::ptr_eq(&db, &local) {
                     return Ok::<_, String>(awaiting);
                 }
-                cairn_core_base::storage::awaiting_launch_run_for_session(&local, &session_id)
+                crate::storage::awaiting_launch_run_for_session(&local, &session_id)
                     .await
                     .map_err(|error| error.to_string())
             }
@@ -4985,7 +4963,7 @@ fn continue_job_launch_locked_inner(
     // are frozen into a process at spawn, so a pin that moved (an explicit
     // continuation after depletion) restarts an idle process cold on the new
     // account rather than reusing the spent one.
-    let desired_account_id = cairn_core_base::storage::run_db_blocking({
+    let desired_account_id = crate::storage::run_db_blocking({
         let db = owning_db.clone();
         let session_id = session_id.clone();
         move || async move { crate::sessions::queries::get(&db, &session_id).await }
@@ -5228,7 +5206,7 @@ fn continue_job_launch_locked_inner(
     // which would open the turn on the contentless continuation.
     let (drained_pushes, push_prompt, push_items) = {
         let db = owning_db.clone();
-        cairn_core_base::storage::run_db_blocking(move || async move {
+        crate::storage::run_db_blocking(move || async move {
             drain_resume_pushes(orch, &db, job_id).await
         })
         .map_err(|error| format!("could not read pending attention for this resume: {error}"))?
@@ -5247,7 +5225,7 @@ fn continue_job_launch_locked_inner(
     let push_summary =
         if has_pushes {
             Some(
-            cairn_core_base::storage::run_db_blocking({
+            crate::storage::run_db_blocking({
                 let db = owning_db.clone();
                 let pushes = drained_pushes.clone();
                 let resolved = push_prompt.clone().unwrap_or_default();
@@ -5364,7 +5342,7 @@ fn continue_job_launch_locked_inner(
         if cairn_common::references::cited_resource_uris(&operator_text).is_empty() {
             None
         } else {
-            cairn_core_base::storage::run_db_blocking(|| async {
+            crate::storage::run_db_blocking(|| async {
                 Ok::<_, String>(
                     orch.resources()
                         .references_block(orch, &operator_text)
@@ -5617,7 +5595,7 @@ fn continue_job_launch_locked_inner(
                     .ok_or_else(|| "resume project authority is unavailable".to_string())
             }
         })?;
-        let resolved = cairn_core_base::storage::run_db_blocking(move || async move {
+        let resolved = crate::storage::run_db_blocking(move || async move {
             crate::agent_process::stdin::resolve_stable_images(
                 &orch.db,
                 &image_project_id,
@@ -5846,7 +5824,7 @@ impl Drop for UndeliveredPushes {
             return;
         };
         let db = self.db.clone();
-        match cairn_core_base::storage::run_db_blocking(move || async move {
+        match crate::storage::run_db_blocking(move || async move {
             crate::orchestrator::attention_push::revert_delivery(&db, &event_id)
                 .await
                 .map_err(|error| error.to_string())
@@ -5918,7 +5896,7 @@ fn restart_head_turn(
     let db = owning_db.clone();
     let job_id = job_id.to_string();
     run_db(async move {
-        cairn_core_base::jobs::queries::get_head_turn_for_job(&db, &job_id)
+        crate::jobs::queries::get_head_turn_for_job(&db, &job_id)
             .await
             .map_err(|error| error.to_string())
     })
@@ -6165,7 +6143,7 @@ fn continuation_origin(
     claimed_queued_messages: bool,
     prompt_resume: Option<&ResumeContext>,
     drained_pushes: &[crate::orchestrator::attention_push::Push],
-) -> cairn_core_base::storage::LaunchOrigin {
+) -> crate::storage::LaunchOrigin {
     let operator = claimed_queued_messages
         || prompt_resume.is_some_and(|context| {
             matches!(
@@ -6177,9 +6155,9 @@ fn continuation_origin(
             crate::orchestrator::attention_push::operator_message_id_from_key(&push.key).is_some()
         });
     if operator {
-        cairn_core_base::storage::LaunchOrigin::Operator
+        crate::storage::LaunchOrigin::Operator
     } else {
-        cairn_core_base::storage::LaunchOrigin::Background
+        crate::storage::LaunchOrigin::Background
     }
 }
 
@@ -6191,11 +6169,11 @@ fn continuation_origin(
 /// an immediate operator message, and Cairn's otherwise, so a resume woken
 /// only by peers, notices or pushes never reaches the model as the operator.
 fn continuation_author(
-    origin: cairn_core_base::storage::LaunchOrigin,
+    origin: crate::storage::LaunchOrigin,
     operator_message: Option<&str>,
 ) -> cairn_models::interface::session::InputAuthor {
     use cairn_models::interface::session::InputAuthor;
-    if origin == cairn_core_base::storage::LaunchOrigin::Operator
+    if origin == crate::storage::LaunchOrigin::Operator
         || operator_message.is_some_and(|message| !message.trim().is_empty())
     {
         InputAuthor::Operator
@@ -6212,7 +6190,7 @@ fn continuation_author(
 /// launch holding no continuation is an initial start, whose prompt is the
 /// work it was given.
 pub(super) fn prepared_launch_author(
-    origin: cairn_core_base::storage::LaunchOrigin,
+    origin: crate::storage::LaunchOrigin,
     resume_json: Option<&str>,
 ) -> cairn_models::interface::session::InputAuthor {
     match resume_json {
@@ -6226,7 +6204,7 @@ pub(super) fn prepared_launch_author(
 #[cfg(test)]
 mod continuation_author_tests {
     use super::{continuation_author, HeldContinuation};
-    use cairn_core_base::storage::LaunchOrigin;
+    use crate::storage::LaunchOrigin;
     use cairn_models::interface::session::InputAuthor;
 
     #[test]
@@ -7393,7 +7371,7 @@ fn empty_digest_refusal(event_rows_exist: Result<bool, String>) -> ComposeRefusa
 fn job_event_rows_exist(owning_db: &Arc<LocalDb>, job_id: &str) -> Result<bool, String> {
     let db = owning_db.clone();
     let job_id = job_id.to_string();
-    let archived = cairn_core_base::storage::events::history::archived_run_sql(&db, "r.id");
+    let archived = crate::storage::events::history::archived_run_sql(&db, "r.id");
     run_db(async move {
         db.query_opt_i64(
             format!(
@@ -7626,16 +7604,15 @@ fn rotate_job_onto_successor_adopting(
         let local = orch.db.local.clone();
         let session_id = session.id.clone();
         async move {
-            let awaiting =
-                cairn_core_base::storage::awaiting_launch_run_for_session(&db, &session_id)
-                    .await
-                    .map_err(|error| error.to_string())?;
+            let awaiting = crate::storage::awaiting_launch_run_for_session(&db, &session_id)
+                .await
+                .map_err(|error| error.to_string())?;
             if awaiting.is_some() || Arc::ptr_eq(&db, &local) {
                 return Ok::<_, String>(awaiting);
             }
             // Team runs live in their replica, but prepared launch packets and
             // the admission ledger are runner-local.
-            cairn_core_base::storage::awaiting_launch_run_for_session(&local, &session_id)
+            crate::storage::awaiting_launch_run_for_session(&local, &session_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -8325,7 +8302,7 @@ fn reconcile_stale_active_turn_for_continue(
         let dbs = orch.db.clone();
         let job_id = job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -8385,19 +8362,19 @@ pub fn reconcile_stale_active_turn_for_continue_for_test(
 pub mod testing {
 
     use crate::agent_process::process::RunHandle;
-    use cairn_core_base::db::DbState;
+    use crate::db::DbState;
 
     use crate::orchestrator::Orchestrator;
-    use cairn_core_base::services::testing::TestServicesBuilder;
+    use crate::services::testing::TestServicesBuilder;
 
-    use cairn_core_base::storage::migrated_test_db;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::storage::migrated_test_db;
+    use crate::storage::SearchIndex;
     use cairn_db::turso::params;
     use cairn_models::continuation::{prefix_cache_state, PrefixCacheState, ResumeBackend};
 
     use std::sync::{Arc, Mutex};
 
-    pub fn test_orchestrator(db: cairn_core_base::storage::LocalDb) -> Orchestrator {
+    pub fn test_orchestrator(db: crate::storage::LocalDb) -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();
         let state = Arc::new(DbState::new(
             Arc::new(db),
@@ -8556,7 +8533,7 @@ pub mod testing {
              WHERE run_id=?1 AND event_type='system:error'",
                 (run_id.to_string(),),
                 |row| {
-                    use cairn_core_base::storage::RowExt as _;
+                    use crate::storage::RowExt as _;
                     Ok((row.opt_text(0)?, row.text(1)?))
                 },
             )
@@ -8647,7 +8624,7 @@ pub mod testing {
         message: Option<&'static str>,
         resume: Option<super::ResumeContext>,
     ) -> (i64, String) {
-        use cairn_core_base::storage::RowExt as _;
+        use crate::storage::RowExt as _;
         let _backend =
             crate::orchestrator::session::install_orchestrator_test_session_backend(orch, || {
                 Box::new(RegisteringBackend::default())
@@ -8695,7 +8672,7 @@ pub mod testing {
     /// The admission row of the job's newest prepared launch, once it has left
     /// the queue: its state and failure detail.
     pub async fn settled_admission(orch: &Orchestrator) -> (String, Option<String>) {
-        use cairn_core_base::storage::RowExt as _;
+        use crate::storage::RowExt as _;
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
         loop {
             let row = orch
@@ -8725,7 +8702,7 @@ pub mod testing {
     /// prompt-cache horizon measured from it.
     pub async fn node_with_a_provider_request(
         name: &str,
-    ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
+    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
         let orch = test_orchestrator(migrated_test_db(name).await);
         let db = orch.db.local.clone();
         db.execute_script(
@@ -8750,7 +8727,7 @@ pub mod testing {
 
     pub async fn node_with_a_rebuildable_prefix(
         name: &str,
-    ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
+    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
         let (orch, db) = node_with_a_provider_request(name).await;
         // Eight results past `COLD_RESEED_MIN_PREFIX_BYTES` together, so a cold
         // rebuild is priced on its ratio rather than refused on size.
@@ -8772,10 +8749,7 @@ pub mod testing {
     /// The prefix cache state this node's session is in at `now`, read the way
     /// the continuation path reads it — through the freshness query, not a value
     /// the test made up.
-    pub async fn cache_state_at(
-        db: &Arc<cairn_core_base::storage::LocalDb>,
-        now: i64,
-    ) -> PrefixCacheState {
+    pub async fn cache_state_at(db: &Arc<crate::storage::LocalDb>, now: i64) -> PrefixCacheState {
         prefix_cache_state(
             ResumeBackend::from_key("claude"),
             super::load_last_provider_request_for_session(db.clone(), "s1".to_string())
@@ -8793,7 +8767,7 @@ pub mod testing {
     pub async fn failed_over_node(
         name: &str,
         heavy: bool,
-    ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
+    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
         let orch = test_orchestrator(migrated_test_db(name).await);
         let db = orch.db.local.clone();
         let now = orch.services.clock.now();
@@ -8874,13 +8848,11 @@ pub mod testing {
         }
     }
 
-    pub async fn session_boundaries(
-        db: &cairn_core_base::storage::LocalDb,
-    ) -> Vec<serde_json::Value> {
+    pub async fn session_boundaries(db: &crate::storage::LocalDb) -> Vec<serde_json::Value> {
         db.query_all(
             "SELECT data FROM events WHERE event_type = 'system:session_boundary' ORDER BY created_at, sequence",
             (),
-            |row| cairn_core_base::storage::RowExt::text(row, 0),
+            |row| crate::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap()
@@ -8889,7 +8861,7 @@ pub mod testing {
         .collect()
     }
 
-    pub async fn current_session(db: &cairn_core_base::storage::LocalDb) -> String {
+    pub async fn current_session(db: &crate::storage::LocalDb) -> String {
         db.query_opt_text("SELECT current_session_id FROM jobs WHERE id = 'j'", ())
             .await
             .unwrap()
@@ -8920,9 +8892,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_claude_fork_needs_its_transcript_on_disk() {
         const SOURCE: &str = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa";
-        let orch = test_orchestrator(
-            cairn_core_base::storage::migrated_test_db("fork-source-present").await,
-        );
+        let orch = test_orchestrator(crate::storage::migrated_test_db("fork-source-present").await);
         let db = orch.db.local.clone();
         for (id, backend) in [("claude-parent", "claude"), ("codex-parent", "codex")] {
             db.execute(
@@ -9034,12 +9004,12 @@ mod tests {
         ReseedOutcome, ReuseDecision, SessionBoundary, SYNTHETIC_CONTINUATION_PROMPT,
     };
     use crate::agent_process::process::{AgentProcessState, RunHandle, RunOccupancy};
+    use crate::db::DbState;
     use crate::orchestrator::Orchestrator;
+    use crate::services::testing::TestServicesBuilder;
     use crate::sessions::queries::RotationReason;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::migrated_test_db;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::storage::migrated_test_db;
+    use crate::storage::SearchIndex;
     use cairn_db::turso::params;
     use cairn_models::continuation::{decide_continue_action, ContinueAction, PrefixCacheState};
     use std::sync::{Arc, Mutex};
@@ -9311,7 +9281,7 @@ mod tests {
         file: &str,
         session_status: &str,
         terminal_reason: Option<&str>,
-    ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
+    ) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
         let orch = test_orchestrator(migrated_test_db(file).await);
         let db = orch.db.local.clone();
         db.execute_script(
@@ -9410,12 +9380,11 @@ mod tests {
     /// render, never as an empty history that rotates without a seed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_archived_job_is_never_read_as_an_empty_history() {
-        use cairn_core_base::storage::history_pack::testing::{
+        use crate::storage::history_pack::testing::{
             archive_for_test, publish_for_test, resolve_fixture_issue, seed_fixture_execution,
         };
 
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("digest-archived-history").await);
+        let db = Arc::new(crate::storage::migrated_test_db("digest-archived-history").await);
         seed_fixture_execution(&db, "digest-archived-history").await;
         resolve_fixture_issue(&db, 1).await;
         publish_for_test(&db, "exec-1").await;
@@ -9467,7 +9436,7 @@ mod tests {
     /// message's references block panics mid-render.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_push_that_cannot_render_is_delivered_as_its_address() {
-        use cairn_core_base::storage::RowExt as _;
+        use crate::storage::RowExt as _;
         let orch = idle_cold_job("push-render-fallback").await;
         direct_message(&orch, "m-peer", Some("peer-run")).await;
         let content_ref = orch
@@ -9529,7 +9498,7 @@ mod tests {
     /// it resumes the job, and the new turn carries and stamps the push.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_idle_flush_resumes_a_job_with_a_pending_rousing_push() {
-        use cairn_core_base::storage::RowExt as _;
+        use crate::storage::RowExt as _;
         let orch = idle_cold_job("idle-flush-redelivers").await;
         direct_message(&orch, "m-peer", Some("peer-run")).await;
         let _backend =
@@ -9825,7 +9794,7 @@ mod tests {
     /// reserved rather than withdraw it as no longer launchable.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cold_automatic_retry_starts_the_turn_it_reserved() {
-        use cairn_core_base::storage::RowExt as _;
+        use crate::storage::RowExt as _;
         let orch = idle_cold_job("cold-automatic-retry").await;
         orch.db
             .local
@@ -10289,7 +10258,7 @@ mod tests {
     /// with a warm process bound to it so a continuation reuses that process
     /// instead of spawning a provider the test environment has no account for.
     /// Reuse is the ordinary warm path and the one a standing thread takes.
-    async fn standing_node(name: &str) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
+    async fn standing_node(name: &str) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
         let orch = test_orchestrator(migrated_test_db(name).await);
         let db = orch.db.local.clone();
         db.execute_script(
@@ -10530,7 +10499,7 @@ mod tests {
     /// Two seats. The warm standing node `j` (execution `ex`, ranked first)
     /// finished its turn and waits on review of its open pull request; `busy`
     /// runs a turn; `moved` has a launch in flight and no seat yet.
-    async fn mixed_line(name: &str) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
+    async fn mixed_line(name: &str) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
         let (orch, db) = standing_node(name).await;
         orch.update_settings(crate::models::UpdateSettings {
             max_concurrent_executions: Some(2),
@@ -10570,7 +10539,7 @@ mod tests {
         (orch, db)
     }
 
-    async fn count(db: &cairn_core_base::storage::LocalDb, sql: &str) -> i64 {
+    async fn count(db: &crate::storage::LocalDb, sql: &str) -> i64 {
         db.query_opt_i64(sql, ()).await.unwrap().unwrap_or(0)
     }
 
@@ -10578,7 +10547,7 @@ mod tests {
     /// evidence, its session open and current, its warm process as it was.
     async fn assert_untouched(
         orch: &Orchestrator,
-        db: &cairn_core_base::storage::LocalDb,
+        db: &crate::storage::LocalDb,
         warm: Option<RunOccupancy>,
         step: &str,
     ) {
@@ -10911,10 +10880,8 @@ mod tests {
     }
     /// What the node's session looks like after something ran: how many there
     /// are, and the id and native thread of the one the job is on.
-    async fn session_state(
-        db: &cairn_core_base::storage::LocalDb,
-    ) -> (i64, Option<String>, Option<String>) {
-        use cairn_core_base::storage::RowExt;
+    async fn session_state(db: &crate::storage::LocalDb) -> (i64, Option<String>, Option<String>) {
+        use crate::storage::RowExt;
         db.query_opt(
             "SELECT (SELECT COUNT(*) FROM sessions WHERE job_id = 'j'),
                     j.current_session_id, s.backend_id
@@ -11435,9 +11402,9 @@ mod tests {
     async fn the_launch_account_is_resolved_before_the_cache_reading() {
         let (orch, db) = failed_over_node("launch-account-preresolved", false).await;
         let orch = {
-            use cairn_core_base::identity::CredentialStoreExt;
+            use crate::identity::CredentialStoreExt;
             let store = crate::credentials::CredentialStore::from_user_identity(
-                &cairn_core_base::identity::UserIdentity {
+                &crate::identity::UserIdentity {
                     user_id: "u".to_string(),
                     email: "u@example.com".to_string(),
                     name: "U".to_string(),
@@ -11686,8 +11653,8 @@ mod tests {
         ensure_reused_process_model(&state, "run-1", Some("sonnet")).unwrap_err();
     }
     use super::inherited_head;
-    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
-    use cairn_core_base::jj::{create_bookmark_at, ensure_project_store, JjEnv};
+    use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
+    use crate::jj::{create_bookmark_at, ensure_project_store, JjEnv};
     use std::path::PathBuf;
     use tempfile::TempDir;
     /// A store holding two real commits on `main`, with the tempdirs that keep
@@ -11713,7 +11680,7 @@ mod tests {
         git(project.path(), &["commit", "-q", "-m", "second"]);
         let second = git_stdout(project.path(), &["rev-parse", "HEAD"]);
 
-        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let jj = crate::jj::environment(&bin, home.path());
         let store = home.path().join("jj-stores").join("proj");
         ensure_project_store(&jj, &store, project.path()).unwrap();
         Some(InheritFixture {
@@ -11868,7 +11835,7 @@ mod tests {
         ensure_project_store(&fx.jj, &fx.store, fx._project.path()).unwrap();
         create_bookmark_at(&fx.jj, &fx.store, "agent/broken", &flagged).unwrap();
         assert!(
-            !cairn_core_base::jj::branch_has_conflict(&fx.jj, &fx.store, "agent/broken").unwrap(),
+            !crate::jj::branch_has_conflict(&fx.jj, &fx.store, "agent/broken").unwrap(),
             "the tree check must catch scaffolding even without a native conflict flag"
         );
 
@@ -11894,7 +11861,7 @@ mod tests {
             error.contains(&flagged) && error.contains("scaffolding"),
             "{error}"
         );
-        assert!(cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, minted).is_none());
+        assert!(crate::jj::bookmark_commit(&fx.jj, &fx.store, minted).is_none());
 
         for strict in [false, true] {
             let mut behavior = inherits();
@@ -12064,7 +12031,7 @@ mod tests {
             Arc::new(SearchIndex::open_or_create(config_dir.join("search.db")).unwrap()),
         ));
         let mut services = TestServicesBuilder::new().build();
-        services.git = Arc::new(cairn_core_base::services::RealGitClient);
+        services.git = Arc::new(crate::services::RealGitClient);
         Some((
             project,
             Orchestrator::builder(
@@ -12198,8 +12165,8 @@ mod tests {
             "composing a launch is not delivering it"
         );
 
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, project.path());
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = crate::jj::project_store_dir(&orch.config_dir, project.path());
         let compose = |start: String| {
             let (db, store) = (db.clone(), store.clone());
             async move {
@@ -12275,7 +12242,7 @@ mod tests {
         import_project_store_locked(&orch, &db, "p", &jj, &store, project.path(), "test import")
             .unwrap();
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&jj, &store, OWN_BRANCH).as_deref(),
+            crate::jj::bookmark_commit(&jj, &store, OWN_BRANCH).as_deref(),
             Some(own_head.as_str()),
         );
         // The archival base is left stale at `written`: re-entry must not
@@ -12335,7 +12302,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap_or_default();
-        let overtaken = cairn_core_base::storage::PreparedOrdinaryLaunch {
+        let overtaken = crate::storage::PreparedOrdinaryLaunch {
             launch_branch: None,
             resume_json: None,
             request_id: "req-overtaken".into(),
@@ -12346,7 +12313,7 @@ mod tests {
             execution_id: "e".into(),
             prompt: "the relaunch prompt".into(),
             reason: crate::models::TurnStartReason::FollowUp,
-            session_start: cairn_core_base::storage::PreparedSessionStart::New {
+            session_start: crate::storage::PreparedSessionStart::New {
                 session_id: session,
             },
             model: String::new(),
@@ -12355,7 +12322,7 @@ mod tests {
             runtime_capability: serde_json::from_value(serde_json::json!({"class":"dedicated_process","lane":"lane","host_requirement":{"requirement":"resident_on","host_kind":"runner"},"claim":{"resident_process_units":1,"server_instance_key":null,"logical_stream_units":1,"estimated_memory_bytes":null},"supports_warm_reuse":true})).unwrap(),
             provider_account_id: None,
             identity_override: None,
-            origin: cairn_core_base::storage::LaunchOrigin::Background,
+            origin: crate::storage::LaunchOrigin::Background,
             created_at: 1,
         };
         assert!(
@@ -12404,7 +12371,7 @@ mod tests {
     /// Returns `(written, moved)`.
     async fn builder_under_a_plan_the_base_moved_under(
         project: &TempDir,
-        db: &Arc<cairn_core_base::storage::LocalDb>,
+        db: &Arc<crate::storage::LocalDb>,
     ) -> (String, String) {
         std::fs::write(project.path().join("a.rs"), "a\n").unwrap();
         std::fs::write(project.path().join("b.rs"), "b\n").unwrap();
@@ -12613,10 +12580,10 @@ mod tests {
         drop(prepared(super::prepare_job(&orch, "j").expect(
             "a restart on the job's own branch ahead of its base prepares",
         )));
-        let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-        let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, project.path());
+        let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+        let store = crate::jj::project_store_dir(&orch.config_dir, project.path());
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&jj, &store, OWN_BRANCH).as_deref(),
+            crate::jj::bookmark_commit(&jj, &store, OWN_BRANCH).as_deref(),
             Some(own_head.as_str()),
             "the branch's committed work is where it was"
         );
@@ -12682,11 +12649,11 @@ mod tests {
         let dead_head = git_stdout(project.path(), &["rev-parse", "HEAD"]);
         git(project.path(), &["checkout", "-q", "main"]);
 
-        let jj = cairn_core_base::jj::environment(&bin, home.path());
+        let jj = crate::jj::environment(&bin, home.path());
         let store = home.path().join("jj-stores").join("proj");
         ensure_project_store(&jj, &store, project.path()).unwrap();
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&jj, &store, DEAD_BRANCH).as_deref(),
+            crate::jj::bookmark_commit(&jj, &store, DEAD_BRANCH).as_deref(),
             Some(dead_head.as_str()),
             "the fixture's premise is that the dead execution's branch is reachable"
         );
@@ -12863,13 +12830,13 @@ mod tests {
             minted, DEAD_BRANCH,
             "the dead execution's branch is left as evidence"
         );
-        let head = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &minted).unwrap();
+        let head = crate::jj::bookmark_commit(&fx.jj, &fx.store, &minted).unwrap();
         assert_eq!(
             head, fx.dead_head,
             "the successor's initial HEAD is execution 1's committed head"
         );
         assert!(
-            cairn_core_base::jj::revset_descends_from(&fx.jj, &fx.store, &head, &fx.base),
+            crate::jj::revset_descends_from(&fx.jj, &fx.store, &head, &fx.base),
             "and it still descends from the issue's base"
         );
         assert_eq!(
@@ -12913,7 +12880,7 @@ mod tests {
         assert_eq!(branch.as_deref(), Some(DEAD_BRANCH));
         assert_eq!(base_commit.as_deref(), Some(fx.base.as_str()));
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, DEAD_BRANCH).as_deref(),
+            crate::jj::bookmark_commit(&fx.jj, &fx.store, DEAD_BRANCH).as_deref(),
             Some(fx.dead_head.as_str()),
             "the restart leaves the branch's committed work where it was"
         );
@@ -12978,7 +12945,7 @@ mod tests {
         .expect_err("a lost branch must not be re-minted at the base");
 
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "agent/proj-1-builder-gone"),
+            crate::jj::bookmark_commit(&fx.jj, &fx.store, "agent/proj-1-builder-gone"),
             None,
             "nothing was created under the lost name"
         );
@@ -13056,11 +13023,10 @@ mod tests {
         )
         .unwrap();
 
-        let head =
-            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &branch.unwrap()).unwrap();
+        let head = crate::jj::bookmark_commit(&fx.jj, &fx.store, &branch.unwrap()).unwrap();
         assert_eq!(head, fx.base, "a clean successor starts at the base branch");
         assert!(
-            !cairn_core_base::jj::revset_descends_from(&fx.jj, &fx.store, &head, &fx.dead_head),
+            !crate::jj::revset_descends_from(&fx.jj, &fx.store, &head, &fx.dead_head),
             "and does not contain the superseded work"
         );
     }
@@ -13249,7 +13215,7 @@ mod tests {
         .expect("a mint off main is not held up by an unrelated reservation");
         assert_eq!(prepared.branch.as_deref(), Some(MINTED));
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, MINTED).as_deref(),
+            crate::jj::bookmark_commit(&fx.jj, &fx.store, MINTED).as_deref(),
             Some(fx.base.as_str())
         );
         assert_eq!(
@@ -13333,10 +13299,7 @@ mod tests {
             Err(super::CoordinateRefusal::Failed(error)) => panic!("refused untyped: {error}"),
             Ok(_) => panic!("a store was created while one of its branches is reserved"),
         }
-        assert!(
-            !cairn_core_base::jj::is_jj_dir(&fresh),
-            "nothing was created"
-        );
+        assert!(!crate::jj::is_jj_dir(&fresh), "nothing was created");
 
         drop(reservation);
         let prepared = prepare().expect("the store is created once the reservation is released");
@@ -13420,7 +13383,7 @@ mod tests {
                  ORDER BY created_at DESC, rowid DESC LIMIT 1",
                 (),
                 |row| {
-                    use cairn_core_base::storage::RowExt;
+                    use crate::storage::RowExt;
                     Ok((row.text(0)?, row.text(1)?))
                 },
             )
@@ -13485,14 +13448,14 @@ mod tests {
             Some(DEAD_BRANCH),
             branch_recovery::BUDGET_AUTOMATIC,
             "fixture",
-            vec![cairn_core_base::jj::RecoveryCoordinates {
-                scope: cairn_core_base::jj::RecoveryScope::Branch,
-                phase: cairn_core_base::jj::RollbackFailurePhase::ExportUnverified,
+            vec![crate::jj::RecoveryCoordinates {
+                scope: crate::jj::RecoveryScope::Branch,
+                phase: crate::jj::RollbackFailurePhase::ExportUnverified,
                 pre_op: None,
                 pre_view: None,
                 pre_git: None,
                 failed_view: None,
-                bookmarks: vec![cairn_core_base::jj::BookmarkRecovery {
+                bookmarks: vec![crate::jj::BookmarkRecovery {
                     bookmark: DEAD_BRANCH.to_string(),
                     pre: target.clone(),
                     failed: target,
@@ -13506,8 +13469,7 @@ mod tests {
         .unwrap();
         job.branch = Some("agent/unrelated".into());
         job.base_commit = Some(fx.base.clone());
-        cairn_core_base::jj::create_bookmark_at(&fx.jj, &fx.store, "agent/unrelated", &fx.base)
-            .unwrap();
+        crate::jj::create_bookmark_at(&fx.jj, &fx.store, "agent/unrelated", &fx.base).unwrap();
         let prepare = |job: &DbJob| {
             prepare_store_coordinate(
                 &orch,
@@ -13537,7 +13499,7 @@ mod tests {
             let prepared = prepare(&job).expect("unrelated preparation must succeed");
             assert_eq!(prepared.branch.as_deref(), Some("agent/unrelated"));
             assert_eq!(
-                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, DEAD_BRANCH).as_deref(),
+                crate::jj::bookmark_commit(&fx.jj, &fx.store, DEAD_BRANCH).as_deref(),
                 Some(fx.dead_head.as_str())
             );
         }
@@ -13648,8 +13610,8 @@ mod tests {
                 "sibling reconcile (test)",
             )
             .await;
-        let snapshot = cairn_core_base::jj::operation_id(&fx.jj, &fx.store).unwrap();
-        cairn_core_base::jj::create_bookmark_at(&fx.jj, &fx.store, SIBLING, &fx.base).unwrap();
+        let snapshot = crate::jj::operation_id(&fx.jj, &fx.store).unwrap();
+        crate::jj::create_bookmark_at(&fx.jj, &fx.store, SIBLING, &fx.base).unwrap();
 
         let base = fx.base.clone();
         let rev_parse = move |revision: &str| (revision == "main").then(|| base.clone());
@@ -13671,15 +13633,15 @@ mod tests {
             // Give the preparation every chance to run ahead of the lock.
             std::thread::sleep(std::time::Duration::from_millis(500));
             assert_eq!(
-                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, MINTED),
+                crate::jj::bookmark_commit(&fx.jj, &fx.store, MINTED),
                 None,
                 "the mint must wait for the writer holding the store lock"
             );
 
             // The rebase conflicted: roll back to the snapshot, then release.
-            cairn_core_base::jj::restore_operation(&fx.jj, &fx.store, &snapshot).unwrap();
+            crate::jj::restore_operation(&fx.jj, &fx.store, &snapshot).unwrap();
             assert_eq!(
-                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, SIBLING),
+                crate::jj::bookmark_commit(&fx.jj, &fx.store, SIBLING),
                 None,
                 "the rollback undid the writer's own change"
             );
@@ -13691,7 +13653,7 @@ mod tests {
 
         assert_eq!(prepared.branch.as_deref(), Some(MINTED));
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, MINTED).as_deref(),
+            crate::jj::bookmark_commit(&fx.jj, &fx.store, MINTED).as_deref(),
             Some(fx.base.as_str()),
             "the job's branch exists after the rollback, at the base it was minted from"
         );
@@ -13718,7 +13680,7 @@ mod tests {
                 "sibling reconcile (test)",
             )
             .await;
-        let snapshot = cairn_core_base::jj::operation_id(&fx.jj, &fx.store).unwrap();
+        let snapshot = crate::jj::operation_id(&fx.jj, &fx.store).unwrap();
         // A ref reaches the project's git while the writer holds the lock.
         git(fx.project.path(), &["branch", ARRIVED, &fx.base]);
 
@@ -13736,11 +13698,11 @@ mod tests {
             });
             std::thread::sleep(std::time::Duration::from_millis(500));
             assert_eq!(
-                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, ARRIVED),
+                crate::jj::bookmark_commit(&fx.jj, &fx.store, ARRIVED),
                 None,
                 "the import must wait for the writer holding the store lock"
             );
-            cairn_core_base::jj::restore_operation(&fx.jj, &fx.store, &snapshot).unwrap();
+            crate::jj::restore_operation(&fx.jj, &fx.store, &snapshot).unwrap();
             drop(reconcile);
             importing.join().expect("import thread panicked")
         });
@@ -13755,7 +13717,7 @@ mod tests {
             "the rollback's export must not have deleted the ref from git"
         );
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, ARRIVED).as_deref(),
+            crate::jj::bookmark_commit(&fx.jj, &fx.store, ARRIVED).as_deref(),
             Some(fx.base.as_str()),
             "the store holds the imported ref after the rollback"
         );

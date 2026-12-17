@@ -1,9 +1,24 @@
+//! Prints the parity fixture the WebAssembly build is held to: every
+//! `cairn_uri::samples` entry as its canonical URI and the exact strings the
+//! native build of each export returns for it, plus addresses that must
+//! resolve to nothing.
+//!
+//! The strings are what the exports return, not a re-serialized value: a
+//! `serde_json::Value` sorts object keys while the exports keep declaration
+//! order, so a fixture built from values only agrees with the module under a
+//! key-order-insensitive comparison. Byte-for-byte strings hold every engine
+//! to the same check.
+//!
+//! `bun run test:uri-wasm` writes this to the build directory and runs
+//! `parity.test.ts` against the module built from the same commit.
+
 use cairn_uri::samples::{every_resource_variant, execution_output_variants};
 use cairn_uri_wasm::{
-    canonical, home, label_with, parse, parse_query_with, resolve, surface, thread_uri_with,
+    canonical, label_with, parse, parse_query_with, resolve, surface, thread_uri_with,
 };
 use serde_json::json;
 
+/// Parseable shapes the resolver refuses, and strings that are not addresses.
 const UNRESOLVED: &[&str] = &[
     "cairn://p/cairn/design-review/procedures",
     "cairn://p/cairn/design-review/task/probe/automations",
@@ -14,6 +29,7 @@ const UNRESOLVED: &[&str] = &[
     "",
 ];
 
+/// Display names the fixture labels every sample with a second time.
 const NAMED: &str = r#"{"nodeLabel":"Builder","taskLabel":"Review"}"#;
 
 fn main() {
@@ -35,7 +51,6 @@ fn main() {
                 "namedLabel": label_with(&uri, Some(NAMED)).unwrap().expect("resolved above"),
                 "surface": surface(&uri).expect("resolved above"),
                 "canonical": canonical(&uri).expect("resolved above"),
-                "home": home(&uri),
             })
         })
         .collect();

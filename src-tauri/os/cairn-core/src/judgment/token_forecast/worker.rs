@@ -15,7 +15,7 @@ use super::backfill::{self, Budget};
 use super::fit::{self, Refit, RefitVerdict, FLOOR};
 use super::{population, question, store, ANSWERER_VERSION};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// How often a pass runs. The first runs at startup.
 pub const PASS_INTERVAL: Duration = Duration::from_secs(3_600);
@@ -84,7 +84,7 @@ pub async fn refit_if_due(
     now: i64,
 ) -> Result<Option<Refit>, String> {
     let question_version = question::question_version();
-    let read = |error: cairn_core_base::storage::DbError| error.to_string();
+    let read = |error: crate::storage::DbError| error.to_string();
     let due = match store::active_calibration(labels_db, answerer_version, question_version)
         .await
         .map_err(read)?

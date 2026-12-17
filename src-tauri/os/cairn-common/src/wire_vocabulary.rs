@@ -20,7 +20,6 @@ pub const EXECUTOR_DISPLAY_NAME_ENV: &str = "CAIRN_EXECUTOR_DISPLAY_NAME";
 /// executor sets on every command it launches so a command's own report can
 /// name the machine it ran on.
 pub const EXECUTOR_NAME_ENV: &str = "CAIRN_EXECUTOR_NAME";
-pub const BATCH_PROGRESS_ENV: &str = "CAIRN_BATCH_PROGRESS";
 pub const EXECUTOR_PROJECTS_ENV: &str = "CAIRN_EXECUTOR_PROJECTS";
 pub const EXECUTOR_ENROLLMENT_TOKEN_ENV: &str = "CAIRN_EXECUTOR_ENROLLMENT_TOKEN";
 pub const EXECUTOR_RUNNER_DEVICE_ID_ENV: &str = "CAIRN_EXECUTOR_RUNNER_DEVICE_ID";

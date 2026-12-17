@@ -3,7 +3,7 @@
 //! A conflicting rebase is rolled back the instant it is detected, which is the
 //! safety property and is not negotiable. The cost is that the evidence dies
 //! with it: after the rollback the branch sits on its own clean content and a
-//! later probe finds nothing to enumerate. [`cairn_core_base::jj::ConflictDiagnostic`]
+//! later probe finds nothing to enumerate. [`crate::jj::ConflictDiagnostic`]
 //! captures that evidence inside the window; this module is where it becomes
 //! durable, so the session outlives the reconcile pass that discovered it and
 //! can be read, acted on, and closed later.
@@ -14,10 +14,10 @@
 //! recorded as conflicting, versus which the incoming change merely carries — is
 //! exactly what the child inventory table holds.
 
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
-use cairn_core_base::jj::{
+use crate::jj::{
     assess_paths, ConflictCondition, ConflictDiagnostic, DroppedWork, IncomingClassification,
     IncomingCommit, JjEnv, PathAssessment, RestoreVerdict,
 };
@@ -36,7 +36,7 @@ pub(crate) const MAX_ASSESSED_PATHS: usize = 25;
 ///
 /// The worker observes the budget itself: its jj subprocesses are killed and
 /// reaped at the deadline, and its in-process merge stops at the next stage
-/// boundary ([`cairn_core_base::jj::MergeDeadline`]). The grace covers that last stage. A
+/// boundary ([`crate::jj::MergeDeadline`]). The grace covers that last stage. A
 /// worker still running after it is read-only and stops at its next check, so
 /// the caller stops waiting for it rather than hold the item.
 const ASSESSMENT_JOIN_GRACE: std::time::Duration = std::time::Duration::from_secs(1);
@@ -68,7 +68,7 @@ pub struct AssessmentScope<'a> {
 /// fallback answer.
 pub async fn bounded_store_assessment<T, F>(
     jj: &JjEnv,
-    budget: impl Into<cairn_core_base::jj::ComputeBudget>,
+    budget: impl Into<crate::jj::ComputeBudget>,
     scope: AssessmentScope<'_>,
     work: F,
 ) -> Result<T, String>
@@ -90,7 +90,7 @@ pub(crate) struct StoreAssessment<T> {
 
 pub(crate) async fn bounded_store_assessment_measured<T, F>(
     jj: &JjEnv,
-    budget: impl Into<cairn_core_base::jj::ComputeBudget>,
+    budget: impl Into<crate::jj::ComputeBudget>,
     scope: AssessmentScope<'_>,
     work: F,
 ) -> StoreAssessment<T>
@@ -144,7 +144,7 @@ where
             budget.duration().map_or(f64::INFINITY, |duration| duration.as_secs_f64()),
             match &outcome {
                 Ok(_) => "completed",
-                Err(error) if cairn_core_base::jj::is_jj_timeout_error(error) => "timed out",
+                Err(error) if crate::jj::is_jj_timeout_error(error) => "timed out",
                 Err(_) => "failed",
             }
         );
@@ -299,7 +299,7 @@ pub struct ConflictSession {
 /// it computes (see [`Self::refuses`]).
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RecordedHealRefusal {
-    pub refusal: cairn_core_base::jj::HealRefusal,
+    pub refusal: crate::jj::HealRefusal,
     /// The branch head the replay started from.
     pub head: String,
     /// The base commit it was replayed onto.
@@ -313,7 +313,7 @@ pub struct RecordedHealRefusal {
 /// What the ancestry heal guard found, as one sentence. The rebase page, the
 /// replay answer, the owner's wake and the orchestrator log all say it in
 /// these words.
-pub fn heal_refused_finding(refusal: &cairn_core_base::jj::HealRefusal) -> String {
+pub fn heal_refused_finding(refusal: &crate::jj::HealRefusal) -> String {
     format!("The ancestry heal guard found that {}.", refusal.sentence())
 }
 
@@ -325,7 +325,7 @@ pub const HEAL_REPEAT_RULE: &str = "The heal is deterministic, so an identical r
      leaves the same.";
 
 /// The condition line with its finding, as the log and the wake carry it.
-pub(crate) fn heal_refused_condition(refusal: &cairn_core_base::jj::HealRefusal) -> String {
+pub(crate) fn heal_refused_condition(refusal: &crate::jj::HealRefusal) -> String {
     format!(
         "Condition: ancestry heal refused. {}",
         heal_refused_finding(refusal)
@@ -336,7 +336,7 @@ impl RecordedHealRefusal {
     /// Whether an attempt at these coordinates, by this build's engine, is
     /// identical to the one refused.
     pub(crate) fn refuses(&self, head: &str, destination: &str, resolution: &str) -> bool {
-        self.engine_version == cairn_core_base::jj::REPLAY_ENGINE_VERSION
+        self.engine_version == crate::jj::REPLAY_ENGINE_VERSION
             && self.head == head
             && self.destination == destination
             && self.resolution == resolution
@@ -604,8 +604,8 @@ impl ConflictSession {
         let Some(theirs) = self.theirs.as_deref() else {
             return Ok(BTreeSet::new());
         };
-        let at_theirs = cairn_core_base::jj::paths_present_at(jj, store, theirs, paths)?;
-        let at_tip = cairn_core_base::jj::paths_present_at(jj, store, tip, paths)?;
+        let at_theirs = crate::jj::paths_present_at(jj, store, theirs, paths)?;
+        let at_tip = crate::jj::paths_present_at(jj, store, tip, paths)?;
         Ok(at_theirs.difference(&at_tip).cloned().collect())
     }
 
@@ -628,9 +628,9 @@ impl ConflictSession {
         let (Some(base), Some(theirs)) = (self.base.as_deref(), self.theirs.as_deref()) else {
             return Ok(BTreeSet::new());
         };
-        let at_base = cairn_core_base::jj::paths_present_at(jj, store, base, paths)?;
-        let at_theirs = cairn_core_base::jj::paths_present_at(jj, store, theirs, paths)?;
-        let at_tip = cairn_core_base::jj::paths_present_at(jj, store, tip, paths)?;
+        let at_base = crate::jj::paths_present_at(jj, store, base, paths)?;
+        let at_theirs = crate::jj::paths_present_at(jj, store, theirs, paths)?;
+        let at_tip = crate::jj::paths_present_at(jj, store, tip, paths)?;
         Ok(at_theirs
             .intersection(&at_tip)
             .filter(|path| !at_base.contains(*path))
@@ -663,8 +663,7 @@ impl ConflictSession {
             return self.without_superseded(jj, store, self.resolution_basis.clone());
         };
         let paths: Vec<String> = self.conflicting().map(|file| file.path.clone()).collect();
-        let mut resolved =
-            cairn_core_base::jj::paths_changed_between(jj, store, ours, tip, &paths)?;
+        let mut resolved = crate::jj::paths_changed_between(jj, store, ours, tip, &paths)?;
         // Base drift has nothing to resolve: its sides already agree.
         if let (false, Some(base), Some(theirs)) = (
             self.is_base_drift(),
@@ -676,7 +675,7 @@ impl ConflictSession {
                 .filter(|path| !resolved.contains(*path))
                 .cloned()
                 .collect();
-            resolved.extend(cairn_core_base::jj::paths_holding_incoming_side(
+            resolved.extend(crate::jj::paths_holding_incoming_side(
                 jj, store, base, tip, theirs, &unchanged,
             )?);
         }
@@ -697,7 +696,7 @@ impl ConflictSession {
         let still_deleted = if attested_here.is_empty() {
             BTreeSet::new()
         } else {
-            let present = cairn_core_base::jj::paths_present_at(jj, store, tip, &attested_here)?;
+            let present = crate::jj::paths_present_at(jj, store, tip, &attested_here)?;
             attested_here
                 .into_iter()
                 .filter(|path| !present.contains(path))
@@ -740,9 +739,9 @@ impl ConflictSession {
             .collect::<BTreeSet<_>>()
             .into_iter()
             .collect();
-        match cairn_core_base::jj::commits_contained_in(jj, store, &sides, base) {
+        match crate::jj::commits_contained_in(jj, store, &sides, base) {
             Ok(contained) => Ok(drop_superseded(basis, &contained)),
-            Err(error) if cairn_core_base::jj::is_jj_timeout_error(&error) => Err(error),
+            Err(error) if crate::jj::is_jj_timeout_error(&error) => Err(error),
             Err(error) => {
                 log::warn!(
                     "conflict session for `{}`: which resolved sides `{base}` contains could not \
@@ -1132,7 +1131,7 @@ pub(crate) fn assess_session_tip_exhaustively(
                 .to_string(),
         );
     };
-    let Some(tip) = cairn_core_base::jj::bookmark_commit(jj, store, &session.bookmark) else {
+    let Some(tip) = crate::jj::bookmark_commit(jj, store, &session.bookmark) else {
         return RestoreProof::Unavailable(format!(
             "the branch bookmark `{}` did not resolve to a commit, so there is no committed tip to \
              check",
@@ -1197,7 +1196,7 @@ fn assess_session_tip_within(
     }
     session.theirs.as_deref()?;
     let base = session.base.as_deref()?;
-    let tip = cairn_core_base::jj::bookmark_commit(jj, store, &session.bookmark)?;
+    let tip = crate::jj::bookmark_commit(jj, store, &session.bookmark)?;
     // A read reports what it sees. A store that cannot say which files changed
     // still leaves what the session inherited.
     let basis = session
@@ -1270,9 +1269,7 @@ fn assess_against_basis(
         deleted,
         session_base,
         &session_theirs,
-        |from, path| {
-            cairn_core_base::jj::commits_changing_path(jj, store, from, &session_theirs, path)
-        },
+        |from, path| crate::jj::commits_changing_path(jj, store, from, &session_theirs, path),
     );
 
     let unresolved: Vec<String> = session
@@ -2958,12 +2955,12 @@ mod tests {
     /// refusal must name the dropped line itself, not only count it.
     #[test]
     fn a_tip_lacking_a_same_spot_incoming_insertion_is_refused_naming_the_line() {
-        let sides = cairn_core_base::jj::MergeSides {
-            base: cairn_core_base::jj::FileContent::Text("A\n".to_string()),
-            ours: cairn_core_base::jj::FileContent::Text("X\nA\n".to_string()),
-            theirs: cairn_core_base::jj::FileContent::Text("Y\nA\n".to_string()),
+        let sides = crate::jj::MergeSides {
+            base: crate::jj::FileContent::Text("A\n".to_string()),
+            ours: crate::jj::FileContent::Text("X\nA\n".to_string()),
+            theirs: crate::jj::FileContent::Text("Y\nA\n".to_string()),
         };
-        let verdict = cairn_core_base::jj::assess_whole_file_restore(&sides);
+        let verdict = crate::jj::assess_whole_file_restore(&sides);
         let refusal = refusal(&RestoreProof::Assessed(Box::new(assessment(
             vec![("mod.rs", verdict)],
             0,

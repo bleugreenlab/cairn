@@ -11,7 +11,7 @@ use super::*;
 use crate::execution::placement::projection::FactTier;
 use crate::execution::queue::{self, Activity};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 const THREADS: &[(&str, &str)] = &[
     ("ta", "alpha"),
@@ -1054,7 +1054,7 @@ async fn measure_demand(db: &LocalDb) -> Vec<Vec<Vec<String>>> {
             .query_all(sql, params![100_i64], move |row| {
                 (0..columns)
                     .map(|i| Ok(format!("{:?}", row.get_value(i)?)))
-                    .collect::<cairn_core_base::storage::DbResult<Vec<_>>>()
+                    .collect::<crate::storage::DbResult<Vec<_>>>()
             })
             .await
             .unwrap();
@@ -1073,7 +1073,7 @@ async fn measurement_fixture(endorsed: bool) -> Vec<Vec<Vec<String>>> {
     });
     seed_project(&orch.db.local, "p").await;
     // The measurement starts at 100; the default test clock is zero.
-    let mut clock = cairn_core_base::services::testing::MockClock::new();
+    let mut clock = crate::services::testing::MockClock::new();
     clock.expect_now().return_const(200_i64);
     clock.expect_now_u64().return_const(200_u64);
     Arc::make_mut(&mut orch.services).clock = Arc::new(clock);

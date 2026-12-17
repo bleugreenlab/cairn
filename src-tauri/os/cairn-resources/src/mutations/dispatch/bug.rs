@@ -1,3 +1,5 @@
+//! Bug report resource mutation dispatch, relocated from dispatch.rs.
+
 use super::super::{build_failure, payload_non_empty_str};
 use super::append_payload;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};

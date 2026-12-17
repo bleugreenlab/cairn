@@ -1,3 +1,14 @@
+//! One case's world: the real pinned Codex installed through `ManagedTool`,
+//! Cairn's real session host and rendered config, the fake provider, and the
+//! readers a case asserts with.
+//!
+//! The only departure from production is [`ContractHost::prepare_codex_home`]:
+//! after Cairn writes its hardened `config.toml`, the host adds a model
+//! provider pointing at the fake (top-level `model_provider` plus one
+//! `[model_providers.contract]` table). Everything else (`initialize`,
+//! `thread/start` params, MCP `-c` overrides, goal and interrupt calls) is
+//! Cairn's own code.
+
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::{BufRead, Write};
@@ -32,19 +43,28 @@ use serde_json::{json, Value};
 
 use crate::fake_responses::FakeResponses;
 
+/// Where `bun run codex:contract` staged the pinned package.
 pub const ROOT_ENV: &str = "CAIRN_CODEX_CONTRACT_ROOT";
 
+/// The model the fake serves, as the seeded catalog names it.
 pub const FAKE_MODEL: &str = "fake-model";
 
+/// The environment variable the contract provider reads its (dummy) key from.
 const PROVIDER_KEY_ENV: &str = "CONTRACT_PROVIDER_KEY";
 
-// WHY: the pinned Codex's ModelInfo requires every field in this entry.
+/// A `models_cache.json` for the home, so `write_codex_config` builds its
+/// hardened catalog without a signed-in model refresh. One entry, carrying
+/// every field Codex's `ModelInfo` requires.
 const MODELS_CACHE: &str = r#"{"fetched_at":"2026-10-18T00:00:00Z","client_version":"0.0.0","models":[{"slug":"fake-model","display_name":"Contract fake","description":"The codex-contract suite's fake provider model","default_reasoning_level":"low","supported_reasoning_levels":[{"effort":"low","description":"low"}],"shell_type":"shell_command","visibility":"list","supported_in_api":true,"base_instructions":"You are the codex-contract fake model.","priority":1,"availability_nux":null,"upgrade":null,"support_verbosity":false,"default_verbosity":null,"apply_patch_tool_type":"freeform","truncation_policy":{"mode":"tokens","limit":10000},"context_window":258400,"experimental_supported_tools":[]}]}"#;
 
+/// A failed contract case, named so a gate negative can prove which case it
+/// turned red.
 #[derive(Debug)]
 pub struct CaseFailure {
     pub case: &'static str,
     pub detail: String,
+    /// The case never reached its assertions: installing or starting Codex
+    /// failed. A gate negative must not count this as its surface going red.
     pub setup: bool,
 }
 
@@ -60,6 +80,7 @@ impl fmt::Display for CaseFailure {
 
 pub type CaseResult = Result<(), CaseFailure>;
 
+/// The assertions of one named case.
 #[derive(Clone, Copy)]
 pub struct Check(pub &'static str);
 
@@ -72,6 +93,7 @@ impl Check {
         }
     }
 
+    /// A step that only prepares the case; its failure is a setup failure.
     pub fn setup<T, E: fmt::Display>(
         self,
         result: Result<T, E>,
@@ -104,6 +126,8 @@ impl Check {
     }
 }
 
+/// One way `break_proxy.ts` rewrites the real binary's traffic, to prove the
+/// case covering that surface can go red.
 #[derive(Debug, Clone, Copy)]
 pub enum Surface {
     InterruptMismatchText,
@@ -147,6 +171,7 @@ impl Surface {
     }
 }
 
+/// `bun`, which runs the MCP fixture and the break proxy.
 pub fn bun() -> String {
     std::env::var_os("PATH")
         .and_then(|path| {
@@ -162,6 +187,8 @@ fn suite_file(name: &str) -> String {
     format!("{}/tests/codex_contract/{name}", env!("CARGO_MANIFEST_DIR"))
 }
 
+/// The fixture stdio MCP server (`echo` and `hang`), configured exactly as
+/// Cairn configures any stdio server it hands a Codex process.
 pub fn fixture_mcp() -> McpServers {
     McpServers::new(vec![McpServer {
         name: "fixture".to_string(),
@@ -176,6 +203,8 @@ pub fn fixture_mcp() -> McpServers {
     .expect("the fixture server name is valid")
 }
 
+/// The fixture server with both its tools (`echo` and `hang`), logging to
+/// `log` ([`FixtureLog`]).
 pub fn logged_fixture_mcp(log: &Path) -> McpServers {
     McpServers::new(vec![McpServer {
         name: "fixture".to_string(),
@@ -193,6 +222,8 @@ pub fn logged_fixture_mcp(log: &Path) -> McpServers {
     .expect("the fixture server name is valid")
 }
 
+/// What every fixture shim logging to one file reported: one JSON object
+/// per line, each with an `event` and the shim's `pid`.
 pub struct FixtureLog {
     path: PathBuf,
 }
@@ -221,6 +252,7 @@ impl FixtureLog {
             .collect()
     }
 
+    /// The pids of shims that started and have not logged their exit.
     pub fn live_pids(&self) -> std::collections::BTreeSet<u64> {
         let pid = |logged: &Value| logged["pid"].as_u64();
         let exited: std::collections::BTreeSet<u64> =
@@ -232,6 +264,7 @@ impl FixtureLog {
             .collect()
     }
 
+    /// Wait at most `timeout` for a logged event `holds` accepts.
     pub fn until(&self, timeout: Duration, holds: impl Fn(&Value) -> bool) -> Option<Value> {
         let deadline = Instant::now() + timeout;
         loop {
@@ -246,6 +279,9 @@ impl FixtureLog {
     }
 }
 
+/// A ChatGPT login whose tokens expired long ago (unsigned, `alg: none`),
+/// shaped as Cairn feeds a subscription login, so Codex asks the host to
+/// refresh it.
 pub fn expired_chatgpt_login() -> Secret<Value> {
     let encode =
         |value: Value| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string());
@@ -271,6 +307,7 @@ pub fn expired_chatgpt_login() -> Secret<Value> {
     }))
 }
 
+/// What a Codex process was sent and what it printed on stderr.
 #[derive(Clone, Default)]
 struct Tap {
     sent: Arc<Mutex<Vec<String>>>,
@@ -307,6 +344,7 @@ impl ChildProcess for TapChild {
         self.inner.take_stdout()
     }
 
+    /// Kept for the failure report; the client then has no stderr to log.
     fn take_stderr(&mut self) -> Option<Box<dyn BufRead + Send>> {
         if let Some(stderr) = self.inner.take_stderr() {
             let lines = self.tap.stderr.clone();
@@ -366,8 +404,12 @@ impl Write for TapWriter {
     }
 }
 
+/// Cairn's [`LocalSessionHost`], with the contract provider added to the
+/// config it renders and, for a gate negative, the CLI wrapped in the break
+/// proxy.
 pub struct ContractHost {
     inner: LocalSessionHost,
+    /// `(top-level keys, tables)` to add around Cairn's rendered config.
     provider: Option<(String, String)>,
     broken: Option<(Surface, PathBuf)>,
     rendered: Arc<Mutex<Option<String>>>,
@@ -423,6 +465,7 @@ impl SessionHost for ContractHost {
     }
 }
 
+/// What a thread opens with, beyond what every contract thread shares.
 pub struct Open {
     pub start: SessionStart,
     pub mcp: Option<McpServers>,
@@ -435,6 +478,7 @@ pub struct Open {
 }
 
 impl Open {
+    /// A new tool-free thread on the fake model.
     pub fn new() -> Self {
         Self {
             start: SessionStart::New {
@@ -474,6 +518,7 @@ impl Open {
     }
 }
 
+/// An open thread and its control.
 pub struct Session {
     pub launched: LaunchedSession,
     pub thread_id: String,
@@ -490,6 +535,8 @@ impl Session {
             .expect("a Codex session's control is CodexControl")
     }
 
+    /// Start a turn the way Cairn does (the first through `open_turn`, later
+    /// ones through `send_turn`) and answer its id.
     pub fn turn(&mut self, text: &str) -> Result<String, String> {
         let content = MessageContent::text(text);
         if self.opened {
@@ -509,6 +556,10 @@ impl Session {
     }
 }
 
+/// The notifications and server requests of one app-server, read as a case
+/// needs them from the owner channel of the server's router. Server requests
+/// are answered as a Cairn reader with no handler for them would: a token
+/// refresh with the refusal code, anything else declined.
 pub struct Stream {
     rx: Receiver<Value>,
     client: Arc<AppServerClient>,
@@ -526,6 +577,7 @@ impl Stream {
         }
     }
 
+    /// Read until `stop` holds for a message, at most `timeout`.
     pub fn until(
         &mut self,
         timeout: Duration,
@@ -561,6 +613,7 @@ impl Stream {
         self.until(period, |_| false);
     }
 
+    /// Every server request seen that Cairn has no handler for.
     pub fn unsupported_requests(&self) -> Vec<String> {
         self.requests
             .iter()
@@ -594,6 +647,12 @@ pub struct ContractEnv {
     servers: Mutex<Vec<Server>>,
 }
 
+/// One launched app-server and the owned router reading it, as Cairn's
+/// dedicated sessions run it. The router's handler passes everything, so every
+/// message (server requests included) reaches the owner channel a [`Stream`]
+/// reads, and a request is answered only when a case reads it. That is what
+/// lets the refresh cases hold a token refresh back until `thread/start`
+/// returns.
 struct Server {
     client: Arc<AppServerClient>,
     router: Arc<ThreadRouter>,
@@ -601,6 +660,9 @@ struct Server {
 }
 
 impl ContractEnv {
+    /// A fresh world for one case. Fails, never skips, when the suite was not
+    /// run through `bun run codex:contract`: a skip would read as a green gate
+    /// with no evidence behind it.
     pub fn new() -> Result<Self, String> {
         let root = std::env::var_os(ROOT_ENV).ok_or_else(|| {
             format!("{ROOT_ENV} is unset: run `bun run codex:contract`, which stages the pinned Codex package")
@@ -616,7 +678,9 @@ impl ContractEnv {
                 staged.display()
             ));
         }
-        // WHY: unpacking per test in parallel times out Cairn's version probe, so one install is shared.
+        // One install for the whole run, made by whichever test gets there
+        // first: unpacking the package per test, in parallel, is slow enough
+        // to time out Cairn's own version probe.
         let shared = Path::new(&root).join("managed");
         let managed = Arc::new(install_root(&shared));
         with_install_lock(Path::new(&root), || {
@@ -651,17 +715,23 @@ impl ContractEnv {
         })
     }
 
+    /// Run the CLI through `break_proxy.ts`, broken for `surface`.
     pub fn broken(mut self, surface: Surface) -> Self {
         self.broken = Some(surface);
         self
     }
 
+    /// Let Codex retry a failed request or stream this many times.
     pub fn retries(mut self, retries: u32) -> Self {
         self.retries = retries;
         self
     }
 
-    // WHY: Codex's startup prewarm meets the rejected login inside thread/start and asks the host for a token refresh.
+    /// Sign the provider in with the ChatGPT login, as Cairn's subscription
+    /// sessions are, and have the fake reject that login the way the ChatGPT
+    /// backend rejects an expired token. Codex's startup prewarm then meets the
+    /// rejection inside `thread/start` and asks the host for a refresh, on
+    /// every platform and without leaving the machine.
     pub fn chatgpt_provider(mut self) -> Self {
         self.chatgpt_provider = true;
         self.fake.reject_auth();
@@ -688,27 +758,33 @@ impl ContractEnv {
         &self.managed
     }
 
+    /// A managed Codex with nothing installed yet and the staged package in
+    /// its downloads, as a host has after a manual download.
     pub fn fresh_managed(&self) -> Result<ManagedTool, String> {
         let root = self.dir.path().join("fresh");
         stage(&root, &self.staged)?;
         Ok(install_root(&root))
     }
 
+    /// A fixture server logging to a file of its own in this case's dir.
     pub fn logged_fixture(&self, name: &str) -> (McpServers, FixtureLog) {
         let path = self.dir.path().join(format!("{name}.jsonl"));
         (logged_fixture_mcp(&path), FixtureLog::new(path))
     }
 
+    /// The pid of `client`'s app-server, while its child is attached.
     pub fn server_pid(&self, client: &Arc<AppServerClient>) -> Option<u32> {
         let child = client.child_handle();
         let guard = child.lock().ok()?;
         guard.as_ref().map(|child| child.id())
     }
 
+    /// The `config.toml` Cairn rendered, before the contract provider.
     pub fn rendered_config(&self) -> Option<String> {
         self.rendered.lock().unwrap().clone()
     }
 
+    /// Every line Cairn wrote to a Codex process's stdin.
     pub fn sent(&self) -> Vec<String> {
         self.tap.sent.lock().unwrap().clone()
     }
@@ -763,6 +839,8 @@ impl ContractEnv {
         }
     }
 
+    /// Start an app-server through Cairn's own `start_server`, with the
+    /// production environment plus the egress trap.
     pub fn launch(
         &self,
         mcp: Option<&McpServers>,
@@ -824,6 +902,7 @@ impl ContractEnv {
         Ok(client)
     }
 
+    /// The router and owner channel of `client`, launched by [`Self::launch`].
     fn server(&self, client: &Arc<AppServerClient>) -> (Arc<ThreadRouter>, Receiver<Value>) {
         let servers = self.servers.lock().unwrap();
         let server = servers
@@ -833,10 +912,12 @@ impl ContractEnv {
         (server.router.clone(), server.events.clone())
     }
 
+    /// A reader over `client`'s messages.
     pub fn stream(&self, client: &Arc<AppServerClient>) -> Stream {
         Stream::new(client, self.server(client).1)
     }
 
+    /// Open a thread on `client` through Cairn's `CodexAppServer::open`.
     pub fn open(&self, client: &Arc<AppServerClient>, open: Open) -> Result<Session, String> {
         let (router, events) = self.server(client);
         let spec = SessionSpec {
@@ -887,6 +968,7 @@ impl ContractEnv {
         })
     }
 
+    /// The case's own egress record is empty.
     pub fn no_egress(&self, check: Check) -> CaseResult {
         let egress = self.fake.egress();
         check.that(egress.is_empty(), || {
@@ -894,8 +976,15 @@ impl ContractEnv {
         })
     }
 
-    // WHY: under a ChatGPT login the remote-control loop dials chatgpt.com at start even while disabled;
-    // only managed requirements or an internal daemon variable stop it.
+    /// The case's egress record holds nothing but refused
+    /// `CONNECT chatgpt.com:443`, the one connection a ChatGPT-signed-in
+    /// Codex 0.163.0 makes that Cairn's config cannot switch off: the
+    /// app-server's remote-control websocket loop
+    /// (`codex_app_server_transport::transport::remote_control`), which dials
+    /// `chatgpt.com/backend-api/` at start even while its status is
+    /// `disabled`. Only managed requirements or an internal daemon variable
+    /// stop it. The trap refused every attempt, so nothing left the machine;
+    /// any other host, or a request that is not a CONNECT, is still red.
     pub fn only_remote_control_egress(&self, check: Check) -> CaseResult {
         let egress = self.fake.egress();
         let other: Vec<&String> = egress
@@ -907,12 +996,14 @@ impl ContractEnv {
         })
     }
 
+    /// Codex's last stderr lines, for a failure report.
     pub fn stderr_tail(&self) -> String {
         let lines = self.tap.stderr.lock().unwrap();
         lines[lines.len().saturating_sub(15)..].join("\n")
     }
 }
 
+/// A managed Codex rooted at `root` that can never download.
 fn install_root(root: &Path) -> ManagedTool {
     ManagedTool::new(
         &CODEX,
@@ -923,7 +1014,10 @@ fn install_root(root: &Path) -> ManagedTool {
     )
 }
 
-// WHY: a hard link shares the staged package's inode, so copying onto an existing download would truncate the package.
+/// Put `staged` in the downloads of the managed Codex at `root`, where
+/// `ensure()` installs it from without a download. Never writes over an
+/// existing file: a hard link shares the staged package's inode, so copying
+/// onto it would truncate the package itself.
 fn stage(root: &Path, staged: &Path) -> Result<(), String> {
     let downloads = root.join("tools").join("codex").join("downloads");
     std::fs::create_dir_all(&downloads).map_err(|error| error.to_string())?;
@@ -936,6 +1030,8 @@ fn stage(root: &Path, staged: &Path) -> Result<(), String> {
     std::fs::rename(&partial, &archive).map_err(|error| error.to_string())
 }
 
+/// Run `install` holding a lock file in `dir`, so the test processes nextest
+/// runs in parallel install the shared package once.
 fn with_install_lock(
     dir: &Path,
     install: impl FnOnce() -> Result<(), String>,

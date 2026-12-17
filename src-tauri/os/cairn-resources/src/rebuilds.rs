@@ -1,6 +1,7 @@
+//! Portable read-only views of the runner-ingested, private rebuild ledger.
 use cairn_common::query::QueryParam;
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
-use cairn_core_base::storage::LocalDb;
+use cairn_core::internal::storage::LocalDb;
 use cairn_db::storage::rebuilds::RebuildRecord;
 use cairn_uri::build_rebuild_uri;
 
@@ -79,6 +80,7 @@ pub(super) async fn list_page(
     limits: ReadLimits,
 ) -> Result<RecordPage, String> {
     let (offset, limit) = page_bounds(params, limits)?;
+    // One lookahead row says whether a page has more after it.
     let probe = limit.and_then(|limit| limit.checked_add(1));
     let mut rows = db
         .list_rebuilds(probe, offset)

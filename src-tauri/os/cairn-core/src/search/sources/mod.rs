@@ -8,7 +8,7 @@
 
 use std::sync::Arc;
 
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt, SearchIndex};
+use crate::storage::{DbResult, LocalDb, RowExt, SearchIndex};
 
 pub mod files;
 pub mod help;

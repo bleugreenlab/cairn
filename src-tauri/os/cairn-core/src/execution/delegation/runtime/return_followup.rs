@@ -24,7 +24,7 @@
 use crate::messages::queued::DeliveryUrgency;
 use crate::models::DelegationOrigin;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbResult, RowExt};
+use crate::storage::{DbResult, RowExt};
 use cairn_db::turso::params;
 
 /// What a turn end did about a task's missing `return`.
@@ -56,8 +56,8 @@ pub fn settle_missing_return(
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     let run_id = run_id.to_string();
-    cairn_core_base::storage::run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+    crate::storage::run_db_blocking(move || async move {
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())?;
         db.write(|conn| {
@@ -119,7 +119,7 @@ impl WorkTurn {
 }
 
 pub async fn latest_work_turn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<WorkTurn>> {
     let mut rows = conn
@@ -180,7 +180,7 @@ where
 /// one alone. Its scope had no live run when archived, so the delivery precedes
 /// every turn that can end now, and it was seen.
 pub async fn system_direct_seen_by(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
     idempotency_key: &str,
     latest: &WorkTurn,
@@ -214,7 +214,7 @@ pub async fn system_direct_seen_by(
 }
 
 async fn settle_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
     run_id: &str,
 ) -> DbResult<MissingReturn> {
@@ -346,7 +346,7 @@ mod tests {
     /// was seen; one never delivered was not.
     #[tokio::test]
     async fn a_reprompt_whose_delivery_event_was_archived_was_seen() {
-        let db = cairn_core_base::storage::migrated_test_db("return-reprompt-archived.db").await;
+        let db = crate::storage::migrated_test_db("return-reprompt-archived.db").await;
         db.execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'P', 'PRJ', '/tmp/p', 1, 1);

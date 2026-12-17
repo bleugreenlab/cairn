@@ -12,14 +12,14 @@ const INTRUDER_RUN: &str = "thread-db-intruder-run";
 
 async fn fixture() -> (
     tempfile::TempDir,
-    std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    std::sync::Arc<cairn_core::internal::storage::LocalDb>,
     cairn_core::internal::orchestrator::Orchestrator,
     String,
 ) {
     let run = format!("fixture-{}", uuid::Uuid::new_v4());
     let (temp, db, orch, _repo) = common::project_resource_fixture(PROJECT).await;
     common::seed_authenticated_thread_run(&db, &format!("project-{PROJECT}"), THREAD, &run).await;
-    cairn_core_base::threads::store::use_test_path(
+    cairn_core::threads::db_store::use_test_path(
         &format!("thread-{run}"),
         temp.path().join("thread-store.db"),
     );
@@ -77,6 +77,10 @@ async fn parameterized_batches_are_atomic_and_single_statement_params_still_work
     assert!(!rows.contains("rolled back"), "{rows}");
 }
 
+/// Placeholders in SET and WHERE bind in order, and a numeric string matches an
+/// INTEGER PRIMARY KEY. Too few values is refused by name: Turso would bind the
+/// missing one as NULL, `post = NULL` would match nothing, and the write would
+/// report success with no rows changed.
 #[tokio::test]
 async fn placeholder_and_value_counts_must_match() {
     let (_temp, _db, orch, run) = fixture().await;
@@ -144,12 +148,25 @@ fn patch_thread(thread: &str, sql: &str) -> serde_json::Value {
 
 struct ConditionFixture {
     _temp: tempfile::TempDir,
-    db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    db: std::sync::Arc<cairn_core::internal::storage::LocalDb>,
     orch: cairn_core::internal::orchestrator::Orchestrator,
 }
 
-// WHY: install_evaluator replaces a process-global sender, so a second installation steals the
-// first's notifications; every condition test shares this one fixture.
+/// One orchestrator, one main database, and exactly one installed evaluator,
+/// shared by every condition test in this binary.
+///
+/// `install_evaluator` replaces a **process-global** sender, so a second
+/// installation silently steals the first evaluator's notifications. Under
+/// `cargo test` the tests in a binary share a process and run concurrently, so
+/// two independent installations race: the loser's write is delivered to the
+/// winner's evaluator, which reads a database holding none of the loser's
+/// conditions, and the loser waits out its whole timeout for a wake that went
+/// somewhere else. Distinct thread ids and store paths do not isolate that
+/// global — nothing about it is per-fixture.
+///
+/// Installing once against one database that holds every condition removes the
+/// race rather than scheduling around it. A new condition test seeds its thread
+/// here and shares this orchestrator; it must not build a fixture of its own.
 async fn condition_fixture() -> &'static ConditionFixture {
     static FIXTURE: tokio::sync::OnceCell<ConditionFixture> = tokio::sync::OnceCell::const_new();
     FIXTURE
@@ -163,7 +180,7 @@ async fn condition_fixture() -> &'static ConditionFixture {
                     run,
                 )
                 .await;
-                cairn_core_base::threads::store::use_test_path(
+                cairn_core::threads::db_store::use_test_path(
                     &format!("thread-{run}"),
                     temp.path().join(format!("{run}.db")),
                 );
@@ -178,7 +195,13 @@ async fn condition_fixture() -> &'static ConditionFixture {
         .await
 }
 
-async fn await_condition_push(db: &cairn_core_base::storage::LocalDb, run: &str, surface: &str) {
+/// Wait for the single `condition:` push a fired condition leaves for `run`'s
+/// job. Panics with `surface` named when none arrives.
+async fn await_condition_push(
+    db: &cairn_core::internal::storage::LocalDb,
+    run: &str,
+    surface: &str,
+) {
     use cairn_db::storage::RowExt;
 
     tokio::time::timeout(std::time::Duration::from_secs(10), async {
@@ -214,7 +237,7 @@ async fn first_write_creates_thread_database_and_preserves_transaction_policy() 
     )
     .await;
 
-    let store = cairn_core_base::threads::store::open_existing(&format!("thread-{run}"))
+    let store = cairn_core::threads::db_store::open_existing(&format!("thread-{run}"))
         .await
         .unwrap()
         .expect("the CREATE write creates the store");
@@ -274,6 +297,11 @@ async fn first_write_creates_thread_database_and_preserves_transaction_policy() 
     );
 }
 
+/// The regression this guards: the resource dispatcher once grew its own copy
+/// of the statement loop, which ran schema batches on the concurrent write path
+/// and never notified the condition evaluator. Coverage that exercised
+/// `db_store::apply_write` directly stayed green throughout, so this test drives
+/// the write through the RESOURCE and asserts the wake actually lands.
 #[tokio::test]
 async fn a_write_through_the_resource_fires_an_armed_db_condition() {
     use cairn_core::internal::orchestrator::wakes::conditions;
@@ -292,6 +320,9 @@ async fn a_write_through_the_resource_fires_an_armed_db_condition() {
     .await
     .unwrap();
 
+    // Two writes, so the schema path and the plain write path are each covered:
+    // the DDL batch must reach the exclusive transaction primitive, and the DML
+    // batch that actually satisfies the condition must reach the evaluator.
     crate::callback_fixtures::change_resource_as_run(
         orch,
         patch_thread(
@@ -322,6 +353,8 @@ async fn a_write_through_the_resource_fires_an_armed_db_condition() {
     assert_eq!(condition.last_outcome.as_deref(), Some("matched"));
 }
 
+/// A structured row write knows the row it touched, so the condition it trips
+/// names that row in the push it leaves.
 #[tokio::test]
 async fn a_fired_condition_names_the_row_a_structured_write_touched() {
     use cairn_core::internal::orchestrator::wakes::conditions;
@@ -376,6 +409,14 @@ async fn a_fired_condition_names_the_row_a_structured_write_touched() {
     );
 }
 
+/// `cairn:~/db` is the spelling a thread's own code actually writes, and the one
+/// nothing here covered: every other test in this file names the canonical URI.
+/// The ownership gate had no negative coverage at all, so "the gate refuses the
+/// wrong caller" was an assumption rather than a fact.
+///
+/// This pins both halves against the same store: the owner writes through the
+/// shorthand and the rows land, and two kinds of non-owner are refused in the
+/// resource's own vocabulary without disturbing what the owner wrote.
 #[tokio::test]
 async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
     let (temp, db, orch, run) = fixture().await;
@@ -388,7 +429,7 @@ async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
         INTRUDER_RUN,
     )
     .await;
-    cairn_core_base::threads::store::use_test_path(
+    cairn_core::threads::db_store::use_test_path(
         &format!("thread-{INTRUDER_RUN}"),
         temp.path().join("intruder-store.db"),
     );
@@ -412,6 +453,7 @@ async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
         "payload": { "sql": "INSERT INTO ledger(note) VALUES ('intruder')" }
     }]);
 
+    // A run that belongs to a DIFFERENT thread: the gate's owner comparison.
     let refused = crate::callback_fixtures::change_resource_as_run(
         &orch,
         intrusion.clone(),
@@ -423,6 +465,8 @@ async fn the_home_shorthand_writes_and_a_non_owner_is_refused() {
         "another thread's run must be refused in the resource's own words: {refused}"
     );
 
+    // No authenticated run at all: the gate's lookup arm, which must refuse with
+    // the same sentence rather than leaking a resolution error.
     let anonymous = crate::callback_fixtures::change_resource_as_run(&orch, intrusion, None).await;
     assert!(
         anonymous.contains(&format!("is thread '{THREAD}'s own store")),

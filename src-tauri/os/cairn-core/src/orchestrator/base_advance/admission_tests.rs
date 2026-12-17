@@ -12,7 +12,7 @@ use crate::orchestrator::base_advance::preparation::tests::{
     harness_or_skip, Harness, BRANCH, MAIN_LINE,
 };
 use crate::orchestrator::{BranchAdmissionRefusal, Orchestrator, StoreLockClass};
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 
 const WAIT: Duration = Duration::from_secs(5);
 

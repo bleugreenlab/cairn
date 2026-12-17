@@ -24,7 +24,7 @@ use super::declaration::{
     ServiceSource, DEFAULT_ENTRY, MANIFEST_FILE,
 };
 use super::ServiceOwner;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// The keys a thread service's payload may carry.
 const PAYLOAD_KEYS: &[&str] = &["title", "description", "files", "entry", "manifest"];

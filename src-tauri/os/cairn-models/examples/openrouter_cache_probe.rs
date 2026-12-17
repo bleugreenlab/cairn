@@ -1,3 +1,8 @@
+//! Opt-in live cache probe. Five calls, 64 output tokens each, no retries.
+//! Run on the credential-owning host, never transfer its key to an executor:
+//! cargo run -p cairn-models --example openrouter_cache_probe -- <config-dir>
+//! Alternatively set OPENROUTER_API_KEY and omit the config directory.
+//! Uses the same request policy and FamilyTurn as Cairn, without a desktop/DB.
 use cairn_models::accounts::{store::load_credential_store, ApiProvider, ProviderAuth};
 use cairn_models::complete::HttpComplete;
 use cairn_models::interface::complete::{Complete, CompletionCall, CompletionWire};

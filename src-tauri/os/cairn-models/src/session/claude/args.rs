@@ -1,54 +1,106 @@
+//! CLI argument building for Claude process
+//!
+//! This module handles the construction of command-line arguments for the Claude CLI,
+//! including model selection, tool permissions, session resumption, and reasoning effort.
+
 use crate::interface::session::SessionStart;
 use crate::wire::claude_stream::init::CORE_VERBS;
 use cairn_domain::Model;
 use std::path::PathBuf;
 
+/// The flag whose value names the session a Claude process is created as.
+/// The startup orphan sweep identifies a surviving process by this value, so
+/// it must stay the one place the flag is spelled.
 pub const SESSION_ID_FLAG: &str = "--session-id";
 
+/// The flag whose value names the session a Claude process resumes; read by
+/// the orphan sweep alongside [`SESSION_ID_FLAG`].
 pub const RESUME_FLAG: &str = "--resume";
 
-// WHY: absent from the CLI's help; its behaviour was measured on the pinned release.
+/// With [`RESUME_FLAG`], the assistant event a resumed session continues
+/// from, inclusive: everything the session recorded after it is left out of
+/// the conversation. Not in the CLI's help; measured on the pinned release
+/// (`crate::interface::rewind`).
 pub const RESUME_AT_FLAG: &str = "--resume-session-at";
 
+/// Configuration for building Claude CLI arguments.
 #[derive(Debug, Clone)]
 pub struct ClaudeArgsConfig {
+    /// The `--mcp-config` value: a self-contained JSON string (Claude CLI accepts
+    /// the config inline, not just a file path).
     pub mcp_config: String,
     pub skip_permissions: bool,
     pub model: Option<String>,
     pub session_start: SessionStart,
-    pub effort: Option<String>,
-    pub system_prompt_file: Option<PathBuf>,
-    pub settings_path: Option<PathBuf>,
-    pub bidirectional: bool,
+    pub effort: Option<String>, // Reasoning effort: low|medium|high|xhigh (None = CLI default)
+    pub system_prompt_file: Option<PathBuf>, // Path to file replacing Claude's default system prompt via --system-prompt-file
+    pub settings_path: Option<PathBuf>,      // Path to additional settings JSON via --settings
+    pub bidirectional: bool, // Enable stdin streaming with --input-format stream-json
+    /// Resolved JSON Schema to constrain output via the CLI's built-in
+    /// StructuredOutput tool (`--json-schema`). `Some` only for schema-
+    /// constrained ephemeral calls; the structured result rides the terminal
+    /// `result` event's `structured_output` (CAIRN-2505). `None` leaves output
+    /// unconstrained (every non-call session). StructuredOutput is the CLI's
+    /// own mechanism rather than a built-in, so `--tools ""` leaves it in
+    /// place (the claude-contract suite pins this).
     pub json_schema: Option<serde_json::Value>,
+    /// A tool-free one-shot: nothing saved to resume
+    /// (`--no-session-persistence`, print mode only). Built-in tools are off
+    /// for every launch, tool-free or not.
     pub tool_free: bool,
 }
 
+/// Build Claude CLI arguments from configuration.
+/// Returns a vector of owned Strings for flexibility.
 pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
     let mut args = vec![
         "--output-format".to_string(),
         "stream-json".to_string(),
         "--mcp-config".to_string(),
         config.mcp_config.clone(),
+        // Only the inline cairn server is configured. Without strict mode, Claude
+        // Code also loads the user's global ~/.claude.json and any project
+        // .mcp.json mcpServers, giving spawned agents native MCP servers. External
+        // MCP must flow through the cairn gateway, so suppress those native paths.
         "--strict-mcp-config".to_string(),
+        // Restrict Claude Code's settings + memory auto-discovery to the user
+        // level: do NOT auto-load project/local settings.json or, crucially,
+        // project/local CLAUDE.md memory. That native memory is injected as
+        // context OUTSIDE the system prompt, so it would not appear in the
+        // persisted `system:prompt` segments and would double-feed the project
+        // instructions Cairn assembles itself (the `project` segment, read from
+        // the store at the run's coordinate). Cairn owns that layer and supplies
+        // hooks via --settings and MCP via --mcp-config, so project/local
+        // sources are pure redundancy. Verified
+        // against the Claude CLI: `--setting-sources user` suppresses a
+        // project-local CLAUDE.md while leaving --mcp-config attachment and
+        // user-level auth/settings intact (unlike --bare/--safe-mode, which also
+        // disable hooks, MCP, and keychain/OAuth that Cairn depends on).
         "--setting-sources".to_string(),
         "user".to_string(),
     ];
 
+    // Enable bidirectional stdin streaming
     if config.bidirectional {
         args.push("--input-format".to_string());
         args.push("stream-json".to_string());
     }
 
+    // Set reasoning effort if specified (replaces the removed --max-thinking-tokens flag)
     if let Some(ref effort) = config.effort {
         args.push("--effort".to_string());
         args.push(effort.clone());
     }
 
+    // Add model flag if specified
     if let Some(ref model) = config.model {
         args.push("--model".to_string());
-        // WHY: bare opus is 200k on CLI 2.1.220 and 1M from 2.1.302; the [1m] suffix gets the
-        // 1M window on every CLI Cairn meets.
+        // `opus[1m]` asks for Opus's 1M window on every CLI Cairn meets: 2.1.220
+        // resolves bare `opus` to `claude-opus-5` at 200k, while 2.1.302+
+        // resolves it to `claude-opus-5-5`, already 1M, where the suffix only
+        // adds the long-context beta header. The other aliases stay bare: on the
+        // older CLI `haiku` is Haiku 4.5, which has no 1M window to ask for.
+        // Revisit once the CLI is pinned (cairn/5106) past 2.1.302.
         let model_str = if model.as_str() == Model::OPUS {
             "opus[1m]".to_string()
         } else {
@@ -57,20 +109,29 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
         args.push(model_str);
     }
 
+    // Replace Claude's default system prompt entirely with the assembled stack.
     if let Some(ref file_path) = config.system_prompt_file {
         args.push("--system-prompt-file".to_string());
         args.push(file_path.to_string_lossy().to_string());
     }
 
+    // Add settings file if specified (e.g., memory hooks)
     if let Some(ref settings_path) = config.settings_path {
         args.push("--settings".to_string());
         args.push(settings_path.to_string_lossy().to_string());
     }
 
+    // Permission handling: allow mode auto-approves with
+    // --dangerously-skip-permissions; ask/deny rely on the worktree fence inside
+    // the verb handlers, so no CLI permission flag is emitted.
     if config.skip_permissions {
         args.push("--dangerously-skip-permissions".to_string());
     }
 
+    // Which tools run without a permission prompt. This governs permission
+    // only; which tools exist at all is `--tools` below. Every agent is granted
+    // exactly the three Cairn verbs and nothing else is grantable, so the list
+    // is fixed; a tool-free launch has no Cairn server and names nothing.
     args.push("--allowedTools".to_string());
     args.push(if config.tool_free {
         String::new()
@@ -78,6 +139,10 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
         CORE_VERBS.join(",")
     });
 
+    // Constrain output to a JSON Schema via the CLI's built-in StructuredOutput
+    // tool. The schema-valid object comes back on the terminal `result` event as
+    // `structured_output`, which Cairn captures server-side as the call's return
+    // artifact (CAIRN-2505). Emitted only for schema-constrained ephemeral calls.
     if let Some(schema) = &config.json_schema {
         args.push("--json-schema".to_string());
         args.push(crate::wire::schema_order::ordered_schema_json(schema));
@@ -95,6 +160,9 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
         SessionStart::Rewind { rewind, .. } => {
             args.push(RESUME_FLAG.to_string());
             args.push(rewind.conversation_id().to_string());
+            // The launch refuses a rewind that is not Claude's before it gets
+            // here; were one to arrive, an empty anchor fails the launch
+            // rather than resuming the uncut conversation.
             args.push(RESUME_AT_FLAG.to_string());
             args.push(rewind.claude_resume_at().unwrap_or_default().to_string());
         }
@@ -110,16 +178,26 @@ pub fn build_claude_args(config: &ClaudeArgsConfig) -> Vec<String> {
         }
     }
 
+    // Add print mode with verbose for stream-json compatibility
     args.push("--print".to_string());
     args.push("--verbose".to_string());
     if config.tool_free {
         args.push("--no-session-persistence".to_string());
     }
+    // `--tools` is an allowlist of built-ins, and it is empty: no built-in is
+    // declared to the model, including ones a later CLI adds, and their
+    // definitions stay out of the prompt. Every tool Cairn offers is an MCP
+    // tool, which this does not touch.
     args.push("--tools".to_string());
     args.push(String::new());
 
+    // Enable partial message streaming for real-time token display
     args.push("--include-partial-messages".to_string());
 
+    // The prompt never rides the argument vector: in bidirectional mode it is
+    // a stream-json message, and in print mode the CLI reads it as plain text
+    // from stdin. An argument would cap it at the platform's command-line
+    // limit (about 32K characters on Windows), far below a model's context.
     args
 }
 
@@ -144,6 +222,10 @@ mod tests {
         }
     }
 
+    /// No launch relies on naming built-ins to switch them off: every one
+    /// carries `--tools ""`, the CLI's allowlist of built-ins, so a built-in a
+    /// CLI update adds is off before anyone has heard of it. A tool-free
+    /// launch differs only in not being saved to resume.
     #[test]
     fn every_claude_launch_offers_an_explicit_builtin_allowlist() {
         let starts = [
@@ -199,6 +281,8 @@ mod tests {
         }
     }
 
+    /// Every launch with Cairn's server allows exactly the three verbs without
+    /// a prompt and disallows nothing by name; a tool-free launch allows none.
     #[test]
     fn the_allow_list_is_the_fixed_three_verb_floor() {
         let with_mcp = build_claude_args(&base_config());
@@ -277,6 +361,8 @@ mod tests {
             .iter()
             .position(|x| x == "--json-schema")
             .expect("--json-schema flag missing");
+        // The value is the compact JSON of the schema, in the same
+        // required-first property order every other native constraint uses.
         assert_eq!(
             args[idx + 1],
             r#"{"properties":{"title":{"type":"string"},"answer":{"type":"string"}},"required":["title"],"type":"object"}"#
@@ -294,6 +380,10 @@ mod tests {
 
     #[test]
     fn test_setting_sources_restricted_to_user() {
+        // Project/local CLAUDE.md memory must not be natively auto-loaded: Cairn
+        // assembles the project segment itself from the repository's AGENTS.md,
+        // and native memory would be injected outside the persisted
+        // system-prompt segments.
         let args = build_claude_args(&base_config());
         let idx = args
             .iter()
@@ -304,6 +394,8 @@ mod tests {
 
     #[test]
     fn test_strict_mcp_config_present() {
+        // Spawned agents must have exactly one MCP server (cairn). Strict mode
+        // prevents Claude Code from layering in native global/project servers.
         let args = build_claude_args(&base_config());
         assert!(args.contains(&"--strict-mcp-config".to_string()));
     }
@@ -347,6 +439,7 @@ mod tests {
     fn test_effort_absent_by_default() {
         let args = build_claude_args(&base_config());
         assert!(!args.contains(&"--effort".to_string()));
+        // The removed --max-thinking-tokens flag must never be emitted.
         assert!(!args.contains(&"--max-thinking-tokens".to_string()));
     }
 
@@ -361,6 +454,7 @@ mod tests {
         assert!(!args.contains(&"--".to_string()));
     }
 
+    /// Print mode reads its prompt from stdin; nothing follows the flags.
     #[test]
     fn print_mode_puts_no_prompt_in_the_arguments() {
         let args = build_claude_args(&base_config());
@@ -372,6 +466,13 @@ mod tests {
         );
     }
 
+    /// Why a prompt edit does not need a fresh session on Claude (CAIRN-4618).
+    ///
+    /// The system prompt is not fixed at session creation: the spawn reassembles
+    /// the whole stack and hands it over as a file on every start, and `--resume`
+    /// carries it exactly as a new session does. An edited agent prompt therefore
+    /// takes effect on the existing conversation's next turn, so replacing that
+    /// conversation to deliver it discards context for nothing.
     #[test]
     fn a_resumed_session_still_receives_the_assembled_system_prompt() {
         let mut config = base_config();
@@ -389,6 +490,8 @@ mod tests {
             "a resumed session was spawned without the current system prompt"
         );
 
+        // And it is the same delivery a fresh session gets, so the two cannot
+        // drift into one carrying the edit and the other not.
         let mut fresh = config.clone();
         fresh.session_start = SessionStart::New {
             session_id: "cairn-uuid".to_string(),
@@ -428,6 +531,9 @@ mod tests {
         assert!(!args.contains(&"--resume".to_string()));
     }
 
+    /// A rewind continues the same Claude session from the recorded
+    /// assistant event, and never forks or mints a new session id. An
+    /// ordinary resume never carries the anchor.
     #[test]
     fn a_rewind_resumes_the_same_session_at_its_anchor() {
         use crate::interface::rewind::{

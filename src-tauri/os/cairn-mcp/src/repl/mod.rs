@@ -38,11 +38,11 @@ use cairn_common::executor_protocol::{
 };
 use cairn_common::wire_vocabulary::ResidentRuntimeAsset;
 use cairn_core::internal::callback::repl_lang::ReplLang;
+use cairn_core::internal::callback::run_context::RunContext;
 use cairn_core::internal::execution::repl::state::{ReplDeath, ReplSession};
 use cairn_core::internal::execution::repl::store::{self, ReplExitReason, ReplRowStatus};
 use cairn_core::internal::execution::repl::ReplExchangeStatus;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::run_context::RunContext;
 
 /// Maximum JSONL frame retained before treating the eval server as desynchronized.
 const FRAME_CAP: usize = 1024 * 1024;
@@ -111,7 +111,7 @@ pub async fn repl_sandbox(
     run_context: Option<&RunContext>,
 ) -> (
     ProcessSandboxMode,
-    Option<cairn_core_base::services::sandbox::SandboxPolicy>,
+    Option<cairn_core::internal::services::sandbox::SandboxPolicy>,
 ) {
     let (checkout_kind, policy_checkout) = match managed_branch {
         Some(_) => (
@@ -125,7 +125,9 @@ pub async fn repl_sandbox(
     };
     let fence_run_id = match run_context {
         Some(ctx) => Some(ctx.run_id.clone()),
-        None => cairn_core_base::jobs::queries::latest_run_id_for_job(&orch.db.local, job_id).await,
+        None => {
+            cairn_core::internal::jobs::queries::latest_run_id_for_job(&orch.db.local, job_id).await
+        }
     };
     let confinement =
         cairn_core::internal::runs::batches::sandbox_policy::resolve_resident_run_confinement(
@@ -324,11 +326,11 @@ pub async fn spawn_session(
     deps: &[String],
     selector: Option<&ExecutorSelector>,
 ) -> Result<Arc<ReplSession>, String> {
-    use cairn_core_base::storage::RowExt;
+    use cairn_core::internal::storage::RowExt;
     let job = job_id.to_string();
     let (branch, base_branch, repo_path) = orch.db.local.read(|conn| Box::pin(async move {
         let mut rows = conn.query("SELECT j.branch, j.base_branch, p.repo_path FROM jobs j JOIN projects p ON p.id=j.project_id WHERE j.id=?1", [job.as_str()]).await?;
-        let row = rows.next().await?.ok_or_else(|| cairn_core_base::storage::DbError::Row(format!("Job not found: {job}")))?;
+        let row = rows.next().await?.ok_or_else(|| cairn_core::internal::storage::DbError::Row(format!("Job not found: {job}")))?;
         Ok((row.opt_text(0)?, row.opt_text(1)?, row.text(2)?))
     })).await.map_err(|e| e.to_string())?;
     // A job with neither is branchless by construction rather than incomplete: a
@@ -771,13 +773,13 @@ pub fn render_status(
 /// failed here with a `0/0` placeholder in the error — exactly the leak the
 /// reserved coordinate exists to prevent.
 pub async fn resolve_node_repl_job_id(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     project_key: &str,
     number: i32,
     exec_seq: i32,
     node_id: &str,
 ) -> Option<String> {
-    cairn_core_base::jobs::queries::job_id_for_node_coordinate(
+    cairn_core::internal::jobs::queries::job_id_for_node_coordinate(
         db,
         project_key,
         number,

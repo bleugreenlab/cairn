@@ -3,8 +3,8 @@ use super::adoption_tests::{
     assert_no_release, batch_item, boot, claim, observe_retry, result, HeldConflict,
 };
 use super::*;
+use crate::storage::{check_lane_adoptions as claims, RowExt};
 use cairn_common::executor_protocol::ExecutorMessage;
-use cairn_core_base::storage::{check_lane_adoptions as claims, RowExt};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 const REMOTE: &str = "retained-check-remote";
@@ -86,7 +86,7 @@ async fn cross_commit_live_consumer_aborted_after_result_does_not_pin_physical_a
 }
 
 async fn cross_commit(crash: bool, abort_consumer: bool) {
-    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
+    use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
     jj_bin().expect("cross-commit adoption requires the pinned jj tool");
     let home = tempfile::tempdir().unwrap();
     let repo = home.path().join("repo");
@@ -622,7 +622,7 @@ fn install_ack_probe(
     let seen = count.clone();
     orch.fleet.set_result_ack_probe_for_test(Arc::new(move |request,attempt|{
         assert_eq!((request,attempt),(REQUEST,ATTEMPT));
-        cairn_core_base::storage::run_db_blocking(|| async {
+        crate::storage::run_db_blocking(|| async {
             assert_projection(&db,&a,&b,&tree_b,&input,&handles).await;
             let rows=claims::waiters(&db,REQUEST,ATTEMPT).await.map_err(|e|e.to_string())?;
             assert_eq!(rows.len(),if replayed {3} else {2});

@@ -1,3 +1,9 @@
+//! What an image is, read from its own bytes: for a reply that does not say
+//! (the OpenAI Images API returns no media type), and for the size a reply
+//! was actually served at.
+
+/// The media type `bytes` begin with, when it is one Cairn recognises: PNG,
+/// JPEG, WebP, GIF, or SVG.
 pub fn media_type(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
         return Some("image/png");
@@ -22,6 +28,8 @@ fn is_svg(bytes: &[u8]) -> bool {
         && text.contains("<svg")
 }
 
+/// The pixel size a raster image's header declares. `None` for SVG, which
+/// has no pixel size, and for anything unreadable.
 pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     let size = imagesize::blob_size(bytes).ok()?;
     Some((
@@ -30,6 +38,7 @@ pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     ))
 }
 
+/// The file extension for a media type, for a multipart filename.
 pub fn extension(media_type: &str) -> &'static str {
     match media_type {
         "image/jpeg" | "image/jpg" => "jpg",
@@ -42,12 +51,15 @@ pub fn extension(media_type: &str) -> &'static str {
 
 #[cfg(test)]
 pub(crate) mod fixtures {
+    //! Tiny real images, so sniffing and size reading run on actual bytes.
 
     pub const PNG_2X3: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAIAAAA2iEnWAAAAFElEQVR4nGM8ISfHwMDAxMDAgKAAFEoBCqHkTQMAAAAASUVORK5CYII=";
     pub const WEBP_1X1: &str = "UklGRhwAAABXRUJQVlA4TA8AAAAvAAAAAAcQ0f/+ByKi/wEA";
     pub const GIF_1X1: &str = "R0lGODdhAQABAIAAAAAAAAAAACwAAAAAAQABAAAIBAABBAQAOw==";
     pub const SVG_4X4: &str = "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSI0IiBoZWlnaHQ9IjQiPjxyZWN0IHdpZHRoPSI0IiBoZWlnaHQ9IjQiIGZpbGw9InJlZCIvPjwvc3ZnPg==";
+    /// A 2x3 RGBA PNG whose top-left pixel is transparent.
     pub const MASK_2X3: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAADCAYAAAC56t6BAAAAGUlEQVR4nGNggID/TAwMDP8ZGBgYmKAiDAAhMAID+rl5HQAAAABJRU5ErkJggg==";
+    /// A 4x3 JPEG.
     pub const JPEG_4X3: &str = "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDABALDA4MChAODQ4SERATGCgaGBYWGDEjJR0oOjM9PDkzODdASFxOQERXRTc4UG1RV19iZ2hnPk1xeXBkeFxlZ2P/2wBDARESEhgVGC8aGi9jQjhCY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2NjY2P/wAARCAADAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDEoooryzxj/9k=";
 
     pub fn bytes(base64: &str) -> Vec<u8> {

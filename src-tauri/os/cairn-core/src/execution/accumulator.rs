@@ -10,7 +10,7 @@ use serde_json::Value;
 use uuid::Uuid;
 
 use crate::models::{AccumulationScope, Recipe, RecipeNodeType};
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 
 /// Accumulation policy extracted from a recipe's trigger config.
 pub struct AccumulationPolicy {
@@ -237,7 +237,7 @@ pub async fn try_accumulate(
 }
 
 async fn load_accumulator_state(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     recipe_id: &str,
     group_key: &str,
     scope_key: &str,

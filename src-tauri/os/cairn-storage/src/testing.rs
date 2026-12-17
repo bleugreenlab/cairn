@@ -1,3 +1,23 @@
+//! Test backends for storage consumers: [`MemoryBackend`], an in-memory
+//! [`BlobBackend`] with fault switches, and [`MockS3`], a stateful S3 server
+//! that a real [`S3Backend`] talks to over loopback.
+//!
+//! [`MemoryBackend`] keeps the content-addressing contract the production
+//! transport keeps: an upload under a `blobs/sha256/<ab>/<hash>` key whose
+//! bytes do not hash to the key is refused with [`StorageError::Integrity`]
+//! and nothing is stored.
+//!
+//! [`MockS3`] speaks the subset [`S3Backend`] uses, path-style: HEAD and GET
+//! of an object (with ranges), PUT, CopyObject, multipart create, part, part
+//! copy (with source ranges), complete and abort, DELETE, ListObjectsV2 with continuation tokens and `LastModified`,
+//! and HEAD of the bucket. Every request's SigV4 signature is recomputed from
+//! what arrived on the wire with the static test credentials, so drift between
+//! the signer and the request it signed fails the request. It records each
+//! request both as sent ([`MockS3::requests`]) and by operation and key
+//! ([`MockS3::operations`]), and takes faults: fail the Nth part upload, fail
+//! multipart completion, fail a PUT or GET whose key contains a substring,
+//! answer a CopyObject 200 with an `<Error>` body, or corrupt a stored object.
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,17 +43,30 @@ use crate::signing::StaticCredentialsSigner;
 
 type GetHook = Box<dyn Fn(&str) + Send + Sync>;
 
+/// An in-memory backend. Every switch is read on each call, so a test can
+/// turn a fault on and off between operations.
 #[derive(Default)]
 pub struct MemoryBackend {
     objects: Mutex<BTreeMap<String, Bytes>>,
+    /// Every call fails with [`StorageError::Offline`].
     pub offline: AtomicBool,
+    /// Every call fails as a signer refusal.
     pub refuse_signing: AtomicBool,
+    /// Every put fails with [`StorageError::AmbiguousOutcome`] (and stores
+    /// nothing).
     pub ambiguous_put: AtomicBool,
+    /// Every call fails with a 503 [`StorageError::RemoteStatus`].
     pub server_error: AtomicBool,
+    /// Puts answer `Ok` but store nothing, as a lost write would look.
     pub drop_puts: AtomicBool,
+    /// After this many more puts, every put fails with
+    /// [`StorageError::Offline`].
     pub fail_puts_after: Mutex<Option<usize>>,
+    /// HEAD and put of these keys fail with [`StorageError::Offline`].
     pub offline_keys: Mutex<std::collections::BTreeSet<String>>,
+    /// Every put waits this long before it answers.
     pub put_delay: Mutex<std::time::Duration>,
+    /// A HEAD of a present object reports this length instead of its own.
     pub head_length_override: Mutex<Option<u64>>,
     get_hook: Mutex<Option<GetHook>>,
     pub gets: AtomicUsize,
@@ -63,6 +96,7 @@ impl MemoryBackend {
         self.objects.lock().unwrap().keys().cloned().collect()
     }
 
+    /// Run `hook` with the key at the start of every GET, before it answers.
     pub fn on_get(&self, hook: impl Fn(&str) + Send + Sync + 'static) {
         *self.get_hook.lock().unwrap() = Some(Box::new(hook));
     }
@@ -126,6 +160,9 @@ impl BlobBackend for MemoryBackend {
         Ok(self.object(key))
     }
 
+    /// Verifies a content key at EOF, as S3's stream does. `get_bytes`
+    /// returns what is stored unverified, so a test can plant corruption for
+    /// its caller's own check.
     async fn get_stream(&self, key: &str) -> Result<Option<ByteStream>, StorageError> {
         Ok(self.get_bytes(key).await?.map(|bytes| {
             let stream: ByteStream = Box::pin(futures_util::stream::once(async move { Ok(bytes) }));
@@ -200,6 +237,8 @@ impl BlobBackend for MemoryBackend {
         Ok(())
     }
 
+    /// Copies through the put path's store, so a content-key destination
+    /// whose bytes do not hash to it is refused.
     async fn copy(&self, src_key: &str, dst_key: &str) -> Result<(), StorageError> {
         self.copies.fetch_add(1, Ordering::SeqCst);
         self.fault(StorageOperation::Put)?;
@@ -254,8 +293,10 @@ pub const BUCKET: &str = "bucket";
 pub const REGION: &str = "region";
 const ACCESS_KEY: &str = "test-access";
 const SECRET_KEY: &str = "test-secret";
+/// The largest request body the server accepts.
 const MAX_BODY: usize = 256 * 1024 * 1024;
 
+/// What a request did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Op {
     HeadBucket,
@@ -280,10 +321,15 @@ pub struct Stored {
 
 #[derive(Debug, Default)]
 pub struct Faults {
+    /// Fail the Nth part upload (1-based, counted across all uploads).
     pub fail_upload_part: Option<usize>,
     pub fail_complete: bool,
+    /// Fail any single PUT or multipart create whose key contains this.
     pub fail_put_containing: Option<String>,
+    /// Fail any GET whose key contains this.
     pub fail_get_containing: Option<String>,
+    /// Answer every CopyObject 200 with an `<Error>` body, copying nothing,
+    /// as S3 can when a copy fails after its response has started.
     pub copy_error_body: bool,
 }
 
@@ -293,12 +339,16 @@ struct Inner {
     uploads: BTreeMap<String, (String, BTreeMap<u32, Bytes>)>,
     next_upload: u64,
     requests: Vec<(Op, String)>,
+    /// Every request as sent: `(method, path?query)`.
     raw: Vec<(String, String)>,
     parts_seen: usize,
     faults: Faults,
+    /// The secret key signatures verify against; the static test key when
+    /// empty.
     secret_key: String,
 }
 
+/// The server, and a handle on its state. Dropping it stops the server.
 pub struct MockS3 {
     inner: Arc<Mutex<Inner>>,
     endpoint: url::Url,
@@ -328,6 +378,9 @@ impl MockS3 {
         }
     }
 
+    /// Options with the multipart and copy thresholds and the part size at
+    /// 5 MiB, so a few megabytes exercise multipart upload and copy, and no
+    /// retry delay.
     pub fn small_part_options() -> S3Options {
         S3Options {
             multipart_threshold: 5 * 1024 * 1024,
@@ -338,16 +391,21 @@ impl MockS3 {
         }
     }
 
+    /// A mock whose requests verify against `secret_key`, for a caller that
+    /// signs with its own credentials.
     pub async fn start_with_secret(secret_key: &str) -> Self {
         let mock = Self::start().await;
         mock.inner.lock().unwrap().secret_key = secret_key.to_string();
         mock
     }
 
+    /// Where the mock listens (path-style, bucket [`BUCKET`], region
+    /// [`REGION`]), for a caller that brings its own signer.
     pub fn endpoint(&self) -> &url::Url {
         &self.endpoint
     }
 
+    /// A backend signed with the static test credentials.
     pub fn backend(&self, options: S3Options) -> S3Backend {
         S3Backend::new(
             self.endpoint.clone(),
@@ -369,6 +427,7 @@ impl MockS3 {
             .map(|stored| stored.bytes.clone())
     }
 
+    /// Every stored key, sorted.
     pub fn keys(&self) -> Vec<String> {
         self.inner.lock().unwrap().objects.keys().cloned().collect()
     }
@@ -383,12 +442,15 @@ impl MockS3 {
         );
     }
 
+    /// Set every stored object's modification time, so a test can age them
+    /// past a grace period.
     pub fn age_all(&self, last_modified: DateTime<Utc>) {
         for stored in self.inner.lock().unwrap().objects.values_mut() {
             stored.last_modified = last_modified;
         }
     }
 
+    /// Flip one byte of a stored object.
     pub fn corrupt(&self, key: &str) {
         let mut inner = self.inner.lock().unwrap();
         let stored = inner.objects.get_mut(key).expect("object to corrupt");
@@ -404,10 +466,13 @@ impl MockS3 {
         inner.parts_seen = 0;
     }
 
+    /// Every request so far, by operation and key (a listing's key is its
+    /// prefix).
     pub fn operations(&self) -> Vec<(Op, String)> {
         self.inner.lock().unwrap().requests.clone()
     }
 
+    /// Every request so far, as sent: `(method, path?query)`.
     pub fn requests(&self) -> Vec<(String, String)> {
         self.inner.lock().unwrap().raw.clone()
     }
@@ -418,6 +483,7 @@ impl MockS3 {
         inner.raw.clear();
     }
 
+    /// Requests of `op` on keys starting with `prefix`.
     pub fn count(&self, op: Op, prefix: &str) -> usize {
         self.inner
             .lock()
@@ -428,6 +494,8 @@ impl MockS3 {
             .count()
     }
 
+    /// Keys written by a single PUT, a CopyObject or a completed multipart
+    /// upload, in order.
     pub fn written_keys(&self) -> Vec<String> {
         self.inner
             .lock()
@@ -488,6 +556,8 @@ fn etag(bytes: &[u8]) -> String {
     format!("\"{:x}\"", Sha256::digest(bytes))
 }
 
+/// The bytes a copy request names: its source object, sliced to its
+/// `x-amz-copy-source-range` when it has one.
 fn copy_source(inner: &Inner, headers: &HeaderMap) -> Result<Bytes, Box<Response>> {
     let source = headers["x-amz-copy-source"].to_str().unwrap();
     let key = percent_decode(
@@ -794,6 +864,8 @@ async fn handle(State(state): State<Arc<Mutex<Inner>>>, request: Request) -> Res
     }
 }
 
+/// Recompute the SigV4 signature from the request as received, with
+/// `secret_key`, and panic on a mismatch.
 fn verify_signature(
     method: &Method,
     target: &str,
@@ -875,6 +947,7 @@ fn verify_signature(
     );
 }
 
+/// The current time, for tests that build snapshot ids around `now`.
 pub fn now() -> DateTime<Utc> {
     DateTime::<Utc>::from(SystemTime::now())
 }

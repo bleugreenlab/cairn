@@ -1,3 +1,7 @@
+//! Per-model and per-role economics: token/cost accumulation, delivery
+//! economics normalized per merged PR, the merged-PR cost trend, and issue lead
+//! times.
+
 use std::collections::HashMap;
 
 use cairn_db::storage::{DbResult, LocalDb};
@@ -11,6 +15,7 @@ use super::types::{
     PrCostTrendPoint, PrEconomicsRow, Scope, TimeRange,
 };
 
+/// Token/cost accumulator for one grouping key.
 #[derive(Default)]
 struct Acc {
     billable: i64,
@@ -40,6 +45,7 @@ fn finalize(map: HashMap<String, Acc>) -> Vec<EconomicsRow> {
     let mut rows: Vec<EconomicsRow> = map
         .into_iter()
         .map(|(key, a)| {
+            // Persisted prompt components are disjoint for every backend.
             let total_input = a.input + a.cache_read + a.cache_create;
             let cache_hit_ratio = if total_input > 0 {
                 a.cache_read as f64 / total_input as f64
@@ -70,6 +76,8 @@ fn finalize(map: HashMap<String, Acc>) -> Vec<EconomicsRow> {
     rows
 }
 
+/// Per-key accumulator for [`merged_pr_economics`]: sums delivery cost, tokens,
+/// lines, and the PR count they were spent on.
 #[derive(Default)]
 struct PrAcc {
     pr_count: i64,
@@ -87,6 +95,8 @@ impl PrAcc {
     }
 }
 
+/// Resolve accumulated delivery economics into per-PR ratios, sorted by total
+/// cost descending (the most expensive-to-ship key first).
 fn finalize_pr(map: HashMap<String, PrAcc>) -> Vec<PrEconomicsRow> {
     let mut rows: Vec<PrEconomicsRow> = map
         .into_iter()
@@ -126,6 +136,9 @@ fn finalize_pr(map: HashMap<String, PrAcc>) -> Vec<PrEconomicsRow> {
     rows
 }
 
+/// Per-model and per-role economics (tokens, cost, runs, efficiency ratios).
+/// Costs use the canonical [`exact_or_priced`] rule, like every other $-valued
+/// analytic.
 pub async fn model_role_economics(
     db: &LocalDb,
     scope: &Scope,
@@ -135,6 +148,8 @@ pub async fn model_role_economics(
     let mut by_model: HashMap<String, Acc> = HashMap::new();
     let mut by_role: HashMap<String, Acc> = HashMap::new();
     for row in &rows {
+        // Metered providers without list prices still contribute their exact
+        // costs; list prices cover only rows without an exact settlement.
         let cost = exact_or_priced(
             &row.backend,
             row.model.as_deref(),
@@ -147,7 +162,10 @@ pub async fn model_role_economics(
             .filter(|m| !m.is_empty())
             .unwrap_or_else(|| "unknown".to_string());
         by_model.entry(model_key).or_default().add(row, cost);
-        // WHY: Delegated jobs can use task titles as node names; those are not agent roles.
+        // Role groups on the job's agent identity (`agent_config_id`), not its
+        // free-form `node_name`. Delegated tasks and child issues set node_name
+        // to the task title, which would otherwise pollute the role breakdown
+        // with one row per task; the agent config id is the actual agent role.
         by_role
             .entry(normalize_role(row.agent_config_id.as_deref()))
             .or_default()
@@ -160,6 +178,15 @@ pub async fn model_role_economics(
     })
 }
 
+/// Delivery economics normalized per merged PR, by model and by agent role.
+///
+/// The comparative counterpart to [`model_role_economics`]: instead of totals
+/// that scale with raw usage, this divides each key's cost and tokens by the
+/// number of merged PRs its jobs shipped, so a terse model and a chatty one
+/// become directly comparable on "what does it cost to ship a PR". Costs use the
+/// same [`exact_or_priced`] rule as every other $-valued analytic, and role
+/// groups on the job's agent identity (`agent_config_id`), matching
+/// `model_role_economics` rather than the free-form `node_name`.
 pub async fn merged_pr_economics(
     db: &LocalDb,
     scope: &Scope,
@@ -193,6 +220,10 @@ pub async fn merged_pr_economics(
     })
 }
 
+/// Delivery cost efficiency over time: cost, tokens, and lines per merged PR
+/// bucketed on each PR's `merged_at`. Each (model, backend) group is priced via
+/// [`exact_or_priced`] before summing per bucket, so the trend answers "is
+/// shipping getting cheaper?" rather than echoing raw spend.
 pub async fn merged_pr_cost_trend(
     db: &LocalDb,
     scope: &Scope,
@@ -200,6 +231,7 @@ pub async fn merged_pr_cost_trend(
     bucket: Bucket,
 ) -> DbResult<Vec<PrCostTrendPoint>> {
     let rows = queries::merged_pr_cost_trend_rows(db, scope, range, bucket).await?;
+    // (pr_count, cost, billable, lines) accumulated per bucket.
     let mut buckets: HashMap<i64, (i64, f64, i64, i64)> = HashMap::new();
     for row in &rows {
         let cost = exact_or_priced(
@@ -232,6 +264,9 @@ pub async fn merged_pr_cost_trend(
     Ok(points)
 }
 
+/// Lead time (issue creation -> first merged PR) for every merged issue in the
+/// range. The raw per-issue seconds are the cycle-time distribution the
+/// dashboard renders as a histogram with median / p90 markers.
 pub async fn issue_lead_times(
     db: &LocalDb,
     scope: &Scope,

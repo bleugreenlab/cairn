@@ -10,7 +10,7 @@
 //! is one of them.
 
 use super::child_stall::*;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// The session terminal reason watchdog recovery writes. Spelled out here rather
 /// than imported so a rename of the constant has to face this test.
@@ -30,7 +30,7 @@ const CHILD_ISSUE: &str = "cairn://p/proj/2";
 const CHILD_NODE: &str = "cairn://p/proj/2/1/builder";
 
 async fn migrated_db() -> LocalDb {
-    cairn_core_base::storage::migrated_test_db("child-stall.db").await
+    crate::storage::migrated_test_db("child-stall.db").await
 }
 
 /// A parent issue with one live coordinator, and a child issue with one node

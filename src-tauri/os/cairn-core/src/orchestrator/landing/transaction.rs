@@ -47,12 +47,12 @@ use crate::config::project_settings::IdentifierRule;
 use crate::merge_requests::context::LandingSubject;
 use crate::merge_requests::landing_journal::{
     journal_publication_intent, journal_publication_outcome, short, LandedShape,
-    MergeAttemptJournal, PublicationInFlight, PublicationOutcome, PublishedLanding,
+    MergeAttemptJournal, Publication, PublicationInFlight, PublicationOutcome, PublicationShape,
+    PublishedLanding,
 };
 use crate::orchestrator::base_advance::preparation::PreparedBranch;
 use crate::orchestrator::{BranchReservation, JjStoreGuard, Orchestrator};
-use cairn_core_base::landing::{Publication, PublicationShape};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 
 use super::request_branch::LANDING_RESERVATION_WAIT;
@@ -166,23 +166,18 @@ pub struct Unaccepted {
 impl Publish {
     /// What a leased push's error comes to. Only `Unknown` leaves origin in
     /// doubt; every other error is definitive and nothing was published.
-    pub fn of_push_error(
-        publication: &Publication,
-        error: cairn_core_base::jj::LeasedPushError,
-    ) -> Self {
+    pub fn of_push_error(publication: &Publication, error: crate::jj::LeasedPushError) -> Self {
         match error {
-            cairn_core_base::jj::LeasedPushError::Unknown(error) => Self::Unknown(error),
-            cairn_core_base::jj::LeasedPushError::TargetMoved { observed, .. } => {
-                Self::TargetMoved {
-                    error: format!(
+            crate::jj::LeasedPushError::Unknown(error) => Self::Unknown(error),
+            crate::jj::LeasedPushError::TargetMoved { observed, .. } => Self::TargetMoved {
+                error: format!(
                     "target moved: origin's `{}` is {}, not the prepared {}; nothing was pushed",
                     publication.target_branch,
                     observed.as_deref().unwrap_or("<absent>"),
                     publication.expected_old
                 ),
-                    observed,
-                }
-            }
+                observed,
+            },
             error => Self::Refused(error.to_string()),
         }
     }
@@ -247,8 +242,8 @@ impl Publish {
 pub fn object_lease(
     store: &Store,
     merge_context: &LandingSubject,
-) -> Result<cairn_core_base::jj::StoreObjectLease, String> {
-    cairn_core_base::jj::StoreObjectLease::for_store(&store.path).map_err(|error| {
+) -> Result<crate::jj::StoreObjectLease, String> {
+    crate::jj::StoreObjectLease::for_store(&store.path).map_err(|error| {
         format!(
             "Refusing to merge `{}` into `{}`: the store's Git repository could not be \
              resolved ({error}). Nothing changed.",
@@ -296,10 +291,7 @@ pub async fn admit_landing_writers(
         crate::merge_requests::merge_metrics::Phase::Admission,
     );
     let started = std::time::Instant::now();
-    let store = cairn_core_base::jj::project_store_dir(
-        &orch.config_dir,
-        Path::new(&merge_context.repo_path),
-    );
+    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&merge_context.repo_path));
     let fence_db = crate::orchestrator::base_advance::recovery_fence_db(orch, &store).await;
     let fence_db_found = started.elapsed();
     let bookmarks = merge_context.landing_bookmarks();
@@ -311,7 +303,7 @@ pub async fn admit_landing_writers(
     )
     .await?;
     let fence_checked = started.elapsed();
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let db_found = started.elapsed();
@@ -365,7 +357,7 @@ pub enum PublishRefs {
     /// it). `None` only ever fast-forwards origin.
     SourceAndTarget {
         source_origin: Option<String>,
-        remote_rewrite: Option<Vec<cairn_core_base::jj::AcceptedAdvanceDrops>>,
+        remote_rewrite: Option<Vec<crate::jj::AcceptedAdvanceDrops>>,
     },
 }
 
@@ -406,12 +398,12 @@ pub async fn publish_released(
         let injected = publication_outcome::take(&path);
         #[cfg(any(test, feature = "test-utils"))]
         if injected == Some(publication_outcome::Injected::UnknownUnsent) {
-            return Err(cairn_core_base::jj::LeasedPushError::Unknown(
+            return Err(crate::jj::LeasedPushError::Unknown(
                 "injected: the push's outcome is unknown and nothing was sent".to_string(),
             ));
         }
         let heads = match refs {
-            PublishRefs::Target => cairn_core_base::jj::push_commit_expecting_unrecorded(
+            PublishRefs::Target => crate::jj::push_commit_expecting_unrecorded(
                 &jj,
                 &path,
                 &pushed.target_branch,
@@ -421,16 +413,16 @@ pub async fn publish_released(
             PublishRefs::SourceAndTarget {
                 source_origin,
                 remote_rewrite,
-            } => cairn_core_base::jj::publish_landing_atomic_unrecorded(
+            } => crate::jj::publish_landing_atomic_unrecorded(
                 &jj,
                 &path,
-                &cairn_core_base::jj::LandingPublication {
+                &crate::jj::LandingPublication {
                     source_branch: pushed.source_branch.clone(),
                     source_expected_old: source_origin,
                     target_branch: pushed.target_branch.clone(),
                     target_expected_old: pushed.expected_old.clone(),
                     landing: pushed.landing_commit.clone(),
-                    proof: cairn_core_base::jj::TargetProof::Descends,
+                    proof: crate::jj::TargetProof::Descends,
                     remote_rewrite,
                 },
                 &pushed.source_before,
@@ -439,12 +431,12 @@ pub async fn publish_released(
         }?;
         #[cfg(any(test, feature = "test-utils"))]
         if injected == Some(publication_outcome::Injected::AcknowledgementLost) {
-            return Err(cairn_core_base::jj::LeasedPushError::Unknown(
+            return Err(crate::jj::LeasedPushError::Unknown(
                 "injected: origin accepted the push, but its acknowledgement was lost".to_string(),
             ));
         }
         // Reading origin back is network I/O too, so it stays off the lock.
-        let readback = cairn_core_base::jj::readback_leased_push_exact(&jj, &path, &heads);
+        let readback = crate::jj::readback_leased_push_exact(&jj, &path, &heads);
         Ok((heads, readback))
     })
     .await;
@@ -510,7 +502,7 @@ pub async fn publish_released(
                     let _recording = crate::merge_requests::merge_metrics::time(
                         crate::merge_requests::merge_metrics::Phase::Bookkeeping,
                     );
-                    match cairn_core_base::routing::owning_db_for_project(
+                    match crate::execution::routing::owning_db_for_project(
                         &orch.db,
                         &merge_context.project_id,
                     )
@@ -561,8 +553,8 @@ pub async fn publish_released(
                     crate::merge_requests::merge_metrics::Phase::RecordPublication,
                 );
                 guard.blocking_phase("record landing publication", || {
-                    cairn_core_base::jj::in_place_blocking(|| {
-                        cairn_core_base::jj::record_leased_push(&store.jj, &store.path, &heads)
+                    crate::jj::in_place_blocking(|| {
+                        crate::jj::record_leased_push(&store.jj, &store.path, &heads)
                     })
                 })
             });
@@ -622,7 +614,7 @@ async fn checkpoint_publication(
         live_branch_owner, record_publication_checkpoint,
     };
     let project = merge_context.project_id.as_str();
-    let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, project).await {
+    let db = match crate::execution::routing::owning_db_for_project(&orch.db, project).await {
         Ok(db) => db,
         Err(error) => {
             return Some(format!(
@@ -779,7 +771,7 @@ pub async fn repoint_landed_children(
         merge_context.source_branch.as_str(),
         merge_context.target_branch.as_str(),
     );
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     crate::orchestrator::base_advance::repoint_children_of_merged_branch(
@@ -863,7 +855,7 @@ pub fn merge_queue_pin_ref(batch_id: &str) -> String {
 ///
 /// No import into the jj store is needed: the store's Git backend is the
 /// project's own repository, so execution's tree check
-/// (`cairn_core_base::jj::logical_tree_hash`) reads the candidate by id, and a landing's
+/// (`crate::jj::logical_tree_hash`) reads the candidate by id, and a landing's
 /// install indexes it (`install_default_landing` adds it as a head).
 pub fn pin_merge_queue_candidate(
     repo_path: &str,
@@ -934,7 +926,7 @@ pub fn advance_landing_bookmarks(
     moves: &[(&str, &str, &str)],
 ) -> Result<(), String> {
     for (name, expected, _) in moves {
-        let now = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, name);
+        let now = crate::jj::bookmark_commit(&store.jj, &store.path, name);
         if now.as_deref() != Some(*expected) {
             return Err(format!(
                 "`{name}` is at {now:?}, not the expected {expected}, so the store was not \
@@ -943,12 +935,12 @@ pub fn advance_landing_bookmarks(
         }
     }
     let moved = (|| -> Result<(), String> {
-        cairn_core_base::jj::install_default_landing(&store.path, moves)?;
+        crate::jj::install_default_landing(&store.path, moves)?;
         let exported: Vec<(&str, &str)> = moves
             .iter()
             .map(|(name, _, landing)| (*name, *landing))
             .collect();
-        cairn_core_base::jj::export_git_verified(
+        crate::jj::export_git_verified(
             &store.jj,
             &store.path,
             true,
@@ -1044,17 +1036,14 @@ pub enum Built {
 }
 
 pub struct Store {
-    pub jj: cairn_core_base::jj::JjEnv,
+    pub jj: crate::jj::JjEnv,
     pub path: PathBuf,
 }
 
 pub fn store_of(orch: &Orchestrator, merge_context: &LandingSubject) -> Store {
     Store {
-        jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
-        path: cairn_core_base::jj::project_store_dir(
-            &orch.config_dir,
-            Path::new(&merge_context.repo_path),
-        ),
+        jj: crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        path: crate::jj::project_store_dir(&orch.config_dir, Path::new(&merge_context.repo_path)),
     }
 }
 
@@ -1333,7 +1322,7 @@ pub enum RequestLandingError {
 }
 
 /// Land an operator request's sealed commit, the one commit on `source_branch`
-/// (`cairn_core_base::jj::request_branch(attempt_id)`), onto the project's default
+/// (`crate::jj::request_branch(attempt_id)`), onto the project's default
 /// branch, through the one landing core and its exact admission
 /// (`store_merge::exact_landing_source`).
 ///
@@ -1352,7 +1341,7 @@ pub async fn land_request_commit(
     title: &str,
     checkout: RequestCheckout,
 ) -> Result<RequestLanding, RequestLandingError> {
-    if cairn_core_base::jj::request_attempt_of(source_branch) != Some(attempt_id) {
+    if crate::jj::request_attempt_of(source_branch) != Some(attempt_id) {
         return Err(RequestLandingError::Failed(format!(
             "`{source_branch}` is not request attempt {attempt_id}'s branch"
         )));
@@ -1389,7 +1378,7 @@ pub enum SyncShape {
 }
 
 /// Land an upstream sync's sealed head, the one head of `source_branch`
-/// (`cairn_core_base::jj::request_branch(attempt_id)`, `attempt_id` an upstream sync's),
+/// (`crate::jj::request_branch(attempt_id)`, `attempt_id` an upstream sync's),
 /// onto the project's default branch, through the one landing core and its
 /// exact admission (`store_merge::exact_sync_source`), as an operator request
 /// lands. `shape` says what was sealed: upstream's tip itself, published as a
@@ -1408,8 +1397,8 @@ pub async fn land_upstream_sync(
     shape: SyncShape,
     title: &str,
 ) -> Result<RequestLanding, RequestLandingError> {
-    if !cairn_core_base::jj::is_upstream_sync_attempt(attempt_id)
-        || cairn_core_base::jj::request_attempt_of(source_branch) != Some(attempt_id)
+    if !crate::jj::is_upstream_sync_attempt(attempt_id)
+        || crate::jj::request_attempt_of(source_branch) != Some(attempt_id)
     {
         return Err(RequestLandingError::Failed(format!(
             "`{source_branch}` is not upstream sync attempt {attempt_id}'s branch"
@@ -1508,7 +1497,7 @@ pub async fn land_merge_queue_batch(
             batch.id
         )))
     };
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let (repo_path, stored_default, stored_policy) = db
@@ -1538,7 +1527,7 @@ pub async fn land_merge_queue_batch(
         (PolicyGate::Refused(why), ..) => return refused(why),
         _ => return refused("the base-merge policy does not let the queue land".to_string()),
     };
-    if !cairn_core_base::git::has_remote(Path::new(&repo_path)) {
+    if !crate::git::has_remote(Path::new(&repo_path)) {
         return refused("the project has no remote to publish to".to_string());
     }
     let stored_default = stored_default.unwrap_or_else(|| "main".to_string());
@@ -1591,7 +1580,7 @@ pub async fn land_merge_queue_batch(
             format!("landing merge queue batch {}", batch.id),
         )
         .await;
-    let tip = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, &default_branch);
+    let tip = crate::jj::bookmark_commit(&store.jj, &store.path, &default_branch);
     if tip.as_deref() != Some(batch.base_sha.as_str()) {
         return Ok(BatchPublication::Stale(format!(
             "the store's `{default_branch}` is {}, not the base {} merge-queue batch {} was \
@@ -2052,7 +2041,7 @@ async fn land_ownerless(
         label,
         policy_refusal,
     } = landing;
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| failed(format!("the project's database is unavailable: {error}")))?;
     let (repo_path, stored_default, stored_policy) = db
@@ -2079,7 +2068,7 @@ async fn land_ownerless(
         project_id: project_id.to_string(),
         repo_path: repo_path.clone(),
         // The rule a pull request's `is_local` is recorded by when it opens.
-        is_local: !cairn_core_base::git::has_remote(Path::new(&repo_path)),
+        is_local: !crate::git::has_remote(Path::new(&repo_path)),
         source_branch: source_branch.to_string(),
         target_branch: default_branch.clone(),
         default_branch: default_branch.clone(),
@@ -2272,13 +2261,13 @@ pub async fn validate_prospect(
     let rules = prospect.judged.clone();
     let expected = prospect.merge.tree_hash.clone();
     tokio::task::spawn_blocking(move || {
-        let tree = cairn_core_base::jj::sealed_tree_hash_via_git(&jj, &path, &head)?;
+        let tree = crate::jj::sealed_tree_hash_via_git(&jj, &path, &head)?;
         if tree != expected {
             return Err(format!(
                 "Refusing to merge: judged head {head} has tree {tree}, not {expected}"
             ));
         }
-        if !cairn_core_base::jj::revset_descends_from(&jj, &path, &head, &tip) {
+        if !crate::jj::revset_descends_from(&jj, &path, &head, &tip) {
             return Err(format!(
                 "Refusing to merge: judged head {head} does not contain prepared target {tip}"
             ));
@@ -2363,7 +2352,7 @@ pub async fn take_origin_target(
     reservation: &BranchReservation,
 ) -> Result<(), String> {
     let taken = judge_origin_target(orch, store, merge_context, reservation).await?;
-    if let cairn_core_base::jj::OriginFastForward::Diverged { local, remote } = &taken.judged {
+    if let crate::jj::OriginFastForward::Diverged { local, remote } = &taken.judged {
         return Err(origin_target_refusal(
             merge_context,
             format!(
@@ -2375,10 +2364,7 @@ pub async fn take_origin_target(
     if taken.local.as_deref() != Some(taken.origin.as_str()) {
         // The store holds origin's copy and more: the unlanded-default
         // incident, which this landing now waits on.
-        if matches!(
-            taken.judged,
-            cairn_core_base::jj::OriginFastForward::Current { .. }
-        ) {
+        if matches!(taken.judged, crate::jj::OriginFastForward::Current { .. }) {
             crate::orchestrator::unlanded_default::landing_refused(
                 orch,
                 &merge_context.project_id,
@@ -2439,7 +2425,7 @@ pub struct OriginTarget {
     /// integration branch also one the transport's supersession proof must
     /// settle (`Superseded` and `Diverged` by the hidden-commit test, which
     /// a dormant child's visible old commit alone can turn into `Diverged`).
-    pub judged: cairn_core_base::jj::OriginFastForward,
+    pub judged: crate::jj::OriginFastForward,
     /// The store's target afterwards, read under the same lock.
     pub local: Option<String>,
 }
@@ -2514,7 +2500,7 @@ pub async fn judge_origin_target(
     )
     .await
     .map_err(refuse)?;
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
         .map_err(|error| refuse(format!("the project's database is unavailable: {error}")))?;
     // The take moves only the target (its local bookmark, tracked remote and
@@ -2545,12 +2531,8 @@ pub async fn judge_origin_target(
         let taken = guard.blocking_phase("take origin's landing target", || {
             #[cfg(test)]
             origin_take_barrier::reached(&path);
-            let judged =
-                cairn_core_base::jj::fast_forward_branch_from_origin(&jj, &path, &branch, &seen)?;
-            Ok::<_, String>((
-                judged,
-                cairn_core_base::jj::bookmark_commit(&jj, &path, &branch),
-            ))
+            let judged = crate::jj::fast_forward_branch_from_origin(&jj, &path, &branch, &seen)?;
+            Ok::<_, String>((judged, crate::jj::bookmark_commit(&jj, &path, &branch)))
         });
         (guard, taken)
     })
@@ -2564,7 +2546,7 @@ pub async fn judge_origin_target(
     let (guard, taken) = joined
         .map_err(|error| refuse(format!("the origin take worker did not finish: {error}")))?;
     let (judged, local) = taken.map_err(refuse)?;
-    if let cairn_core_base::jj::OriginFastForward::Advanced { from, to } = &judged {
+    if let crate::jj::OriginFastForward::Advanced { from, to } = &judged {
         crate::merge_requests::merge_metrics::note_bookmark_writes(&[(
             target,
             from.as_str(),
@@ -2599,14 +2581,14 @@ pub fn coordinate_moved(
         merge_context.source_branch.as_str(),
         merge_context.target_branch.as_str(),
     );
-    let source_now = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, source);
+    let source_now = crate::jj::bookmark_commit(&store.jj, &store.path, source);
     if source_now.as_deref() != Some(prepared.head_after.as_str()) {
         return Some(format!(
             "`{source}` is at {source_now:?}, not the prepared {}",
             prepared.head_after
         ));
     }
-    let target_now = cairn_core_base::jj::bookmark_commit(&store.jj, &store.path, target);
+    let target_now = crate::jj::bookmark_commit(&store.jj, &store.path, target);
     if target_now.as_deref() != Some(prepared.base_commit.as_str()) {
         return Some(format!(
             "`{target}` is at {target_now:?}, not the prepared {}",
@@ -2625,7 +2607,7 @@ fn bind_prepared(
     prepared: &PreparedBranch,
     rules: &[(String, IdentifierRule)],
 ) -> Result<bind::BindPlan, String> {
-    let descends = cairn_core_base::jj::revset_commit(
+    let descends = crate::jj::revset_commit(
         &store.jj,
         &store.path,
         &format!("{} & ::{}", prepared.base_commit, prepared.head_after),
@@ -2686,7 +2668,7 @@ pub async fn build_prospect(
     }
     let config = {
         let db =
-            cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+            crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
                 .await
                 .map_err(|error| error.to_string())?;
         crate::config::project_source_context::ProjectSourceContext::load_in(
@@ -2790,10 +2772,10 @@ async fn upstream_merge_parent(
         merge_context.source_branch.as_str(),
         merge_context.target_branch.as_str(),
     );
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
-    let branch = cairn_core_base::projects::crud::get_db(&db, &merge_context.project_id)
+    let branch = crate::projects::crud::get_db(&db, &merge_context.project_id)
         .await
         .map_err(|error| error.to_string())?
         .filter(|project| project.upstream_full_name.is_some())
@@ -2805,7 +2787,7 @@ async fn upstream_merge_parent(
             )
         })?;
     let remote = crate::orchestrator::upstream_sync::UPSTREAM_REMOTE;
-    let upstream_tip = cairn_core_base::jj::remote_bookmark_target(&store.path, remote, &branch)?;
+    let upstream_tip = crate::jj::remote_bookmark_target(&store.path, remote, &branch)?;
     let Some(upstream_tip) = upstream_tip else {
         return Err(format!(
             "Refusing to merge `{source}` into `{target}` as a merge with upstream: the store \
@@ -2894,7 +2876,7 @@ async fn land_if_unchanged(
     if merge_context.is_local {
         // The immutable candidate has not moved either live coordinate.
         let db =
-            cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+            crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
                 .await
                 .map_err(|error| error.to_string())?;
         let published = crate::merge_requests::landing_journal::begin_landing_publication(
@@ -3063,7 +3045,7 @@ pub async fn publish_pinned_settled(
     let journaling = crate::merge_requests::merge_metrics::time(
         crate::merge_requests::merge_metrics::Phase::Bookkeeping,
     );
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &merge_context.project_id)
         .await
         .map_err(|error| {
             unpin_landing(repo_path, journal.attempt_id);
@@ -3175,6 +3157,6 @@ pub fn store_commit_shape(store: &Store, commit: &str) -> Result<LandedShape, St
     )?;
     Ok(LandedShape {
         parents: parents.split_whitespace().map(str::to_string).collect(),
-        tree: cairn_core_base::jj::sealed_tree_hash_via_git(&store.jj, &store.path, commit)?,
+        tree: crate::jj::sealed_tree_hash_via_git(&store.jj, &store.path, commit)?,
     })
 }

@@ -18,7 +18,7 @@ pub const DB_SQL_MAX_LIMIT: usize = 1_000;
 /// It also leaves the read out of the plan audit: `cairn://db` SQL, which an
 /// agent wrote or the row engine built from its filters, is an ad hoc scan by
 /// the reader's choice, not a defect in the codebase.
-pub async fn enter_query_only(conn: &cairn_core_base::storage::TrackedConnection) {
+pub async fn enter_query_only(conn: &crate::storage::TrackedConnection) {
     conn.exempt_from_plan_audit();
     let _ = conn.execute("PRAGMA query_only = ON", ()).await;
 }
@@ -40,11 +40,11 @@ pub struct TypedRows {
 /// stops after `max_rows + 1` rows, so the snapshot closes as soon as the
 /// answer is known.
 pub async fn read_typed_rows(
-    db: &cairn_core_base::storage::LocalDb,
-    read: cairn_core_base::storage::AdHocRead,
+    db: &crate::storage::LocalDb,
+    read: crate::storage::AdHocRead,
     sql: &str,
     max_rows: usize,
-) -> cairn_core_base::storage::DbResult<TypedRows> {
+) -> crate::storage::DbResult<TypedRows> {
     let window = SqlRowsWindow {
         offset: 0,
         limit: max_rows,
@@ -111,11 +111,11 @@ pub fn sql_value_bytes(value: &Value) -> usize {
 /// rows. It never steps past the first row it does not keep, so the snapshot
 /// closes as soon as the window is known; no total is counted.
 pub async fn read_sql_rows_window(
-    db: &cairn_core_base::storage::LocalDb,
-    read: cairn_core_base::storage::AdHocRead,
+    db: &crate::storage::LocalDb,
+    read: crate::storage::AdHocRead,
     sql: &str,
     window: SqlRowsWindow,
-) -> cairn_core_base::storage::DbResult<cairn_core_base::storage::AdHoc<SqlRowsPage>> {
+) -> crate::storage::DbResult<crate::storage::AdHoc<SqlRowsPage>> {
     let sql = sql.trim().trim_end_matches(';').trim().to_string();
     db.read_ad_hoc(read, move |conn| {
         let sql = sql.clone();
@@ -322,7 +322,7 @@ pub fn maintenance_interruption(
 
 /// The note a reply carries when a fold interrupted its read and the read
 /// then ran again and completed.
-pub fn maintenance_retry_note(retry: &cairn_core_base::storage::MaintenanceRetry) -> String {
+pub fn maintenance_retry_note(retry: &crate::storage::MaintenanceRetry) -> String {
     format!(
         "Interrupted at {:.1?} by database maintenance (a log fold) and run again after it; \
          that added {:.1?}. The rows below are from the second, complete run.",

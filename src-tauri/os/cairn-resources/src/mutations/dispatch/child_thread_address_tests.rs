@@ -1,3 +1,11 @@
+//! A child thread's address reaches the child, never its parent (cairn/8796).
+//!
+//! A child parses as its parent's home with the child's name first in the
+//! path, so every reader of a thread address has to split it through the
+//! grammar. Each test here creates a real child the way production does (its
+//! parent's session appends to `<parent>/threads`) and drives a flow with the
+//! child's address and with its parent's.
+
 use super::issue_mutation_tests::{
     add_issue, apply, apply_as_run, change_item, exec_sql, parent_thread_id_of, recipients_of,
     request, seed_running_node, seed_thread_session_run, seeded_orch,
@@ -19,6 +27,8 @@ struct Family {
     child_session: String,
 }
 
+/// Thread `execution` with a live session, and its child `latency`, created
+/// by the parent's own write and given a live session run `run-latency`.
 async fn family() -> Family {
     let orch = seeded_orch().await;
     seed_running_node(&orch).await;
@@ -97,6 +107,8 @@ async fn a_message_to_a_child_thread_reaches_the_child_and_not_its_parent() {
         vec![f.child_session.clone()]
     );
 
+    // Named as a copy recipient, the child's address resolves to the child
+    // beside its parent, not to the parent twice.
     apply(
         &f.orch,
         &append(
@@ -113,6 +125,8 @@ async fn a_message_to_a_child_thread_reaches_the_child_and_not_its_parent() {
     );
 }
 
+/// The alert's recipients name the child by its address, and it is the child's
+/// session the alert wakes; the parent's address still reaches the parent.
 #[tokio::test]
 async fn a_metric_the_child_owns_alerts_the_child() {
     let f = family().await;
@@ -163,7 +177,7 @@ async fn a_metric_the_child_owns_alerts_the_child() {
              JOIN message_recipients r ON r.message_id = m.id \
              WHERE m.id LIKE 'reconcile:metric:%' ORDER BY m.rowid",
             (),
-            |row| cairn_core_base::storage::RowExt::text(row, 0),
+            |row| cairn_core::internal::storage::RowExt::text(row, 0),
         )
         .await
         .unwrap();
@@ -173,6 +187,7 @@ async fn a_metric_the_child_owns_alerts_the_child() {
     );
 }
 
+/// `cairn:~/db` from the child's session is the child's store.
 #[tokio::test]
 async fn a_write_to_the_childs_home_lands_in_the_childs_store() {
     let f = family().await;
@@ -226,6 +241,7 @@ async fn an_issue_adopts_a_child_thread_as_its_parent() {
     }
 }
 
+/// A child endorses as itself, and its session reads its own channels.
 #[tokio::test]
 async fn a_child_thread_acts_as_itself() {
     let f = family().await;

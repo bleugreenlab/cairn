@@ -36,8 +36,8 @@ use super::{
     emit_changed, TenetStatus, Verdict, MAX_RATIONALE_CHARS, MAX_STATEMENT_CHARS,
     OVER_LENGTH_REFUSAL, RATIONALE_OVER_LENGTH_REFUSAL,
 };
-use cairn_core_base::services::EventEmitter;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::services::EventEmitter;
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// The ceiling on an amendment's `reason`: one line on why.
 pub const MAX_REASON_CHARS: usize = 300;
@@ -722,7 +722,7 @@ pub(super) async fn revisions_by_tenet(
                     TenetRevision {
                         revision: row.i64(1)?,
                         state: RevisionState::parse(&state).ok_or_else(|| {
-                            cairn_core_base::storage::DbError::Row(format!(
+                            crate::storage::DbError::Row(format!(
                                 "tenet_revisions.state: unknown {state}"
                             ))
                         })?,

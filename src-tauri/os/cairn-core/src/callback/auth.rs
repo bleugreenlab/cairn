@@ -695,11 +695,6 @@ mod tests {
             // arguments through `invoke_as_operator` and returning only the
             // runner's payload. Desktop process only.
             "src-tauri/src/commands/storage_backup.rs",
-            // Storage settings (cairn/9675): main-webview-only proxies that
-            // forward through `invoke_as_operator`, or `invoke_with_floor`
-            // for the saves, and return only the runner's payload. Desktop
-            // process only.
-            "src-tauri/src/commands/storage_settings.rs",
             // `cairn storage` presents the credential from the operator's own
             // shell so its backup and restore calls carry operator authority.
             // The CLI can run inside an agent's tree; there the credential

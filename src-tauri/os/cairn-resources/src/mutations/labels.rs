@@ -1,3 +1,5 @@
+//! Label resource mutations.
+
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::{CreateLabel, UpdateLabel};
 
@@ -22,8 +24,7 @@ pub(super) async fn apply_label_create(
         .and_then(|value| value.as_str())
         .map(ToOwned::to_owned);
     let label =
-        cairn_core_base::labels::crud::create_label(&orch.db.local, CreateLabel { name, color })
-            .await?;
+        cairn_core::labels::crud::create_label(&orch.db.local, CreateLabel { name, color }).await?;
     emit_db_change(orch, "labels", "insert");
     Ok(format!("Created label '{}': {}", label.id, label.name))
 }
@@ -35,13 +36,10 @@ pub(super) async fn apply_label_patch(
 ) -> Result<String, String> {
     let name = super::payload_str(payload, "name", &[]).map(ToOwned::to_owned);
     let color = super::payload_str(payload, "color", &[]).map(ToOwned::to_owned);
-    cairn_core_base::labels::crud::update_label(
-        &orch.db.local,
-        label_id,
-        UpdateLabel { name, color },
-    )
-    .await?;
+    cairn_core::labels::crud::update_label(&orch.db.local, label_id, UpdateLabel { name, color })
+        .await?;
     emit_db_change(orch, "labels", "update");
+    // Sweep: a label is a workspace row, so its links can sit in any project.
     emit_db_change(orch, "issue_labels", "update");
     Ok(format!("Updated label '{label_id}'"))
 }
@@ -50,8 +48,9 @@ pub(super) async fn apply_label_delete(
     orch: &Orchestrator,
     label_id: &str,
 ) -> Result<String, String> {
-    cairn_core_base::labels::crud::delete_label(&orch.db.local, label_id).await?;
+    cairn_core::labels::crud::delete_label(&orch.db.local, label_id).await?;
     emit_db_change(orch, "labels", "delete");
+    // Sweep: deleting a workspace label unlinks it from issues in any project.
     emit_db_change(orch, "issue_labels", "delete");
     emit_db_change(orch, "issues", "update");
     Ok(format!("Deleted label '{label_id}'"))

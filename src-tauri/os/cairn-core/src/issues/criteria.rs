@@ -48,8 +48,8 @@ use crate::orchestrator::wakes::{
     StoreContainment, STAMPED_BOOT_SOURCE, UNSTAMPED_BUILD_CAUSE,
 };
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbResult, LocalDb, RowExt};
 use crate::transitions::Resolution;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 pub use payload::{describe_within, CriterionEdit, CriterionInput};
 
 /// A session to nudge once the transaction that wrote its message commits.
@@ -126,7 +126,7 @@ pub async fn filer_of(
             ..Filer::default()
         };
     };
-    let home = cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
+    let home = crate::callback::run_context::lookup_home_uri_routed(&orch.db, request)
         .await
         .ok();
     let created_by =
@@ -220,7 +220,7 @@ async fn recipient_for(db: &LocalDb, issue: &IssueRow) -> Option<String> {
             serde_json::from_str(issue.author_principal_json.as_deref()?).ok()?;
         let node = author.get("node")?.as_str()?;
         let (_, home) = cairn_uri::thread_root(&cairn_uri::parse_uri(node)?)?;
-        cairn_core_base::threads::address::thread_id_in_project(db, &issue.project_id, &home)
+        crate::threads::thread_id_in_project(db, &issue.project_id, &home)
             .await
             .ok()
             .flatten()
@@ -304,7 +304,7 @@ pub async fn check_metric_names(
         return Ok(());
     }
     let db = orch.db.for_project(project_key).await;
-    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project_key).await?;
+    let project_id = crate::callback::run_context::project_id_by_key(&db, project_key).await?;
     let names = db
         .read(move |conn| {
             let project_id = project_id.clone();
@@ -386,7 +386,7 @@ pub async fn precheck_create(
     edits: &[CriterionEdit],
 ) -> Result<(), String> {
     let db = orch.db.for_project(project_key).await;
-    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project_key).await?;
+    let project_id = crate::callback::run_context::project_id_by_key(&db, project_key).await?;
     for edit in edits {
         let input = match edit {
             CriterionEdit::Withdraw { metric } => {
@@ -434,7 +434,7 @@ pub async fn apply(
     dry_run: bool,
 ) -> Result<Vec<String>, String> {
     let db = orch.db.for_project(project_key).await;
-    let project_id = cairn_core_base::run_context::project_id_by_key(&db, project_key).await?;
+    let project_id = crate::callback::run_context::project_id_by_key(&db, project_key).await?;
     let label = format!("{}/{number}", cairn_uri::canonical_project(project_key));
     let issue = load_issue(&db, &project_id, number)
         .await
@@ -797,13 +797,12 @@ impl StartSource for StoreStartSource {
                 &project_id,
             )
             .await;
-            let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-            let store_dir =
-                cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+            let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+            let store_dir = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
             let merge = merge_commit.clone();
             let (base_commit, live_at) = tokio::task::spawn_blocking(move || {
                 let base_commit = merge.as_deref().and_then(|merge| {
-                    cairn_core_base::jj::revset_commit_checked(
+                    crate::jj::revset_commit_checked(
                         &jj,
                         &store_dir,
                         &format!("first_ancestors({merge}, 2) ~ {merge}"),

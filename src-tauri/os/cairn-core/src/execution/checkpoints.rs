@@ -14,7 +14,7 @@ use cairn_common::authorization::{
 use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 pub use cairn_workflow::checkpoints::*;
 
 /// Who is confirming, as the carrier authenticated them.
@@ -188,7 +188,7 @@ pub async fn confirm_gated_artifact_as(
     target: ConfirmTarget,
 ) -> Result<Confirmed, ConfirmError> {
     let version = target.version;
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
     // A gate already confirmed is in the state the confirmer asked for, so
@@ -299,7 +299,7 @@ async fn vouched_version(
     let Confirmer::AgentRun(run_id) = confirmer else {
         return Ok(None);
     };
-    let reader = cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, run_id)
+    let reader = crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id)
         .await
         .map_err(ConfirmError::Failed)?;
     let Some(head) = gated_head(db, job_id).await? else {
@@ -470,7 +470,7 @@ pub async fn check_confirmation(
     job_id: &str,
     confirmer: &Confirmer,
 ) -> Result<(), ConfirmError> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| ConfirmError::Failed(error.to_string()))?;
     authorize(orch, &db, job_id, confirmer).await
@@ -611,8 +611,8 @@ async fn confirmer_facts(
     orch: &Orchestrator,
     run_id: &str,
 ) -> Result<Option<ConfirmerFacts>, String> {
-    let agent = cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
-    let db = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id)
+    let agent = crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id).await?;
+    let db = crate::execution::routing::routing_db_for_id(&orch.db, run_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id = agent.job_id.clone();
@@ -661,7 +661,7 @@ async fn chain_root_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<Opt
             params![job_id],
         )
         .await?;
-    cairn_core_base::storage::next_text(&mut rows, 0).await
+    crate::storage::next_text(&mut rows, 0).await
 }
 
 async fn thread_uri_conn(conn: &TrackedConnection, thread_id: &str) -> DbResult<Option<String>> {
@@ -687,7 +687,7 @@ async fn journal_refusal(
     let (run_id, attribution, carrier) = match confirmer {
         Confirmer::AgentRun(run_id) => {
             let attribution =
-                cairn_core_base::run_context::authenticated_agent_for_run(&orch.db, run_id)
+                crate::callback::run_context::authenticated_agent_for_run(&orch.db, run_id)
                     .await
                     .ok()
                     .and_then(|agent| agent.appearance(now).ok());

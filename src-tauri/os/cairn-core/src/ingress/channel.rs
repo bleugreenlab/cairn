@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 use super::seal::{self, SealingKeyset};
 use super::EndpointRecord;
 use crate::github::crypto;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// Registration and key repair run under the relay operation lock, which
 /// minting and every sync wait on, so neither request may hang.
@@ -1016,7 +1016,7 @@ pub(crate) async fn retire_classical_locked(db: &LocalDb, relay_url: &str) -> Re
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::storage::migrated_test_db;
+    use crate::storage::migrated_test_db;
 
     #[tokio::test]
     async fn repair_notification_is_retained_for_a_late_poller_waiter() {

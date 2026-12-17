@@ -1,9 +1,9 @@
 use super::*;
-use cairn_core_base::db::DbState;
-use cairn_core_base::jj::tests::{git, init_project, jj_bin};
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::services::RealGitClient;
-use cairn_core_base::storage::{LocalDb, SearchIndex};
+use crate::db::DbState;
+use crate::jj::tests::{git, init_project, jj_bin};
+use crate::services::testing::TestServicesBuilder;
+use crate::services::RealGitClient;
+use crate::storage::{LocalDb, SearchIndex};
 
 fn origin(kind: RunnerKind, port: u16) -> LiveOrigin {
     LiveOrigin {
@@ -284,7 +284,7 @@ fn record(id: &str, branch: &str, state: &str) -> PreviewRecord {
 /// stopped with its reason, and the view reads back what was written.
 #[tokio::test]
 async fn every_transition_rewrites_the_row_and_records_its_event() {
-    let db = cairn_core_base::storage::migrated_test_db("preview-transitions.db").await;
+    let db = crate::storage::migrated_test_db("preview-transitions.db").await;
     project(&db, Path::new("/repo")).await;
     let (orch, _config) = test_orchestrator(db, None);
 
@@ -387,7 +387,7 @@ async fn every_transition_rewrites_the_row_and_records_its_event() {
 /// records nothing, since nothing was opened.
 #[tokio::test]
 async fn opening_a_ready_preview_from_the_card_records_opened_from_pr_card() {
-    let db = cairn_core_base::storage::migrated_test_db("preview-opened.db").await;
+    let db = crate::storage::migrated_test_db("preview-opened.db").await;
     project(&db, Path::new("/repo")).await;
     let (orch, _config) = test_orchestrator(db, None);
 
@@ -464,7 +464,7 @@ async fn opening_a_ready_preview_from_the_card_records_opened_from_pr_card() {
 /// it, so every row not yet stopped is marked stopped with a stop event.
 #[tokio::test]
 async fn the_startup_sweep_stops_every_preview_a_previous_runner_left() {
-    let db = cairn_core_base::storage::migrated_test_db("preview-startup-sweep.db").await;
+    let db = crate::storage::migrated_test_db("preview-startup-sweep.db").await;
     project(&db, Path::new("/repo")).await;
     let (orch, _config) = test_orchestrator(db, None);
     for (id, branch, state) in [
@@ -501,7 +501,7 @@ async fn the_startup_sweep_stops_every_preview_a_previous_runner_left() {
 /// and the ones on the branches it owns, and nobody else's.
 #[tokio::test]
 async fn resolving_an_issue_stops_its_previews_only() {
-    let db = cairn_core_base::storage::migrated_test_db("preview-issue-stop.db").await;
+    let db = crate::storage::migrated_test_db("preview-issue-stop.db").await;
     project(&db, Path::new("/repo")).await;
     let (orch, _config) = test_orchestrator(db, None);
     let mut started_by_issue = record("a", "agent/started-here", "ready");
@@ -571,12 +571,12 @@ async fn a_branch_is_selected_by_what_it_changed_since_main() {
     // Main moves on after both were cut; that is not the branches' change.
     commit("src-tauri/Cargo.toml", "[workspace]\n");
 
-    let db = cairn_core_base::storage::migrated_test_db("preview-selection.db").await;
+    let db = crate::storage::migrated_test_db("preview-selection.db").await;
     project(&db, repo.path()).await;
     let (orch, _config) = test_orchestrator(db, Some(bin));
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, repo.path());
-    cairn_core_base::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = crate::jj::project_store_dir(&orch.config_dir, repo.path());
+    crate::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
 
     let (_, ui) = branch_changes(&orch, repo.path(), "agent/ui", "main")
         .await
@@ -1062,7 +1062,7 @@ fn a_missing_bun_lock_is_the_branch_s_only_when_its_commit_has_none() {
         std::fs::write(repo.path().join(path), body).unwrap();
         git(repo.path(), &["add", "-A"]);
         git(repo.path(), &["commit", "-q", "-m", path]);
-        cairn_core_base::jj::tests::git_stdout(repo.path(), &["rev-parse", "HEAD"])
+        crate::jj::tests::git_stdout(repo.path(), &["rev-parse", "HEAD"])
     };
     let without = commit("package.json", "{}");
     let with = commit("bun.lock", "lock");

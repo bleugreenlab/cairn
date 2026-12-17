@@ -1,3 +1,5 @@
+//! Workspace settings resource mutation dispatch, relocated from dispatch.rs.
+
 use super::super::build_failure;
 use super::super::settings::apply_settings_patch;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};

@@ -1,3 +1,11 @@
+//! Believing an index, and believing staged bytes.
+//!
+//! [`verify_index`] decides whether a fetched (or cached) index is the source's
+//! own: signature first, then format, repository, serial, and the shape of
+//! every entry. [`verify_staged`] decides whether a staged pack root is exactly
+//! what that index describes. Every failure is a named refusal; nothing is
+//! installed on a refusal.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
@@ -8,12 +16,16 @@ use super::source::{LibrarySource, SourceTrust, TrustedKey};
 use super::{is_full_commit, is_safe_relative};
 use crate::manifest::{normalize_id, ItemRuns, PackItemKind};
 
+/// Ids no library entry may take: they ship with the app.
 pub const RESERVED_IDS: &[&str] = &["core"];
 
+/// An index whose signature verified, with the entries it is safe to offer.
 #[derive(Debug, Clone, PartialEq)]
 pub struct VerifiedIndex {
     pub index: LibraryIndex,
+    /// The id of the key that signed it.
     pub signer: String,
+    /// Entries the signed index carries that this build will not offer.
     pub refused: Vec<EntryRefusal>,
 }
 
@@ -30,6 +42,10 @@ pub struct EntryRefusal {
     pub reason: String,
 }
 
+/// Verify `index_bytes` against `signature_text` and the source it claims to be.
+///
+/// `min_serial` is the newest serial already verified for this source; an older
+/// one is a rollback and is refused.
 pub fn verify_index(
     source: &LibrarySource,
     index_bytes: &[u8],
@@ -117,11 +133,9 @@ fn verify_signature(
             log::error!("Trusted key `{}` for {label} is not a minisign key", key.id);
             continue;
         };
-        // WHY: CI signs the prehashed minisign form; a legacy raw-index signature is refused.
-        if public
-            .verify(bytes, &signature, ALLOW_LEGACY_SIGNATURES)
-            .is_ok()
-        {
+        // `allow_legacy: false` accepts only prehashed signatures, the default
+        // since minisign 0.10.
+        if public.verify(bytes, &signature, false).is_ok() {
             return Ok(key.id.clone());
         }
     }
@@ -130,8 +144,8 @@ fn verify_signature(
     ))
 }
 
-const ALLOW_LEGACY_SIGNATURES: bool = false;
-
+/// The per-entry shape rules. A signed index is operator-reviewed, but these
+/// are what every later step relies on, so they are checked, not assumed.
 fn check_entry(entry: &IndexEntry) -> Result<(), String> {
     let id = &entry.id;
     if id.is_empty() || normalize_id(id) != *id {
@@ -217,8 +231,9 @@ fn check_entry(entry: &IndexEntry) -> Result<(), String> {
             }
         }
         let derived = ItemRuns::classify(item.kind, item.definition.as_ref());
-        // WHY: the index carries no provider content, so a run-here provider is accepted beside
-        // a run-here server here, and `verify_staged` checks the binding against staged bytes.
+        // The index carries no provider content, so which server a provider
+        // binds is not known here; it may run here only if its entry ships a
+        // server that does. Update review gates both classes alike.
         let bound_here = item.kind == PackItemKind::Provider
             && item.runs == ItemRuns::Here
             && entry.items.iter().any(|other| {
@@ -237,6 +252,7 @@ fn check_entry(entry: &IndexEntry) -> Result<(), String> {
     Ok(())
 }
 
+/// Human description of where an entry's bytes came from, for refusals.
 pub fn origin_description(source: &IndexSource, entry: &IndexEntry) -> String {
     match &entry.origin {
         EntryOrigin::Source { .. } => format!("{} at {}", source.url, source.commit),
@@ -244,6 +260,8 @@ pub fn origin_description(source: &IndexSource, entry: &IndexEntry) -> String {
     }
 }
 
+/// Check that the pack root staged at `root` is exactly `entry`: the same item
+/// set, every item hash, and the pack's content hash.
 pub fn verify_staged(
     entry: &IndexEntry,
     root: &Path,
@@ -299,6 +317,8 @@ pub fn verify_staged(
                 item.hash
             ));
         }
+        // With the bytes in hand the class is exact, including the server a
+        // provider binds, which the index alone cannot show.
         if found.runs != item.runs {
             return Err(format!(
                 "{} `{id}` from {origin} runs as `{}`, but the signed index lists it as `{}`; \
@@ -507,6 +527,7 @@ mod tests {
             path: None,
             from: None,
             hash: crate::hash_mcp_definition(&definition).unwrap(),
+            // A stdio server described as inert.
             runs: ItemRuns::Content,
             definition: Some(definition),
         }];
@@ -539,6 +560,9 @@ mod tests {
         );
     }
 
+    /// An index that lists a stdio-bound provider as an endpoint passes the
+    /// index check, which cannot see the binding, and is refused once the
+    /// staged bytes show what the provider runs.
     #[test]
     fn staging_refuses_a_provider_listed_below_what_its_bound_server_runs() {
         let bundled = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../packs/bmd");
@@ -579,6 +603,8 @@ mod tests {
         );
     }
 
+    /// A provider listed as running here is accepted only beside a server that
+    /// does; anything else is listed as the endpoint it is.
     #[test]
     fn a_provider_runs_here_only_beside_a_server_that_does() {
         let provider = |runs: ItemRuns| IndexItem {

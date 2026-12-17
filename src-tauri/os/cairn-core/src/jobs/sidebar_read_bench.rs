@@ -31,12 +31,12 @@ use std::time::{Duration, Instant};
 
 use cairn_db::turso::params;
 
+use crate::db::DbState;
 use crate::execution::gates::census::test_support::CHECK_GATE;
 use crate::notifications::{list_operator_notifications, NotificationView};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::TestServicesBuilder;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt, SearchIndex, TrackedConnection};
+use crate::services::testing::TestServicesBuilder;
+use crate::storage::{DbError, LocalDb, RowExt, SearchIndex, TrackedConnection};
 
 /// Timed runs per read, after one untimed warm-up.
 const RUNS: usize = 40;
@@ -1111,14 +1111,11 @@ async fn sidebar_reads_at_production_row_counts() {
     .build();
     let dbs = orch.db.clone();
 
-    let issues = crate::issues::crud::list_page(
-        &db,
-        "p",
-        &cairn_core_base::issues::queries::IssueListQuery::default(),
-    )
-    .await
-    .unwrap()
-    .issues;
+    let issues =
+        crate::issues::crud::list_page(&db, "p", &crate::issues::crud::IssueListQuery::default())
+            .await
+            .unwrap()
+            .issues;
     assert_eq!(
         issues.len(),
         CAIRN.live + CAIRN.backlog + 100,
@@ -1160,7 +1157,7 @@ async fn sidebar_reads_at_production_row_counts() {
         crate::issues::crud::list_page_for_wire(
             &dbs,
             "p",
-            &cairn_core_base::issues::queries::IssueListQuery::default(),
+            &crate::issues::crud::IssueListQuery::default(),
         )
         .await
         .unwrap()
@@ -1174,7 +1171,7 @@ async fn sidebar_reads_at_production_row_counts() {
         format!("{} issues, {} KB JSON", issues.len(), encoded / 1_000),
     ));
     let (timing, threads) = measure(|| async {
-        cairn_core_base::jobs::queries::thread_status_for_project(&dbs, "p")
+        crate::jobs::queries::thread_status_for_project(&dbs, "p")
             .await
             .unwrap()
             .len()
@@ -1187,7 +1184,7 @@ async fn sidebar_reads_at_production_row_counts() {
         format!("{threads} threads"),
     ));
     let (timing, live) = measure(|| async {
-        cairn_core_base::jobs::queries::issue_status_for_project(&dbs, "p")
+        crate::jobs::queries::issue_status_for_project(&dbs, "p")
             .await
             .unwrap()
             .len()
@@ -1212,47 +1209,5 @@ async fn sidebar_reads_at_production_row_counts() {
             ms(timing.p95),
             ms(timing.max)
         );
-    }
-}
-
-/// Before/after issue wire encoding and SQL plans against an admitted clone.
-///
-/// Never point `CAIRN_MEASURE_DB` at a live file or an unmonitored clone.
-/// Production clones require the reviewed issue-projection route of
-/// scripts/db-census-window.ts, documented in docs/database.md. Prebuild the
-/// exact test binary before capture; the wrapper supplies CAIRN_MEASURE_DB.
-/// A direct invocation is only for synthetic data or an explicitly approved
-/// operator-run app-quit copy:
-///
-/// ```text
-/// CAIRN_MEASURE_DB=$TMPDIR/clone/cairn.db \
-///   cargo test -p cairn-core --features test-utils --lib projection_cost_on_a_database_clone -- --ignored --nocapture
-/// ```
-///
-/// Prices the previous full-list wire shape and the head, older-200 and
-/// ids-100 pages with resolved authors, plus SQL timings and query plans.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measurement against an external database; set CAIRN_MEASURE_DB"]
-async fn projection_cost_on_a_database_clone() {
-    let Ok(path) = std::env::var("CAIRN_MEASURE_DB") else {
-        println!("CAIRN_MEASURE_DB is not set; nothing to measure");
-        return;
-    };
-    let db = LocalDb::open(&path).await.unwrap();
-    let projects = db
-        .query_all(
-            "SELECT p.id, p.key, (SELECT COUNT(*) FROM issues i WHERE i.project_id = p.id)
-             FROM projects p ORDER BY 3 DESC",
-            (),
-            |row| Ok((row.text(0)?, row.text(1)?, row.i64(2)?)),
-        )
-        .await
-        .unwrap();
-    for (project_id, key, issue_count) in projects {
-        if issue_count == 0 {
-            continue;
-        }
-        println!("project={key} id={project_id} issues={issue_count}");
-        crate::issues::crud::measure_list_pages(&db, &project_id).await;
     }
 }

@@ -1,3 +1,6 @@
+//! Byte-stable `(crate, base_tree_oid)` KV-cache prefix builder and compact
+//! Rep S prompt-unit assembly.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -22,6 +25,7 @@ pub enum RepSRole {
     UntouchedReverseImporter,
 }
 
+/// One Rep S scoring unit (an edited file chunk or a flagged untouched reverse-importer file).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RepSUnit {
@@ -39,13 +43,16 @@ pub struct RepSUnit {
     pub in_test_code: bool,
 }
 
-const BYTES_PER_TOKEN: usize = 3;
-
+/// Conservative UTF-8 token estimator matching `prepare.py` (`ceil(bytes / 3)`).
 pub fn est_tokens(text: &str) -> usize {
     let bytes = text.len();
-    bytes.div_ceil(BYTES_PER_TOKEN)
+    bytes.div_ceil(3)
 }
 
+/// Build a byte-stable crate prefix keyed by `(crate_name, base_tree_oid, workspace_lints_hash_short)`.
+///
+/// Two evaluations sharing the exact same crate tree and workspace lints are
+/// guaranteed to produce byte-identical `(prefix_key, prefix_text)` for KV-cache reuse.
 pub fn build_crate_prefix(
     crate_name: &str,
     base_tree_oid: &str,
@@ -195,6 +202,8 @@ pub fn build_crate_prefix(
     (prefix_key, scrub(&lines.join("\n")))
 }
 
+/// Extract compact enclosing leaf items (never whole `impl`/`mod`/`trait` bodies),
+/// windowing spans > 6,000 bytes to lines `0..15` plus `±8` around changed lines.
 pub fn extract_compact_enclosing(
     source: &str,
     pf: &ParsedRustFile,
@@ -275,6 +284,7 @@ pub fn extract_compact_enclosing(
     blocks.join("\n\n")
 }
 
+/// Extract the file's `use` lines up to `max_bytes` (2,400 default).
 pub fn extract_use_block(source: &str, pf: &ParsedRustFile, max_bytes: usize) -> String {
     let lines: Vec<&str> = source.lines().collect();
     let mut seen = BTreeSet::new();
@@ -294,6 +304,7 @@ pub fn extract_use_block(source: &str, pf: &ParsedRustFile, max_bytes: usize) ->
     out.join("\n")
 }
 
+/// Extract focused `-12/+16` line windows around flagged sites in an untouched file (10KB cap).
 pub fn extract_untouched_context(
     source: &str,
     findings: &[&Arm0Finding],
@@ -331,14 +342,17 @@ pub fn extract_untouched_context(
     out.join("\n")
 }
 
+/// Parsed base/head ASTs and owning crate for one edited file.
 pub struct EditedParsedEntry {
     pub base: Option<ParsedRustFile>,
     pub head: Option<ParsedRustFile>,
     pub crate_info: Option<CrateInfo>,
 }
 
+/// Map of edited file path -> parsed base/head ASTs and owning crate.
 pub type EditedParsedMap = BTreeMap<String, EditedParsedEntry>;
 
+/// Collect bounded 1-hop signatures of other edited-patch definitions referenced in added lines.
 pub fn one_hop_signatures(
     added_lines: &[(usize, String)],
     edited_parsed: &EditedParsedMap,
@@ -423,6 +437,7 @@ pub fn one_hop_signatures(
     sigs.join("\n")
 }
 
+/// Split a large unified diff cleanly along `@@` hunk boundaries.
 pub fn chunk_diff(diff_text: &str, max_bytes: usize) -> Vec<String> {
     if diff_text.len() <= max_bytes {
         return vec![diff_text.to_string()];
@@ -481,6 +496,7 @@ pub fn chunk_diff(diff_text: &str, max_bytes: usize) -> Vec<String> {
     chunks
 }
 
+/// Build Rep S units for an edited file (one per hunk chunk).
 #[allow(clippy::too_many_arguments)]
 pub fn build_edited_rep_s_units(
     path: &str,
@@ -498,7 +514,7 @@ pub fn build_edited_rep_s_units(
     max_unit_tokens: usize,
     max_enclosing_bytes: usize,
 ) -> Vec<RepSUnit> {
-    let max_unit_bytes = max_unit_tokens * BYTES_PER_TOKEN;
+    let max_unit_bytes = max_unit_tokens * 3;
     let max_suffix_bytes = max_unit_bytes
         .saturating_sub(prefix.len() + 2048)
         .max(8_000);
@@ -604,7 +620,7 @@ pub fn build_edited_rep_s_units(
             ci_idx + 1
         ));
         let mut suffix = suf_parts.join("\n\n");
-        let max_total_bytes = max_unit_tokens * BYTES_PER_TOKEN;
+        let max_total_bytes = max_unit_tokens * 3;
         if prefix.len() + 2 + suffix.len() > max_total_bytes && suffix.len() > 2_000 {
             let allowed_suf = max_total_bytes.saturating_sub(prefix.len() + 32).max(2_000);
             suffix = format!(
@@ -633,6 +649,7 @@ pub fn build_edited_rep_s_units(
     units
 }
 
+/// Build the single Rep S unit for a flagged untouched reverse-importer file.
 #[allow(clippy::too_many_arguments)]
 pub fn build_untouched_rep_s_unit(
     path: &str,
@@ -683,7 +700,7 @@ pub fn build_untouched_rep_s_unit(
     }
 
     let mut suffix = suf_parts.join("\n\n");
-    let max_total_bytes = max_unit_tokens * BYTES_PER_TOKEN;
+    let max_total_bytes = max_unit_tokens * 3;
     if prefix.len() + 2 + suffix.len() > max_total_bytes && suffix.len() > 2_000 {
         let allowed_suf = max_total_bytes.saturating_sub(prefix.len() + 32).max(2_000);
         suffix = format!(

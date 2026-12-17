@@ -1,3 +1,5 @@
+//! Bare-node patch dispatch for session control and PR publication/resolution.
+
 use super::super::{build_failure, payload_str};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -24,10 +26,17 @@ pub(super) async fn dispatch(
             },
             ChangeMode::Patch,
         ) => {
+            // A bare-node patch carries an `action`. `stop` interrupts the
+            // node's active turn and parks the session warm (resumable, not a
+            // kill), so it works on ANY running node and branches BEFORE the PR
+            // gate. merge/close/refresh operate on the PR a `pr` action node
+            // owns (the action analogue of the NodeArtifact action patch,
+            // CAIRN-1222) and stay behind the merge_requests gate.
             let payload = item
                 .payload
                 .as_ref()
                 .ok_or_else(|| build_failure(index, item, "mode=patch requires payload"))?;
+            // The contract gate admits `executor` or `action`, never both.
             if let Some(value) = payload.get("executor") {
                 return placement_default_patch(
                     orch,
@@ -99,6 +108,9 @@ pub(super) async fn dispatch(
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
             if action == "stop" {
+                // Interrupt the node's live run. `stop_session` cascades to
+                // child runs and parks the session warm rather than killing it,
+                // so the node can be resumed by a later message.
                 match cairn_core::internal::orchestrator::lifecycle::live_run_id_for_job(
                     orch, &owner_id,
                 ) {
@@ -118,10 +130,17 @@ pub(super) async fn dispatch(
                         }
                     }
                     None => {
-                        let job =
-                            cairn_core_base::jobs::queries::get_job(&orch.db.local, &owner_id)
-                                .await
-                                .map_err(|error| build_failure(index, item, error.to_string()))?;
+                        // No live run attached. A job can still be non-terminal yet
+                        // runless when it suspended on a foreground question or an
+                        // inline delegated task and its run finalized (the
+                        // OpenRouter owned loop keeps no warm process). Idle it at
+                        // the job level (CAIRN-1907): cancel the open prompt, drop
+                        // the pending successor, cascade-stop children, and recompute
+                        // to a steerable state. A genuinely terminal job has nothing
+                        // to stop.
+                        let job = cairn_core::jobs::queries::get_job(&orch.db.local, &owner_id)
+                            .await
+                            .map_err(|error| build_failure(index, item, error.to_string()))?;
                         if job.status.is_terminal() {
                             format!("node {node_id} has no active run to stop")
                         } else if dry_run {
@@ -140,6 +159,8 @@ pub(super) async fn dispatch(
                     }
                 }
             } else if action == "retry" {
+                // A failed publication may have no merge request yet. Validate
+                // the PR node itself before the published-PR resolution gate.
                 cairn_core::internal::execution::advancement::validate_pr_publish_retry(
                     orch, &owner_id,
                 )
@@ -167,6 +188,11 @@ pub(super) async fn dispatch(
                         ),
                     ));
                 };
+                // Drive merge/close/refresh through the PR's durable producing
+                // job id (`merge_requests.job_id`). For first-class `pr` nodes,
+                // action-run completion and port firing resolve back through
+                // action_runs.parent_job_id. Shadowing keeps the match arms below
+                // unchanged.
                 let owner_id = mr_context.job_id;
                 match action {
                     "merge" => {
@@ -264,6 +290,7 @@ pub(super) async fn dispatch(
                 .payload
                 .as_ref()
                 .ok_or_else(|| build_failure(index, item, "mode=patch requires payload"))?;
+            // The contract gate admits `action` or `executor`, never both.
             let Some(value) = payload.get("executor") else {
                 return stop_task(
                     orch,
@@ -305,6 +332,7 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
+/// The coordinate of a task address.
 struct TaskAddress<'a> {
     project: &'a str,
     number: i32,
@@ -313,6 +341,10 @@ struct TaskAddress<'a> {
     task_name: &'a str,
 }
 
+/// `patch {action:"stop"}` on a task's address: end the task for its spawner
+/// lineage or the operator ([`cairn_core::internal::execution::delegation::stop_task`]).
+/// `cancel` and `abort` are taken as `stop`. Authority is the writer's verified
+/// run: a lookup that cannot confirm the lineage refuses.
 #[allow(clippy::too_many_arguments)]
 async fn stop_task(
     orch: &Orchestrator,
@@ -448,6 +480,7 @@ async fn stop_task(
     Ok(cairn_common::adjustment::with_summary(summary, &adjusted))
 }
 
+/// The node or task coordinate an `executor` patch addresses.
 struct PlacementDefaultHome<'a> {
     project: &'a str,
     number: i32,
@@ -456,6 +489,10 @@ struct PlacementDefaultHome<'a> {
     task_name: Option<&'a str>,
 }
 
+/// Set or clear the placement default of the job a node or task URI names.
+/// A thread's own session is keyed by its thread, which `DefaultOwner` decides
+/// from the job, so a thread addressed through its reserved node coordinate
+/// lands on the same row as one addressed by name.
 async fn placement_default_patch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,

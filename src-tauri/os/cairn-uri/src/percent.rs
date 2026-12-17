@@ -1,3 +1,8 @@
+//! The RFC 3986 unreserved-set percent codec, shared by path segments that
+//! carry caller data (`encode_path_segment`) and by the `?key=value` query
+//! grammar in `cairn-common`.
+
+/// Escape every byte outside the RFC 3986 unreserved set.
 pub fn encode_component(value: &str) -> String {
     let mut encoded = String::new();
     for byte in value.bytes() {
@@ -11,6 +16,8 @@ pub fn encode_component(value: &str) -> String {
     encoded
 }
 
+/// Exact inverse of [`encode_component`]. A malformed escape or a non-UTF-8
+/// result is an error naming the value.
 pub fn decode_component(value: &str) -> Result<String, String> {
     let bytes = value.as_bytes();
     let mut decoded = Vec::with_capacity(bytes.len());

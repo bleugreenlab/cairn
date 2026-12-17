@@ -1,3 +1,5 @@
+//! Cairn URI resolution and display-relativization for the MCP verbs: home/base
+//! shorthand expansion and target validation.
 use cairn_common::query::split_target_query;
 use cairn_common::uri_refusal::refusal_message;
 use cairn_uri::UriGrammar;
@@ -31,10 +33,17 @@ impl CairnMcpServer {
         self.resolve_target_with(target)
     }
 
+    /// Resolve a target without expanding `cairn:~/` client-side.
+    ///
+    /// The host derives home from the authenticated run on every request. Forwarding
+    /// the shorthand raw keeps that resolution current when a thread is renamed and
+    /// also lets one pooled `cairn-cmd` serve call threads with different homes.
     fn resolve_target_with(&self, target: &str) -> Result<ResolvedTarget, String> {
         self.resolve_target_against(target, UriGrammar::current())
     }
 
+    /// [`Self::resolve_target_with`] against a given grammar, so a test can stand
+    /// in for a runner older than the address it is handed.
     fn resolve_target_against(
         &self,
         target: &str,
@@ -58,6 +67,8 @@ impl CairnMcpServer {
             }
         }
 
+        // Forward the `file:` identity to core unchanged; core owns resolution
+        // semantics (relative vs absolute, jailing, the file:~ hard cut).
         if target.starts_with("file:") {
             return Ok(ResolvedTarget::FileUri(target.to_string()));
         }
@@ -70,6 +81,8 @@ impl CairnMcpServer {
         input: &ChangeInput,
     ) -> Result<ChangeInput, String> {
         let mut rewritten = input.clone();
+        // Targets are guaranteed present by `validate_change_value`, which runs
+        // before this; the Option handling keeps the lenient types honest.
         if let Some(changes) = rewritten.changes.as_mut() {
             for change in changes.iter_mut() {
                 if let Some(target) = change.target.as_ref() {
@@ -173,6 +186,9 @@ mod tests {
         );
     }
 
+    /// The specimen: a launcher newer than its runner asks for
+    /// `cairn://dev/launch-ticket`. The runner says it lacks the family and
+    /// who it is, not that the address is garbled.
     #[test]
     fn a_family_this_runner_lacks_is_refused_as_skew_naming_the_build() {
         let mcp = test_server();
@@ -199,6 +215,7 @@ mod tests {
         assert!(message.contains("Known families: "), "{message}");
         assert!(message.contains("models"), "{message}");
 
+        // The same address against this build resolves.
         assert!(mcp.resolve_target("cairn://dev/launch-ticket").is_ok());
     }
 

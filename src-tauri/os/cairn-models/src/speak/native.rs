@@ -1,3 +1,12 @@
+//! The native driver: one upstream stream per utterance, text sent as words
+//! complete.
+//!
+//! One worker thread both writes and reads. Each pass drains the feed, sends
+//! everything up to the last whitespace (a provider that streams input wants
+//! whole words, each chunk ending in a space) and holds the partial word,
+//! waits briefly for audio, and checks the cancel flag. The stream is opened
+//! before any text arrives, so its setup overlaps the caller's first tokens.
+
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -10,8 +19,14 @@ use crate::interface::speak::{
     SpeechText, SpeechTransport, StreamOpen, StreamUpstream, UpstreamEvent,
 };
 
+/// How long one receive waits before the worker looks at the feed again.
 const TICK: Duration = Duration::from_millis(20);
+/// How long flushed or finished text may go unanswered before the utterance
+/// is reported stalled.
 const STALL: Duration = Duration::from_secs(30);
+/// How long the stream may sit without a send before a keepalive. Shorter
+/// than any provider's idle timeout (ElevenLabs' is 20 s by default; Cairn
+/// asks for 180 s, because a commander may think before speaking).
 const KEEPALIVE: Duration = Duration::from_secs(15);
 
 type Events = Sender<Result<SpeechEvent, SpeakError>>;
@@ -71,8 +86,11 @@ impl Worker {
         if let Err(error) = self.drive(upstream.as_mut(), route, text) {
             let _ = self.events.send(Err(error));
         }
+        // Dropping `upstream` here closes the connection without waiting.
     }
 
+    /// Run until the end, an error, or cancellation. `Ok` covers both a
+    /// delivered end and a cancelled utterance (which delivers nothing).
     fn drive(
         &mut self,
         upstream: &mut dyn StreamUpstream,
@@ -125,6 +143,8 @@ impl Worker {
             match upstream.recv(TICK)? {
                 Some(UpstreamEvent::Audio { data, timing }) => {
                     self.tally.received(data.len());
+                    // After the input has ended, the clock keeps running
+                    // until the final frame.
                     awaiting = finished.then(Instant::now);
                     let chunk = AudioChunk {
                         data,
@@ -153,6 +173,9 @@ impl Worker {
     }
 }
 
+/// Everything in `pending` up to its last whitespace, as a chunk ending in
+/// one space; the partial word after it stays. `None` when there is no whole
+/// word yet.
 fn take_words(pending: &mut String) -> Option<String> {
     let cut = pending
         .char_indices()
@@ -164,6 +187,8 @@ fn take_words(pending: &mut String) -> Option<String> {
     (!words.is_empty()).then(|| format!("{words} "))
 }
 
+/// All of `pending`, partial word included, as a chunk ending in one space,
+/// or empty when it holds no text.
 fn take_all(pending: &mut String) -> String {
     let text = pending.trim().to_string();
     pending.clear();

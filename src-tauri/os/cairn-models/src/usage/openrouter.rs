@@ -1,13 +1,22 @@
+//! OpenRouter's account credit balance.
+
 use std::time::Duration;
 
 use serde_json::Value;
 
 use cairn_models_types::usage::ProviderCreditsSnapshot;
 
+/// OpenRouter account credits endpoint.
 const OPENROUTER_CREDITS_URL: &str = "https://openrouter.ai/api/v1/credits";
 
+/// Hard ceiling on the best-effort credits fetch; the breakdown never waits on
+/// it longer than this.
 const CREDITS_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Best-effort fetch of the OpenRouter account credit balance. Any failure,
+/// non-success status, or timeout yields `(None, None)`; a parsed body with no
+/// recognizable credit fields yields `(None, Some(body))` so the raw response is
+/// still available for inspection.
 pub async fn fetch_openrouter_credits(
     api_key: &str,
 ) -> (Option<ProviderCreditsSnapshot>, Option<Value>) {
@@ -30,6 +39,7 @@ pub async fn fetch_openrouter_credits(
         Ok(body) => body,
         Err(_) => return (None, None),
     };
+    // OpenRouter returns `{ "data": { "total_credits", "total_usage" } }`.
     let data = body.get("data").unwrap_or(&body);
     let total_granted = data.get("total_credits").and_then(Value::as_f64);
     let total_used = data.get("total_usage").and_then(Value::as_f64);

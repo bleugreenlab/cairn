@@ -1,16 +1,20 @@
+//! Moved from cairn-core `execution/queue_tests.rs`.
+
 use cairn_core::internal::execution::queue::testing::*;
 use cairn_core::internal::execution::queue::*;
-use cairn_core_base::storage::LocalDb;
-use cairn_core_base::storage::RowExt;
+use cairn_core::internal::storage::LocalDb;
+use cairn_core::internal::storage::RowExt;
 use std::collections::{HashMap, HashSet};
 
+/// Drive a seeded random sequence of production writes over a few executions
+/// and check the stored activity against the read-time rule after every one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stored_activity_tracks_the_rule_through_a_random_sequence_of_writes() {
     use cairn_core::internal::runs::durable_suspend;
     use cairn_core::models::{JobStatus, TurnStartReason, TurnState, TurnYieldReason};
 
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core_base::storage::migrated_test_db("run-queue-sequence.db").await,
+        cairn_core::internal::storage::migrated_test_db("run-queue-sequence.db").await,
     );
     let db = orch.db.local.clone();
     let emitter = orch.services.emitter.clone();
@@ -238,10 +242,14 @@ async fn stored_activity_tracks_the_rule_through_a_random_sequence_of_writes() {
     }
 }
 
+/// A parent that an earlier build held behind the queue the moment its last
+/// task settled (a queue resume hold resting on its `dependency_unblock`
+/// marker) keeps the seat its place gives it, so the next settle releases its
+/// held resume ahead of wanting work below it; it never reads as queued.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core_base::storage::migrated_test_db("run-queue-unblock-held.db").await,
+        cairn_core::internal::storage::migrated_test_db("run-queue-unblock-held.db").await,
     );
     orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
@@ -250,6 +258,7 @@ async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     .unwrap();
     let db = orch.db.local.clone();
     seed_project(&db).await;
+    // `parent` holds the one seat by its place; `due` wants one below it.
     for (n, id, job_status, turn_state) in [
         (1, "parent", "running", "yielded"),
         (2, "due", "pending", "complete"),
@@ -294,10 +303,13 @@ async fn settle_seats_a_parent_held_behind_the_queue_on_its_unblock_marker() {
     );
 }
 
+/// The launch seam every wake goes through: with the one seat taken by running
+/// work, a dormant execution's launch is held as queued, unless it carries the
+/// operator's own message, which runs the addressed agent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message() {
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core_base::storage::migrated_test_db("run-queue-launch.db").await,
+        cairn_core::internal::storage::migrated_test_db("run-queue-launch.db").await,
     );
     orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(1),
@@ -331,6 +343,7 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
         .await
         .unwrap();
     }
+    // Raw inserts are not writers: give the seeded rows their stored facts.
     seed_stored_status(&db).await;
     let refusal =
         cairn_core::internal::orchestrator::wakes::queue_job_refusal(&orch, &db, "j-idle")
@@ -359,6 +372,8 @@ async fn a_launch_with_no_seat_is_held_unless_it_carries_the_operators_message()
     );
 }
 
+/// The executions' jobs that hold the queue's displacement intent (an active
+/// queue yield), sorted.
 async fn displaced_jobs(db: &LocalDb) -> Vec<String> {
     let mut jobs = db
         .query_all(
@@ -373,10 +388,15 @@ async fn displaced_jobs(db: &LocalDb) -> Vec<String> {
     jobs
 }
 
+/// A lowered cap displaces from the bottom: every running job of each
+/// execution pushed below the line (a sub-agent task, which shares its
+/// parent's execution, included) gets its boundary displacement intent, while
+/// a turn serving the operator's own message, delivered before it started, is
+/// spared even below the line. A settle repeated after that arms nothing new.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn() {
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core_base::storage::migrated_test_db("run-queue-lowered-cap.db").await,
+        cairn_core::internal::storage::migrated_test_db("run-queue-lowered-cap.db").await,
     );
     orch.update_settings(cairn_core::models::UpdateSettings {
         max_concurrent_executions: Some(3),
@@ -406,6 +426,7 @@ async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn()
         .await
         .unwrap();
     }
+    // `bottom` has a sub-agent task running under the same execution.
     db.execute_script(
         "INSERT INTO jobs(id,execution_id,parent_job_id,project_id,status,created_at,updated_at)
            VALUES('j-task','bottom','j-bottom','p','running',1,1);
@@ -446,6 +467,8 @@ async fn a_lowered_cap_displaces_from_the_bottom_and_spares_the_operators_turn()
     assert_eq!(displaced_jobs(&db).await, ["j-bottom", "j-task"]);
 }
 
+/// The facts read as it stood before cairn/7718: every live execution on the
+/// runner, unbounded by the list or by status. The oracle for the bounded read.
 const UNBOUNDED_LIVE_EXECUTIONS_SQL: &str = concat!(
     "SELECT e.id, e.issue_id, i.parent_thread_id,
             CASE WHEN e.status IN ('running', 'paused') AND NOT (",
@@ -458,6 +481,8 @@ const UNBOUNDED_LIVE_EXECUTIONS_SQL: &str = concat!(
     cairn_db::live_execution_sql!()
 );
 
+/// What the unbounded read gave: facts, the known ids, and each live
+/// execution's recorded queue state.
 async fn unbounded_facts(
     db: &LocalDb,
     device: &str,
@@ -521,6 +546,8 @@ async fn unbounded_facts(
     (facts, known, states)
 }
 
+/// Execution `id` on its own issue number `n`, in `status` and `lifecycle`,
+/// started at `n`; its issue merged when `resolved`.
 async fn seed_shaped(
     db: &LocalDb,
     n: usize,
@@ -540,6 +567,11 @@ async fn seed_shaped(
     .unwrap();
 }
 
+/// cairn/7718: the facts read takes only the list's own rows and the
+/// executions that can join it, never history, and the queue it decides is the
+/// one the unbounded read decided. History here is every finished shape, on
+/// resolved and unresolved issues; beside it are runnable, held, listed and
+/// foreign executions.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() {
     use cairn_core::internal::execution::approvals::testing::{
@@ -548,7 +580,7 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
     use cairn_db::turso::Value;
 
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core_base::storage::migrated_test_db("run-queue-history.db").await,
+        cairn_core::internal::storage::migrated_test_db("run-queue-history.db").await,
     );
     let db = orch.db.local.clone();
     let device = orch.anon_device_manager.device_id();
@@ -607,6 +639,7 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
     let (facts, known, located) = execution_facts(&orch, &stored).await.unwrap();
     let (old_facts, old_known, old_states) = unbounded_facts(&db, &device, &stored).await;
 
+    // Not one history row is read, live or not.
     assert!(
         facts.keys().all(|id| !id.starts_with("history-")),
         "{facts:?}"
@@ -640,6 +673,9 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
         );
     }
 
+    // The plans: the runnable half scans only the partial live index, and the
+    // listed half and the presence probe seek each listed id, so both cost the
+    // list's length. Turso takes the primary key for that seek.
     let runnable = query_plan(
         &db,
         RUNNABLE_EXECUTIONS_SQL.to_string(),
@@ -672,13 +708,16 @@ async fn the_facts_read_skips_history_and_decides_what_the_unbounded_read_did() 
     }
 }
 
+/// Every placement evidence table reads through the real `cairn://db` route,
+/// each query answering from its own table. (The core inverted-scorer test
+/// proves the worker writes evidence to each of these tables.)
 #[tokio::test]
 async fn placement_evidence_tables_read_through_the_db_resource() {
     use cairn_core::internal::callback::types::McpCallbackRequest;
     use cairn_resources::testing::produce_cairn_resource;
 
     let orch = cairn_resources::testing::test_orchestrator(
-        cairn_core_base::storage::migrated_test_db("placement-evidence-db-route.db").await,
+        cairn_core::internal::storage::migrated_test_db("placement-evidence-db-route.db").await,
     );
     let tables = [
         ("queue_placements", "(id) VALUES('row-{k}')"),
@@ -694,6 +733,7 @@ async fn placement_evidence_tables_read_through_the_db_resource() {
             "(execution_id,membership_id,actor_json,created_at) VALUES('row-{k}','m','{{}}',1)",
         ),
     ];
+    // A distinct count per table: a query answered by any other table fails.
     for (index, (table, values)) in tables.iter().enumerate() {
         for k in 0..=index {
             let values = values.replace("{k}", &k.to_string()).replace("{{}}", "{}");

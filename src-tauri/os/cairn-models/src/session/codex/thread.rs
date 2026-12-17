@@ -1,3 +1,6 @@
+//! Opening a Codex thread on an app-server: resume, the MCP attachment check,
+//! and native-goal reconciliation.
+
 use std::time::{Duration, Instant};
 
 use crate::codex::app_server::AppServerClient;
@@ -27,6 +30,9 @@ pub fn verify_resumed_thread_binding(
     Ok(())
 }
 
+/// Check a `thread/revert` answer: the same thread, not a fork of it, still
+/// paginated. Anything else means the provider did something other than the
+/// measured revert, and the replacement must not continue on it.
 pub fn apply_thread_revert(
     client: &AppServerClient,
     thread_id: &str,
@@ -132,6 +138,8 @@ pub fn reconcile_goal(
     Ok(())
 }
 
+/// End this client's subscription to `thread_id`. A running turn keeps
+/// running: interrupt it first.
 pub fn unsubscribe_thread(
     client: &AppServerClient,
     thread_id: &str,
@@ -143,6 +151,10 @@ pub fn unsubscribe_thread(
     Ok(parse_response::<ThreadUnsubscribeResponse>("thread/unsubscribe", response)?.status)
 }
 
+/// Pause `thread_id`'s native goal if it is active, and say whether it was.
+/// An active goal keeps starting turns on an unsubscribed thread, so a
+/// thread being let go has its goal paused first.
+/// Each request is given up at its own `step` past when it is sent.
 pub fn pause_active_goal(
     client: &AppServerClient,
     thread_id: &str,
@@ -166,6 +178,7 @@ pub fn pause_active_goal(
     Ok(active)
 }
 
+/// [`unsubscribe_thread`], given up at `deadline`.
 pub fn unsubscribe_thread_within(
     client: &AppServerClient,
     thread_id: &str,
@@ -179,6 +192,9 @@ pub fn unsubscribe_thread_within(
     Ok(parse_response::<ThreadUnsubscribeResponse>("thread/unsubscribe", response)?.status)
 }
 
+/// The turns the server's own history of `thread_id` records in progress,
+/// given up at `deadline`. A client unsubscribed from the thread learns
+/// nothing of the turns its goal starts, so this is how it names one.
 pub fn turns_in_progress_within(
     client: &AppServerClient,
     thread_id: &str,
@@ -200,20 +216,56 @@ pub fn turns_in_progress_within(
     )
 }
 
+/// How long [`release_thread`] keeps looking for a goal turn Codex spawned
+/// just before the pause took hold. A pause stops the goal starting turns,
+/// not a turn already spawned, and `thread/read` shows that turn only once
+/// its start is recorded. On a loaded host its provider request has gone out
+/// 3.4 s after the pause returned, with the thread reading idle for part of
+/// that time (cairn/8141); the start is recorded before the request, so this
+/// covers it with room to spare.
 pub const SPAWNED_GOAL_TURN_SETTLE: Duration = Duration::from_secs(5);
 
+/// How often [`release_thread`] reads the thread while it settles.
 const SPAWNED_GOAL_TURN_POLL: Duration = Duration::from_millis(200);
 
+/// What [`release_thread`] did.
 #[derive(Debug)]
 pub struct ReleaseOutcome {
+    /// Whether an active goal was paused; an error when Codex did not say.
     pub goal_paused: Result<bool, String>,
+    /// The turns interrupted while still running, the live turn included.
     pub interrupted: Vec<String>,
+    /// Whether every control step is known to have taken hold: the goal
+    /// pause answered, the live turn's interrupt answered or found no active
+    /// turn, and the search for a spawned goal turn completed. Unsubscribing
+    /// stops neither a turn nor a goal, so a confirmed unsubscribe alone does
+    /// not make the thread safe to hand to another owner.
     pub control_confirmed: bool,
+    /// The live turn's interrupt went unconfirmed: a retry must interrupt it
+    /// again.
     pub live_turn_unresolved: bool,
+    /// The search for a goal turn spawned before the pause did not complete:
+    /// a retry must search again, even once the goal reads paused.
     pub search_unresolved: bool,
     pub unsubscribed: Result<ThreadUnsubscribeStatus, String>,
 }
 
+/// Let `thread_id` go on a shared server: pause an active goal, interrupt
+/// `live_turn` and any goal turn the pause did not stop, and unsubscribe, in
+/// that order, because unsubscribing stops neither a running turn nor an
+/// active goal's next one. Each request is given up `step` after it is sent.
+///
+/// A goal turn spawned just before the pause is one `live_turn` cannot
+/// name, so after pausing an active goal the release asks the server which
+/// turn is running, re-reading for up to [`SPAWNED_GOAL_TURN_SETTLE`] while
+/// none is. A goal continues only on an idle thread and the pause stops it
+/// continuing again, so there is at most one such turn and the search ends
+/// at the first it sees. A live turn that was still running when interrupted
+/// proves the thread was never idle after the pause, so none was spawned and
+/// nothing is read; a thread with no active goal pays nothing either.
+///
+/// `superseded` says whether another owner holds the thread now. A turn the
+/// search finds then may be that owner's, so it is left alone.
 pub fn release_thread(
     client: &AppServerClient,
     thread_id: &str,
@@ -224,13 +276,17 @@ pub fn release_thread(
     release_thread_owing(client, thread_id, live_turn, step, superseded, false)
 }
 
+/// [`release_thread`] for a release that is retrying one that went
+/// unconfirmed: `live_turn` is the turn it still owes an interrupt, and
+/// `search_spawned` says it still owes the search for a goal turn spawned
+/// before the pause, which a goal that now reads paused would otherwise skip.
 pub fn release_thread_owing(
     client: &AppServerClient,
     thread_id: &str,
     live_turn: Option<&str>,
     step: Duration,
     superseded: &dyn Fn() -> bool,
-    owes_spawn_search: bool,
+    search_spawned: bool,
 ) -> ReleaseOutcome {
     let goal_paused = pause_active_goal(client, thread_id, step);
     let mut live_turn_unresolved = false;
@@ -242,11 +298,12 @@ pub fn release_thread_owing(
             ReleaseInterrupt::Unconfirmed => live_turn_unresolved = true,
         }
     }
-    let pause_outcome_unknown = goal_paused.is_err();
-    let mut search_unresolved = pause_outcome_unknown;
-    if (goal_paused == Ok(true) || pause_outcome_unknown || owes_spawn_search)
-        && interrupted.is_empty()
-    {
+    // A pause that went unanswered may still have taken hold, after a goal
+    // turn spawned: search now, and keep the search owed, since this release
+    // cannot prove the goal had not spawned one before it paused.
+    let pause_ambiguous = goal_paused.is_err();
+    let mut search_unresolved = pause_ambiguous;
+    if (goal_paused == Ok(true) || pause_ambiguous || search_spawned) && interrupted.is_empty() {
         let (spawned, confirmed) = stop_spawned_goal_turn(client, thread_id, step, superseded);
         interrupted = spawned;
         search_unresolved |= !confirmed;
@@ -262,13 +319,17 @@ pub fn release_thread_owing(
     }
 }
 
+/// What interrupting one turn for a release established.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ReleaseInterrupt {
     Interrupted,
+    /// Codex said the turn is not the active one: nothing to stop.
     NotRunning,
+    /// No answer, or another failure: the turn may still be running.
     Unconfirmed,
 }
 
+/// Interrupt `turn_id` for a release.
 fn interrupt_for_release(
     client: &AppServerClient,
     thread_id: &str,
@@ -292,6 +353,9 @@ fn interrupt_for_release(
     }
 }
 
+/// Find the goal turn Codex spawned on `thread_id` before its goal paused,
+/// and interrupt it; see [`release_thread`]. Answers the turns interrupted
+/// and whether the search reached a confirmed end.
 fn stop_spawned_goal_turn(
     client: &AppServerClient,
     thread_id: &str,
@@ -307,6 +371,8 @@ fn stop_spawned_goal_turn(
                 return (Vec::new(), false);
             }
         };
+        // Checked after the read: a turn it found began before any newer
+        // owner, which routes the thread before starting a turn, held it.
         if superseded() {
             log::info!(
                 "codex release: thread {thread_id} has a newer owner; leaving its turns to it"
@@ -339,10 +405,16 @@ fn stop_spawned_goal_turn(
     }
 }
 
+/// Every thread the server holds loaded, across all pages. Takes no
+/// server-wide permit, so it answers while threads are busy: what a liveness
+/// probe asks.
 pub fn loaded_threads(client: &AppServerClient) -> Result<Vec<String>, String> {
     loaded_threads_until(client, None)
 }
 
+/// [`loaded_threads`], every page given up at `deadline`: the pool's liveness
+/// probe, which must say "no answer" in bounded time on a server that has
+/// stopped answering.
 pub fn loaded_threads_within(
     client: &AppServerClient,
     deadline: Instant,
@@ -374,6 +446,17 @@ fn loaded_threads_until(
     }
 }
 
+/// Resume `thread_id` on a server that succeeded one that died, with its
+/// native goal paused first. A goal left active continues on its own the
+/// moment the thread is resumed, a turn nobody asked for; the pinned Codex
+/// accepts the pause for a thread it has not loaded yet (the codex-contract
+/// probe `pool_active_goal_paused_before_resume_after_server_loss`), so the
+/// pause is sent before `thread/resume` and the resume is never sent if the
+/// pause fails. Unlike [`resume_thread`]'s clear, the goal survives: an
+/// operator's Continue reactivates it.
+///
+/// Every request is given up at `deadline`. Answers the `thread/resume`
+/// response and whether a goal was paused.
 pub fn resume_with_goal_paused(
     client: &AppServerClient,
     thread_id: &str,
@@ -417,13 +500,19 @@ pub fn resume_thread(
     if clear_native_goal {
         match reconcile_goal(client, backend_id, None, true) {
             Ok(()) => {}
-            Err(error) if is_missing_thread_error(&error, backend_id) => {}
+            Err(error) if is_missing_thread_error(&error, backend_id) => {
+                // A thread Codex no longer has has no live provider goal to
+                // contain. Let the ordinary resume path discover the stale id
+                // and rebuild from Cairn's transcript.
+            }
             Err(error) => return Err(error),
         }
     }
     client.send_request("thread/resume", resume_params)
 }
 
+/// Check every server in `servers` against the thread's MCP registry: each
+/// must be present, and one with `required_tools` must advertise exactly them.
 pub fn mcp_status(
     client: &AppServerClient,
     thread_id: &str,
@@ -513,6 +602,8 @@ where
     result
 }
 
+/// Confirm the thread carries every server in `servers`, reloading the
+/// app-server's MCP servers once and checking again before giving up.
 pub fn ensure_mcp_attached(
     client: &AppServerClient,
     thread_id: &str,
@@ -611,6 +702,8 @@ mod tests {
         })
     }
 
+    /// Recovery on a successor pauses an active goal before the resume is
+    /// sent, never clears it, and sends no resume when the pause fails.
     #[test]
     fn a_recovery_resume_pauses_an_active_goal_before_resuming() {
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -659,6 +752,9 @@ mod tests {
         );
     }
 
+    /// A thread pruned from the Codex home answers `thread/goal/get` with
+    /// "thread not found"; clearing its goal must not stop the resume from
+    /// reaching `thread/resume`, whose own refusal triggers the rebuild.
     #[test]
     fn clearing_the_goal_of_a_pruned_thread_still_asks_for_the_resume() {
         let requests = Arc::new(Mutex::new(Vec::new()));
@@ -994,6 +1090,8 @@ mod tests {
         );
     }
 
+    /// A host's own servers: every one must be present, and one with no
+    /// required tools is checked for presence only.
     #[test]
     fn every_named_server_must_be_attached() {
         let servers = McpServers::new(vec![

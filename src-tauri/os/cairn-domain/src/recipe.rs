@@ -1,7 +1,15 @@
+//! Recipe types - workflow definitions.
+
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::decision::{DecisionNode, DecisionQuestion, Thresholds};
 
+/// Whether `id` is a recipe id: a plain name of letters, digits, `-` and `_`.
+///
+/// A recipe's identity is the stem of its file, and policy that names a
+/// recipe (contextual-package selection) compares ids, so an id must not be
+/// able to reach a file by another spelling: no path
+/// separators, no `.` (so no `..`, no extension, no hidden name).
 pub fn is_recipe_id(id: &str) -> bool {
     !id.is_empty()
         && id
@@ -9,6 +17,7 @@ pub fn is_recipe_id(id: &str) -> bool {
             .all(|c| c.is_alphanumeric() || c == '-' || c == '_')
 }
 
+/// Recipe trigger - when a recipe can be started
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum RecipeTrigger {
@@ -45,6 +54,7 @@ impl std::str::FromStr for RecipeTrigger {
     }
 }
 
+/// Trigger scope - where the recipe executes
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum TriggerScope {
@@ -74,6 +84,7 @@ impl std::str::FromStr for TriggerScope {
     }
 }
 
+/// Agent filter mode — allow or exclude listed agents.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentFilterMode {
@@ -81,6 +92,7 @@ pub enum AgentFilterMode {
     Exclude,
 }
 
+/// Structured agent filter with allow/exclude semantics.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentFilter {
@@ -88,7 +100,8 @@ pub struct AgentFilter {
     pub ids: Vec<String>,
 }
 
-// WHY: recipes stored before AgentFilter hold nodeFilter as a bare agent id.
+/// Custom deserializer for node_filter that accepts both the old String format
+/// and the new AgentFilter struct for backward compatibility.
 fn deserialize_node_filter<'de, D>(deserializer: D) -> Result<Option<AgentFilter>, D::Error>
 where
     D: Deserializer<'de>,
@@ -117,6 +130,7 @@ where
     }
 }
 
+/// Serialize AgentFilter — skip if None.
 fn serialize_node_filter<S>(value: &Option<AgentFilter>, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
@@ -127,13 +141,17 @@ where
     }
 }
 
+/// Event filter for event-driven triggers (JobEnded, SkillCalled)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct EventFilter {
+    /// For JobEnded: filter by job status (e.g., ["complete", "failed"])
     #[serde(skip_serializing_if = "Option::is_none")]
     pub job_status: Option<Vec<String>>,
+    /// For SkillCalled: filter by skill IDs (e.g., ["code-review"])
     #[serde(skip_serializing_if = "Option::is_none")]
     pub skill_ids: Option<Vec<String>>,
+    /// Filter by agent config ID (allow/exclude list)
     #[serde(
         skip_serializing_if = "Option::is_none",
         default,
@@ -142,16 +160,22 @@ pub struct EventFilter {
     )]
     pub node_filter: Option<AgentFilter>,
 
+    // --- Accumulation ---
+    /// Fire after every N matching events (default/absent/1 = immediate)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub every: Option<i32>,
+    /// Group events by this field in the event payload (required when every > 1)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub group_by: Option<String>,
+    /// Scope override for accumulation: "global", "project", "issue"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accumulation_scope: Option<AccumulationScope>,
+    /// Only count events within this window (seconds). Older events are pruned.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub time_window_secs: Option<i64>,
 }
 
+/// Accumulation scope — how events are grouped for counting.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum AccumulationScope {
@@ -161,11 +185,18 @@ pub enum AccumulationScope {
     Issue,
 }
 
+/// Where an execution's work lands. One property of the execution, resolved at
+/// launch into the per-node branch topology (`BranchMode` on agent nodes, and
+/// whether the terminal `pr` node survives) by
+/// `execution::branch_target::apply_branch_target`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BranchTarget {
+    /// Agent nodes mint their own branch; the terminal `pr` node ships it.
     #[default]
     New,
+    /// The execution works on its resolved base branch: agent nodes take
+    /// `BranchMode::None` and terminal `pr` nodes are pruned from the snapshot.
     Base,
 }
 
@@ -190,12 +221,41 @@ impl std::str::FromStr for BranchTarget {
     }
 }
 
+/// What a successor execution does with committed work that earlier executions
+/// on the same issue left on their branches.
+///
+/// An execution is not the only attempt an issue gets. When the first one dies
+/// for a reason that has nothing to do with its work — a provider fault, a
+/// wedged runner, a broken `prepare_job` — its commits stay reachable on the
+/// branch it minted, and the successor used to start at the issue's base branch
+/// as though they did not exist. This is the property that says otherwise, and
+/// like [`BranchTarget`] it is resolved once at launch and read off the snapshot
+/// everywhere downstream.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum Continuity {
+    /// Carry the latest valid committed logical head forward when exactly one
+    /// exists, and refuse to guess when several unrelated heads make "latest"
+    /// undefined. The default, and what every snapshot written before this
+    /// existed deserializes as.
     #[default]
     Auto,
+    /// Start at the base branch and adopt nothing: the intentional start-over,
+    /// where prior work is superseded rather than continued.
+    ///
+    /// The supersession is durable, not momentary. A later execution that does
+    /// not think about continuity at all must not reinstate what this one
+    /// explicitly set aside, so `execution::continuity` treats this decision as
+    /// a boundary in the issue's series rather than a property of one launch.
     Clean,
+    /// Adopt this exact prior coordinate — a node URI, a branch name, or a
+    /// commit id, spelled as the refusal that asked for a decision spelled it.
+    /// Only a coordinate the enumeration actually found is accepted, so this
+    /// widens the choice without letting a successor start anywhere at all.
+    ///
+    /// Like `Clean`, naming a coordinate is an explicit decision, so it draws
+    /// the same durable boundary: heads from executions earlier than this one
+    /// are not silently reconsidered by a later retry.
     From(String),
 }
 
@@ -222,10 +282,14 @@ impl std::str::FromStr for Continuity {
     }
 }
 
+/// The branch targets a recipe supports when none are declared: only `new`.
+/// Offering `base` prunes the terminal `pr` node, which turns a shipping recipe
+/// into one whose builder never completes, so it must be opted into per recipe.
 pub fn default_branch_targets() -> Vec<BranchTarget> {
     vec![BranchTarget::New]
 }
 
+/// Recipe - a workflow definition
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Recipe {
@@ -235,6 +299,8 @@ pub struct Recipe {
     pub trigger: RecipeTrigger,
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
+    /// System recipes are backend/machinery workflows hidden from the
+    /// issue-create picker; they stay listed and runnable in Settings.
     #[serde(default)]
     pub is_system: bool,
     pub version: i32,
@@ -242,6 +308,9 @@ pub struct Recipe {
     pub child_recipe_id: Option<String>,
     pub nodes: Vec<RecipeNode>,
     pub edges: Vec<RecipeEdge>,
+    /// Branch targets this recipe's graph is meaningful under. Defaults to
+    /// `[new]`; a recipe declares `base` only when pruning its terminal `pr`
+    /// node still leaves a coherent workflow.
     #[serde(default = "default_branch_targets")]
     pub branch_targets: Vec<BranchTarget>,
     pub created_at: i64,
@@ -249,6 +318,8 @@ pub struct Recipe {
 }
 
 impl Recipe {
+    /// Get the trigger scope from the trigger node's config.
+    /// Defaults to Issue if no trigger node or no scope specified.
     pub fn scope(&self) -> TriggerScope {
         self.nodes
             .iter()
@@ -259,6 +330,7 @@ impl Recipe {
     }
 }
 
+/// Input for creating a recipe
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CreateRecipe {
@@ -267,24 +339,34 @@ pub struct CreateRecipe {
     pub trigger: Option<RecipeTrigger>,
     pub workspace_id: Option<String>,
     pub project_id: Option<String>,
+    /// Marks the recipe as a system workflow (hidden from the issue-create picker).
     pub is_system: Option<bool>,
     pub nodes: Option<Vec<RecipeNode>>,
     pub edges: Option<Vec<RecipeEdge>>,
 }
 
+/// Input for updating a recipe
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UpdateRecipe {
     pub name: Option<String>,
     pub description: Option<Option<String>>,
     pub trigger: Option<RecipeTrigger>,
+    #[allow(dead_code)]
     pub workspace_id: Option<Option<String>>,
+    #[allow(dead_code)]
     pub project_id: Option<Option<String>>,
+    /// When present, sets whether the recipe is a system workflow.
     pub is_system: Option<bool>,
     pub nodes: Option<Vec<RecipeNode>>,
     pub edges: Option<Vec<RecipeEdge>>,
 }
 
+// ============================================================================
+// Recipe Node types (DAG-based structure)
+// ============================================================================
+
+/// Recipe node type enum
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum RecipeNodeType {
@@ -294,9 +376,16 @@ pub enum RecipeNodeType {
     Pr,
     Checkpoint,
     Artifact,
+    /// Routes on an expression over upstream artifact data.
     Condition,
+    /// Routes on a typed decision (`cairn_domain::decision`): one `choice`
+    /// question whose options are the node's ports, answered by `decide`.
     Decision,
     Context,
+    /// Author-facing text block whose content is injected into the running
+    /// node's system prompt (after the role prompt). Distinct from `Context`,
+    /// whose content flows to the initial user message / work packet. Reuses
+    /// `context_config` for its `{ content }` payload.
     Instruction,
 }
 
@@ -337,6 +426,7 @@ impl std::str::FromStr for RecipeNodeType {
     }
 }
 
+/// Recipe edge type enum
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Hash)]
 #[serde(rename_all = "lowercase")]
 pub enum RecipeEdgeType {
@@ -365,22 +455,43 @@ impl std::str::FromStr for RecipeEdgeType {
     }
 }
 
+/// Context port handles. Every agent node exposes four context ports:
+/// `context-in` (N inputs the run starts with, embedded in its launch prompt),
+/// `context-ref` (N artifacts the run is pointed at by URI and version rather
+/// than given a copy of — it reads the current version itself), `context-out`
+/// (the terminal artifact the run produces — writing it ends the turn and moves
+/// the DAG, and may fan out to direct agent consumers), and `context-self` (N
+/// living working-doc artifacts the node owns and patches across its whole life,
+/// which never end the turn or satisfy the output contract). All four ride the
+/// `context` edge type; the source handle distinguishes terminal/fanout output
+/// edges from self-owned living-doc edges, and the target handle distinguishes
+/// an embedded input from a referenced one.
 pub const CONTEXT_IN_HANDLE: &str = "context-in";
 pub const CONTEXT_REF_HANDLE: &str = "context-ref";
 pub const CONTEXT_OUT_HANDLE: &str = "context-out";
 pub const CONTEXT_SELF_HANDLE: &str = "context-self";
 
+/// The publication control port. A control edge leaving an agent by
+/// `publish` into a `pr` node's `control-in` makes that agent a delivery
+/// producer: the PR node is released by the agent's published `create-pr`
+/// artifact rather than by its job completing, so the PR opens mid-session and
+/// the agent keeps working. Its job then rests Idle between turns and completes
+/// only when its issue resolves. `control-out` keeps meaning completion. The
+/// wiring is checked at authoring time (`RecipeFile::publication_errors`).
 pub const PUBLISH_HANDLE: &str = "publish";
 
+/// Node position in the DAG editor
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodePosition {
     pub x: f32,
     pub y: f32,
 }
 
+/// Type-specific configuration stored as JSON
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeConfig {
+    // Trigger config
     #[serde(skip_serializing_if = "Option::is_none")]
     trigger_type: Option<RecipeTrigger>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -390,12 +501,16 @@ pub struct NodeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     event_filter: Option<EventFilter>,
 
+    // Agent config
     #[serde(skip_serializing_if = "Option::is_none")]
     agent_config_id: Option<String>,
+    /// Nested output schema for agent nodes
     #[serde(skip_serializing_if = "Option::is_none")]
     output_schema: Option<SchemaConfig>,
+    /// Git/worktree configuration for agent nodes
     #[serde(skip_serializing_if = "Option::is_none")]
     git_config: Option<AgentGitConfig>,
+    /// An agent node's allotment override, or a decision node's allotment.
     #[serde(skip_serializing_if = "Option::is_none")]
     models: Option<Vec<crate::allotment::AllotmentEntry>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -403,29 +518,36 @@ pub struct NodeConfig {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rounds: Option<u32>,
 
+    // Action config
     #[serde(skip_serializing_if = "Option::is_none")]
     action_config_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     action: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     action_params: Option<serde_json::Value>,
+    /// Nested input schema for action nodes
     #[serde(skip_serializing_if = "Option::is_none")]
     input_schema: Option<SchemaConfig>,
+    /// Nested output schema for action nodes (uses output_schema field above)
 
+    // Standalone checkpoint node config (command gate). A `checkpoint`-type node
+    // runs this command: exit 0 passes (continue), non-zero blocks (resumable).
     #[serde(skip_serializing_if = "Option::is_none")]
     command: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     prompt: Option<String>,
 
+    // Artifact-node config (the typed schema node on a context edge)
     #[serde(skip_serializing_if = "Option::is_none")]
     artifact_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     schema: Option<serde_json::Value>,
+    /// Confirm policy for an ArtifactNode used as a producer's terminal target.
     #[serde(skip_serializing_if = "Option::is_none")]
     confirm_policy: Option<ConfirmPolicy>,
 
-    // WHY: conditionType and question are read only to migrate a stored ai condition
-    // into a decision node; they are never written.
+    // Condition config. `conditionType` and `question` are read only to
+    // migrate a stored `ai` condition into a decision node.
     #[serde(default, skip_serializing)]
     condition_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -435,6 +557,7 @@ pub struct NodeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     ports: Option<Vec<String>>,
 
+    // Decision config (its allotment is `models` above)
     #[serde(skip_serializing_if = "Option::is_none")]
     questions: Option<Vec<DecisionQuestion>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -444,10 +567,12 @@ pub struct NodeConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     default_port: Option<String>,
 
+    // Context config
     #[serde(skip_serializing_if = "Option::is_none")]
     content: Option<String>,
 }
 
+/// Recipe node - a single node in the workflow DAG
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeNode {
@@ -455,6 +580,7 @@ pub struct RecipeNode {
     pub node_type: RecipeNodeType,
     pub name: String,
     pub position: NodePosition,
+    /// For slot nodes (checkpoint, artifact): references the parent node they attach to
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -475,6 +601,7 @@ pub struct RecipeNode {
     pub context_config: Option<ContextNodeConfig>,
 }
 
+/// Schedule period - predefined intervals
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "lowercase")]
 pub enum SchedulePeriod {
@@ -485,6 +612,7 @@ pub enum SchedulePeriod {
     Hour,
 }
 
+/// Schedule interval - custom duration
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleInterval {
@@ -493,6 +621,7 @@ pub struct ScheduleInterval {
     pub minutes: u32,
 }
 
+/// Schedule every - period or custom interval
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase", untagged)]
 pub enum ScheduleEvery {
@@ -500,15 +629,18 @@ pub enum ScheduleEvery {
     Interval(ScheduleInterval),
 }
 
+/// Schedule at - specific time within a period
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleAt {
+    /// Day: 1-31 for month, 0-6 for week (Sunday=0). Ignored for weekday schedules.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub day: Option<u32>,
     pub hour: u32,
     pub minute: u32,
 }
 
+/// Schedule configuration for scheduled recipes
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ScheduleConfig {
@@ -531,12 +663,16 @@ pub struct TriggerConfig {
     pub event_filter: Option<EventFilter>,
 }
 
+/// Durable branch-coordinate policy for agent nodes.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum BranchMode {
+    /// Mint an isolated child branch from the resolved base coordinate.
     #[default]
     Isolate,
+    /// Inherit the upstream agent's branch and logical head.
     Inherit,
+    /// Stay on the resolved base coordinate without minting a branch.
     None,
 }
 
@@ -563,15 +699,31 @@ impl std::str::FromStr for BranchMode {
     }
 }
 
+/// Git configuration for agent nodes
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentGitConfig {
+    /// Branch policy: "isolate" (default), "inherit", or "none".
     #[serde(default, skip_serializing_if = "is_default_branch_mode")]
     pub branch_mode: BranchMode,
+    /// Whether inheritance must land on the parent branch's live head, refusing
+    /// to start when the store cannot resolve it.
+    ///
+    /// Plain `inherit` degrades instead: if the bookmark is gone it falls back to
+    /// the parent's recorded base and then to the base branch, so the node starts
+    /// *somewhere* rather than not at all. That is the right trade for a node
+    /// whose value survives a degraded coordinate.
+    ///
+    /// A delegated task is the opposite case. It exists to work on its parent's
+    /// in-flight state, so a task seeded anywhere else produces confidently wrong
+    /// work — green tests over code the parent already replaced (CAIRN-3309).
+    /// Refusing is strictly better: the delegating agent gets an error it can act
+    /// on instead of a child that quietly does the wrong thing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub require_parent_head: bool,
 }
 
+/// Helper to skip serializing default branch_mode
 fn is_default_branch_mode(mode: &BranchMode) -> bool {
     *mode == BranchMode::Isolate
 }
@@ -580,17 +732,26 @@ fn is_default_branch_mode(mode: &BranchMode) -> bool {
 #[serde(rename_all = "camelCase")]
 pub struct AgentNodeConfig {
     pub agent_config_id: Option<String>,
+    /// This node's allotment, replacing its agent's.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<crate::allotment::AllotmentEntry>>,
+    /// What this node's selection reads from upstream nodes' selections.
     #[serde(
         default,
         skip_serializing_if = "crate::allotment::NodeConstraints::is_empty"
     )]
     pub constraints: crate::allotment::NodeConstraints,
+    /// Output schema attached to agent (docks to right)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<SchemaConfig>,
+    /// Git/worktree configuration
     #[serde(skip_serializing_if = "Option::is_none")]
     pub git_config: Option<AgentGitConfig>,
+    /// How many rounds this node runs on its own before it stops and hands its
+    /// work to the issue's filer. A round is a turn another agent of its
+    /// execution starts by messaging it, and its first turn is round 1.
+    /// `None` is unbounded. Delivery enforces it (`execution::review_rounds`
+    /// in cairn-core), not the node's prompt.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rounds: Option<u32>,
 }
@@ -598,19 +759,28 @@ pub struct AgentNodeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ActionNodeConfig {
+    /// Reference to action_configs table (new style)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_config_id: Option<String>,
-    // WHY: action nodes stored before action_configs name their action by this string.
+    /// Legacy action string (e.g., "create_pr") - used for migration
     #[serde(default)]
     pub action: String,
     #[serde(default)]
     pub action_params: serde_json::Value,
+    /// Input schema attached above action
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<SchemaConfig>,
+    /// Output schema attached below action
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<SchemaConfig>,
 }
 
+/// How a produced artifact's confirm gate resolves.
+///
+/// `Auto` flips `artifact.confirmed` true on the first write (the projection
+/// derives Complete immediately); `User` leaves it false until a human confirms
+/// in the UI (the projection derives Blocked while the latest artifact is
+/// unconfirmed). A node with no declared schema defaults to `Auto`.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum ConfirmPolicy {
@@ -619,52 +789,96 @@ pub enum ConfirmPolicy {
     User,
 }
 
+/// Schema configuration for agent output or action input/output
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SchemaConfig {
+    /// The artifact's canonical name and `cairn:~/<name>` URI segment. One
+    /// identifier — no separate display label, no preset reference.
     pub name: String,
+    /// The full, self-contained JSON Schema for the artifact payload. Presets are
+    /// baked in at authoring time (an editor convenience), never referenced at
+    /// runtime. `None` means the field shape is inherited from a downstream
+    /// context-edge target (e.g. a builder whose PR shape comes from `create_pr`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
+    /// Whether the produced artifact auto-confirms or waits for a human. The
+    /// producing node's gate decision, independent of any inherited field shape.
     #[serde(default)]
     pub confirm_policy: ConfirmPolicy,
+    /// Custom tool name (defaults to "return")
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_name: Option<String>,
+    /// Tool description shown to the agent
     #[serde(skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
 }
 
+/// Standalone checkpoint node config — a single pass-through command gate.
+///
+/// The command runs in the execution worktree: exit 0 passes (continue), a
+/// non-zero exit blocks the checkpoint job (a resumable halt). There is no
+/// human-approval checkpoint variant; a producing node's `confirm_policy` on its
+/// output schema is the sole human-approval gate.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckpointNodeConfig {
+    /// Command to run (exit 0 = pass/continue, non-zero = fail/block).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub command: Option<String>,
+    /// Optional prompt/message to show the user.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub prompt: Option<String>,
 }
 
+/// A typed artifact node — the first-class schema node on a context edge.
+///
+/// A producer's `context-out` edge targets it, which defines that producer's
+/// terminal output contract (name + schema + confirm gate); consumers read it via
+/// `context-in`. An ArtifactNode targeted by a node's `context-self` edge is a
+/// living working doc the node owns. An ArtifactNode carrying inline literal
+/// `content` with no upstream writer is the collapsed Context node — a static
+/// input document.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ArtifactNodeConfig {
+    /// Canonical artifact name and `cairn:~/<name>` URI segment. `artifactType`
+    /// is the legacy key, still accepted when deserializing old snapshots.
     #[serde(alias = "artifactType")]
     pub name: String,
+    /// Inline JSON Schema for the artifact payload, or a preset name.
+    /// `None` for a pure literal-content node.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<serde_json::Value>,
+    /// How this artifact's confirm gate resolves. On a producer's terminal
+    /// (`context-out`) target, `user` holds the job Blocked until the gate owner
+    /// confirms, and confirmation completes the node. On a `context-self` living
+    /// doc, `user` makes it a resume gate: each written version waits unconfirmed
+    /// and parks its producer's `write` call until the gate owner answers, and
+    /// the same session continues. A resume gate never ends its node or advances
+    /// the DAG.
     #[serde(default)]
     pub confirm_policy: ConfirmPolicy,
+    /// Inline literal content (collapsed Context node): a static input document
+    /// with no upstream writer.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
 }
 
+/// Whether a stored `condition` node is a legacy AI condition: a question
+/// and ports answered by a model. Those are decision nodes now, and every
+/// read path converts them with [`DecisionNode::port_choice`].
 pub fn is_legacy_ai_condition(condition_type: Option<&str>) -> bool {
     condition_type.is_some_and(|kind| kind.trim().eq_ignore_ascii_case("ai"))
 }
 
+/// Error behavior for condition evaluation failures
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub enum ConditionErrorBehavior {
     #[default]
-    UseDefault,
-    Block,
+    UseDefault, // Activate default_port on error
+    Block, // Block execution, require manual intervention
 }
 
 impl std::fmt::Display for ConditionErrorBehavior {
@@ -688,24 +902,33 @@ impl std::str::FromStr for ConditionErrorBehavior {
     }
 }
 
+/// Condition node configuration: an expression over upstream artifact data.
+/// A question answered by a model is a [`RecipeNodeType::Decision`] node.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ConditionNodeConfig {
+    /// An expression like "plan.risk_score > 7"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
+    /// Output port names: ["yes", "no"] or ["low", "medium", "high"]
     pub ports: Vec<String>,
+    /// Error handling behavior
     #[serde(default)]
     pub on_error: ConditionErrorBehavior,
+    /// Default port to use on error (when on_error = UseDefault)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_port: Option<String>,
 }
 
+/// Context node configuration
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ContextNodeConfig {
+    /// The markdown/text content
     pub content: String,
 }
 
+/// Recipe edge - a connection between nodes
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeEdge {
@@ -717,6 +940,7 @@ pub struct RecipeEdge {
     pub target_handle: String,
 }
 
+/// Info about a recipe version (for version history display)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeVersionInfo {
@@ -726,8 +950,13 @@ pub struct RecipeVersionInfo {
     pub is_current: bool,
 }
 
-// WHY: the recipe editor stored condition handles as port-<name>; a handle that is
-// itself a port, such as an option named port-yes, keeps its meaning.
+/// The port a stored edge handle names on a node that routes by `ports`, when
+/// the handle is the recipe editor's legacy spelling of it.
+///
+/// The editor once stored a condition's output handles as `port-<name>`, while
+/// the engine routes the edge whose handle equals the port. A handle is read as
+/// its port only when it is not itself one of the ports and stripping `port-`
+/// names one, so an option genuinely called `port-yes` keeps its handle.
 pub fn legacy_port_handle<'a>(handle: &'a str, ports: &[String]) -> Option<&'a str> {
     if ports.iter().any(|port| port == handle) {
         return None;
@@ -739,6 +968,8 @@ pub fn legacy_port_handle<'a>(handle: &'a str, ports: &[String]) -> Option<&'a s
         .then_some(port)
 }
 
+/// Rewrite every edge leaving a condition or decision node by a legacy
+/// `port-<name>` handle ([`legacy_port_handle`]) to leave by the port itself.
 pub fn normalize_legacy_port_handles(nodes: &[RecipeNode], edges: &mut [RecipeEdge]) {
     for edge in edges {
         let Some(node) = nodes.iter().find(|node| node.id == edge.source_node_id) else {
@@ -751,6 +982,8 @@ pub fn normalize_legacy_port_handles(nodes: &[RecipeNode], edges: &mut [RecipeEd
 }
 
 impl RecipeNode {
+    /// The ports a condition or decision node routes by; empty for any other
+    /// node. An edge leaves by one of these as its source handle.
     pub fn routing_ports(&self) -> Vec<String> {
         match self.node_type {
             RecipeNodeType::Condition => self
@@ -767,6 +1000,8 @@ impl RecipeNode {
         }
     }
 
+    /// Project decoded configuration into the fields belonging to this node kind.
+    /// Storage adapters supply identity and layout after parsing their row.
     pub fn from_config(
         id: String,
         node_type: RecipeNodeType,
@@ -775,6 +1010,7 @@ impl RecipeNode {
         parent_id: Option<String>,
         config: Option<NodeConfig>,
     ) -> Self {
+        // A stored `ai` condition is read as the decision node it always was.
         let legacy_ai = node_type == RecipeNodeType::Condition
             && config
                 .as_ref()
@@ -784,6 +1020,7 @@ impl RecipeNode {
         } else {
             node_type
         };
+        // Extract type-specific configs
         let (
             trigger_config,
             agent_config,
@@ -794,6 +1031,7 @@ impl RecipeNode {
             decision_config,
             context_config,
         ) = if let Some(cfg) = config {
+            // Build agent config with nested checkpoint/schema/git_config
             let agent_config = if cfg.agent_config_id.is_some()
                 || cfg.output_schema.is_some()
                 || cfg.git_config.is_some()
@@ -801,6 +1039,7 @@ impl RecipeNode {
                 || cfg.constraints.is_some()
                 || cfg.rounds.is_some()
             {
+                // Only create agent config if we have agent-related data
                 if node_type == RecipeNodeType::Agent {
                     Some(AgentNodeConfig {
                         agent_config_id: cfg.agent_config_id,
@@ -817,6 +1056,7 @@ impl RecipeNode {
                 None
             };
 
+            // Build action config with nested schemas/checkpoint
             let action_config = if cfg.action.is_some()
                 || cfg.action_config_id.is_some()
                 || (node_type == RecipeNodeType::Pr && cfg.input_schema.is_some())
@@ -878,6 +1118,8 @@ impl RecipeNode {
                 }),
                 agent_config,
                 action_config,
+                // Standalone checkpoint node config (command gate). Keyed on the
+                // node type now that the command is the only checkpoint shape.
                 if node_type == RecipeNodeType::Checkpoint {
                     Some(CheckpointNodeConfig {
                         command: cfg.command,
@@ -886,6 +1128,7 @@ impl RecipeNode {
                 } else {
                     None
                 },
+                // ArtifactNode config (the typed schema node on a context edge).
                 if node_type == RecipeNodeType::Artifact {
                     Some(ArtifactNodeConfig {
                         name: cfg.artifact_type.clone().unwrap_or_default(),
@@ -898,6 +1141,9 @@ impl RecipeNode {
                 },
                 condition_config,
                 decision_config,
+                // Context/Instruction node config: both carry a `{ content }`
+                // text block. Context content flows to the initial user message;
+                // Instruction content is injected into the system prompt.
                 if matches!(
                     node_type,
                     RecipeNodeType::Context | RecipeNodeType::Instruction
@@ -969,6 +1215,10 @@ mod tests {
         }
     }
 
+    // =========================================================================
+    // RecipeTrigger tests
+    // =========================================================================
+
     #[test]
     fn schedule_period_serde_includes_weekday() {
         let config: ScheduleConfig = serde_json::from_value(serde_json::json!({
@@ -990,6 +1240,10 @@ mod tests {
             })
         );
     }
+
+    // =========================================================================
+    // Recipe::scope() tests
+    // =========================================================================
 
     #[test]
     fn recipe_scope_returns_trigger_node_scope() {
@@ -1054,6 +1308,10 @@ mod tests {
         assert_eq!(recipe.scope(), TriggerScope::Issue);
     }
 
+    // =========================================================================
+    // EventFilter tests
+    // =========================================================================
+
     #[test]
     fn event_filter_serde_roundtrip() {
         let filter = EventFilter {
@@ -1086,6 +1344,7 @@ mod tests {
 
     #[test]
     fn event_filter_deserialize_old_string_format() {
+        // Old format: nodeFilter was a plain string
         let json = r#"{"jobStatus":["complete"],"nodeFilter":"Builder"}"#;
         let parsed: EventFilter = serde_json::from_str(json).unwrap();
         assert_eq!(
@@ -1116,6 +1375,10 @@ mod tests {
             })
         );
     }
+
+    // =========================================================================
+    // Decision nodes and the legacy AI condition they replace
+    // =========================================================================
 
     fn decoded(node_type: RecipeNodeType, config: serde_json::Value) -> RecipeNode {
         RecipeNode::from_config(

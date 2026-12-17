@@ -23,9 +23,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use cairn_core_base::storage::reclaim::{copy_selected, CopyProgress, ReclaimLimits};
-use cairn_core_base::storage::retention::{is_thread_namespace, table_names};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::reclaim::{copy_selected, CopyProgress, ReclaimLimits};
+use crate::storage::retention::{is_thread_namespace, table_names};
+use crate::storage::{LocalDb, RowExt};
 
 /// The seed's database file, inside its directory.
 pub const SEED_DB: &str = "cairn.db";
@@ -66,6 +66,7 @@ const COPY: &[&str] = &[
     "buckets",
     "cached_result_slimming_state",
     "cairn_schema_migrations",
+    "camps",
     "cas_cache",
     "comments",
     "config_disables",
@@ -218,7 +219,6 @@ const CREDENTIAL: &[&str] = &[
     "security_key_proofs",
     "security_keys",
     "served_api_clients",
-    "storage_settings_events",
     "subscription_periods",
     "thread_db_grants",
     "upstream_contribution_acts",
@@ -248,6 +248,7 @@ const OPERATIONAL: &[&str] = &[
     "branch_regenerations",
     "bucket_blobs",
     "bucket_uploads",
+    "camp_read_cursors",
     "channel_ask_action",
     "channel_ask_resolution",
     "channel_conversation_binding",
@@ -282,7 +283,6 @@ const OPERATIONAL: &[&str] = &[
     "checkpoint_runs",
     "ci_logs_cache",
     "codemap_cache",
-    "codex_pool_servers",
     "codex_watchdog_leases",
     "codex_watchdog_lifecycle",
     "command_contention_profiles",
@@ -351,7 +351,6 @@ const OPERATIONAL: &[&str] = &[
     "merge_queue_batches",
     "merge_queue_entries",
     "merge_queue_events",
-    "merge_queue_fixes",
     "merge_queue_incidents",
     "merge_queue_outbox",
     "merge_queue_project_state",
@@ -753,8 +752,8 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use cairn_core_base::storage::retention::TABLE_RETENTION;
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::retention::TABLE_RETENTION;
+    use crate::storage::RowExt;
 
     /// Every table either lineage creates has exactly one class, and no class
     /// names a table that no longer exists.

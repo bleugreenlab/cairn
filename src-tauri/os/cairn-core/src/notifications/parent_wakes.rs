@@ -17,7 +17,7 @@
 
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::stored_status::notifications::{self as stored, KIND_QUESTION};
 use cairn_db::stored_status::parent_wakes::{
     self, DueWake, Sitting, KIND_OPERATOR_CLOSE, KIND_OPERATOR_MESSAGE, KIND_OPERATOR_STOP,
@@ -30,8 +30,8 @@ use cairn_db::turso::params;
 pub(crate) fn operator_stopped(orch: &Orchestrator, job_id: &str) {
     let dbs = orch.db.clone();
     let job = job_id.to_string();
-    let owed = cairn_core_base::storage::run_db_blocking(move || async move {
-        let db = cairn_core_base::routing::owning_db_for_job(&dbs, &job)
+    let owed = crate::storage::run_db_blocking(move || async move {
+        let db = crate::execution::routing::owning_db_for_job(&dbs, &job)
             .await
             .map_err(|error| error.to_string())?;
         let now = chrono::Utc::now().timestamp();

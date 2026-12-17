@@ -1,3 +1,5 @@
+//! Prompt models for database records
+
 #[derive(Debug)]
 pub struct DbPrompt {
     pub id: String,

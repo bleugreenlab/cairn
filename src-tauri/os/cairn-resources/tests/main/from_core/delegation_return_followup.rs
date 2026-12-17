@@ -1,3 +1,5 @@
+//! Moved from cairn-core `execution/delegation/runtime/return_followup_tests.rs`.
+
 use cairn_core::internal::execution::delegation::runtime::return_followup_tests::*;
 use cairn_core::internal::execution::delegation::runtime::spawn::unstarted_child_tests::{
     await_successor, count, delivered_tool_result, spawn_and_park, successor_count, text,
@@ -9,6 +11,10 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::models::RunStatus;
 use std::time::Duration;
 
+/// A Claude task's first turn ends on a clean Result with no `return`. The
+/// re-prompt reaches the task on the same run, which is still live, and the
+/// process serving that turn is not marked idle underneath it: an idle mark is
+/// what made the reader drop the `return` tool's result.
 async fn first_claude_miss(orch: &Orchestrator, child: &str) -> (String, String) {
     open_child_turn(orch, child, "run-child", "child-turn-1").await;
     say(orch, "run-child", "child-turn-1", LAST_WORDS).await;
@@ -34,6 +40,9 @@ async fn first_claude_miss(orch: &Orchestrator, child: &str) -> (String, String)
     next
 }
 
+/// cairn/6071: a Claude task that ended its first turn without `return`, and
+/// returned on the re-prompt, settled only by a later nudge or never, because
+/// its first turn end closed the run the re-prompt then ran on.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_task_that_returns_on_its_reprompt_settles_and_resumes_its_parent() {
     let (orch, child, _requests) = spawn_and_park("return-followup-claude-returns.db").await;
@@ -65,6 +74,8 @@ async fn claude_task_that_returns_on_its_reprompt_settles_and_resumes_its_parent
     assert_eq!(reprompts(&orch, &child).await, 1);
 }
 
+/// The Claude twin of the ignored re-prompt: the parent is released with the
+/// ended-without-return account instead of waiting on a closed run.
 #[tokio::test(flavor = "multi_thread")]
 async fn claude_task_that_ignores_its_reprompt_resumes_its_parent_with_ended_without_return() {
     let (orch, child, _requests) = spawn_and_park("return-followup-claude-ignored.db").await;
@@ -81,6 +92,8 @@ async fn claude_task_that_ignores_its_reprompt_resumes_its_parent_with_ended_wit
     assert_eq!(reprompts(&orch, &child).await, 1);
 }
 
+/// Write the task's `return` artifact and end its turn through the warm
+/// artifact-handoff path the `return` tool takes.
 async fn end_turn_with_return(orch: &Orchestrator, child: &str, run_id: &str, content: &str) {
     write_return(orch, child, content).await;
     let orch = orch.clone();
@@ -92,6 +105,9 @@ async fn end_turn_with_return(orch: &Orchestrator, child: &str, run_id: &str, co
     .unwrap();
 }
 
+/// The child's turn ends with assistant text and no `return`. Cairn sends it
+/// one system follow-up instead of handing that text to the parent, the child
+/// returns on the follow-up, and the parent receives what it returned.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_that_ends_without_return_is_asked_once_and_its_return_reaches_the_parent() {
     let (orch, child, _requests) = spawn_and_park("return-followup-returns.db").await;
@@ -110,6 +126,11 @@ async fn a_task_that_ends_without_return_is_asked_once_and_its_return_reaches_th
     assert_eq!(reprompts(&orch, &child).await, 1);
 }
 
+/// The child ignores its re-prompt: the next work turn, which carried it, also
+/// ends without `return`. The task fails, and the parent resumes without any
+/// manual wake, told plainly that no result came, with the task's last words
+/// and its address, as an error. No second re-prompt goes out, through a
+/// replayed finalize, a boot reconcile, the repair resume, or the hook itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_task_that_ignores_its_reprompt_fails_and_its_parent_is_told_so() {
     let (orch, child, _requests) = spawn_and_park("return-followup-ignored.db").await;
@@ -173,6 +194,11 @@ async fn a_task_that_ignores_its_reprompt_fails_and_its_parent_is_told_so() {
     assert_eq!(job_status(&orch, &child).await, "failed");
 }
 
+/// An issue a task files belongs to the node the task acted for, not to the
+/// task (CAIRN-1302: `owning_node_job_for_run` records the spawning node), and
+/// its resolution wakes that node, never the task. So an open child issue is no
+/// reason to leave the task parked: it is re-prompted, and the natural answer
+/// is a `return` that names the issue.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_open_child_issue_the_task_filed_does_not_hold_off_the_reprompt() {
     let (orch, child, _requests) = spawn_and_park("return-followup-child-issue.db").await;
@@ -188,6 +214,10 @@ async fn an_open_child_issue_the_task_filed_does_not_hold_off_the_reprompt() {
     first_miss(&orch, &child).await;
 }
 
+/// "Asked once" means the child was asked: a work turn that ended without the
+/// re-prompt reaching it (its delivery was returned, as a launch that never
+/// reached a process returns it) does not abandon the task. The turn that
+/// does carry it decides.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_turn_that_never_saw_the_reprompt_does_not_abandon_the_task() {
     let (orch, child, _requests) = spawn_and_park("return-followup-unseen.db").await;

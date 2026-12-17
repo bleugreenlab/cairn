@@ -1,10 +1,24 @@
+//! Rendering for `cairn://p/{project}/codemap`.
+//!
+//! The read path never walks a tree. It resolves the project's current base
+//! commit, serves the map stored for that commit if there is one, and otherwise
+//! arms a background refresh and serves the newest map the project has, flagged
+//! stale. The producer — the walk, the churn join, the cache, and the base-advance
+//! hook — lives in [`cairn_core::projects::codemap`].
+//!
+//! Two renderings, because two readers want different things. An agent reading
+//! this URI wants to know the shape of the codebase without several hundred
+//! kilobytes of JSON landing in its context, so the default is a summary. The map
+//! surface wants the payload itself, and asks for it with `?format=json`.
+
 use cairn_common::query::QueryParam;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::LocalDb;
 use cairn_core::projects::codemap::{self, CodeMap, CHURN_WINDOW_DAYS};
-use cairn_core_base::storage::LocalDb;
 
 use super::common::{lookup_project_by_key, read_resource};
 
+/// How many files each summary table lists.
 const SUMMARY_ROWS: usize = 10;
 
 pub(crate) async fn read_codemap(
@@ -194,6 +208,7 @@ mod tests {
         let hottest = rendered.find("src/lib.rs | +40").expect("churn row");
         let cooler = rendered.find("src/main.rs | +2").expect("churn row");
         assert!(hottest < cooler, "{rendered}");
+        // Both other files import lib.rs, and nothing imports them.
         assert!(rendered.contains("| src/lib.rs | 2 |"), "{rendered}");
     }
 }

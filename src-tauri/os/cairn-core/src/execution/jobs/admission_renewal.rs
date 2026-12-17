@@ -23,7 +23,7 @@
 //! (The boot-scoped owner check is `requeue_orphaned_admissions`'.)
 
 use crate::agent_process::process::AgentProcessState;
-use cairn_core_base::storage::{LeaseRenewal, LocalDb};
+use crate::storage::{LeaseRenewal, LocalDb};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
@@ -146,7 +146,7 @@ impl AdmissionRenewal {
             return 0;
         }
         let renewals: Vec<LeaseRenewal> = batch.iter().map(|(_, lease)| lease.clone()).collect();
-        match cairn_core_base::storage::renew_admission_leases(&self.db, &renewals, now).await {
+        match crate::storage::renew_admission_leases(&self.db, &renewals, now).await {
             Ok(renewed) => {
                 let mut leases = self.leases();
                 let mut count = 0;
@@ -206,7 +206,7 @@ mod tests {
     const OWNER: &str = "ordinary-session-promoter@1";
 
     async fn active_rows(name: &str, count: usize) -> Arc<LocalDb> {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         let mut script = String::new();
         for i in 0..count {
             script.push_str(&format!(
@@ -249,7 +249,7 @@ mod tests {
     }
 
     async fn expiry(db: &LocalDb, i: usize) -> Option<i64> {
-        cairn_core_base::storage::get_admission_request(db, &format!("request-{i}"))
+        crate::storage::get_admission_request(db, &format!("request-{i}"))
             .await
             .unwrap()
             .unwrap()
@@ -271,7 +271,7 @@ mod tests {
             assert_eq!(expiry(&db, i).await, Some(780));
         }
         assert_eq!(
-            cairn_core_base::storage::reap_expired_admissions(&db, 601)
+            crate::storage::reap_expired_admissions(&db, 601)
                 .await
                 .unwrap(),
             0

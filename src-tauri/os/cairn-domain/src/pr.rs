@@ -1,10 +1,17 @@
+//! PR (Pull Request) related types.
+
 use serde::{Deserialize, Serialize};
 
+/// PR cache for GitHub API data
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrCache {
     pub id: String,
     pub job_id: Option<String>,
+    /// The pull request this change is bound to, or `None` when no pull request
+    /// exists for it. There is deliberately no zero sentinel: a rendered `#0`
+    /// was, in the incident that motivated this type, a pull request that had
+    /// never been opened at all.
     pub pr_number: Option<i32>,
     pub pr_url: String,
     pub title: Option<String>,
@@ -13,6 +20,7 @@ pub struct PrCache {
     pub is_draft: bool,
     pub review_decision: Option<ReviewDecision>,
     pub mergeable: MergeableState,
+    /// Delivery state of the branch owner's current conflict episode.
     #[serde(default)]
     pub conflict_wake: Option<String>,
     pub additions: Option<i32>,
@@ -29,6 +37,13 @@ pub struct PrCache {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum PrState {
+    /// No pull request exists for this change: either its branch has not reached
+    /// the remote, or the remote has it but nothing was ever opened against it.
+    ///
+    /// This is the default because it is the only state that claims nothing. The
+    /// other three each assert a pull request exists, and asserting that from a
+    /// database row rather than from GitHub is what produced an artifact
+    /// describing a pull request nobody had opened.
     #[default]
     Unpublished,
     Open,
@@ -205,6 +220,7 @@ impl std::str::FromStr for CheckState {
     }
 }
 
+/// Details about a failed CI check, including error logs
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CheckFailureDetails {
@@ -213,11 +229,13 @@ pub struct CheckFailureDetails {
     pub full_log_available: bool,
 }
 
+/// Lightweight PR data for sidebar display
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PrDataSummary {
     pub id: String,
     pub action_run_id: Option<String>,
+    /// `None` when no pull request is bound — see [`PrCache::pr_number`].
     pub pr_number: Option<i32>,
     pub pr_url: String,
     pub pr_status: String,

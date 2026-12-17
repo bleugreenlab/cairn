@@ -30,7 +30,7 @@ use crate::callback::types::{ChangeItem, ChangeMode};
 use crate::orchestrator::Orchestrator;
 use crate::runs::durable_suspend::{self, Condition, Record};
 use crate::runs::tool_use_correlation::{claim_tool_use_id, Claim};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// What a producer's `write` reads when its resume gate parks. The transcript
 /// mirrors this phrase (`suspensionHandoff.ts`) to keep the call in flight until
@@ -157,10 +157,7 @@ impl Admitted {
     }
 
     /// The version is stored: arm the resolver once the park lands. Feedback
-    /// that arrived while the park was handing off is answered first. The
-    /// landed park is also when the producer stops for its gate owner, so the
-    /// issue's review is evaluated then, and the owner is told which version
-    /// waits.
+    /// that arrived while the park was handing off is answered first.
     pub fn start(self, orch: &Orchestrator) {
         let orch = orch.clone();
         let Admitted {
@@ -176,7 +173,6 @@ impl Admitted {
                 );
                 return;
             }
-            evaluate_review_on_park(&orch, &db, &record.job_id).await;
             if catch_up_feedback(&orch, &db, &record).await {
                 return;
             }
@@ -225,7 +221,7 @@ pub async fn admit(
     let refuse = |why: &str| {
         format!("`{output_name}` is a resume gate, and this write could not wait for its gate owner: {why}. Nothing was stored.")
     };
-    let (ctx, db) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
+    let (ctx, db) = crate::callback::run_context::lookup_run_routed(&orch.db, request)
         .await
         .map_err(|_| refuse("a resume gate is written by its producer's own run"))?;
     if ctx.job_id != job_id {
@@ -346,55 +342,6 @@ fn writes_named_artifact(tool: &str, input: &Value, name: &str) -> bool {
                         })
                 })
             })
-}
-
-/// Evaluate the review of `job_id`'s issue now that its resume gate has parked:
-/// the wait, the yielded turn and the stored version the evaluator reads are
-/// all in place. Detached, because the caller goes on to hold the gate open
-/// until it is answered. Feedback answering the gate at the same moment is
-/// harmless: the evaluator then finds nothing parked, or the answer closes the
-/// review it pushed as it closes any answered gate's.
-async fn evaluate_review_on_park(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
-    let issue_id = match db
-        .query_opt(
-            "SELECT issue_id FROM jobs WHERE id = ?1",
-            params![job_id],
-            |row| row.opt_text(0),
-        )
-        .await
-    {
-        Ok(Some(Some(issue_id))) => issue_id,
-        Ok(_) => return,
-        Err(error) => {
-            log::warn!("review on resume-gate park of job {job_id}: {error}");
-            return;
-        }
-    };
-    let review_orch = orch.clone();
-    orch.spawn_detached(async move {
-        crate::orchestrator::lifecycle::evaluate_review_readiness(&review_orch, &issue_id).await;
-    });
-}
-
-/// A sibling call of a parked gate's turn settled without resuming the turn.
-/// When the gate is now the job's only wait, the producer has just come to
-/// rest on it, and its gate owner is owed the review the park itself could
-/// not send while the sibling was in flight.
-pub(crate) async fn review_if_gate_left_alone(orch: &Orchestrator, db: &LocalDb, job_id: &str) {
-    let owned = job_id.to_string();
-    let parked = db
-        .read(move |conn| {
-            let job_id = owned.clone();
-            Box::pin(
-                async move { cairn_db::artifacts::parked_on_resume_gate_conn(conn, &job_id).await },
-            )
-        })
-        .await;
-    match parked {
-        Ok(true) => evaluate_review_on_park(orch, db, job_id).await,
-        Ok(false) => {}
-        Err(error) => log::warn!("review after a sibling of job {job_id}'s gate settled: {error}"),
-    }
 }
 
 /// Resolve a parked gate's call once its gate owner answers. A call another
@@ -574,7 +521,7 @@ pub async fn check_confirm_target(
     job_id: &str,
     name: &str,
 ) -> Result<(), String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|error| error.to_string())?;
     let (owned_job, owned_name) = (job_id.to_string(), name.to_string());
@@ -625,7 +572,7 @@ pub(crate) async fn may_answer(
     sender_run: Option<&str>,
     operator: bool,
 ) -> bool {
-    let Ok(db) = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id).await else {
+    let Ok(db) = crate::execution::routing::owning_db_for_job(&orch.db, job_id).await else {
         return false;
     };
     let owned = job_id.to_string();
@@ -667,10 +614,10 @@ pub(crate) fn answer_with_feedback(
     job_id: &str,
     message: &crate::messages::delivery::MessageRef,
 ) -> Option<crate::messages::delivery::NudgeOutcome> {
-    let db = cairn_core_base::storage::run_db_blocking({
+    let db = crate::storage::run_db_blocking({
         let (dbs, job_id) = (orch.db.clone(), job_id.to_string());
         move || async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &job_id)
                 .await
                 .map_err(|error| error.to_string())
         }
@@ -686,7 +633,7 @@ pub(crate) fn answer_with_feedback(
     };
     // The answered version waits on no one now: its review closes, and the
     // issue's attention re-derives without the parked wait.
-    let closed = cairn_core_base::storage::run_db_blocking({
+    let closed = crate::storage::run_db_blocking({
         let db = db.clone();
         move || async move { close_answered_review(&db, &record).await }
     });
@@ -747,10 +694,10 @@ async fn close_answered_review(db: &LocalDb, record: &Record) -> Result<(), Stri
 /// answered. Returns the claimed wait and its answer, which the caller drives
 /// once the transaction commits; `None` for a terminal artifact.
 pub(crate) async fn claim_confirmed_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
     artifact: &crate::models::Artifact,
-) -> cairn_core_base::storage::DbResult<Option<(Record, String)>> {
+) -> crate::storage::DbResult<Option<(Record, String)>> {
     let resumes = {
         let mut rows = conn
             .query(
@@ -767,7 +714,7 @@ pub(crate) async fn claim_confirmed_conn(
         return Ok(None);
     }
     let answered = || {
-        cairn_core_base::storage::DbError::internal(format!(
+        crate::storage::DbError::internal(format!(
             "Nothing is waiting on v{} any more: its producer was already answered, so it was not confirmed.",
             artifact.version
         ))
@@ -803,7 +750,8 @@ pub(crate) async fn claim_confirmed_conn(
 pub(crate) fn resume_confirmed(orch: &Orchestrator, record: Record, result: String) {
     let orch = orch.clone();
     cairn_common::task::spawn(async move {
-        let db = match cairn_core_base::routing::owning_db_for_job(&orch.db, &record.job_id).await {
+        let db = match crate::execution::routing::owning_db_for_job(&orch.db, &record.job_id).await
+        {
             Ok(db) => db,
             Err(error) => {
                 log::warn!("resuming confirmed resume gate {}: {error}", record.id);
@@ -1407,101 +1355,6 @@ mod tests {
                 .await
                 .unwrap();
             assert_eq!(confirmed, 0);
-        }
-
-        /// A batch parked beside the gate holds the review back while it is in
-        /// flight. When it settles through its resolver first, the turn stays
-        /// parked on the gate alone, and that stand-down wakes the gate owner
-        /// with the waiting version.
-        #[tokio::test(flavor = "multi_thread")]
-        async fn a_sibling_settling_beside_the_gate_wakes_its_gate_owner() {
-            let (orch, record) = parked(true).await;
-            let db = orch.db.local.clone();
-            db.execute_script(
-                "INSERT INTO issues (id,project_id,number,title,status,created_at,updated_at)
-                   VALUES ('parent','p',2,'Parent','active',1,1);
-                 INSERT INTO jobs (id,project_id,issue_id,node_name,status,created_at,updated_at,uri_segment)
-                   VALUES ('job-filer','p','parent','Coordinator','running',1,1,'coordinator');
-                 INSERT INTO sessions (id,job_id,status,backend_id,created_at,updated_at)
-                   VALUES ('session-filer','job-filer','open','handle-filer',1,1);
-                 INSERT INTO turns (id,session_id,job_id,sequence,state,start_reason,created_at,updated_at)
-                   VALUES ('turn-filer','session-filer','job-filer',1,'running','initial',1,1);
-                 UPDATE jobs SET current_session_id = 'session-filer', current_turn_id = 'turn-filer'
-                  WHERE id = 'job-filer';
-                 UPDATE issues SET parent_issue_id = 'parent', parent_job_id = 'job-filer' WHERE id = 'i';
-                 INSERT INTO wake_subscriptions (id, job_id, source_kind, source_ref, state, created_by,
-                                                 created_at, updated_at, one_shot)
-                   VALUES ('sub-filer','job-filer','issue','cairn://p/prj/1','active','agent',1,1,0);",
-            )
-            .await
-            .unwrap();
-            let sibling = Record {
-                id: "wait-2".into(),
-                tool_use_id: "tool-2".into(),
-                condition: Condition::Duration,
-                deadline: Some(chrono::Utc::now().timestamp_millis() - 1000),
-                ..record
-            };
-            durable_suspend::insert(&db, &sibling).await.unwrap();
-            let reviews = || {
-                db.query_all(
-                    "SELECT COALESCE(fingerprint, '') FROM attention_pushes
-                      WHERE recipient = 'job-filer' AND key = 'review:cairn://p/prj/1'",
-                    (),
-                    |row| row.text(0),
-                )
-            };
-            crate::orchestrator::lifecycle::evaluate_review_readiness(&orch, "i").await;
-            assert!(
-                reviews().await.unwrap().is_empty(),
-                "a batch beside the gate is work in flight"
-            );
-
-            durable_suspend::drive_resolution(
-                &orch,
-                &db,
-                &sibling,
-                r#"{"outcome":"elapsed"}"#,
-                false,
-            )
-            .await;
-            let announced = match tokio::time::timeout(Duration::from_secs(30), async {
-                loop {
-                    let found = reviews().await.unwrap();
-                    if !found.is_empty() {
-                        return found;
-                    }
-                    tokio::time::sleep(Duration::from_millis(20)).await;
-                }
-            })
-            .await
-            {
-                Ok(found) => found,
-                Err(_) => {
-                    let waits = db
-                        .query_all("SELECT id, state FROM agent_waits ORDER BY id", (), |row| {
-                            Ok((row.text(0)?, row.text(1)?))
-                        })
-                        .await
-                        .unwrap();
-                    crate::orchestrator::lifecycle::evaluate_review_readiness(&orch, "i").await;
-                    panic!(
-                        "the stand-down woke no one; waits {waits:?}; a direct evaluation now gives {:?}",
-                        reviews().await.unwrap()
-                    );
-                }
-            };
-            assert_eq!(announced.len(), 1, "{announced:?}");
-            assert!(announced[0].starts_with("artifact:1:"), "{announced:?}");
-            let gate: String = db
-                .query_one(
-                    "SELECT state FROM agent_waits WHERE id = 'wait-1'",
-                    (),
-                    |row| row.text(0),
-                )
-                .await
-                .unwrap();
-            assert_eq!(gate, "pending", "the gate still waits on its owner");
         }
 
         /// A second write of the job cannot park beside the first: the one

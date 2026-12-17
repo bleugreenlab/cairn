@@ -1,3 +1,7 @@
+//! Captured coordinates and object lifetime for detached branch advancement.
+//!
+//! Captures never reconcile operation heads or change bookmarks. The snapshot
+//! owns a reclamation lease until computation and installation have finished.
 use crate::ancestry::CheckedAncestry as _;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -24,12 +28,16 @@ thread_local! {
     static REMOTE_PROOF_ANCESTOR_LIMIT: std::cell::Cell<usize> = const { std::cell::Cell::new(4095) };
 }
 
+/// The result of explicit, writer-locked operation-head repair.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SettledOperations {
     pub before: Vec<String>,
     pub after: String,
 }
 
+/// Explicitly reconcile operation heads under the caller's canonical store
+/// writer lock. Unlike literal loading, this function may publish a merged view.
+/// A singleton is returned without loading, rewriting or publishing anything.
 pub fn settle_operation_heads(
     jj: &super::JjEnv,
     store: &Path,
@@ -67,6 +75,7 @@ pub fn settle_operation_heads(
     })
 }
 
+/// Both bookmark coordinates captured from one exact operation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdvanceCoordinate {
     pub branch: String,
@@ -76,13 +85,22 @@ pub struct AdvanceCoordinate {
     pub operation: String,
 }
 
+/// How a snapshot's base was named, and so how installation re-checks it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BaseRef {
+    /// The base branch's local bookmark target.
     Bookmark,
+    /// Any revision symbol the store resolves.
     Symbol,
+    /// One exact commit on the base branch's history. `base_branch` keeps the
+    /// relationship's name; a commit never moves, so only the branch is
+    /// compared again.
     Exact,
 }
 
+/// An immutable repository snapshot, kept alive independently of bookmark
+/// movement. Core must separately validate its declared integration relationship
+/// under the canonical store lock before installing any computation from it.
 pub struct BranchAdvanceSnapshot {
     store: PathBuf,
     repo: Arc<ReadonlyRepo>,
@@ -95,11 +113,17 @@ pub struct BranchAdvanceSnapshot {
 }
 
 impl BranchAdvanceSnapshot {
+    /// Let computation from this snapshot settle a conflict whose every path
+    /// `paths` covers by taking the branch's side of each (see
+    /// [`RegenerablePaths`]). Without it every conflict refuses.
     pub fn with_regenerable_paths(mut self, paths: RegenerablePaths) -> Self {
         self.regenerable = Some(paths);
         self
     }
 
+    /// Report what computation from this snapshot costs into `probe`, phase by
+    /// phase as it runs, so a computation that runs out of budget still leaves
+    /// how far it got.
     pub fn with_cost_probe(mut self, probe: ReplayCostProbe) -> Self {
         self.cost = Some(probe);
         self
@@ -111,6 +135,13 @@ impl BranchAdvanceSnapshot {
         }
     }
 
+    /// Supply the complete transitive declared-dependent closure captured under
+    /// the same store guard. These names are not independent ownership anchors.
+    /// They still protect older versions during literal divergence inspection.
+    ///
+    /// This is source-operation evidence, not another install CAS: a dependent
+    /// created or retargeted later keeps its old content and its next preparation
+    /// uses predecessor proof to catch up. No dependent is advanced here.
     pub fn with_dependent_bookmarks(mut self, names: Vec<String>) -> Self {
         self.dependent_bookmarks = Some(names.into_iter().collect());
         self
@@ -120,6 +151,11 @@ impl BranchAdvanceSnapshot {
         &self.coordinate
     }
 
+    /// Return H's exact tree when the captured base is already an ancestor and
+    /// neither H nor its branch-owned history needs conflict healing. This is a
+    /// pure index/object query: no CLI, name repair or view writes. `budget`
+    /// starts at entry and is checked around every index, object, tree and
+    /// range step; expiry is [`AdvanceComputeError::TimedOut`], never `None`.
     pub fn already_prepared(
         &self,
         budget: impl Into<ComputeBudget>,
@@ -133,6 +169,8 @@ impl BranchAdvanceSnapshot {
         &self,
         deadline: &Deadline,
     ) -> Result<Option<String>, AdvanceComputeError> {
+        // Every answer, `None` included, is given only inside the budget: a
+        // probe that overran is a timeout, never "needs a replay".
         deadline.check()?;
         let head = CommitId::try_from_hex(&self.coordinate.head)
             .ok_or_else(|| compute_error("invalid captured head"))?;
@@ -182,6 +220,12 @@ impl BranchAdvanceSnapshot {
         Ok(tip.tree_ids().as_resolved().map(|id| id.hex()))
     }
 
+    /// Return exact input commits reachable from the captured head, without
+    /// loading objects or mutating the view. The caller supplies the remaining
+    /// absolute-operation budget; expiry is never a partial subset. Well-formed
+    /// unindexed IDs are excluded: every ancestor of indexed H is indexed.
+    /// Malformed IDs refuse the whole query. Consumers must treat exclusion as
+    /// withholding evidence, never as permission to discard or overwrite work.
     pub fn reachable_from_head(
         &self,
         commits: &[String],
@@ -212,6 +256,11 @@ impl BranchAdvanceSnapshot {
         Ok(reachable)
     }
 
+    /// Compare BOTH bookmarks in a freshly loaded, settled repository.
+    ///
+    /// This is a preflight, not an installer or a replacement for the caller's
+    /// canonical writer lock. Installation must perform this comparison in its
+    /// own transaction immediately before publication.
     pub fn coordinates_match(&self) -> Result<bool, String> {
         block_on(async {
             let current = crate::load_repo_at_head(&self.store)
@@ -233,6 +282,7 @@ impl BranchAdvanceSnapshot {
             }
     }
 
+    /// The captured operation, never re-resolved through its former head name.
     pub fn operation(&self) -> String {
         self.repo.op_id().hex()
     }
@@ -246,6 +296,7 @@ pub enum AdvanceCaptureError {
     UnresolvedCoordinate {
         name: String,
     },
+    /// An exact destination that is not in the base branch's history.
     DestinationOffBase {
         destination: String,
         base_branch: String,
@@ -266,6 +317,12 @@ impl std::fmt::Display for AdvanceCaptureError {
 
 impl std::error::Error for AdvanceCaptureError {}
 
+/// Capture a branch and its integration target from a single operation.
+///
+/// Runs synchronously on the caller's blocking worker. The caller captures its
+/// declared base relationship under the canonical store lock; VCS knows only
+/// bookmarks, not the host's relationship database. Garbage collection refuses
+/// while a snapshot is alive, including after either bookmark moves.
 pub fn capture_branch_advance(
     store: &Path,
     branch: &str,
@@ -283,6 +340,17 @@ pub fn capture_branch_advance(
     capture_replay_typed(store, branch, base_branch, true)
 }
 
+/// Capture a branch against `destination`, one exact commit of `base_branch`'s
+/// history, instead of the base's live target: an open conflict session's
+/// recorded base, which stays the branch's next catch-up step until it lands.
+///
+/// The coordinate keeps `base_branch` as its base name, so every outcome is
+/// keyed by the relationship (`main` at `destination`), never by a commit
+/// standing in for a branch name. Only the source bookmark is mutable here:
+/// later movement of the live base does not retarget the capture. The
+/// destination must be a full commit id (symbols and abbreviations are
+/// refused even when they resolve) and an ancestor of, or equal to, the base's
+/// local target.
 pub fn capture_branch_onto(
     store: &Path,
     branch: &str,
@@ -396,6 +464,8 @@ fn capture_replay_typed(
     })
 }
 
+/// A validated detached advancement. Construction is private to the VCS engines:
+/// callers cannot turn an arbitrary commit into permission to advance a branch.
 pub struct BranchAdvanceCandidate {
     snapshot: BranchAdvanceSnapshot,
     head: Commit,
@@ -410,6 +480,9 @@ impl BranchAdvanceCandidate {
         self.snapshot.coordinate()
     }
 
+    /// The regenerable paths this candidate carries with the branch's bytes
+    /// in place of a conflict, each stale until it is regenerated. Empty for
+    /// a candidate that settled no conflict that way.
     pub fn stale_regenerable(&self) -> &[StaleRegenerable] {
         &self.stale_regenerable
     }
@@ -418,6 +491,11 @@ impl BranchAdvanceCandidate {
         self.head.id().hex()
     }
 
+    /// Exact accepted removed-from-this-branch claims: actual drops and source
+    /// identities superseded by proven base predecessors. The historical field
+    /// name does not imply all their content was discarded.
+    /// Available before install for a pending witness; publication authority only
+    /// begins when this complete candidate is durably accepted.
     pub fn dropped_commit_ids(&self) -> &[String] {
         &self.dropped_commit_ids
     }
@@ -431,6 +509,7 @@ impl BranchAdvanceCandidate {
     }
 }
 
+/// Independently bounded evidence collections; exhaustion never permits partial proof.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EvidenceDomain {
     SourceHistory,
@@ -454,6 +533,9 @@ impl std::fmt::Display for EvidenceDomain {
     }
 }
 
+/// A refusal from detached computation. Conflict diagnostics refer only to the
+/// captured immutable coordinates; the caller must revalidate before retaining
+/// them or opening a conflict session.
 #[derive(Debug, Clone)]
 pub enum AdvanceComputeError {
     Conflict(Box<super::ConflictDiagnostic>),
@@ -475,6 +557,10 @@ pub enum AdvanceComputeError {
         domain: EvidenceDomain,
         limit: usize,
     },
+    /// The rebase landed with a clean tip, and the ancestry heal's guard
+    /// refused to clear the branch history's conflict flags. The diagnostic's
+    /// condition is [`super::ConflictCondition::HealRefused`] and its
+    /// `heal_refusal` names the guard. Boxed for the refusal's size.
     HealRefused(Box<super::ConflictDiagnostic>),
     Repository(String),
 }
@@ -529,12 +615,19 @@ fn compute_error(error: impl std::fmt::Display) -> AdvanceComputeError {
     }
 }
 
+/// Removed-from-this-branch evidence from an accepted installation of this branch.
+/// The caller must exclude pending/unaccepted records and validate project/store
+/// provenance. Head ancestry is independently checked against the exact local T.
 #[derive(Debug, Clone)]
 pub struct AcceptedAdvanceDrops {
     pub head_after: String,
     pub dropped_commit_ids: Vec<String>,
 }
 
+/// Prove every origin-only commit using hidden status, exact predecessor
+/// ancestry, or accepted drop evidence. This is not permission to rewrite an
+/// unmanaged/default branch, nor a remote lease: those policies belong to the
+/// publisher. Unknown evidence and exhausted budgets refuse the whole proof.
 pub fn origin_copy_is_superseded_with_accepted(
     jj: &super::JjEnv,
     store: &Path,
@@ -571,6 +664,12 @@ pub fn origin_copy_is_superseded_with_accepted(
         if !normal_target(&repo, branch).is_ok_and(|target| target == local) {
             return Err(AdvanceComputeError::CoordinatesChanged);
         }
+        // View visibility is independent of a ref's target: an earlier
+        // branch-local operation may have removed an obsolete view head
+        // while another bookmark still names its hidden ancestor. Cairn is
+        // the sole view owner: hiding origin-only work is only a shortcut
+        // over its own rewrite/drop evidence, never authority to abandon
+        // arbitrary external commits.
         let origin_only = ResolvedRevsetExpression::commit(remote)
             .ancestors()
             .minus(&ResolvedRevsetExpression::commit(local.clone()).ancestors())
@@ -585,6 +684,9 @@ pub fn origin_copy_is_superseded_with_accepted(
         for claim in accepted {
             deadline.check()?;
             let head_after = parsed_evidence(repo.as_ref(), &claim.head_after)?;
+            // A reclaimed historical head cannot be an ancestor of this
+            // indexed T. Ignore the old row; inherited evidence lives on a
+            // newer accepted row. Malformed IDs still refuse.
             if !repo.index().has_id(&head_after).map_err(compute_error)? {
                 continue;
             }
@@ -610,8 +712,9 @@ pub fn origin_copy_is_superseded_with_accepted(
                 missing.remove(&id);
             }
         }
-        // WHY: an ordinary jj amendment may retain only one predecessor, so exact predecessor edges
-        // are followed beside the flattened metadata.
+        // The direct flattened metadata is the common path. Ordinary jj
+        // amendments may retain only one predecessor, so follow exact
+        // predecessor edges too. Missing metadata never becomes evidence.
         let ancestors = ResolvedRevsetExpression::commit(local.clone())
             .ancestors()
             .minus(&ResolvedRevsetExpression::commit(local.clone()))
@@ -711,6 +814,7 @@ fn parsed_evidence(
     CommitId::try_from_hex(hex).ok_or_else(unknown)
 }
 
+/// Compute allowance shared by native work and its subprocesses.
 #[derive(Clone, Copy, Debug)]
 pub enum ComputeBudget {
     Finite(Duration),
@@ -725,6 +829,7 @@ impl From<Duration> for ComputeBudget {
 }
 
 impl ComputeBudget {
+    /// No duration means no wall-clock compute deadline, not a large timeout.
     pub fn duration(self) -> Option<Duration> {
         match self {
             Self::Finite(duration) => Some(duration),
@@ -733,6 +838,8 @@ impl ComputeBudget {
         }
     }
 
+    /// Scope subprocess and cooperative merge work to the same allowance.
+    /// Explicit unbounded test work also disables per-command timeout defaults.
     pub fn scope(self, jj: &super::JjEnv) -> super::JjEnv {
         match self {
             Self::Finite(duration) => jj.with_operation_budget(duration),
@@ -789,6 +896,8 @@ impl Deadline {
     fn scope(&self, jj: &super::JjEnv) -> super::JjEnv {
         #[cfg(any(test, feature = "test-utils"))]
         if self.injected.is_some() {
+            // The injected budget, not elapsed host time, admits replay steps.
+            // Subprocesses retain their ordinary per-command safety timeout.
             return jj.with_injected_operation_budget();
         }
         match self.expires_at {
@@ -831,19 +940,33 @@ impl Deadline {
     }
 }
 
-// WHY: bump whenever a change alters the engine's work for the same branch and base; cost and
-// timeout evidence is never compared across versions.
+/// The version of the native replay and ancestry-heal algorithm a cost
+/// measurement or a timeout describes.
+///
+/// Bump it whenever a change alters how much work the engine does for the same
+/// branch and base: measurements and timeout evidence recorded under one
+/// version are never compared with, or allowed to block, another. A rebuild
+/// that leaves the algorithm alone keeps the version.
 pub const REPLAY_ENGINE_VERSION: u32 = 2;
 
+/// The step a detached computation last entered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ComputePhase {
+    /// Reading the captured branch, its replay boundaries and their mutability.
     Scope,
+    /// Rewriting the branch's own commits onto the base.
     Rebase,
+    /// Carrying a resolution and passing the declared-merge, parse and
+    /// conflict-scaffolding gates.
     Validate,
+    /// Resolving the branch's conflict-flagged intermediate commits in place.
     Heal,
+    /// Proving which source commits the candidate removed.
     Claims,
+    /// Building a merge-mode catch-up commit.
     Merge,
+    /// Computation finished.
     Done,
 }
 
@@ -861,18 +984,31 @@ impl ComputePhase {
     }
 }
 
+/// What one detached computation observed about its own cost. Every count is
+/// what this computation saw at its captured coordinate; `None` is a step it
+/// never reached, never zero.
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReplayCostObservation {
+    /// The step entered last: where a computation that ran out of budget was.
     pub phase: Option<ComputePhase>,
+    /// The branch's own commits (head's ancestors not in the base's).
     pub branch_commits: Option<u64>,
+    /// Of those, the commits already conflict-flagged in the captured history.
     pub flagged_in_history: Option<u64>,
+    /// Commits conflict-flagged after the rebase onto this base, as the heal
+    /// found them: the history's own flags plus any this base introduced. A
+    /// different base may introduce more or fewer.
     pub flagged_after_rebase: Option<u64>,
+    /// Commits whose conflicted paths the heal restored so far.
     pub restored_commits: u64,
+    /// Distinct paths the heal restored in previously conflicted commits.
     pub affected_paths: Option<u64>,
     pub rebase_ms: Option<u64>,
     pub heal_ms: Option<u64>,
 }
 
+/// A shared sink a computation reports its [`ReplayCostObservation`] into as
+/// it goes. The caller keeps a clone and reads it whatever the outcome.
 #[derive(Debug, Clone, Default)]
 pub struct ReplayCostProbe(Arc<std::sync::Mutex<ReplayCostObservation>>);
 
@@ -895,6 +1031,9 @@ fn elapsed_ms(since: Instant) -> u64 {
     u64::try_from(since.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
+/// Text already proven by a destination's declared structural merge rules.
+/// This is distinct from a human conflict-session resolution carry. The host
+/// validates rule authority; VCS validates coordinates, affected paths and trees.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeclaredMergeEdits {
     pub expected_head: String,
@@ -902,6 +1041,13 @@ pub struct DeclaredMergeEdits {
     pub edits: Vec<(String, String)>,
 }
 
+/// The paths a destination declares regenerable: committed outputs a command
+/// derives from sources, whose bytes no line merge can settle. The host reads
+/// the declaration at the destination and hands only this predicate down, so
+/// the engine decides nothing about commands or configuration.
+///
+/// A conflict whose EVERY path this covers settles by taking the branch's side
+/// of each; one path outside it leaves the whole conflict standing.
 #[derive(Clone)]
 pub struct RegenerablePaths(Arc<dyn Fn(&str) -> bool + Send + Sync>);
 
@@ -921,14 +1067,25 @@ impl std::fmt::Debug for RegenerablePaths {
     }
 }
 
+/// One regenerable path a candidate carries with the branch's bytes in place
+/// of a conflict.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StaleRegenerable {
     pub path: String,
+    /// The branch's blob that was taken; `None` when the branch deleted the
+    /// path. A later head holding a different blob was changed by someone, so
+    /// a regeneration computed for this one no longer applies.
     pub blob: Option<String>,
 }
 
+/// The trailer a catch-up merge that took regenerable paths carries, so the
+/// stale fact is in history as well as on the branch's record.
 pub const STALE_REGENERATION_TRAILER: &str = "Stale (regeneration pending):";
 
+/// When `regenerable` covers every conflicted path of `tree`, the tree with
+/// each of them set to `ours`' value, and what was taken. `None` when nothing
+/// is declared, nothing conflicts, or any conflict falls outside the
+/// declaration: that conflict stands exactly as it would have.
 async fn take_regenerable_side(
     regenerable: Option<&RegenerablePaths>,
     tree: &jj_lib::merged_tree::MergedTree,
@@ -988,6 +1145,12 @@ async fn take_regenerable_side(
     Ok(Some((tree, taken)))
 }
 
+/// Compute a branch-local replay without publishing any operation or bookmark.
+///
+/// Run on a blocking worker and await that worker before releasing its lifetime.
+/// The absolute deadline is checked between graph, merge and file operations;
+/// no timed-out worker retains permission to install. `resolution` is an
+/// already-authorized carry, not a request to compute a resolution basis.
 pub fn compute_branch_advance(
     jj: &super::JjEnv,
     snapshot: BranchAdvanceSnapshot,
@@ -997,6 +1160,9 @@ pub fn compute_branch_advance(
     compute_branch_advance_with_declared(jj, snapshot, resolution, None, budget)
 }
 
+/// Replay with optional pre-proven declared structural merges. Repeating a
+/// refused computation with these edits still publishes no live view; a fresh
+/// capture is accepted only when the plan's exact H/B pair still matches.
 pub fn compute_branch_advance_with_declared(
     jj: &super::JjEnv,
     snapshot: BranchAdvanceSnapshot,
@@ -1007,6 +1173,10 @@ pub fn compute_branch_advance_with_declared(
     compute_with_recovery(jj, snapshot, resolution, declared, budget, false)
 }
 
+/// Compute merge-mode catch-up without publishing an operation or bookmark.
+/// Existing source commits are never rewritten, replayed, healed or dropped.
+/// A divergent candidate has exact parents H then B; installation uses the same
+/// snapshot lease, absolute deadline and two-coordinate CAS as replay candidates.
 pub fn compute_branch_merge_advance(
     jj: &super::JjEnv,
     snapshot: BranchAdvanceSnapshot,
@@ -1066,6 +1236,8 @@ pub(super) fn compute_branch_merge_with_message(
     })
 }
 
+/// The canonical merge kernel of detached preparation. Only fresh objects are
+/// written; its transaction is never committed.
 async fn compute_merge_candidate(
     snapshot: &BranchAdvanceSnapshot,
     resolution: Option<&super::ResolutionCarry>,
@@ -1115,6 +1287,8 @@ async fn compute_merge_candidate(
     let mut overlapping = Vec::new();
     let mut stale = Vec::new();
     let mut duplicated = Vec::new();
+    // The recorded integration the merge was judged against, when one replaced
+    // the graph's fork.
     let mut merge_base: Option<Commit> = None;
     let candidate = if already_current {
         ours.clone()
@@ -1364,8 +1538,14 @@ async fn compute_merge_candidate(
     Ok((candidate, stale))
 }
 
+/// The trailer a catch-up merge carries when it took its merge base from an
+/// [`super::INTEGRATES_TRAILER`] record instead of the graph's fork, naming
+/// that commit, so a reader running `git merge-base` knows the base it used.
 pub const RECORDED_MERGE_BASE_TRAILER: &str = "Merge base from recorded integration:";
 
+/// The commits `description`'s `Integrates:` trailers name that the store
+/// holds. A record that names nothing, or names an ambiguous abbreviation, is
+/// skipped: it cannot say which base was integrated.
 fn resolve_recorded_integrations(
     repo: &dyn jj_lib::repo::Repo,
     description: &str,
@@ -1390,6 +1570,8 @@ fn resolve_recorded_integrations(
     Ok(resolved)
 }
 
+/// The one of `ids` that contains all the others. None when there are none, or
+/// when two are unordered: then no single commit is what the branch holds.
 fn newest_recorded(
     repo: &dyn jj_lib::repo::Repo,
     ids: &[CommitId],
@@ -1419,14 +1601,40 @@ fn newest_recorded(
     Ok(None)
 }
 
+/// The trailer a catch-up merge carries when it re-merged files against a
+/// later version of the base than the fork; see [`guard_duplication`].
 pub const INTEGRATED_BASE_TRAILER: &str = "Re-merged against base content the branch already held:";
 
+/// The duplication guard's outcome for one catch-up merge.
 struct DuplicationGuard {
     tree: MergedTree,
+    /// Each re-merged path, with the base-side commit whose version of it was
+    /// the merge base.
     remerged: Vec<(String, String)>,
+    /// Paths that repeat an incoming block against every base tried.
     duplicated: Vec<super::ParseFailure>,
 }
 
+/// Keep a catch-up merge from inserting incoming content the branch already
+/// holds.
+///
+/// jj judges the merge against the commit graph's fork point. A branch that
+/// took the base's content without its ancestry (a content merge committed
+/// with one parent, because publication flattens two-parent merges) still has
+/// the old fork as its merge base, so every block the base added since reads
+/// as new on the incoming side, and wherever the branch's copy sits beside
+/// different neighbours the line merge inserts a second one. Nothing in the
+/// graph records which base the branch did integrate, so each file recovers it
+/// from content.
+///
+/// Every path both sides changed is checked with
+/// [`super::duplicated_incoming_block`]. A path that repeats a block is merged
+/// again on its own, against the base side's versions of it after the fork,
+/// oldest first, and takes the first whose merge is clean and repeats nothing.
+/// The oldest such version assumes the least: it treats as already held only
+/// as much of the base's history as it must to stop the repeat, so the base's
+/// later changes still arrive. A path that no version clears is returned as a
+/// finding, and the merge is refused rather than committed.
 async fn guard_duplication(
     repo: &Arc<ReadonlyRepo>,
     fork: &Commit,
@@ -1564,6 +1772,9 @@ async fn guard_duplication(
     })
 }
 
+/// The base side's commits after `fork` along its first-parent line, oldest
+/// first and ending at `base`: the versions the base passed through after the
+/// branch left it.
 fn base_side_history(
     repo: &Arc<ReadonlyRepo>,
     fork: &Commit,
@@ -1590,6 +1801,8 @@ fn base_side_history(
     Ok(history)
 }
 
+/// An edit to a detached landing tree. Renames retain the complete tree value,
+/// including executable mode and copy identity.
 pub enum LandingTreeEdit {
     Rename { from: String, to: String },
     Rewrite { path: String, content: String },
@@ -1597,16 +1810,26 @@ pub enum LandingTreeEdit {
 
 pub struct DetachedLanding {
     pub commit: String,
+    /// An immutable index for validation, never published as an operation head.
     pub operation: String,
 }
 
+/// What a detached default landing makes of its source.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DetachedShape<'a> {
+    /// One new commit on the target with the source's tree.
     Squash,
+    /// The source head itself, or with edits a child of it carrying them.
     Head,
+    /// One new commit whose parents are the target and `second`, in that
+    /// order, with the source's tree: the merge of upstream's commit `second`,
+    /// which the source must contain.
     MergeWith(&'a str),
 }
 
+/// Compute a landing using the canonical squash factory, without installing its
+/// source, target, descendants, working copies, or operation head. The caller
+/// retains its object lease through validation and publication.
 #[allow(clippy::too_many_arguments)]
 pub fn compute_default_landing(
     jj: &super::JjEnv,
@@ -1689,6 +1912,8 @@ pub fn compute_default_landing(
         } else if edits.is_empty() {
             head
         } else if squash {
+            // Preserve the squash factory's exact predecessors and one-parent
+            // shape; binding changes its tree, not its causal receipts.
             tx.repo_mut()
                 .rewrite_commit(&head)
                 .set_tree(tree)
@@ -1724,6 +1949,8 @@ pub fn compute_default_landing(
     })
 }
 
+/// `tree` with `edits` applied in order, writing rewritten content to `store`.
+/// `check` runs before each edit, so a caller's deadline bounds the work.
 async fn apply_landing_edits(
     store: &Arc<jj_lib::store::Store>,
     mut tree: MergedTree,
@@ -1796,6 +2023,10 @@ async fn apply_landing_edits(
     Ok(tree)
 }
 
+/// Write one commit whose only parent is `parent` and whose tree is the
+/// parent's with `edits` applied (as a landing applies them), and create the
+/// local bookmark `branch` at it, in one operation. Refuses empty `edits` and a
+/// `branch` that already exists. The caller holds the store's writer guard.
 pub fn commit_edits_on_new_bookmark(
     store: &Path,
     branch: &str,
@@ -1843,6 +2074,11 @@ pub fn commit_edits_on_new_bookmark(
     })
 }
 
+/// Create the local bookmark `branch` at the existing commit `commit`, in one
+/// operation, indexing the commit first when only the backing repository holds
+/// it (one `git commit-tree` wrote, such as [`super::plan_upstream_merge`]'s,
+/// which [`super::create_bookmark_at`]'s revset cannot name). Refuses a
+/// `branch` that already exists. The caller holds the store's writer guard.
 pub fn create_bookmark_at_commit(store: &Path, branch: &str, commit: &str) -> Result<(), String> {
     futures::executor::block_on(async {
         let repo = crate::load_repo_at_head(store)
@@ -1875,6 +2111,9 @@ pub fn create_bookmark_at_commit(store: &Path, branch: &str, commit: &str) -> Re
     })
 }
 
+/// Install all exact landing coordinates in one live view, including objects
+/// that previously existed only in the detached validation index. The caller
+/// has durably recorded publication intent and holds the canonical writer guard.
 pub fn install_default_landing(store: &Path, moves: &[(&str, &str, &str)]) -> Result<(), String> {
     futures::executor::block_on(async {
         let repo = crate::load_repo_at_head(store)
@@ -1915,6 +2154,10 @@ const REWRITE_RECEIPT_LIMIT: usize = RECEIPT_CAPACITY;
 const ACCEPTED_SOURCE_CLAIM_LIMIT: usize = 4096;
 const TEMPORAL_PREDECESSOR_LIMIT: usize = 64;
 
+/// Construct a fresh squash object without rewriting any existing commit or view.
+/// A real merge would make every exact source-range commit an ancestor; these
+/// predecessor receipts preserve that history under the squash's fresh change ID.
+/// Ownership remains enforced by replay's pinning policy where receipts are used.
 pub(super) fn compute_branch_squash(
     jj: &super::JjEnv,
     snapshot: BranchAdvanceSnapshot,
@@ -1999,6 +2242,8 @@ pub(super) fn compute_branch_squash(
                     .set_predecessors(predecessors)
                     .set_description(message)
                     .detach().write_hidden().await.map_err(compute_error)?;
+                // With the same exact parent, tree identity proves the complete
+                // pre/post footprint, including every deletion, is identical.
                 if head.tree_ids() != source.tree_ids() || head.parent_ids() != [base.id().clone()] {
                     return Err(compute_error("flatten footprint guard: squash tree or exact parent changed"));
                 }
@@ -2052,6 +2297,9 @@ fn compute_with_recovery(
         return Err(AdvanceComputeError::CoordinatesChanged);
     }
     let deadline = Deadline::for_replay(jj, &snapshot, budget);
+    // Legacy callers without an operation budget retain the canonical
+    // maintenance-owned stale-lock proof. Finite detached callers always have
+    // an absolute bound; explicit unbounded test work retains maintenance patience.
     let patience = if legacy {
         jj.clone()
     } else {
@@ -2117,11 +2365,15 @@ async fn branch_commits(
                 .map_err(compute_error)?,
         );
     }
-    // WHY: revsets stream reverse topologically; every parent must be processed before its child.
+    // Revsets stream reverse topologically. Every parent is processed before
+    // its child, including both arms of branch-owned merges.
     commits.reverse();
     Ok(commits)
 }
 
+/// Aggregate discovery budget, independent of any single receipt's capacity.
+/// Charge the complete commit before collecting candidates; no partial scan can
+/// become mapping authority.
 #[derive(Default)]
 struct ReceiptScanBudget {
     commits: usize,
@@ -2156,6 +2408,10 @@ impl ReceiptScanBudget {
     }
 }
 
+// Only positively classified same-change versions consume the temporal window.
+// Structural and definitely missing predecessors retain their already-recorded
+// exact edges without truncation. Unknown retention grants no new authority;
+// direct proof consumers need the ID, not the reclaimed object's contents.
 fn rewrite_predecessors(
     old: &Commit,
     deadline: &Deadline,
@@ -2195,6 +2451,8 @@ fn rewrite_predecessors(
     Ok(structural)
 }
 
+/// Source-operation ownership is deliberate: a later foreign bookmark move
+/// cannot invalidate candidate content and is not an extra installation CAS.
 fn foreign_heads(
     repo: &ReadonlyRepo,
     branch: &str,
@@ -2212,9 +2470,14 @@ fn foreign_heads(
                 .local_tags()
                 .flat_map(|(_, target)| target.added_ids().cloned()),
         )
+        // A working-copy commit has no branch-ownership identity in jj's view.
+        // It can be this branch's own or stale checkout, not a foreign owner.
+        // Installation still preserves workspace heads and their ancestry.
         .collect()
 }
 
+/// A literal branch target remains authoritative when another branch retains
+/// an older version of the same change. Only unowned visible residue is repair.
 pub(crate) fn branch_tip_divergent(
     repo: &ReadonlyRepo,
     branch: &str,
@@ -2268,6 +2531,8 @@ async fn replay_boundaries(
         &snapshot.coordinate.branch,
         snapshot.dependent_bookmarks.as_ref(),
     );
+    // Filter descendants of the demanded head once. They retain this branch's
+    // old graph; they are not independent owners of its merge arms.
     let mut independent = Vec::new();
     for anchor in foreign {
         deadline.check()?;
@@ -2279,6 +2544,8 @@ async fn replay_boundaries(
             independent.push(anchor);
         }
     }
+    // One indexed reachability union supplies the SAME ownership predicate to
+    // primary-line selection and side pinning. No per-commit × anchor walks.
     let considered: HashSet<_> = commits
         .iter()
         .flat_map(|commit| {
@@ -2335,6 +2602,8 @@ async fn replay_boundaries(
                     commit: next.id().hex(),
                 });
             }
+            // Parent order does not transfer ownership. In a reversed merge
+            // (foreign side, own line), follow the uniquely unanchored own line.
             unowned[0]
         } else {
             first
@@ -2351,6 +2620,9 @@ async fn replay_boundaries(
             pinned.insert(commit.id().clone());
         }
     }
+    // Change-ID indexing is cheap, but only exact directional predecessors prove
+    // incorporation. Fresh-identity squashes need the same proof via a receipt
+    // index; build that only for identities not already proven by this pass.
     let eligible: Vec<_> = commits.iter().collect();
     let mut mapping = HashMap::new();
     let mut by_change: HashMap<CommitId, HashSet<CommitId>> = HashMap::new();
@@ -2377,6 +2649,9 @@ async fn replay_boundaries(
     if by_change.is_empty() {
         return retain_replay_boundaries(repo, commits, pinned, mapping, deadline).await;
     }
+    // Unlanded own commits also need this walk: absent a reverse predecessor
+    // index, they cannot be distinguished from identities collapsed by a squash.
+    // Plain history growth consumes the deadline, not the evidence quota.
     super::reached_step("advance: scan squash receipts");
     let expression = ResolvedRevsetExpression::commit(base.id().clone())
         .ancestors()
@@ -2437,6 +2712,9 @@ async fn retain_replay_boundaries(
 ) -> Result<(HashSet<CommitId>, HashMap<CommitId, CommitId>), AdvanceComputeError> {
     let range: HashSet<_> = commits.iter().map(|commit| commit.id().clone()).collect();
     let mut retained = HashSet::new();
+    // Mapping only shrinks. Newly replayed own merges can require additional
+    // literal foreign arms, whose entire in-range ancestry must remain intact.
+    // Retained arms satisfy prefix closure; an unproven own ancestor does not.
     loop {
         deadline.check()?;
         let previous = mapping.len();
@@ -2467,6 +2745,9 @@ async fn retain_replay_boundaries(
             }
         }
         mapping.retain(|id, _| !retained.contains(id));
+        // branch_commits is oldest-first: removing one unproven prefix member
+        // invalidates all dependent mappings in this pass, without guessing that
+        // a descendant receipt also proves its missing ancestors.
         for commit in commits {
             deadline.check()?;
             if !mapping.contains_key(commit.id()) {
@@ -2491,6 +2772,9 @@ async fn retain_replay_boundaries(
             break;
         }
     }
+    // A foreign object keeps its literal ancestors reachable. An own-line
+    // ancestor may still replay onto the new base; treating that own version as
+    // a replay pin could prevent the candidate from including the new base.
     let pinned = potential_pins
         .into_iter()
         .filter(|id| !mapping.contains_key(id))
@@ -2544,6 +2828,8 @@ fn exact_base_successor(
         }
     }
     let successor = if ambiguous { None } else { successor };
+    // A pin only withholds the already-judged answer. Filtering temporal facts
+    // before ambiguity would let the pin turn an ambiguous proof into authority.
     if !allow_temporal {
         if let Some(id) = &successor {
             let newer = repo.store().get_commit(id).map_err(compute_error)?;
@@ -2577,6 +2863,9 @@ async fn rewrite_hidden(
     Ok(commit)
 }
 
+/// The base commit a one-parent commit being replayed records integrating
+/// (an `Integrates:` trailer), when the replay's destination holds it and the
+/// commit's own parent does not: the second parent it would have had.
 fn recorded_integration_parent(
     repo: &dyn jj_lib::repo::Repo,
     old: &Commit,
@@ -2611,6 +2900,13 @@ fn recorded_integration_parent(
         .map_err(compute_error)
 }
 
+/// Replay a one-parent content merge as the merge it stands for: its own
+/// change is taken relative to its parent merged with the base commit it
+/// recorded integrating, not to its parent alone. Against the parent alone,
+/// the base content it carries reads as its own addition and is applied again
+/// onto a destination that already holds it, beside the destination's copy
+/// wherever the two sit among different lines. This is the tree jj gives a
+/// real two-parent merge rebased the same way.
 async fn rewrite_recorded_integration(
     repo: &mut MutableRepo,
     old: &Commit,
@@ -2647,6 +2943,8 @@ async fn rewrite_recorded_integration(
     write_with_tree(repo, old, parents, tree, deadline).await
 }
 
+/// A commit's tree as a refusal names it: the tree id, or a marker for a
+/// conflicted tree, which has no single id.
 fn tree_label(commit: &Commit) -> String {
     commit
         .tree_ids()
@@ -2665,6 +2963,8 @@ fn conflict_paths(commit: &Commit) -> Result<Vec<String>, AdvanceComputeError> {
         .collect()
 }
 
+/// `tree` with each of `paths` holding `source`'s value, and a path `source`
+/// lacks removed. Every other path keeps `tree`'s value.
 async fn replace_paths(
     tree: MergedTree,
     source: &Commit,
@@ -2688,6 +2988,9 @@ async fn replace_paths(
     tree.write_tree().await.map_err(compute_error)
 }
 
+/// `old` on `parents` holding exactly `tree`. A commit whose parents and tree
+/// are both unchanged is `old` itself, so history below the first repaired
+/// commit keeps its ids.
 async fn write_with_tree(
     repo: &mut MutableRepo,
     old: &Commit,
@@ -2711,6 +3014,9 @@ async fn write_with_tree(
     Ok(commit)
 }
 
+/// The paths among `paths` at which `commit` differs from its first parent:
+/// where a repaired commit now changes something itself, as opposed to a
+/// conflict it only inherited and its parent's repair already settled.
 async fn own_changes(
     repo: &MutableRepo,
     commit: &Commit,
@@ -2810,6 +3116,8 @@ async fn newly_empty(
     if after.tree_ids() != parent.tree_ids() {
         return Ok(None);
     }
+    // The guarded rebase has already integrated every old parent. A collapsed
+    // merge with no remaining own change is now a newly empty linear commit.
     if collapsed_merge {
         return Ok(Some(parent.id().clone()));
     }
@@ -2892,9 +3200,13 @@ async fn heal_branch(
             .iter()
             .map(|id| mapping.get(id).unwrap_or(id).clone())
             .collect();
-        // WHY: each commit gets the tree it must hold, not its diff rebased onto a healed parent:
-        // that rebase can leave a re-applied resolution clean but different, and the commits above
-        // it then undo the base's change.
+        // Each commit is given the tree it must hold rather than its diff
+        // rebased onto a healed parent. That rebase can leave a descendant
+        // clean but different: an integrated resolution re-applied over its
+        // repaired parent resolves without a conflict, so nothing repairs it,
+        // and the commits above it then undo the base's change. Built
+        // explicitly, a commit the rebase left clean keeps its exact tree and a
+        // flagged one changes only at the paths it carries a conflict on.
         let mut resolved_paths = None;
         let current = if old.has_conflict() {
             let paths = conflict_paths(old)?;
@@ -2956,6 +3268,8 @@ async fn heal_branch(
             paths.into_iter().map(|(_, path)| path).collect(),
         ));
     }
+    // Add provenance only to surviving healed commits, then rebase their
+    // branch-owned descendants. Metadata-only rewrites cannot alter the tree.
     let final_commits = branch_commits(repo, final_head.id(), base.id(), deadline, None).await?;
     let healed_report = healed
         .iter()
@@ -3027,6 +3341,9 @@ async fn heal_branch(
     Ok((result, report))
 }
 
+// Drop events during healing name hidden intermediate commits. Only original
+// source commits absent from both ancestry and exact predecessor evidence become
+// accepted-drop evidence; labels and tree equality are never publication proof.
 async fn exact_source_drops(
     repo: &MutableRepo,
     source: &[Commit],
@@ -3171,6 +3488,8 @@ async fn diagnostic(
     paths: &[String],
     deadline: &Deadline,
 ) -> Result<super::ConflictDiagnostic, AdvanceComputeError> {
+    // The base the merge was judged against when it was not the graph's: the
+    // session and its previews must recompute the same merge.
     let fork = match merge_base {
         Some(merge_base) => Some(merge_base.id().clone()),
         None => crate::best_common_ancestor(snapshot.repo.as_ref(), ours.id(), base.id())
@@ -3230,6 +3549,11 @@ async fn diagnostic(
     })
 }
 
+/// A heal refusal with the replay's own coordinates: `ours` the branch before
+/// the replay, `theirs` the base, and every file the base's change carries,
+/// which arrives cleanly once the branch lands. When the file set cannot be
+/// read in time the refusal still stands on its three-way coordinates, which
+/// a later take-committed-tip proof needs.
 async fn heal_refusal_diagnostic(
     snapshot: &BranchAdvanceSnapshot,
     ours: &Commit,
@@ -3398,6 +3722,8 @@ async fn compute_candidate(
     if resolution.is_some_and(|carry| carry.expected_pre_tip != snapshot.coordinate.head) {
         return Err(AdvanceComputeError::CoordinatesChanged);
     }
+    // Ask jj's configured immutable policy at the captured operation, never at
+    // the live operation head. This read cannot auto-reconcile concurrent ops.
     let needs_rebase = !repo
         .index()
         .checked_is_ancestor(base.id(), ours.id())
@@ -3513,6 +3839,8 @@ async fn compute_candidate(
                         .get(parent)
                         .cloned()
                         .unwrap_or_else(|| base.id().clone());
+                    // A proven landed prefix is already supplied by the whole
+                    // base, including its later commits, not just its successor.
                     if transaction
                         .repo()
                         .index()
@@ -3539,6 +3867,11 @@ async fn compute_candidate(
                     } else {
                         None
                     };
+                // Healing can absorb a resolution-only commit into its older
+                // conflicted parent (a different change ID). When the old clean
+                // tree is exactly the base and its sole parent was mapped, that
+                // resolution is newly empty. Do not replay conflict bookkeeping
+                // as a fresh patch. Originally empty commits are still retained.
                 if parents == [base.id().clone()]
                     && old.parent_ids().len() == 1
                     && mapping.contains_key(&old.parent_ids()[0])
@@ -3665,6 +3998,8 @@ async fn compute_candidate(
     }
     if candidate.has_conflict() {
         if let Some(plan) = declared {
+            // Regenerable paths are settled by taking a side below, never by
+            // a declared merge, so the plan covers exactly the rest.
             let paths: Vec<String> = conflict_paths(&candidate)?
                 .into_iter()
                 .filter(|path| {
@@ -3712,6 +4047,7 @@ async fn compute_candidate(
             diagnostic(snapshot, None, &ours, &base, &candidate, &paths, deadline).await?,
         )));
     }
+    // Reuse the merge parse-blame policy with an unpublished object reader.
     let fork =
         crate::best_common_ancestor(repo.as_ref(), ours.id(), base.id()).map_err(compute_error)?;
     let mut overlapping = Vec::new();
@@ -3825,6 +4161,8 @@ async fn compute_candidate(
         deadline,
     )
     .await?;
+    // Replay/heal decisions retain their actual-drop set. Only the accepted
+    // candidate's emitted evidence also retains its exact proven base mappings.
     let dropped_commit_ids = accepted_source_claims(actual_drops, &proven_base_versions, deadline)?;
     validate_removed_claims(transaction.repo(), &head, &dropped_commit_ids, deadline)?;
     deadline.check()?;
@@ -3832,6 +4170,9 @@ async fn compute_candidate(
     Ok((head, healing, dropped_commit_ids, stale))
 }
 
+/// A successful local installation, with export failure kept distinct from
+/// durable acceptance. A failed export must be recovered, never retried as a
+/// second replay or reported as a fully published branch.
 #[derive(Debug)]
 pub struct InstalledBranchAdvance {
     pub coordinate: AdvanceCoordinate,
@@ -3841,9 +4182,14 @@ pub struct InstalledBranchAdvance {
     pub healing: super::AncestryHeal,
     pub dropped_commit_ids: Vec<String>,
     pub accepted_operation: Option<String>,
+    /// What the export's budgeted transaction could not verify (a killed
+    /// writer not proven gone). Its environment ends with this call, so the
+    /// caller, still holding the store guard, persists these as a fence.
     pub recoveries: Vec<super::RecoveryCoordinates>,
 }
 
+/// Durable jj acceptance before backing-Git export. The candidate's object
+/// lease remains held while the caller records acceptance under its store lock.
 pub struct LocallyInstalledBranchAdvance {
     pub coordinate: AdvanceCoordinate,
     pub head: String,
@@ -3877,6 +4223,12 @@ impl std::fmt::Display for AdvanceInstallError {
 
 impl std::error::Error for AdvanceInstallError {}
 
+/// Install only the candidate's branch into a freshly loaded transaction.
+///
+/// The caller MUST hold the canonical store writer lock through this function
+/// and independently revalidate the declared base relationship under that lock.
+/// There is no network I/O here. No operation or view from computation is
+/// published; unrelated branch, workspace and remote updates survive.
 pub fn install_branch_advance_exported(
     jj: &super::JjEnv,
     candidate: BranchAdvanceCandidate,
@@ -3892,6 +4244,9 @@ pub(super) fn install_legacy_replay(
     install_branch_advance_local(jj, candidate).map(|local| export_installed(jj, local, true))
 }
 
+/// Accept a detached candidate locally, without exporting any Git ref.
+/// The caller holds the canonical writer lock and revalidates the relationship.
+/// Record a durable acceptance witness before calling the export half.
 pub fn install_branch_advance_local(
     _jj: &super::JjEnv,
     candidate: BranchAdvanceCandidate,
@@ -3912,6 +4267,8 @@ pub fn install_branch_advance_local(
         if !snapshot.matches_repo(&repo) {
             return Ok(None);
         }
+        // Indexing is ephemeral even for an unchanged head. It validates the
+        // base-inclusion invariant; only a changed branch commits this transaction.
         let mut transaction = repo.start_transaction();
         transaction
             .repo_mut()
@@ -3954,6 +4311,10 @@ pub fn install_branch_advance_local(
                     transaction.repo_mut().remove_head(&old);
                 }
             }
+            // A fresh-identity squash retains the old graph without inspecting
+            // or changing riders. Maintenance can reclaim unowned residue later.
+            // The only publication point. All expensive candidate work happened
+            // before this fresh transaction, not in a previously captured view.
             super::reached_step("advance: before install commit");
             if candidate
                 .expires_at
@@ -3992,6 +4353,8 @@ pub fn install_branch_advance_local(
     })
 }
 
+/// Complete verified export after the caller has durably recorded acceptance.
+/// The caller must retain the same canonical writer guard across both halves.
 pub fn export_installed_branch_advance(
     jj: &super::JjEnv,
     local: LocallyInstalledBranchAdvance,
@@ -4006,6 +4369,8 @@ fn export_installed(
 ) -> InstalledBranchAdvance {
     let candidate = &local.candidate;
     let snapshot = &candidate.snapshot;
+    // The lease remains alive through verified export and all its repair
+    // paths, even if the candidate expires after durable jj acceptance.
     super::reached_step("rebase: before export");
     let export_env = if legacy {
         jj.clone()
@@ -4025,6 +4390,8 @@ fn export_installed(
             candidate.healing.dropped.join(", ")
         );
     }
+    // A legacy export ran in the caller's own environment, whose ledger the
+    // caller drains itself.
     let recoveries = if legacy {
         Vec::new()
     } else {
@@ -4042,6 +4409,9 @@ fn export_installed(
     }
 }
 
+/// Re-export one already accepted exact head, including after process restart.
+/// The caller MUST hold the canonical writer lock through the check and export.
+/// This neither replays nor grants authority to a pending acceptance record.
 pub fn export_accepted_branch(
     jj: &super::JjEnv,
     store: &Path,
@@ -4076,6 +4446,9 @@ fn normal_target(repo: &ReadonlyRepo, branch: &str) -> Result<CommitId, String> 
         .ok_or_else(|| format!("advance bookmark `{branch}` is missing or conflicted"))
 }
 
+/// Where a branch's base stands: the local bookmark, or for a read-only
+/// upstream base (`<branch>@upstream`) the store's existing untracked remote
+/// bookmark, read as it is. Only the branch ever moves; the base is read.
 fn base_target(repo: &ReadonlyRepo, base_branch: &str) -> Result<CommitId, String> {
     let Some(upstream) = cairn_common::upstream_base::UpstreamBase::parse(base_branch) else {
         return normal_target(repo, base_branch);
@@ -4091,8 +4464,8 @@ fn base_target(repo: &ReadonlyRepo, base_branch: &str) -> Result<CommitId, Strin
 }
 
 fn block_on<T>(future: impl std::future::Future<Output = Result<T, String>>) -> Result<T, String> {
-    // WHY: jj futures need no Tokio reactor, and a blocking worker may carry an entered Tokio
-    // handle where starting another runtime would panic.
+    // Local jj futures need no Tokio reactor. A blocking worker may still carry
+    // an entered Tokio handle, where starting another Runtime would panic.
     futures::executor::block_on(future)
 }
 #[cfg(test)]
@@ -4131,8 +4504,8 @@ mod tests {
             .unwrap()
     }
 
-    // WHY: production entry points drive their own executor, so async fixture setup crosses a
-    // thread boundary first.
+    // Production entry points drive their own executor; async fixture setup must
+    // cross a thread boundary before calling those synchronous APIs.
     fn quota_sync<T: Send>(work: impl FnOnce() -> T + Send) -> T {
         std::thread::scope(|scope| scope.spawn(work).join().unwrap())
     }
@@ -4963,6 +5336,9 @@ mod tests {
         };
         assert!(commits.contains(&amended.id().hex()));
 
+        // The child's publication is proven by L's structural receipts and
+        // the rewritten child's own predecessor. Accepted mappings retain proof
+        // when the bounded ancestry walk cannot reach L.
         let origin = TempDir::new().unwrap();
         git(origin.path(), &["init", "--bare", "-q", "-b", "main"]);
         git(
@@ -5131,6 +5507,7 @@ mod tests {
         let Some(fixture) = ReplayFixture::new(false) else {
             return;
         };
+        // First make the source descend from the exact current base.
         let candidate = compute_branch_advance(
             &fixture.jj,
             fixture.snapshot(),
@@ -5240,6 +5617,7 @@ mod tests {
         };
         let before = operation_id(&jj, &store).unwrap();
 
+        // Undeclared, the same replay is an ordinary conflict.
         let undeclared = capture_branch_advance(&store, "feature", "main").unwrap();
         let Err(AdvanceComputeError::Conflict(diagnostic)) =
             compute_branch_advance(&jj, undeclared, None, Duration::from_secs(30))
@@ -5269,6 +5647,7 @@ mod tests {
         assert_eq!(show(&merged.head(), "gen/out"), "derived from b");
         assert_eq!(merged.stale_regenerable().len(), 1);
 
+        // One conflict outside the declaration leaves the whole conflict.
         for compute in [compute_branch_advance, compute_branch_merge_advance] {
             let Err(AdvanceComputeError::Conflict(diagnostic)) = compute(
                 &jj,
@@ -5721,6 +6100,19 @@ mod tests {
         .unwrap();
     }
 
+    /// Normal maintenance does not reclaim replay generations today: the
+    /// operation-log truncation links the old head's index to the rewritten head,
+    /// so every hidden generation stays an index head with a keep ref, and the
+    /// exported branch's reflog reaches each old tip as well. This test shows
+    /// that, then forces a real reclaim the scheduled pass does not perform
+    /// (unreachable reflog entries expired and the index rebuilt from the
+    /// truncated operation log) before the production collection and reclaim.
+    /// Reclaimed temporal IDs are then definitely missing at the next production
+    /// carry: they stay exact unknown receipts outside the newest-64 window and
+    /// accumulate one per reclaimed generation, with no lifetime bound. A tip
+    /// carrying exactly the rewrite receipt limit still carries; the reclaim that
+    /// pushes it past the limit makes the next carry refuse with nothing
+    /// installed.
     #[test]
     #[ignore = "lifecycle evidence: production carries with truncation, collection and reclaim between rewrites"]
     #[serial_test::serial(jj)]
@@ -5731,6 +6123,7 @@ mod tests {
         let git_dir = store_git_dir(&fixture.store).unwrap();
         let budget = Duration::from_secs(120);
         let original = CommitId::try_from_hex(&fixture.snapshot().coordinate.head).unwrap();
+        // A live local ref: the reclaim never drops the ancestry a ref reaches.
         git(
             fixture.project.path(),
             &["update-ref", "refs/dormant/original", &original.hex()],
@@ -5792,6 +6185,8 @@ mod tests {
                 .unwrap();
             CommitId::try_from_hex(&fixture.snapshot().coordinate.head).unwrap()
         };
+        // The scheduled pass with every cutoff collapsed to now: truncate the
+        // operation log, collect, reclaim. `force` adds what the pass never does.
         let maintain = |force: bool| {
             std::thread::sleep(Duration::from_millis(30));
             let cutoff = SystemTime::now();
@@ -5874,6 +6269,8 @@ mod tests {
         );
         let cycles_elapsed = started.elapsed();
 
+        // Stand in for a long reclaim history: fill the live tip's unknown
+        // receipts to exactly the limit with well-formed, definitely missing IDs.
         let live = generations.last().unwrap().clone();
         let filler: Vec<CommitId> = (1..=REWRITE_RECEIPT_LIMIT - unknown.len())
             .map(|n| CommitId::try_from_hex(format!("{n:040x}")).unwrap())
@@ -5917,6 +6314,8 @@ mod tests {
             ][..]
         );
 
+        // The reclaim retires the seeded and previous generations; the next
+        // carry would need more than the limit and must install nothing.
         maintain(true);
         assert_eq!(missing_of(std::slice::from_ref(&seeded)), vec![seeded]);
         advance_base(5 + TEMPORAL_PREDECESSOR_LIMIT);
@@ -6007,6 +6406,8 @@ mod tests {
                 .rev()
                 .map(|commit| commit.id().clone())
                 .collect::<Vec<_>>();
+            // Unknown IDs both before and after the first loadable same-change
+            // version, plus duplicates, against an overfull temporal window.
             let mut recorded = vec![
                 missing[0].clone(),
                 structural.id().clone(),
@@ -6259,6 +6660,7 @@ mod tests {
             &[("feature", &local)],
         )
         .unwrap();
+        // Import must observe the same remote coordinate as the tracked jj ref.
         git(
             fixture.project.path(),
             &[
@@ -6559,6 +6961,7 @@ mod tests {
             head_before
         );
         assert_eq!(candidate.head.change_id(), old_tip.change_id());
+        // Exercise Cairn's real settings loader, not jj-lib's test defaults.
         assert!(candidate
             .head
             .store_commit()
@@ -6648,6 +7051,8 @@ mod tests {
         assert_eq!(operation_id(&fixture.jj, &fixture.store).unwrap(), before);
     }
 
+    /// Heal `branch` in place over `base_branch` with the detached heal engine
+    /// alone (no rebase), then install and export the healed head.
     fn heal_and_install(jj: &JjEnv, store: &Path, branch: &str, base_branch: &str) -> AncestryHeal {
         let snapshot = capture_branch_advance(store, branch, base_branch).unwrap();
         let repo = snapshot.repo.clone();
@@ -6689,6 +7094,10 @@ mod tests {
         installed.healing
     }
 
+    /// A child built on a hub's conflict-flagged commit that carries its OWN
+    /// resolution (the CAIRN-2288 topology) must come through the hub's heal with
+    /// its tree exactly as it was: the heal rewrites only the hub's own history,
+    /// and never leaves the child newly conflicted.
     #[test]
     #[serial_test::serial(jj)]
     fn healing_a_hub_keeps_a_childs_own_resolution() {
@@ -6746,6 +7155,14 @@ mod tests {
         );
     }
 
+    /// cairn/5326's specimen in miniature. A take-committed-tip replay restores
+    /// the resolution into the TIP, so the commit where the conflict first arose
+    /// stays conflict-flagged below it. Five commits, the third conflicting with
+    /// main and the fifth the agent's committed resolution: the heal keeps
+    /// commits one and two as the very same commits, puts the resolution in the
+    /// third under its own message plus a note saying so, leaves the fourth's
+    /// change and message alone, and drops and names the fifth, left empty once
+    /// its content lives in the third.
     #[test]
     #[serial_test::serial(jj)]
     fn a_take_committed_tip_replay_heals_a_five_commit_branch_in_place() {
@@ -6784,6 +7201,8 @@ mod tests {
         let resolved_tip = bookmark_commit(&jj, &store, branch).unwrap();
         advance_main_shared(&jj, &store, wts.path(), "MAIN-SIDE\n");
 
+        // The take-committed-tip replay, before any heal: every commit rebased
+        // onto main, then the committed resolution restored into the tip alone.
         let run = |args: &[&str], context: &str| {
             let mut args = args.to_vec();
             args.push("--ignore-working-copy");
@@ -6849,6 +7268,18 @@ mod tests {
         assert_eq!(commit_summary(&jj, &store, &healed[3].0), "A four.rs");
     }
 
+    /// A branch of `prefix` commits touching only their own files, then `hot`
+    /// commits that each rewrite one of `hot_paths` paths the base also changes
+    /// AND a file of their own, then `tail` commits touching only their own
+    /// files. Every commit keeps a change of its own, so a healed commit is never
+    /// emptied away and retained history is paid for in full.
+    ///
+    /// The store holds the branch rebased onto `prior` (the base that changed the
+    /// hot paths) with the original tip's resolution restored into the last hot
+    /// commit: `hot - 1` conflict-flagged intermediate commits under a clean tip,
+    /// which is how an owner's resolved branch is left. `main` is one unrelated
+    /// commit past `prior`, so a replay onto `main` is a divergent-base replay
+    /// that rebases every commit and then heals.
     struct HealFixture {
         _home: TempDir,
         project: TempDir,
@@ -6910,7 +7341,7 @@ mod tests {
             };
             let original = bookmark_commit(&fixture.jj, &fixture.store, "feature").unwrap();
             fixture.run(&["rebase", "-b", "feature", "-o", "prior"]);
-            // WHY: jj's revset parent operator, never Git's `~N`.
+            // jj's revset parent operator, never Git's `~N`.
             let last_hot = format!("feature{}", "-".repeat(tail));
             let mut restore = vec![
                 "restore".to_string(),
@@ -6940,6 +7371,8 @@ mod tests {
             super::super::env::COMMANDS_BUILT.with(std::cell::Cell::get)
         }
 
+        /// The heal alone on the already-rebased branch, as the engine runs it,
+        /// asserting the heal contract. (milliseconds, jj commands, observation)
         fn direct_heal(&self) -> (f64, usize, ReplayCostObservation) {
             let snapshot = capture_branch_advance(&self.store, "feature", "prior").unwrap();
             let repo = snapshot.repo.clone();
@@ -7003,6 +7436,8 @@ mod tests {
                 clean_prefix,
                 "the clean prefix keeps its commit ids"
             );
+            // A commit whose conflict was only inherited is cured by rewriting
+            // it onto its healed parent and needs no restore of its own.
             assert!(
                 (1..=self.flagged).contains(&report.healed.len()),
                 "{} healed of {} flagged",
@@ -7013,6 +7448,8 @@ mod tests {
             (millis, commands, probe.observation())
         }
 
+        /// A divergent-base replay onto `main` under `budget`, from a fresh
+        /// capture: (milliseconds, jj commands, observation, candidate).
         fn divergent_compute(
             &self,
             budget: impl Into<ComputeBudget>,
@@ -7038,6 +7475,8 @@ mod tests {
             )
         }
 
+        /// Install and export `candidate`, asserting the published branch:
+        /// (milliseconds, jj commands).
         fn install_and_verify(&self, candidate: BranchAdvanceCandidate) -> (f64, usize) {
             let commands = Self::commands_built();
             let started = Instant::now();
@@ -7082,6 +7521,12 @@ mod tests {
         }
     }
 
+    /// The native heal on a realistic shape: conflict-flagged commits that each
+    /// keep a change of their own, a clean prefix, two hot paths, and a base
+    /// that diverged again since. It never spawns a jj command per commit, keeps
+    /// the exact tip tree and the clean prefix's ids, preserves every
+    /// intermediate commit's unrelated change, reports each healed commit, and
+    /// publishes a conflict-free ancestry whose Git ref is the installed head.
     #[test]
     #[serial_test::serial(jj)]
     fn native_heal_keeps_retained_history_exact_and_spawns_no_cli_per_commit() {
@@ -7114,6 +7559,7 @@ mod tests {
         fixture.install_and_verify(candidate);
     }
 
+    /// A computation that runs out of budget still reports where it was.
     #[test]
     #[serial_test::serial(jj)]
     fn an_exhausted_computation_reports_the_phase_it_reached() {
@@ -7129,6 +7575,8 @@ mod tests {
             ("ancestry heal: commit resolved", ComputePhase::Heal),
         ] {
             let budget = ReplayBudget::expire_at(&fixture.store, step);
+            // Even a zero wall-clock allowance cannot expire before the step:
+            // only the injected budget decides when this computation expires.
             let (_, _, observed, outcome) = fixture.divergent_compute(Duration::ZERO);
             assert!(
                 budget.reached(),
@@ -7156,6 +7604,8 @@ mod tests {
                 "{step}: no partial result is exported"
             );
         }
+        // The live replay adapter must preserve the native timeout,
+        // not turn an interrupted ancestry heal into a conflict diagnostic.
         let budget = ReplayBudget::expire_at(&fixture.store, "ancestry heal: commit resolved");
         let error =
             super::super::rebase_branch_onto(&fixture.jj, &fixture.store, "feature", "main")
@@ -7178,6 +7628,16 @@ mod tests {
         );
     }
 
+    /// cairn/6019's specimen in miniature. The branch changes a file main also
+    /// changed, then integrates main's version by content (one parent, not a
+    /// merge), then carries an empty commit and one unrelated commit. Rebased
+    /// onto main with the committed tip taken, the branch's change and its
+    /// integration are both conflict-flagged under a clean tip. Rebasing each
+    /// commit's diff onto its healed parent turned the integration clean (its
+    /// diff re-applied over the resolution resolves to the resolution) and so
+    /// left it unrepaired, and the descendants then re-applied main's change in
+    /// reverse: the tip came out clean but reverted. Every commit the heal does
+    /// not repair must keep its exact pre-heal tree.
     #[test]
     #[serial_test::serial(jj)]
     fn a_heal_keeps_clean_descendants_exact_after_an_integrated_main_resolution() {
@@ -7219,6 +7679,7 @@ mod tests {
         };
         let original = bookmark_commit(&jj, &store, "feature").unwrap();
         run(&["rebase", "-b", "feature", "-o", "main"]);
+        // Take the committed tip: the resolution is restored into the tip only.
         run(&[
             "restore", "--from", &original, "--into", "feature", "--", "file.txt",
         ]);
@@ -7299,6 +7760,8 @@ mod tests {
         );
     }
 
+    /// Construct a hidden object without publishing a transaction. Production
+    /// candidates will additionally run replay, heal and publication guards.
     fn hidden_candidate(snapshot: BranchAdvanceSnapshot) -> BranchAdvanceCandidate {
         let head = block_on(async {
             let id = CommitId::try_from_hex(&snapshot.coordinate.head).unwrap();
@@ -7540,6 +8003,8 @@ mod tests {
             let candidate = compute_branch_advance(&fixture.jj, snapshot, None, budget).unwrap();
             assert!(candidate.dropped_commit_ids().is_empty());
             install_branch_advance_local(&fixture.jj, candidate).unwrap();
+            // Detached objects are not in the captured immutable index. Record
+            // each generation only after the production installer indexes it.
             let installed = fixture.snapshot();
             let deadline = Deadline::at(Instant::now() + budget);
             let commits = futures::executor::block_on(branch_commits(
@@ -7740,6 +8205,7 @@ mod tests {
                 bookmark_commit(&fixture.jj, &fixture.store, "dormant-copy").unwrap(),
                 child.id().hex()
             );
+            // Keep the child dormant for recognition after the squash rewrite.
             if pass == 1 {
                 let accepted = install_branch_advance_local(&fixture.jj, candidate).unwrap();
                 assert_eq!(
@@ -7827,6 +8293,8 @@ mod tests {
         run(&["bookmark", "set", "main", "-r", &owner]);
         assert!(!snapshot.coordinates_match().unwrap());
         assert_eq!(bookmark_commit(&jj, &store, "feature").unwrap(), owner);
+        // The truncation's swap orphans the snapshot's operation and holds
+        // off no lease.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
         let mut prepared = prepare_operation_log_truncation(&store, cutoff, deadline)
             .unwrap()
@@ -7834,6 +8302,8 @@ mod tests {
         let head = operation_id(&jj, &store).unwrap();
         prepared.finish(deadline, &()).unwrap();
         assert_ne!(operation_id(&jj, &store).unwrap(), head);
+        // The collection waits for the snapshot, older than itself, so the
+        // orphaned operation it captured stays readable until it is dropped.
         let collecting = std::thread::spawn({
             let store = store.clone();
             move || {
@@ -7843,6 +8313,7 @@ mod tests {
         });
         std::thread::sleep(std::time::Duration::from_millis(200));
         assert!(!collecting.is_finished(), "the older snapshot holds it");
+        // A capture during the collection is granted at once.
         let started = std::time::Instant::now();
         let during = capture_branch_advance(&store, "feature", "main").unwrap();
         assert!(started.elapsed() < std::time::Duration::from_secs(5));

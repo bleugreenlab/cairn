@@ -1,3 +1,18 @@
+//! The `pinBump` merge precondition.
+//!
+//! An upstream tool-version bump (a pin file such as a CLI's `*-pin.json`) may
+//! land on the project base branch without a human only if the merge path itself
+//! proves the change is exactly that bump and that the bump was verified at the
+//! commit being landed. The precondition only ever ADDS a gate: every refusal
+//! below stops a merge that would otherwise proceed, and an accepted bump still
+//! passes every ordinary merge gate after it.
+//!
+//! [`evaluate`] is pure. Everything it reads is collected first by
+//! [`collect_inputs`] (jj store reads and [`head_verdicts`]), and each collected
+//! piece that can fail is carried as a `Result`, so a failure surfaces at the
+//! step that needs it and the refusal order stays the one documented in
+//! docs/checks.md.
+
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
@@ -9,9 +24,9 @@ use cairn_db::turso::params;
 use cairn_core::config::project_settings::{CheckCommand, PinBumpSpec};
 use cairn_core::execution::check_parsers::ParsedCheckResult;
 use cairn_core::execution::checks_status::{verdict_evidence, VerdictEvidence};
+use cairn_core::internal::jj::GraphFileChange;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::jj::GraphFileChange;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 
 use cairn_core::merge_requests::context::MergeMrContext;
 
@@ -19,34 +34,48 @@ use cairn_core::config::project_source::{resolve as resolve_project_config, Revi
 use cairn_core::config::project_source_context::ProjectSourceContext;
 use cairn_core::config::tree_readers::JjStoreTree;
 
+/// The `pinBumps` and `checks` sections of the merge TARGET's governing config:
+/// the target tip's tree for an in-tree project, the config store's HEAD for a
+/// workspace-held one.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct BaseGateConfig {
     pub pin_bumps: BTreeMap<String, PinBumpSpec>,
     pub checks: HashMap<String, CheckCommand>,
 }
 
+/// One recorded verdict at a commit, as [`head_verdicts`] reads it.
 #[derive(Debug, Clone)]
 pub(crate) struct CollectedVerdict {
     pub check: String,
     pub platform: String,
+    /// The commit the alias names. Only the head's own aliases count.
     pub commit_sha: String,
     pub observation_id: String,
+    /// `fresh` (this commit ran it) or `cached` (an identical-input verdict
+    /// was reused at this commit).
     pub disposition: String,
     pub passed: bool,
     pub failure_kind: Option<String>,
     pub parsed: Option<ParsedCheckResult>,
 }
 
+/// Everything [`evaluate`] decides from.
 #[derive(Debug, Clone)]
 pub(crate) struct PinBumpInputs {
     pub target_branch: String,
     pub base_branch: String,
     pub policy: HumanBaseMergePolicyReadState,
+    /// The source bookmark's commit: the commit verified and the commit landed.
     pub head: Result<String, String>,
+    /// The PR's own changes (merge base to head), with status.
     pub changed_files: Result<Vec<GraphFileChange>, String>,
+    /// Where the head forked from the target, and the target's tip now. A bump
+    /// is proven only against the base it was verified on, so the two must be
+    /// the same commit.
     pub merge_base: Result<String, String>,
     pub target_tip: Result<String, String>,
     pub base_config: Result<BaseGateConfig, String>,
+    /// The pin text at the target tip and at the head; `Ok(None)` when absent.
     pub base_pin: Result<Option<String>, String>,
     pub head_pin: Result<Option<String>, String>,
     pub verdicts: Result<Vec<CollectedVerdict>, String>,
@@ -67,6 +96,7 @@ impl fmt::Display for PinSide {
     }
 }
 
+/// Why a merge is not an admissible pin bump, in evaluation order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum PinBumpRefusal {
     NotBaseLanding {
@@ -76,6 +106,7 @@ pub(crate) enum PinBumpRefusal {
     PolicyNotDisabled {
         state: String,
     },
+    /// A fact the gate needs could not be read. Not a judgment about the bump.
     EvidenceUnavailable {
         what: &'static str,
         error: String,
@@ -229,6 +260,7 @@ impl fmt::Display for PinBumpRefusal {
     }
 }
 
+/// One verdict the accepted bump rests on.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct VerdictCitation {
     pub check: String,
@@ -237,6 +269,7 @@ pub(crate) struct VerdictCitation {
     pub disposition: String,
 }
 
+/// What an accepted bump proved, recorded on the merge journal's outcome row.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PinBumpEvidence {
     pub tool: String,
@@ -265,12 +298,16 @@ impl fmt::Display for PinBumpEvidence {
     }
 }
 
+/// One (check, platform) pair whose verdict the bump requires.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RequiredVerdict {
     pub check: String,
     pub platform: String,
 }
 
+/// The changed file a bump consists of, when the change has the shape of one:
+/// exactly one entry, and that entry a modification. An added, deleted, or
+/// renamed pin is not a bump.
 fn sole_modified_path(files: &[GraphFileChange]) -> Option<&str> {
     match files {
         [only] if only.status == "modified" => Some(only.path.as_str()),
@@ -286,6 +323,11 @@ fn spec_for_path<'a>(config: &'a BaseGateConfig, path: &str) -> Option<(&'a str,
         .map(|(tool, spec)| (tool.as_str(), spec))
 }
 
+/// Every (check, platform) the spec requires: each of its `checks` on each of
+/// its `platforms`. Or why a required check cannot be evidenced at all: the
+/// spec names no platform, or a check does not trust a verdict from one of
+/// them (its `verdictPlatforms`; absent means any platform, which is no
+/// statement about the platforms a bump ships to).
 fn required_verdicts(
     spec: &PinBumpSpec,
     checks: &HashMap<String, CheckCommand>,
@@ -341,7 +383,9 @@ fn required_verdicts(
         .collect())
 }
 
+/// Decide whether a merge is an admissible pin bump. See the module docs.
 pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBumpRefusal> {
+    // 1. Only a landing on the project base branch is a bump.
     if inputs.target_branch != inputs.base_branch {
         return Err(PinBumpRefusal::NotBaseLanding {
             target: inputs.target_branch.clone(),
@@ -349,6 +393,9 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
         });
     }
 
+    // 2. The precondition reads the policy itself, independently of the
+    //    ordinary policy gate, so approval machinery added there later can
+    //    never silently open this path.
     match &inputs.policy {
         HumanBaseMergePolicyReadState::Available { policy }
             if policy.state == HumanBaseMergePolicyState::Disabled => {}
@@ -364,6 +411,7 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
         }
     }
 
+    // 3. Exactly one modified file.
     let head = inputs
         .head
         .as_ref()
@@ -391,6 +439,8 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
         });
     };
 
+    // 4. The head carries the target tip, so the verdicts at the head ran
+    //    against exactly the code the bump lands onto.
     let merge_base =
         inputs
             .merge_base
@@ -414,6 +464,7 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
         });
     }
 
+    // 5. That file is a pin the BASE revision configures.
     let config =
         inputs
             .base_config
@@ -428,9 +479,11 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
         });
     };
 
+    // 6. Both sides parse as pins.
     let base_pin = parse_pin(PinSide::Base, &inputs.base_pin)?;
     let head_pin = parse_pin(PinSide::Head, &inputs.head_pin)?;
 
+    // 7. Frozen fields are untouched.
     for field in &spec.frozen {
         let before = base_pin.object.get(field);
         let after = head_pin.object.get(field);
@@ -446,6 +499,7 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
         }
     }
 
+    // 8. The version moves forward, to a stable release.
     let forward = compare_versions(&head_pin.version, &base_pin.version).map_err(|error| {
         PinBumpRefusal::PinUnreadable {
             side: PinSide::Head,
@@ -472,6 +526,7 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
         });
     }
 
+    // 9. The BASE pin's skip list is authoritative: a bump cannot unskip itself.
     if base_pin
         .skip
         .iter()
@@ -482,6 +537,7 @@ pub(crate) fn evaluate(inputs: &PinBumpInputs) -> Result<PinBumpEvidence, PinBum
         });
     }
 
+    // 10. Every required (check, platform) passed, verified, at this head.
     let required = required_verdicts(spec, &config.checks)?;
     let verdicts =
         inputs
@@ -602,6 +658,10 @@ fn parse_version(version: &str) -> Result<(Vec<u64>, Option<&str>), String> {
     Ok((parts, pre))
 }
 
+/// Order two pin versions: dot-separated numeric components (a missing
+/// component counts as zero), then a release outranks any pre-release of the
+/// same numbers, and two pre-release tails compare numerically aware. The
+/// same rule as `compareVersions` in scripts/codex-pin.ts.
 pub(crate) fn compare_versions(left: &str, right: &str) -> Result<Ordering, String> {
     let (left_parts, left_pre) = parse_version(left)?;
     let (right_parts, right_pre) = parse_version(right)?;
@@ -622,6 +682,9 @@ pub(crate) fn compare_versions(left: &str, right: &str) -> Result<Ordering, Stri
     })
 }
 
+/// Compare two strings run by run, digit runs by value: `rc.10` follows
+/// `rc.9`, and a digit run sorts before a letter run, as a numeric collation
+/// does.
 fn compare_numeric_aware(left: &str, right: &str) -> Ordering {
     fn runs(text: &str) -> Vec<&str> {
         let mut runs = Vec::new();
@@ -657,6 +720,20 @@ fn compare_numeric_aware(left: &str, right: &str) -> Ordering {
     left_runs.len().cmp(&right_runs.len())
 }
 
+/// The newest verdict recorded AT `head_commit` for each required (check,
+/// platform).
+///
+/// Reads commit aliases, so a `cached` alias counts: the engine records one
+/// only when an identical-input verdict answered this exact commit. A row for
+/// any other commit never counts, which is what makes a verdict on the PR's
+/// parent "stale" rather than evidence. When several machines recorded a
+/// verdict on one platform, the most recently evaluated decides, except that a
+/// newer run that ended without a verdict never hides one (the rule
+/// [`cairn_core::execution::checks_status::select_lane_row`] states). The parsed
+/// result that decides verified-vs-unverified lives on the verdict cache row
+/// projected from the observation; when that row has since moved on to a newer
+/// observation the verdict reads as having no structured result, which fails
+/// closed.
 pub(crate) async fn head_verdicts(
     db: &LocalDb,
     project_id: &str,
@@ -696,6 +773,13 @@ fn answers_the_lane(verdict: &CollectedVerdict) -> bool {
     .answers_the_lane()
 }
 
+/// Every verdict recorded AT `commit` for each of `checks`, newest first within
+/// a check, from any machine and any cadence (a lane, a manual whole-suite
+/// run, a reuse aliased to this commit).
+///
+/// The one reader of "what was recorded at this commit": the `pinBump`
+/// precondition takes the newest per platform from it. A row whose
+/// observation names no platform reads with an empty one.
 async fn commit_verdicts(
     db: &LocalDb,
     project_id: &str,
@@ -760,9 +844,14 @@ fn base_gate_config(text: Option<String>) -> Result<BaseGateConfig, String> {
     })
 }
 
+/// Why a Workspace-held project cannot admit a pin bump.
 pub(crate) const WORKSPACE_PIN_BUMPS_UNSUPPORTED: &str =
     "pin-bump admission reads its gate and verdicts per code commit and does not yet resolve a Workspace-governed revision";
 
+/// The gate config `source` governs at the target `tip`. A pin bump is admitted
+/// only on check verdicts read per code commit, which does not name the store
+/// revision a Workspace project's verdicts are governed by. So it is refused
+/// here, before its stored definitions are read, and no verdict can satisfy it.
 fn read_base_gate_config(
     source: &cairn_core::config::project_source::ProjectConfigSource<'_>,
     tip: &str,
@@ -794,6 +883,9 @@ fn read_base_gate_config(
     .and_then(base_gate_config)
 }
 
+/// Read everything [`evaluate`] needs from the shared jj store and the verdict
+/// tables. Never fails: each fallible read is carried as a `Result` for the
+/// evaluator to report at the step that needs it.
 pub(crate) async fn collect_inputs(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -801,20 +893,20 @@ pub(crate) async fn collect_inputs(
     base_branch: &str,
     policy: HumanBaseMergePolicyReadState,
 ) -> PinBumpInputs {
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let store = cairn_core_base::jj::project_store_dir(
+    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = cairn_core::internal::jj::project_store_dir(
         &orch.config_dir,
         Path::new(&merge_context.mr.repo_path),
     );
     let resolve = |branch: &str| {
-        cairn_core_base::jj::bookmark_commit_checked(&jj, &store, branch)?
+        cairn_core::internal::jj::bookmark_commit_checked(&jj, &store, branch)?
             .ok_or_else(|| format!("the bookmark `{branch}` does not exist in the store"))
     };
     let head = resolve(&merge_context.source_branch);
     let target_tip = resolve(&merge_context.target_branch);
 
     let merge_base = match (&head, &target_tip) {
-        (Ok(head), Ok(target_tip)) => cairn_core_base::jj::revset_commit_checked(
+        (Ok(head), Ok(target_tip)) => cairn_core::internal::jj::revset_commit_checked(
             &jj,
             &store,
             &format!("heads(::{head} & ::{target_tip})"),
@@ -826,7 +918,7 @@ pub(crate) async fn collect_inputs(
     };
     let changed_files = match (&head, &merge_base) {
         (Ok(head), Ok(merge_base)) => {
-            cairn_core_base::jj::logical_changed_files(&jj, &store, merge_base, head)
+            cairn_core::internal::jj::logical_changed_files(&jj, &store, merge_base, head)
                 .map_err(|error| format!("jj could not diff {merge_base}..{head}: {error}"))
         }
         (Err(error), _) | (_, Err(error)) => Err(error.clone()),
@@ -834,6 +926,8 @@ pub(crate) async fn collect_inputs(
     let config = ProjectSourceContext::load_in(db, &orch.config_dir, &merge_context.project_id)
         .await
         .map_err(|error| format!("the project's config source could not be selected: {error}"));
+    // A refused base config leaves nothing matched, so no pin and no verdict is
+    // collected for it below.
     let base_config = target_tip.clone().and_then(|tip| {
         let config = config.as_ref().map_err(Clone::clone)?;
         read_base_gate_config(
@@ -856,7 +950,9 @@ pub(crate) async fn collect_inputs(
         revision
             .as_ref()
             .map_err(Clone::clone)
-            .and_then(|revision| cairn_core_base::jj::text_at_revision(&jj, &store, revision, path))
+            .and_then(|revision| {
+                cairn_core::internal::jj::text_at_revision(&jj, &store, revision, path)
+            })
     };
     let (base_pin, head_pin, required) = match &matched {
         Some((spec, required)) => (
@@ -921,6 +1017,9 @@ pinBumps:
         base_gate_config(Some(yaml.to_string())).unwrap()
     }
 
+    /// The repository's own `.cairn/config.yaml`: every `pinBumps` entry
+    /// names a pin that exists and resolves the verdicts it requires, so a
+    /// misconfigured spec fails here instead of refusing a real bump.
     #[test]
     fn every_repository_pin_bump_resolves_its_required_verdicts() {
         let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../..");
@@ -1062,6 +1161,7 @@ pinBumps:
         let base_config = read_base_gate_config(&source, TIP, &Tree);
         let error = base_config.clone().unwrap_err();
         assert!(error.contains(WORKSPACE_PIN_BUMPS_UNSUPPORTED), "{error}");
+        // Every other input is the admissible bump, all green at the head.
         let mut workspace = inputs();
         workspace.base_config = base_config;
         assert!(matches!(
@@ -1103,6 +1203,7 @@ pinBumps:
     fn pin_bump_refuses_a_non_base_target() {
         let mut inputs = inputs();
         inputs.target_branch = "agent/cairn-1-coordinator-0".to_string();
+        // Also policy-enabled: the base-landing condition is evaluated first.
         inputs.policy = HumanBaseMergePolicyReadState::from_stored(
             r#"{"version":1,"state":"enabled","approval_enrollment_id":"cae_1"}"#,
         );
@@ -1230,6 +1331,7 @@ pinBumps:
     fn pin_bump_refuses_a_version_the_base_skip_list_holds_back() {
         let mut inputs = inputs();
         inputs.base_pin = pin("0.163.0", 1, &["0.164.0"]);
+        // The head clearing its own skip list changes nothing: base is authoritative.
         inputs.head_pin = pin("0.164.0", 1, &[]);
         assert_eq!(
             refuse(inputs),
@@ -1355,6 +1457,8 @@ pinBumps:
 
     #[test]
     fn pin_bump_requires_only_the_spec_platforms_however_wide_the_trust_set() {
+        // A check that also trusts Windows does not make a bump need a Windows
+        // verdict: the spec's platforms decide what must be proven.
         let mut inputs = inputs();
         inputs.base_config = Ok(config(&CONFIG.replace(
             "verdictPlatforms: [macos, linux]",
@@ -1426,6 +1530,7 @@ pinBumps:
         ran_at: i64,
     }
 
+    /// Observations are immutable, so a death's kind is written with the row.
     async fn record_with_failure_kind(
         db: &LocalDb,
         observation: Observation<'_>,
@@ -1507,6 +1612,8 @@ pinBumps:
         .unwrap();
     }
 
+    /// A newer run on the same platform that died without a verdict does not
+    /// stand in for the verdict an earlier run recorded at the head.
     #[tokio::test]
     async fn pin_bump_head_verdicts_keep_a_verdict_over_a_newer_run_without_one() {
         let db = verdict_db().await;

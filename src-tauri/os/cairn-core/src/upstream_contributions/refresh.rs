@@ -42,8 +42,8 @@ use cairn_db::storage::upstream_contributions::{
 use super::github;
 use crate::github::cli::UpstreamRepo;
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbResult, LocalDb, TrackedConnection};
 use crate::transitions::Resolution;
-use cairn_core_base::storage::{DbResult, LocalDb, TrackedConnection};
 
 /// Reconcile the current round and any pending settlement left by an earlier poll.
 pub(super) async fn settle_observation(
@@ -241,7 +241,7 @@ impl Steward for OrchSteward<'_> {
     type Hold = crate::issues::crud::IssueResolutionGuard;
 
     async fn hold(&self, issue_id: &str) -> Result<Self::Hold, String> {
-        let db = cairn_core_base::issues::queries::owning_db_for_issue(&self.orch.db, issue_id)
+        let db = crate::issues::crud::owning_db_for_issue(&self.orch.db, issue_id)
             .await
             .map_err(|error| error.to_string())?;
         Ok(crate::issues::crud::lock_resolution(&db, issue_id).await)
@@ -636,7 +636,7 @@ mod tests {
     use std::cell::{Cell, RefCell};
 
     use super::*;
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
 
     /// Only upstream's merge or close resolves the steward; an open PR, which
     /// is what a completed round leaves, resolves nothing.

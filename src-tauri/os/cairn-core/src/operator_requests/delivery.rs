@@ -11,8 +11,8 @@ use serde_json::json;
 use crate::agent_process::stream::{TranscriptEvent, TranscriptJson};
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use crate::transcripts::stream_store::{insert_event_conn, EventInsert};
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
 
 static KICK: std::sync::LazyLock<tokio::sync::Notify> =
     std::sync::LazyLock::new(tokio::sync::Notify::new);
@@ -175,7 +175,7 @@ async fn thread_target(
     home: &cairn_uri::ThreadHome,
 ) -> Result<(Arc<LocalDb>, String), String> {
     let db = orch.db.for_project(project).await;
-    let id = cairn_core_base::threads::address::thread_id_by_home(&db, project, home)
+    let id = crate::threads::thread_id_by_home(&db, project, home)
         .await
         .map_err(|e| e.to_string())?
         .ok_or("request destination thread is not readable")?;
@@ -293,7 +293,7 @@ enum Filer {
 }
 
 async fn filer(orch: &Orchestrator, run_id: &str) -> Result<Filer, String> {
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|e| e.to_string())?;
     let run = run_id.to_string();
@@ -332,7 +332,7 @@ async fn filer(orch: &Orchestrator, run_id: &str) -> Result<Filer, String> {
         _ => {}
     }
     // The outcome reaches the node's current session, not the filing one.
-    let run_id = cairn_core_base::jobs::queries::latest_run_id_for_job(&db, &job_id)
+    let run_id = crate::jobs::queries::latest_run_id_for_job(&db, &job_id)
         .await
         .unwrap_or_else(|| run_id.to_string());
     Ok(Filer::Live { db, job_id, run_id })
@@ -776,7 +776,7 @@ async fn deliver_withdrawal(orch: &Orchestrator, intent: &RequestOutbox) -> Resu
             .map_err(|e| format!("Invalid withdrawal delivery: {e}"))?;
     let uri = payload_str(intent, "request_uri")?;
     let line = super::wait::render_withdrawal(uri, &withdrawal);
-    let db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .map_err(|e| e.to_string())?;
     let run = run_id.to_string();
@@ -907,7 +907,7 @@ async fn deliver_reference(orch: &Orchestrator, intent: &RequestOutbox) -> Resul
                 .emitter
                 .emit("db-change", json!({"table":"messages","action":"insert"}))?;
             let run_id = payload_str(intent, "run_id")?.to_string();
-            let db = cairn_core_base::routing::owning_db_for_run(&orch.db, &run_id)
+            let db = crate::execution::routing::owning_db_for_run(&orch.db, &run_id)
                 .await
                 .map_err(|e| e.to_string())?;
             (db, run_id)
@@ -1025,16 +1025,13 @@ mod tests {
 
     fn orchestrator_for_delivery(db: Arc<LocalDb>) -> Orchestrator {
         let root = tempfile::tempdir().unwrap().keep();
-        let state = Arc::new(cairn_core_base::db::DbState::new(
+        let state = Arc::new(crate::db::DbState::new(
             db,
-            Arc::new(
-                cairn_core_base::storage::SearchIndex::open_or_create(root.join("search.db"))
-                    .unwrap(),
-            ),
+            Arc::new(crate::storage::SearchIndex::open_or_create(root.join("search.db")).unwrap()),
         ));
         Orchestrator::builder(
             state,
-            Arc::new(cairn_core_base::services::testing::TestServicesBuilder::new().build()),
+            Arc::new(crate::services::testing::TestServicesBuilder::new().build()),
             root,
             crate::surface_testing::surface_ports(),
         )

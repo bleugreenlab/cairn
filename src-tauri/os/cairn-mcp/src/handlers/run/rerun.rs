@@ -17,7 +17,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::ledger::{self, StoredPayload};
 use cairn_core::internal::runs::batches::types::{RunPatch, RunPayload};
 use cairn_core::internal::runs::owned_wait::{resolve_batch_handle, BatchHandleUse};
-use cairn_core_base::text_edits::text_replacement::TextReplacement;
+use cairn_core::internal::text_edits::text_replacement::TextReplacement;
 
 /// What a re-run came from, for its ledger row and its result's first line.
 #[derive(Debug, Clone, PartialEq)]
@@ -56,16 +56,17 @@ pub(super) async fn expand(
     if !payload.commands.is_empty() {
         return Err("A run call takes `commands` or `from`, never both: `from` re-runs a recorded batch's own items (edit them with `patch`), and `commands` names new ones. Nothing ran.".into());
     }
-    let (context, _) = cairn_core_base::run_context::lookup_run_routed(
+    let (context, _) = cairn_core::internal::callback::run_context::lookup_run_routed(
         &orch.db, request,
     )
     .await
     .map_err(|_| {
         format!("`from` names a batch relative to the agent run that recorded it, and this call belongs to none, so `{from}` cannot be found. Nothing ran.")
     })?;
-    let home = cairn_core_base::run_context::lookup_home_uri_routed(&orch.db, request)
-        .await
-        .ok();
+    let home =
+        cairn_core::internal::callback::run_context::lookup_home_uri_routed(&orch.db, request)
+            .await
+            .ok();
     let source = resolve_batch_handle(
         orch,
         &from,
@@ -116,7 +117,7 @@ pub(super) async fn expand(
 
 /// Why a batch that resolved has no payload to re-run.
 async fn absent_payload(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     request_id: &str,
     from: &str,
 ) -> String {

@@ -1,3 +1,14 @@
+//! The OpenAI Images API: `POST {base}/images/generations` (JSON) for a
+//! prompt alone, and `POST {base}/images/edits` (multipart) when there are
+//! input images, the first of which a mask applies to.
+//!
+//! One wire, many servers: OpenAI itself, and every OpenAI-compatible image
+//! front (LocalAI, vLLM-Omni, SGLang diffusion, the stable-diffusion.cpp
+//! server). Nothing here branches on which one it is talking to. Replies
+//! carry base64 images without a media type (the caller sniffs it), an
+//! optional `revised_prompt`, and token usage; some compatible servers answer
+//! with `url` only unless `response_format: b64_json` is sent.
+
 pub mod wire;
 
 #[cfg(test)]
@@ -11,13 +22,17 @@ use serde_json::{json, Map, Value};
 use crate::{http, merge_extras, sniff, ImageWireError, ImagesEndpoint};
 use wire::ImagesResponse;
 
+/// The body and form keys the typed request owns.
 pub const CORE_KEYS: &[&str] = &["model", "prompt", "n", "size", "image", "image[]", "mask"];
 
+/// What one call asks for, already admitted by the caller.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generation<'a> {
     pub model: &'a str,
     pub prompt: &'a str,
+    /// Omitted when 1, the API default.
     pub n: u32,
+    /// `1024x1536`; `None` leaves the server to pick.
     pub size: Option<String>,
 }
 
@@ -36,6 +51,7 @@ impl Generation<'_> {
     }
 }
 
+/// The generations body: `extras` under the typed fields.
 pub fn generations_body(
     generation: &Generation<'_>,
     extras: &Map<String, Value>,
@@ -43,12 +59,15 @@ pub fn generations_body(
     merge_extras(generation.core(), extras, CORE_KEYS).map(Value::Object)
 }
 
+/// One image in a multipart form.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ImagePart {
     pub bytes: Vec<u8>,
     pub media_type: String,
 }
 
+/// An edits request before it becomes a multipart body, so it can be
+/// inspected: text fields in order, then the images, then the mask.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EditsForm {
     pub fields: Vec<(String, String)>,
@@ -56,6 +75,9 @@ pub struct EditsForm {
     pub mask: Option<ImagePart>,
 }
 
+/// The edits form. `images` are sent in order (an edit's base first, since a
+/// mask applies to the first image), one as `image` and several as
+/// `image[]`, which is how OpenAI's own SDKs send them.
 pub fn edits_form(
     generation: &Generation<'_>,
     images: Vec<ImagePart>,
@@ -123,6 +145,7 @@ fn part(image: ImagePart, filename: String) -> Result<Part, ImageWireError> {
         })
 }
 
+/// Post a generation and read its reply.
 pub fn post_generations(
     endpoint: &ImagesEndpoint,
     body: &Value,
@@ -135,6 +158,7 @@ pub fn post_generations(
     read(&http::send(request, &endpoint.provider_name)?)
 }
 
+/// Post an edit and read its reply.
 pub fn post_edits(
     endpoint: &ImagesEndpoint,
     form: EditsForm,
@@ -147,6 +171,7 @@ pub fn post_edits(
     read(&http::send(request, &endpoint.provider_name)?)
 }
 
+/// Decode an Images API reply body.
 pub fn read(text: &str) -> Result<ImagesResponse, ImageWireError> {
     http::read(text, "Images API reply")
 }

@@ -17,16 +17,17 @@
 //! **A firing is its own fact, delivered as a receipt.** When a boot contains
 //! the target, the evaluator spends the subscription and writes one delivery
 //! receipt, `rebuild-wake:<subscription id>`, in one transaction; the fact
-//! log's drain delivers it like every other receipt. The key is unique because
-//! the subscription is one-shot, so a later boot finds nothing pending and a
-//! retry is refused by the receipt itself. The firing cannot simply join the
-//! boot's project-wide rebuild notice: that notice exists only for a boot that
-//! changed builds, and the subscriber may already have read it passively. So
-//! the firing's receipt *references* the notice's row when the boot has one for
-//! the subscriber's project, and the drain carries a recipient's receipts for
-//! one row in one message at their loudest level, framed `[<project> ·
-//! rebuild] …`. With no notice it renders the firing's own words from the
-//! facts its receipt keeps (`fact_json`).
+//! log's drain delivers it like every other receipt (camp design, cairn/6255
+//! §3). The key is unique because the subscription is one-shot, so a later
+//! boot finds nothing pending and a retry is refused by the receipt itself.
+//! The firing cannot simply join the boot's base-camp rebuild fact: that fact
+//! exists only for a boot that changed builds, and a base camp member may
+//! already have read it passively. So the firing's receipt *references* the
+//! camp fact's row when the boot has one for the subscriber's project, and
+//! the drain carries a recipient's receipts for one row in one message at
+//! their loudest level, framed `From camp base: …`. With no camp fact it
+//! renders the firing's own words
+//! from the facts its receipt keeps (`fact_json`).
 //!
 //! A recipient that cannot take the wake now (a closed thread, a resolved
 //! issue) keeps the receipt queued, listed on its `/wakes`, and receives it
@@ -43,7 +44,7 @@
 //! waiting threads does not launch them all in one burst. A project whose
 //! subscription this boot fires is told about the rebuild even when it sits
 //! outside the announcement's activity window, so its subscriber's line is
-//! the project notice's.
+//! the camp's.
 //!
 //! **Resolved once, at subscribe.** `contains` takes what a rebuild request's
 //! `requirements.commits` takes (a full id, a prefix of one, a branch or a
@@ -73,7 +74,7 @@ use cairn_common::adjustment::Adjustment;
 use crate::orchestrator::build_change::BuildChange;
 use crate::orchestrator::Orchestrator;
 use crate::runs::branch::{commit_revision, not_reachable_on_main, CommitRefusal};
-use cairn_core_base::storage::{RowExt, WakeMatch, WakeWindow};
+use crate::storage::{RowExt, WakeMatch, WakeWindow};
 
 use super::store::{fact_clause_ref, list_subscriptions_for_job, subscribe_one_shot};
 use super::types::*;
@@ -84,12 +85,11 @@ pub const RUNNER_BOOTED: &str = "runner_booted";
 /// What a firing's receipt key opens with; the subscription id follows.
 pub const REBUILD_WAKE_KEY_PREFIX: &str = "rebuild-wake:";
 
-/// The wake source a firing rides under when its boot has no project notice
-/// for the subscriber's project to ride beside.
+/// The wake source a firing rides under when its boot has no camp fact for
+/// the subscriber's project to ride beside.
 pub const REBUILD_WAKE_SOURCE: &str = "rebuild_wake";
 
-/// The row id a firing's wake stores when its boot has no project notice: no
-/// row.
+/// The row id a firing's wake stores when its boot has no camp fact: no row.
 /// `fact_log_wakes.first_row_id` is NOT NULL, so the firing's own wake source
 /// ([`REBUILD_WAKE_SOURCE`]) holds this sentinel; the drain renders such a
 /// wake from its receipt alone and never reads it as a row (pinned in the
@@ -106,7 +106,7 @@ pub fn rebuild_wake_key(subscription_id: &str) -> String {
 const BOOT_DELIVERY_SPACING: Duration = Duration::from_secs(3);
 
 /// The window a firing's wake is folded with: due at once, and never pulled
-/// earlier than the notice's wake it may join was already due.
+/// earlier than the camp wake it may join was already due.
 const FIRING_WINDOW: WakeWindow = WakeWindow {
     settle_ms: 0,
     max_window_ms: 60_000,
@@ -120,9 +120,9 @@ pub struct RunnerBoot {
     pub build_id: String,
     /// The full commit the build was made from; `None` for an unstamped build.
     pub source_commit: Option<String>,
-    /// The rebuild notice this boot owes projects, when it changed builds
-    /// (or an earlier boot's notice is still owed). Its project notices are
-    /// what a firing on this boot rides beside.
+    /// The rebuild notice this boot owes base camps, when it changed builds
+    /// (or an earlier boot's notice is still owed). Its camp facts are what a
+    /// firing on this boot rides beside.
     pub build_change: Option<BuildChange>,
 }
 
@@ -299,7 +299,7 @@ impl Containment for StoreContainment<'_> {
     ) -> BoxFuture<'a, Result<bool, String>> {
         Box::pin(async move {
             let db = self.orch.db.for_project(project).await;
-            let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
+            let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
             let store =
                 crate::runs::branch::resolve_for_project_read(self.orch, &project_id, "main")
                     .await?
@@ -317,7 +317,7 @@ impl Containment for StoreContainment<'_> {
     ) -> BoxFuture<'a, Result<String, CommitRefusal>> {
         Box::pin(async move {
             let db = self.orch.db.for_project(project).await;
-            let project_id = cairn_core_base::run_context::project_id_by_key(&db, project)
+            let project_id = crate::callback::run_context::project_id_by_key(&db, project)
                 .await
                 .map_err(CommitRefusal::Unresolvable)?;
             crate::runs::branch::resolve_project_commit(self.orch, &project_id, revision).await
@@ -608,7 +608,7 @@ pub struct RebuildFiring {
 }
 
 impl RebuildFiring {
-    /// The firing in its own words, for a boot with no project notice to frame it.
+    /// The firing in its own words, for a boot with no camp fact to frame it.
     pub fn render(&self) -> String {
         let booted =
             crate::clock::stamp(self.booted_at).unwrap_or_else(|| self.booted_at.to_string());
@@ -681,7 +681,7 @@ async fn judge(
 
 /// The project a subscriber job belongs to, as (id, key).
 async fn subscriber_project(orch: &Orchestrator, job_id: &str) -> Option<(String, String)> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .ok()?;
     db.query_opt(
@@ -694,10 +694,10 @@ async fn subscriber_project(orch: &Orchestrator, job_id: &str) -> Option<(String
     .flatten()
 }
 
-/// The row of `boot`'s rebuild notice for a project, if the boot owes one.
-/// `mint` tells a project the announcement passed over (one outside its
-/// activity window) now, so a firing on this boot rides beside its notice.
-async fn boot_notice_fact(
+/// The row of `boot`'s base-camp rebuild fact for a project, if the boot owes
+/// one. `mint` tells a project the announcement passed over (one outside its
+/// activity window) now, so a firing on this boot rides beside its camp fact.
+async fn boot_camp_fact(
     orch: &Orchestrator,
     boot: &RunnerBoot,
     project_id: &str,
@@ -711,7 +711,7 @@ async fn boot_notice_fact(
             .local
             .query_opt_i64(
                 "SELECT id FROM fact_log WHERE source = ?1 AND identity = ?2 LIMIT 1",
-                params![crate::project_notice::PROJECT_NOTICE, identity.as_str()],
+                params![crate::camps::CAMP_NOTICE, identity.as_str()],
             )
             .await
             .ok()
@@ -729,7 +729,7 @@ async fn boot_notice_fact(
         Ok(Some(id)) => Some(id),
         Ok(None) => find().await,
         Err(error) => {
-            log::warn!("could not tell {project_key} about the rebuild: {error}");
+            log::warn!("could not tell {project_key}'s base camp about the rebuild: {error}");
             None
         }
     }
@@ -738,23 +738,23 @@ async fn boot_notice_fact(
 /// Spend `subscription` and queue its firing's receipt, in one transaction.
 ///
 /// `not_before_ms` is the drain's pacing: the wake carrying the receipt comes
-/// due no earlier. `mint_notice` is set for a boot-time firing, which tells
-/// the subscriber's project about the rebuild if the announcement passed it
-/// over.
+/// due no earlier. `mint_camp_fact` is set for a boot-time firing, which tells
+/// the subscriber's project's base camp about the rebuild if the announcement
+/// passed it over.
 async fn fire(
     orch: &Orchestrator,
     boot: &RunnerBoot,
     subscription: &WakeSubscription,
     firing: &RebuildFiring,
     not_before_ms: Option<i64>,
-    mint_notice: bool,
+    mint_camp_fact: bool,
 ) -> Result<RebuildEvaluation, String> {
     let db = &orch.db.local;
     let recipient =
         cairn_attention::wakes::stable_recipient_for_job(db, &subscription.job_id).await?;
     let project = subscriber_project(orch, &subscription.job_id).await;
-    let notice_row = match &project {
-        Some((id, key)) => boot_notice_fact(orch, boot, id, key, mint_notice).await,
+    let camp_row = match &project {
+        Some((id, key)) => boot_camp_fact(orch, boot, id, key, mint_camp_fact).await,
         None => None,
     };
     let muted = subscription.state == WakeSubscriptionState::Muted;
@@ -773,15 +773,15 @@ async fn fire(
     let project_id = project.map(|(id, _)| id);
     let matched = WakeMatch {
         recipient_key: candidate.recipient.key(),
-        source: if notice_row.is_some() {
-            crate::project_notice::PROJECT_NOTICE.to_string()
+        source: if camp_row.is_some() {
+            crate::camps::CAMP_NOTICE.to_string()
         } else {
             REBUILD_WAKE_SOURCE.to_string()
         },
         clause_ref: subscription.source_ref.clone().unwrap_or_default(),
         level: level.as_str().to_string(),
         project_id: project_id.clone(),
-        row_id: notice_row.unwrap_or(NO_FACT_ROW),
+        row_id: camp_row.unwrap_or(NO_FACT_ROW),
         at_ms: chrono::Utc::now().timestamp_millis(),
     };
     let fact_key = rebuild_wake_key(&subscription.id);
@@ -811,7 +811,7 @@ async fn fire(
                     fact_key: &fact_key,
                     candidate: &candidate,
                     project_id: project_id.as_deref(),
-                    fact_row_id: notice_row,
+                    fact_row_id: camp_row,
                     fact_json: Some(&fact_json),
                 };
                 let (write, _) = cairn_attention::wakes::queue_receipt_conn(
@@ -907,8 +907,8 @@ impl RebuildSubscribeOutcome {
 /// Without the immediate check a thread waiting on a commit that is already
 /// running would wait for a rebuild that may never carry anything newer. The
 /// immediate firing is the boot firing's: the subscription is spent and its
-/// receipt queued in one transaction, beside the current boot's project
-/// notice when there is one, and the drain delivers it at wake.
+/// receipt queued in one transaction, beside the current boot's camp fact
+/// when there is one, and the drain delivers it at wake.
 pub async fn subscribe_rebuild_once(
     orch: &Orchestrator,
     subscriber_job_id: &str,

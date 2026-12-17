@@ -46,7 +46,7 @@
 //! stop or restart under the stopping rule.
 
 use crate::orchestrator::attention_push::Wake;
-use cairn_core_base::storage::{DbResult, RowExt, TrackedConnection};
+use crate::storage::{DbResult, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
 /// What the rounds rule made of one recipient's copy of a direct message.
@@ -444,13 +444,13 @@ async fn single_text(conn: &TrackedConnection, sql: &str, arg: &str) -> DbResult
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
 
     /// One `build` execution: a builder, its reviewer bounded at six rounds,
     /// and the thread that filed the issue. The reviewer has taken its first
     /// turn, so round 1 is under way.
     async fn execution(name: &str) -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db(name).await;
+        let db = crate::storage::migrated_test_db(name).await;
         let snapshot = serde_json::json!({
             "recipe": { "nodes": [
                 { "id": "builder-node", "agentConfig": { "agentConfigId": "build" } },

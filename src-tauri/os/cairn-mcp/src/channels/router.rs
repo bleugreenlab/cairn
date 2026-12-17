@@ -29,9 +29,9 @@ use cairn_core::internal::{
         generation_cache::{GateInputGenerations, GateKind, GenerationCache},
         Orchestrator,
     },
+    storage::{LocalDb, RowExt},
 };
 use cairn_core::routes::{ChannelSubmission, RouteFact};
-use cairn_core_base::storage::{LocalDb, RowExt};
 
 /// The longest a router sleeps with nothing announced and nothing due.
 ///
@@ -2221,7 +2221,7 @@ impl ChannelRouter {
         let sender_name = channel_sender_name(self.provider_id);
         match target {
             BindingTarget::Thread { project, name } => {
-                let thread_id = cairn_core_base::threads::address::thread_id_by_home(
+                let thread_id = cairn_core::threads::thread_id_by_home(
                     &db,
                     project,
                     &cairn_uri::ThreadHome::top(name.clone()),
@@ -4993,7 +4993,7 @@ async fn load_questions(db: &LocalDb) -> Result<Vec<Gate>, String> {
                 // the ask key match the push by construction.
                 let question_uri = match (job_id.as_deref(), segment.as_deref()) {
                     (Some(job_id), Some(segment)) => {
-                        cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id)
+                        cairn_core::jobs::queries::home_uri_for_job_conn(conn, job_id)
                             .await?
                             .and_then(|home| {
                                 cairn_core::authorization::prompts::question_uri_under_home(
@@ -5008,7 +5008,7 @@ async fn load_questions(db: &LocalDb) -> Result<Vec<Gate>, String> {
                 let ask_key = question_uri.as_deref().map(|uri| format!("question:{uri}"));
                 let target_uri = question_uri.as_deref().and_then(routed_gate_target);
                 let questions: Vec<StoredQuestion> = serde_json::from_str(&questions_json)
-                    .map_err(|e| cairn_core_base::storage::DbError::Row(e.to_string()))?;
+                    .map_err(|e| cairn_core::internal::storage::DbError::Row(e.to_string()))?;
                 for (index, question) in questions.into_iter().enumerate() {
                     let text = match &question_uri {
                         Some(uri) => format!("{}\n\n{}", question.question, uri),
@@ -5105,7 +5105,7 @@ async fn load_permissions(db: &LocalDb) -> Result<Vec<Gate>, String> {
                     }
                     _ => match (job_id.as_deref(), segment.as_deref()) {
                         (Some(job_id), Some(segment)) => {
-                            cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id)
+                            cairn_core::jobs::queries::home_uri_for_job_conn(conn, job_id)
                                 .await?
                                 .map(|home| format!("{home}/permissions/{segment}"))
                         }
@@ -5603,8 +5603,8 @@ const CHANNEL: &str = "imessage";
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cairn_core::internal::storage::migrated_test_db;
     use cairn_core::models::IMessageChannelConfig;
-    use cairn_core_base::storage::migrated_test_db;
 
     #[tokio::test]
     async fn legacy_ownerless_job_questions_load_without_a_uri() {
@@ -8192,7 +8192,7 @@ mod tests {
             delivered, 1,
             "the finished route's delivery reaches its router once"
         );
-        let row = cairn_core_base::storage::get_fact(&db, id)
+        let row = cairn_core::internal::storage::get_fact(&db, id)
             .await
             .unwrap()
             .unwrap();
@@ -8579,9 +8579,11 @@ mod tests {
     /// including a dormant thread, which acquires its session on the way.
     #[tokio::test]
     async fn inbound_text_lands_in_the_threads_transcript() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-        use cairn_core_base::storage::SearchIndex;
+        use cairn_core::internal::db::DbState;
+        use cairn_core::internal::services::testing::{
+            RecordingProcessSpawner, TestServicesBuilder,
+        };
+        use cairn_core::internal::storage::SearchIndex;
 
         let temp = tempfile::tempdir().unwrap().keep();
         let db = Arc::new(migrated_test_db("channel-router-thread-routing.db").await);
@@ -8760,9 +8762,11 @@ mod tests {
     }
 
     async fn route_test_orchestrator(name: &str) -> (Orchestrator, Arc<LocalDb>) {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-        use cairn_core_base::storage::SearchIndex;
+        use cairn_core::internal::db::DbState;
+        use cairn_core::internal::services::testing::{
+            RecordingProcessSpawner, TestServicesBuilder,
+        };
+        use cairn_core::internal::storage::SearchIndex;
 
         let temp = tempfile::tempdir().unwrap().keep();
         let db = Arc::new(migrated_test_db(name).await);
@@ -8996,7 +9000,7 @@ mod tests {
 
         assert_eq!(provider.sends.lock().unwrap().len(), 1);
         let firing =
-            cairn_core_base::storage::list_route_firings(&db, "workspace", "route-test", 1)
+            cairn_core::internal::storage::list_route_firings(&db, "workspace", "route-test", 1)
                 .await
                 .unwrap()
                 .pop()
@@ -9073,7 +9077,7 @@ mod tests {
         assert_eq!(row.conversation, "discord:1/99");
         assert_eq!(row.status, "sent");
         let firing =
-            cairn_core_base::storage::list_route_firings(&db, "workspace", "route-test", 1)
+            cairn_core::internal::storage::list_route_firings(&db, "workspace", "route-test", 1)
                 .await
                 .unwrap()
                 .pop()
@@ -9187,7 +9191,7 @@ mod tests {
             .await
             .unwrap();
         let firing =
-            cairn_core_base::storage::list_route_firings(&db, "workspace", "route-test", 1)
+            cairn_core::internal::storage::list_route_firings(&db, "workspace", "route-test", 1)
                 .await
                 .unwrap()
                 .pop()
@@ -9221,12 +9225,15 @@ mod tests {
             )
             .await
             .unwrap();
-        assert!(
-            cairn_core_base::storage::list_route_firings(&db, "workspace", "route-test", 1)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(cairn_core::internal::storage::list_route_firings(
+            &db,
+            "workspace",
+            "route-test",
+            1
+        )
+        .await
+        .unwrap()
+        .is_empty());
         drop(first);
 
         let resumed_provider = Arc::new(PresentProvider {
@@ -9250,7 +9257,7 @@ mod tests {
 
         assert_eq!(resumed_provider.sends.lock().unwrap().len(), 1);
         let firing =
-            cairn_core_base::storage::list_route_firings(&db, "workspace", "route-test", 1)
+            cairn_core::internal::storage::list_route_firings(&db, "workspace", "route-test", 1)
                 .await
                 .unwrap()
                 .pop()
@@ -11069,9 +11076,9 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(operator_presence)]
     async fn forcing_idle_flushes_a_gate_deferred_while_inferred_present() {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use cairn_core::internal::db::DbState;
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::SearchIndex;
 
         let temp = tempfile::tempdir().unwrap();
         let db = Arc::new(migrated_test_db("channel-router-forced-idle.db").await);
@@ -12079,8 +12086,8 @@ mod tests {
     async fn route_firing_for(
         db: &LocalDb,
         identity: &str,
-    ) -> cairn_core_base::storage::RouteFiringRecord {
-        cairn_core_base::storage::list_route_firings(db, "workspace", "route-test", 50)
+    ) -> cairn_core::internal::storage::RouteFiringRecord {
+        cairn_core::internal::storage::list_route_firings(db, "workspace", "route-test", 50)
             .await
             .unwrap()
             .into_iter()
@@ -12455,9 +12462,11 @@ mod tests {
         routes: &[(&str, &str)],
     ) -> (Orchestrator, Arc<LocalDb>) {
         use cairn_core::channels::bindings::{MESSAGE_CLASSES_ALL, MESSAGE_CLASS_AGENT_TEXT};
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-        use cairn_core_base::storage::SearchIndex;
+        use cairn_core::internal::db::DbState;
+        use cairn_core::internal::services::testing::{
+            RecordingProcessSpawner, TestServicesBuilder,
+        };
+        use cairn_core::internal::storage::SearchIndex;
         let config = temp.join("config");
         std::fs::create_dir_all(config.join("routes")).unwrap();
         for (id, body) in routes {
@@ -12661,7 +12670,7 @@ mod tests {
             "text is hydrated, not stored"
         );
         assert_eq!(row.project_id.as_deref(), Some("p"));
-        let fact = cairn_core_base::storage::get_fact(&db, row.id)
+        let fact = cairn_core::internal::storage::get_fact(&db, row.id)
             .await
             .unwrap()
             .unwrap();
@@ -12680,7 +12689,7 @@ mod tests {
 
         // The route does take the fact -- later, on the route lane.
         cairn_core::routes::drain_fact_log_within(&orch, Duration::from_millis(200)).await;
-        let fact = cairn_core_base::storage::get_fact(&db, row.id)
+        let fact = cairn_core::internal::storage::get_fact(&db, row.id)
             .await
             .unwrap()
             .unwrap();

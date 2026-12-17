@@ -1,77 +1,85 @@
+//! Stopping agent processes orphaned by a host that died without cleaning up.
+//!
+//! `lifecycle::stop_agents_for_host_shutdown` covers the graceful case: a runner
+//! that gets SIGTERM stops its agents before it exits. This module covers the
+//! other case — SIGKILL, a panic, an OOM kill — where the runner never got the
+//! chance. Its agents survive, reparented to launchd/systemd, and keep calling
+//! tools that nothing records. The successor runner's ownership fence refuses
+//! those calls, so the work stops being harmful; this is what stops it burning
+//! tokens against a wall (CAIRN-3287).
+//!
+//! ## Identity is proven, not guessed
+//!
+//! A stale run is matched to a process by the **session argument in the
+//! process's argv**: the Claude CLI is spawned with `--session-id <uuid>` (or
+//! `--resume <uuid>`), a UUID match is unambiguous, and unlike a stored pid it
+//! cannot be defeated by pid reuse. Deliberately no pid column exists for this
+//! reason.
+//!
+//! The match is the whole word following one of those flags, never a substring
+//! of the command line. The listing covers every process of every user on the
+//! machine, so a substring match lets a short id select an unrelated process
+//! whose path merely contains it (`s-j` inside `ws-j8`), and the sweep then
+//! kills it.
+//!
+//! ## Only a host binary reaches the real process table
+//!
+//! [`OsProcessTable`] is constructed only at the composition root of the
+//! binaries that run startup recovery, and every entry point that sweeps takes
+//! its table as a parameter. Test code passes a [`RecordingProcessTable`]; the
+//! `os_process_table_is_constructed_only_by_host_binaries` test below enforces
+//! this over the whole workspace.
+//!
+//! This runs only from startup recovery, where a match is by construction
+//! someone else's orphan: the stale-run reconcile matches sessions of runs that
+//! predate this host's boot, and startup call recovery matches the sessions of
+//! ephemeral calls whose run is already over and whose process this host never
+//! registered (a call session belongs to one run and is never resumed). Calling
+//! it anywhere else would risk signalling a live agent and is not supported.
+//!
+//! ## Known gap
+//!
+//! A Codex backend spawns `codex app-server` with no session id in its argv, so
+//! its processes are not reachable this way and are left to the fence. Closing
+//! that needs a durable process identity the app-server pool does not record.
+//! An Antigravity process carries only Antigravity's own conversation id
+//! (`--conversation`), never Cairn's session id, so it is left to the fence
+//! for the same reason.
+
 use cairn_models::session::claude::args::{RESUME_FLAG, SESSION_ID_FLAG};
 
+/// The flags whose following argument is the session id an agent process was
+/// launched with.
 const SESSION_ARGUMENT_FLAGS: [&str; 2] = [SESSION_ID_FLAG, RESUME_FLAG];
 
+/// A running process as the sweep sees it: its pid and its full command line.
 pub type ProcessEntry = (u32, String);
 
+/// The OS interactions the sweep needs, behind a trait so a test can supply a
+/// process table and observe which pids were signalled without spawning
+/// anything.
 pub trait ProcessTable: Send + Sync {
+    /// Every running process's pid and command line. Best-effort: an
+    /// unenumerable platform returns nothing rather than failing.
     fn list(&self) -> Vec<ProcessEntry>;
 
+    /// Stop `pid`, returning whether the process is CONFIRMED gone afterwards.
+    ///
+    /// The return value is load-bearing, not a courtesy: its caller records
+    /// `orphan_reaped` on the strength of it, and that row is the difference
+    /// between a death Cairn caused and one it assumed. `false` therefore means
+    /// "could not confirm" and covers every unconfirmed case — a signal that
+    /// failed (no permission), a process that outlived escalation, and a pid that
+    /// was already gone before the first signal (which is dead, but not by our
+    /// hand). Only a process observed to disappear after a signal we sent counts.
     fn stop(&self, pid: u32) -> bool;
-
-    fn presence(&self, _pid: u32, _start_token: &str) -> ProcessPresence {
-        ProcessPresence::Unverifiable
-    }
-
-    fn stop_verified(&self, _pid: u32, _start_token: &str) -> bool {
-        false
-    }
 }
 
-pub use cairn_common::process_identity::ProcessPresence;
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RecordedPoolServer {
-    pub server_id: String,
-    pub pid: Option<u32>,
-    pub start_token: Option<String>,
-    pub boot_id: Option<String>,
-    pub exited: bool,
-}
-
-#[derive(Debug, Default, Clone, PartialEq, Eq)]
-pub struct PoolServerSweep {
-    pub signalled: Vec<String>,
-    pub unconfirmed: Vec<String>,
-}
-
-pub fn reap_pool_servers(
-    table: &dyn ProcessTable,
-    servers: &[RecordedPoolServer],
-    this_boot: Option<&str>,
-) -> PoolServerSweep {
-    let mut sweep = PoolServerSweep::default();
-    for server in servers {
-        if server.exited {
-            continue;
-        }
-        if matches!((server.boot_id.as_deref(), this_boot), (Some(then), Some(now)) if then != now)
-        {
-            continue;
-        }
-        let (Some(pid), Some(token)) = (server.pid, server.start_token.as_deref()) else {
-            continue;
-        };
-        if table.presence(pid, token) != ProcessPresence::Present {
-            continue;
-        }
-        if table.stop_verified(pid, token) {
-            log::info!(
-                "orphan_reap: stopped shared Codex server {} (pid {pid})",
-                server.server_id
-            );
-        } else {
-            log::warn!(
-                "orphan_reap: shared Codex server {} (pid {pid}) could not be confirmed stopped; it stays charged",
-                server.server_id
-            );
-            sweep.unconfirmed.push(server.server_id.clone());
-        }
-        sweep.signalled.push(server.server_id.clone());
-    }
-    sweep
-}
-
+/// The `(pid, session_id)` pairs among `entries` whose command line carries one
+/// of `session_ids` as its session argument, excluding this process.
+///
+/// Pure, so the selection is testable without any process at all. An empty
+/// session id is skipped rather than considered at all.
 pub fn orphans_naming_sessions(
     entries: &[ProcessEntry],
     session_ids: &[String],
@@ -90,6 +98,11 @@ pub fn orphans_naming_sessions(
         .collect()
 }
 
+/// Every word of `command` that directly follows a session flag.
+///
+/// `ps` reports argv joined by spaces, so words are whitespace-separated. A
+/// session id is a single word, and an argument containing spaces can at worst
+/// yield extra candidate words, each of which must still equal an id exactly.
 fn session_arguments(command: &str) -> Vec<&str> {
     let words: Vec<&str> = command.split_whitespace().collect();
     words
@@ -99,6 +112,9 @@ fn session_arguments(command: &str) -> Vec<&str> {
         .collect()
 }
 
+/// Stop every running process that names one of `session_ids`, and report the
+/// session ids actually signalled so their rows can record that they were
+/// stopped rather than assumed dead.
 pub fn reap_sessions(table: &dyn ProcessTable, session_ids: &[String]) -> Vec<String> {
     if session_ids.is_empty() {
         return Vec::new();
@@ -111,6 +127,9 @@ pub fn reap_sessions(table: &dyn ProcessTable, session_ids: &[String]) -> Vec<St
              its host exited without stopping it"
         );
         if !table.stop(pid) {
+            // Say so rather than recording a stop that did not happen. A zombie
+            // we could not kill is worse news than one we could, and it must not
+            // be reported as reaped.
             log::warn!(
                 "orphan_reap: could NOT confirm pid={pid} (session {session_id}) stopped; \
                  it may still be running"
@@ -124,13 +143,18 @@ pub fn reap_sessions(table: &dyn ProcessTable, session_ids: &[String]) -> Vec<St
     reaped
 }
 
+/// Production table over the OS process list.
+///
+/// It signals real processes, so only a host binary's startup recovery
+/// constructs it; see the module docs.
 pub struct OsProcessTable;
 
 #[cfg(unix)]
 impl ProcessTable for OsProcessTable {
     fn list(&self) -> Vec<ProcessEntry> {
-        // WHY: one `ps` serves macOS and Linux with no added dependency, and
-        // `pid=,command=` suppresses the header so each line is `<pid> <argv...>`.
+        // One `ps` covers macOS and Linux identically and needs no new
+        // dependency. `pid=,command=` suppresses the header, so every line is
+        // `<pid> <argv...>`.
         let output = match std::process::Command::new("ps")
             .args(["-Ao", "pid=,command="])
             .output()
@@ -155,12 +179,16 @@ impl ProcessTable for OsProcessTable {
         use nix::sys::signal::{kill, Signal};
         use nix::unistd::Pid;
         let pid = Pid::from_raw(pid as i32);
-        // WHY: ESRCH means the process left on its own and EPERM that it was never
-        // ours; neither is a stop we performed.
+        // A SIGTERM that cannot be delivered confirms nothing. ESRCH means the
+        // process went away on its own and EPERM means it was never ours to stop;
+        // neither is a stop we performed, so neither may be reported as one.
         if let Err(error) = kill(pid, Signal::SIGTERM) {
             log::warn!("orphan_reap: SIGTERM to pid={pid} failed: {error}");
             return false;
         }
+        // Escalate rather than assume. Bounded tightly because this is on the
+        // startup path; with graceful shutdown stopping agents there should be
+        // nothing here to wait for at all.
         for _ in 0..10 {
             std::thread::sleep(std::time::Duration::from_millis(100));
             if kill(pid, None).is_err() {
@@ -171,8 +199,8 @@ impl ProcessTable for OsProcessTable {
             log::warn!("orphan_reap: SIGKILL to pid={pid} failed: {error}");
             return false;
         }
-        // WHY: SIGKILL is asynchronous; the process is gone only once reaped, so poll
-        // for its disappearance instead of trusting the signal.
+        // SIGKILL is not synchronous: the process is dead only once the kernel has
+        // reaped it, so confirm disappearance instead of trusting the signal.
         for _ in 0..10 {
             std::thread::sleep(std::time::Duration::from_millis(50));
             if kill(pid, None).is_err() {
@@ -181,44 +209,13 @@ impl ProcessTable for OsProcessTable {
         }
         false
     }
-
-    fn presence(&self, pid: u32, start_token: &str) -> ProcessPresence {
-        cairn_common::process_identity::process_presence(pid, start_token)
-    }
-
-    fn stop_verified(&self, pid: u32, start_token: &str) -> bool {
-        use cairn_common::process_identity::{process_presence, signal_verified, SignalOutcome};
-        let gone_within = |polls: u32, every: std::time::Duration| {
-            (0..polls).any(|_| {
-                std::thread::sleep(every);
-                process_presence(pid, start_token).is_gone()
-            })
-        };
-        for (signal, polls, every) in [
-            (libc::SIGTERM, 10, std::time::Duration::from_millis(100)),
-            (libc::SIGKILL, 10, std::time::Duration::from_millis(50)),
-        ] {
-            match signal_verified(pid, start_token, None, signal) {
-                Ok(SignalOutcome::Delivered { .. }) => {
-                    if gone_within(polls, every) {
-                        return true;
-                    }
-                }
-                Ok(SignalOutcome::Gone | SignalOutcome::Reused) => return true,
-                Err(error) => {
-                    log::warn!("orphan_reap: could not signal pid={pid}: {error}");
-                    return false;
-                }
-            }
-        }
-        false
-    }
 }
 
 #[cfg(not(unix))]
 impl ProcessTable for OsProcessTable {
-    // WHY: Windows does not orphan agents by reparenting and has no seam here, so
-    // reaping nothing leaves the ownership fence as the whole defense.
+    // Windows has no equivalent seam here yet, and the runner service on Windows
+    // does not orphan agents through reparenting the way a unix daemon does.
+    // Reaping nothing leaves the ownership fence as the whole defense there.
     fn list(&self) -> Vec<ProcessEntry> {
         Vec::new()
     }
@@ -229,31 +226,29 @@ impl ProcessTable for OsProcessTable {
     }
 }
 
+/// Test table over an injected process list that records what it was asked to
+/// stop, so a test asserts on signalled pids without touching a real process.
 #[cfg(any(test, feature = "test-utils"))]
 #[derive(Default)]
 pub struct RecordingProcessTable {
     entries: Vec<ProcessEntry>,
     stopped: std::sync::Mutex<Vec<u32>>,
     stop_confirms: bool,
-    tokens: Vec<(u32, String)>,
 }
 
 #[cfg(any(test, feature = "test-utils"))]
 impl RecordingProcessTable {
+    /// A table whose stops all succeed.
     pub fn new(entries: Vec<ProcessEntry>) -> Self {
         Self {
             entries,
             stopped: std::sync::Mutex::new(Vec::new()),
             stop_confirms: true,
-            tokens: Vec::new(),
         }
     }
 
-    pub fn with_start_tokens(mut self, tokens: Vec<(u32, String)>) -> Self {
-        self.tokens = tokens;
-        self
-    }
-
+    /// A table that is asked to stop processes and cannot — a signal it has no
+    /// permission to send, or a process that survives escalation.
     pub fn unable_to_stop(entries: Vec<ProcessEntry>) -> Self {
         Self {
             stop_confirms: false,
@@ -261,6 +256,7 @@ impl RecordingProcessTable {
         }
     }
 
+    /// The pids `stop` was attempted on, in order.
     pub fn stopped(&self) -> Vec<u32> {
         self.stopped.lock().unwrap().clone()
     }
@@ -276,72 +272,11 @@ impl ProcessTable for RecordingProcessTable {
         self.stopped.lock().unwrap().push(pid);
         self.stop_confirms
     }
-
-    fn presence(&self, pid: u32, start_token: &str) -> ProcessPresence {
-        match self.tokens.iter().find(|(listed, _)| *listed == pid) {
-            Some((_, token)) if token == start_token => ProcessPresence::Present,
-            Some(_) => ProcessPresence::Reused,
-            None => ProcessPresence::Gone,
-        }
-    }
-
-    fn stop_verified(&self, pid: u32, start_token: &str) -> bool {
-        if self.presence(pid, start_token) != ProcessPresence::Present {
-            return true;
-        }
-        self.stop(pid)
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn recorded(server_id: &str, pid: u32, token: &str, boot: &str) -> RecordedPoolServer {
-        RecordedPoolServer {
-            server_id: server_id.to_string(),
-            pid: Some(pid),
-            start_token: Some(token.to_string()),
-            boot_id: Some(boot.to_string()),
-            exited: false,
-        }
-    }
-
-    #[test]
-    fn a_pool_server_is_signalled_only_while_pid_and_start_token_match() {
-        let table = RecordingProcessTable::new(Vec::new()).with_start_tokens(vec![
-            (100, "started-at-1".to_string()),
-            (200, "someone-else".to_string()),
-            (300, "started-at-3".to_string()),
-            (400, "started-at-4".to_string()),
-        ]);
-        let mut exited = recorded("codex-pool-1-3", 400, "started-at-4", "boot-a");
-        exited.exited = true;
-        let servers = [
-            recorded("codex-pool-1-0", 100, "started-at-1", "boot-a"),
-            recorded("codex-pool-1-1", 200, "started-at-2", "boot-a"),
-            recorded("codex-pool-1-2", 300, "started-at-3", "boot-before-reboot"),
-            exited,
-        ];
-
-        let sweep = reap_pool_servers(&table, &servers, Some("boot-a"));
-
-        assert_eq!(sweep.signalled, ["codex-pool-1-0"]);
-        assert!(sweep.unconfirmed.is_empty());
-        assert_eq!(table.stopped(), [100], "only the matching process");
-    }
-
-    #[test]
-    fn a_pool_server_not_confirmed_stopped_stays_unconfirmed() {
-        let table = RecordingProcessTable::unable_to_stop(Vec::new())
-            .with_start_tokens(vec![(100, "started-at-1".to_string())]);
-        let sweep = reap_pool_servers(
-            &table,
-            &[recorded("codex-pool-1-0", 100, "started-at-1", "boot-a")],
-            Some("boot-a"),
-        );
-        assert_eq!(sweep.unconfirmed, ["codex-pool-1-0"]);
-    }
 
     fn entries() -> Vec<ProcessEntry> {
         vec![
@@ -431,6 +366,8 @@ mod tests {
 
     #[test]
     fn an_empty_session_id_matches_nothing() {
+        // A NULL-ish session id is skipped before any comparison, so it can
+        // never select a process whatever the command lines hold.
         assert!(orphans_naming_sessions(&entries(), &[String::new()], 99).is_empty());
     }
 
@@ -447,6 +384,9 @@ mod tests {
 
     #[test]
     fn a_process_that_could_not_be_stopped_is_never_reported_as_reaped() {
+        // The forensic claim of `orphan_reaped` is that Cairn stopped the process.
+        // An unstoppable one (no permission, or it survived escalation) must fall
+        // back to the assumed-death reason, even though we tried.
         let table = RecordingProcessTable::unable_to_stop(entries());
         let reaped = reap_sessions(&table, &["934d794a".to_string()]);
         assert_eq!(table.stopped(), vec![10], "the stop is still attempted");

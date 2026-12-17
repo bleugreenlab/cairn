@@ -1,3 +1,5 @@
+//! [`LocalSessionHost`]: sessions run as children of this process.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -9,6 +11,9 @@ use crate::interface::LOCAL_HOST;
 use crate::managed::{InstallProgress, ManagedTool, ManagedTools};
 use crate::session::codex::{home, models};
 
+/// The [`SessionHost`] for sessions whose processes run on this machine:
+/// every CLI is the managed copy Cairn installed, spawned through the host's
+/// [`ProcessSpawner`], and Codex runs in the `CODEX_HOME` the host names.
 pub struct LocalSessionHost {
     process: Arc<dyn ProcessSpawner>,
     codex_home: PathBuf,
@@ -16,6 +21,10 @@ pub struct LocalSessionHost {
 }
 
 impl LocalSessionHost {
+    /// Spawn through `process`, and keep Codex's home at `codex_home` (which
+    /// must be the host's own, never the user's `~/.codex`; see [`home`]).
+    /// Each CLI resolves to the one `managed` installs; a CLI on the `PATH`
+    /// is never consulted.
     pub fn new(
         process: Arc<dyn ProcessSpawner>,
         codex_home: impl Into<PathBuf>,
@@ -32,6 +41,7 @@ impl LocalSessionHost {
         &self.codex_home
     }
 
+    /// The managed CLIs this host launches.
     pub fn managed(&self) -> &ManagedTools {
         &self.managed
     }
@@ -55,6 +65,12 @@ impl SessionHost for LocalSessionHost {
         resolve_managed(self.managed.get(cli), on_wait, still_wanted)
     }
 
+    /// Every Claude process and Codex app-server, per run or pooled, starts
+    /// here. It inherits this runner's environment, so whatever credential
+    /// that holds is removed here, after the launch's own overlay
+    /// (`cairn_common::auth::FORBIDDEN_LAUNCH_ENV`). And it runs below this
+    /// runner, which every agent's tool calls go through
+    /// ([`SpawnPriority::Agent`]).
     fn spawn(&self, mut config: SpawnConfig) -> Result<Box<dyn ChildProcess>, String> {
         config.env_remove.extend(
             cairn_common::auth::FORBIDDEN_LAUNCH_ENV
@@ -78,6 +94,8 @@ impl SessionHost for LocalSessionHost {
         home::write_codex_config(&self.codex_home).map_err(SessionError::Setup)
     }
 
+    /// The managed `agy` the operator installed. Never installed here, never
+    /// an `agy` on the `PATH`, and never the operator's own install.
     #[cfg(not(windows))]
     fn resolve_agy(&self) -> Result<String, SessionError> {
         resolve_managed(&self.managed.agy, &mut |_| {}, &|| true)
@@ -101,6 +119,9 @@ impl SessionHost for LocalSessionHost {
     }
 }
 
+/// `tool`'s active release, or the install the operator started, waited on.
+/// Every session, sign-in and usage probe resolves here, and none of them
+/// installs: a tool with nothing on disk refuses as not installed.
 fn resolve_managed(
     tool: &Arc<ManagedTool>,
     on_wait: &mut dyn FnMut(InstallProgress),
@@ -109,6 +130,8 @@ fn resolve_managed(
     tool.resolve_waiting(on_wait, still_wanted)
         .map(|resolved| resolved.path.to_string_lossy().into_owned())
         .map_err(|error| {
+            // An abandoned wait is not a failed install: nothing for the
+            // transcript to report as one.
             if error.is_cancelled() {
                 SessionError::Setup(error.to_string())
             } else {
@@ -136,6 +159,11 @@ mod tests {
         assert_eq!(recorder.spawned()[0].priority, SpawnPriority::Agent);
     }
 
+    /// A session CLI writes its own home (Claude's `~/.claude`, agy's
+    /// `~/.gemini/antigravity-cli`, where agy persists the conversations
+    /// `--conversation` resumes). The batch fence refuses those writes, so a
+    /// session process must never be spawned fenced: measured, agy under the
+    /// fence keeps no conversation and every resume answers `not found`.
     #[test]
     fn session_processes_are_never_spawned_fenced() {
         let recorder = RecordingProcessSpawner::new();

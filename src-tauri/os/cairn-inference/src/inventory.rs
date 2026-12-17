@@ -1,3 +1,6 @@
+//! The inventory: every profile, deployment and machine address, validated as
+//! a whole.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
@@ -9,14 +12,18 @@ use crate::model::Model;
 use crate::profile::{InferenceProfile, InferenceProfileId, Server};
 use crate::record::RecordSource;
 
+/// Every inference record Cairn knows, keyed by id.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Inventory {
+    /// Models by name, their Hugging Face repository id.
     pub models: BTreeMap<String, Model>,
     pub profiles: BTreeMap<InferenceProfileId, InferenceProfile>,
     pub deployments: BTreeMap<DeploymentId, Deployment>,
     pub machines: BTreeMap<MachineName, MachineRecord>,
 }
 
+/// Cairn's own record format: lists, so each id is written once. A document
+/// still carrying the retired `pools:` section is refused naming it.
 #[derive(Debug, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct InventoryFile {
@@ -28,30 +35,37 @@ struct InventoryFile {
     deployments: Vec<Deployment>,
     #[serde(default)]
     machines: Vec<MachineRecord>,
-    // WHY: the retired kind is read only to refuse it; otherwise a whole-document replace
-    // naming it would parse as no profiles and delete every one.
+    /// The kind's name before profiles were renamed, read only to refuse it:
+    /// a document still naming it would otherwise parse as holding no
+    /// profiles, which a whole-document replace takes as removing them all.
     #[serde(default, rename = "recipes", skip_serializing)]
     retired_recipes: Option<serde::de::IgnoredAny>,
 }
 
+/// One reason the inventory is not coherent, naming the records involved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ValidationError {
+    /// A decision protocol declared on a profile that does not serve decisions.
     DecideWireWithoutDecide {
         profile: InferenceProfileId,
     },
     NativeDecisionOverChat {
         profile: InferenceProfileId,
     },
+    /// An optional System One input (`feature`, its key) claimed by a
+    /// profile that does not decide over System One.
     DecideFeatureWithoutSystemOne {
         profile: InferenceProfileId,
         feature: &'static str,
     },
+    /// Decide images claimed by a profile whose declared input excludes them.
     DecideImagesWithoutImageInput {
         profile: InferenceProfileId,
     },
     ProfileZeroMachines {
         profile: InferenceProfileId,
     },
+    /// A container or native profile that pins no weight file.
     UnpinnedWeights {
         profile: InferenceProfileId,
     },
@@ -69,14 +83,19 @@ pub enum ValidationError {
         profile: InferenceProfileId,
         image: String,
     },
+    /// A native engine whose artifact pin or program a script could not
+    /// safely fetch or run.
     BadArtifact {
         profile: InferenceProfileId,
         problem: &'static str,
     },
+    /// A native engine asked to span machines, which only containers do.
     NativeSpansMachines {
         profile: InferenceProfileId,
         machines: u32,
     },
+    /// An oMLX profile whose served name cannot be the folder oMLX names
+    /// its model by.
     ServedNameNotAFolder {
         profile: InferenceProfileId,
         served_name: String,
@@ -84,21 +103,29 @@ pub enum ValidationError {
     EmptyStart {
         profile: InferenceProfileId,
     },
+    /// A container's or native engine's args or env name a placeholder the
+    /// renderer does not fill.
     UnknownPlaceholder {
         profile: InferenceProfileId,
         placeholder: String,
     },
+    /// An engine's env (`rank` `None`) or one rank's env reading a
+    /// secret-named variable that nothing fills in at start. Names the key
+    /// and the reference, never the value.
     UnresolvedSecret {
         profile: InferenceProfileId,
         key: String,
         rank: Option<usize>,
         reference: String,
     },
+    /// A container spanning machines without exactly one rank env per
+    /// machine.
     RanksMismatch {
         profile: InferenceProfileId,
         ranks: usize,
         machines: u32,
     },
+    /// A container mounting from its source files without pinning them.
     UnpinnedSourceMount {
         profile: InferenceProfileId,
         path: String,
@@ -107,9 +134,12 @@ pub enum ValidationError {
         profile: InferenceProfileId,
         commit: String,
     },
+    /// A generated profile with no memory need, which placement and a
+    /// verification load's drain both size by.
     GeneratedWithoutMemory {
         profile: InferenceProfileId,
     },
+    /// A profile serving a model the inventory does not register.
     ProfileModelUnregistered {
         profile: InferenceProfileId,
         model: String,
@@ -137,6 +167,8 @@ pub enum ValidationError {
         which: &'static str,
         path: String,
     },
+    /// A deployment checking health where its server answers before its
+    /// model is loaded.
     HealthBeforeLoad {
         deployment: DeploymentId,
         server: &'static str,
@@ -146,17 +178,22 @@ pub enum ValidationError {
     EmptyAddress {
         machine: MachineName,
     },
+    /// Two deployments sharing a machine on one port: whichever starts second
+    /// finds the address in use, or its health check answered by the other.
     SharedPort {
         deployment: DeploymentId,
         other: DeploymentId,
         port: u16,
         machine: MachineName,
     },
+    /// A deployment written with no port, when none was free near its
+    /// engine's default on its machines.
     NoFreePort {
         deployment: DeploymentId,
         from: u16,
         to: u16,
     },
+    /// An id written twice in one inventory document.
     DuplicateId {
         kind: &'static str,
         id: String,
@@ -327,9 +364,11 @@ impl fmt::Display for ValidationError {
 
 impl std::error::Error for ValidationError {}
 
+/// An inventory document that could not become an inventory.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum YamlError {
     Parse(String),
+    /// Every reason the document is not coherent.
     Invalid(Vec<ValidationError>),
 }
 
@@ -347,6 +386,8 @@ impl fmt::Display for YamlError {
 
 impl std::error::Error for YamlError {}
 
+/// What one change to the inventory added, removed and updated, per record
+/// kind.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeReport {
     pub models: KindReport,
@@ -365,6 +406,7 @@ pub struct KindReport {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UpdatedRecord {
     pub id: String,
+    /// The record's top-level fields that changed, in serde naming.
     pub fields: Vec<String>,
 }
 
@@ -375,6 +417,7 @@ impl KindReport {
 }
 
 impl ChangeReport {
+    /// Whether any record was added, removed or updated.
     pub fn has_changes(&self) -> bool {
         !(self.models.is_empty()
             && self.profiles.is_empty()
@@ -382,6 +425,7 @@ impl ChangeReport {
             && self.machines.is_empty())
     }
 
+    /// One line per change.
     pub fn lines(&self) -> Vec<String> {
         let mut lines = Vec::new();
         for (kind, report) in [
@@ -408,6 +452,7 @@ impl ChangeReport {
     }
 }
 
+/// What the inventory needs of every record kind: who owns it.
 trait Sourced: PartialEq + Serialize {
     fn source(&self) -> RecordSource;
     fn set_source(&mut self, source: RecordSource);
@@ -493,8 +538,11 @@ fn path_ok(path: &str) -> bool {
     path.is_empty() || path.starts_with('/')
 }
 
+/// How many ports from its engine's default a deployment's port is sought
+/// in, the default first: each deployment on a machine listens on its own.
 pub const PORT_SPAN: u16 = 64;
 
+/// The first machine `a` and `b` both occupy.
 fn shared_machine<'d>(a: &'d Deployment, b: &Deployment) -> Option<&'d MachineName> {
     a.machines.iter().find(|m| b.machines.contains(m))
 }
@@ -516,6 +564,8 @@ impl Inventory {
         self.machines.insert(machine.name.clone(), machine);
     }
 
+    /// The port a deployment of `profile` prefers: its server's default, and
+    /// vLLM's for a command profile, which names no server.
     pub fn default_port(&self, profile: &InferenceProfileId) -> u16 {
         self.profiles
             .get(profile)
@@ -523,6 +573,8 @@ impl Inventory {
             .map_or(Server::Vllm.default_port(), Server::default_port)
     }
 
+    /// The ports the deployments other than `except` listen on that share
+    /// one of `machines`.
     pub fn ports_beside(&self, machines: &[MachineName], except: &DeploymentId) -> BTreeSet<u16> {
         self.deployments
             .values()
@@ -532,6 +584,9 @@ impl Inventory {
             .collect()
     }
 
+    /// A port no deployment but `except` listens on among `machines`: the
+    /// engine's `default` when it is free, otherwise the next free one within
+    /// [`PORT_SPAN`] of it.
     pub fn free_port(
         &self,
         default: u16,
@@ -550,6 +605,11 @@ impl Inventory {
             })
     }
 
+    /// The port deployment `id` listens on placed on `machines`, its engine
+    /// defaulting to `default`:
+    /// the one its record already has while no other deployment there has
+    /// it, so a deployment written again keeps its port, and otherwise a
+    /// free one ([`Self::free_port`]).
     pub fn port_for(
         &self,
         id: &DeploymentId,
@@ -567,6 +627,11 @@ impl Inventory {
         self.free_port(default, machines, id)
     }
 
+    /// Give every deployment written without a port (0) one: the port
+    /// `before` recorded for it while no other deployment on its machines
+    /// has that, so a record written again without its port keeps it, else a
+    /// free one, in id order. One for which none is free keeps 0, which
+    /// [`Self::problems`] names.
     pub fn fill_unset_ports(&mut self, before: &Inventory) {
         let unset: Vec<DeploymentId> = self
             .deployments
@@ -593,6 +658,11 @@ impl Inventory {
         }
     }
 
+    /// Move each deployment that shares a port with an earlier one on one of
+    /// its machines to a free port, and each with no port to one. `created`
+    /// ranks the deployments earliest first (those it leaves out follow, in
+    /// id order), so of two that collide the one written later moves and the
+    /// first keeps its port. Says what moved, one line each.
     pub fn separate_shared_ports(&mut self, created: &[DeploymentId]) -> Vec<String> {
         let mut ranked: Vec<DeploymentId> = created
             .iter()
@@ -637,6 +707,11 @@ impl Inventory {
         moved
     }
 
+    /// Every validation error, in a stable order. Empty when coherent.
+    ///
+    /// Which machines a deployment may run on together is not checked here:
+    /// placement checks a gang against the pools it detects when it acquires
+    /// the deployment, and says why when it cannot.
     pub fn problems(&self) -> Vec<ValidationError> {
         let mut problems = Vec::new();
         for profile in self.profiles.values() {
@@ -726,6 +801,7 @@ impl Inventory {
                 });
                 continue;
             }
+            // Each pair once, named by the later id.
             if let Some((other, machine)) = self
                 .deployments
                 .range(..deployment.id.clone())
@@ -744,6 +820,7 @@ impl Inventory {
         problems
     }
 
+    /// `Ok` when coherent; otherwise every validation error.
     pub fn validate(&self) -> Result<(), Vec<ValidationError>> {
         let problems = self.problems();
         if problems.is_empty() {
@@ -753,6 +830,8 @@ impl Inventory {
         }
     }
 
+    /// Every record that is not Cairn's own, as `kind id (source)`, profiles
+    /// first, then deployments, then machines, each in id order.
     pub fn foreign_records(&self) -> Vec<String> {
         foreign_of("model", &self.models)
             .chain(foreign_of("profile", &self.profiles))
@@ -761,6 +840,8 @@ impl Inventory {
             .collect()
     }
 
+    /// Make every record of `from` Cairn's own, keeping its id and contents,
+    /// and name each one adopted. Adopting again adopts nothing.
     pub fn adopt(&mut self, from: RecordSource) -> Vec<String> {
         let mut adopted = Vec::new();
         adopt_kind("model", &mut self.models, from, &mut adopted);
@@ -770,6 +851,7 @@ impl Inventory {
         adopted
     }
 
+    /// Add each of `records`' records, replacing the one with its id.
     pub fn upsert(&mut self, records: Inventory) {
         self.models.extend(records.models);
         self.profiles.extend(records.profiles);
@@ -777,6 +859,7 @@ impl Inventory {
         self.machines.extend(records.machines);
     }
 
+    /// What turning `current` into `next` adds, removes and updates.
     pub fn changes(current: &Inventory, next: &Inventory) -> ChangeReport {
         ChangeReport {
             models: diff_kind(&current.models, &next.models),
@@ -786,6 +869,7 @@ impl Inventory {
         }
     }
 
+    /// Cairn's own record format, as YAML.
     pub fn to_yaml(&self) -> String {
         let file = InventoryFile {
             models: self.models.values().cloned().collect(),
@@ -797,6 +881,8 @@ impl Inventory {
         serde_yaml::to_string(&file).expect("inventory records serialize to YAML")
     }
 
+    /// The records a document in Cairn's own record format holds, keeping the
+    /// first of any id written twice, and each id written twice.
     fn parse_records(text: &str) -> Result<(Inventory, Vec<ValidationError>), YamlError> {
         let file: InventoryFile =
             serde_yaml::from_str(text).map_err(|err| YamlError::Parse(err.to_string()))?;
@@ -840,6 +926,9 @@ impl Inventory {
         Ok((inventory, duplicates))
     }
 
+    /// Parse records in Cairn's own record format without checking that they
+    /// cohere, as a document of some records to add to an inventory is. An id
+    /// written twice is refused.
     pub fn parse_yaml(text: &str) -> Result<Inventory, YamlError> {
         let (inventory, duplicates) = Self::parse_records(text)?;
         if duplicates.is_empty() {
@@ -849,6 +938,9 @@ impl Inventory {
         }
     }
 
+    /// Parse a whole inventory in Cairn's own record format, give each
+    /// deployment written without a port a free one, and validate it,
+    /// refusing it with every problem it has.
     pub fn from_yaml(text: &str) -> Result<Inventory, YamlError> {
         let (mut inventory, mut problems) = Self::parse_records(text)?;
         inventory.fill_unset_ports(&Inventory::default());
@@ -877,6 +969,8 @@ mod tests {
         assert_eq!(test_inventory().validate(), Ok(()));
     }
 
+    /// Which machines a gang may span is placement's to judge against the
+    /// pools it detects, not the inventory's.
     #[test]
     fn a_deployment_may_name_any_machines_its_profile_counts() {
         let mut inventory = test_inventory();
@@ -901,6 +995,7 @@ mod tests {
     fn a_port_is_the_default_when_free_and_the_next_free_one_otherwise() {
         let mut inventory = test_inventory();
         let qwen = 8000;
+        // halo runs qwen3-embed-4b on 8000.
         assert_eq!(
             inventory.free_port(qwen, &["sp2".into()], &"new".into()),
             Ok(8001),
@@ -910,6 +1005,8 @@ mod tests {
             inventory.free_port(qwen, &["halo".into()], &"new".into()),
             Ok(8001)
         );
+        // sp1 holds 8000 (dsv4f-tp2) and 8001 (qwen36-fast); a gang across
+        // sp1 and halo sees both machines' ports.
         on(&mut inventory, "also-halo", &["halo"], 8002);
         assert_eq!(
             inventory.free_port(qwen, &["sp1".into(), "halo".into()], &"new".into()),
@@ -938,10 +1035,12 @@ mod tests {
         let qwen = 8000;
         let id = DeploymentId::from("qwen36-fast");
         assert_eq!(inventory.port_for(&id, qwen, &["sp1".into()]), Ok(8001));
+        // Its default came free since; it keeps the port it was given.
         inventory
             .deployments
             .remove(&DeploymentId::from("dsv4f-tp2"));
         assert_eq!(inventory.port_for(&id, qwen, &["sp1".into()]), Ok(8001));
+        // Moved beside a deployment on its port, it is given another.
         on(&mut inventory, "there", &["sp9"], 8001);
         assert_eq!(inventory.port_for(&id, qwen, &["sp9".into()]), Ok(8000));
     }
@@ -996,6 +1095,7 @@ mod tests {
         assert_eq!(problems_of(&inventory), vec![]);
     }
 
+    /// What bginf-studio held on 12-06: four oMLX deployments on :8000.
     #[test]
     fn shared_ports_are_separated_moving_the_later_created() {
         let mut inventory = test_inventory();
@@ -1015,6 +1115,7 @@ mod tests {
             "8001 is the gang's on studio"
         );
         assert_eq!(port("gang"), 8001);
+        // One created at an unknown time comes last.
         assert_eq!(port("qwen4"), 8004);
         assert_eq!(
             moved,
@@ -1085,6 +1186,7 @@ mod tests {
         }));
     }
 
+    /// Every record of the fixture, as bginf mirrored it before it retired.
     fn mirrored() -> Inventory {
         let mut inventory = test_inventory();
         for profile in inventory.profiles.values_mut() {

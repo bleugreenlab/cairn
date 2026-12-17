@@ -1,3 +1,28 @@
+//! The delegated-packet store: one row of `delegated_packets` per packet.
+//!
+//! Packets used to live inline in `executions.snapshot`, and an UPDATE writes
+//! the whole new row into the MVCC logical log, so every packet's creation and
+//! every status change rewrote the snapshot with all of its execution's
+//! packets. On a thread host with 1,154 packets one status change wrote 107 MB
+//! of log (cairn/5597). Here a status change rewrites one row of a few KB.
+//!
+//! **Read-through.** Executions written by earlier builds still hold packets
+//! in the snapshot's `delegatedPackets` array until the backfill
+//! ([`move_inline_packets`]) moves them. Every read here merges the table with
+//! that array, and a table row wins over an inline packet with the same id, so
+//! a packet is never missing while the backfill is partway: it is read from
+//! wherever it is.
+//!
+//! **Copy-on-write.** Nothing writes the inline array any more. A change to a
+//! packet that is only inline first copies it into the table at its array
+//! index, then changes the row, in one transaction. The inline copy is then
+//! stale but shadowed, and the backfill strips it.
+//!
+//! **The prompt is held only while pending.** Every status change away from
+//! `pending` clears `problem_statement`: expansion has copied it into the
+//! context node, and a call's prompt went to its own launch. A retried spawn
+//! matches by [`prompt_digest`] instead.
+
 use std::collections::HashSet;
 
 use cairn_db::storage::TrackedConnection;
@@ -10,6 +35,7 @@ use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 const SELECT: &str = "SELECT seq, id, parent_job_id, parent_turn_id, result_artifact_job_id, \
      status, materialized_node_ids, problem_statement, spec, created_at FROM delegated_packets";
 
+/// Packet keys stored in their own columns, so never in `spec`.
 const COLUMN_KEYS: &[&str] = &[
     "id",
     "parentJobId",
@@ -21,6 +47,7 @@ const COLUMN_KEYS: &[&str] = &[
     "createdAt",
 ];
 
+/// SHA-256 of a prompt, lowercase hex.
 pub fn prompt_digest(prompt: &str) -> String {
     Sha256::digest(prompt.as_bytes())
         .iter()
@@ -43,6 +70,7 @@ fn internal(error: impl std::fmt::Display) -> DbError {
     DbError::internal(error.to_string())
 }
 
+/// A packet as its row stores it.
 struct Encoded {
     id: String,
     parent_job_id: String,
@@ -63,6 +91,8 @@ fn encode(packet: &DelegatedWorkPacket) -> DbResult<Encoded> {
     for key in COLUMN_KEYS {
         object.remove(*key);
     }
+    // A packet copied from a snapshot predates the digest; give it one while
+    // its prompt is still at hand, so a retried spawn still matches it.
     if !object.contains_key("promptDigest") {
         if let Some(prompt) = &packet.problem_statement {
             object.insert("promptDigest".into(), prompt_digest(prompt).into());
@@ -167,6 +197,9 @@ where
     }
 }
 
+/// The packets still inline in `execution_id`'s snapshot, in array order.
+///
+/// The same on-read migration a snapshot load applies is applied to each.
 pub async fn inline_packets(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -191,6 +224,8 @@ pub async fn inline_packets(
     Ok(packets)
 }
 
+/// Every packet of `execution_id`, in creation order, table rows shadowing
+/// inline packets with the same id.
 pub async fn list(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -215,6 +250,7 @@ pub async fn list(
     Ok(packets.into_iter().map(|(_, packet)| packet).collect())
 }
 
+/// [`list`] in its own read.
 pub async fn list_db(db: &LocalDb, execution_id: &str) -> DbResult<Vec<DelegatedWorkPacket>> {
     let execution_id = execution_id.to_string();
     db.read(|conn| Box::pin(async move { list(conn, &execution_id).await }))
@@ -237,6 +273,7 @@ async fn stored(
     .map(|(_, packet)| packet))
 }
 
+/// One packet by id, from the table or, failing that, the snapshot.
 pub async fn get(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -251,6 +288,7 @@ pub async fn get(
         .find(|packet| packet.id == packet_id))
 }
 
+/// [`get`] in its own read.
 pub async fn get_db(
     db: &LocalDb,
     execution_id: &str,
@@ -261,13 +299,14 @@ pub async fn get_db(
         .await
 }
 
+/// The packet whose child is `job_id`: what a child's completion resumes its
+/// parent through.
 pub async fn find_by_result_job(
     conn: &TrackedConnection,
     execution_id: &str,
     job_id: &str,
 ) -> DbResult<Option<DelegatedWorkPacket>> {
-    // WHY: the predicate repeats the partial index's `WHERE` (migration 0308);
-    // Turso does not pick the index without it.
+    // The predicate restates the index's, or Turso plans around it.
     let found = query_rows(
         conn,
         &format!(
@@ -281,8 +320,8 @@ pub async fn find_by_result_job(
     if let Some((_, packet)) = found.into_iter().next() {
         return Ok(Some(packet));
     }
-    // WHY: `result_artifact_job_id` is set once (the `IS NULL` guard in `update`),
-    // so an inline copy and a table row never name different jobs.
+    // A child's job id is set once, so an inline packet naming it has no
+    // table row naming another; `get` still prefers the row if one exists.
     let Some(inline) = inline_packets(conn, execution_id)
         .await?
         .into_iter()
@@ -293,6 +332,7 @@ pub async fn find_by_result_job(
     get(conn, execution_id, &inline.id).await
 }
 
+/// [`find_by_result_job`] in its own read.
 pub async fn find_by_result_job_db(
     db: &LocalDb,
     execution_id: &str,
@@ -303,6 +343,7 @@ pub async fn find_by_result_job_db(
         .await
 }
 
+/// The packet that materialized recipe node `node_id`, if a delegation did.
 pub async fn find_by_node(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -332,6 +373,7 @@ pub async fn find_by_node(
         .filter(|packet| names(packet)))
 }
 
+/// Append a new packet after every packet `execution_id` already has.
 pub async fn insert(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -361,6 +403,7 @@ pub async fn insert(
     Ok(())
 }
 
+/// [`insert`] in its own write.
 pub async fn insert_db(
     db: &LocalDb,
     execution_id: &str,
@@ -375,14 +418,20 @@ pub async fn insert_db(
     .await
 }
 
+/// The fields of a packet that change after it is created.
 #[derive(Debug, Clone, Default)]
 pub struct PacketChange {
     pub status: Option<DelegatedStatus>,
     pub materialized_node_ids: Option<Vec<String>>,
+    /// Set only where it is unset: a packet's child is named once.
     pub result_artifact_job_id: Option<String>,
+    /// Record that the spawning call returned without the packet's result
+    /// (`DelegatedWorkPacket::owed_by_notice`). It is never cleared.
     pub owed_by_notice: bool,
 }
 
+/// Copy a packet that is only inline into the table, at its array index.
+/// `false` when the packet is in neither.
 async fn ensure_stored(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -399,6 +448,11 @@ async fn ensure_stored(
     Ok(true)
 }
 
+/// Apply `change` to one packet, wherever it is stored. `false` when the
+/// execution has no such packet.
+///
+/// Field by field, so concurrent writers of different fields cannot undo one
+/// another, which is what the inline `json_set` patch existed to guarantee.
 pub async fn update(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -448,6 +502,7 @@ pub async fn update(
     Ok(true)
 }
 
+/// [`update`] in its own write.
 pub async fn update_db(
     db: &LocalDb,
     execution_id: &str,
@@ -464,13 +519,24 @@ pub async fn update_db(
     .await
 }
 
+/// What [`move_inline_packets`] did to one execution.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum InlineMove {
+    /// The snapshot holds no inline packets.
     Nothing,
+    /// This many packets are in the table and the snapshot no longer holds them.
     Moved(usize),
+    /// The snapshot changed between the read and the write; nothing was stripped.
     Contended,
 }
 
+/// Move `execution_id`'s inline packets into the table and strip them from its
+/// snapshot, in one short write.
+///
+/// The snapshot is parsed outside the write. The write copies every inline
+/// packet a row does not already shadow, then replaces the snapshot only if it
+/// is still the text that was parsed, so a writer that changed it in between
+/// loses nothing: the move reports [`InlineMove::Contended`] and is retried.
 pub async fn move_inline_packets(db: &LocalDb, execution_id: &str) -> DbResult<InlineMove> {
     let id = execution_id.to_string();
     let Some(original) = db
@@ -534,18 +600,38 @@ pub async fn move_inline_packets(db: &LocalDb, execution_id: &str) -> DbResult<I
     })
 }
 
+/// Log size past which the backfill folds before it moves another execution.
 const BACKFILL_FOLD_AT_LOG_BYTES: u64 = 64 * 1024 * 1024;
 
+/// Moves of one execution the backfill tries while its snapshot keeps changing
+/// underneath, before it stops until the next start.
 const BACKFILL_MOVE_ATTEMPTS: u32 = 5;
 
+/// What one [`run_backfill`] call did.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct BackfillReport {
+    /// Executions whose packets moved in this call.
     pub executions: usize,
     pub packets: usize,
     pub folds: usize,
+    /// The walk has reached the end, in this call or an earlier one.
     pub completed: bool,
 }
 
+/// Move every execution's inline packets into the table, one execution per
+/// write ([`move_inline_packets`]).
+///
+/// `delegated_packet_backfill_state` holds the walk's rowid cursor, so a
+/// restart resumes rather than rescans, and its `completed_at` makes every call
+/// after the walk reaches the end a single read. Between executions the log is
+/// folded once it passes [`BACKFILL_FOLD_AT_LOG_BYTES`]: moving a thread host's
+/// packets rewrites its snapshot once more, and a backlog of them must not pile
+/// up unfolded. A failed fold, or a snapshot that keeps changing under the
+/// move, ends the call without advancing past that execution, and the next
+/// start retries it.
+///
+/// Nothing waits on this: every read in this module reads inline packets
+/// through until they move.
 pub async fn run_backfill(db: &LocalDb) -> DbResult<BackfillReport> {
     let mut report = BackfillReport::default();
     let (mut cursor, completed_at) = db
@@ -613,6 +699,9 @@ pub async fn run_backfill(db: &LocalDb) -> DbResult<BackfillReport> {
     Ok(report)
 }
 
+/// The first execution past rowid `after` whose snapshot may hold inline
+/// packets. The match is textual, so it can name an execution with none, which
+/// [`move_inline_packets`] then reports as [`InlineMove::Nothing`].
 async fn next_inline_execution(db: &LocalDb, after: i64) -> DbResult<Option<(i64, String)>> {
     db.read(move |conn| {
         Box::pin(async move {

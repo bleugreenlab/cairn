@@ -1,3 +1,6 @@
+//! Arm-0 deterministic symbolic analysis: omission scans, edited-file import/lint
+//! ledger, and all four `cairn/9302` AST edge-case fixes.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 
@@ -136,6 +139,7 @@ pub const COMMON_STD_TRAITS: &[&str] = &[
     "RowIndex",
 ];
 
+/// Macros whose token trees are DSLs/templates rather than Rust value expressions.
 const NON_EXPR_MACROS: &[&str] = &[
     "macro_rules",
     "quote",
@@ -182,6 +186,7 @@ impl FindingCategory {
     }
 }
 
+/// One deterministic Arm-0 symbolic finding.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Arm0Finding {
@@ -194,12 +199,15 @@ pub struct Arm0Finding {
     pub severity: f64,
     pub in_test_code: bool,
     pub is_unedited_reverse_importer: bool,
+    /// Resolved originating API delta source file when uniquely identified by AST/import scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_source_path: Option<String>,
+    /// Resolved originating API delta crate when uniquely identified by AST/import scope.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin_crate_name: Option<String>,
 }
 
+/// Parse a file's unified diff into `(old_changed_lines, new_changed_lines, added_lines)`.
 #[derive(Debug, Clone, Default)]
 pub struct DiffHunks {
     pub old_changed: BTreeSet<usize>,
@@ -247,6 +255,11 @@ pub fn parse_diff_hunks(diff_text: &str) -> DiffHunks {
     out
 }
 
+/// Scan a file (edited or untouched reverse-importer) for API omission bugs:
+/// `E0063`/`E0560` struct literals, `E0027`/`E0026` struct patterns, `E0004`
+/// non-exhaustive matches (including function-scoped aliases and `or_pattern`s),
+/// `E0061` call arity mismatches, `E0599` removed symbol references, and (for
+/// edited files) cross-crate unmodified struct literal `E0063` omissions.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_file_for_omissions(
     path: &str,
@@ -263,6 +276,8 @@ pub fn scan_file_for_omissions(
     let crate_name = cinfo.map(|c| c.name.as_str()).unwrap_or("unknown");
     let in_test_file = is_test_only_path(path);
 
+    // Filter deltas to those whose defining crate reaches `crate_name` via
+    // TRANSITIVE reverse dependencies (closing the 3-crate re-export gap).
     let relevant_structs: Vec<&StructDelta> = deltas
         .structs
         .iter()
@@ -287,6 +302,7 @@ pub fn scan_file_for_omissions(
     let check_cross_crate_lits =
         !is_unedited_reverse_importer && new_changed_lines.is_some_and(|lines| !lines.is_empty());
 
+    // Fast pre-filter when there are no cross-crate literal checks to run.
     if !check_cross_crate_lits {
         let mut any_hit = false;
         for d in &relevant_structs {
@@ -325,6 +341,7 @@ pub fn scan_file_for_omissions(
         }
     }
 
+    // Build lookup maps keyed by leaf name / qualified name.
     let mut struct_by_name: BTreeMap<&str, Vec<&StructDelta>> = BTreeMap::new();
     for d in &relevant_structs {
         struct_by_name.entry(d.name.as_str()).or_default().push(d);
@@ -511,6 +528,7 @@ fn check_struct_expression(
     let resolved_name = resolve_struct_type_alias(&raw_name, self_type, byte_pos, ctx.pf);
     let leaf = resolved_name.rsplit("::").next().unwrap_or(&resolved_name);
 
+    // 1. Check against modified StructDeltas (including Enum::Variant struct variants).
     let mut matched_delta = false;
     let imported_crate =
         resolve_imported_crate_for_name(&raw_name, byte_pos, ctx.pf, ctx.cinfo, ctx.layout);
@@ -607,6 +625,7 @@ fn check_struct_expression(
         }
     }
 
+    // 2. Fix #4: Cross-crate/cross-file unmodified struct literal check on edited new lines.
     if !matched_delta
         && ctx.check_cross_crate_lits
         && !has_base_update
@@ -656,6 +675,9 @@ fn check_struct_expression(
     }
 }
 
+/// Re-parse value-macro token trees (e.g. `vec![RemoteStruct { ... }]`,
+/// `assert_eq!(RemoteStruct { ... }, ...)`) to catch `struct_expression` omissions
+/// inside macro arguments that tree-sitter leaves as opaque `token_tree` nodes.
 fn check_macro_struct_expressions(
     node: &SymbolNode<'_>,
     macro_line: usize,
@@ -678,17 +700,21 @@ fn check_macro_struct_expressions(
     if !raw_tt.contains('{') {
         return;
     }
+    // Strip surrounding delimiters `(...)`, `[...]`, or `{...}`.
     let inner = raw_tt
         .strip_prefix('(')
         .and_then(|s| s.strip_suffix(')'))
         .or_else(|| raw_tt.strip_prefix('[').and_then(|s| s.strip_suffix(']')))
         .or_else(|| raw_tt.strip_prefix('{').and_then(|s| s.strip_suffix('}')))
         .unwrap_or(&raw_tt);
+    // Wrap in a synthetic tuple expression inside a function so comma-separated
+    // macro args like `assert_eq!(Foo { a: 1 }, Foo { a: 2 })` parse cleanly.
     let synthetic = format!("fn _m() {{ (\n{inner}\n); }}");
     let sub_ast = parse(&synthetic, SupportLang::Rust);
     let base_line = macro_line.saturating_sub(2);
     for sub in sub_ast.root().dfs() {
         if sub.kind().as_ref() == "struct_expression" {
+            // Adjust synthetic line offset back to the real file line.
             let real_line = base_line + sub.start_pos().line();
             let line = real_line.max(macro_line);
             check_struct_expression_from_macro(
@@ -716,6 +742,7 @@ fn check_struct_expression_from_macro(
     };
     let raw_name = name_node.text().to_string();
     let leaf_raw = raw_name.rsplit("::").next().unwrap_or(&raw_name);
+    // Require UpperCamelCase type name to avoid false positives on macro DSL blocks.
     if !leaf_raw
         .chars()
         .next()
@@ -959,6 +986,10 @@ fn check_struct_pattern(
     }
 }
 
+/// Fix #3: `omission_enum_match` with full lexical-scope alias resolution (including
+/// function-scoped `use Enum as Alias;` and grouped `{Enum as Alias, ...}`) and
+/// recursive pattern walking through `or_pattern`, tuple, struct, reference, and
+/// captured patterns.
 fn check_match_expression(
     node: &SymbolNode<'_>,
     line: usize,
@@ -972,12 +1003,14 @@ fn check_match_expression(
         return;
     };
 
+    // Build active lexical-scope alias map and glob-imported enum set at `node`'s byte pos.
     let pos = node.range().start;
     let mut alias_to_orig: BTreeMap<&str, &str> = BTreeMap::new();
     let mut glob_enums: BTreeSet<&str> = BTreeSet::new();
     for u in &ctx.pf.uses {
         if pos >= u.scope_start_byte && pos <= u.scope_end_byte {
             if u.is_glob {
+                // `use path::EnumName::*;` -> segment before `::*`
                 if let Some(prefix) = u.full_path.strip_suffix("::*") {
                     let enum_cand = prefix.rsplit("::").next().unwrap_or(prefix);
                     if ctx.enum_by_name.contains_key(enum_cand) {
@@ -1112,6 +1145,7 @@ fn pattern_is_wildcard(
             if name == "_" {
                 return true;
             }
+            // If glob-imported enum has this variant, it's a variant pattern, not a binding.
             for &ge in glob_enums {
                 if let Some(ds) = enum_by_name.get(ge) {
                     if ds
@@ -1122,6 +1156,7 @@ fn pattern_is_wildcard(
                     }
                 }
             }
+            // Lowercase bare identifier is a catch-all binding.
             name.chars()
                 .next()
                 .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
@@ -1233,6 +1268,8 @@ fn check_call_expression(
                         .as_deref()
                         .map(|o| format!("{o}::"))
                         .unwrap_or_default();
+                    // Method calls never resolve the receiver type, so keep the omission
+                    // as a heuristic Arm-0 candidate with no directional importer provenance.
                     ctx.findings.push(Arm0Finding {
                         code: "omission_call_arity".to_string(),
                         category: FindingCategory::Compile,
@@ -1421,6 +1458,7 @@ fn check_removed_scoped_ref(
     }
 }
 
+/// Deterministic compile-import and AST-lint checks on an edited `.rs` file at head.
 #[allow(clippy::too_many_arguments)]
 pub fn scan_edited_file_ledger(
     path: &str,
@@ -1443,6 +1481,7 @@ pub fn scan_edited_file_ledger(
         .map(|bp| bp.uses.iter().map(|u| u.full_path.as_str()).collect())
         .unwrap_or_default();
 
+    // --- A. Import & Crate Dependency Checks (E0432 / E0603) ---
     for u in &head_pf.uses {
         if !hunks.new_changed.contains(&u.line) && base_use_paths.contains(u.full_path.as_str()) {
             continue;
@@ -1459,6 +1498,7 @@ pub fn scan_edited_file_ledger(
         let root_seg = segs[0];
         let in_test_code = in_test_file || u.in_cfg_test;
 
+        // 1. Crate dependency check (`unresolved_crate_dep`)
         let is_own_crate = root_seg == cinfo.name
             || cinfo.lib_name.as_deref() == Some(root_seg)
             || head_pf.local_mods.contains(root_seg);
@@ -1508,6 +1548,7 @@ pub fn scan_edited_file_ledger(
             }
         }
 
+        // 2. Internal & workspace-crate module leaf + visibility check (`unresolved_import_leaf`, Fix #2)
         if !u.is_glob && segs.len() >= 2 {
             let is_internal = root_seg == "crate"
                 || root_seg == "super"
@@ -1533,6 +1574,8 @@ pub fn scan_edited_file_ledger(
                                 .entry(target_path.clone())
                                 .or_insert_with(|| parse_rust_file(target_src));
 
+                            // Fix #2: If the leaf IS explicitly declared in the target module's AST,
+                            // verify visibility directly and NEVER let text/glob fallbacks silence E0603.
                             if let Some(vis) = target_pf.declared_items.get(leaf) {
                                 if !is_visible_from(
                                     vis,
@@ -1585,9 +1628,11 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // Parse AST once for AST-level ledger checks.
     let ast = parse(head_src, SupportLang::Rust);
     let root = ast.root();
 
+    // --- B. Bare `return;` in non-`()` function (`return_unit_mismatch`, E0069) ---
     for f in &head_pf.fns {
         let Some(ref ret) = f.return_type else {
             continue;
@@ -1622,6 +1667,7 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // --- C. Same-file free call arity mismatch (`omission_call_arity`, E0061) ---
     let mut local_free_arities: BTreeMap<&str, BTreeSet<usize>> = BTreeMap::new();
     for f in &head_pf.fns {
         if f.owner_type.is_none() && !f.has_self && !is_common_fn_name(&f.name) {
@@ -1685,6 +1731,8 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // --- D. Lint Checks ---
+    // 1. clippy::type_complexity
     for node in root.dfs() {
         let kind = node.kind();
         let ln = node.start_pos().line() + 1;
@@ -1732,6 +1780,7 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // 2. clippy::manual_is_multiple_of
     static MOD_ZERO_RE: OnceLock<Regex> = OnceLock::new();
     let mod_re =
         MOD_ZERO_RE.get_or_init(|| Regex::new(r"%\s*[A-Za-z0-9_]+\s*[!=]=\s*0\b").unwrap());
@@ -1758,6 +1807,7 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // 3. dead_code & clippy::too_many_arguments
     let base_fn_names: BTreeSet<&str> = base_pf
         .map(|bp| bp.fns.iter().map(|f| f.name.as_str()).collect())
         .unwrap_or_default();
@@ -1861,6 +1911,7 @@ pub fn scan_edited_file_ledger(
                 });
             }
         }
+        // Private field dead_code check on newly added structs
         if !base_struct_names.contains(s.name.as_str()) && hunks.new_changed.contains(&s.start_line)
         {
             for fname in &s.fields {
@@ -1934,6 +1985,7 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // 4. clippy::enum_variant_names
     for e in &head_pf.enums {
         let in_test_code = in_test_file || e.in_cfg_test;
         if in_test_code
@@ -1972,6 +2024,7 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // 5. unused_imports
     for u in &head_pf.uses {
         if u.is_glob
             || u.vis.is_non_private()
@@ -2010,6 +2063,7 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // 6. clippy::items_after_test_module
     if let Some(first_test_mod_end) = head_pf.cfg_test_mod_lines.iter().map(|(_, end)| *end).min() {
         for (ln, kind) in &head_pf.non_test_item_lines {
             if *ln > first_test_mod_end && hunks.new_changed.contains(ln) {
@@ -2033,6 +2087,7 @@ pub fn scan_edited_file_ledger(
         }
     }
 
+    // 7. Syntactic clippy idioms on added lines
     static ERR_EXPECT_RE: OnceLock<Regex> = OnceLock::new();
     static NESTED_FORMAT_RE: OnceLock<Regex> = OnceLock::new();
     static SINGLE_CONCAT_RE: OnceLock<Regex> = OnceLock::new();
@@ -2158,6 +2213,9 @@ fn crate_reaches(layout: &WorkspaceLayout, source_crate: &str, target_crate: &st
         .is_some_and(|set| set.contains(target_crate))
 }
 
+/// If all matching candidate deltas agree on one `(source_path, crate_name)` origin,
+/// return that resolved origin; otherwise return `None` so ambiguous/unproven
+/// findings never populate source-qualified reverse-importer maps.
 fn verified_delta_origin<'a>(
     imported_crate: Option<&str>,
     origins: impl IntoIterator<Item = (&'a str, &'a str)>,
@@ -2181,6 +2239,8 @@ fn unique_delta_origin<'a>(
     }
 }
 
+/// Resolve the workspace crate a name (scoped path or imported identifier) refers to
+/// at `byte_pos`, if unambiguously named by syntax or lexical-scope `use` imports.
 fn resolve_imported_crate_for_name(
     raw_name: &str,
     byte_pos: usize,
@@ -2197,6 +2257,7 @@ fn resolve_imported_crate_for_name(
         if let Some(ci) = layout.crate_by_import_name(first) {
             return Some(ci.name.clone());
         }
+        // Qualified under an imported type/module name (e.g. `Alias::method`): resolve `first`.
         return resolve_imported_crate_for_ident(first, byte_pos, pf, cinfo, layout);
     }
     resolve_imported_crate_for_ident(trimmed, byte_pos, pf, cinfo, layout)
@@ -2325,6 +2386,8 @@ fn resolve_struct_type_alias(
     trimmed.to_string()
 }
 
+/// Resolve an unmodified struct literal's type to its head `StructInfo` across
+/// the same file, same crate, or another workspace crate.
 #[allow(clippy::too_many_arguments)]
 fn resolve_struct_definition(
     importer_path: &str,
@@ -2344,6 +2407,7 @@ fn resolve_struct_definition(
         trimmed
     };
 
+    // 1. Same file definition
     if !lookup_name.contains("::") {
         if let Some(local) = pf.structs.iter().find(|s| s.name == lookup_name) {
             return Some(local.clone());
@@ -2352,6 +2416,8 @@ fn resolve_struct_definition(
 
     let cinfo = cinfo?;
 
+    // 2. Build the full path segments either from `lookup_name` directly (if scoped)
+    // or by matching an active `use` import.
     let mut candidate_paths: Vec<(&UseInfo, Vec<String>)> = Vec::new();
     let direct_segs: Option<Vec<String>> = if lookup_name.contains("::") {
         let segs: Vec<String> = lookup_name
@@ -2455,6 +2521,7 @@ fn find_struct_in_module(
     if let Some(s) = pf.structs.iter().find(|s| s.name == struct_name) {
         return Some(s.clone());
     }
+    // Follow one hop of `pub use` re-exports in the target module (e.g. `crate_b` re-exporting from `crate_a`).
     let reexports: Vec<(Vec<String>, bool)> = pf
         .uses
         .iter()
@@ -2498,6 +2565,8 @@ fn find_struct_in_module(
     None
 }
 
+/// Resolve a Rust `use` path (`crate::...`, `super::...`, `self::...`, or `<ws_crate>::...`)
+/// against `head_module_sources`, returning `(target_file_path, target_crate_name, remaining_segments)`.
 pub fn resolve_module_file<'a>(
     importer_path: &str,
     importer_crate: &CrateInfo,
@@ -2530,6 +2599,7 @@ pub fn resolve_module_file<'a>(
             let mut file = importer_path.to_string();
             let mut idx = 0usize;
             if in_inline_mod {
+                // One leading `super::` inside an inline `mod tests { ... }` climbs to the enclosing file itself.
                 idx += 1;
             }
             while idx < segs.len() && segs[idx] == "super" {
@@ -2548,6 +2618,7 @@ pub fn resolve_module_file<'a>(
         }
     };
 
+    // Walk submodule segments as deeply as files exist in `head_module_sources`.
     while idx < segs.len() {
         let seg = segs[idx];
         if seg == "*" || seg == "self" {
@@ -2628,6 +2699,8 @@ fn parent_module(
     None
 }
 
+/// Rust visibility check between a declared item in `(target_path, target_crate)` and
+/// an importer at `(importer_path, importer_crate)`.
 fn is_visible_from(
     vis: &Visibility,
     target_path: &str,
@@ -2646,6 +2719,7 @@ fn is_visible_from(
             if target_path == importer_path {
                 return true;
             }
+            // Visible to parent module, sibling modules under the same parent dir, and descendants.
             let target_parent = module_parent_dir(target_path);
             let importer_parent = module_parent_dir(importer_path);
             target_parent == importer_parent
@@ -2657,6 +2731,7 @@ fn is_visible_from(
             if target_crate != importer_crate {
                 return false;
             }
+            // In Rust, child modules (inline or out-of-line) can see private items of ancestor modules.
             if target_path == importer_path && importer_in_inline_mod {
                 return true;
             }

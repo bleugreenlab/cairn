@@ -44,7 +44,7 @@ fn working_tree_conflict_markers(
     let Some(patch) = patch else {
         return Vec::new();
     };
-    cairn_core_base::jj::parse_git_patch(patch)
+    crate::jj::parse_git_patch(patch)
         .iter()
         .map(|change| change.path.clone())
         .collect::<std::collections::BTreeSet<_>>()
@@ -56,6 +56,16 @@ fn working_tree_conflict_markers(
         .flatten()
         .collect()
 }
+
+/// Opens the line naming a commit that landed from a batch whose items all
+/// succeeded.
+pub(super) const COMMITTED_MARKER: &str = "\u{2713} Committed changes (";
+
+/// Opens the line naming a commit that landed from a batch with a failed item.
+/// `commit_msg` commits whatever the batch left, so a failing item's edits are
+/// in this commit; the batch's failure headline still leads the reply.
+pub(super) const COMMITTED_DESPITE_FAILURE_MARKER: &str = "\u{26a0}\u{fe0f} Committed changes (";
+
 /// The commit a batch landed, as its reply states it.
 pub(super) struct CommittedChanges<'a> {
     pub sha: &'a str,
@@ -72,8 +82,6 @@ pub(super) struct CommittedChanges<'a> {
 /// both markers end in `Committed changes (`, so `run_commit_sha` and the
 /// frontend's sha and stat extractors read either form.
 pub(super) fn committed_changes_line(committed: CommittedChanges<'_>) -> String {
-    use cairn_core_base::git::commit_report::{COMMITTED_DESPITE_FAILURE_MARKER, COMMITTED_MARKER};
-
     let marker = if committed.item_failed {
         COMMITTED_DESPITE_FAILURE_MARKER
     } else {
@@ -96,7 +104,7 @@ pub(super) fn committed_changes_line(committed: CommittedChanges<'_>) -> String 
 /// commit barrier appends this to the committed-changes message so the run's
 /// commit row can show lines-changed the way a write's file rows do.
 pub(super) fn aggregate_diff_stat(patch: &str) -> (i32, i32) {
-    cairn_core_base::jj::parse_git_patch(patch)
+    crate::jj::parse_git_patch(patch)
         .iter()
         .fold((0, 0), |(add, del), change| {
             (add + change.additions, del + change.deletions)
@@ -116,11 +124,11 @@ pub(super) fn aggregate_diff_stat(patch: &str) -> (i32, i32) {
 ///   were left in place.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run_commit_barrier(
-    vcs: &dyn cairn_core_base::git::worktree_vcs::WorktreeVcs,
+    vcs: &dyn crate::git::worktree_vcs::WorktreeVcs,
     checkout_path: &std::path::Path,
     commit_msg: Option<&str>,
     all_ok: bool,
-    before: Option<&cairn_core_base::git::worktree_vcs::VcsSnapshot>,
+    before: Option<&crate::git::worktree_vcs::VcsSnapshot>,
     author: Option<&PublicationIdentity>,
     marker_escape: Option<&str>,
 ) -> CommitBarrierOutcome {
@@ -203,9 +211,7 @@ pub(crate) fn run_commit_barrier(
                         // Tree was (or became) clean; already equals HEAD.
                         log::info!("run commit_msg given but nothing to commit: {}", e);
                     }
-                    Err(e)
-                        if cairn_core_base::git::worktree_vcs::is_cairn_residence_refusal(&e) =>
-                    {
+                    Err(e) if crate::git::worktree_vcs::is_cairn_residence_refusal(&e) => {
                         // Refused before jj ran: nothing in the checkout or the
                         // shared store moved.
                         message.push_str(&format!("\u{26a0}\u{fe0f} {e}"));
@@ -224,7 +230,7 @@ pub(crate) fn run_commit_barrier(
                     Ok(true) => message.push_str(&format!(
                         "\u{26a0}\u{fe0f} Run changed this checkout but no commit_msg was given; {LEFT_IN_PLACE_NOTE}"
                     )),
-                    Err(e) if cairn_core_base::git::worktree_vcs::is_cairn_residence_refusal(&e) => {
+                    Err(e) if crate::git::worktree_vcs::is_cairn_residence_refusal(&e) => {
                         message.push_str(&format!("\u{26a0}\u{fe0f} {e}"));
                     }
                     // Detection is advisory: an unreadable checkout produces no
@@ -245,7 +251,7 @@ pub(crate) fn run_commit_barrier(
 #[cfg(test)]
 mod commit_barrier_tests {
     use super::*;
-    use cairn_core_base::git::worktree_vcs::{FakeVcs, VcsSnapshot};
+    use crate::git::worktree_vcs::{FakeVcs, VcsSnapshot};
     use std::path::Path;
 
     // The barrier touches the VCS only through the `WorktreeVcs` seam, so a
@@ -400,10 +406,7 @@ mod commit_barrier_tests {
             "{}",
             out.message
         );
-        assert_eq!(
-            cairn_core_base::git::commit_report::run_commit_sha(&out.message),
-            None
-        );
+        assert_eq!(super::super::records::run_commit_sha(&out.message), None);
     }
 
     /// A timed-out item with a usable delta is a failed item like any other:
@@ -421,7 +424,7 @@ mod commit_barrier_tests {
             "\u{26a0}\u{fe0f} Committed changes (0123abcd) +2/-1 — despite item failure — amended as a new commit"
         );
         assert_eq!(
-            cairn_core_base::git::commit_report::run_commit_sha(&line).as_deref(),
+            super::super::records::run_commit_sha(&line).as_deref(),
             Some("0123abcd")
         );
     }

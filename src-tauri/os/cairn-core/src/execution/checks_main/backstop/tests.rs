@@ -123,14 +123,13 @@ async fn a_deadline_beyond_one_interval_is_pulled_in() {
 
 async fn orchestrator(root: &tempfile::TempDir) -> Orchestrator {
     let db = Arc::new(boot(root.path()).await);
-    let search = Arc::new(
-        cairn_core_base::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap(),
-    );
+    let search =
+        Arc::new(crate::storage::SearchIndex::open_or_create(root.path().join("search")).unwrap());
     Orchestrator::builder(
-        Arc::new(cairn_core_base::db::DbState::new(db, search)),
+        Arc::new(crate::db::DbState::new(db, search)),
         Arc::new(
-            cairn_core_base::services::testing::TestServicesBuilder::new()
-                .with_process(cairn_core_base::services::testing::RecordingProcessSpawner::new())
+            crate::services::testing::TestServicesBuilder::new()
+                .with_process(crate::services::testing::RecordingProcessSpawner::new())
                 .build(),
         ),
         root.path().to_path_buf(),

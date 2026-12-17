@@ -11,7 +11,7 @@ use cairn_db::storage::served_api::{self as store, ModelRequestRow, ServedApiCli
 use cairn_models::interface::relay::{RelayDoor, RelayRoute, RelayUsage};
 
 use super::clients;
-use cairn_core_base::storage::{run_db_blocking, LocalDb};
+use crate::storage::{run_db_blocking, LocalDb};
 
 /// How a request ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,7 +191,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_finished_request_writes_one_row_with_its_usage() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("served-api-ledger.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("served-api-ledger.db").await);
         let (client, _) = clients::mint(&db, "dig").await.unwrap();
         let usage = RelayUsage {
             input_tokens: Some(12),
@@ -232,8 +232,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread")]
     async fn a_dropped_ledger_records_the_client_closing() {
-        let db =
-            Arc::new(cairn_core_base::storage::migrated_test_db("served-api-ledger-drop.db").await);
+        let db = Arc::new(crate::storage::migrated_test_db("served-api-ledger-drop.db").await);
         drop(RequestLedger::begin(
             db.clone(),
             RelayDoor::Embeddings,

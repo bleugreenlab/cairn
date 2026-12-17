@@ -29,7 +29,7 @@ pub struct Fork {
     /// GitHub double is its own.
     pub upstream: String,
     pub gh_log: PathBuf,
-    pub jj: cairn_core_base::jj::JjEnv,
+    pub jj: crate::jj::JjEnv,
     pub store: PathBuf,
     /// The PR's head as opened: work on the fork that its default branch
     /// lacks.
@@ -90,17 +90,16 @@ pub async fn fork(orch: &Orchestrator, project_id: &str) -> Option<Fork> {
         )
         .await
         .unwrap();
-    let jj = cairn_core_base::jj::environment(&bin, &orch.config_dir);
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &checkout);
+    let jj = crate::jj::environment(&bin, &orch.config_dir);
+    let store = crate::jj::project_store_dir(&orch.config_dir, &checkout);
     // The store, and what upstream tracking imports into it: `main@upstream`,
     // untracked. Store work runs off the runtime's thread, as preparation's
     // does.
     std::thread::scope(|scope| {
         scope
             .spawn(|| {
-                cairn_core_base::jj::ensure_project_store(&jj, &store, &checkout).unwrap();
-                cairn_core_base::jj::import_remote_bookmark(&jj, &store, "upstream", "main")
-                    .unwrap();
+                crate::jj::ensure_project_store(&jj, &store, &checkout).unwrap();
+                crate::jj::import_remote_bookmark(&jj, &store, "upstream", "main").unwrap();
             })
             .join()
             .unwrap()

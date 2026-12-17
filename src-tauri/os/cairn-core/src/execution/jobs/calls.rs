@@ -29,7 +29,7 @@ pub(crate) fn prepare_call_run(
         let dbs = orch.db.clone();
         let parent_job_id = input.parent_job_id.clone();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &parent_job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &parent_job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -252,16 +252,16 @@ pub(crate) fn start_call_run(
     // a durable-DB failure mode merely because its independent API stream claim
     // is non-zero.
     //
-    // A Codex call has no pool key when it is classified, and a row without one
-    // would charge every call as a process of its own. So it starts outside
-    // admission and takes its pool slot when the backend opens it (`acquire_shard`).
+    // Codex classification is provisional until authentication resolves the
+    // exact app-server pool key. Persisting the provisional `None` key would
+    // charge every logical stream as a separate resident process.
     //
     // Both start without a durable row, so the in-memory launch claim is what
     // keeps the stale-run sweep off the run until its process registers.
     //
     // Except while this machine has no network: then a call that needs it
-    // takes the durable queue with a claim that adds no process (it carries
-    // no key), so it waits through restarts and
+    // takes the durable queue with a claim that adds no process (the
+    // provisional key is not persisted), so it waits through restarts and
     // shows as a network wait, and recovery's promotion starts it.
     let undurable = capability.class == crate::backends::RuntimeClass::StatelessHttp
         || (capability.class == crate::backends::RuntimeClass::MultiplexedServer
@@ -323,17 +323,17 @@ pub(crate) fn start_call_run(
         let lane = capability.lane.0.clone();
         let claim = capability.claim.clone();
         async move {
-            cairn_core_base::storage::enqueue_call_admission(
+            crate::storage::enqueue_call_admission(
                 &db,
-                cairn_core_base::storage::NewAdmissionRequest {
+                crate::storage::NewAdmissionRequest {
                     request_id: request_id.clone(),
-                    workspace_key: cairn_core_base::storage::CALL_ADMISSION_WORKSPACE.into(),
+                    workspace_key: crate::storage::CALL_ADMISSION_WORKSPACE.into(),
                     resource_lane: lane,
-                    launch_key: cairn_core_base::storage::call_launch_key(&run_id),
+                    launch_key: crate::storage::call_launch_key(&run_id),
                     resource_claim: if undurable {
                         // A network hold only: the call's runtime is charged
                         // where it always was, when it starts.
-                        cairn_core_base::storage::RuntimeResourceClaim {
+                        crate::storage::RuntimeResourceClaim {
                             resident_process_units: 0,
                             server_instance_key: None,
                             logical_stream_units: claim.logical_stream_units,
@@ -341,7 +341,7 @@ pub(crate) fn start_call_run(
                             requires_network: true,
                         }
                     } else {
-                        cairn_core_base::storage::RuntimeResourceClaim {
+                        crate::storage::RuntimeResourceClaim {
                             resident_process_units: claim.resident_process_units,
                             server_instance_key: claim.server_instance_key,
                             logical_stream_units: claim.logical_stream_units,
@@ -352,7 +352,7 @@ pub(crate) fn start_call_run(
                     urgent: false,
                     now,
                 },
-                cairn_core_base::storage::PreparedRuntimeCall {
+                crate::storage::PreparedRuntimeCall {
                     request_id,
                     run_id,
                     prepared_json,
@@ -385,8 +385,8 @@ pub(crate) fn prepared_call_provider_metadata(
     prepared_json: &str,
     server_instance_key: Option<String>,
 ) -> Option<(
-    cairn_core_base::storage::PreparedRuntimeCapability,
-    cairn_core_base::storage::RuntimeResourceCapacity,
+    crate::storage::PreparedRuntimeCapability,
+    crate::storage::RuntimeResourceCapacity,
 )> {
     let prepared = decode_prepared_call(prepared_json)?;
     let backend_name = admission_backend_name(&prepared);
@@ -397,14 +397,14 @@ pub(crate) fn prepared_call_provider_metadata(
             server_instance_key,
         })
         .ok()?;
-    let mut capability: cairn_core_base::storage::PreparedRuntimeCapability =
+    let mut capability: crate::storage::PreparedRuntimeCapability =
         serde_json::from_value(serde_json::to_value(capability).ok()?).ok()?;
     capability.provider =
         Some(backend_name.unwrap_or_else(|| crate::backends::CLAUDE_FAMILY_BACKEND.to_string()));
     let cap = call_lane_concurrency(Some(&prepared)).map_or(usize::MAX, |bounds| bounds.cap);
     Some((
         capability,
-        cairn_core_base::storage::RuntimeResourceCapacity {
+        crate::storage::RuntimeResourceCapacity {
             resident_process_units: u32::try_from(cap).unwrap_or(u32::MAX),
             logical_stream_units: u32::MAX,
         },
@@ -431,7 +431,7 @@ fn call_lane_concurrency(
 /// whether this write closed it.
 fn finish_call_lease(
     orch: &Orchestrator,
-    lease: &cairn_core_base::storage::AdmissionRequest,
+    lease: &crate::storage::AdmissionRequest,
     terminal: &'static str,
     detail: Option<&'static str>,
 ) -> bool {
@@ -440,9 +440,9 @@ fn finish_call_lease(
     let owner = lease.lease_owner.clone().unwrap_or_default();
     let generation = lease.lease_generation;
     run_db(async move {
-        cairn_core_base::storage::finish_admission_by_launch_key(
+        crate::storage::finish_admission_by_launch_key(
             &db,
-            cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
+            crate::storage::CALL_ADMISSION_WORKSPACE,
             &launch_key,
             &owner,
             generation,
@@ -476,7 +476,7 @@ fn lease_next_call(
     orch: &Orchestrator,
     lane: &str,
     concurrency: Option<crate::backends::CallConcurrency>,
-) -> Result<Option<cairn_core_base::storage::AdmissionRequest>, String> {
+) -> Result<Option<crate::storage::AdmissionRequest>, String> {
     let db = orch.db.local.clone();
     let lane_owned = lane.to_string();
     let owner = call_lease_owner(orch);
@@ -484,12 +484,10 @@ fn lease_next_call(
     let floor = orch.process_floor_refusal();
     let offline = orch.host_network.offline_hold();
     let now = budget.measured_at;
-    let session_room =
-        cairn_core_base::storage::SharedServerRoom::new(orch.codex_pool.joinable_keys());
     let decision = run_db(async move {
-        cairn_core_base::storage::lease_next_admission_within(
+        crate::storage::lease_next_admission_within(
             &db,
-            cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
+            crate::storage::CALL_ADMISSION_WORKSPACE,
             &lane_owned,
             &owner,
             now,
@@ -497,35 +495,31 @@ fn lease_next_call(
             budget.capacity(),
             budget.memory,
             None,
-            cairn_core_base::storage::MemoryPriority::YieldsTo {
-                workspace: super::private_lane::WORKSPACE,
-                room: &session_room,
-            },
+            crate::storage::MemoryPriority::YieldsTo(super::private_lane::WORKSPACE),
             floor.as_ref(),
             offline.as_ref(),
-            None,
         )
         .await
         .map_err(|e| e.to_string())
     })?;
     let record = |shortfall| {
         orch.private_lanes.record(
-            cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
+            crate::storage::CALL_ADMISSION_WORKSPACE,
             lane,
             budget,
             shortfall,
         )
     };
     Ok(match decision {
-        cairn_core_base::storage::LeaseDecision::Leased(request) => {
+        crate::storage::LeaseDecision::Leased(request) => {
             record(None);
             Some(request)
         }
-        cairn_core_base::storage::LeaseDecision::Blocked { shortfall, .. } => {
+        crate::storage::LeaseDecision::Blocked { shortfall, .. } => {
             record(Some(shortfall));
             None
         }
-        cairn_core_base::storage::LeaseDecision::Empty => None,
+        crate::storage::LeaseDecision::Empty => None,
     })
 }
 
@@ -548,7 +542,7 @@ fn call_lane_budget(
 
 fn start_leased_call(
     orch: &Orchestrator,
-    lease: cairn_core_base::storage::AdmissionRequest,
+    lease: crate::storage::AdmissionRequest,
     prepared: PreparedCallRun,
 ) -> Result<(), String> {
     let owner = lease.lease_owner.clone().unwrap_or_default();
@@ -558,7 +552,7 @@ fn start_leased_call(
         let owner = owner.clone();
         let generation = lease.lease_generation;
         run_db(async move {
-            cairn_core_base::storage::transition_admission(
+            crate::storage::transition_admission(
                 &db,
                 &id,
                 &owner,
@@ -585,7 +579,7 @@ fn start_leased_call(
                 );
                 let generation = lease.lease_generation;
                 async move {
-                    cairn_core_base::storage::host_network::return_lease_for_host_network(
+                    crate::storage::host_network::return_lease_for_host_network(
                         &db,
                         &id,
                         &owner,
@@ -614,10 +608,10 @@ fn start_leased_call(
                 return Err("runtime admission lease was replaced before call start".into());
             }
             orch.private_lanes.record(
-                cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
+                crate::storage::CALL_ADMISSION_WORKSPACE,
                 &lease.resource_lane,
                 call_lane_budget(orch, None),
-                Some(cairn_core_base::storage::LaneShortfall::PipeHealth { assessment: floor }),
+                Some(crate::storage::LaneShortfall::PipeHealth { assessment: floor }),
             );
             return Ok(());
         }
@@ -781,11 +775,11 @@ struct SettledCallAdmission {
 fn settle_call_admission(orch: &Orchestrator, run_id: &str) -> Option<SettledCallAdmission> {
     let request = run_db({
         let db = orch.db.local.clone();
-        let key = cairn_core_base::storage::call_launch_key(run_id);
+        let key = crate::storage::call_launch_key(run_id);
         async move {
-            cairn_core_base::storage::get_admission_request_by_launch_key(
+            crate::storage::get_admission_request_by_launch_key(
                 &db,
-                cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
+                crate::storage::CALL_ADMISSION_WORKSPACE,
                 &key,
             )
             .await
@@ -799,7 +793,7 @@ fn settle_call_admission(orch: &Orchestrator, run_id: &str) -> Option<SettledCal
         let db = orch.db.local.clone();
         let id = request.request_id.clone();
         run_db(async move {
-            cairn_core_base::storage::cancel_queued_admission(
+            crate::storage::cancel_queued_admission(
                 &db,
                 &id,
                 Some("call finalized before launch"),
@@ -852,7 +846,7 @@ fn prepared_call_for(orch: &Orchestrator, request_id: &str) -> Option<PreparedCa
         let db = orch.db.local.clone();
         let id = request_id.to_string();
         async move {
-            cairn_core_base::storage::get_prepared_runtime_call(&db, &id)
+            crate::storage::get_prepared_runtime_call(&db, &id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -890,16 +884,16 @@ fn promote_call_lane(
     // startup recovery waits queued for the drain that follows readiness.
     if !orch.startup_readiness.is_ready() {
         orch.private_lanes.record(
-            cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
+            crate::storage::CALL_ADMISSION_WORKSPACE,
             lane,
             call_lane_budget(orch, concurrency),
-            Some(cairn_core_base::storage::LaneShortfall::StartupRecovery),
+            Some(crate::storage::LaneShortfall::StartupRecovery),
         );
         return false;
     }
     let Some(mut pass) = orch
         .private_lanes
-        .enter_pass(cairn_core_base::storage::CALL_ADMISSION_WORKSPACE, lane)
+        .enter_pass(crate::storage::CALL_ADMISSION_WORKSPACE, lane)
     else {
         return false;
     };
@@ -966,7 +960,7 @@ fn spawn_leased_call_start(
     orch: &Orchestrator,
     lane: &str,
     concurrency: Option<crate::backends::CallConcurrency>,
-    lease: cairn_core_base::storage::AdmissionRequest,
+    lease: crate::storage::AdmissionRequest,
     prepared: PreparedCallRun,
 ) {
     let in_flight = orch.private_lanes.start_in_flight();
@@ -999,7 +993,7 @@ pub(crate) fn promote_queued_call_lanes(orch: &Orchestrator) {
     let queued = run_db(async move {
         db.query_opt_text(
             "SELECT request_id FROM runtime_admission_requests WHERE workspace_key=?1 AND state='queued' LIMIT 1",
-            (cairn_core_base::storage::CALL_ADMISSION_WORKSPACE.to_string(),),
+            (crate::storage::CALL_ADMISSION_WORKSPACE.to_string(),),
         )
         .await
         .map_err(|error| error.to_string())
@@ -1021,7 +1015,7 @@ pub(crate) fn promote_call_lanes(orch: &Orchestrator) {
     let rows = match run_db({
         let db = orch.db.local.clone();
         async move {
-            cairn_core_base::storage::list_unsettled_call_admissions(&db)
+            crate::storage::list_unsettled_call_admissions(&db)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -1069,7 +1063,7 @@ pub(crate) fn heal_settled_call_admissions(
     let rows = match run_db({
         let db = orch.db.local.clone();
         async move {
-            cairn_core_base::storage::list_unsettled_call_admissions(&db)
+            crate::storage::list_unsettled_call_admissions(&db)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -1080,7 +1074,7 @@ pub(crate) fn heal_settled_call_admissions(
             return 0;
         }
     };
-    let settled: Vec<(cairn_core_base::storage::UnsettledCallAdmission, String)> = rows
+    let settled: Vec<(crate::storage::UnsettledCallAdmission, String)> = rows
         .into_iter()
         .filter_map(|row| {
             let evidence = match row.local_run_status.as_deref() {
@@ -1100,7 +1094,7 @@ pub(crate) fn heal_settled_call_admissions(
         return 0;
     }
 
-    let unregistered_holder = |row: &cairn_core_base::storage::UnsettledCallAdmission| {
+    let unregistered_holder = |row: &crate::storage::UnsettledCallAdmission| {
         row.state != "queued" && orch.process_state.has_process(&row.run_id) == Some(false)
     };
     // One listing for the whole pass, and only when some row could have an
@@ -1204,9 +1198,9 @@ pub(crate) async fn fail_orphaned_calls_on_startup(
     {
         log::warn!("startup call recovery: heal worker failed: {error}");
     }
-    if let Err(error) = cairn_core_base::storage::requeue_orphaned_admissions(
+    if let Err(error) = crate::storage::requeue_orphaned_admissions(
         &orch.db.local,
-        cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
+        crate::storage::CALL_ADMISSION_WORKSPACE,
         Some(&call_lease_owner(orch)),
         chrono::Utc::now().timestamp(),
     )
@@ -1214,11 +1208,9 @@ pub(crate) async fn fail_orphaned_calls_on_startup(
     {
         log::warn!("startup call recovery: failed to reclaim orphaned leases: {error}");
     }
-    if let Err(error) = cairn_core_base::storage::reap_expired_admissions(
-        &orch.db.local,
-        chrono::Utc::now().timestamp(),
-    )
-    .await
+    if let Err(error) =
+        crate::storage::reap_expired_admissions(&orch.db.local, chrono::Utc::now().timestamp())
+            .await
     {
         log::warn!("startup call recovery: failed to reap expired leases: {error}");
     }
@@ -1237,10 +1229,10 @@ pub(crate) async fn fail_orphaned_calls_on_startup(
 
     let mut failed = 0usize;
     for run_id in run_ids {
-        let launch_key = cairn_core_base::storage::call_launch_key(&run_id);
-        if let Ok(Some(request)) = cairn_core_base::storage::get_admission_request_by_launch_key(
+        let launch_key = crate::storage::call_launch_key(&run_id);
+        if let Ok(Some(request)) = crate::storage::get_admission_request_by_launch_key(
             &orch.db.local,
-            cairn_core_base::storage::CALL_ADMISSION_WORKSPACE,
+            crate::storage::CALL_ADMISSION_WORKSPACE,
             &launch_key,
         )
         .await
@@ -1255,7 +1247,7 @@ pub(crate) async fn fail_orphaned_calls_on_startup(
                 continue;
             }
         }
-        let owning = cairn_core_base::routing::owning_db_for_run(&orch.db, &run_id)
+        let owning = crate::execution::routing::owning_db_for_run(&orch.db, &run_id)
             .await
             .unwrap_or_else(|_| orch.db.local.clone());
         let status = orphaned_call_run_status(owning, run_id.clone()).await;
@@ -1329,7 +1321,7 @@ pub fn restart_call(orch: &Orchestrator, call_job_id: &str) -> Result<(), String
         let dbs = orch.db.clone();
         let call_job_id = call_job_id.to_string();
         async move {
-            cairn_core_base::routing::owning_db_for_job(&dbs, &call_job_id)
+            crate::execution::routing::owning_db_for_job(&dbs, &call_job_id)
                 .await
                 .map_err(|e| e.to_string())
         }
@@ -1528,7 +1520,7 @@ fn job_parent_is_workflow(orch: &Orchestrator, call_job_id: &str) -> Result<bool
     let dbs = orch.db.clone();
     let call_job_id = call_job_id.to_string();
     let aid = run_db(async move {
-        let owning = cairn_core_base::routing::owning_db_for_job(&dbs, &call_job_id)
+        let owning = crate::execution::routing::owning_db_for_job(&dbs, &call_job_id)
             .await
             .map_err(|e| e.to_string())?;
         owning
@@ -1851,10 +1843,10 @@ mod route_calls_tests {
 #[cfg(test)]
 mod restart_call_tests {
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use std::sync::Arc;
 
     async fn orch_with_db_and_probe(
@@ -2151,7 +2143,7 @@ mod restart_call_tests {
     }
 
     async fn admission_state(db: &LocalDb, run: &str) -> String {
-        cairn_core_base::storage::get_admission_request(db, &format!("call-admission:{run}"))
+        crate::storage::get_admission_request(db, &format!("call-admission:{run}"))
             .await
             .unwrap()
             .unwrap()
@@ -2350,11 +2342,10 @@ mod restart_call_tests {
             vec![4242],
             "only the orphan naming a dead call's session is stopped"
         );
-        let live =
-            cairn_core_base::storage::get_admission_request(&db, "call-admission:live-this-boot")
-                .await
-                .unwrap()
-                .unwrap();
+        let live = crate::storage::get_admission_request(&db, "call-admission:live-this-boot")
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(
             (live.state.as_str(), live.lease_owner.as_deref()),
             ("leased", Some(this_boot.as_str())),
@@ -2719,11 +2710,10 @@ mod restart_call_tests {
         let lease = || {
             let db = db.clone();
             async move {
-                let request =
-                    cairn_core_base::storage::get_admission_request(&db, "call-admission:call-run")
-                        .await
-                        .unwrap()
-                        .unwrap();
+                let request = crate::storage::get_admission_request(&db, "call-admission:call-run")
+                    .await
+                    .unwrap()
+                    .unwrap();
                 (request.state, request.lease_generation)
             }
         };

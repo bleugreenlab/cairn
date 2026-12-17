@@ -1,3 +1,35 @@
+//! Repair of the provider-side conversation the Claude CLI replays on resume.
+//!
+//! `claude --resume <id>` does not read Cairn's transcript: it replays its own
+//! JSONL record at `<config dir>/projects/<mangled cwd>/<id>.jsonl` and assembles
+//! the provider payload from it. Cairn owns that file on disk between turns, so
+//! this module is Cairn's seam on the assembler.
+//!
+//! A single content block the API will never accept makes that replay fail
+//! forever: one empty text block turns every later resume — including a
+//! well-formed operator message — into `400 messages: text content blocks must
+//! be non-empty`, and the session is unrecoverable (CAIRN-3263). The observed
+//! specimen was written by the provider, not by Cairn: the model spent a turn's
+//! whole output budget on thinking and emitted `{"type":"text","text":""}` with
+//! `stop_reason: end_turn`, which the CLI persisted verbatim.
+//!
+//! What is repaired is deliberately narrow, and drawn from a census of every
+//! Claude transcript on a working machine (1,775 files) rather than from a list
+//! of shapes an API might dislike:
+//!
+//! - **Empty text blocks** (3 occurrences, 2 files) are fatal on every replay.
+//!   They are dropped; a message left with no blocks at all keeps one honest
+//!   elision marker so the record does not silently lose a turn.
+//! - **Empty thinking blocks** (43,059 occurrences) are ubiquitous and benign —
+//!   those sessions resume fine. They are also signed, so rewriting one would
+//!   invalidate its signature. Left alone.
+//! - **Dangling `tool_use` blocks** (18 occurrences) sit at the end of an
+//!   interrupted turn, and the CLI already repairs them on replay. Left alone.
+//!
+//! Repair is best-effort by design and never blocks a resume, but it is never
+//! silent: every rewritten block is logged with its file, entry index, entry
+//! uuid, role, and block index, so the upstream defect stays visible.
+
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -34,7 +66,8 @@ fn file_identity(metadata: &std::fs::Metadata) -> Option<FileIdentity> {
 
 #[cfg(not(unix))]
 fn file_identity(_metadata: &std::fs::Metadata) -> Option<FileIdentity> {
-    // WHY: std exposes no stable cross-platform file id.
+    // std does not expose a stable cross-platform file id. On these targets the
+    // cache still uses length, modification time, and the bounded fingerprint.
     None
 }
 
@@ -101,18 +134,26 @@ fn repair_index() -> &'static Mutex<RepairIndex> {
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RepairPass {
+    /// Whether the config dir holds a transcript for the session at all. A
+    /// resume without one is one the provider cannot resolve.
     pub transcript_found: bool,
     pub bytes_read: u64,
     pub lines_parsed: usize,
     pub used_full_scan: bool,
 }
 
+/// Stands in for a message whose every block was empty. A message with no
+/// content blocks is as rejectable as an empty one, so something must remain;
+/// this says plainly what happened instead of fabricating a turn.
 const ELISION_MARKER: &str =
     "[Cairn elided an empty content block here so this conversation could resume.]";
 
+/// What was done to one rejectable block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RepairAction {
+    /// The block was dropped; the message kept its other blocks.
     DroppedEmptyText,
+    /// The message had nothing usable left, so the marker replaced its content.
     SubstitutedElisionMarker,
 }
 
@@ -125,17 +166,29 @@ impl RepairAction {
     }
 }
 
+/// One repaired block, carrying enough position and origin to trace it back to
+/// the turn that produced it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TranscriptRepair {
+    /// Zero-based line index of the transcript entry.
     pub entry: usize,
+    /// The entry's own uuid, which is also how its successor links back to it.
     pub uuid: Option<String>,
+    /// `user` or `assistant`.
     pub role: String,
+    /// Index within the entry's content array (0 for whole-string content).
     pub block: usize,
     pub action: RepairAction,
 }
 
+/// Repair the transcript the CLI is about to replay from `config_dir`, the
+/// launch's own `CLAUDE_CONFIG_DIR`, if it needs it. Called immediately before
+/// a `--resume` / `--fork-session` spawn, when no CLI process holds the file
+/// open.
 pub fn repair_before_resume(config_dir: &Path, working_dir: &Path, backend_id: &str) -> RepairPass {
     let Some(path) = transcript_path(config_dir, working_dir, backend_id) else {
+        // A first resume after the transcript was pruned, or a backend id this
+        // machine never ran. Nothing to repair; the CLI reports the miss.
         log::debug!("No Claude transcript found for session {backend_id}; skipping repair");
         return RepairPass::default();
     };
@@ -164,8 +217,11 @@ fn repair_path(path: &Path, backend_id: &str, index: &mut RepairIndex) -> Repair
             {
                 return pass;
             }
-            // WHY: an in-place edit before the old EOF cannot be detected portably without
-            // rereading the prefix, so appends trust file identity plus this fingerprint.
+            // The append fast path deliberately trusts only stable file identity
+            // plus a bounded fingerprint immediately before the old EOF. An
+            // arbitrary in-place mutation earlier in a growing file cannot be
+            // distinguished portably without rereading the full prefix. Same-size
+            // changes do fall back because they cannot be legitimate appends.
             if same_identity
                 && len > previous.validated_len
                 && fingerprint_at(path, previous.validated_len, &mut pass)
@@ -325,6 +381,10 @@ fn log_repairs(path: &Path, backend_id: &str, repairs: &[TranscriptRepair]) {
     }
 }
 
+/// Repair every rejectable block in a JSONL transcript. Returns `None` when the
+/// transcript is already clean, so a healthy file is never rewritten. Lines that
+/// do not parse, and entry kinds the provider never replays, are copied through
+/// byte-for-byte.
 pub fn repair_transcript(contents: &str) -> Option<(String, Vec<TranscriptRepair>)> {
     let mut repairs = Vec::new();
     let mut out = String::with_capacity(contents.len());
@@ -338,11 +398,16 @@ pub fn repair_transcript(contents: &str) -> Option<(String, Vec<TranscriptRepair
     (!repairs.is_empty()).then_some((out, repairs))
 }
 
+/// Repair one transcript entry, returning its rewritten JSON only when a block
+/// actually changed.
 fn repair_entry(index: usize, line: &str, repairs: &mut Vec<TranscriptRepair>) -> Option<String> {
     if line.trim().is_empty() {
         return None;
     }
     let mut entry: Value = serde_json::from_str(line).ok()?;
+    // Only the two conversational kinds reach the provider. Sidecar entries
+    // (`queue-operation`, `ai-title`, `last-prompt`, summaries) are the CLI's
+    // own bookkeeping and are never replayed as messages.
     let role = match entry.get("type").and_then(Value::as_str) {
         Some(role @ ("user" | "assistant")) => role.to_string(),
         _ => return None,
@@ -367,8 +432,12 @@ fn repair_entry(index: usize, line: &str, repairs: &mut Vec<TranscriptRepair>) -
     Some(entry.to_string())
 }
 
+/// Rewrite a message's content in place, reporting `(block index, action)` for
+/// each block changed.
 fn repair_content(content: &mut Value) -> Vec<(usize, RepairAction)> {
     match content {
+        // Whole-string content is shorthand for a single text block, and an
+        // empty one is rejected the same way.
         Value::String(text) if text.trim().is_empty() => {
             *content = Value::String(ELISION_MARKER.to_string());
             vec![(0, RepairAction::SubstitutedElisionMarker)]
@@ -401,6 +470,8 @@ fn repair_content(content: &mut Value) -> Vec<(usize, RepairAction)> {
     }
 }
 
+/// A text block the provider rejects: empty, whitespace-only, or missing its
+/// `text` field entirely.
 fn is_empty_text_block(block: &Value) -> bool {
     block.get("type").and_then(Value::as_str) == Some("text")
         && block
@@ -414,6 +485,10 @@ fn marker_block() -> Value {
     json!({ "type": "text", "text": ELISION_MARKER })
 }
 
+/// Locate the CLI's JSONL record for one session. The CLI derives the directory
+/// name from its process cwd, so the path is computed the same way and then
+/// confirmed on disk; a miss falls back to searching for the id, since the
+/// mangling is the CLI's convention rather than a contract.
 fn transcript_path(
     claude_config_dir: &Path,
     working_dir: &Path,
@@ -426,18 +501,26 @@ fn transcript_path(
     )
 }
 
+/// Whether the CLI's record of `backend_id` is in any of `stores`, each a
+/// directory of project directories
+/// ([`cairn_common::claude_stores::claude_transcript_stores`]). A fork replays
+/// its source's record, so a source found in none of them cannot be forked.
 pub fn transcript_present(stores: &[PathBuf], backend_id: &str) -> bool {
     stores
         .iter()
         .any(|projects| find_in_projects(projects, None, backend_id).is_some())
 }
 
+/// `backend_id`'s record in one directory of project directories: under the
+/// mangled `working_dir` when one is given and it is there, otherwise in
+/// whichever project directory holds it.
 fn find_in_projects(
     projects: &Path,
     working_dir: Option<&Path>,
     backend_id: &str,
 ) -> Option<PathBuf> {
-    // WHY: the id becomes a file name, so only the CLI's uuid shape may reach the filesystem.
+    // The id becomes a file name, so refuse anything that is not the uuid shape
+    // the CLI issues rather than letting it walk the filesystem.
     if backend_id.is_empty()
         || !backend_id
             .chars()
@@ -448,7 +531,9 @@ fn find_in_projects(
     let file_name = format!("{backend_id}.jsonl");
 
     if let Some(working_dir) = working_dir {
-        // WHY: the CLI records its cwd after the OS resolves it (macOS `/var` is `/private/var`).
+        // The CLI records its cwd after the OS resolves it, so on macOS a
+        // `/var/…` scratch dir lands under `-private-var-…`. Canonicalize
+        // before mangling.
         let resolved =
             std::fs::canonicalize(working_dir).unwrap_or_else(|_| working_dir.to_path_buf());
         let direct = projects.join(mangle_cwd(&resolved)).join(&file_name);
@@ -464,6 +549,9 @@ fn find_in_projects(
         .find(|candidate| candidate.is_file())
 }
 
+/// The CLI's project-directory name for a cwd: every non-alphanumeric character
+/// becomes `-`, so `/Users/mitch/.cairn/scratch/cairn.3263.1.builder` becomes
+/// `-Users-mitch--cairn-scratch-CAIRN-3263-1-builder`.
 fn mangle_cwd(path: &Path) -> String {
     path.to_string_lossy()
         .chars()
@@ -471,6 +559,9 @@ fn mangle_cwd(path: &Path) -> String {
         .collect()
 }
 
+/// Replace the transcript through a sibling temp file so a crash mid-write
+/// cannot leave a half-written conversation, carrying the original's
+/// permissions across (these files are private by default).
 fn write_atomic(path: &Path, contents: &str) -> std::io::Result<()> {
     let temp = path.with_extension("jsonl.cairn-repair");
     std::fs::write(&temp, contents)?;
@@ -485,6 +576,8 @@ mod tests {
     use super::*;
     use std::io::Write;
 
+    /// The CAIRN-3242 specimen, verbatim in shape: a thinking entry and the
+    /// empty-text entry of the same assistant message, then the CLI's own nudge.
     fn poisoned_transcript() -> String {
         [
             r#"{"type":"user","uuid":"u1","message":{"role":"user","content":"try recreating the pr"}}"#,
@@ -511,6 +604,8 @@ mod tests {
         let lines: Vec<&str> = repaired.lines().collect();
         assert_eq!(lines.len(), 4);
         assert_eq!(content_of(lines[2])[0]["text"], json!(ELISION_MARKER));
+        // Nothing else moved: the signed empty thinking block is untouched, and
+        // every other entry is byte-identical.
         let original: Vec<String> = poisoned_transcript().lines().map(str::to_string).collect();
         assert_eq!(lines[0], original[0]);
         assert_eq!(lines[1], original[1]);
@@ -548,6 +643,8 @@ mod tests {
 
     #[test]
     fn signed_empty_thinking_blocks_and_dangling_tool_uses_are_not_touched() {
+        // Both shapes are common in healthy transcripts that resume fine;
+        // rewriting a signed thinking block would invalidate its signature.
         let transcript = concat!(
             r#"{"type":"assistant","uuid":"a1","message":{"role":"assistant","content":[{"type":"thinking","thinking":"","signature":"sig"}]}}"#,
             "\n",
@@ -598,6 +695,7 @@ mod tests {
             transcript_path(&config, &cwd, "session-1"),
             Some(transcript.clone())
         );
+        // A session started under a different cwd is still found by id.
         assert_eq!(
             transcript_path(&config, temp.path(), "session-1"),
             Some(transcript)
@@ -643,6 +741,7 @@ mod tests {
         assert!(repair_transcript(&after).is_none());
         assert!(!project_dir.join("session-1.jsonl.cairn-repair").exists());
 
+        // A second resume of the now-healthy session leaves the bytes alone.
         let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
         assert!(repair_before_resume(&config, &cwd, "session-1").transcript_found);
         assert_eq!(std::fs::read_to_string(&path).unwrap(), after);

@@ -104,6 +104,7 @@ pub fn lookup(kind: K) -> Lookup {
             rec!(PROJECT_BY_KEY, CHECK_OBSERVATION_BY_NUMBER)
         }
         K::ProjectTenet => rec!(PROJECT_BY_KEY, TENET_BY_NUMBER; TENET_BY_SLUG),
+        K::ProjectCamp => rec!(PROJECT_BY_KEY, CAMP_BY_SLUG),
         K::ProjectMetric => rec!(PROJECT_BY_KEY, METRIC_BY_NAME),
         K::ProjectImage => rec!(PROJECT_BY_KEY, IMAGE_BY_ORDINAL),
         K::ProjectAttachment => rec!(PROJECT_BY_KEY, ATTACHMENT_BY_ORDINAL),
@@ -144,6 +145,9 @@ pub fn lookup(kind: K) -> Lookup {
         | K::Posts
         | K::ProjectPosts
         | K::ProjectTenets
+        | K::ProjectCamps
+        | K::ProjectCampMembers
+        | K::ProjectCampPosts
         | K::ProjectQueue
         | K::ProjectHeadlines
         | K::ProjectImages
@@ -314,7 +318,6 @@ pub fn lookup(kind: K) -> Lookup {
         | K::ProjectMap
         | K::ProjectHome
         | K::ProjectNotices
-        | K::ProjectAll
         | K::IssuePreview
         | K::NodePreview
         | K::NodeProgress

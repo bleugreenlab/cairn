@@ -1,3 +1,8 @@
+//! Recipe file format for export/import.
+//!
+//! Provides a portable, human-readable format for sharing recipes.
+//! Supports both YAML (primary) and JSON formats.
+
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
@@ -13,6 +18,7 @@ use super::{
     RecipeNodeType, RecipeTrigger, ScheduleConfig, SchemaConfig, TriggerConfig, TriggerScope,
 };
 
+/// Generate a slug from a name (lowercase, hyphens, no special chars)
 fn slugify(name: &str) -> String {
     name.to_lowercase()
         .chars()
@@ -24,6 +30,7 @@ fn slugify(name: &str) -> String {
         .join("-")
 }
 
+/// Generate unique readable IDs for nodes (UUID -> "planner-1")
 fn generate_readable_ids(nodes: &[RecipeNode]) -> HashMap<String, String> {
     let mut id_map: HashMap<String, String> = HashMap::new();
     let mut slug_counts: HashMap<String, usize> = HashMap::new();
@@ -39,59 +46,83 @@ fn generate_readable_ids(nodes: &[RecipeNode]) -> HashMap<String, String> {
     id_map
 }
 
+/// Current format version for future compatibility
 pub const CURRENT_CAIRN_VERSION: u32 = 1;
 
+/// serde skip helper: omit a bool field from output when it is false.
 fn is_false(b: &bool) -> bool {
     !*b
 }
 
-// WHY: a file that never names branchTargets must round-trip byte-identically.
+/// serde skip helper: omit `branchTargets` when it is the implicit default, so a
+/// recipe file that never mentions it round-trips byte-identically.
 fn is_default_branch_targets(targets: &[BranchTarget]) -> bool {
     targets == default_branch_targets()
 }
 
+/// Recipe file format for export/import
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeFile {
+    /// Format version for future compatibility
     cairn_version: u32,
+    /// Recipe name
     pub name: String,
+    /// Optional description
     #[serde(skip_serializing_if = "Option::is_none")]
     description: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub bundles: Vec<String>,
+    /// When the recipe can be triggered
     trigger: RecipeTrigger,
+    /// Marks a backend/system recipe: hidden from the issue-create picker but
+    /// still listed in Settings. Only written to YAML when true.
     #[serde(default, skip_serializing_if = "is_false")]
     system: bool,
+    /// Branch targets this recipe's graph supports (`[new]` when absent). A
+    /// recipe declares `base` only when pruning its terminal `pr` node still
+    /// leaves a coherent workflow.
     #[serde(
         default = "default_branch_targets",
         skip_serializing_if = "is_default_branch_targets"
     )]
     pub branch_targets: Vec<BranchTarget>,
-    // WHY: older recipe files carry a top-level context; it is read once into the
-    // trigger's scope and never written.
+    /// Legacy context field — read during deserialization for migration, never written.
+    /// Value is migrated into the trigger node's scope during into_recipe().
     #[serde(default, skip_serializing)]
     context: Option<String>,
+    /// Node definitions
     nodes: Vec<RecipeFileNode>,
+    /// Edge definitions
     edges: Vec<RecipeFileEdge>,
 }
 
+/// Compact node representation for file format
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeFileNode {
+    /// Node identifier (used for edge references)
     pub id: String,
+    /// Node type
     #[serde(rename = "type")]
     pub node_type: RecipeNodeType,
+    /// Display name
     pub name: String,
+    /// Position as "x@y" string format (e.g., "60@50")
     pub position: String,
+    /// Optional parent node reference (for slot nodes)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_id: Option<String>,
+    /// Type-specific configuration (flattened for readability)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub config: Option<NodeFileConfig>,
 }
 
+/// Unified config structure for file format (more readable than separate configs)
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct NodeFileConfig {
+    // Trigger config
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trigger_type: Option<RecipeTrigger>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -101,17 +132,25 @@ pub struct NodeFileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub event_filter: Option<EventFilter>,
 
+    // Agent config
     #[serde(skip_serializing_if = "Option::is_none")]
     pub agent: Option<String>,
+    /// Worktree mode: "own" (default), "inherit", or "none"
     #[serde(skip_serializing_if = "Option::is_none")]
     pub branch_mode: Option<BranchMode>,
+    /// The node's allotment: an agent node's replacement for its agent's, or
+    /// the allotment a decision node is answered from.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub models: Option<Vec<AllotmentEntry>>,
+    /// What an agent node's selection reads from upstream agent nodes.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub constraints: Option<NodeConstraints>,
+    /// How many rounds an agent node runs on its own before it stops and
+    /// hands off to the issue's filer (`AgentNodeConfig::rounds`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rounds: Option<u32>,
 
+    // Action config
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_config_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -119,14 +158,17 @@ pub struct NodeFileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub action_params: Option<serde_json::Value>,
 
+    // Common nested configs
     #[serde(skip_serializing_if = "Option::is_none")]
     pub input_schema: Option<SchemaConfig>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_schema: Option<SchemaConfig>,
 
+    // Standalone checkpoint config (for checkpoint nodes)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub checkpoint_config: Option<CheckpointNodeConfig>,
 
+    // Artifact config (typed schema node)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub artifact_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -134,8 +176,8 @@ pub struct NodeFileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub confirm_policy: Option<ConfirmPolicy>,
 
-    // WHY: conditionType and question are read only to migrate a stored ai condition
-    // into a decision node; they are never written.
+    // Condition config. `conditionType` and `question` are legacy, read only
+    // to migrate an `ai` condition into a decision node and never written.
     #[serde(default, skip_serializing)]
     pub condition_type: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -145,8 +187,10 @@ pub struct NodeFileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub ports: Option<Vec<String>>,
 
+    // Decision config
     #[serde(skip_serializing_if = "Option::is_none")]
     pub questions: Option<Vec<DecisionQuestion>>,
+    /// Read only to refuse it by name: `models` replaced it.
     #[serde(default, skip_serializing)]
     pub model: Option<serde_yaml::Value>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -156,35 +200,53 @@ pub struct NodeFileConfig {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub default_port: Option<String>,
 
+    // Context config
     #[serde(skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
 }
 
+/// Compact edge representation for file format
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeFileEdge {
+    /// Optional edge ID (auto-generated on import if omitted)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    /// Source node ID with optional handle suffix (e.g., "planner-1@control-out")
     pub from: String,
+    /// Target node ID with optional handle suffix (e.g., "builder-1@control-in")
     pub to: String,
+    /// Edge type (control or context)
     #[serde(rename = "type")]
     pub edge_type: RecipeEdgeType,
 }
 
+/// Validation result for recipe files
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct RecipeFileValidation {
+    /// Whether the file is valid for import
     pub valid: bool,
+    /// Non-fatal warnings (e.g., unknown agent config references)
     warnings: Vec<String>,
+    /// Fatal errors that prevent import
     pub errors: Vec<String>,
+    /// Number of nodes in the file
     node_count: usize,
+    /// Number of edges in the file
     edge_count: usize,
 }
 
+// ============================================================================
+// Conversion: Recipe -> RecipeFile (Export)
+// ============================================================================
+
 impl From<Recipe> for RecipeFile {
     fn from(recipe: Recipe) -> Self {
+        // Generate readable ID mapping (UUID -> "planner-1")
         let id_map = generate_readable_ids(&recipe.nodes);
 
+        // Convert nodes with readable IDs
         let nodes: Vec<RecipeFileNode> = recipe
             .nodes
             .into_iter()
@@ -209,6 +271,7 @@ impl From<Recipe> for RecipeFile {
             })
             .collect();
 
+        // Deduplicate edges by full connection (source@handle, target@handle, type)
         let mut seen = HashSet::new();
         let edges: Vec<RecipeFileEdge> = recipe
             .edges
@@ -232,10 +295,11 @@ impl From<Recipe> for RecipeFile {
                     .get(&edge.target_node_id)
                     .cloned()
                     .unwrap_or(edge.target_node_id);
+                // Use node@handle format for clarity
                 let from = format!("{}@{}", source_node, edge.source_handle);
                 let to = format!("{}@{}", target_node, edge.target_handle);
                 RecipeFileEdge {
-                    id: None,
+                    id: None, // Omit edge IDs in export
                     from,
                     to,
                     edge_type: edge.edge_type,
@@ -259,6 +323,7 @@ impl From<Recipe> for RecipeFile {
 }
 
 impl RecipeFileNode {
+    /// Create RecipeFileNode with explicit readable ID and parent_id
     fn from_node(node: RecipeNode, id: String, parent_id: Option<String>) -> Self {
         let config = build_node_file_config(&node);
         RecipeFileNode {
@@ -276,10 +341,12 @@ impl RecipeFileNode {
     }
 }
 
+/// Build unified config from type-specific configs
 fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
     let mut config = NodeFileConfig::default();
     let mut has_config = false;
 
+    // Trigger config
     if let Some(tc) = &node.trigger_config {
         config.trigger_type = Some(tc.trigger_type.clone());
         config.scope = tc.scope.clone();
@@ -288,12 +355,14 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
         has_config = true;
     }
 
+    // Agent config
     if let Some(ac) = &node.agent_config {
         config.agent = ac.agent_config_id.clone();
         config.models = ac.models.clone();
         config.constraints = (!ac.constraints.is_empty()).then(|| ac.constraints.clone());
         config.rounds = ac.rounds;
         config.output_schema = ac.output_schema.clone();
+        // Export branch_mode if non-default
         if let Some(ref gc) = ac.git_config {
             if gc.branch_mode != BranchMode::Isolate {
                 config.branch_mode = Some(gc.branch_mode.clone());
@@ -302,6 +371,7 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
         has_config = true;
     }
 
+    // Action config
     if let Some(ac) = &node.action_config {
         config.action_config_id = ac.action_config_id.clone();
         if !ac.action.is_empty() {
@@ -311,17 +381,20 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
             config.action_params = Some(ac.action_params.clone());
         }
         config.input_schema = ac.input_schema.clone();
+        // For action nodes, output_schema comes from action_config
         if config.output_schema.is_none() {
             config.output_schema = ac.output_schema.clone();
         }
         has_config = true;
     }
 
+    // Standalone checkpoint config (for checkpoint nodes)
     if let Some(cc) = &node.checkpoint_config {
         config.checkpoint_config = Some(cc.clone());
         has_config = true;
     }
 
+    // Artifact config (typed schema node)
     if let Some(ac) = &node.artifact_config {
         config.artifact_type = Some(ac.name.clone());
         config.schema = ac.schema.clone();
@@ -334,6 +407,7 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
         has_config = true;
     }
 
+    // Condition config
     if let Some(cc) = &node.condition_config {
         config.expression = cc.expression.clone();
         config.ports = Some(cc.ports.clone());
@@ -342,6 +416,7 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
         has_config = true;
     }
 
+    // Decision config
     if let Some(dc) = &node.decision_config {
         config.questions = Some(dc.questions.clone());
         config.models = dc.models.clone();
@@ -351,6 +426,7 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
         has_config = true;
     }
 
+    // Context config
     if let Some(cc) = &node.context_config {
         config.content = Some(cc.content.clone());
         has_config = true;
@@ -363,12 +439,20 @@ fn build_node_file_config(node: &RecipeNode) -> Option<NodeFileConfig> {
     }
 }
 
+// ============================================================================
+// Conversion: RecipeFile -> Recipe (Import)
+// ============================================================================
+
 impl RecipeFile {
+    /// Convert to Recipe for import, generating new IDs.
+    ///
+    /// Handles legacy migration: if a top-level `context` field exists and the trigger
+    /// node has no scope, the context value is copied into the trigger node's scope.
     pub fn into_recipe(self, workspace_id: Option<String>, project_id: Option<String>) -> Recipe {
         let legacy_context = self.context.clone();
 
-        // WHY: every id is minted before any node converts, so a reference to a later
-        // node (a parent, a constraint) remaps too.
+        // Every new id is minted before any node converts, so a reference to a
+        // node later in the file (a parent, a constraint) remaps too.
         let id_map: HashMap<String, String> = self
             .nodes
             .iter()
@@ -383,6 +467,7 @@ impl RecipeFile {
             })
             .collect();
 
+        // Migrate legacy context field into trigger node scope
         if let Some(ctx) = legacy_context {
             let scope = ctx.parse::<TriggerScope>().ok();
             if let Some(scope) = scope {
@@ -398,6 +483,7 @@ impl RecipeFile {
             }
         }
 
+        // Remap edge references
         let edges: Vec<RecipeEdge> = self
             .edges
             .into_iter()
@@ -425,10 +511,12 @@ impl RecipeFile {
         }
     }
 
+    /// Validate the recipe file without importing
     pub fn validate(&self) -> RecipeFileValidation {
         let mut warnings = Vec::new();
         let mut errors = Vec::new();
 
+        // Check version compatibility
         if self.cairn_version > CURRENT_CAIRN_VERSION {
             errors.push(format!(
                 "Recipe file version {} not supported. Maximum supported: {}",
@@ -436,8 +524,10 @@ impl RecipeFile {
             ));
         }
 
+        // Collect node IDs
         let node_ids: HashSet<_> = self.nodes.iter().map(|n| n.id.as_str()).collect();
 
+        // Validate edge references (parse node@handle format)
         for edge in &self.edges {
             let (source_node, _) = parse_node_handle(&edge.from);
             let (target_node, _) = parse_node_handle(&edge.to);
@@ -455,6 +545,7 @@ impl RecipeFile {
             }
         }
 
+        // Check for trigger node
         if !self
             .nodes
             .iter()
@@ -463,6 +554,7 @@ impl RecipeFile {
             errors.push("Recipe must have a trigger node".to_string());
         }
 
+        // Check for duplicate node IDs
         let mut seen_ids = HashSet::new();
         for node in &self.nodes {
             if !seen_ids.insert(&node.id) {
@@ -470,6 +562,7 @@ impl RecipeFile {
             }
         }
 
+        // Validate parent_id references
         for node in &self.nodes {
             if let Some(parent_id) = &node.parent_id {
                 if !node_ids.contains(parent_id.as_str()) {
@@ -481,6 +574,8 @@ impl RecipeFile {
             }
         }
 
+        // Warn about agent config references (may not exist in target workspace)
+        // Also validate inherit mode constraints
         for node in &self.nodes {
             if let Some(config) = &node.config {
                 if let Some(agent_id) = &config.agent {
@@ -495,7 +590,9 @@ impl RecipeFile {
                         node.name, action_id
                     ));
                 }
+                // Check inherit mode has a valid upstream agent
                 if let Some(BranchMode::Inherit) = &config.branch_mode {
+                    // Find incoming control edges to this node
                     let has_agent_parent = self.edges.iter().any(|edge| {
                         let (target_node, _) = parse_node_handle(&edge.to);
                         if target_node != node.id {
@@ -504,6 +601,7 @@ impl RecipeFile {
                         if edge.edge_type != RecipeEdgeType::Control {
                             return false;
                         }
+                        // Check if source is an agent node
                         let (source_node, _) = parse_node_handle(&edge.from);
                         self.nodes
                             .iter()
@@ -519,6 +617,7 @@ impl RecipeFile {
             }
         }
 
+        // Validate accumulation settings on event filters
         for node in &self.nodes {
             if node.node_type != RecipeNodeType::Trigger {
                 continue;
@@ -537,7 +636,14 @@ impl RecipeFile {
             }
         }
 
+        // A node's context-self living-doc names must stay distinct from its
+        // terminal context-out artifact name. The runtime excludes a producer's
+        // ctx-self names from the terminal latest-fallback BY NAME, so a
+        // collision would wrongly drop the terminal artifact (CAIRN-1925/1953).
+        // Catch it at authoring time rather than as a silent runtime mis-resolve.
         {
+            // node id -> the artifact/contract name it declares (artifact node
+            // name, or a pr/action node's input-schema name).
             let declared_name: HashMap<&str, String> = self
                 .nodes
                 .iter()
@@ -588,6 +694,12 @@ impl RecipeFile {
             }
         }
 
+        // A `user` artifact on a `context-self` edge is a resume gate: its writes
+        // park the producer until the gate owner answers. The same artifact as
+        // some node's `context-out` target would be a terminal gate too, whose
+        // confirmation ends that node, so one artifact cannot mean both. A gate
+        // also needs a schema: a schemaless living doc is never resolved as a
+        // target, so its gate would silently never hold.
         for node in &self.nodes {
             if node.node_type != RecipeNodeType::Artifact {
                 continue;
@@ -622,6 +734,12 @@ impl RecipeFile {
             }
         }
 
+        // An Instruction node injects its content into a consuming AGENT's system
+        // prompt (`resolve_instruction_prompt_conn`). Structurally it may only wire
+        // `context-out -> agent@context-in`; any other target (a PR, action,
+        // artifact, or another producer) silently drops the text at runtime. This
+        // node exists precisely to make recipe prose a validated structure rather
+        // than a magic prompt marker, so reject the mis-wire at authoring time.
         {
             let node_type_by_id: HashMap<&str, RecipeNodeType> = self
                 .nodes
@@ -648,6 +766,9 @@ impl RecipeFile {
             }
         }
 
+        // A `context-ref` port hands an agent an artifact's URI and version, so
+        // only an Artifact node — something with an address and a version chain —
+        // can feed it. Anything else would resolve to nothing at launch.
         {
             let node_type_by_id: HashMap<&str, RecipeNodeType> = self
                 .nodes
@@ -677,6 +798,11 @@ impl RecipeFile {
         errors.extend(self.selection_errors());
         errors.extend(self.publication_errors());
 
+        // Declaring the `base` branch target means an execution may be launched
+        // with every `pr` node pruned from the snapshot. Pruning a node that
+        // still has downstream control would sever the DAG, so a recipe may only
+        // offer `base` when each of its PR nodes is control-terminal. Catch it
+        // here rather than producing a broken graph at launch.
         if self.branch_targets.contains(&BranchTarget::Base) {
             for node in &self.nodes {
                 if node.node_type != RecipeNodeType::Pr {
@@ -706,6 +832,8 @@ impl RecipeFile {
 }
 
 impl RecipeFileNode {
+    /// The ports a condition or decision node routes by (a legacy `ai`
+    /// condition's are its decision's options); empty for any other node.
     fn routing_ports(&self) -> Vec<String> {
         if let Some(decision) = self.decision() {
             return decision.ports();
@@ -720,6 +848,7 @@ impl RecipeFileNode {
         Vec::new()
     }
 
+    /// Whether this is a legacy `ai` condition, which reads as a decision.
     fn is_legacy_ai(&self) -> bool {
         self.node_type == RecipeNodeType::Condition
             && self
@@ -728,6 +857,8 @@ impl RecipeFileNode {
                 .is_some_and(|config| is_legacy_ai_condition(config.condition_type.as_deref()))
     }
 
+    /// The decision this node asks, for a decision node or a legacy `ai`
+    /// condition.
     fn decision(&self) -> Option<DecisionNode> {
         let config = self.config.clone().unwrap_or_default();
         if self.is_legacy_ai() {
@@ -744,6 +875,7 @@ impl RecipeFileNode {
         })
     }
 
+    /// Convert to RecipeNode with new ID
     fn into_node(self, new_id: String, id_map: &HashMap<String, String>) -> RecipeNode {
         let decision_config = self.decision();
         let node_type = if decision_config.is_some() {
@@ -753,6 +885,7 @@ impl RecipeFileNode {
         };
         let config = self.config.unwrap_or_default();
 
+        // Build type-specific configs
         let trigger_config = config.trigger_type.map(|t| TriggerConfig {
             trigger_type: t,
             scope: config.scope.clone(),
@@ -767,10 +900,15 @@ impl RecipeFileNode {
             || config.constraints.is_some()
             || config.rounds.is_some()
         {
+            // Only create agent config for agent nodes
             if self.node_type == RecipeNodeType::Agent {
+                // Build git_config when branch_mode is specified
                 let git_config = if config.branch_mode.is_some() {
                     Some(AgentGitConfig {
                         branch_mode: config.branch_mode.clone().unwrap_or_default(),
+                        // Authored recipes keep the degrading inherit ladder; the
+                        // strict grade is set by the delegation edge, which has
+                        // no recipe file.
                         require_parent_head: false,
                     })
                 } else {
@@ -816,6 +954,8 @@ impl RecipeFileNode {
 
         let checkpoint_config = config.checkpoint_config;
 
+        // Typed ArtifactNode: carries the artifact name, JSON schema, confirm
+        // policy, and (for the collapsed Context case) inline literal content.
         let artifact_config = if self.node_type == RecipeNodeType::Artifact {
             Some(ArtifactNodeConfig {
                 name: config.artifact_type.clone().unwrap_or_default(),
@@ -827,6 +967,7 @@ impl RecipeFileNode {
             None
         };
 
+        // Condition config
         let condition_config = if node_type == RecipeNodeType::Condition
             && (config.condition_type.is_some() || config.ports.is_some())
         {
@@ -840,6 +981,10 @@ impl RecipeFileNode {
             None
         };
 
+        // Context/Instruction node config: both carry a `{ content }` text block
+        // under `config.content`. Context feeds the initial user message (legacy;
+        // new recipes carry literal content on an ArtifactNode instead), while an
+        // Instruction node's content is injected into the system prompt.
         let context_config = if matches!(
             self.node_type,
             RecipeNodeType::Context | RecipeNodeType::Instruction
@@ -852,6 +997,7 @@ impl RecipeFileNode {
             None
         };
 
+        // Remap parent_id if present
         let parent_id = self
             .parent_id
             .map(|pid| id_map.get(&pid).cloned().unwrap_or(pid));
@@ -874,6 +1020,7 @@ impl RecipeFileNode {
     }
 }
 
+/// Parse "x@y" position format into NodePosition
 fn parse_position(s: &str) -> NodePosition {
     let parts: Vec<&str> = s.split('@').collect();
     if parts.len() == 2 {
@@ -885,6 +1032,7 @@ fn parse_position(s: &str) -> NodePosition {
     }
 }
 
+/// Point a node's constraints at the ids its references were renamed to.
 fn remap_constraints(constraints: &mut NodeConstraints, id_map: &HashMap<String, String>) {
     for reference in [
         &mut constraints.same_band_as,
@@ -899,6 +1047,7 @@ fn remap_constraints(constraints: &mut NodeConstraints, id_map: &HashMap<String,
     }
 }
 
+/// Parse "node-id@handle" format, returning (node_id, Some(handle)) or (node_id, None)
 fn parse_node_handle(s: &str) -> (&str, Option<&str>) {
     match s.rsplit_once('@') {
         Some((node, handle)) => (node, Some(handle)),
@@ -907,10 +1056,13 @@ fn parse_node_handle(s: &str) -> (&str, Option<&str>) {
 }
 
 impl RecipeFileEdge {
+    /// Convert to RecipeEdge with remapped node references
     fn into_edge(self, id_map: &HashMap<String, String>) -> RecipeEdge {
+        // Parse node@handle format
         let (source_node, source_handle_opt) = parse_node_handle(&self.from);
         let (target_node, target_handle_opt) = parse_node_handle(&self.to);
 
+        // Remap node IDs
         let source_id = id_map
             .get(source_node)
             .cloned()
@@ -920,6 +1072,7 @@ impl RecipeFileEdge {
             .cloned()
             .unwrap_or_else(|| target_node.to_string());
 
+        // Use parsed handles or defaults based on edge type
         let source_handle =
             source_handle_opt
                 .map(String::from)
@@ -936,7 +1089,7 @@ impl RecipeFileEdge {
                 });
 
         RecipeEdge {
-            id: Uuid::new_v4().to_string(),
+            id: Uuid::new_v4().to_string(), // Always generate new UUID
             edge_type: self.edge_type,
             source_node_id: source_id,
             source_handle,
@@ -946,15 +1099,28 @@ impl RecipeFileEdge {
     }
 }
 
+// ============================================================================
+// Serialization helpers
+// ============================================================================
+
 impl RecipeFile {
+    /// Serialize to YAML format
     pub fn to_yaml(&self) -> Result<String, String> {
         serde_yaml::to_string(self).map_err(|e| format!("YAML serialization error: {}", e))
     }
 
+    /// Serialize to JSON format
     pub fn to_json(&self) -> Result<String, String> {
         serde_json::to_string_pretty(self).map_err(|e| format!("JSON serialization error: {}", e))
     }
 
+    /// Every structural problem with this recipe's decision nodes.
+    ///
+    /// A decision node routes on one choice question whose options are its
+    /// ports, so its definition must be askable and every control edge out
+    /// of it must leave by one of those options. Checked wherever a recipe is
+    /// validated or saved, because an unaskable decision would otherwise
+    /// block mid-run.
     pub fn decision_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for node in &self.nodes {
@@ -988,6 +1154,14 @@ impl RecipeFile {
         errors
     }
 
+    /// Every problem with this recipe's publication wiring
+    /// ([`crate::recipe::PUBLISH_HANDLE`]). A `publish` edge binds one agent to
+    /// one PR node, so it must be a control edge from an agent into a `pr`
+    /// node's `control-in`; that agent must also feed the same PR its
+    /// `context-out`, which is what makes the PR's input schema (`create-pr`)
+    /// the agent's own contract; the PR takes no other control input; and an
+    /// agent publishes at most one PR. Checked wherever a recipe is validated or
+    /// saved, so a delivery producer is never ambiguous at runtime.
     pub fn publication_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         let node_type = |id: &str| {
@@ -1014,6 +1188,8 @@ impl RecipeFile {
                 ));
                 continue;
             }
+            // Readiness releases the PR on the producer's artifact named by
+            // this schema, so a PR with none could never be published.
             let input_named = self.nodes.iter().any(|node| {
                 node.id == target
                     && node
@@ -1061,6 +1237,11 @@ impl RecipeFile {
         errors
     }
 
+    /// Every problem with how this recipe's nodes name models: a retired
+    /// `model` key, an empty allotment, and a constraint naming anything but
+    /// an agent node upstream of the constrained one. A constraint reads the
+    /// referenced node's stored selection at launch, so a node that is not
+    /// upstream would have chosen nothing yet.
     pub fn selection_errors(&self) -> Vec<String> {
         let mut errors = Vec::new();
         for node in &self.nodes {
@@ -1116,6 +1297,7 @@ impl RecipeFile {
         errors
     }
 
+    /// Every node an edge path of either kind leads from to `node_id`.
     fn upstream_of(&self, node_id: &str) -> HashSet<String> {
         let mut seen = HashSet::new();
         let mut frontier = vec![node_id.to_string()];
@@ -1131,6 +1313,10 @@ impl RecipeFile {
         seen
     }
 
+    /// Rewrite the recipe editor's legacy `port-<name>` handles on edges
+    /// leaving a condition or decision node to the port itself
+    /// ([`legacy_port_handle`]). Applied on every parse, so validation and
+    /// conversion only ever see the canonical handle.
     fn normalize_legacy_port_handles(&mut self) {
         for edge in &mut self.edges {
             let (source, handle) = parse_node_handle(&edge.from);
@@ -1146,6 +1332,7 @@ impl RecipeFile {
         }
     }
 
+    /// Parse from YAML format
     pub fn from_yaml(content: &str) -> Result<Self, String> {
         let mut file: Self =
             serde_yaml::from_str(content).map_err(|e| format!("YAML parse error: {}", e))?;
@@ -1153,6 +1340,7 @@ impl RecipeFile {
         Ok(file)
     }
 
+    /// Parse from JSON format
     pub fn from_json(content: &str) -> Result<Self, String> {
         let mut file: Self =
             serde_json::from_str(content).map_err(|e| format!("JSON parse error: {}", e))?;
@@ -1160,10 +1348,13 @@ impl RecipeFile {
         Ok(file)
     }
 
+    /// Parse from either format (auto-detect)
     pub fn parse(content: &str) -> Result<Self, String> {
+        // Try JSON first (faster, stricter)
         if let Ok(file) = Self::from_json(content) {
             return Ok(file);
         }
+        // Fall back to YAML
         Self::from_yaml(content)
     }
 }
@@ -1251,6 +1442,7 @@ mod tests {
         let parsed = RecipeFile::from_yaml(&yaml).unwrap();
         let imported = parsed.into_recipe(Some("default".to_string()), None);
 
+        // Names and structure should match (IDs will differ)
         assert_eq!(imported.name, original.name);
         assert_eq!(imported.nodes.len(), original.nodes.len());
         assert_eq!(imported.edges.len(), original.edges.len());
@@ -1258,6 +1450,7 @@ mod tests {
 
     #[test]
     fn system_flag_roundtrips_through_yaml() {
+        // A recipe marked system re-emits `system: true` and parses back as is_system.
         let mut recipe = make_test_recipe();
         recipe.is_system = true;
         let file: RecipeFile = recipe.into();
@@ -1327,6 +1520,7 @@ mod tests {
 
     #[test]
     fn test_edge_default_handles() {
+        // Without @handle suffix, defaults are used based on edge type
         let edge = RecipeFileEdge {
             id: None,
             from: "a".to_string(),
@@ -1343,6 +1537,7 @@ mod tests {
 
     #[test]
     fn test_edge_explicit_handles() {
+        // With @handle suffix, explicit handles are used
         let edge = RecipeFileEdge {
             id: None,
             from: "a@custom-out".to_string(),
@@ -1362,10 +1557,12 @@ mod tests {
         let recipe = make_test_recipe();
         let file: RecipeFile = recipe.into();
 
+        // JSON
         let json = file.to_json().unwrap();
         let parsed_json = RecipeFile::parse(&json).unwrap();
         assert_eq!(parsed_json.name, "Test Recipe");
 
+        // YAML
         let yaml = file.to_yaml().unwrap();
         let parsed_yaml = RecipeFile::parse(&yaml).unwrap();
         assert_eq!(parsed_yaml.name, "Test Recipe");
@@ -1373,6 +1570,7 @@ mod tests {
 
     #[test]
     fn test_legacy_context_field_migration() {
+        // Old format with top-level context: "issue" should migrate into trigger scope
         let yaml = r#"cairnVersion: 1
 name: Legacy Recipe
 trigger: issue
@@ -1394,8 +1592,8 @@ edges: []
             .find(|n| n.node_type == RecipeNodeType::Trigger)
             .unwrap();
         let tc = trigger_node.trigger_config.as_ref().unwrap();
-        assert_eq!(tc.trigger_type, RecipeTrigger::Manual);
-        assert_eq!(tc.scope, Some(TriggerScope::Issue));
+        assert_eq!(tc.trigger_type, RecipeTrigger::Manual); // "issue" maps to Manual
+        assert_eq!(tc.scope, Some(TriggerScope::Issue)); // context migrated to scope
     }
 
     const LEGACY_AI_CONDITION: &str = r#"cairnVersion: 1
@@ -1424,6 +1622,8 @@ edges:
     type: control
 "#;
 
+    /// The old recipe editor stored a condition's outgoing handles as
+    /// `port-<name>`; the engine routes by the port name itself.
     const LEGACY_EDITOR_EDGES: &str = r#"cairnVersion: 1
 name: Legacy Editor Edges
 trigger: manual
@@ -1463,6 +1663,8 @@ edges:
     fn legacy_port_handles_read_as_the_ports_they_name() {
         let parsed = RecipeFile::from_yaml(LEGACY_EDITOR_EDGES).unwrap();
         let from: Vec<&str> = parsed.edges.iter().map(|edge| edge.from.as_str()).collect();
+        // An option genuinely named `port-high` keeps its handle; the rest
+        // lose the editor's prefix.
         assert_eq!(from, vec!["db@yes", "db@no", "risk@port-high", "risk@low"]);
         assert!(
             parsed.decision_errors().is_empty(),
@@ -1514,6 +1716,7 @@ edges:
             "Does the issue touch the database?"
         );
 
+        // Written back, it is a decision node; the ai shape is gone.
         let yaml = RecipeFile::from(recipe).to_yaml().unwrap();
         let reread = RecipeFile::from_yaml(&yaml).unwrap();
         assert!(reread.validate().valid, "{:?}", reread.validate().errors);
@@ -1541,6 +1744,7 @@ edges:
 
     #[test]
     fn test_legacy_context_does_not_overwrite_existing_scope() {
+        // If trigger node already has a scope, the legacy context should not overwrite it
         let yaml = r#"cairnVersion: 1
 name: Legacy With Scope
 trigger: manual
@@ -1563,6 +1767,7 @@ edges: []
             .find(|n| n.node_type == RecipeNodeType::Trigger)
             .unwrap();
         let tc = trigger_node.trigger_config.as_ref().unwrap();
+        // Existing scope "project" should be preserved, not overwritten by context "issue"
         assert_eq!(tc.scope, Some(TriggerScope::Project));
     }
 
@@ -1624,12 +1829,15 @@ edges: []
             updated_at: 1000000,
         };
 
+        // Export to YAML
         let file: RecipeFile = recipe.into();
         let yaml = file.to_yaml().unwrap();
 
+        // Import back
         let parsed = RecipeFile::from_yaml(&yaml).unwrap();
         let imported = parsed.into_recipe(Some("default".to_string()), None);
 
+        // Find the context node and verify content
         let context_node = imported
             .nodes
             .iter()
@@ -1647,6 +1855,9 @@ edges: []
 
     #[test]
     fn test_instruction_node_roundtrip() {
+        // An Instruction node reuses `context_config` for its `{ content }` block
+        // and must survive the RecipeFile YAML round-trip with both its content
+        // and its `Instruction` node_type intact (distinct from a Context node).
         let recipe = Recipe {
             branch_targets: crate::default_branch_targets(),
             id: "test-recipe".to_string(),
@@ -1724,6 +1935,10 @@ edges: []
         );
     }
 
+    // =========================================================================
+    // Accumulation validation tests
+    // =========================================================================
+
     fn make_trigger_recipe_with_filter(filter: Option<EventFilter>) -> RecipeFile {
         RecipeFile {
             branch_targets: crate::default_branch_targets(),
@@ -1767,6 +1982,7 @@ edges: []
 
     #[test]
     fn validate_every_gt1_without_group_by_is_ok() {
+        // groupBy is auto-inferred by the accumulator, so omitting it is fine
         let file = make_trigger_recipe_with_filter(Some(EventFilter {
             job_status: None,
             skill_ids: Some(vec!["code-review".to_string()]),
@@ -1812,6 +2028,8 @@ edges: []
 
     #[test]
     fn bundled_recipes_parse_and_validate() {
+        // The bundled recipes drive the confirm-gated artifact workflow; they must
+        // parse and validate after the checkpoint -> confirm_policy cutover.
         let recipes: &[(&str, &str)] = &[
             (
                 "build",
@@ -1820,10 +2038,6 @@ edges: []
             (
                 "chore",
                 include_str!("../../../packs/core/recipes/chore.yaml"),
-            ),
-            (
-                "queue-fix",
-                include_str!("../../../packs/core/recipes/queue-fix.yaml"),
             ),
             (
                 "coordinator",
@@ -1854,8 +2068,11 @@ edges: []
         }
     }
 
+    /// The pack `report` recipe is the canonical shape the recipe-authoring
+    /// skill tells agents to copy: it can never open a PR, and its one
+    /// artifact is a `report` that waits for confirmation.
     #[test]
-    fn the_pack_report_recipe_is_the_canonical_no_pr_shape_ending_on_a_confirmed_report() {
+    fn the_pack_report_recipe_ends_on_a_user_confirmed_report_with_no_pr() {
         let parsed = RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/report.yaml"))
             .expect("report parses");
         assert!(parsed
@@ -1872,6 +2089,8 @@ edges: []
         assert_eq!(report.confirm_policy, Some(ConfirmPolicy::User));
     }
 
+    /// The `build` recipe's reviewer carries its round bound into the runtime
+    /// recipe an execution snapshots, and a bound of zero is refused.
     #[test]
     fn the_build_reviewer_is_bounded_at_six_rounds_and_zero_is_refused() {
         let yaml = include_str!("../../../packs/core/recipes/build.yaml");
@@ -1907,6 +2126,10 @@ edges: []
 
     #[test]
     fn instruction_edge_to_non_agent_fails_validation() {
+        // An Instruction node wired to a non-agent target (here a PR node) drops
+        // its text at runtime, so validation must reject it. A bundled recipe
+        // whose Instruction edges target an agent's context-in still passes
+        // (bundled_recipes_parse_and_validate).
         let yaml = r#"
 cairnVersion: 1
 name: Bad Instruction
@@ -2001,6 +2224,7 @@ edges:
             .validate();
         assert!(good.valid, "errors: {:?}", good.errors);
 
+        // An agent has no version chain to point at.
         let bad = RecipeFile::from_yaml(&recipe("planner-1@context-out"))
             .unwrap()
             .validate();
@@ -2009,6 +2233,7 @@ edges:
 
     #[test]
     fn instruction_edge_to_agent_context_in_validates() {
+        // The supported wiring: Instruction context-out -> agent context-in.
         let yaml = r#"
 cairnVersion: 1
 name: Good Instruction
@@ -2046,6 +2271,10 @@ edges:
 
     #[test]
     fn checkpoint_command_chain_parses_and_validates() {
+        // A command-checkpoint gate between an agent and a PR node: the
+        // checkpoint runs a command, exit 0 continues, non-zero blocks (and now
+        // wakes the agent). No bundled recipe exercises a checkpoint node, so
+        // this guards the recipe-file loading path for one.
         let yaml = r#"
 cairnVersion: 1
 name: Checkpoint Chain
@@ -2125,6 +2354,8 @@ edges:
         );
     }
 
+    /// The bundled `build` builder publishes its PR through the `publish`
+    /// port, and each ambiguous or unsupported publication wiring is refused.
     #[test]
     fn the_build_builder_publishes_and_mis_wired_publication_is_refused() {
         let yaml = include_str!("../../../packs/core/recipes/build.yaml");
@@ -2149,10 +2380,12 @@ edges:
                 validation.errors
             );
         };
+        // Into a non-PR node.
         refused(
             yaml.replace("to: pr-1@control-in", "to: review-1@control-in"),
             "`publish` is a control port",
         );
+        // Without the context-out that binds the PR's input schema.
         refused(
             yaml.replace(
                 "from: builder-1@context-out\n  to: pr-1@context-in",
@@ -2160,10 +2393,12 @@ edges:
             ),
             "does not feed it its context-out",
         );
+        // Into a PR with no named input schema, whose publication never fires.
         refused(
             yaml.replace("      name: create-pr\n", "      name: \"\"\n"),
             "declares no named inputSchema",
         );
+        // Beside a second control input to the same PR.
         refused(
             format!(
                 "{yaml}- from: planner-1@control-out\n  to: pr-1@control-in\n  type: control\n"
@@ -2174,9 +2409,12 @@ edges:
 
     #[test]
     fn build_plan_artifact_node_carries_user_confirm_gate() {
+        // Under the port model the plan gate lives on the `plan` ArtifactNode
+        // between planner and builder, not on an inline planner outputSchema.
         let parsed =
             RecipeFile::from_yaml(include_str!("../../../packs/core/recipes/build.yaml")).unwrap();
 
+        // Imported into a Recipe, the ArtifactNode resolves to a typed config.
         let recipe = parsed.into_recipe(None, None);
         let plan_node = recipe
             .nodes
@@ -2219,6 +2457,7 @@ edges: []
             vec![BranchTarget::New, BranchTarget::Base]
         );
 
+        // The declaration survives the Recipe round-trip too.
         let recipe = declared.into_recipe(None, None);
         assert_eq!(
             recipe.branch_targets,
@@ -2232,6 +2471,8 @@ edges: []
 
     #[test]
     fn base_branch_target_rejects_a_mid_graph_pr_node() {
+        // Pruning a PR node that still has downstream control would sever the
+        // DAG, so a recipe with one may not offer `base`.
         let yaml = r#"
 cairnVersion: 1
 name: Mid-graph PR
@@ -2270,6 +2511,9 @@ edges:
 
     #[test]
     fn context_self_name_colliding_with_terminal_fails_validation() {
+        // A context-self living doc sharing the terminal context-out artifact
+        // name would make the runtime's name-keyed terminal latest-fallback drop
+        // the terminal artifact. Validation must reject it (CAIRN-1925/1953).
         let yaml = r#"
 cairnVersion: 1
 name: Colliding
@@ -2322,6 +2566,9 @@ edges:
         assert!(!validation.valid, "collision must fail validation");
     }
 
+    /// A `user` artifact on a context-self edge is a resume gate. One that is
+    /// also another node's context-out target, or that has no schema, is
+    /// refused; a resume gate on its own validates.
     #[test]
     fn a_resume_gate_must_be_its_own_schema_bearing_artifact() {
         let recipe = |gate_config: &str, extra_edge: &str| {

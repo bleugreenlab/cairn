@@ -1,5 +1,5 @@
 //! Exact shares derived from active endorsement stamps.
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::{
     sql::{placeholders, IN_LIST_CHUNK},
     turso::Value,
@@ -104,9 +104,9 @@ fn values(ids: &[String]) -> Vec<Value> {
     ids.iter().cloned().map(Value::Text).collect()
 }
 async fn counts_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     keys: &[String],
-) -> cairn_core_base::storage::DbResult<HashMap<String, u64>> {
+) -> crate::storage::DbResult<HashMap<String, u64>> {
     let mut out = HashMap::new();
     for chunk in keys.chunks(IN_LIST_CHUNK) {
         let mut rows = conn
@@ -127,11 +127,11 @@ struct Snapshot {
 }
 
 async fn snapshot_conn<F: std::future::Future<Output = ()>>(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     issues: &[String],
     requested: BTreeSet<String>,
     between: F,
-) -> cairn_core_base::storage::DbResult<Snapshot> {
+) -> crate::storage::DbResult<Snapshot> {
     let mut out = Snapshot::default();
     for chunk in issues.chunks(IN_LIST_CHUNK) {
         let mut rows = conn.query(&issue_sql(chunk.len()), values(chunk)).await?;
@@ -500,7 +500,7 @@ mod tests {
             println!("{sql}\n{plan}");
             assert!(plan.contains(index), "{plan}");
             assert!(plan.contains("SEARCH"), "{plan}");
-            assert!(!cairn_core_base::storage::plan_has_sort(&plan), "{plan}");
+            assert!(!crate::storage::plan_has_sort(&plan), "{plan}");
         }
         assert!(read(&[], &[]).await.unwrap().is_empty());
         assert!(shares_of(&[], "t").await.unwrap().is_empty());

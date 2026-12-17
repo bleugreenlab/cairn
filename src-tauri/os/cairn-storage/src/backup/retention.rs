@@ -1,8 +1,24 @@
+//! Which committed snapshots a retention policy keeps.
+//!
+//! Buckets are calendar windows counted back from `now`, in UTC: `hourly: 24`
+//! keeps the newest committed snapshot in each of the 24 clock hours ending
+//! with the current one, `daily: 14` the newest in each of the 14 days ending
+//! today, and `weekly: 8` the newest in each of the 8 ISO weeks ending this
+//! one. The newest `minimum` committed snapshots are kept whatever their age,
+//! so a machine that stopped backing up for months still has its last good
+//! snapshots.
+//!
+//! Snapshots without a committed manifest are never kept or deleted as
+//! snapshots. Those older than [`ORPHAN_GRACE`] are listed as orphans for the
+//! caller to sweep; younger ones may be a pass still uploading.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Datelike, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
+/// How old a manifest-less snapshot or an unreferenced object must be before
+/// it is swept.
 pub const ORPHAN_GRACE: Duration = Duration::hours(24);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,8 +49,11 @@ pub struct Candidate {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RetentionPlan {
+    /// Committed snapshots kept, newest first.
     pub keep: Vec<String>,
+    /// Committed snapshots to delete, newest first.
     pub delete: Vec<String>,
+    /// Manifest-less snapshots past the grace period.
     pub orphans: Vec<String>,
 }
 
@@ -68,6 +87,7 @@ pub fn plan(snapshots: &[Candidate], policy: RetentionPolicy, now: DateTime<Utc>
         let current = bucket(now);
         let oldest = current - i64::from(count) + 1;
         let mut newest_in: BTreeMap<i64, &str> = BTreeMap::new();
+        // Newest first, so the first snapshot seen in a bucket is its newest.
         for snapshot in &committed {
             let at = bucket(snapshot.created_at);
             if (oldest..=current).contains(&at) {
@@ -107,6 +127,7 @@ mod tests {
     }
 
     fn now() -> DateTime<Utc> {
+        // A Wednesday.
         Utc.with_ymd_and_hms(2026, 12, 9, 12, 30, 0).unwrap()
     }
 
@@ -118,8 +139,10 @@ mod tests {
             at("h0-old", now - Duration::minutes(25)),
             at("h1", now - Duration::minutes(65)),
             at("h3", now - Duration::hours(3)),
+            // Yesterday, twice: only the newer survives as yesterday's daily.
             at("d1-new", now - Duration::hours(20)),
             at("d1-old", now - Duration::hours(30)),
+            // Last week (Mon 2026-11-30 .. Sun 12-06): the newest is Saturday.
             at(
                 "w1-sat",
                 Utc.with_ymd_and_hms(2026, 12, 5, 10, 0, 0).unwrap(),
@@ -128,6 +151,7 @@ mod tests {
                 "w1-tue",
                 Utc.with_ymd_and_hms(2026, 12, 1, 10, 0, 0).unwrap(),
             ),
+            // Outside every window.
             at("ancient", now - Duration::weeks(30)),
         ];
         let policy = RetentionPolicy {

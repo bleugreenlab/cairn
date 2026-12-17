@@ -3,29 +3,26 @@
 //! Handles: message (send a message to a channel or direct to an agent)
 
 use crate::callback::types::McpCallbackRequest;
-use crate::messages::delivery;
+use crate::messages::{db as msg_db, delivery};
 use crate::models::ChannelType;
 use crate::models::IssueStatus;
-use cairn_core_base::messages as msg_db;
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_uri::{build_job_base_uri, build_node_uri, CairnResource};
 
 async fn sender_name_for_run(
     db: &LocalDb,
-    run_ctx: &cairn_core_base::run_context::RunContext,
+    run_ctx: &crate::callback::run_context::RunContext,
 ) -> Result<String, String> {
     // The canonical resolver covers issue nodes, their tasks, thread sessions,
     // and thread-spawned tasks. Legacy jobs without a stored URI segment have no
     // canonical address, so preserve their historical bare-name identity.
-    Ok(
-        cairn_core_base::jobs::queries::home_uri_for_job(db, &run_ctx.job_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .unwrap_or_else(|| run_ctx.job_name.as_deref().unwrap_or("unknown").to_string()),
-    )
+    Ok(crate::jobs::queries::home_uri_for_job(db, &run_ctx.job_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .unwrap_or_else(|| run_ctx.job_name.as_deref().unwrap_or("unknown").to_string()))
 }
 
 /// The recipient job behind a thread coordinate: the thread's own session, or a
@@ -52,7 +49,7 @@ async fn find_thread_recipient_job(
                     .await?
                     .is_some_and(|status| status.is_active())
                 {
-                    return Err(cairn_core_base::storage::DbError::Internal(
+                    return Err(crate::storage::DbError::Internal(
                         crate::threads::closed_thread_refusal(&id),
                     ));
                 }
@@ -192,7 +189,7 @@ async fn sender_context(
         return Ok((None, sender.to_string()));
     };
 
-    let run_ctx = cairn_core_base::run_context::lookup_run(db, request).await?;
+    let run_ctx = crate::callback::run_context::lookup_run(db, request).await?;
     let sender_name = sender_name_for_run(db, &run_ctx).await?;
 
     Ok((Some(run_ctx.run_id), sender_name))
@@ -242,7 +239,7 @@ pub async fn append_client_inbox_message(
         recipients: Vec::new(),
         sender_client: None,
     };
-    cairn_core_base::messages::insert_client_reply(&orch.db.local, direct, &client.id).await?;
+    crate::messages::db::insert_client_reply(&orch.db.local, direct, &client.id).await?;
     crate::messages::client_inbox::announce(&client.id);
     let uri = cairn_attention::message_render::client_uri(&client.id);
     Ok(format!(
@@ -399,16 +396,15 @@ async fn find_recipient_job(
                 Some(task) => {
                     // A task path resolves one generation at a time, so a task
                     // nested under a task is as reachable as a direct child.
-                    let Some(task_job_id) =
-                        cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
-                            conn,
-                            &lookup_key,
-                            issue_number,
-                            exec_seq,
-                            &node_name,
-                            Some(task),
-                        )
-                        .await?
+                    let Some(task_job_id) = crate::jobs::queries::job_id_for_node_coordinate_conn(
+                        conn,
+                        &lookup_key,
+                        issue_number,
+                        exec_seq,
+                        &node_name,
+                        Some(task),
+                    )
+                    .await?
                     else {
                         return Ok(None);
                     };
@@ -617,7 +613,7 @@ async fn append_channel_record(
             let content =
                 crate::durable_content::normalize_text(orch, request, project_key, content).await?;
             let (sender_run_id, sender_name) = sender_context(&orch.db.local, request).await?;
-            let exclude_job_id = cairn_core_base::run_context::lookup_run(&orch.db.local, request)
+            let exclude_job_id = crate::callback::run_context::lookup_run(&orch.db.local, request)
                 .await
                 .ok()
                 .map(|ctx| ctx.job_id);
@@ -968,20 +964,20 @@ async fn resolve_recipient(
                 parent_segment,
                 delegated,
             } => {
-                use cairn_core_base::jobs::queries::PendingDispatch;
+                use crate::jobs::queries::PendingDispatch;
                 let status = if claimed { "running" } else { "pending" };
                 let condition = if let Some(wait) = orch.launch_admission_waits.get(&job_id) {
                     wait.describe()
-                } else if cairn_core_base::jobs::queries::claim_predates_boot(
+                } else if crate::jobs::queries::claim_predates_boot(
                     status,
                     started_at,
                     orch.boot_at,
                 ) {
-                    cairn_core_base::jobs::queries::NEVER_LAUNCHED_DESCRIPTION
+                    crate::jobs::queries::NEVER_LAUNCHED_DESCRIPTION
                         .trim_end_matches('.')
                         .to_string()
                 } else if claimed {
-                    cairn_core_base::jobs::queries::PREPARING_DESCRIPTION
+                    crate::jobs::queries::PREPARING_DESCRIPTION
                         .trim_end_matches('.')
                         .to_string()
                 } else {
@@ -990,7 +986,7 @@ async fn resolve_recipient(
                         (false, Some(parent)) => PendingDispatch::AfterParent(parent),
                         (false, None) => PendingDispatch::AfterRecipe,
                     };
-                    cairn_core_base::jobs::queries::pending_dispatch_description(pending)
+                    crate::jobs::queries::pending_dispatch_description(pending)
                 };
                 return Err(format!("{addressed_uri}: {condition}."));
             }
@@ -1130,7 +1126,7 @@ async fn resolve_recipients(
 /// its replica, so it is read from the database that owns the run.
 async fn sender_job_id(orch: &Orchestrator, request: &McpCallbackRequest) -> Option<String> {
     let run_id = request.run_id.as_deref()?;
-    let sender_db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+    let sender_db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     crate::messages::side_channel::job_id_for_run(&sender_db, run_id).await
@@ -1519,7 +1515,7 @@ async fn issue_reader(
             reason: no_reader_reason(db, &issue_id).await?,
         });
     };
-    let uri = cairn_core_base::jobs::queries::home_uri_for_job(db, &job_id)
+    let uri = crate::jobs::queries::home_uri_for_job(db, &job_id)
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("the issue's agent (job {job_id}) has no address"))?;
@@ -1989,7 +1985,7 @@ async fn deliver_to_live(
     // agent's run lives in its replica, not the private DB).
     let sender_uri = match sender_run_id.as_deref() {
         Some(run_id) => {
-            let sender_db = cairn_core_base::routing::owning_db_for_run(&orch.db, run_id)
+            let sender_db = crate::execution::routing::owning_db_for_run(&orch.db, run_id)
                 .await
                 .unwrap_or_else(|_| orch.db.local.clone());
             match crate::messages::side_channel::job_id_for_run(&sender_db, run_id).await {

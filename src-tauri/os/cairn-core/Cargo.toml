@@ -10,7 +10,6 @@ homepage = "https://cairn.computer"
 keywords = ["agent", "orchestration", "mcp"]
 
 [dependencies]
-cairn-core-base = { path = "../cairn-core-base" }
 num-bigint = "0.4"
 num-rational = "0.4"
 cairn-attention = { path = "../cairn-attention" }
@@ -46,6 +45,7 @@ reqwest = { version = "0.12", default-features = false, features = [
     "rustls-tls-native-roots",
 ] }
 tokio = { version = "1", features = ["time", "rt", "macros", "sync", "net", "process", "io-util"] }
+portable-pty = "0.8"
 log = "0.4"
 # Direct tracing dependency: the backend resource sampler (`pressure`) gates on
 # `tracing::event_enabled!(target: "profiler", ...)` to stay a no-op while the
@@ -183,7 +183,6 @@ libc = "0.2"
 rustix = { version = "1.1", features = ["fs"] }
 
 [dev-dependencies]
-cairn-core-base = { path = "../cairn-core-base", features = ["test-utils"] }
 # Test binaries install the fixed test identity. Examples compute the real one
 # from their checkout (`install_checkout_identity`): never cairn-build-id here,
 # since every test target takes a dev-dependency and it reruns on every edit.
@@ -222,7 +221,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_System_
 
 [features]
 internal-api = []
-test-utils = ["cairn-core-base/test-utils", "cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils", "cairn-secret-store/test-utils"]
+test-utils = ["cairn-packs/test-support", "cairn-models/test-utils", "cairn-attention/test-utils", "cairn-workflow/test-utils", "cairn-session/test-utils", "cairn-platform/test-utils", "cairn-vcs/test-utils", "dep:mockall", "internal-api", "cairn-db/test-utils", "cairn-common/test-utils", "cairn-secret-store/test-utils"]
 
 [[example]]
 name = "compute_vibe_axes"

@@ -1,11 +1,28 @@
+//! The merge queue's declarations in `.cairn/config.yaml` and its batch-size
+//! policy (docs/checks.md, "Merge queue").
+//!
+//! A check opts into the queue with a `mergeQueue:` block naming the role its
+//! lane plays when the queue tests a candidate ([`MergeQueueLaneDecl`]); the
+//! project's top-level `mergeQueue:` block ([`MergeQueueSettings`]) carries
+//! the opt-in, the paths every lane reads, and the queue's runtime policy.
+//! Every number here is runtime config, validated when the file is loaded.
+
 use serde::{Deserialize, Serialize};
 
+/// A check's `mergeQueue:` declaration.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MergeQueueLaneDecl {
+    /// Which pool's candidates the lane judges: `fast` lanes alone may admit
+    /// a candidate to Pool M; any `heavy` lane puts it in Pool H.
     pub lane: MergeQueueLaneRole,
+    /// `full` runs the check's whole-tree form for every candidate, and its
+    /// verdict is recorded as a full selection. Absent, the lane runs the
+    /// selection its ordinary plan makes for the candidate's diff.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selection: Option<MergeQueueSelection>,
+    /// Makes the lane a platform lane: it runs only for candidates that
+    /// trigger it, and only on `os`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<MergeQueuePlatformTrigger>,
 }
@@ -32,21 +49,33 @@ pub enum MergeQueueSelection {
     Full,
 }
 
+/// When a platform lane runs: a changed path matches `paths`, or, with
+/// `cfg`, a Rust change inside the check's inputs touches code gated to `os`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct MergeQueuePlatformTrigger {
+    /// Lowercase OS name; equal to the check's `executor.os` and one of its
+    /// `verdictPlatforms`.
     pub os: String,
+    /// Repo-relative globs whose change always triggers the lane.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub paths: Vec<String>,
+    /// Trigger on platform `cfg` edits found in the change itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cfg: bool,
 }
 
+/// The project's `mergeQueue:` block. Absent, the queue is unavailable.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[serde(rename_all = "camelCase")]
 pub struct MergeQueueSettings {
+    /// The project's opt-in. The queue also refuses to run until every port
+    /// it drives is installed.
     #[serde(default)]
     pub enabled: bool,
+    /// Repo-relative globs of inputs every lane reads (workspace manifests,
+    /// lockfiles, toolchain pins, the project config). A head changing one
+    /// runs alone.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub barriers: Vec<String>,
     #[serde(default)]
@@ -55,12 +84,21 @@ pub struct MergeQueueSettings {
     pub breaker: BreakerPolicy,
     #[serde(default)]
     pub platform_wait: PlatformWaitPolicy,
+    /// How long an ordinary batch below its cap waits, from its oldest
+    /// member's check-in, for more heads before it dispatches. Absent, a batch
+    /// dispatches at once.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub coalesce_window: Option<ConfigDuration>,
+    /// How often the driver re-reads config and policy when nothing else
+    /// wakes it.
     #[serde(default = "default_heartbeat")]
     pub heartbeat: ConfigDuration,
+    /// The thread the queue's operational notices (platform waits,
+    /// escalations) are sent to. Enabling the queue requires one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub notice_thread: Option<String>,
+    /// After this many requeues of one head by stale batches, its owner is
+    /// told the base keeps moving under it.
     #[serde(default = "default_stale_notify")]
     pub stale_notify: u32,
 }
@@ -89,8 +127,10 @@ impl Default for MergeQueueSettings {
     }
 }
 
+/// The incident-wide circuit breaker: after `rounds` fix rounds within
+/// `window`, the queue escalates instead of opening another.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 pub struct BreakerPolicy {
     pub rounds: u32,
     pub window: ConfigDuration,
@@ -105,8 +145,9 @@ impl Default for BreakerPolicy {
     }
 }
 
+/// How often a head waiting on a missing platform host is renotified.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 pub struct PlatformWaitPolicy {
     pub renotify: ConfigDuration,
 }
@@ -119,11 +160,13 @@ impl Default for PlatformWaitPolicy {
     }
 }
 
+/// A duration written `<n>s`, `<n>m` or `<n>h`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
 pub struct ConfigDuration(pub String);
 
 impl ConfigDuration {
+    /// The duration in seconds; an error names the text it could not read.
     pub fn seconds(&self) -> Result<u64, String> {
         let text = self.0.trim();
         let unit = text.chars().last().unwrap_or(' ');
@@ -149,8 +192,11 @@ impl ConfigDuration {
     }
 }
 
+/// Bounds on the ordinary Pool H batch-size cap. The persisted cap is
+/// clamped into them on every use, so a tightened policy takes effect without
+/// touching stored state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase", default, deny_unknown_fields)]
+#[serde(rename_all = "camelCase", default)]
 pub struct BatchSizing {
     pub initial: u32,
     pub floor: u32,
@@ -167,9 +213,15 @@ impl Default for BatchSizing {
     }
 }
 
+/// What a settled batch says about the batch size. Only an ordinary batch's
+/// own outcome moves the cap: infrastructure loss, flake-only reds, recovery
+/// probes, forced solo runs and stale or externally superseded batches are
+/// [`SizingSignal::None`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SizingSignal {
+    /// An original, deterministic red: halve, rounding down.
     DeterministicRed,
+    /// A clean green: grow by one.
     CleanGreen,
     None,
 }
@@ -188,6 +240,8 @@ impl BatchSizing {
         Ok(())
     }
 
+    /// The cap in force: the persisted one clamped into these bounds, or the
+    /// initial cap when none was persisted.
     pub fn current(&self, persisted: Option<i64>) -> u32 {
         match persisted {
             Some(cap) => {
@@ -198,6 +252,7 @@ impl BatchSizing {
         }
     }
 
+    /// The cap after one settled batch.
     pub fn next(&self, cap: u32, signal: SizingSignal) -> u32 {
         let cap = cap.clamp(self.floor, self.ceiling);
         match signal {
@@ -209,6 +264,8 @@ impl BatchSizing {
 }
 
 impl MergeQueueSettings {
+    /// What the deserializer cannot say: sizing bounds that order, a breaker
+    /// that allows at least one round, and positive durations.
     pub fn validate_policy(&self) -> Result<(), String> {
         self.sizing
             .validate()
@@ -281,20 +338,5 @@ mod tests {
         for bad in ["0m", "30", "m", "1.5h", "-3m", ""] {
             assert!(seconds(bad).is_err(), "{bad:?}");
         }
-    }
-
-    #[test]
-    fn every_settings_block_refuses_a_key_it_does_not_know() {
-        fn refuses<T: serde::de::DeserializeOwned + std::fmt::Debug>(known: &str, typo: &str) {
-            serde_yaml::from_str::<T>(known).unwrap_or_else(|error| panic!("{known}: {error}"));
-            let error = serde_yaml::from_str::<T>(typo).unwrap_err().to_string();
-            let key = typo.split(':').next().unwrap().trim_start_matches("{ ");
-            assert!(error.contains(key), "{typo}: {error}");
-        }
-        refuses::<MergeQueueSettings>("coalesceWindow: 2m", "coalesceWindw: 2m");
-        refuses::<MergeQueueSettings>("staleNotify: 3", "staleNotfy: 3");
-        refuses::<BatchSizing>("ceiling: 6", "cieling: 6");
-        refuses::<BreakerPolicy>("window: 30m", "windw: 30m");
-        refuses::<PlatformWaitPolicy>("renotify: 30m", "renotfy: 30m");
     }
 }

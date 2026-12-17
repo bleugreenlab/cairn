@@ -15,7 +15,7 @@ use super::projection::{FactTier, Owner};
 use super::store::{self, Lease};
 use crate::execution::queue::{self, Activity, ExecutionFact, PlacementSnapshot, StoredRow};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 fn owner(project: &str) -> Owner {
     Owner {
@@ -428,7 +428,7 @@ async fn a_stale_snapshot_is_refused_after_cap_text_reparent_or_move() {
     db.execute("INSERT INTO threads(id,project_id,name,created_at,updated_at) VALUES(?1,'p','direction',1,1)",
         params![thread_id.as_str()]).await.unwrap();
     let thread_dir = tempfile::tempdir().unwrap();
-    cairn_core_base::threads::store::use_test_path(&thread_id, thread_dir.path().join("thread.db"));
+    crate::threads::db_store::use_test_path(&thread_id, thread_dir.path().join("thread.db"));
     queue::read(&orch).await.unwrap();
     let lease = lease(&orch, "a4").await;
 

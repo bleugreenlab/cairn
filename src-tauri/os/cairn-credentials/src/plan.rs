@@ -1,3 +1,14 @@
+//! Which subscription plan an account is on, read from the credential it
+//! holds.
+//!
+//! The plan is the provider's own word, already stored: a managed Claude
+//! credential carries `subscriptionType` and `rateLimitTier`, and a Codex
+//! `auth.json` carries an id token whose `chatgpt_plan_type` claim names the
+//! ChatGPT plan. Reading it from the stored credential means an account
+//! signed in before Cairn priced plans resolves without signing in again, and
+//! a Claude plan change is seen at the next successful usage-time profile
+//! check. ChatGPT's plan claim is refreshed with its token.
+
 use cairn_models_types::subscription::{
     resolve, settle, AccountPlan, PlanResolution, SubscriptionProvider,
 };
@@ -5,8 +16,11 @@ use serde_json::Value;
 
 use crate::{AccountInfo, ApiProvider, CredentialStore, ProviderAccount, ProviderAuth};
 
-// WHY: claims are read unverified; pass only tokens the provider issued to Cairn
-// over TLS, which it verifies on every spend.
+/// Decode a JWT's claims without verifying its signature.
+///
+/// Only for tokens the provider issued to Cairn over TLS, read to label and
+/// key the account they belong to; the provider verifies them on every call
+/// that spends them.
 pub fn jwt_claims(jwt: &str) -> Option<Value> {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -16,6 +30,7 @@ pub fn jwt_claims(jwt: &str) -> Option<Value> {
     serde_json::from_slice(&bytes).ok()
 }
 
+/// The id-token claim ChatGPT names the plan in.
 const CHATGPT_PLAN_CLAIM: &str = "/https:~1~1api.openai.com~1auth/chatgpt_plan_type";
 
 fn nonempty(value: Option<&Value>) -> Option<String> {
@@ -26,6 +41,9 @@ fn nonempty(value: Option<&Value>) -> Option<String> {
         .map(str::to_string)
 }
 
+/// What `account`'s subscription plan is, as its provider says, or `None`
+/// when the account is not a subscription (an API key billed per token, a
+/// local host) or is a Claude row whose sign-in has not completed.
 pub fn subscription_plan(
     account: &ProviderAccount,
 ) -> Option<(SubscriptionProvider, PlanResolution)> {
@@ -74,11 +92,14 @@ pub fn subscription_plan(
 }
 
 impl ProviderAccount {
+    /// This account's plan with the operator's choice applied, or `None`
+    /// when it is not a subscription.
     pub fn account_plan(&self) -> Option<AccountPlan> {
         let (provider, resolution) = subscription_plan(self)?;
         Some(settle(provider, &resolution, self.plan_choice.as_deref()))
     }
 
+    /// Whether the stored choice is still one of this account's candidates.
     fn plan_choice_is_current(&self) -> bool {
         self.plan_choice.as_deref().is_none_or(|choice| {
             subscription_plan(self).is_some_and(|(_, resolution)| resolution.admits_choice(choice))
@@ -87,6 +108,9 @@ impl ProviderAccount {
 }
 
 impl CredentialStore {
+    /// Record which of its candidate plans an ambiguous account is on, or
+    /// clear the choice with `None`. A key that is not one of the account's
+    /// candidates is refused. The caller persists the store.
     pub fn set_plan_choice(
         &mut self,
         id: &str,
@@ -117,6 +141,9 @@ impl CredentialStore {
         Ok(AccountInfo::from(&*account))
     }
 
+    /// Drop every stored plan choice that is no longer among its account's
+    /// candidates, because the provider's plan changed. Answers whether any
+    /// was dropped. The caller persists the store.
     pub fn clear_stale_plan_choices(&mut self) -> bool {
         let mut cleared = false;
         for account in &mut self.accounts {
@@ -198,10 +225,12 @@ mod tests {
             ("Max 20x", Some(200.0))
         );
 
+        // The sign-in's recorded plan stands in for a credential without one.
         let mut recorded = claude(Some(r#"{"accessToken":"at"}"#));
         recorded.plan = Some("pro".to_string());
         assert_eq!(recorded.account_plan().unwrap().monthly_usd, Some(20.0));
 
+        // A row whose sign-in never completed is not a subscription yet.
         assert_eq!(claude(None).account_plan(), None);
     }
 
@@ -239,6 +268,7 @@ mod tests {
         assert_eq!(shown["subscription"]["monthlyUsd"], 500.0);
         assert!(!store.clear_stale_plan_choices());
 
+        // The account moved to Plus: the Pro choice no longer applies.
         let mut moved = codex("plus");
         moved.plan_choice = Some("pro_500".to_string());
         store.accounts[0] = moved;
@@ -249,11 +279,13 @@ mod tests {
         assert!(store.clear_stale_plan_choices());
         assert_eq!(store.accounts[0].plan_choice, None);
 
+        // Clearing a choice is always allowed.
         store.accounts[0] = codex("pro");
         store.accounts[0].plan_choice = Some("pro_200".to_string());
         store.set_plan_choice("acc_1", None).unwrap();
         assert_eq!(store.accounts[0].plan_choice, None);
 
+        // An account that is not a subscription has no plan to choose.
         store.accounts[0] = account(
             ApiProvider::OpenRouter,
             ProviderAuth::ApiKey { value: "k".into() },

@@ -93,6 +93,8 @@ mod futures_boxed {
     pub type Boxed<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
 }
 
+/// Another execution beside `e`. An issue holds one execution, so this one has
+/// none, like a thread's host execution.
 async fn add_execution(db: &LocalDb, id: &str, snapshot_packets: serde_json::Value) {
     let snapshot = serde_json::json!({
         "recipe": {"id": "r", "name": "R", "description": null, "trigger": "manual",
@@ -111,6 +113,8 @@ async fn add_execution(db: &LocalDb, id: &str, snapshot_packets: serde_json::Val
     .unwrap();
 }
 
+/// Snapshots that still hold packets. An empty array is left in place: removing
+/// it would rewrite the snapshot for nothing.
 async fn inline_snapshots(db: &LocalDb) -> i64 {
     db.query_one(
         "SELECT COUNT(*) FROM executions \
@@ -170,6 +174,7 @@ async fn a_packet_round_trips_and_keeps_its_prompt_only_while_pending() {
         "the digest stays, so a retried spawn still matches"
     );
 
+    // A child is named once.
     let rename = PacketChange {
         result_artifact_job_id: Some("j-other".to_string()),
         ..PacketChange::default()
@@ -187,6 +192,9 @@ async fn a_packet_round_trips_and_keeps_its_prompt_only_while_pending() {
     assert!(!update_db(&db, "e", "missing", &change).await.unwrap());
 }
 
+/// While the backfill is partway, every packet reads from wherever it is: a
+/// table row shadows its inline copy, an inline-only packet is still found, and
+/// order is the inline array's, with new packets after it.
 #[tokio::test]
 async fn reads_merge_inline_packets_with_rows_and_rows_win() {
     let inline_packets = [
@@ -198,6 +206,7 @@ async fn reads_merge_inline_packets_with_rows_and_rows_win() {
     let listed = list_db(&db, "e").await.unwrap();
     assert_eq!(listed, inline_packets.to_vec());
 
+    // `a` settles: copied into the table at its index, changed there.
     let done = PacketChange {
         status: Some(DelegatedStatus::Completed),
         ..PacketChange::default()
@@ -244,6 +253,7 @@ async fn a_node_resolves_to_the_packet_that_materialized_it() {
     legacy.materialized_node_ids = vec!["delegated-a-agent".to_string()];
     let (_dir, db) = db_with_execution(inline(&[legacy])).await;
     let mut fresh = packet("ab", DelegatedStatus::Materialized, Some("j-ab"));
+    // A prefix of another packet's node id must not match it.
     fresh.materialized_node_ids = vec!["delegated-a-agent-2".to_string()];
     insert_db(&db, "e", &fresh).await.unwrap();
 
@@ -257,6 +267,8 @@ async fn a_node_resolves_to_the_packet_that_materialized_it() {
     assert!(by_node("authored-node").await.is_none());
 }
 
+/// The backfill moves every inline packet, keeps a row already changed in the
+/// table, strips the key, and is a no-op the second time.
 #[tokio::test]
 async fn moving_inline_packets_strips_the_snapshot_and_keeps_newer_rows() {
     let inline_packets = [
@@ -305,6 +317,8 @@ async fn moving_inline_packets_strips_the_snapshot_and_keeps_newer_rows() {
     );
 }
 
+/// The point of the table: a status change on an execution with many large
+/// packets writes one small row, not the snapshot.
 #[tokio::test]
 async fn a_status_change_writes_one_row_not_the_snapshot() {
     let (_dir, db) = db_with_execution(serde_json::json!([])).await;
@@ -387,6 +401,8 @@ async fn the_backfill_moves_every_execution_once_and_then_stays_done() {
     );
 }
 
+/// A restart resumes at the cursor rather than rescanning, and a packet the
+/// walk has not reached still reads through from its snapshot.
 #[tokio::test]
 async fn a_restarted_backfill_resumes_at_its_cursor() {
     let (_dir, db) = db_with_execution(inline(&[packet(

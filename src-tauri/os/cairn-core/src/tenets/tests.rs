@@ -4,9 +4,9 @@
 
 pub use super::testing::*;
 use super::*;
+use crate::callback::run_context::AuthenticatedAgent;
+use crate::services::testing::CapturingEmitter;
 use cairn_common::identity::PrincipalRef;
-use cairn_core_base::run_context::AuthenticatedAgent;
-use cairn_core_base::services::testing::CapturingEmitter;
 const CHANNELS: &str = "t-channels";
 fn with_rationale(statement: &str, rationale: &str) -> Proposal {
     Proposal {
@@ -39,13 +39,13 @@ fn machine() -> PrincipalRef {
 #[test]
 fn concurrent_proposals_take_distinct_gapless_numbers() {
     const RACERS: i64 = 3;
-    let runtime = cairn_core_base::storage::race_runtime();
+    let runtime = crate::storage::race_runtime();
     let db = runtime.block_on(fixture("tenets-concurrency.db"));
     let who = design();
     for round in 0..5_i64 {
         let emitter = CapturingEmitter::new();
         let (rt, db, who, sink) = (&runtime, &db, &who, &emitter);
-        let mut numbers = cairn_core_base::storage::race_on_threads((0..RACERS).map(|i| {
+        let mut numbers = crate::storage::race_on_threads((0..RACERS).map(|i| {
             move || {
                 rt.block_on(propose(
                     db,

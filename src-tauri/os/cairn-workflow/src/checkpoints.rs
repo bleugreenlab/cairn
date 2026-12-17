@@ -1,3 +1,11 @@
+//! Checkpoint approval flow for recipe execution.
+//!
+//! Human-in-the-loop checkpoints where agents wait for user approval
+//! before continuing execution.
+//!
+//! The engine owns confirmation facts; the application publishes the approved
+//! artifact and requests status recomputation.
+
 use cairn_common::ids;
 
 use crate::db_records::{db_job_from_row, DbJob, JOB_COLUMNS};
@@ -5,10 +13,22 @@ use crate::models::Artifact;
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
+/// Validate that a job's resolution is confirmable. An artifact is confirmable
+/// whenever it exists and is not yet confirmed — regardless of whether the
+/// producing agent is still running (e.g. during the post-completion memory
+/// review). A Blocked job with no artifact yet (a command checkpoint, or a
+/// missing-output soft-lock) is also confirmable as an override. Confirmation is
+/// therefore decoupled from `job.status === blocked` (CAIRN-1576).
+/// Whether a job's gate has something to confirm.
 #[derive(Debug)]
 pub enum Confirmability {
+    /// An unconfirmed artifact (or a blocked checkpoint) waits on the gate.
     Pending(Box<DbJob>),
+    /// Its gate was already confirmed, at `at` (unix seconds): a second
+    /// confirmation asks for what is already so.
     AlreadyConfirmed { at: i64 },
+    /// Its node has no confirmation gate (the artifact auto-confirms), so
+    /// there is nothing a confirmation could do.
     Ungated,
 }
 
@@ -22,6 +42,9 @@ pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<Confirma
                 .await?
                 .ok_or_else(|| DbError::internal(format!("Job not found: {job_id}")))?;
 
+            // A parked resume gate is pending by its wait. Otherwise only a
+            // version outside any resume gate counts: one whose wait ended on
+            // feedback stays unconfirmed, and nothing waits on it.
             let has_unconfirmed_artifact =
                 cairn_db::artifacts::pending_resume_gate_conn(conn, &job_id)
                     .await?
@@ -39,6 +62,12 @@ pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<Confirma
                     };
 
             if !has_unconfirmed_artifact && job.status != "blocked" {
+                // `confirmed = 1` is also how an auto-confirmed artifact is
+                // written, so the flag alone cannot say a gate was confirmed:
+                // the node's gate decides. Confirmation flips the then-newest
+                // version and stamps its `updated_at`; later versions are new
+                // rows written after it, so the earliest confirmed stamp on
+                // the gate's chain is when the gate was confirmed.
                 let gate = confirmation_gate_conn(conn, &job).await?;
                 let confirmed =
                     earliest_confirmed_conn(conn, &job_id, gate.clone().flatten().as_deref())
@@ -60,6 +89,10 @@ pub async fn validate_confirmable(db: &LocalDb, job_id: &str) -> Result<Confirma
     .map_err(|e| e.to_string())
 }
 
+/// The earliest confirmed version on a job's chain `chain` (any chain when
+/// `None`) and its `updated_at`. Confirmation flips the then-newest version
+/// and stamps its `updated_at`; later versions are new rows written after it,
+/// so the earliest confirmed stamp is when the gate was confirmed.
 async fn earliest_confirmed_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -79,13 +112,21 @@ async fn earliest_confirmed_conn(
     }
 }
 
+/// A job's confirmation gate and where its chain stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GateRecord {
+    /// The gated chain's output name; `None` for a checkpoint node, whose
+    /// artifact is unnamed.
     pub chain: Option<String>,
+    /// The version that was confirmed and when (epoch seconds), once it is.
     pub confirmed: Option<(i64, i64)>,
+    /// The chain's newest version, when it has one.
     pub newest_version: Option<i64>,
 }
 
+/// The gate `job_id`'s node declares and its chain's confirmation, or `None`
+/// when the node has no gate. Loads the execution snapshot, so it is for
+/// single reads, never a census.
 pub async fn gate_record_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -115,6 +156,11 @@ pub async fn gate_record_conn(
     }))
 }
 
+/// The confirmation gate a job's node declares, by the rule the recompute
+/// sweep's `gate_for` applies: `Some(None)` for a checkpoint node (its
+/// artifact is unnamed), `Some(name)` for a node whose terminal artifact's
+/// confirm policy is `user`, and `None` when the node has no gate or the job
+/// has no recipe snapshot to declare one.
 async fn confirmation_gate_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job: &DbJob,
@@ -157,6 +203,23 @@ async fn load_job_by_id_conn(
         .transpose()
 }
 
+/// Confirm a job's gated artifact (the approve resolution fact). Creates a
+/// minimal `checkpoint` artifact if the job has none (a standalone checkpoint
+/// node approved without ever producing an agent artifact).
+///
+/// The confirmation is scoped to the job's gated chain ([`gated_chain_conn`]):
+/// a parked resume gate's chain while its producer waits on it, otherwise the
+/// node's terminal (`context-out`) artifact name, matching the name-scoped gate
+/// read in advancement. With per-name
+/// version chains a frequently-patched `context-self` living doc can carry a
+/// higher version number than the terminal output; confirming "latest overall"
+/// (highest version across all names) would mark the living doc and leave the
+/// terminal gate permanently unresolvable. A job with no resolvable terminal
+/// name (task jobs, standalone checkpoint nodes, legacy/unnamed contracts) falls
+/// back to the latest artifact overall.
+///
+/// With `expected`, the confirmation holds only if that artifact version is
+/// still the latest: a newer one written meanwhile is not what was checked.
 pub async fn confirm_latest_artifact_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -226,6 +289,11 @@ pub async fn confirm_latest_artifact_conn(
     }
 }
 
+/// The chain a confirmation of `job_id`'s gate targets: the chain its parked
+/// resume gate waits on when its producer is parked on one, otherwise its
+/// terminal (`context-out`) chain. `None` when neither names a chain (task
+/// jobs, checkpoint nodes, unnamed contracts), where confirmation falls back to
+/// the newest artifact overall.
 pub async fn gated_chain_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -236,10 +304,16 @@ pub async fn gated_chain_conn(
     resolve_terminal_artifact_name_conn(conn, job_id).await
 }
 
+/// The version a confirmation of `job_id`'s gate would confirm: the newest of
+/// its gated chain ([`gated_chain_conn`]), or the newest artifact overall when
+/// the job has no gated chain name (see [`confirm_latest_artifact_conn`]).
+/// `None` when the job has written nothing.
 pub async fn gated_head_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
 ) -> DbResult<Option<Artifact>> {
+    // A parked resume gate binds confirmation to the exact version its
+    // producer waits on, never merely its chain's newest.
     if let Some((chain, version)) =
         cairn_db::artifacts::pending_resume_gate_conn(conn, job_id).await?
     {
@@ -287,6 +361,10 @@ pub async fn gated_head_conn(
         .transpose()
 }
 
+/// Resolve a job's terminal (`context-out`) artifact name from its execution
+/// snapshot, so confirmation can target that name's version chain. Returns
+/// `None` for jobs with no recipe node (task jobs), no `context-out` contract,
+/// or an unnamed/legacy contract.
 async fn resolve_terminal_artifact_name_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -311,6 +389,9 @@ async fn resolve_terminal_artifact_name_conn(
     Ok(info.and_then(|info| info.artifact_name))
 }
 
+/// Ensure a blockable checkpoint job has an (unconfirmed) artifact whose
+/// `confirmed` flag is the gate the projection reads. Used when a standalone
+/// checkpoint node arms, so approve has a row to flip.
 pub async fn ensure_checkpoint_artifact_conn(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -368,6 +449,8 @@ mod confirmable_tests {
 
     #[tokio::test]
     async fn running_job_with_unconfirmed_artifact_is_confirmable() {
+        // The key CAIRN-1576 guarantee: an unconfirmed artifact is confirmable
+        // even while the producing agent is Running (e.g. mid follow-up).
         let db = crate::storage::migrated_test_db("confirmable-running.db").await;
         seed_job(&db, "running").await;
         insert_artifact(&db, 0).await;
@@ -377,6 +460,7 @@ mod confirmable_tests {
         ));
     }
 
+    /// Puts job `j` on a checkpoint node, whose gate waits on a human.
     async fn gate_job(db: &LocalDb) {
         let snapshot = serde_json::json!({
             "recipe": {
@@ -412,6 +496,8 @@ mod confirmable_tests {
         let db = crate::storage::migrated_test_db("confirmable-confirmed.db").await;
         seed_job(&db, "running").await;
         gate_job(&db).await;
+        // Confirmed at 5; a version written after confirmation keeps the flag
+        // and must not move the answer.
         db.execute_script(
             "INSERT INTO artifacts (id,job_id,artifact_type,schema_version,data,version,created_at,updated_at,confirmed)
              VALUES ('a1','j','checkpoint',1,'{}',1,1,5,1), ('a2','j','checkpoint',1,'{}',2,9,9,1);",
@@ -437,6 +523,8 @@ mod confirmable_tests {
 
     #[tokio::test]
     async fn a_confirmed_artifact_without_a_gate_is_ungated() {
+        // An auto-confirmed artifact carries the same flag; with no gate there
+        // is no confirmation, and so no time, to report.
         let db = crate::storage::migrated_test_db("confirmable-ungated.db").await;
         seed_job(&db, "running").await;
         insert_artifact(&db, 1).await;
@@ -448,6 +536,7 @@ mod confirmable_tests {
 
     #[tokio::test]
     async fn blocked_job_without_artifact_is_confirmable() {
+        // Command checkpoint / missing-output override: still confirmable.
         let db = crate::storage::migrated_test_db("confirmable-blocked.db").await;
         seed_job(&db, "blocked").await;
         assert!(matches!(

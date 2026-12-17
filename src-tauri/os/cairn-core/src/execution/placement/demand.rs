@@ -30,7 +30,7 @@ use crate::execution::queue::{
     ExecutionFact, QueueState, StoredRow,
 };
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
+use crate::storage::{DbResult, LocalDb, RowExt, TrackedConnection};
 
 /// How far up `parent_issue_id` a root-thread walk goes before giving up.
 pub const ROOT_THREAD_DEPTH: i64 = 16;
@@ -897,7 +897,7 @@ pub async fn record_conn(conn: &TrackedConnection, effects: &Effects, now: i64) 
                 .map(|id| (id, "head_of_line")),
         )
     {
-        let membership = cairn_core_base::storage::query_opt_text_conn(
+        let membership = crate::storage::query_opt_text_conn(
             conn,
             "SELECT membership_id FROM run_queue WHERE execution_id = ?1",
             params![execution_id.as_str()],

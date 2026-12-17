@@ -1,21 +1,33 @@
+//! What a speech offer can do: the capability payload of [`Verb::Speak`].
+//!
+//! These are facts about an offer, declared beside the wire that carries it,
+//! so a request can be admitted or refused before any connection opens. The
+//! facet's `speak` verb negotiates against them and never quietly degrades a
+//! request to something the offer does not list.
+//!
+//! [`Verb::Speak`]: crate::catalog::Verb::Speak
+
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Serialize};
 
+/// How audio bytes are encoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum AudioEncoding {
-    // WHY: raw PCM has no header, so it always carries its rate, and PCM and MP3
-    // chunks concatenate byte-wise.
+    /// Raw signed 16-bit little-endian mono PCM. Chunks concatenate cleanly.
     PcmS16le,
+    /// MP3 frames. Chunks concatenate cleanly.
     Mp3,
-    // WHY: each request returns a complete Ogg stream, so multi-request output is
-    // chained Ogg.
+    /// Ogg Opus. A stream that is assembled from several requests is chained
+    /// Ogg: each request is its own complete Ogg stream.
     Opus,
 }
 
 impl AudioEncoding {
+    /// The codec's short name, as the format string spells it (`pcm`, `mp3`,
+    /// `opus`).
     pub fn as_str(self) -> &'static str {
         match self {
             Self::PcmS16le => "pcm",
@@ -25,6 +37,13 @@ impl AudioEncoding {
     }
 }
 
+/// One audio format: its encoding, and the sample rate and bitrate where they
+/// are fixed.
+///
+/// PCM always carries its sample rate, since the bytes cannot be played
+/// without it. Elsewhere `None` means the provider chooses, and what it chose
+/// is reported as served. In a *request*, `None` means any: the first format
+/// the offer lists that agrees on every field the request does set is served.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AudioFormat {
@@ -36,6 +55,7 @@ pub struct AudioFormat {
 }
 
 impl AudioFormat {
+    /// 16-bit PCM at `sample_rate` Hz.
     pub const fn pcm(sample_rate: u32) -> Self {
         Self {
             encoding: AudioEncoding::PcmS16le,
@@ -44,6 +64,7 @@ impl AudioFormat {
         }
     }
 
+    /// `encoding` with the provider choosing its rate and bitrate.
     pub const fn any(encoding: AudioEncoding) -> Self {
         Self {
             encoding,
@@ -52,6 +73,7 @@ impl AudioFormat {
         }
     }
 
+    /// `encoding` at a fixed sample rate and bitrate.
     pub const fn fixed(encoding: AudioEncoding, sample_rate: u32, bitrate_kbps: u32) -> Self {
         Self {
             encoding,
@@ -60,6 +82,8 @@ impl AudioFormat {
         }
     }
 
+    /// Whether this offered format serves `requested`: the same encoding, and
+    /// the same value on every field `requested` sets.
     pub fn serves(&self, requested: &AudioFormat) -> bool {
         let agrees = |offered: Option<u32>, asked: Option<u32>| {
             asked.is_none_or(|asked| offered == Some(asked))
@@ -70,8 +94,10 @@ impl AudioFormat {
     }
 }
 
-// WHY: this is ElevenLabs' `output_format` spelling, which its wire sends as is.
 impl fmt::Display for AudioFormat {
+    /// `codec[_rate[_kbps]]`: `pcm_24000`, `mp3_44100_128`, `opus`. This is
+    /// the spelling ElevenLabs uses on its wire, and it reads plainly for any
+    /// provider.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.encoding.as_str())?;
         if let Some(rate) = self.sample_rate {
@@ -87,6 +113,8 @@ impl fmt::Display for AudioFormat {
 impl FromStr for AudioFormat {
     type Err = String;
 
+    /// The inverse of `Display`. A bitrate needs a sample rate before it,
+    /// since the format string is positional.
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         let mut parts = value.trim().split('_');
         let encoding = match parts.next().unwrap_or_default() {
@@ -123,10 +151,15 @@ impl FromStr for AudioFormat {
     }
 }
 
+/// How text reaches the provider.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum InputStreaming {
+    /// The provider takes text as it arrives over one connection and decides
+    /// for itself when it has enough to speak.
     Native,
+    /// The provider needs whole input, so the facet cuts the text stream at
+    /// sentence and clause boundaries and pipelines one request per segment.
     Segmented,
 }
 
@@ -139,13 +172,19 @@ impl InputStreaming {
     }
 }
 
+/// Delivery control that maps across providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum StyleControl {
+    /// Nothing beyond voice and speed. Provider-specific expressive knobs are
+    /// extras, not style.
     None,
+    /// Free-text delivery instructions ("warm, unhurried, a little wry").
     Instructions,
 }
 
+/// The speeds an offer accepts, as percentages of normal. Integers, so a
+/// capability compares exactly.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeedRange {
@@ -154,6 +193,7 @@ pub struct SpeedRange {
 }
 
 impl SpeedRange {
+    /// Whether `speed` (1.0 = normal) is inside the range.
     pub fn admits(&self, speed: f32) -> bool {
         let percent = speed * 100.0;
         speed.is_finite()
@@ -162,17 +202,22 @@ impl SpeedRange {
     }
 }
 
+/// What one speech offer can do.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SpeechCapabilities {
     pub input: InputStreaming,
+    /// The formats it serves; the first is the default.
     pub formats: Vec<AudioFormat>,
+    /// The speeds it accepts, or `None` when speed is not settable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub speed: Option<SpeedRange>,
     pub style: StyleControl,
 }
 
 impl fmt::Display for SpeechCapabilities {
+    /// `segmented · pcm_24000|mp3|opus · speed 25–400% · instructions`, the
+    /// compact line a catalog shows.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let formats: Vec<String> = self.formats.iter().map(ToString::to_string).collect();
         write!(f, "{} · {}", self.input.as_str(), formats.join("|"))?;
@@ -221,6 +266,7 @@ mod tests {
         assert!(offered.serves(&"mp3_44100".parse().unwrap()));
         assert!(!offered.serves(&"mp3_44100_192".parse().unwrap()));
         assert!(!offered.serves(&AudioFormat::any(AudioEncoding::Opus)));
+        // A provider-chosen rate does not promise any particular one.
         assert!(!AudioFormat::any(AudioEncoding::Mp3).serves(&"mp3_44100".parse().unwrap()));
     }
 

@@ -17,8 +17,8 @@
 //! `CAIRN_BATCH_EXECUTOR` (tenet 1233).
 
 use crate::orchestrator::Orchestrator;
+use crate::storage::{DbResult, LocalDb, RowExt};
 use cairn_common::executor_protocol::{ExecutorSelector, EXECUTOR_PLATFORMS};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// What the orientation block adds to the default's line, so an agent knows
@@ -731,7 +731,7 @@ async fn writer(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err("Refused: a placement default is set by the desktop operator or by an authenticated run, and this request is neither. Nothing was changed.".to_string());
     }
-    cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+    crate::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map(|agent| agent.home)
 }
@@ -816,7 +816,7 @@ mod tests {
     use serde_json::json;
 
     async fn seeded_db() -> LocalDb {
-        let db = cairn_core_base::storage::migrated_test_db("placement-defaults.db").await;
+        let db = crate::storage::migrated_test_db("placement-defaults.db").await;
         db.execute_script(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
                VALUES ('p', 'default', 'Cairn', 'cairn', '/tmp/cairn', 1, 1);

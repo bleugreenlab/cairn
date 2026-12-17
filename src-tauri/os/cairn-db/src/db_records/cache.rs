@@ -1,3 +1,9 @@
+//! Checkpoint command cache and CI logs cache models for database records
+
+// ============================================================================
+// Checkpoint Command Cache models
+// ============================================================================
+
 #[derive(Debug)]
 pub struct DbCheckpointCommandCache {
     pub id: String,
@@ -23,6 +29,10 @@ pub struct NewCheckpointCommandCache<'a> {
     pub ran_at: i32,
     pub created_at: i32,
 }
+
+// ============================================================================
+// CI Logs Cache models
+// ============================================================================
 
 #[derive(Debug)]
 pub struct DbCiLogsCache {

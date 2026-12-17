@@ -22,8 +22,8 @@
 use std::collections::HashMap;
 
 use crate::embeddings::VectorKey;
+use crate::storage::{DbResult, LocalDb};
 use crate::tenets::TenetView;
-use cairn_core_base::storage::{DbResult, LocalDb};
 
 /// What a tenet embeds as: its statement.
 pub fn tenet_embed_text(view: &TenetView) -> String {
@@ -54,7 +54,7 @@ pub async fn tenet_vectors_for(
     key: &VectorKey,
     views: &[TenetView],
 ) -> DbResult<HashMap<String, Vec<f32>>> {
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
     let rows = vectors
         .query_all(
             "SELECT uri, embedding, text_hash FROM resource_embeddings

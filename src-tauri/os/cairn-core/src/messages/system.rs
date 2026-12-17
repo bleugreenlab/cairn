@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::models::ChannelType;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{run_db_blocking, DbError, LocalDb, RowExt};
+use crate::storage::{run_db_blocking, DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 /// Emit a system message for a job lifecycle event.
@@ -83,7 +83,7 @@ pub(crate) fn emit_job_event(
         tell_parent_of_cut(orch, &db, job_id, &label, ending);
     }
 
-    let msg = cairn_core_base::messages::insert_message(
+    let msg = super::db::insert_message(
         &db,
         &ctx.channel_type,
         Some(&ctx.channel_id),
@@ -172,7 +172,7 @@ fn read_cut_ending(db: Arc<LocalDb>, job_id: &str) -> Option<CutEnding> {
 }
 
 async fn read_cut_ending_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
 ) -> Result<Option<CutEnding>, DbError> {
     let Some(cuts) = cairn_db::job_head::ended_on_cut_turns_conn(conn, job_id).await? else {
@@ -215,7 +215,7 @@ async fn read_cut_ending_conn(
 
 /// Whether `parent` holds the cut notice for `job_id`'s cut on `turn_id`.
 pub(crate) async fn told_of_cut_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     job_id: &str,
     turn_id: &str,
     parent: &str,
@@ -241,12 +241,12 @@ fn task_cut_key(job_id: &str, turn_id: &str) -> String {
 
 /// Write the parent's cut notice once per `key`; returns whether it was new.
 async fn notify_parent_of_cut_conn(
-    conn: &cairn_core_base::storage::TrackedConnection,
+    conn: &crate::storage::TrackedConnection,
     parent_id: &str,
     content: &str,
     key: &str,
 ) -> Result<bool, DbError> {
-    let parent_run = cairn_core_base::storage::query_opt_text_conn(
+    let parent_run = crate::storage::query_opt_text_conn(
         conn,
         "SELECT id FROM runs WHERE job_id = ?1 ORDER BY created_at DESC, id DESC LIMIT 1",
         params![parent_id],
@@ -323,7 +323,7 @@ fn owning_db_for_job(orch: &Orchestrator, job_id: &str) -> Option<Arc<LocalDb>> 
     let dbs = orch.db.clone();
     let job_id = job_id.to_string();
     run_db_blocking(move || async move {
-        cairn_core_base::routing::owning_db_for_job(&dbs, &job_id)
+        crate::execution::routing::owning_db_for_job(&dbs, &job_id)
             .await
             .map_err(|e| e.to_string())
     })
@@ -381,7 +381,7 @@ async fn lookup_job_context_async(
             drop(rows);
             // The one job-to-home resolution, so a sub-task at any depth is
             // advertised at the address that reaches it.
-            let home = cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
+            let home = crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
             let (channel_type, channel_id, uri) = if let Some(issue_number) = issue_number {
                 (
                     ChannelType::Issue,
@@ -430,7 +430,7 @@ pub fn emit_terminal_created(orch: &Orchestrator, job_id: &str, slug: &str, titl
         title, terminal_uri
     );
 
-    let msg = cairn_core_base::messages::insert_message(
+    let msg = super::db::insert_message(
         &db,
         &ctx.channel_type,
         Some(&ctx.channel_id),
@@ -467,7 +467,7 @@ pub fn emit_repl_created(orch: &Orchestrator, job_id: &str, slug: &str, interpre
         "User opened a {interpreter} REPL \"{slug}\" — send code into the shared session with a run item {{code, interpreter:\"{interpreter}\", repl:\"{slug}\"}}. Read it: {repl_uri}"
     );
 
-    let msg = cairn_core_base::messages::insert_message(
+    let msg = super::db::insert_message(
         &db,
         &ctx.channel_type,
         Some(&ctx.channel_id),
@@ -493,10 +493,10 @@ mod tests {
     //! the message-target parser and recipient resolver.
 
     use super::*;
-    use cairn_core_base::storage::LocalDb;
+    use crate::storage::LocalDb;
 
     async fn migrated_db() -> LocalDb {
-        cairn_core_base::storage::migrated_test_db("system-test.db").await
+        crate::storage::migrated_test_db("system-test.db").await
     }
 
     /// Seed a top-level builder job at exec 1 + a sub-task `review` nested

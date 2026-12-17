@@ -1,15 +1,15 @@
 //! Question persistence, withdrawal, forwarding, and answer delivery.
 
 use crate::agent_process::process::GoalPauseOwner;
+use crate::callback::run_context;
 use crate::callback::types::{AskUserPayload, McpCallbackRequest, Question};
 use crate::models::question::{Closure, PromptAnswers, PromptResolution, QuestionAnswer};
-use cairn_core_base::run_context;
 
 use crate::models::TurnYieldReason;
 use crate::orchestrator::Orchestrator;
 pub use crate::resource_support::values::{AnsweredPrompt, QuestionsOutcome};
+use crate::storage::{DbError, DbResult, RowExt};
 use cairn_common::ids;
-use cairn_core_base::storage::{DbError, DbResult, RowExt};
 use cairn_db::turso::params;
 use serde::Deserialize;
 use serde_json::Value;
@@ -177,11 +177,9 @@ async fn check_forward_conn(
     drop(rows);
     if let Some((job, segment)) = open_forward {
         let existing = match (job.as_deref(), segment.as_deref()) {
-            (Some(job), Some(segment)) => {
-                cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job)
-                    .await?
-                    .and_then(|home| question_uri_under_home(&home, segment))
-            }
+            (Some(job), Some(segment)) => crate::jobs::queries::home_uri_for_job_conn(conn, job)
+                .await?
+                .and_then(|home| question_uri_under_home(&home, segment)),
             _ => None,
         }
         .unwrap_or_else(|| "another question".to_string());
@@ -521,8 +519,7 @@ async fn ask_questions_owned(
                     // thread's beneath its name, a node's beneath its coordinate.
                     let home_uri = match job_id.as_deref() {
                         Some(job_id) => {
-                            cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job_id)
-                                .await?
+                            crate::jobs::queries::home_uri_for_job_conn(conn, job_id).await?
                         }
                         None => None,
                     };
@@ -1592,7 +1589,7 @@ pub async fn answer_prompt_payload(
     payload: &Value,
     provenance: crate::turns::queries::ResolutionProvenance,
 ) -> Result<PromptAnswerOutcome, String> {
-    let db = cairn_core_base::routing::owning_db_for_prompt(&orch.db, prompt_id)
+    let db = crate::execution::routing::owning_db_for_prompt(&orch.db, prompt_id)
         .await
         .map_err(|error| error.to_string())?;
     let questions = load_prompt_questions(&db, prompt_id).await?;
@@ -1662,7 +1659,7 @@ pub(crate) async fn load_prompt_questions_conn(
 }
 
 async fn load_prompt_questions(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     prompt_id: &str,
 ) -> Result<Vec<Question>, String> {
     db.read(|conn| {
@@ -1756,7 +1753,7 @@ async fn resolve_prompt_impl(
     use_gate: bool,
 ) -> Result<PromptAnswerOutcome, String> {
     if let (true, Some(provenance)) = (use_gate, provenance.as_ref()) {
-        let gate_db = cairn_core_base::routing::owning_db_for_prompt(&orch.db, prompt_id)
+        let gate_db = crate::execution::routing::owning_db_for_prompt(&orch.db, prompt_id)
             .await
             .map_err(|error| error.to_string())?;
         // Ahead of the claim: a withdrawn question has no winner to record, and
@@ -1881,7 +1878,7 @@ async fn resolve_prompt_impl(
     // against an absent row and the run would never resume. The resume mechanics
     // (store_tool_result_event_with_turn / continue_job_impl) self-route by
     // run/job; wake/emit side effects stay host-local.
-    let owning_db = cairn_core_base::routing::owning_db_for_prompt(&orch.db, prompt_id)
+    let owning_db = crate::execution::routing::owning_db_for_prompt(&orch.db, prompt_id)
         .await
         .map_err(|e| e.to_string())?;
     let gate = owning_db
@@ -2050,7 +2047,7 @@ impl MootedForwards {
 
     /// Tell each forward's parent, through the path any closure of its own
     /// question takes. The closures are committed, so nothing here fails them.
-    pub async fn deliver(self, orch: &Orchestrator, owning_db: &cairn_core_base::storage::LocalDb) {
+    pub async fn deliver(self, orch: &Orchestrator, owning_db: &crate::storage::LocalDb) {
         for forward in self.0 {
             deliver_resolution(
                 orch,
@@ -2173,7 +2170,7 @@ async fn moot_open_forwards_conn(
 /// so their questions keep their forwards.
 pub(crate) async fn moot_forwards_of_closed_thread(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     thread_id: &str,
 ) {
     let process_state = orch.process_state.clone();
@@ -2299,7 +2296,7 @@ async fn moot_forwards_of_thread_jobs_conn(
 #[allow(clippy::too_many_arguments)]
 async fn deliver_resolution(
     orch: &Orchestrator,
-    owning_db: &cairn_core_base::storage::LocalDb,
+    owning_db: &crate::storage::LocalDb,
     prompt_id: &str,
     resolution: PromptResolution,
     rendered: String,
@@ -2459,7 +2456,7 @@ async fn turn_held_by_another_wait_conn(
 /// resumed and claims the row. It runs off this task because a resume may launch.
 async fn announce_queued_answer(
     orch: &Orchestrator,
-    owning_db: &cairn_core_base::storage::LocalDb,
+    owning_db: &crate::storage::LocalDb,
     job_id: Option<&str>,
     delivery: crate::messages::queued::Delivery,
 ) {
@@ -2502,7 +2499,7 @@ async fn announce_queued_answer(
 /// job could not be told.
 pub(crate) async fn queue_lost_answer(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     run_id: &str,
     prompt_id: &str,
     framed: &str,
@@ -2534,7 +2531,7 @@ pub(crate) async fn queue_lost_answer(
 
 pub(crate) async fn queue_question_resolution(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
     prompt_id: &str,
     content: &str,
@@ -2586,7 +2583,7 @@ pub(crate) async fn queue_question_resolution(
 /// message, framed so it does not read as a stray user turn.
 async fn resume_answered_question(
     orch: &Orchestrator,
-    owning_db: &cairn_core_base::storage::LocalDb,
+    owning_db: &crate::storage::LocalDb,
     prompt_id: &str,
     resume: &PromptResume,
     successor: &HostWaitSuccessor,
@@ -2729,7 +2726,7 @@ pub async fn withdraw_node_question(
     let caller_run = request.run_id.clone().ok_or_else(|| {
         "only its asker can withdraw a question; answer {moot:true} to close it".to_string()
     })?;
-    let db = cairn_core_base::routing::owning_db_for_prompt(&orch.db, &prompt_id)
+    let db = crate::execution::routing::owning_db_for_prompt(&orch.db, &prompt_id)
         .await
         .map_err(|error| error.to_string())?;
     let now = chrono::Utc::now().timestamp();
@@ -2835,7 +2832,7 @@ async fn lookup_prompt_for_node_question(
             let asker = asker.clone();
             let prompt_segment = prompt_segment.clone();
             Box::pin(async move {
-                let job_id = cairn_core_base::jobs::queries::job_id_for_node_coordinate_conn(
+                let job_id = crate::jobs::queries::job_id_for_node_coordinate_conn(
                     conn,
                     &project_key,
                     issue_number,
@@ -2878,7 +2875,7 @@ async fn lookup_prompt_for_node_question(
                 // owner-aware walk that just found it, so provenance can name
                 // the node rather than the coordinate it was addressed by.
                 let home_uri =
-                    cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
+                    crate::jobs::queries::home_uri_for_job_conn(conn, &job_id).await?;
                 Ok((prompt_id, questions, home_uri))
             })
         })
@@ -2932,11 +2929,9 @@ async fn prompt_uri_conn(
     let (job, segment) = (row.opt_text(0)?, row.opt_text(1)?);
     drop(rows);
     Ok(match (job.as_deref(), segment.as_deref()) {
-        (Some(job), Some(segment)) => {
-            cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job)
-                .await?
-                .and_then(|home| question_uri_under_home(&home, segment))
-        }
+        (Some(job), Some(segment)) => crate::jobs::queries::home_uri_for_job_conn(conn, job)
+            .await?
+            .and_then(|home| question_uri_under_home(&home, segment)),
         _ => None,
     })
 }
@@ -3017,11 +3012,9 @@ async fn record_prompt_response_conn(
     let source_prompt_id = row.opt_text(10)?;
     drop(rows);
     let question_uri = match (prompt_job_id.as_deref(), uri_segment.as_deref()) {
-        (Some(job), Some(segment)) => {
-            cairn_core_base::jobs::queries::home_uri_for_job_conn(conn, job)
-                .await?
-                .and_then(|home| question_uri_under_home(&home, segment))
-        }
+        (Some(job), Some(segment)) => crate::jobs::queries::home_uri_for_job_conn(conn, job)
+            .await?
+            .and_then(|home| question_uri_under_home(&home, segment)),
         _ => None,
     };
     let mut framed = framed_resolution(

@@ -1,3 +1,4 @@
+//! Literal branch standing for overview reads; no preparation or bookmark repair.
 use std::collections::{BTreeSet, HashMap};
 
 use cairn_db::turso::params;
@@ -6,10 +7,11 @@ use futures_util::{stream, StreamExt};
 use super::{ancestry_answer, capped, escape_table, AncestryAnswer, Orchestrator, QUERY_LIMIT};
 use crate::common::read_resource;
 use crate::thread_seed::ChildSelection;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 
 pub(crate) enum BranchSummaryScope {
     Issue(i32),
+    /// A thread's children's branches, for the children its root read lists.
     Thread(String, ChildSelection),
 }
 
@@ -20,6 +22,8 @@ struct BranchRow {
     base: String,
 }
 
+/// Kept separate from the database-only renderers so graph reads never hold a
+/// database read connection while waiting for the store.
 pub(crate) async fn branch_summaries(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -50,8 +54,8 @@ pub(crate) async fn branch_summaries(
                 })
             })
             .await?;
-        // WHY: the config source may be a workspace store; never hold a database read
-        // connection while loading it or waiting on the graph.
+        // Read outside the database read: the selected source may be a
+        // workspace config store, and no read connection waits on it.
         let config = match repo_path.as_deref().filter(|path| !path.trim().is_empty()) {
             Some(_) => Some(
                 cairn_core::config::project_source_context::ProjectSourceContext::load_in(
@@ -120,7 +124,7 @@ pub(crate) async fn branch_summaries(
         return format!("\n## {heading}\n\nNo recorded branches.\n");
     }
     let store = repo_path.map(|repo| {
-        cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo))
+        cairn_core::internal::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repo))
     });
     let deadline = tokio::time::Instant::now() + QUERY_LIMIT;
     let names = branch_names(&rows);
@@ -164,6 +168,8 @@ pub(crate) async fn branch_summaries(
     render_summaries(heading, &rows, &coordinates, &answers)
 }
 
+/// Both resolution and ancestry share one overview-wide deadline. Stop
+/// admitting work when it expires, retaining every uncompleted key as unknown.
 async fn collect_with_deadline<K, V, F, Fut>(
     keys: Vec<K>,
     deadline: tokio::time::Instant,

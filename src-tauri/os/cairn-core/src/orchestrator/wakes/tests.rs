@@ -11,13 +11,13 @@ use cairn_db::turso::params;
 use super::*;
 use std::sync::Arc;
 
-use cairn_core_base::db::DbState;
-use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use crate::db::DbState;
+use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+use crate::storage::{LocalDb, RowExt, SearchIndex};
 use tempfile::tempdir;
 
 async fn migrated_db() -> LocalDb {
-    cairn_core_base::storage::migrated_test_db("wakes.db").await
+    crate::storage::migrated_test_db("wakes.db").await
 }
 
 /// Write a thread's standing definition through the canonical update path and
@@ -576,7 +576,7 @@ fn test_orchestrator(db: LocalDb) -> Orchestrator {
 
 fn test_orchestrator_with_services(
     db: LocalDb,
-    services: cairn_core_base::services::Services,
+    services: crate::services::Services,
 ) -> Orchestrator {
     let temp = tempdir().unwrap();
     let config_dir = temp.keep();
@@ -3970,6 +3970,7 @@ mod rebuild {
     const TARGET: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
     const CONTAINING: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
     const OLDER: &str = "cccccccccccccccccccccccccccccccccccccccc";
+    const BASE_CAMP: &str = "cairn://p/cairn/camps/base";
 
     /// Two commits off main that share the prefix `abcdef`.
     fn shared(digit: char) -> String {
@@ -4035,7 +4036,7 @@ mod rebuild {
         }
     }
 
-    /// A containing boot that changed builds, so it owes projects a notice.
+    /// A containing boot that changed builds, so it owes base camps a notice.
     fn rebuilt_boot() -> RunnerBoot {
         RunnerBoot {
             build_change: Some(BuildChange {
@@ -4374,8 +4375,8 @@ mod rebuild {
         let messages = delivered(&orch, fixture.run_id).await;
         assert_eq!(messages.len(), 1);
         assert!(
-            !messages[0].contains(" \u{b7} rebuild] "),
-            "a boot with no project notice is not framed as one: {}",
+            !messages[0].starts_with("From camp"),
+            "a boot with no camp fact is not framed as one: {}",
             messages[0]
         );
         for fact in [
@@ -4563,7 +4564,7 @@ mod rebuild {
         );
         let messages = delivered_now(&orch, &run_id).await;
         assert_eq!(messages.len(), 1, "delivered once it can be");
-        cairn_core_base::storage::recover_fact_log(&orch.db.local, i64::MAX / 2, 0)
+        crate::storage::recover_fact_log(&orch.db.local, i64::MAX / 2, 0)
             .await
             .unwrap();
         assert_eq!(delivered(&orch, &run_id).await.len(), 1, "and never again");
@@ -4675,10 +4676,10 @@ mod rebuild {
         );
     }
 
-    /// A project whose open top-level threads are `n0` and the routes
-    /// fixture's thread `t`. The project took no turns, so it is outside the
-    /// rebuild announcement's activity window.
-    async fn notice_fixture(temp: &std::path::Path) -> (Orchestrator, Arc<LocalDb>) {
+    /// Base camp, whose members are thread `n0` and the routes fixture's
+    /// thread `t`. The project took no turns, so it is outside the rebuild
+    /// announcement's activity window.
+    async fn camp_fixture(temp: &std::path::Path) -> (Orchestrator, Arc<LocalDb>) {
         let (orch, db) = crate::routes::fixture::orchestrator(temp, &[]).await;
         db.execute_batch(
             "INSERT INTO threads(id,project_id,name,status,created_at,updated_at) VALUES('n0','p','n0','active',1,1);
@@ -4687,10 +4688,11 @@ mod rebuild {
         )
         .await
         .unwrap();
+        db.ensure_base_camp("p", 1).await.unwrap();
         (orch, db)
     }
 
-    fn project_clause() -> RebuildClause {
+    fn camp_clause() -> RebuildClause {
         RebuildClause::new(RebuildTarget::from_stored(TARGET).unwrap(), "cairn")
     }
 
@@ -4725,7 +4727,7 @@ mod rebuild {
     /// refused by its receipt.
     async fn nothing_more_for_n0(orch: &Orchestrator, db: &LocalDb, subscription_id: &str) {
         assert_eq!(pass_on(orch, &rebuilt_boot()).await, RebuildPass::default());
-        cairn_core_base::storage::recover_fact_log(db, i64::MAX / 2, 0)
+        crate::storage::recover_fact_log(db, i64::MAX / 2, 0)
             .await
             .unwrap();
         crate::routes::drain_fact_log(orch).await;
@@ -4735,7 +4737,7 @@ mod rebuild {
             params![
                 subscription_id,
                 SOURCE_KIND_FACT,
-                project_clause().clause_ref().unwrap(),
+                camp_clause().clause_ref().unwrap(),
                 fact_kinds_json(Some(&[RUNNER_BOOTED.to_string()]))
             ],
         )
@@ -4751,10 +4753,9 @@ mod rebuild {
     }
 
     async fn subscribe_n0(orch: &Orchestrator, boot: Option<&RunnerBoot>) -> String {
-        let outcome =
-            subscribe_rebuild_once(orch, "n0-job", &project_clause(), "agent", boot, &Graph)
-                .await
-                .unwrap();
+        let outcome = subscribe_rebuild_once(orch, "n0-job", &camp_clause(), "agent", boot, &Graph)
+            .await
+            .unwrap();
         if boot.is_none() {
             assert_eq!(outcome, RebuildSubscribeOutcome::NoBootRecorded);
         }
@@ -4770,166 +4771,12 @@ mod rebuild {
         .expect("the subscription or its firing")
     }
 
-    /// A rebuild notice reaches every open top-level thread of the project
-    /// passively, as Cairn's own line: never a child thread, never a closed
-    /// one, and it wakes no idle thread.
+    /// (a) A boot firing for a base camp member is one message at wake, framed
+    /// by camp, when the camp fact was indexed first.
     #[tokio::test]
-    async fn a_rebuild_notice_reaches_open_top_level_threads_passively() {
+    async fn a_boot_firing_beside_an_indexed_camp_fact_is_one_camp_message_at_wake() {
         let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
-        db.execute_batch(
-            "INSERT INTO threads(id,project_id,name,status,parent_thread_id,created_at,updated_at) VALUES('kid','p','kid','active','n0',2,2),('gone','p','gone','closed',NULL,2,2);
-             INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('kid-job','kid','p','idle','thread',2,2),('gone-job','gone','p','idle','thread',2,2);",
-        )
-        .await
-        .unwrap();
-        let change = rebuilt_boot().build_change.unwrap();
-        crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
-            .await
-            .unwrap()
-            .expect("the notice is new");
-        crate::routes::drain_fact_log(&orch).await;
-
-        let wakes = db
-            .query_all(
-                "SELECT recipient_key, level, clause_ref FROM fact_log_wakes WHERE source = 'project_notice' ORDER BY recipient_key",
-                (),
-                |row| Ok((row.text(0)?, row.text(1)?, row.text(2)?)),
-            )
-            .await
-            .unwrap();
-        let reached: Vec<&str> = wakes.iter().map(|(key, _, _)| key.as_str()).collect();
-        assert_eq!(reached, ["thread:n0", "thread:t"], "{wakes:?}");
-        assert!(
-            wakes.iter().all(|(_, level, clause)| level == "passive"
-                && clause == "project-passive:project_notice.audience"),
-            "{wakes:?}"
-        );
-        let messages = told(&db, "n0-run").await;
-        assert_eq!(messages.len(), 1, "{messages:?}");
-        assert_eq!(messages[0].0, "system");
-        assert!(
-            messages[0].1.starts_with("[cairn \u{b7} rebuild] "),
-            "{}",
-            messages[0].1
-        );
-    }
-
-    #[tokio::test]
-    async fn a_matching_standing_trigger_never_wakes_on_a_project_notice() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
-        db.execute(
-            "INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at)
-             VALUES('trigger', 'n0-job', 'fact', '{\"fact\":\"project_notice\"}', '[\"project_notice\"]', 'active', 'agent', 1, 1)",
-            (),
-        )
-        .await
-        .unwrap();
-        let change = rebuilt_boot().build_change.unwrap();
-        crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
-            .await
-            .unwrap()
-            .expect("the notice is new");
-        crate::routes::drain_fact_log(&orch).await;
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM delivery_receipts WHERE fact_key LIKE 'fact_log:project_notice:%' AND level != 'passive'"
-            )
-            .await,
-            0,
-            "every receipt for the notice is passive"
-        );
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM fact_log_wakes WHERE source = 'project_notice' AND level != 'passive'"
-            )
-            .await,
-            0,
-            "no thread is woken"
-        );
-        assert_eq!(
-            count(
-                &db,
-                "SELECT COUNT(*) FROM delivery_receipts WHERE recipient_id = 'n0' AND fact_key LIKE 'fact_log:project_notice:%'"
-            )
-            .await,
-            1,
-            "the triggered thread is still told, once"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_matching_trigger_outside_the_census_receives_no_project_notice() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
-        db.execute_batch(
-            "INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('q','w','Other','other','/tmp/other',1,1);
-             INSERT INTO threads(id,project_id,name,status,parent_thread_id,created_at,updated_at) VALUES('kid','p','kid','active','n0',2,2),('far','q','far','active',NULL,2,2);
-             INSERT INTO jobs(id,thread_id,project_id,status,uri_segment,created_at,updated_at) VALUES('kid-job','kid','p','running','thread',2,2),('far-job','far','q','running','thread',2,2);
-             INSERT INTO wake_subscriptions(id, job_id, source_kind, source_ref, fact_kinds_json, state, created_by, created_at, updated_at)
-               VALUES('kid-trigger', 'kid-job', 'fact', '{\"fact\":\"project_notice\"}', '[\"project_notice\"]', 'active', 'agent', 2, 2),
-                     ('far-trigger', 'far-job', 'fact', '{\"fact\":\"project_notice\",\"project\":\"cairn\"}', '[\"project_notice\"]', 'active', 'agent', 2, 2);",
-        )
-        .await
-        .unwrap();
-        let change = rebuilt_boot().build_change.unwrap();
-        crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
-            .await
-            .unwrap()
-            .expect("the notice is new");
-        crate::routes::drain_fact_log(&orch).await;
-        let reached = db
-            .query_all(
-                "SELECT recipient_id FROM delivery_receipts
-                 WHERE fact_key LIKE 'fact_log:project_notice:%' ORDER BY recipient_id",
-                (),
-                |row| row.text(0),
-            )
-            .await
-            .unwrap();
-        assert_eq!(
-            reached,
-            ["n0", "t"],
-            "only the census hears it; the child and the other project's thread do not"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_retired_camp_notice_row_is_settled_unmatched() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
-        db.execute(
-            "INSERT INTO fact_log(project_id, source, identity, record_ref, fields_json, summary, presence, minted_at)
-             VALUES('p', 'camp_notice', 'build-change:a:b:p', 'cairn://p/cairn/camps/base',
-                    '{\"project\":\"cairn\",\"camp\":\"cairn://p/cairn/camps/base\",\"kind\":\"rebuild\",\"text\":\"Rebuilt.\"}',
-                    'Rebuilt.', 'away', 1)",
-            (),
-        )
-        .await
-        .unwrap();
-        crate::routes::drain_fact_log(&orch).await;
-        assert_eq!(
-            db.query_opt_text(
-                "SELECT route_state FROM fact_log WHERE source = 'camp_notice'",
-                ()
-            )
-            .await
-            .unwrap()
-            .as_deref(),
-            Some(cairn_core_base::storage::route_state::UNMATCHED)
-        );
-        assert_eq!(count(&db, "SELECT COUNT(*) FROM fact_log_wakes").await, 0);
-    }
-
-    /// (a) A boot firing for a top-level thread is one message at wake, framed
-    /// as the project's rebuild notice, when the notice was indexed first.
-    #[tokio::test]
-    async fn a_boot_firing_beside_an_indexed_notice_is_one_notice_message_at_wake() {
-        let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
+        let (orch, db) = camp_fixture(temp.path()).await;
         let subscription = subscribe_n0(&orch, None).await;
         let change = rebuilt_boot().build_change.unwrap();
         crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
@@ -4944,12 +4791,7 @@ mod rebuild {
         crate::routes::drain_fact_log(&orch).await;
         let messages = told(&db, "n0-run").await;
         assert_eq!(messages.len(), 1, "{messages:?}");
-        assert_eq!(messages[0].0, "system");
-        assert!(
-            messages[0].1.starts_with("[cairn \u{b7} rebuild] "),
-            "{}",
-            messages[0].1
-        );
+        assert_eq!(messages[0].0, BASE_CAMP);
         assert_eq!(
             n0_wakes(&db).await,
             [("wake".to_string(), Some("delivered".to_string()))]
@@ -4957,20 +4799,20 @@ mod rebuild {
         nothing_more_for_n0(&orch, &db, &subscription).await;
     }
 
-    /// (a) The other write order, delivered before the notice is even
+    /// (a) The other write order, delivered before the camp fact is even
     /// indexed, and (f) a project outside the activity window still gets its
-    /// notice: the firing mints it.
+    /// fact: the firing mints it.
     #[tokio::test]
-    async fn a_boot_firing_delivered_before_its_notice_is_indexed_is_still_one_message() {
+    async fn a_boot_firing_delivered_before_its_camp_fact_is_indexed_is_still_one_message() {
         let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
+        let (orch, db) = camp_fixture(temp.path()).await;
         let subscription = subscribe_n0(&orch, None).await;
 
         assert_eq!(pass_on(&orch, &rebuilt_boot()).await.fired, 1);
         assert_eq!(
             count(
                 &db,
-                "SELECT COUNT(*) FROM fact_log WHERE source = 'project_notice'"
+                "SELECT COUNT(*) FROM fact_log WHERE source = 'camp_notice'"
             )
             .await,
             1,
@@ -4989,18 +4831,18 @@ mod rebuild {
             )
             .await,
             2,
-            "the notice's receipt was carried by the firing's message"
+            "the camp fact's receipt was carried by the firing's message"
         );
         nothing_more_for_n0(&orch, &db, &subscription).await;
     }
 
     /// (b) Subscribing to a target the current boot already contains, after
-    /// the thread read the boot's notice passively: one more message, at
-    /// wake, with the notice's framing.
+    /// the thread read the boot's camp fact passively: one more message, at
+    /// wake, with the camp framing.
     #[tokio::test]
-    async fn a_subscribe_time_firing_after_a_passive_notice_line_is_one_notice_message_at_wake() {
+    async fn a_subscribe_time_firing_after_a_passive_camp_line_is_one_camp_message_at_wake() {
         let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
+        let (orch, db) = camp_fixture(temp.path()).await;
         let change = rebuilt_boot().build_change.unwrap();
         crate::orchestrator::build_change::announce_project(&orch, &change, "p", "cairn")
             .await
@@ -5025,7 +4867,7 @@ mod rebuild {
             pass_on(&orch, &rebuilt_boot()).await,
             RebuildPass::default()
         );
-        cairn_core_base::storage::recover_fact_log(&db, i64::MAX / 2, 0)
+        crate::storage::recover_fact_log(&db, i64::MAX / 2, 0)
             .await
             .unwrap();
         crate::routes::drain_fact_log(&orch).await;
@@ -5033,12 +4875,12 @@ mod rebuild {
         assert!(!subscription.is_empty());
     }
 
-    /// (c) Subscribing to an already-contained target on a boot with no
-    /// project notice: one message at wake, in the firing's own words.
+    /// (c) Subscribing to an already-contained target on a boot with no camp
+    /// fact: one message at wake, in the firing's own words.
     #[tokio::test]
-    async fn a_subscribe_time_firing_with_no_notice_is_one_message_in_its_own_words() {
+    async fn a_subscribe_time_firing_with_no_camp_fact_is_one_message_in_its_own_words() {
         let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
+        let (orch, db) = camp_fixture(temp.path()).await;
         subscribe_n0(&orch, Some(&boot(Some(CONTAINING)))).await;
         crate::routes::drain_fact_log(&orch).await;
         let messages = told(&db, "n0-run").await;
@@ -5076,9 +4918,9 @@ mod rebuild {
     #[tokio::test]
     async fn boot_firings_come_due_a_spacing_apart() {
         let temp = tempfile::tempdir().unwrap();
-        let (orch, db) = notice_fixture(temp.path()).await;
+        let (orch, db) = camp_fixture(temp.path()).await;
         subscribe_n0(&orch, None).await;
-        subscribe_rebuild_once(&orch, "watcher", &project_clause(), "agent", None, &Graph)
+        subscribe_rebuild_once(&orch, "watcher", &camp_clause(), "agent", None, &Graph)
             .await
             .unwrap();
         let began = chrono::Utc::now().timestamp_millis();
@@ -5108,10 +4950,10 @@ mod rebuild {
     }
 
     /// The single-fact pin, extended to the rebuild notice and its firings:
-    /// however many threads wait on a rebuild, the boot is one project notice
+    /// however many threads wait on a rebuild, the boot is one base-camp fact
     /// row, and each waiting thread gets exactly one message, at wake.
     #[tokio::test]
-    async fn a_rebuild_is_one_notice_beside_its_firings_at_any_size() {
+    async fn a_rebuild_is_one_camp_fact_beside_its_firings_at_any_size() {
         for threads in [1usize, 3, 25] {
             let temp = tempfile::tempdir().unwrap();
             let (orch, db) = crate::routes::fixture::orchestrator(temp.path(), &[]).await;
@@ -5124,11 +4966,12 @@ mod rebuild {
                 ));
             }
             db.execute_batch(&seed).await.unwrap();
+            db.ensure_base_camp("p", 1).await.unwrap();
             for n in 0..threads {
                 subscribe_rebuild_once(
                     &orch,
                     &format!("n{n}-job"),
-                    &project_clause(),
+                    &camp_clause(),
                     "agent",
                     None,
                     &Graph,
@@ -5141,7 +4984,7 @@ mod rebuild {
             assert_eq!(
                 count(
                     &db,
-                    "SELECT COUNT(*) FROM fact_log WHERE source = 'project_notice'"
+                    "SELECT COUNT(*) FROM fact_log WHERE source = 'camp_notice'"
                 )
                 .await,
                 1,

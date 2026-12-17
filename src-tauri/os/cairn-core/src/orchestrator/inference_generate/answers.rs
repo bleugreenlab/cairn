@@ -15,7 +15,7 @@ use crate::authorization::permission::{answerer_label, is_operator_transport};
 use crate::channels::ledger::{self, AskResolution};
 use crate::models::question::{PromptAnswers, Question};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 
 /// Who gave the answer the ledger recorded first.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,7 +79,7 @@ pub(crate) async fn operator_answers(
     orch: &Orchestrator,
     generation: &GenerationRow,
 ) -> Result<Vec<OperatorAnswer>, String> {
-    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, &generation.job_id)
+    let owning = crate::execution::routing::owning_db_for_job(&orch.db, &generation.job_id)
         .await
         .map_err(|error| error.to_string())?;
     let job_id = generation.job_id.clone();

@@ -41,7 +41,7 @@ use super::{list_generations, runnable_surface, surface_digest, GenerationRow};
 use crate::orchestrator::inference::{load_inventory, INVENTORY};
 use crate::orchestrator::inference_reverify::{self, PinMove};
 use crate::orchestrator::inference_verify::{digest, load_verifications, VerificationRow};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// The state a generation that ended with its draft verified is left in.
 const VERIFIED: &str = "verified";

@@ -1,5 +1,5 @@
 use crate::models::{ActionRun, ActionRunStatus, ConditionEvaluation, ConditionOutcome};
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 const ACTION_RUN_COLUMNS: &str = "

@@ -15,6 +15,8 @@ pub use windows::*;
 pub const MEMORY_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos", windows));
 pub const CPU_SUPPORTED: bool = MEMORY_SUPPORTED;
 pub const STORAGE_SUPPORTED: bool = cfg!(any(target_os = "linux", target_os = "macos"));
+/// Whether census rows carry [`crate::SchedulingTimes`]: only Darwin's
+/// `proc_pid_rusage` reports runnable time per process.
 pub const SCHEDULING_SUPPORTED: bool = cfg!(target_os = "macos");
 
 pub fn read_kernel_process(pid: u32) -> Option<KernelProcess> {
@@ -23,6 +25,7 @@ pub fn read_kernel_process(pid: u32) -> Option<KernelProcess> {
         KernelRead::Gone | KernelRead::Unreadable => None,
     }
 }
+/// Includes zombies so a parent can capture an exited, unreaped child.
 #[cfg(not(windows))]
 pub fn read_start_token(pid: u32) -> Option<String> {
     read_unreaped_child(pid)
@@ -33,6 +36,7 @@ pub fn read_start_token(pid: u32) -> Option<String> {
 pub fn census(_: &mut crate::census::Census) -> bool {
     false
 }
+/// No descriptor census off macOS and Linux: the result says unsupported.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn fd_census_into(_: std::time::Instant, _: &mut crate::fd_census::FdCensus) -> bool {
     false
@@ -50,6 +54,8 @@ pub fn process_rss_bytes(_: u32) -> Option<u64> {
     None
 }
 
+/// Windows reports no footprint distinct from its working set yet, so its rows
+/// carry RSS alone.
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub fn process_footprint_bytes(_: u32) -> Option<u64> {
     None

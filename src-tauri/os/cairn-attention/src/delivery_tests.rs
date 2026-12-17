@@ -1,3 +1,6 @@
+//! Inline detail on catch-up and review pushes, rendered against the real
+//! migrated schema: what each says when its referent resolves, and that every
+//! miss is today's pointer rather than an error.
 use crate::delivery::{
     one_line_excerpt, prose_candidates_sql, render_push_resolved, window_turns_sql,
     CATCHUP_DIGEST_CHARS,
@@ -11,6 +14,9 @@ use cairn_db::turso::params;
 use cairn_domain::{DeliveryUrgency, Message};
 use std::sync::Arc;
 
+/// A host whose every database is the one fixture database and which has no
+/// messages or rendered content to offer, so what a push renders comes from
+/// the attention engine alone.
 struct Host {
     db: Arc<LocalDb>,
 }
@@ -90,6 +96,8 @@ impl AttentionHost for Host {
 const CHAT: &str = "cairn://p/proj/2/1/builder/chat";
 const NODE: &str = "cairn://p/proj/2/1/builder";
 
+/// Issue `proj-2`, execution 1, with the `builder` child job and its one run,
+/// watched by a job on another issue.
 async fn fixture(name: &str) -> (AttentionRuntime, Arc<LocalDb>) {
     let db = Arc::new(migrated_test_db(name).await);
     db.execute_script(
@@ -108,8 +116,10 @@ async fn fixture(name: &str) -> (AttentionRuntime, Arc<LocalDb>) {
     (AttentionRuntime::new(db.clone(), host), db)
 }
 
+/// One stored event: `(id, created_at, event_type, data, parent_tool_use_id)`.
 type Ev<'a> = (&'a str, i64, &'a str, String, Option<&'a str>);
 
+/// Record a turn of `child-job` started at `at`, and its events.
 async fn turn(db: &LocalDb, turn_id: &str, sequence: i64, at: i64, events: &[Ev<'_>]) {
     db.execute(
         "INSERT INTO turns(id,session_id,run_id,job_id,sequence,state,created_at,updated_at)
@@ -137,6 +147,7 @@ async fn turn(db: &LocalDb, turn_id: &str, sequence: i64, at: i64, events: &[Ev<
     }
 }
 
+/// A turn holding one assistant reply.
 async fn said(db: &LocalDb, turn_id: &str, sequence: i64, at: i64, text: &str) {
     let id = format!("{turn_id}-text");
     turn(
@@ -149,6 +160,7 @@ async fn said(db: &LocalDb, turn_id: &str, sequence: i64, at: i64, text: &str) {
     .await;
 }
 
+/// An operator message typed at `child-job`, not yet read by it.
 async fn queued(db: &LocalDb, content: &str, at: i64) {
     db.execute(
         "INSERT INTO queued_messages(id,job_id,content,delivery,created_at) VALUES(?1,'child-job',?2,'queue',?3)",
@@ -158,6 +170,7 @@ async fn queued(db: &LocalDb, content: &str, at: i64) {
     .unwrap();
 }
 
+/// Version `version` of `child-job`'s artifact `name`.
 async fn artifact(db: &LocalDb, name: &str, version: i64, data: &str, at: i64) {
     db.execute(
         "INSERT INTO artifacts(id,job_id,artifact_type,data,version,output_name,created_at,updated_at)
@@ -186,6 +199,7 @@ fn header(content_ref: &str) -> String {
     format!("Attention update (passive): {content_ref}")
 }
 
+/// Exactly what a push rendered before inline detail existed.
 fn pointer(content_ref: &str, headline: &str) -> String {
     format!(
         "{}\n\n{headline}. Read {content_ref} for the current content.",
@@ -208,6 +222,8 @@ async fn catchup_names_node_turn_count_and_newest_assistant_text() {
     let (runtime, db) = fixture("delivery-catchup-line.db").await;
     said(&db, "t1", 1, 100, "first turn, already read").await;
     said(&db, "t2", 2, 200, "second turn, inside the window").await;
+    // The two replies share a second, and the older one's id sorts last: only
+    // insertion order says which the chat shows as newest.
     turn(
         &db,
         "t3",
@@ -294,6 +310,9 @@ async fn catchup_without_assistant_text_still_counts_its_turns() {
     );
 }
 
+/// The window walked is the window counted. A run-less session-boundary turn is
+/// one of the new turns, so the walk takes it rather than reaching back past the
+/// cursor, and the read turn's prose is not quoted as news.
 #[tokio::test]
 async fn catchup_walk_stays_inside_the_counted_window() {
     let (runtime, db) = fixture("delivery-catchup-boundary.db").await;
@@ -353,6 +372,9 @@ async fn catchup_with_operator_messages_keeps_digest_and_adds_line() {
     assert!(operator < line, "{rendered}");
 }
 
+/// After the operator replaced a message, catch-up names the corrected text in
+/// the original's place and quotes nothing the replaced exchange produced, not
+/// even a row its run wrote after the replacement was recorded.
 #[tokio::test]
 async fn catchup_after_a_replacement_reports_the_correction_not_the_abandoned_exchange() {
     let (runtime, db) = fixture("delivery-catchup-replaced.db").await;
@@ -381,6 +403,7 @@ async fn catchup_after_a_replacement_reports_the_correction_not_the_abandoned_ex
     ))
     .await
     .unwrap();
+    // A late row of the abandoned run, absent from the recorded suffix.
     db.execute(
         "INSERT INTO events(id,run_id,sequence,timestamp,event_type,data,turn_id,created_at)
          VALUES('t2-late','run-1',299,310,'assistant',?1,'t2',310)",
@@ -475,12 +498,14 @@ fn one_line_excerpt_cuts_where_a_reader_can_stop() {
         format!("{}.…", "a".repeat(150))
     );
 
+    // No sentence end, so the last whole word inside the bound.
     let words = "word ".repeat(60);
     assert_eq!(
         one_line_excerpt(&words),
         format!("{}…", vec!["word"; 48].join(" "))
     );
 
+    // A sentence end before half the bound is too early to stop at.
     let early = format!("Ok. {}", "word ".repeat(60));
     assert!(one_line_excerpt(&early).chars().count() > CATCHUP_DIGEST_CHARS / 2);
 
@@ -549,6 +574,9 @@ async fn failed_lookup_keeps_the_pointer() {
     assert_eq!(rendered, pointer(&uri, "New chat to catch up on"));
 }
 
+/// Each statement is bounded by what it shows: no scan, no sort over a job's
+/// history, and each on the index that bounds it. A review push's artifact line
+/// is the references resolver's artifact preview, tested in cairn-core.
 #[tokio::test]
 async fn catchup_statements_stay_on_their_indexes() {
     let (_, db) = fixture("delivery-plans.db").await;
@@ -678,6 +706,8 @@ async fn failed_resolution_restart_recovers_once_before_and_after_delivery() {
     )
     .await
     .unwrap();
+    // Drop all runtime state and reopen the migrated database: the resolution
+    // committed, but its normal post-commit emit never ran.
     let path = db.path().to_path_buf();
     drop(runtime);
     drop(db);
@@ -1065,6 +1095,9 @@ async fn failed_resolution_inherited_branch_producer_is_not_a_delegated_task() {
     );
 }
 
+/// A child whose execution was archived out of the hot table still catches its
+/// watcher up exactly as it did before: the count includes its packed turns and
+/// the excerpt is read from its pack.
 #[tokio::test]
 async fn catchup_of_an_archived_child_reads_its_packed_turns() {
     use cairn_db::storage::history_pack::testing::{archive_for_test, publish_for_test};

@@ -1,3 +1,13 @@
+//! The relay's body reader: the provider's bytes on their way to the client,
+//! read for usage as they pass.
+//!
+//! Every byte the client receives is a byte the provider sent, never a
+//! re-serialized line, with two exceptions. The usage-only chunk Cairn asked for
+//! on a client's behalf is dropped whole, with the blank line that ends its
+//! event. And where the route asks for a [`ModelRename`], a `model` value that
+//! echoes the engine's served name is spliced to the name the client asked by,
+//! in place in the line or body the tap already holds.
+
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -8,17 +18,29 @@ use serde_json::Value;
 
 use crate::interface::relay::{RelayDoor, RelayUsage};
 
+/// The most of a whole (non-streamed) reply kept to read its usage. A reply
+/// past it is still relayed whole; its usage just goes unread.
 const WHOLE_BODY_USAGE_LIMIT: usize = 64 * 1024 * 1024;
+/// How much of a whole reply one chunk carries.
 const WHOLE_CHUNK: usize = 64 * 1024;
 
+/// How the tap reads a body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TapMode {
     pub door: RelayDoor,
+    /// The body is a server-sent event stream.
     pub sse: bool,
+    /// Remove the usage-only chunk (chat and completions streams Cairn asked
+    /// usage for).
     pub strip_usage_chunk: bool,
+    /// The provider answered with success, so its body carries usage.
     pub success: bool,
 }
 
+/// A reply's `model` to replace: where the wire's own model field decodes to
+/// `from`, its value becomes `to`. Any other value, and any `model` nested
+/// elsewhere in the reply (a caller's metadata, a tool call's arguments),
+/// passes through.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelRename {
     from: String,
@@ -33,6 +55,12 @@ impl ModelRename {
         }
     }
 
+    /// Replaces, in place, the model field of the JSON object that opens at
+    /// the first `{` in `bytes` (a whole body, or one SSE `data:` line that
+    /// has already parsed). The field is the root `model`, and for a Responses
+    /// reply also `response.model`, the one its stream events carry. The value
+    /// is compared decoded, so any valid spelling of `from` matches, and only
+    /// its own byte span is spliced. True when one was replaced.
     fn apply(&self, bytes: &mut Vec<u8>, door: RelayDoor) -> bool {
         let Some(root) = bytes.iter().position(|byte| *byte == b'{') else {
             return false;
@@ -54,6 +82,7 @@ impl ModelRename {
     }
 }
 
+/// The relayed body, read by whoever answers the client.
 pub struct RelayBody {
     reader: BufReader<Box<dyn Read + Send>>,
     mode: TapMode,
@@ -91,19 +120,27 @@ impl RelayBody {
         }
     }
 
+    /// Renames the model in a successful reply. A whole reply is then held
+    /// until it ends, so its `model` can be replaced wherever it sits; one past
+    /// [`WHOLE_BODY_USAGE_LIMIT`] is flushed as it was sent from there on.
     pub fn renaming(mut self, rename: Option<ModelRename>) -> Self {
         self.rename = rename;
         self
     }
 
+    /// What the tap has read so far; complete once [`Self::next_chunk`] has
+    /// returned `None`.
     pub fn usage(&self) -> &RelayUsage {
         &self.usage
     }
 
+    /// Whether the read stopped because the client went away.
     pub fn cancelled(&self) -> bool {
         self.cancelled
     }
 
+    /// The next bytes for the client. `None` once the provider's body ended or
+    /// the call was cancelled; an error is a read that failed mid-body.
     pub fn next_chunk(&mut self) -> Option<Result<Vec<u8>, String>> {
         loop {
             if self.finished {
@@ -142,6 +179,7 @@ impl RelayBody {
         }
     }
 
+    /// One SSE line, or nothing when the tap removes it.
     fn next_line(&mut self) -> Result<Option<Vec<u8>>, String> {
         let mut line = Vec::new();
         let read = self
@@ -181,6 +219,7 @@ impl RelayBody {
         Ok(Some(line))
     }
 
+    /// Records the usage an event carries; true when it carried some.
     fn read_event_usage(&mut self, event: &Value) -> bool {
         let usage = match self.mode.door {
             RelayDoor::Responses => event.get("response").and_then(|r| r.get("usage")),
@@ -223,6 +262,8 @@ impl RelayBody {
         Ok(Some(buffer))
     }
 
+    /// Reads a whole reply's usage once it ends, and returns what the tap held
+    /// back for a rename (empty when it held nothing).
     fn finish_whole(&mut self) -> Vec<u8> {
         if self.mode.sse || !self.mode.success || self.whole_overflowed {
             return Vec::new();
@@ -258,6 +299,9 @@ impl RelayBody {
     }
 }
 
+/// The provider's usage object in the neutral shape. Responses and System One
+/// name their counts `input_tokens`/`output_tokens`; chat, completions and
+/// embeddings use OpenAI's `prompt_tokens`/`completion_tokens`.
 fn turn_usage(door: RelayDoor, usage: &Value) -> TurnUsage {
     let cost = usage.get("cost").and_then(Value::as_f64);
     if matches!(door, RelayDoor::Responses | RelayDoor::SystemOne) {
@@ -277,6 +321,9 @@ fn turn_usage(door: RelayDoor, usage: &Value) -> TurnUsage {
     })
 }
 
+/// The byte spans of the values of every member named `key` in the JSON
+/// object whose `{` is at `open`, skipping nested values whole. Stops at the
+/// first malformed byte; the caller only scans text that has already parsed.
 fn members(bytes: &[u8], open: usize, key: &str) -> Vec<std::ops::Range<usize>> {
     let mut spans = Vec::new();
     let mut at = skip_whitespace(bytes, open + 1);
@@ -312,6 +359,7 @@ fn skip_whitespace(bytes: &[u8], mut at: usize) -> usize {
     at
 }
 
+/// The index just past the JSON string literal whose opening quote is at `at`.
 fn string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
     at += 1;
     while let Some(byte) = bytes.get(at) {
@@ -324,6 +372,7 @@ fn string_end(bytes: &[u8], mut at: usize) -> Option<usize> {
     None
 }
 
+/// The index just past the JSON value that starts at `at`.
 fn value_end(bytes: &[u8], at: usize) -> Option<usize> {
     match bytes.get(at)? {
         b'"' => string_end(bytes, at),
@@ -361,6 +410,8 @@ fn value_end(bytes: &[u8], at: usize) -> Option<usize> {
     }
 }
 
+/// Whether `literal`, a JSON value's bytes, is a string that decodes to
+/// `expected`, however it is escaped.
 fn decodes_to(literal: &[u8], expected: &str) -> bool {
     if literal.first() != Some(&b'"') {
         return false;
@@ -372,6 +423,8 @@ fn decodes_to(literal: &[u8], expected: &str) -> bool {
     serde_json::from_slice::<String>(literal).is_ok_and(|decoded| decoded == expected)
 }
 
+/// The chunk a provider sends only because usage was asked for: no choices,
+/// just usage. OpenRouter's usage riding on its last content chunk is not one.
 fn is_usage_only(event: &Value) -> bool {
     event
         .get("choices")
@@ -618,6 +671,7 @@ event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{
             "data: {\"type\":\"response.created\",\"response\":{\"metadata\":{\"model\":\"Inkling-2-Mini\"},\"model\":\"thinkingmachines/Inkling-2-Mini\"}}\n\n"
         );
 
+        // Only a Responses reply carries its model inside `response`.
         let chat = r#"{"response":{"model":"Inkling-2-Mini"},"choices":[]}"#;
         assert_eq!(
             drain(&mut renamed(chat, whole(RelayDoor::ChatCompletions, true))),
@@ -633,6 +687,7 @@ event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{
             r#"{ "model" :  "thinkingmachines/Inkling-2-Mini" , "note":"a\"b,\"model\":\"x","choices":[]}"#
         );
 
+        // `BS` stands for a backslash: the key and name in `\uXXXX` spellings.
         let escaped = r#"{"modBSu0065l":"BSu0049nkling-2-Mini","choices":[]}"#.replace("BS", "\\");
         assert_eq!(
             drain(&mut renamed(

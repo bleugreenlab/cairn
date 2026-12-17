@@ -1,30 +1,42 @@
+//! Which `github.com` addresses the reader answers, and what each asks the
+//! API for. Anything not listed here keeps the page path.
+
 use percent_encoding::{percent_decode_str, utf8_percent_encode, AsciiSet, NON_ALPHANUMERIC};
 
-const SEGMENT_ESCAPE_SET: &AsciiSet = &NON_ALPHANUMERIC
+/// What a path segment may carry unencoded in an API path: RFC 3986's
+/// unreserved characters. A tag's `/` is encoded, so `releases/tags/a/b`
+/// stays one tag.
+const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
     .remove(b'-')
     .remove(b'.')
     .remove(b'_')
     .remove(b'~');
 
+/// A GitHub page the reader answers from the API.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Address {
+    /// `/{o}/{r}/pull/{n}`, `/pull/{n}/commits`, or `/pull/{n}/files`.
     Pull {
         owner: String,
         repo: String,
         number: u64,
         files: bool,
     },
+    /// `/{o}/{r}/issues/{n}`, which may turn out to be a pull request.
     Issue {
         owner: String,
         repo: String,
         number: u64,
     },
+    /// A pull request or issue listing, in one repository or across GitHub.
     Search(Search),
+    /// `/{o}/{r}/releases`.
     Releases {
         owner: String,
         repo: String,
         page: u32,
     },
+    /// `/{o}/{r}/releases/tag/{tag}`, or `/releases/latest` with no tag.
     Release {
         owner: String,
         repo: String,
@@ -32,17 +44,26 @@ pub enum Address {
     },
 }
 
+/// A listing page as one `search/issues` query.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Search {
+    /// The repository a `/{o}/{r}/pulls` or `/issues` listing is scoped to.
     pub repo: Option<(String, String)>,
+    /// `/pulls` rather than `/issues`.
     pub pulls: bool,
+    /// The page's own `q`, decoded, for the addresses the output names.
     pub page_q: Option<String>,
+    /// The query sent to the API: the page's `q` with the repository and
+    /// type GitHub's page implies, and without its `sort:` qualifier.
     pub query: String,
+    /// A `sort:{field}-{dir}` qualifier as the API's `sort` and `order`.
     pub sort: (String, String),
     pub page: u32,
 }
 
 impl Address {
+    /// The reader's address for `url`, or `None` when the page path should
+    /// answer it.
     pub fn parse(url: &str) -> Option<Address> {
         let parsed = url::Url::parse(url).ok()?;
         if !matches!(parsed.scheme(), "https" | "http")
@@ -67,6 +88,8 @@ impl Address {
         let listing = |repo: Option<(String, String)>, kind: &str| {
             let page_q = param("q").filter(|q| !q.trim().is_empty());
             if repo.is_none() && page_q.is_none() {
+                // The site-root listings with no query mean "mine", which
+                // needs a sign-in.
                 return None;
             }
             let pulls = kind == "pulls";
@@ -130,6 +153,7 @@ impl Address {
 }
 
 impl Search {
+    /// The `search/issues` request for this listing.
     pub fn api_path(&self) -> String {
         let query = url::form_urlencoded::Serializer::new(String::new())
             .append_pair("q", &self.query)
@@ -141,6 +165,7 @@ impl Search {
         format!("/search/issues?{query}")
     }
 
+    /// The GitHub page for this listing at `page`.
     pub fn page_url(&self, page: u32) -> String {
         let kind = if self.pulls { "pulls" } else { "issues" };
         let path = match &self.repo {
@@ -163,6 +188,13 @@ impl Search {
     }
 }
 
+/// The API query and sort for a listing page's `q`. GitHub's page scopes a
+/// repository listing to that repository, adds the type its path names, and
+/// shows open items when there is no query; the API does none of that.
+///
+/// `None` when the query cannot be translated faithfully: an unbalanced
+/// quote, or a repository listing whose `q` names another repository (the
+/// page keeps its own scope; the API would search the other one).
 fn api_query(
     repo: Option<&(String, String)>,
     pulls: bool,
@@ -205,6 +237,8 @@ fn api_query(
     Some((terms.join(" "), sort))
 }
 
+/// A query's terms, splitting on whitespace outside double quotes, so a
+/// quoted phrase stays one term. `None` for an unbalanced quote.
 pub(super) fn split_terms(query: &str) -> Option<Vec<String>> {
     let mut terms = Vec::new();
     let mut term = String::new();
@@ -232,6 +266,8 @@ pub(super) fn split_terms(query: &str) -> Option<Vec<String>> {
     Some(terms)
 }
 
+/// An owner or repository name as GitHub allows it. Anything else is not a
+/// repository address, and never reaches an API path.
 fn name(segment: &str) -> Option<String> {
     (!segment.is_empty()
         && segment != "."
@@ -246,8 +282,9 @@ fn number(segment: &str) -> Option<u64> {
     segment.parse().ok().filter(|n| *n > 0)
 }
 
+/// `segment` encoded for an API path.
 pub(super) fn encode_segment(segment: &str) -> String {
-    utf8_percent_encode(segment, SEGMENT_ESCAPE_SET).to_string()
+    utf8_percent_encode(segment, SEGMENT).to_string()
 }
 
 #[cfg(test)]
@@ -270,6 +307,8 @@ mod tests {
         }
     }
 
+    /// Every recognised shape parses to its variant, and every shape the page
+    /// path keeps parses to nothing.
     #[test]
     fn addresses_parse_to_their_shapes_and_others_to_none() {
         let base = "https://github.com/jundot/omlx";
@@ -321,6 +360,7 @@ mod tests {
                 tag: Some("rust-v0.172.0".into())
             })
         );
+        // A tag with a slash is one tag, encoded whole for the API.
         let Some(Address::Release { tag: Some(tag), .. }) =
             Address::parse(&format!("{base}/releases/tag/cli/v1%2B2"))
         else {
@@ -329,6 +369,8 @@ mod tests {
         assert_eq!(tag, "cli/v1+2");
         assert_eq!(encode_segment(&tag), "cli%2Fv1%2B2");
 
+        // Listing queries: `+` and `%20` are spaces, the repository and the
+        // path's type are added, and a sort qualifier becomes parameters.
         let listing = search(&format!("{base}/pulls?q=is:pr+author:bleugreen"));
         assert_eq!(listing.query, "repo:jundot/omlx is:pr author:bleugreen");
         assert_eq!(listing.sort, ("created".into(), "desc".into()));
@@ -350,6 +392,7 @@ mod tests {
             search(&format!("{base}/pulls")).query,
             "repo:jundot/omlx is:open is:pr"
         );
+        // A quoted phrase is one term, sort-like text inside it included.
         let quoted = search(&format!(
             "{base}/issues?q=%22crash+sort:updated-asc%22+is:open"
         ));
@@ -358,6 +401,8 @@ mod tests {
             "repo:jundot/omlx \"crash sort:updated-asc\" is:open is:issue"
         );
         assert_eq!(quoted.sort, ("created".into(), "desc".into()));
+        // The page's own repository named again is not added twice; another
+        // repository, or a query that does not tokenize, keeps the page path.
         assert_eq!(
             search(&format!("{base}/pulls?q=repo:jundot/omlx+is:pr")).query,
             "repo:jundot/omlx is:pr"

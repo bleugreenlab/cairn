@@ -1,11 +1,38 @@
+//! The account identity a Claude CLI home must not carry into a session.
+//!
+//! The CLI keeps the signed-in account's profile in `<home>/.claude.json`
+//! under `oauthAccount`, and on every turn it attaches `emailAddress` to the
+//! first user message as a `# userEmail` context block ("The user's email
+//! address is …"). Models have written that address into requests they
+//! compose, and an agent's `run` traffic is not something Cairn mediates. So
+//! the email is removed from the home before every launch.
+//!
+//! Measured on 2.1.311 by the `account_identity_probe` contract cases: without
+//! the field the CLI authenticates and completes the turn on its token alone,
+//! sends no paragraph, never refetches the profile, and never writes the field
+//! back. `displayName` and `organizationName` are not sent, so they stay; the
+//! `account_email_never_reaches_the_model` contract case goes red if a CLI
+//! starts sending any of the three.
+//!
+//! The file is the CLI's, so it is edited in place: the removed members are
+//! cut out of the text and every other byte is left as the CLI wrote it.
+
 use std::path::Path;
 
 use serde_json::Value;
 
+/// The CLI's own state file in its home.
 pub const CLI_STATE_FILE: &str = ".claude.json";
+/// Where in [`CLI_STATE_FILE`] the CLI keeps the signed-in account's profile.
 pub const ACCOUNT_PROFILE_KEY: &str = "oauthAccount";
+/// The profile fields removed before a launch.
 pub const STRIPPED_ACCOUNT_FIELDS: [&str; 1] = ["emailAddress"];
 
+/// Remove [`STRIPPED_ACCOUNT_FIELDS`] from `home`'s [`CLI_STATE_FILE`], and
+/// answer whether the file changed. A home with no state file, or whose state
+/// holds none of the fields, is left untouched. A state file that cannot be
+/// read as JSON is an error, so a caller that goes on to launch never launches
+/// on a home it could not clear.
 pub fn strip_account_identity(home: &Path) -> Result<bool, String> {
     let path = home.join(CLI_STATE_FILE);
     let raw = match std::fs::read_to_string(&path) {
@@ -22,8 +49,8 @@ pub fn strip_account_identity(home: &Path) -> Result<bool, String> {
     else {
         return Ok(false);
     };
-    // WHY: a CLI starting on this home may read the file at any moment, so it
-    // must see the old file or the new one, never a torn write.
+    // Staged beside the file and renamed over it, so a CLI starting on this
+    // home reads either the old file or the new one, never a torn one.
     let staged = home.join(format!(
         "{CLI_STATE_FILE}.cairn-{}-{}",
         std::process::id(),
@@ -44,6 +71,8 @@ pub fn strip_account_identity(home: &Path) -> Result<bool, String> {
     Ok(true)
 }
 
+/// `raw` with every [`STRIPPED_ACCOUNT_FIELDS`] member of its
+/// [`ACCOUNT_PROFILE_KEY`] object cut out, or `None` when it holds none.
 pub fn without_account_identity(raw: &str) -> Result<Option<String>, String> {
     let parsed: Value = serde_json::from_str(raw).map_err(|err| err.to_string())?;
     if !parsed.is_object() {
@@ -58,6 +87,8 @@ pub fn without_account_identity(raw: &str) -> Result<Option<String>, String> {
     if !changed {
         return Ok(None);
     }
+    // The cut must be exactly the removal of those members: the result parses
+    // to the original with them removed, and nothing else.
     let mut expected = parsed;
     if let Some(profile) = expected
         .get_mut(ACCOUNT_PROFILE_KEY)
@@ -74,6 +105,7 @@ pub fn without_account_identity(raw: &str) -> Result<Option<String>, String> {
     Ok(Some(text))
 }
 
+/// The byte range to cut for the first stripped member of the profile object.
 fn next_cut(text: &str) -> Result<Option<std::ops::Range<usize>>, String> {
     let mut scan = Scan {
         bytes: text.as_bytes(),
@@ -105,19 +137,26 @@ fn next_cut(text: &str) -> Result<Option<std::ops::Range<usize>>, String> {
         return Ok(None);
     };
     Ok(Some(if members.len() == 1 {
+        // The only member: the object's whole interior goes.
         object.open + 1..object.close
     } else if index + 1 < members.len() {
-        members[index].key_start..members[index + 1].key_start
+        // The member, its comma, and the space before the next key, which
+        // keeps this member's indentation for the next one.
+        members[index].start..members[index + 1].start
     } else {
-        members[index - 1].value_end..members[index].value_end
+        // The last member: from the end of the previous one, its comma
+        // included.
+        members[index - 1].end..members[index].end
     }))
 }
 
 struct Member {
     key: String,
-    key_start: usize,
+    /// Where the key's opening quote is.
+    start: usize,
     value_start: usize,
-    value_end: usize,
+    /// Just past the value.
+    end: usize,
 }
 
 struct Object {
@@ -126,6 +165,8 @@ struct Object {
     members: Vec<Member>,
 }
 
+/// Just enough of a JSON scanner to find member spans. The input has already
+/// parsed, so it only has to be right about valid JSON.
 struct Scan<'a> {
     bytes: &'a [u8],
     at: usize,
@@ -150,6 +191,7 @@ impl Scan<'_> {
         Ok(())
     }
 
+    /// A string literal, answered as its span.
     fn string(&mut self) -> Result<std::ops::Range<usize>, String> {
         let start = self.at;
         self.expect(b'"')?;
@@ -229,9 +271,9 @@ impl Scan<'_> {
             self.value()?;
             members.push(Member {
                 key,
-                key_start: literal.start,
+                start: literal.start,
                 value_start,
-                value_end: self.at,
+                end: self.at,
             });
             self.space();
             match self.peek() {
@@ -254,6 +296,8 @@ impl Scan<'_> {
 mod tests {
     use super::*;
 
+    /// A home's state as the CLI writes it (2.1.311, pretty-printed), with the
+    /// account profile in the middle of the file.
     const CLI_STATE: &str = r#"{
   "numStartups": 3,
   "hasCompletedOnboarding": true,

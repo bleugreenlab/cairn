@@ -1,3 +1,6 @@
+//! A managed CLI already in place, for tests that need a CLI that resolves
+//! without an install.
+
 use std::path::Path;
 use std::sync::Arc;
 
@@ -9,6 +12,10 @@ use super::{
     RELEASE_MARKER,
 };
 
+/// A package of `spec`'s shape for `version` whose CLI is the `/bin/sh`
+/// script `script` (which must answer `--version` as the tool does): an
+/// archive with its manifest for an unpacked tool, the bare script for an
+/// executable one. Built for this host's target.
 pub fn package_for(spec: &'static ToolSpec, version: &str, script: &str) -> Vec<u8> {
     let body = format!("#!/bin/sh\n{script}\n");
     match spec.artifact {
@@ -53,6 +60,8 @@ pub fn package_for(spec: &'static ToolSpec, version: &str, script: &str) -> Vec<
     }
 }
 
+/// A valid pin for `spec` naming `package` (its digest and size) for every
+/// target.
 pub fn pin_for(spec: &'static ToolSpec, version: &str, package: &[u8]) -> ToolPin {
     use sha2::Digest;
     let sha256 = hex::encode(sha2::Sha256::digest(package));
@@ -87,6 +96,9 @@ pub fn pin_for(spec: &'static ToolSpec, version: &str, package: &[u8]) -> ToolPi
     }
 }
 
+/// The managed CLIs with Claude planted under `dir` by
+/// [`installed_release`] (running `script`) and Codex this host's test
+/// default, which installs nothing.
 pub fn tools_with_claude(dir: &Path, script: &str) -> ManagedTools {
     ManagedTools {
         codex: Arc::new(ManagedTool::for_host(&CODEX)),
@@ -95,6 +107,8 @@ pub fn tools_with_claude(dir: &Path, script: &str) -> ManagedTools {
     }
 }
 
+/// The managed CLIs with both Claude and Codex planted under `dir` by
+/// [`installed_release`], running `claude` and `codex` respectively.
 pub fn tools_planted(dir: &Path, claude: &str, codex: &str) -> ManagedTools {
     ManagedTools {
         codex: Arc::new(installed_release(&CODEX, &dir.join("codex"), codex)),
@@ -103,6 +117,11 @@ pub fn tools_planted(dir: &Path, claude: &str, codex: &str) -> ManagedTools {
     }
 }
 
+/// Every managed CLI with a release of its embedded pin planted, once per
+/// process, under this process's temp directory: a host whose CLIs the
+/// operator installed. A test orchestrator runs with these unless it names
+/// its own, so selection counts Claude, Codex and agy as ready. Each CLI's
+/// script only reports its version.
 pub fn installed_tools() -> ManagedTools {
     static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
     let scripts = [
@@ -126,11 +145,18 @@ pub fn installed_tools() -> ManagedTools {
     }
 }
 
+/// Lay out an active release of `spec`'s embedded pin under
+/// `dir/tools/<name>`, as an install would leave it, whose entrypoint is the
+/// `/bin/sh` script `script`, and return the [`ManagedTool`] that resolves
+/// it. The tool refuses every pin fetch and download, so anything but
+/// resolving the planted release fails.
 pub fn installed_release(spec: &'static ToolSpec, dir: &Path, script: &str) -> ManagedTool {
     plant_release(spec, dir, script);
     resolving(spec, dir)
 }
 
+/// The tool for `spec` under `dir/tools/<name>`, refusing every pin fetch
+/// and download.
 fn resolving(spec: &'static ToolSpec, dir: &Path) -> ManagedTool {
     let target = (spec.host_target)().unwrap_or(spec.supported_targets[0]);
     ManagedTool::new(

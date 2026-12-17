@@ -1,3 +1,4 @@
+//! Streaming message state shared by session readers and persistence adapters.
 use crate::agent_process::stream::{TranscriptEvent, TranscriptJson};
 use cairn_db::db_records::DbMessageStream;
 use serde::Serialize;
@@ -9,6 +10,9 @@ pub enum StreamChunkKind {
     Thinking,
 }
 
+/// Record the first live delta handed to the frontend for a stream. This boundary
+/// belongs with stream delivery rather than any one backend, and deliberately
+/// records only aggregate sizes.
 pub fn trace_first_frontend_delta_emit(
     run_id: &str,
     session_id: Option<&str>,
@@ -61,9 +65,20 @@ impl StreamChunkInput {
     }
 }
 
+/// Flush buffered chunk rows to the DB at most this often. Crash-recovery
+/// granularity is bounded by this interval: a few hundred ms of un-flushed
+/// tokens can be lost on a hard crash, which the design accepts in exchange for
+/// collapsing per-token write amplification into ~4 transactions/second.
 pub const FLUSH_INTERVAL: Duration = Duration::from_millis(250);
+/// Emit a live `streaming-update` IPC delta at most this often (~25Hz). The
+/// frontend's `useSmoothText` interpolates between emits, so a coarser cadence
+/// here trades a little latency for far fewer IPC messages on long messages.
 const EMIT_INTERVAL: Duration = Duration::from_millis(40);
 
+/// The un-emitted scalar tail of a stream's content/thinking plus the current
+/// absolute scalar lengths, for true-delta IPC. `*_len` always reflect current
+/// totals so the frontend can detect contiguity and self-heal gaps against the
+/// authoritative DB snapshot.
 #[derive(Debug, Clone, Default)]
 pub struct EmitDelta {
     pub content_delta: Option<String>,
@@ -72,11 +87,25 @@ pub struct EmitDelta {
     pub thinking_len: i32,
 }
 
+/// Lightweight result of [`append_chunks`]: the stream's new
+/// optimistic-concurrency version. The full content is never reconstructed on
+/// the hot path; callers keep the running strings in their [`StreamAccumulator`].
 #[derive(Debug, Clone, Copy)]
 pub struct AppendResult {
     pub version: i32,
 }
 
+/// Reader-thread-local accumulator for a single streaming message.
+///
+/// Holds the running content/thinking strings in memory so neither the chunk DB
+/// write nor the IPC emit re-reads or re-concatenates all prior chunks. Chunks
+/// are buffered and flushed to the DB on a cadence ([`FLUSH_INTERVAL`]); IPC
+/// deltas carry only newly-produced scalars on a separate, faster cadence
+/// ([`EMIT_INTERVAL`]).
+///
+/// The emit markers are byte offsets into the append-only strings, each the
+/// string's length at the last emit, so they always sit on a scalar boundary
+/// and taking a delta costs the delta, not a rescan of everything streamed.
 #[derive(Debug)]
 pub struct StreamAccumulator {
     content: String,
@@ -112,6 +141,8 @@ impl StreamAccumulator {
         }
     }
 
+    /// Append content tokens: grow the string, bump the scalar length, buffer a
+    /// chunk for the next flush. Empty deltas are ignored.
     pub fn push_content(&mut self, text: &str) {
         let text = scrub_delta(text);
         if text.is_empty() {
@@ -122,6 +153,7 @@ impl StreamAccumulator {
         self.pending.push(StreamChunkInput::content(text));
     }
 
+    /// Append thinking tokens. See [`StreamAccumulator::push_content`].
     pub fn push_thinking(&mut self, text: &str) {
         let text = scrub_delta(text);
         if text.is_empty() {
@@ -140,24 +172,32 @@ impl StreamAccumulator {
         self.pending.is_empty()
     }
 
+    /// Whether the flush cadence has elapsed and there are buffered chunks.
     pub fn should_flush(&self, now: Instant) -> bool {
         !self.pending.is_empty() && now.duration_since(self.last_flush) >= FLUSH_INTERVAL
     }
 
+    /// Drain buffered chunks for a DB write and reset the flush clock.
     pub fn take_pending(&mut self) -> Vec<StreamChunkInput> {
         self.last_flush = Instant::now();
         std::mem::take(&mut self.pending)
     }
 
+    /// Whether any produced scalars have not yet been emitted over IPC.
     pub fn has_unemitted(&self) -> bool {
         self.emitted_content_bytes < self.content.len()
             || self.emitted_thinking_bytes < self.thinking.len()
     }
 
+    /// Whether the emit cadence has elapsed and there is un-emitted content.
     pub fn should_emit(&self, now: Instant) -> bool {
         self.has_unemitted() && now.duration_since(self.last_emit) >= EMIT_INTERVAL
     }
 
+    /// Take the un-emitted scalar tail of content/thinking, advance the emit
+    /// markers, and reset the emit clock. Used both on the cadence (gated by
+    /// [`StreamAccumulator::should_emit`]) and forced at boundaries (finalize,
+    /// thinking-token system events) where the interval is ignored.
     pub fn take_emit_delta(&mut self) -> EmitDelta {
         let content_delta = take_tail(&self.content, &mut self.emitted_content_bytes);
         let thinking_delta = take_tail(&self.thinking, &mut self.emitted_thinking_bytes);
@@ -171,12 +211,29 @@ impl StreamAccumulator {
     }
 }
 
-// WHY: the single scrub point for streamed deltas keeps persistence and emission
-// in agreement; see docs/secret-redaction.md for the cross-delta gap.
+/// The live-event crossing for streamed model output (CAIRN-3822).
+///
+/// This is the one place a streamed delta enters the accumulator, and everything
+/// downstream reads from that accumulation: the buffered DB chunks, the
+/// reconstructed stream, and the `streaming-update` payload the frontend renders.
+/// Scrubbing here therefore gives persistence and emission the same value, which
+/// is the property that keeps a raw and a sanitized copy from forking.
+///
+/// Exact registered values only, and no cross-delta buffering. A credential
+/// wholly inside one delta is removed from both the live render and the chunk
+/// row; one split across two deltas is still removed from the durable transcript
+/// event, which is sanitized as a whole at the transcript crossing, but can
+/// briefly render in the live stream. Closing that last gap means giving the
+/// accumulator a `StreamingScrubber` with an explicit end-of-stream flush, which
+/// belongs with the rest of the streaming work in CAIRN-3824: without a flush on
+/// every finalize path, the withheld suffix would silently truncate a message.
 fn scrub_delta(text: &str) -> String {
     if text.is_empty() {
         return String::new();
     }
+    // Lock-free fast path: this runs once per streamed token, and building a
+    // sanitizer costs a lock read, an `Arc` clone, and an allocation. With
+    // nothing registered there is nothing to do.
     if cairn_common::security::registry().is_empty() {
         return text.to_string();
     }
@@ -196,6 +253,10 @@ fn scrub_delta(text: &str) -> String {
     scrubbed
 }
 
+/// Return what `s` gained since the `emitted` byte offset, or `None` if
+/// nothing, and advance the offset to the end. The offset is only ever a
+/// previous length of the append-only `s`, so the slice starts on a scalar
+/// boundary and multibyte scalars (accents, emoji) are never split.
 fn take_tail(s: &str, emitted: &mut usize) -> Option<String> {
     if *emitted >= s.len() {
         return None;

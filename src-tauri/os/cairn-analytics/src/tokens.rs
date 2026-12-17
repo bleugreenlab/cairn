@@ -1,3 +1,6 @@
+//! Token-economics analytics: tokens per session, token-to-line efficiency,
+//! token volume per model over time, and token-composition over time.
+
 use std::collections::HashMap;
 
 use cairn_db::storage::{DbResult, LocalDb};
@@ -10,6 +13,7 @@ use super::types::{
     TokensPerSessionPoint,
 };
 
+/// Average billable tokens per session, bucketed by the session's first event.
 pub async fn avg_tokens_per_session(
     db: &LocalDb,
     scope: &Scope,
@@ -27,6 +31,7 @@ pub async fn avg_tokens_per_session(
         .collect())
 }
 
+/// Token-to-line efficiency for every job that produced a merge request.
 pub async fn tokens_per_loc(
     db: &LocalDb,
     scope: &Scope,
@@ -61,6 +66,17 @@ pub async fn tokens_per_loc(
         .collect())
 }
 
+/// Billable tokens over time split per model — the dashboard's main chart.
+///
+/// Reuses [`queries::cost_components`] (no new SQL), folding its
+/// (bucket, model, backend) groups down to (bucket, model): the same alias
+/// served through two providers is one model to the reader. Because the fold
+/// only drops the backend key, each bucket's model heights sum to the same
+/// billable total as [`super::cost_timeseries`].
+///
+/// Groups with no billable tokens are dropped. A metered settlement can land in
+/// a (bucket, model) group that carries no token event — a zero-height bar whose
+/// only content is cost, which this token-volume view has nothing to say about.
 pub async fn tokens_by_model_timeseries(
     db: &LocalDb,
     scope: &Scope,
@@ -107,6 +123,8 @@ pub async fn tokens_by_model_timeseries(
     Ok(points)
 }
 
+/// Token components (input / cache-read / cache-create / output / thinking) over
+/// time, for the stacked token-composition chart.
 pub async fn token_composition_timeseries(
     db: &LocalDb,
     scope: &Scope,

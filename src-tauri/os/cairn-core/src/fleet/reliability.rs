@@ -7,8 +7,8 @@
 //! read it: the runner assigns work to the first machine with room, and ranks
 //! nothing.
 
+use crate::storage::LocalDb;
 use cairn_common::executor_protocol::{CommandResourceIdentity, CommandStop};
-use cairn_core_base::storage::LocalDb;
 use cairn_db::turso::params;
 use std::sync::Arc;
 

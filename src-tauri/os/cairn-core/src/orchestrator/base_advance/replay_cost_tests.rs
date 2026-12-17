@@ -1,14 +1,14 @@
 //! Storage and rendering of replay cost evidence and timeout blockers.
 
 use super::*;
-use cairn_core_base::jj::{CarriedContent, ResolutionCarry};
+use crate::jj::{CarriedContent, ResolutionCarry};
 
 const HEAD: &str = "1111111111111111111111111111111111111111";
 const BASE: &str = "2222222222222222222222222222222222222222";
 const STORE: &str = "/store";
 
 async fn db(name: &str) -> LocalDb {
-    let db = cairn_core_base::storage::migrated_test_db(name).await;
+    let db = crate::storage::migrated_test_db(name).await;
     db.execute_script(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
            VALUES ('proj-1', 'default', 'Project', 'proj', '/repo', 'main', 1, 1);"

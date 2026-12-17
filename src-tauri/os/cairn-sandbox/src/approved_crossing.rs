@@ -1,3 +1,14 @@
+//! What an approved fence crossing adds to a policy, and the reason when
+//! nothing bounded can be added.
+//!
+//! An approval answers one question about one denial: may the item touch this
+//! path in this way. So a rerun after an approval keeps the policy the denied
+//! attempt ran under and adds exactly that access to that path. When the
+//! denial names no path, or an operation the policy cannot grant on its own,
+//! there is no bounded addition, and the answer is a refusal with its reason.
+//! It is never a rerun with the fence lifted: a policy nobody wrote is not a
+//! decision anyone made. See `docs/worktree-fence.md`, "Approved crossings".
+
 use std::path::{Path, PathBuf};
 
 use cairn_common::executor_protocol::{CrossingAccess, CrossingRerun};
@@ -7,12 +18,23 @@ use crate::scratch_refusal::{is_cairn_home_name, is_user_home};
 use crate::write_refusal::resolve_through_existing_ancestor;
 use crate::{paths_overlap, NetworkScope, ReadScope, SandboxPolicy};
 
+/// Why a denial that recovered no path cannot be approved.
 pub const NO_PATH_RECOVERED: &str = "This item's output reads as a permission denial, and the sandbox could not say which path, if any, it refused. So there is nothing bounded to approve: an approval would have to rerun the item with no sandbox at all, and an approval never does that. If the denial is the fence's, keep the work inside the checkout or `$TMPDIR`. If the work genuinely needs to reach outside them, ask the operator to run this exact command once outside the fence: a `fenced_command` request to `cairn://requests`, which the operator decides.";
 
+/// Why a denial under a spawn the fence did not confine cannot be approved.
 pub const NO_POLICY_TO_WIDEN: &str = "This item ran with no fence policy, so the refusal did not come from the fence and no approval changes it.";
 
+/// The directory an executor keeps its cells in, under its home or a mounted
+/// build root.
 const CELLS_DIR: &str = "build-slots";
 
+/// The access an approval can add back for a refused kernel operation, when
+/// there is one.
+///
+/// An ordinary macOS fence profile tags exactly two kinds of deny rule: the
+/// write confinement (`file-write*`) and the sensitive-read denylist
+/// (`file-read*`). Anything else a violation names (a socket, a Mach service,
+/// a signal) is outside what the fence grants and has no bounded addition.
 pub fn crossing_access(operation: &str) -> Option<CrossingAccess> {
     if operation.starts_with("file-write") {
         Some(CrossingAccess::Write)
@@ -23,8 +45,14 @@ pub fn crossing_access(operation: &str) -> Option<CrossingAccess> {
     }
 }
 
-// WHY: the path must come from the kernel's violation record, never from command output, because it
-// scopes the grant.
+/// What approving a denial would give the rerun of an item `policy` confined:
+/// the bounded addition, or why there is none.
+///
+/// `policy` is the policy the denied attempt ran under, or `None` when the
+/// fence applied none. `path` and `operation` are what the kernel's own
+/// violation record said; `path` is `None` when nothing was recovered. Output
+/// text the command printed must never be passed as `path`: the result scopes
+/// a grant.
 pub fn bounded_rerun(
     policy: Option<&SandboxPolicy>,
     path: Option<&Path>,
@@ -56,6 +84,13 @@ pub fn bounded_rerun(
 }
 
 impl SandboxPolicy {
+    /// Add exactly what an approved crossing grants: `access` to `path`, and
+    /// to everything beneath it when it is a directory, since every grant in
+    /// a policy is a subpath rule.
+    ///
+    /// The one place a fence approval becomes policy. An addition this policy
+    /// cannot make without granting more than the approval said is refused
+    /// with the reason, in words for the agent and the operator.
     pub fn grant_crossing(&mut self, path: &Path, access: CrossingAccess) -> Result<(), String> {
         let shown = path.display();
         if !path.is_absolute() {
@@ -63,6 +98,11 @@ impl SandboxPolicy {
                 "The sandbox reported {shown}, which is not an absolute path, so there is no bounded grant to approve."
             ));
         }
+        // The refusals have one order. A path inside a withheld login is
+        // answered as that login first, so the agent hears what it lacks even
+        // where the login sits under Cairn's state. A broader path that only
+        // contains a login (`~`, `~/.config`) is answered by what it is first:
+        // too broad, or Cairn's own state. Only then is it the login's refusal.
         if let Some(tool) = self.withheld_login_holding(path) {
             return Err(crate::withheld_login_refusal(tool));
         }
@@ -107,8 +147,10 @@ impl SandboxPolicy {
                         denied.display()
                     ));
                 }
-                // WHY: Landlock skips a missing path, and the parent directory that would cover it
-                // is wider than the approval.
+                // Landlock opens each writable path when the ruleset is
+                // installed and skips one that is missing, so a grant naming a
+                // file the rerun would create grants nothing, and the nearest
+                // grant that would work, its parent, is wider than the approval.
                 #[cfg(target_os = "linux")]
                 if !path.exists() {
                     return Err(format!(
@@ -122,6 +164,8 @@ impl SandboxPolicy {
         Ok(())
     }
 
+    /// A root this policy or the host holds that a subpath grant of `path`
+    /// would contain: the filesystem root, the user's home, the checkout.
     fn held_beneath(&self, path: &Path) -> Option<PathBuf> {
         let path = canonical(path);
         let mut held = vec![PathBuf::from("/"), self.worktree.clone()];
@@ -131,6 +175,17 @@ impl SandboxPolicy {
     }
 }
 
+/// The part of Cairn's own state a grant of `path` would reach, in either
+/// direction: every grant is a subpath rule, so one that contains a protected
+/// directory opens it, and the command chooses which path gets denied (`touch
+/// ~/.cairn` is a denied `file-write-times` of the directory itself). A path
+/// inside one is refused too, because a database or another job's checkout is no
+/// safer one file at a time.
+///
+/// The homes this process can name are checked first, then the family by shape,
+/// because the path may be on a machine or in an account this process cannot
+/// list. A project's own in-repo `.cairn/` is not a home: it is not directly in
+/// a user's home directory.
 pub fn cairn_state_reached_by(path: &Path) -> Option<PathBuf> {
     let resolved = resolve_through_existing_ancestor(path);
     for candidate in [path, resolved.as_path()] {
@@ -141,6 +196,8 @@ pub fn cairn_state_reached_by(path: &Path) -> Option<PathBuf> {
         {
             return Some(home);
         }
+        // A user's home holds a Cairn home by convention, and so does what
+        // holds the user homes, whether or not this process can see inside.
         if is_user_home(candidate) || matches!(candidate.to_str(), Some("/Users" | "/home")) {
             return Some(candidate.to_path_buf());
         }
@@ -152,6 +209,7 @@ pub fn cairn_state_reached_by(path: &Path) -> Option<PathBuf> {
         }) {
             return Some(found.to_path_buf());
         }
+        // A mounted build root: the directory that holds the cells.
         if candidate.join(CELLS_DIR).is_dir() {
             return Some(candidate.to_path_buf());
         }
@@ -169,6 +227,8 @@ fn push_once(paths: &mut Vec<PathBuf>, path: &Path) {
     }
 }
 
+/// A directory for a crossing test's outside paths. It must not be under a Cairn
+/// home, and a check lane's `$TMPDIR` is under the executor's.
 #[cfg(test)]
 pub(crate) fn outside_cairn_state() -> tempfile::TempDir {
     let temp = std::env::temp_dir();
@@ -209,12 +269,15 @@ mod tests {
         );
         assert_eq!(after.reach, before.reach);
 
+        // Granting it twice is still one rule.
         after
             .grant_crossing(&target, CrossingAccess::Write)
             .unwrap_or_else(|reason| panic!("{reason}"));
         assert_eq!(after.writable_paths(), expected);
     }
 
+    /// Landlock skips a missing path, so a grant for a file the rerun would
+    /// create could only be made by granting its parent, which is wider.
     #[cfg(target_os = "linux")]
     #[test]
     fn a_write_grant_for_a_missing_path_is_refused_on_linux() {
@@ -254,6 +317,9 @@ mod tests {
         }
     }
 
+    /// `touch ~/.cairn` is a denied `file-write-times` of the directory itself,
+    /// so without this an approval would open the whole home for writes, the
+    /// settings document with it. A path inside one is refused the same way.
     #[test]
     fn a_denial_on_a_cairn_home_itself_has_no_bounded_rerun() {
         let policy = ordinary(Path::new("/work/wt"));
@@ -283,6 +349,8 @@ mod tests {
         }
     }
 
+    /// A project's own `.cairn/` is project content, not a home, and neither a
+    /// directory that merely shares the prefix away from a user's home.
     #[test]
     fn an_in_repo_cairn_folder_is_not_cairn_state() {
         for elsewhere in ["/home/dev/projects/app/.cairn/notes", "/opt/.cairn-tools/x"] {
@@ -307,6 +375,10 @@ mod tests {
             .expect_err("a writable path is readable, so it would reopen the denylist");
     }
 
+    /// The operator's GitHub login is not a crossing in either direction, read
+    /// or write, and the reason names what the run lacks, even when the home
+    /// holding it lies under Cairn's own state (as a check lane's does). A path
+    /// that only contains a login keeps the broader answer.
     #[test]
     fn a_withheld_login_is_never_a_bounded_grant() {
         let home = cairn_common::paths::os_home_dir().expect("a test runs with a home");
@@ -334,6 +406,8 @@ mod tests {
             "{containing}"
         );
 
+        // Lifted, the login's own refusal is gone; whatever else the path is
+        // (a lane's home sits under Cairn's state) still answers for itself.
         let mut lifted = ordinary(Path::new("/work/wt"));
         lifted.lift_login(&cairn_common::signed_in_tool::GITHUB_CLI);
         let hosts = home.join(".config/gh/hosts.yml");

@@ -5,7 +5,7 @@ use serde::Serialize;
 use serde_json::Value;
 
 use super::data::PAGE_ARTIFACT_TYPE;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// One row of the Pages index: the newest version of a promoted thread page.
 /// The frontend's `PageSummary` (`packages/ui/src/types.ts`) is this shape.

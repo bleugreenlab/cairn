@@ -1,8 +1,12 @@
+//! Moved from cairn-core `web_providers/tests.rs`.
+
 use cairn_core::config::secrets::mock_keychain;
 use cairn_core::web_providers::testing::*;
 use cairn_core::web_providers::*;
 use tempfile::TempDir;
 
+/// Web search pages use record windows. With a provider configured, a
+/// run-less read fails before sending, even when grep is requested.
 #[tokio::test]
 async fn a_web_search_read_windows_its_body_and_a_refusal_stays_failed_under_grep() {
     mock_keychain::install();

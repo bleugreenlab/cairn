@@ -1,3 +1,23 @@
+//! What a `cairn://models/accounts` write would do, resolved once.
+//!
+//! Authority preparation and the dispatch arm read a write through
+//! [`parse_models_account_change`], so the prompt the operator is shown and the act
+//! that follows cannot disagree, and a malformed write (an unknown provider, a
+//! sign-in on an API-key account) is refused before it raises a prompt rather
+//! than after.
+//!
+//! Starting a sign-in — `append` on the list, `sign_in` on an account — crosses
+//! the `workspace/default/settings/accounts:write` boundary, the place
+//! `cairn://settings` `accounts` writes reach. Spending a usage reset —
+//! `use_reset` — crosses that account's own boundary,
+//! `account/codex/<id>:write`: a reset credit is scarce and the provider does
+//! not refund it, so an agent spends one only with the operator's approval,
+//! and approving one account's reset never covers another's. The operator's
+//! own Use in Settings → Providers is not a write through this resource and
+//! asks nothing. Finishing or abandoning a pending sign-in continues an
+//! authorized start, and re-measuring usage or naming which plan an account is
+//! on is cheap and reversible, so none of those is gated.
+
 use cairn_common::authorization::{AuthorityDecision, AuthorityRequest};
 use cairn_models::accounts::{AccountInfo, ApiProvider, RoutedProvider};
 use cairn_models::interface::{ModelScope, Models};
@@ -8,41 +28,43 @@ use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackR
 use cairn_core::internal::orchestrator::account_events::SignInInitiator;
 use cairn_core::internal::orchestrator::Orchestrator;
 
+/// The providers a sign-in can be started for.
 pub(crate) const SIGN_IN_PROVIDERS: &str = "claude | codex";
 
+/// A `cairn://models/accounts` write, resolved.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ModelAccountChange {
-    StartSignIn {
-        provider: RoutedProvider,
-    },
+    /// Sign a new subscription account in.
+    StartSignIn { provider: RoutedProvider },
+    /// Re-authenticate an existing subscription account.
     ReSignIn {
         account_id: String,
         provider: RoutedProvider,
     },
-    SubmitCode {
-        account_id: String,
-        code: String,
-    },
-    CancelSignIn {
-        account_id: String,
-    },
-    RefreshProvider {
-        backend: String,
-    },
+    /// Finish a pending Claude sign-in with a pasted code.
+    SubmitCode { account_id: String, code: String },
+    /// End a pending sign-in.
+    CancelSignIn { account_id: String },
+    /// Re-measure every account of one installed provider.
+    RefreshProvider { backend: String },
+    /// Re-measure one account. `backend` is `None` for an account whose
+    /// provider reports no usage for it (an API key on a subscription
+    /// provider).
     RefreshAccount {
         account_id: String,
         backend: Option<String>,
     },
+    /// Name which candidate plan an ambiguous account is on; `None` clears it.
     SetPlan {
         account_id: String,
         plan: Option<String>,
     },
-    UseReset {
-        account_id: String,
-    },
+    /// Spend one of a Codex account's usage resets.
+    UseReset { account_id: String },
 }
 
 impl ModelAccountChange {
+    /// The boundary this change crosses, if it crosses one.
     pub(crate) fn authority(&self) -> Option<AuthorityRequest> {
         use cairn_core::authorization::{normalize, WORKSPACE_ID};
         match self {
@@ -94,6 +116,7 @@ fn credential_kind(account: &AccountInfo) -> String {
     }
 }
 
+/// The subscription an account signs in to, or why it has none.
 fn subscription_of(account: &AccountInfo) -> Result<RoutedProvider, String> {
     match (account.auth_type.as_str(), account.api_provider) {
         ("claude_profile", _) => Ok(RoutedProvider::Claude),
@@ -106,6 +129,7 @@ fn subscription_of(account: &AccountInfo) -> Result<RoutedProvider, String> {
     }
 }
 
+/// The provider whose usage this account's refresh re-measures.
 fn usage_backend(account: &AccountInfo) -> Option<String> {
     if let Ok(provider) = subscription_of(account) {
         return Some(provider.backend().to_string());
@@ -116,6 +140,7 @@ fn usage_backend(account: &AccountInfo) -> Option<String> {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        // A subscription provider measures subscription sign-ins only.
         .find(|backend| !matches!(*backend, "claude" | "codex"))
         .map(ToString::to_string)
 }
@@ -131,6 +156,8 @@ fn workspace_account(orch: &Orchestrator, id: &str) -> Result<AccountInfo, Strin
         })
 }
 
+/// Resolve a write, or `None` when `item` is not a `cairn://models/accounts`
+/// write at all.
 pub(crate) fn parse_models_account_change(
     orch: &Orchestrator,
     item: &ChangeItem,
@@ -167,6 +194,8 @@ pub(crate) fn parse_models_account_change(
     })
 }
 
+/// `{action:"set_plan", account, plan}`: `plan` is one of the account's
+/// candidate plan keys, or null to clear the choice.
 fn set_plan(orch: &Orchestrator, payload: Option<&Value>) -> Result<ModelAccountChange, String> {
     let id = payload_text(payload, "account")
         .filter(|id| !id.is_empty())
@@ -210,6 +239,8 @@ fn set_plan(orch: &Orchestrator, payload: Option<&Value>) -> Result<ModelAccount
     })
 }
 
+/// `{action:"use_reset", provider, account}`: the account must be a
+/// subscription sign-in of `provider`, and the provider one with resets.
 fn use_reset(orch: &Orchestrator, payload: Option<&Value>) -> Result<ModelAccountChange, String> {
     let provider = payload_text(payload, "provider")
         .filter(|provider| !provider.is_empty())
@@ -293,6 +324,9 @@ fn account_change(
     }
 }
 
+/// The authority boundary a write crosses, for `prepare_batch`: `None` when
+/// the write is not a `cairn://models/accounts` write or crosses no boundary, and
+/// the parse error when it is malformed, so it is refused before any prompt.
 pub(crate) fn models_account_authority(
     orch: &Orchestrator,
     item: &ChangeItem,
@@ -303,6 +337,9 @@ pub(crate) fn models_account_authority(
     }
 }
 
+/// The final check before a gated account change acts, re-derived from the
+/// change about to happen and consuming a once-grant. Answers with the id of
+/// the decision row that allowed it.
 pub(crate) async fn authorize_account_change(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -324,13 +361,17 @@ pub(crate) async fn authorize_account_change(
     }
 }
 
+/// [`authorize_account_change`] for a sign-in start, answering with the
+/// start's attribution: the calling run as initiator, and the decision row
+/// that allowed it.
 pub(crate) async fn authorize_sign_in(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     authority: &AuthorityRequest,
 ) -> Result<SignInInitiator, String> {
     let event_id = authorize_account_change(orch, request, authority).await?;
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request).await?;
+    let agent =
+        cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request).await?;
     let (principal, appearance) = agent.appearance(orch.services.clock.now())?;
     SignInInitiator::attributed(principal, appearance, event_id)
 }

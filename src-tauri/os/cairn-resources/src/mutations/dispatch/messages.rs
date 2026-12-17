@@ -1,3 +1,5 @@
+//! Direct/channel message append dispatch, relocated from dispatch.rs.
+
 use super::super::{build_failure, payload_non_empty_str};
 use super::append_payload;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -56,6 +58,8 @@ pub(super) async fn dispatch(
             let payload = append_payload(index, item)?;
             let content = payload_non_empty_str(payload, "content", &[])
                 .ok_or_else(|| build_failure(index, item, "payload.content is required"))?;
+            // The contract admits {content} alone, so cc, urgency and escalate
+            // are refused before here: a reply reaches only the client.
             if dry_run {
                 format!("Would reply {} chars to client {id}", content.len())
             } else {
@@ -69,6 +73,7 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
+/// The optional keys of a direct-message append, parsed and checked.
 #[derive(Debug, PartialEq)]
 struct DirectOptions {
     cc: Vec<String>,

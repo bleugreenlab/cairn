@@ -1,17 +1,47 @@
+//! Whether a nested Seatbelt profile can be applied in this process: the one
+//! definition every test guard and the lane report consult.
+//!
+//! A test that applies a profile, itself or through a product spawn that wraps
+//! its child, needs this process to apply one inside whatever already confines
+//! it. Only this process can answer that, by applying a fence and writing inside
+//! it, so that measurement decides. A process already inside a profile fails it
+//! at `sandbox_apply`, so the one answer covers both "is this process confined"
+//! and "can it nest".
+//!
+//! The executor asks the same physical question from its own side when it
+//! measures a check lane ([`crate::nested`]), and hands its record to every
+//! command it spawns in [`LANE_NESTED_SANDBOX_ENV`]. Here that record is a
+//! cross-check, compared and never obeyed: a disagreement is printed in the
+//! lane's output and written to the skip log, and the in-process measurement
+//! still decides. A record is compared only when this process was spawned in
+//! the very outer profile the record measured; one from another context (a
+//! fenced batch, an unconfined spawn) is reported as not comparable.
+//!
+//! The `CAIRN_SANDBOXED` marker is deliberately not read. It records a fence
+//! decision, and a lane under the credential floor is kernel-confined with the
+//! marker unset.
+
 use crate::{Confinement, NestedSandboxWriteProbe};
 use cairn_common::executor_protocol::{NestedSandboxProbeContext, SandboxCapabilityEvidence};
 use serde_json::Value;
 use std::sync::OnceLock;
 
+/// The environment variable the executor hands its lane record down in.
 pub const LANE_NESTED_SANDBOX_ENV: &str = "CAIRN_LANE_NESTED_SANDBOX";
 
+/// The skip-log observation kind a cross-check disagreement is written under.
 pub const NESTED_SANDBOX_DISAGREEMENT: &str = "nested-sandbox-cross-check-disagreed";
 
+/// The executor's lane measurement as handed to one spawn: the answer, the
+/// context it was measured in, and the outer profile this spawn was actually
+/// wrapped in, which is what decides whether the two can be compared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LaneNestedSandboxRecord {
     pub available: bool,
     pub detail: String,
     pub context: Option<NestedSandboxProbeContext>,
+    /// SHA-256 of the profile the executor wrapped this spawn in; `None` when
+    /// it applied nothing.
     pub spawn_outer_profile_sha256: Option<String>,
 }
 
@@ -28,6 +58,7 @@ impl LaneNestedSandboxRecord {
         }
     }
 
+    /// The compact JSON a spawn's environment carries.
     pub fn to_env_value(&self) -> String {
         serde_json::json!({
             "available": self.available,
@@ -70,6 +101,9 @@ impl LaneNestedSandboxRecord {
         })
     }
 
+    /// Why this record says nothing about the process it was handed to, if it
+    /// says nothing: it describes a lane wrapped in some profile, and is a fact
+    /// about this process only when this process was wrapped in that profile.
     fn incomparable(&self) -> Option<String> {
         let Some(context) = &self.context else {
             return Some("the record names no context it was measured in".into());
@@ -93,6 +127,8 @@ fn short_sha(sha: Option<&str>) -> String {
         .unwrap_or_else(|| "none (nothing applied)".into())
 }
 
+/// How the executor's handed-down record compares with this process's own
+/// measurement. Reported, never deciding.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CrossCheck {
     Agrees(LaneNestedSandboxRecord),
@@ -101,13 +137,18 @@ pub enum CrossCheck {
         record: LaneNestedSandboxRecord,
         why: String,
     },
+    /// Nothing was handed down: a developer shell, or a spawn not made by an
+    /// executor.
     NoRecord,
     Unreadable(String),
 }
 
+/// The one answer to "can a nested Seatbelt profile be applied here".
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NestedSandboxHere {
+    /// No Seatbelt on this platform: nothing nests, so nothing declines.
     NotApplicable,
+    /// Measured in this process by applying a fence and writing inside it.
     Measured {
         available: bool,
         detail: String,
@@ -126,6 +167,7 @@ impl NestedSandboxHere {
         )
     }
 
+    /// Whether a test that needs a nested profile must skip here.
     pub fn declines(&self) -> bool {
         matches!(
             self,
@@ -143,6 +185,8 @@ impl NestedSandboxHere {
         }
     }
 
+    /// Both answers, when the executor's comparable record disagrees with this
+    /// process's measurement.
     pub fn disagreement(&self) -> Option<String> {
         let Self::Measured {
             available,
@@ -160,6 +204,8 @@ impl NestedSandboxHere {
         ))
     }
 
+    /// The lane report's line: the answer, what decided it, and how the
+    /// executor's record compares.
     pub fn report(&self, now_ms: u64) -> String {
         let Self::Measured {
             available,
@@ -222,8 +268,8 @@ fn measured_ago(record: &LaneNestedSandboxRecord, now_ms: u64) -> String {
         .unwrap_or_default()
 }
 
-// WHY: the handed record is advisory: this process's own measurement decides, so a forged
-// environment value opens nothing.
+/// This process's measurement, with the handed-down record set beside it.
+/// Only macOS measures; elsewhere it is exercised by the tests alone.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 fn decide(probe: NestedSandboxWriteProbe, handed: Option<&str>) -> NestedSandboxHere {
     let cross_check = match handed {
@@ -244,8 +290,6 @@ fn decide(probe: NestedSandboxWriteProbe, handed: Option<&str>) -> NestedSandbox
     }
 }
 
-// WHY: CAIRN_SANDBOXED is not consulted: it records the fence's decision, and a lane under the
-// credential floor is confined with it unset.
 #[cfg(target_os = "macos")]
 fn measure_here() -> NestedSandboxHere {
     let handed =
@@ -261,6 +305,11 @@ fn measure_here() -> NestedSandboxHere {
     NestedSandboxHere::NotApplicable
 }
 
+/// Whether this process can apply a nested Seatbelt profile, measured once.
+///
+/// The first evaluation that finds the executor's record disagreeing prints
+/// both answers on stderr, so they land in the lane's output, and writes an
+/// observation to the skip log, so the run's skip report names it.
 pub fn nested_sandbox_here() -> &'static NestedSandboxHere {
     static HERE: OnceLock<NestedSandboxHere> = OnceLock::new();
     HERE.get_or_init(|| {
@@ -276,7 +325,11 @@ pub fn nested_sandbox_here() -> &'static NestedSandboxHere {
     })
 }
 
-// WHY: the skip census matches the test name as a string literal, so callers pass it literally.
+/// For a test that applies a Seatbelt profile, itself or through a product
+/// spawn that wraps its child: whether to skip because this process cannot
+/// apply one. Recorded as the declared `nested-sandbox-exec`, never a pass;
+/// pass the test's own name as a string literal so the skip census can match
+/// its manifest stanza. Never true off macOS.
 pub fn skip_without_nested_sandbox(test: &str) -> bool {
     let here = nested_sandbox_here();
     if !here.declines() {
@@ -353,6 +406,8 @@ mod tests {
 
     #[test]
     fn a_record_from_another_outer_profile_is_not_compared() {
+        // The lane record measured the credential floor; this process was a
+        // fenced batch, wrapped in a different profile entirely.
         let handed = record(true, Some("bd409cbaa10a"), Some("0fe2c4d1aa77")).to_env_value();
         let here = decide(probe(false), Some(&handed));
         assert!(here.declines(), "the in-process measurement still decides");
@@ -376,6 +431,7 @@ mod tests {
 
     #[test]
     fn an_unconfined_lane_record_compares_with_an_unconfined_spawn() {
+        // No profile on either side is the same context, not a missing one.
         let handed = record(true, None, None).to_env_value();
         assert!(matches!(
             cross_check(&decide(probe(true), Some(&handed))),
@@ -383,6 +439,8 @@ mod tests {
         ));
     }
 
+    /// The guard skips exactly when the answer declines, so off macOS it never
+    /// does: Linux lanes keep running every test it guards.
     #[cfg(not(target_os = "macos"))]
     #[test]
     fn off_macos_nothing_nests_and_nothing_declines() {

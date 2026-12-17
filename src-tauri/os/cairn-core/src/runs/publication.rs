@@ -14,7 +14,7 @@ use crate::orchestrator::{
     acquire_store_lock, BranchReservation, JjStoreGuard, JjStoreOperationTrace, Orchestrator,
     STORE_LOCK_TIMEOUT,
 };
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 use cairn_vcs::PublicationIdentity;
 
 #[derive(Debug, Clone)]
@@ -58,7 +58,7 @@ impl std::fmt::Display for CheckDeltaRefusal {
 /// time, never a fresh timestamp chosen by a restarted driver.
 ///
 /// The delta's changes to `withheld` are left out (see
-/// [`cairn_core_base::jj::withhold_delta_paths`]) and named in the result; the rest
+/// [`crate::jj::withhold_delta_paths`]) and named in the result; the rest
 /// lands as one narrowed commit.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn publish_and_seal_slot_delta_replayable(
@@ -202,14 +202,14 @@ async fn publish_and_seal_slot_delta_inner(
     let mut publishing = delta;
     let mut withheld_paths = Vec::new();
     if let Some(withheld) = withheld.filter(|withheld| !withheld.is_empty()) {
-        match cairn_core_base::jj::withhold_delta_paths(
+        match crate::jj::withhold_delta_paths(
             &target.repository,
             &delta.base_commit,
             &delta.delta_commit,
             withheld,
         ) {
-            Ok(cairn_core_base::jj::WithheldDelta::Untouched) => {}
-            Ok(cairn_core_base::jj::WithheldDelta::Everything { paths }) => {
+            Ok(crate::jj::WithheldDelta::Untouched) => {}
+            Ok(crate::jj::WithheldDelta::Everything { paths }) => {
                 drop(prepared);
                 finalize_receipt();
                 return Ok(Some(PublishedSlotDelta {
@@ -220,7 +220,7 @@ async fn publish_and_seal_slot_delta_inner(
                     withheld: paths,
                 }));
             }
-            Ok(cairn_core_base::jj::WithheldDelta::Narrowed { commit, paths }) => {
+            Ok(crate::jj::WithheldDelta::Narrowed { commit, paths }) => {
                 narrowed = crate::fleet::MutationDelta {
                     base_commit: delta.base_commit.clone(),
                     delta_commit: commit,
@@ -345,7 +345,7 @@ async fn publish_and_seal_slot_delta_inner(
             (head, patch, on_base)
         }
     };
-    let paths = cairn_core_base::jj::parse_git_diff(&patch)
+    let paths = crate::jj::parse_git_diff(&patch)
         .into_iter()
         .map(|change| change.path)
         .collect();
@@ -795,7 +795,7 @@ impl From<String> for PublishFailure {
 /// pruning for as long as this value lives.
 pub struct AvailableDelta {
     consume_receipt: bool,
-    _pin: cairn_core_base::jj::DeltaObjectPin,
+    _pin: crate::jj::DeltaObjectPin,
 }
 
 /// The invoking run batch's own sealed result: the one in-flight batch a
@@ -987,7 +987,7 @@ fn make_delta_available(
         error,
         upload_staged: consume_receipt,
     };
-    let pin = cairn_core_base::jj::pin_validated_delta(
+    let pin = crate::jj::pin_validated_delta(
         repository,
         &delta.base_commit,
         &delta.delta_commit,
@@ -1037,7 +1037,7 @@ pub(crate) fn import_routed_delta(
 /// database its base relationship is revalidated against under the store lock.
 pub struct PublicationCoordinate {
     pub prepared: PreparedBranch,
-    pub db: std::sync::Arc<cairn_core_base::storage::LocalDb>,
+    pub db: std::sync::Arc<crate::storage::LocalDb>,
 }
 
 /// Prepare `branch` onto its base for an owner's publication, outside the
@@ -1053,7 +1053,7 @@ pub(crate) async fn prepare_publication(
     owner_job_id: Option<&str>,
     sealed: Option<&SealedPublication>,
 ) -> Result<PublicationCoordinate, PreparationRefusal> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, project_id)
         .await
         .map_err(|error| PreparationRefusal::Repository(error.to_string()))?;
     let mut request = PreparationRequest::new(
@@ -1210,7 +1210,7 @@ pub async fn prepare_slot_publication(
         run_id: None,
         prior_since_ms: None,
     };
-    if cairn_core_base::jj::is_request_branch(&target.branch) {
+    if crate::jj::is_request_branch(&target.branch) {
         // Nothing to prepare: a request branch is sealed exactly on the run's
         // base, and preparation refuses the namespace by name.
         prepared.coordinate = exact_request_coordinate(orch, target, request).await;
@@ -1236,7 +1236,7 @@ async fn exact_request_coordinate(
     request: &CellRequest,
 ) -> Result<PublicationCoordinate, String> {
     use crate::orchestrator::base_advance::preparation::{PreparedExport, Provenance};
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &target.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &target.project_id)
         .await
         .map_err(|error| format!("the project's database is unavailable: {error}"))?;
     let stored_default = db
@@ -1259,15 +1259,15 @@ async fn exact_request_coordinate(
         Some(&config.source()),
         stored_default.as_deref(),
     );
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
-    let tip = cairn_core_base::jj::bookmark_commit(&jj, &target.store_dir, &default_branch)
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let tip = crate::jj::bookmark_commit(&jj, &target.store_dir, &default_branch)
         .ok_or_else(|| format!("the store has no `{default_branch}` to seal a request onto"))?;
     #[cfg(any(test, feature = "test-utils"))]
     if let Some(hook) = AFTER_EXACT_CAPTURE.lock().unwrap().take() {
         hook();
     }
     let base = request.base_commit.clone();
-    let tree = cairn_core_base::jj::sealed_tree_hash_via_git(&jj, &target.store_dir, &base)?;
+    let tree = crate::jj::sealed_tree_hash_via_git(&jj, &target.store_dir, &base)?;
     Ok(PublicationCoordinate {
         prepared: PreparedBranch {
             project_id: target.project_id.clone(),
@@ -1321,7 +1321,7 @@ impl std::fmt::Display for SealRefusal {
 }
 
 /// Seal an accepted operator request's delta as exactly one commit on its own
-/// branch `branch` (`cairn_core_base::jj::REQUEST_BRANCH_PREFIX`), authored by the
+/// branch `branch` (`crate::jj::REQUEST_BRANCH_PREFIX`), authored by the
 /// managed identity, whose only parent is the run's base. The branch must not
 /// exist yet: it is created expecting it absent, under the store lock.
 ///
@@ -1338,10 +1338,10 @@ pub async fn seal_request_delta(
     message: &str,
     admits: &(dyn Fn(&str) -> bool + Send + Sync),
 ) -> Result<SealedRequestCommit, SealRefusal> {
-    if !cairn_core_base::jj::is_request_branch(branch) {
+    if !crate::jj::is_request_branch(branch) {
         return Err(SealRefusal::Refused(format!(
             "`{branch}` is not a request branch; a request delta is sealed only under `{}`",
-            cairn_core_base::jj::REQUEST_BRANCH_PREFIX
+            crate::jj::REQUEST_BRANCH_PREFIX
         )));
     }
     let repository = request.repository.colocated_path().ok_or_else(|| {
@@ -2030,13 +2030,8 @@ async fn merge_base_for_carried_parent(
 ) -> Result<String, PublishFailure> {
     let repository = publication.repository;
     if matches!(
-        cairn_core_base::jj::integrate_delta_onto_head(
-            repository,
-            publication.base_commit,
-            parent,
-            head
-        )?,
-        cairn_core_base::jj::Integration::AlreadyLanded
+        crate::jj::integrate_delta_onto_head(repository, publication.base_commit, parent, head)?,
+        crate::jj::Integration::AlreadyLanded
     ) {
         return Ok(parent.to_string());
     }
@@ -2095,7 +2090,7 @@ enum PlannedLanding {
         amend_converted: bool,
         /// The merged commit, its tree, and the blobs the merge wrote are
         /// ref-less until the transaction commits.
-        _pin: Option<cairn_core_base::jj::DeltaObjectPin>,
+        _pin: Option<crate::jj::DeltaObjectPin>,
     },
     AlreadyLanded,
     Conflicted {
@@ -2137,14 +2132,15 @@ async fn plan_integration(
     // loses its other parents there, so the commit records what they brought
     // in, for the catch-up merge and replay to read.
     let flattened = if carried && merge_base == base_commit {
-        cairn_core_base::jj::flattened_merge_parents(repository, base_commit, &parent)
-            .unwrap_or_else(|error| {
+        crate::jj::flattened_merge_parents(repository, base_commit, &parent).unwrap_or_else(
+            |error| {
                 log::warn!(
                     "delta {delta_commit}: could not list the merges its carried parent holds, so \
                      none is recorded: {error}"
                 );
                 Vec::new()
-            })
+            },
+        )
     } else {
         Vec::new()
     };
@@ -2153,37 +2149,28 @@ async fn plan_integration(
         reusable: !carried,
         landing,
     };
-    let integration = cairn_core_base::jj::integrate_delta_onto_head(
-        repository,
-        &merge_base,
-        delta_commit,
-        &head,
-    )?;
+    let integration =
+        crate::jj::integrate_delta_onto_head(repository, &merge_base, delta_commit, &head)?;
     let mut pin = None;
     let (proposed, integrated) = match integration {
-        cairn_core_base::jj::Integration::Unmoved if parent == head => {
-            (delta_commit.to_string(), false)
-        }
+        crate::jj::Integration::Unmoved if parent == head => (delta_commit.to_string(), false),
         // The branch never held the carried parent, which is published together
         // with this delta: the delta's tree re-rooted onto the head.
-        cairn_core_base::jj::Integration::Unmoved => {
-            let commit =
-                cairn_core_base::jj::reparent_delta_onto_head(repository, delta_commit, &head)?;
-            pin = Some(cairn_core_base::jj::pin_validated_delta(
+        crate::jj::Integration::Unmoved => {
+            let commit = crate::jj::reparent_delta_onto_head(repository, delta_commit, &head)?;
+            pin = Some(crate::jj::pin_validated_delta(
                 repository, &head, &commit, None,
             )?);
             (commit, false)
         }
-        cairn_core_base::jj::Integration::AlreadyLanded => {
-            return Ok(plan(PlannedLanding::AlreadyLanded))
-        }
-        cairn_core_base::jj::Integration::Commit(commit) => {
-            pin = Some(cairn_core_base::jj::pin_validated_delta(
+        crate::jj::Integration::AlreadyLanded => return Ok(plan(PlannedLanding::AlreadyLanded)),
+        crate::jj::Integration::Commit(commit) => {
+            pin = Some(crate::jj::pin_validated_delta(
                 repository, &head, &commit, None,
             )?);
             (commit, true)
         }
-        cairn_core_base::jj::Integration::Conflicted { paths } => {
+        crate::jj::Integration::Conflicted { paths } => {
             return Ok(plan(PlannedLanding::Conflicted { paths }))
         }
     };
@@ -2211,7 +2198,7 @@ async fn plan_integration(
             )?,
         };
         cairn_vcs::PublicationMode::Child {
-            description: cairn_core_base::jj::with_integration_trailers(&description, &flattened),
+            description: crate::jj::with_integration_trailers(&description, &flattened),
         }
     };
     Ok(plan(PlannedLanding::Land {
@@ -2245,12 +2232,6 @@ async fn recover_prior_publication(
             branch::PublicationAuthority::Retired(retired) => {
                 return Err(PublishFailure::Retired(retired))
             }
-            // The commit gate refuses a frozen branch before its batch runs,
-            // so only a batch that raced the check-in arrives here; its delta
-            // stays held, as any unpublished delta is.
-            branch::PublicationAuthority::Frozen(frozen) => {
-                return Err(PublishFailure::Failed(frozen.to_string()))
-            }
             branch::PublicationAuthority::Unknown(error) => {
                 return Err(PublishFailure::Failed(format!(
                     "could not confirm that this job may still publish to `{branch}`: {error}"
@@ -2275,8 +2256,8 @@ async fn recover_prior_publication(
     })?;
     match found {
         Some(head) => {
-            let export = cairn_core_base::jj::export_branch_head(
-                &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+            let export = crate::jj::export_branch_head(
+                &crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
                 store_dir,
                 branch,
             )
@@ -2284,10 +2265,10 @@ async fn recover_prior_publication(
             // The keyed commit proves this request landed, but later commits
             // may now own the bookmark. Repair the projection from the current
             // literal branch, never from the historical request's head.
-            let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+            let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
             let (store, bookmark) = (store_dir.to_path_buf(), branch.to_string());
             let current = tokio::task::spawn_blocking(move || {
-                cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &bookmark)
+                crate::jj::bookmark_commit_checked(&jj, &store, &bookmark)
             })
             .await
             .map_err(|error| format!("branch head lookup worker failed: {error}"))
@@ -2295,7 +2276,7 @@ async fn recover_prior_publication(
             .and_then(|head| head.ok_or_else(|| "the local bookmark is absent".to_string()));
             let projection = match current {
                 Ok(current) => {
-                    match cairn_core_base::routing::owning_db_for_project(
+                    match crate::execution::routing::owning_db_for_project(
                         &orch.db,
                         publication.project_id,
                     )
@@ -2351,7 +2332,7 @@ pub(crate) async fn publish_available_delta(
     orch: &Orchestrator,
     publication: &DeltaPublication<'_>,
     coordinate: &PreparedBranch,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     reservation: &BranchReservation,
     guard: &JjStoreGuard,
     expected_head: &str,
@@ -2436,12 +2417,12 @@ pub(crate) async fn publish_available_delta(
     // An exact coordinate's branch is created here, at its head, only while
     // it is absent; the transaction below then moves it from that head.
     let created = create_exact_branch(coordinate, store_dir, branch, &head)?;
-    let published = cairn_core_base::jj::publish_logical_head_exported(
-        &cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+    let published = crate::jj::publish_logical_head_exported(
+        &crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         store_dir,
         branch,
         &head,
-        cairn_core_base::jj::ProposedPublication::DeltaCommit(cairn_core_base::jj::ProposedDelta {
+        crate::jj::ProposedPublication::DeltaCommit(crate::jj::ProposedDelta {
             commit: proposed,
             key: publication.key.clone(),
         }),
@@ -2449,7 +2430,7 @@ pub(crate) async fn publish_available_delta(
         mode,
     )
     .await;
-    let cairn_core_base::jj::PublishedLogicalHead {
+    let crate::jj::PublishedLogicalHead {
         landed,
         export,
         timings,
@@ -2498,28 +2479,27 @@ fn create_exact_branch(
     if !matches!(coordinate.provenance, Provenance::Exact { .. }) {
         return Ok(false);
     }
-    let state = cairn_core_base::jj::read_local_branch_state(store_dir, branch)?;
+    let state = crate::jj::read_local_branch_state(store_dir, branch)?;
     if state.bookmark.is_some() {
         return Ok(false);
     }
-    cairn_core_base::jj::create_bookmark_expecting_absent(store_dir, branch, head)?;
+    crate::jj::create_bookmark_expecting_absent(store_dir, branch, head)?;
     Ok(true)
 }
 
 /// Undo [`create_exact_branch`] after the publication onto it failed, so a
 /// failed seal keeps nothing. Only the bookmark exactly as created is removed.
 fn remove_created_exact_branch(store_dir: &Path, branch: &str, head: &str) {
-    let removed =
-        cairn_core_base::jj::read_local_branch_state(store_dir, branch).and_then(|state| {
-            if state.bookmark.as_deref() != Some(head) {
-                return Ok(cairn_core_base::jj::Retirement::Refused(format!(
-                    "`{branch}` is no longer at {head}"
-                )));
-            }
-            cairn_core_base::jj::retire_bookmark_expecting(store_dir, branch, &state)
-        });
+    let removed = crate::jj::read_local_branch_state(store_dir, branch).and_then(|state| {
+        if state.bookmark.as_deref() != Some(head) {
+            return Ok(crate::jj::Retirement::Refused(format!(
+                "`{branch}` is no longer at {head}"
+            )));
+        }
+        crate::jj::retire_bookmark_expecting(store_dir, branch, &state)
+    });
     match removed {
-        Ok(cairn_core_base::jj::Retirement::Retired) => {}
+        Ok(crate::jj::Retirement::Retired) => {}
         Ok(other) => log::warn!("the unsealed `{branch}` was not removed: {other:?}"),
         Err(error) => log::warn!("the unsealed `{branch}` was not removed: {error}"),
     }
@@ -2563,7 +2543,7 @@ impl SlotPublicationOutcome {
 /// failure must retain the accepted commit and report pending bookkeeping, not
 /// pretend that the bookmark did not move.
 pub async fn record_accepted_branch_head(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     project_id: &str,
     branch: &str,
     head: &str,
@@ -2607,7 +2587,7 @@ pub(crate) struct RoutedLanding<'a> {
     pub(crate) job_id: &'a str,
     pub(crate) project_id: &'a str,
     /// The database holding the job's pull-request state.
-    pub(crate) db: &'a cairn_core_base::storage::LocalDb,
+    pub(crate) db: &'a crate::storage::LocalDb,
 }
 
 /// What the rungs after the logical-head transaction did.
@@ -2760,8 +2740,8 @@ fn keep_stranded_delta(
     reference: &str,
     delta_commit: &str,
 ) -> String {
-    match cairn_core_base::jj::with_packed_refs_patience(
-        cairn_core_base::jj::PackedRefs::Checkout(repository),
+    match crate::jj::with_packed_refs_patience(
+        crate::jj::PackedRefs::Checkout(repository),
         "record the stranded delta",
         || {
             git_output(
@@ -2871,26 +2851,26 @@ mod publication_mode_tests {
         for still_dirty in [false, true] {
             let repo = tempfile::tempdir().unwrap();
             let path = std::fs::canonicalize(repo.path()).unwrap();
-            cairn_core_base::jj::tests::git(&path, &["init", "-q", "-b", "main"]);
-            cairn_core_base::jj::tests::git(&path, &["config", "user.email", "p@e.com"]);
-            cairn_core_base::jj::tests::git(&path, &["config", "user.name", "p"]);
+            crate::jj::tests::git(&path, &["init", "-q", "-b", "main"]);
+            crate::jj::tests::git(&path, &["config", "user.email", "p@e.com"]);
+            crate::jj::tests::git(&path, &["config", "user.name", "p"]);
             std::fs::write(path.join("shared.rs"), "one\ntwo\nthree\n").unwrap();
-            cairn_core_base::jj::tests::git(&path, &["add", "-A"]);
-            cairn_core_base::jj::tests::git(&path, &["commit", "-q", "-m", "base"]);
-            let base = cairn_core_base::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
+            crate::jj::tests::git(&path, &["add", "-A"]);
+            crate::jj::tests::git(&path, &["commit", "-q", "-m", "base"]);
+            let base = crate::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
 
             std::fs::write(path.join("shared.rs"), "one\nTHE BRANCH\nthree\n").unwrap();
-            cairn_core_base::jj::tests::git(&path, &["add", "-A"]);
-            cairn_core_base::jj::tests::git(&path, &["commit", "-q", "-m", "a sibling lands"]);
-            let head = cairn_core_base::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
+            crate::jj::tests::git(&path, &["add", "-A"]);
+            crate::jj::tests::git(&path, &["commit", "-q", "-m", "a sibling lands"]);
+            let head = crate::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
 
-            cairn_core_base::jj::tests::git(&path, &["checkout", "-q", "--detach", &base]);
+            crate::jj::tests::git(&path, &["checkout", "-q", "--detach", &base]);
             std::fs::write(path.join("shared.rs"), "one\nTHE BATCH\nthree\n").unwrap();
-            cairn_core_base::jj::tests::git(&path, &["add", "-A"]);
-            cairn_core_base::jj::tests::git(&path, &["commit", "-q", "-m", "the batch"]);
-            let delta = cairn_core_base::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
+            crate::jj::tests::git(&path, &["add", "-A"]);
+            crate::jj::tests::git(&path, &["commit", "-q", "-m", "the batch"]);
+            let delta = crate::jj::tests::git_stdout(&path, &["rev-parse", "HEAD"]);
 
-            cairn_core_base::jj::tests::git(&path, &["checkout", "-q", "--detach", &head]);
+            crate::jj::tests::git(&path, &["checkout", "-q", "--detach", &head]);
             if still_dirty {
                 std::fs::write(path.join("shared.rs"), "one\nTHE BATCH\nthree\n").unwrap();
             }

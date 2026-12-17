@@ -1,3 +1,20 @@
+//! Writes to `cairn://models/clients`: minting and importing served-API client
+//! keys, granting or withdrawing remote use or the correspondent profile, and
+//! revoking a key.
+//!
+//! Minting, importing, granting remote use and granting the correspondent
+//! profile (read rendered resources and post messages over Cairn's MCP
+//! surface) expand what a client may do, so they cross the `servedApi`
+//! settings boundary and ask the operator when an agent writes them.
+//!
+//! Withdrawing remote use or correspondence and revoking a key only narrow
+//! authority, but they take it from another principal, the client.
+//! Withdrawing revokes grants the client holds, so it follows the holder rule
+//! every grant revoke does (`authorization::revoke`). Revoking the client is the operator's
+//! alone and is refused here for every caller: nothing that arrives over the
+//! agent callback can prove it comes from the operator, so the operator's door
+//! is `revoke_served_api_client`, behind Settings → Grants → API clients.
+
 use cairn_common::authorization::{
     ActDigest, AuthorityDecision, AuthorityGrant, AuthorityProvenance, AuthorityRequest,
 };
@@ -11,6 +28,7 @@ use cairn_core::internal::orchestrator::served_api::clients::{self, remote_accou
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 
+/// One client change, parsed from a write.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ClientChange {
     Mint {
@@ -36,6 +54,7 @@ pub(crate) enum ClientChange {
 }
 
 impl ClientChange {
+    /// The boundary the change crosses, when it widens authority.
     pub(crate) fn authority(&self) -> Option<AuthorityRequest> {
         let widens = match self {
             Self::Mint { .. } | Self::Import { .. } => true,
@@ -80,6 +99,9 @@ impl ClientChange {
         Some(request.with_act(self.act()))
     }
 
+    /// The act a widening change performs: the client and remote use it mints
+    /// or grants, or every key it imports, so a Once approval of one is not
+    /// spent by another.
     fn act(&self) -> ActDigest {
         ActDigest::of("served_api.client", |encoder| match self {
             Self::Mint {
@@ -136,6 +158,7 @@ fn text<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
         .filter(|value| !value.is_empty())
 }
 
+/// The change `item` asks for, when it targets the clients resource.
 pub(crate) fn parse_client_change(item: &ChangeItem) -> Option<Result<ClientChange, String>> {
     let resource = parse_uri(&item.target)?;
     let empty = Value::Null;
@@ -206,6 +229,9 @@ fn parse_append(payload: &Value) -> Result<ClientChange, String> {
     }
 }
 
+/// The boundary a clients write crosses, for the batch's authority gate. A
+/// widening change dispatch would refuse is refused here instead, so no card
+/// is raised for it.
 pub(crate) async fn models_client_authority(
     orch: &Orchestrator,
     item: &ChangeItem,
@@ -218,6 +244,9 @@ pub(crate) async fn models_client_authority(
     Some(widening_refusal(orch, &change).await.map(|()| authority))
 }
 
+/// What refuses a widening change without the operator: a malformed name or
+/// key, remote use with no OpenRouter account to spend, or remote use for a
+/// client that is not live. Dispatch meets each again on the way to the write.
 async fn widening_refusal(orch: &Orchestrator, change: &ClientChange) -> Result<(), String> {
     let wants_remote = match change {
         ClientChange::Mint { name, remote, .. } => {
@@ -251,6 +280,8 @@ async fn widening_refusal(orch: &Orchestrator, change: &ClientChange) -> Result<
     Ok(())
 }
 
+/// What minted a remote grant: a write to the clients resource, already past
+/// the `servedApi` boundary's own authorization.
 fn provenance(_request: &McpCallbackRequest) -> AuthorityProvenance {
     AuthorityProvenance {
         issuer: "served_api_client".to_string(),
@@ -345,7 +376,9 @@ pub(super) async fn dispatch(
             )
             .await
             .map_err(fail)?;
-            // WHY: the key is scrubbed from every transcript and reply, so only this file delivers it.
+            // The key is scrubbed from every transcript and reply, so an
+            // agent's mint reaches the operator through a file only they can
+            // read.
             let path = clients::write_key_file(&orch.config_dir, &client, &key).map_err(fail)?;
             format!(
                 "Minted client {} ({}){}{}. Cairn keeps only its hash; the key itself is in {} (readable only by this account), to hand to the client and then delete. Clients send it as `Authorization: Bearer <key>`{}. Manage it at cairn://models/clients/{}.",
@@ -484,15 +517,22 @@ fn revoke_refusal(id: &str) -> String {
     )
 }
 
+/// How a correspondent client reaches Cairn, named where its profile is
+/// granted.
 const CONNECT_HINT: &str =
     "; it connects to Cairn's MCP surface (`/api/mcp` or `/mcp`) with its key";
 
+/// Which of a client's standing profiles a withdrawal revokes.
 #[derive(Debug, Clone, Copy)]
 enum Profile {
     Remote,
     Correspond,
 }
 
+/// The live client `id`, the grants withdrawing `profile` would revoke, and
+/// who is revoking them, once the caller is shown to hold every one of those
+/// grants. They are bound to the client, so in practice only the client
+/// itself holds them; the operator withdraws them at Settings → Grants.
 async fn withdrawal(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -621,6 +661,8 @@ mod tests {
         assert!(models_client_authority(&orch, &unrelated).await.is_none());
     }
 
+    /// A widening change dispatch would refuse is refused while the batch is
+    /// prepared, so no card is raised for it.
     #[tokio::test]
     async fn a_widening_change_that_cannot_land_is_refused_before_any_card() {
         let orch = crate::test_support::bare_orchestrator().await;

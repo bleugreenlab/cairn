@@ -40,7 +40,7 @@
 //!    admission row commits. From then the `runtime_admission_requests` row is
 //!    the claim: a `queued`, `leased` or `starting` row for the run, whether an
 //!    ordinary launch or an ephemeral call
-//!    ([`cairn_core_base::storage::pending_launch_run_ids`]), means a launch is in flight.
+//!    ([`crate::storage::pending_launch_run_ids`]), means a launch is in flight.
 //!    A call's promoter can take minutes to reach process registration on a
 //!    host that is still reconciling after boot, and that wait is covered by
 //!    the row, not by the grace. An `active` row is not cover, because it means
@@ -100,7 +100,7 @@ use cairn_db::turso::params;
 
 use crate::orchestrator::Orchestrator;
 use crate::runs::ownership::run_began_at;
-use cairn_core_base::storage::{run_db_blocking, LocalDb, RowExt};
+use crate::storage::{run_db_blocking, LocalDb, RowExt};
 
 /// Exit reason for a run this host settled because nothing was behind it.
 ///
@@ -144,7 +144,7 @@ pub fn read_pending_launch_claims(orch: &Orchestrator) -> Result<HashSet<String>
     run_db_blocking({
         let local = orch.db.local.clone();
         move || async move {
-            cairn_core_base::storage::pending_launch_run_ids(&local)
+            crate::storage::pending_launch_run_ids(&local)
                 .await
                 .map_err(|error| error.to_string())
         }

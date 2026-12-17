@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use crate::common::orchestrator;
 use cairn_core::internal::orchestrator::{AttentionEvent, Orchestrator};
-use cairn_core_base::storage::{DbError, LocalDb};
+use cairn_core::internal::storage::{DbError, LocalDb};
 use cairn_db::turso::params;
 
 async fn wake_for_issue_event(orch: &Orchestrator, issue_id: &str) -> AttentionEvent {

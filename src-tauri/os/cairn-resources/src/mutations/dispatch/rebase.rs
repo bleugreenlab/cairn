@@ -254,14 +254,15 @@ async fn authorize_branch_owner(
     owner_job_id: &str,
     act: &str,
 ) -> Result<(), String> {
-    let (ctx, _) = cairn_core_base::run_context::lookup_run_routed(&orch.db, request)
-        .await
-        .map_err(|_| {
-            format!(
-                "Unauthorized: {act} is the repair of the node that owns the branch, and this \
+    let (ctx, _) =
+        cairn_core::internal::callback::run_context::lookup_run_routed(&orch.db, request)
+            .await
+            .map_err(|_| {
+                format!(
+                    "Unauthorized: {act} is the repair of the node that owns the branch, and this \
                  request comes from no agent run. Ask that node to send it."
-            )
-        })?;
+                )
+            })?;
     if ctx.job_id != owner_job_id {
         return Err(format!(
             "Unauthorized: {act} is for the node that owns this branch, or a task it \
@@ -273,7 +274,7 @@ async fn authorize_branch_owner(
 
 async fn dismiss_acceptance(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     project: &str,
     branch: &str,
     dismissal: &Dismissal<'_>,
@@ -285,7 +286,8 @@ async fn dismiss_acceptance(
         reason,
     } = dismissal;
     let project_id =
-        cairn_core_base::run_context::project_id_by_key(&orch.db.local, project).await?;
+        cairn_core::internal::callback::run_context::project_id_by_key(&orch.db.local, project)
+            .await?;
     let repo = cairn_core::internal::orchestrator::base_advance::load_project_repo_path(
         &orch.db,
         &project_id,
@@ -297,7 +299,7 @@ async fn dismiss_acceptance(
              acceptance here"
             .to_string()
     })?;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo));
+    let store = cairn_core::internal::jj::project_store_dir(&orch.config_dir, Path::new(&repo));
     if dry_run {
         return Ok(format!(
             "Would dismiss unknown acceptance `{acceptance_id}` of `{branch}` if the branch's \
@@ -619,7 +621,7 @@ async fn review_mark(
     base_branch: &str,
     revision: Option<String>,
 ) -> Result<String, String> {
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (store, branch, base_branch) = (
         store.to_path_buf(),
         branch.to_string(),
@@ -628,11 +630,12 @@ async fn review_mark(
     tokio::task::spawn_blocking(move || match revision {
         Some(revision) => base_branch_commit(&jj, &store, &base_branch, &revision),
         None => {
-            let tip = cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &branch)?
+            let tip = cairn_core::internal::jj::bookmark_commit_checked(&jj, &store, &branch)?
                 .ok_or_else(|| format!("`{branch}` does not resolve in the store"))?;
-            let base_tip = cairn_core_base::jj::bookmark_commit_checked(&jj, &store, &base_branch)?
-                .ok_or_else(|| format!("`{base_branch}` does not resolve in the store"))?;
-            let bases = cairn_core_base::jj::merge_bases(&jj, &store, &tip, &base_tip)?;
+            let base_tip =
+                cairn_core::internal::jj::bookmark_commit_checked(&jj, &store, &base_branch)?
+                    .ok_or_else(|| format!("`{base_branch}` does not resolve in the store"))?;
+            let bases = cairn_core::internal::jj::merge_bases(&jj, &store, &tip, &base_tip)?;
             match bases.as_slice() {
                 [base] => Ok(base.clone()),
                 _ => Err(format!(
@@ -673,7 +676,7 @@ async fn writer(
 async fn cancel_holding(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
     branch: &str,
 ) -> Result<String, String> {
@@ -714,15 +717,15 @@ async fn cancel_holding(
 /// an owner reviews the base's incoming commits before a merge catch-up
 /// brings them in, and the landing refusal names the target tip to mark.
 fn base_branch_commit(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &cairn_core::internal::jj::JjEnv,
     store: &std::path::Path,
     base_branch: &str,
     revision: &str,
 ) -> Result<String, String> {
-    let commit = cairn_core_base::jj::revset_commit_checked(jj, store, revision)?
+    let commit = cairn_core::internal::jj::revset_commit_checked(jj, store, revision)?
         .ok_or_else(|| format!("`{revision}` does not name one commit in the store"))?;
     let base_revset = format!("bookmarks(exact:{base_branch:?})");
-    if !cairn_core_base::jj::revset_descends_from(jj, store, &base_revset, &commit) {
+    if !cairn_core::internal::jj::revset_descends_from(jj, store, &base_revset, &commit) {
         return Err(format!(
             "{commit} is not in the history of `{base_branch}`; a review mark is a commit of \
              this branch's base, which is what landing measures from"
@@ -732,7 +735,7 @@ fn base_branch_commit(
 }
 
 async fn project_default_branch(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     project_id: &str,
 ) -> Result<String, String> {
     db.query_opt_text(
@@ -748,7 +751,7 @@ async fn project_default_branch(
 async fn set_catch_up_mode(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &crate::NodeRebaseRows,
     branch: &str,
     resource: (&str, i32, i32, &str),
@@ -853,7 +856,7 @@ async fn set_catch_up_mode(
 async fn mark_reviewed(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &crate::NodeRebaseRows,
     branch: &str,
     payload: &serde_json::Value,
@@ -884,11 +887,11 @@ async fn mark_reviewed(
         &rows.job_id,
     )
     .await?;
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (read_store, previous) = (store.clone(), mode.reviewed_through.clone());
     let commit = tokio::task::spawn_blocking(move || -> Result<String, String> {
         let commit = base_branch_commit(&jj, &read_store, &base_branch, &through)?;
-        if !cairn_core_base::jj::revset_descends_from(&jj, &read_store, &commit, &previous) {
+        if !cairn_core::internal::jj::revset_descends_from(&jj, &read_store, &commit, &previous) {
             return Err(format!(
                 "{commit} is not at or after the current review mark {previous}; a review mark \
                  only moves forward"
@@ -919,7 +922,7 @@ const REBUILD_KEYS: [&str; 4] = [
 ];
 
 async fn require_rebuild_branch_owner(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
     branch: &str,
 ) -> Result<(), String> {
@@ -930,7 +933,7 @@ async fn require_rebuild_branch_owner(
 }
 
 async fn rebuild_branch_owner_refusal(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
     branch: &str,
 ) -> Result<Option<&'static str>, String> {
@@ -967,7 +970,7 @@ async fn rebuild_branch_owner_refusal(
         .await
         .map_err(|e| e.to_string())?
         .ok_or_else(|| "rebuild owner has no recipe node".to_string())?;
-    let snapshot = cairn_core_base::jobs::queries::load_execution_snapshot(db, &execution)
+    let snapshot = cairn_core::jobs::queries::load_execution_snapshot(db, &execution)
         .await
         .map_err(|e| e.to_string())?;
     let node = snapshot
@@ -1087,11 +1090,11 @@ async fn rebuild(
         ));
     }
     let snapshot = acceptance::Snapshot::capture(&db, &store, &branch, &rows.job_id).await?;
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let (worker_jj, worker_store, worker_branch, worker_base) =
         (jj.clone(), store.clone(), branch.clone(), base.clone());
     let outcome = tokio::task::spawn_blocking(move || {
-        cairn_core_base::jj::rebuild_flagged_branch(
+        cairn_core::internal::jj::rebuild_flagged_branch(
             &worker_jj,
             &worker_store,
             &worker_branch,
@@ -1106,8 +1109,8 @@ async fn rebuild(
     .await
     .map_err(|error| format!("rebuild worker failed: {error}"))??;
     match outcome {
-        cairn_core_base::jj::RebuildOutcome::Preview { summary } => Ok(summary),
-        cairn_core_base::jj::RebuildOutcome::Accepted {
+        cairn_core::internal::jj::RebuildOutcome::Preview { summary } => Ok(summary),
+        cairn_core::internal::jj::RebuildOutcome::Accepted {
             previous_tip,
             rebuilt_tip,
             base_commit,
@@ -1311,12 +1314,13 @@ async fn dispatch_action(
                             "Would take origin's copy of `{target}` if it is a pure fast-forward"
                         )
                     } else {
-                        let project_id = cairn_core_base::run_context::project_id_by_key(
-                            &orch.db.local,
-                            project,
-                        )
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?;
+                        let project_id =
+                            cairn_core::internal::callback::run_context::project_id_by_key(
+                                &orch.db.local,
+                                project,
+                            )
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
                         cairn_core::internal::orchestrator::base_branch_sync::fast_forward_now(
                             orch,
                             &project_id,
@@ -1351,12 +1355,13 @@ async fn dispatch_action(
                                 contribution.head_ref
                             )
                         } else {
-                            let project_id = cairn_core_base::run_context::project_id_by_key(
-                                &orch.db.local,
-                                project,
-                            )
-                            .await
-                            .map_err(|error| build_failure(index, item, error))?;
+                            let project_id =
+                                cairn_core::internal::callback::run_context::project_id_by_key(
+                                    &orch.db.local,
+                                    project,
+                                )
+                                .await
+                                .map_err(|error| build_failure(index, item, error))?;
                             cairn_core::internal::orchestrator::base_advance::merge_pr_head_into_round(
                                 orch,
                                 &project_id,
@@ -1374,12 +1379,13 @@ async fn dispatch_action(
                              into the store"
                         )
                     } else {
-                        let project_id = cairn_core_base::run_context::project_id_by_key(
-                            &orch.db.local,
-                            project,
-                        )
-                        .await
-                        .map_err(|error| build_failure(index, item, error))?;
+                        let project_id =
+                            cairn_core::internal::callback::run_context::project_id_by_key(
+                                &orch.db.local,
+                                project,
+                            )
+                            .await
+                            .map_err(|error| build_failure(index, item, error))?;
                         cairn_core::internal::orchestrator::base_advance::merge_origin_into_branch(
                             orch,
                             &project_id,
@@ -1442,9 +1448,9 @@ async fn dispatch_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use cairn_core::internal::db::DbState;
+    use cairn_core::internal::services::testing::TestServicesBuilder;
+    use cairn_core::internal::storage::SearchIndex;
     use std::sync::Arc;
 
     #[test]
@@ -1480,7 +1486,8 @@ mod tests {
 
     #[tokio::test]
     async fn rebuild_dispatch_denies_inherited_and_default_branches_before_store_access() {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db("rebuild-inherited.db").await);
+        let db =
+            Arc::new(cairn_core::internal::storage::migrated_test_db("rebuild-inherited.db").await);
         // Child workflows have node addresses despite their delegation parent;
         // ordinary child jobs resolve only through task addresses.
         db.execute_script(
@@ -1591,8 +1598,8 @@ mod tests {
 
     async fn catch_up_fixture(
         name: &str,
-    ) -> (Arc<cairn_core_base::storage::LocalDb>, Orchestrator) {
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+    ) -> (Arc<cairn_core::internal::storage::LocalDb>, Orchestrator) {
+        let db = Arc::new(cairn_core::internal::storage::migrated_test_db(name).await);
         // `agent/one` is an issue parent: every job ever cut from it is still
         // in `jobs`, as 4113's 295 finished children are.
         db.execute_script(
@@ -1662,7 +1669,7 @@ mod tests {
     /// does not contain). The builder has a live run, `run-1`, that can ask
     /// for the operator's card.
     struct CatchUpStore {
-        db: Arc<cairn_core_base::storage::LocalDb>,
+        db: Arc<cairn_core::internal::storage::LocalDb>,
         orch: Orchestrator,
         store: std::path::PathBuf,
         base: String,
@@ -1690,24 +1697,28 @@ mod tests {
         git(&["add", "-A"]);
         git(&["commit", "-q", "-m", "base"]);
 
-        let jj = cairn_core_base::jj::environment(bin, home.path());
-        let store = cairn_core_base::jj::project_store_dir(home.path(), repo.path());
-        cairn_core_base::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
+        let jj = cairn_core::internal::jj::environment(bin, home.path());
+        let store = cairn_core::internal::jj::project_store_dir(home.path(), repo.path());
+        cairn_core::internal::jj::ensure_project_store(&jj, &store, repo.path()).unwrap();
         let ws = workspaces.path().join("one");
-        cairn_core_base::jj::add_workspace(&jj, &store, &ws, "agent/one", "main", None).unwrap();
+        cairn_core::internal::jj::add_workspace(&jj, &store, &ws, "agent/one", "main", None)
+            .unwrap();
         std::fs::write(ws.join("shared.txt"), "branch\n").unwrap();
-        cairn_core_base::jj::seal(&jj, &ws, "edit shared.txt", None).unwrap();
-        let base = cairn_core_base::jj::bookmark_commit(&jj, &store, "main").unwrap();
-        let branch_tip = cairn_core_base::jj::bookmark_commit(&jj, &store, "agent/one").unwrap();
+        cairn_core::internal::jj::seal(&jj, &ws, "edit shared.txt", None).unwrap();
+        let base = cairn_core::internal::jj::bookmark_commit(&jj, &store, "main").unwrap();
+        let branch_tip =
+            cairn_core::internal::jj::bookmark_commit(&jj, &store, "agent/one").unwrap();
         assert_ne!(base, branch_tip);
         // `main` then moves one commit on, touching a review path, and the
         // branch does not contain it: what a merge catch-up would bring in.
         let next = workspaces.path().join("next");
-        cairn_core_base::jj::add_workspace(&jj, &store, &next, "agent/next", "main", None).unwrap();
+        cairn_core::internal::jj::add_workspace(&jj, &store, &next, "agent/next", "main", None)
+            .unwrap();
         std::fs::create_dir_all(next.join("src")).unwrap();
         std::fs::write(next.join("src/a.rs"), "// a base change\n").unwrap();
-        cairn_core_base::jj::seal(&jj, &next, "base change", None).unwrap();
-        let main_ahead = cairn_core_base::jj::bookmark_commit(&jj, &store, "agent/next").unwrap();
+        cairn_core::internal::jj::seal(&jj, &next, "base change", None).unwrap();
+        let main_ahead =
+            cairn_core::internal::jj::bookmark_commit(&jj, &store, "agent/next").unwrap();
         jj.run(
             &store,
             &[
@@ -1723,7 +1734,7 @@ mod tests {
         .unwrap();
         assert_ne!(main_ahead, base);
 
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+        let db = Arc::new(cairn_core::internal::storage::migrated_test_db(name).await);
         let repo_sql = repo.path().to_string_lossy().replace('\'', "''");
         // The builder's agent asks: its fence is what lets the write raise a card.
         let snapshot = serde_json::json!({
@@ -1800,7 +1811,7 @@ mod tests {
         }
 
         async fn permission_requests(&self) -> i64 {
-            use cairn_core_base::storage::RowExt;
+            use cairn_core::internal::storage::RowExt;
             self.db
                 .query_one("SELECT COUNT(*) FROM permission_requests", (), |row| {
                     row.i64(0)
@@ -1880,7 +1891,7 @@ mod tests {
                 "SELECT id, tool_input FROM permission_requests",
                 (),
                 |row| {
-                    use cairn_core_base::storage::RowExt;
+                    use cairn_core::internal::storage::RowExt;
                     Ok((row.text(0)?, row.text(1)?))
                 },
             )
@@ -1970,7 +1981,7 @@ mod tests {
         };
         let s = catch_up_store(&bin, "catch-up-landing-instruction.db").await;
         let mode = merge_mode(&s).await;
-        let jj = cairn_core_base::jj::environment(&s.orch.jj_binary_path, &s.orch.config_dir);
+        let jj = cairn_core::internal::jj::environment(&s.orch.jj_binary_path, &s.orch.config_dir);
         let refusal = cairn_core::internal::orchestrator::catch_up::landing_review_gate(
             &s.orch,
             &mode,
@@ -2003,10 +2014,10 @@ mod tests {
             return;
         };
         let s = catch_up_store(&bin, "catch-up-parent-instruction.db").await;
-        let jj = cairn_core_base::jj::environment(&s.orch.jj_binary_path, &s.orch.config_dir);
+        let jj = cairn_core::internal::jj::environment(&s.orch.jj_binary_path, &s.orch.config_dir);
         // The parent and main have independent incoming changes after the cut.
         let parent_ws = s._dirs[2].path().join("parent");
-        cairn_core_base::jj::add_workspace(
+        cairn_core::internal::jj::add_workspace(
             &jj,
             &s.store,
             &parent_ws,
@@ -2017,16 +2028,16 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(parent_ws.join("src")).unwrap();
         std::fs::write(parent_ws.join("src/parent.rs"), "// parent change\n").unwrap();
-        cairn_core_base::jj::seal(&jj, &parent_ws, "parent change", None).unwrap();
+        cairn_core::internal::jj::seal(&jj, &parent_ws, "parent change", None).unwrap();
         let parent_tip =
-            cairn_core_base::jj::bookmark_commit(&jj, &s.store, "agent/parent").unwrap();
-        assert!(!cairn_core_base::jj::revset_descends_from(
+            cairn_core::internal::jj::bookmark_commit(&jj, &s.store, "agent/parent").unwrap();
+        assert!(!cairn_core::internal::jj::revset_descends_from(
             &jj,
             &s.store,
             "main",
             &parent_tip
         ));
-        assert!(!cairn_core_base::jj::revset_descends_from(
+        assert!(!cairn_core::internal::jj::revset_descends_from(
             &jj,
             &s.store,
             &parent_tip,
@@ -2060,7 +2071,7 @@ mod tests {
         .unwrap_err();
         assert_eq!(instructed_mark(&refusal), parent_tip);
 
-        let merged = cairn_core_base::jj::MergedCatchUp {
+        let merged = cairn_core::internal::jj::MergedCatchUp {
             merge: s.branch_tip.clone(),
             old_base: s.base.clone(),
             new_base: parent_tip.clone(),

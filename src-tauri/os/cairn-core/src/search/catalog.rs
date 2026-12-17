@@ -14,7 +14,7 @@
 //! address an agent can read, resource kinds and sources outside the
 //! database alike.
 
-use cairn_core_base::storage::retention::is_thread_namespace;
+use crate::storage::retention::is_thread_namespace;
 
 /// Why a table is never indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -475,13 +475,14 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "branch_regenerations",
             "cached_result_slimming_state",
             "cairn_schema_migrations",
+            "camp_read_cursors",
+            "camps",
             "channel_ask_action",
             "channel_ask_resolution",
             "channel_conversation_binding",
             "channel_cursor",
             "channel_state_card",
             "checkpoint_runs",
-            "codex_pool_servers",
             "codex_watchdog_leases",
             "codex_watchdog_lifecycle",
             "command_contention_profiles",
@@ -551,7 +552,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "merge_queue_batches",
             "merge_queue_entries",
             "merge_queue_events",
-            "merge_queue_fixes",
             "merge_queue_incidents",
             "merge_queue_outbox",
             "merge_queue_project_state",
@@ -633,7 +633,6 @@ pub const SEARCH_CATALOG: &[CatalogGroup] = &[
             "skill_prompt_sharing_state",
             "skyline_vibe_mutations",
             "storage_census",
-            "storage_settings_events",
             "subscription_periods",
             "task_parks",
             "task_stops",
@@ -683,7 +682,7 @@ mod tests {
 
     use super::*;
     use crate::models::SearchContentType;
-    use cairn_core_base::storage::{LocalDb, RowExt, ThreadRowSource};
+    use crate::storage::{LocalDb, RowExt, ThreadRowSource};
 
     /// The catalog document every `class` must appear in.
     const DOC: &str = include_str!("../../../../../docs/search.md");
@@ -749,7 +748,7 @@ mod tests {
 
     #[tokio::test]
     async fn every_table_is_classified_once() {
-        let db = cairn_core_base::storage::migrated_test_db("search-catalog.db").await;
+        let db = crate::storage::migrated_test_db("search-catalog.db").await;
         assert_eq!(
             audit(SEARCH_CATALOG, &tables(&db).await),
             CatalogAudit::default(),
@@ -760,7 +759,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unclassified_table_fails_the_audit() {
-        let db = cairn_core_base::storage::migrated_test_db("search-catalog-injected.db").await;
+        let db = crate::storage::migrated_test_db("search-catalog-injected.db").await;
         db.execute_script(include_str!(
             "../../../cairn-db/src/storage/reclaim/thread_namespace_fixture.sql"
         ))
@@ -785,7 +784,7 @@ mod tests {
 
     #[tokio::test]
     async fn search_triggers_and_indexed_tables_agree() {
-        let db = cairn_core_base::storage::migrated_test_db("search-catalog-triggers.db").await;
+        let db = crate::storage::migrated_test_db("search-catalog-triggers.db").await;
         let triggered: BTreeSet<String> = schema_names(&db, "trigger")
             .await
             .into_iter()
@@ -858,10 +857,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let thread_id = "search-catalog-thread";
         let path = dir.path().join("thread.db");
-        cairn_core_base::threads::store::use_test_path(thread_id, path.clone());
-        let store = cairn_core_base::threads::store::open_path(path)
-            .await
-            .unwrap();
+        crate::threads::db_store::use_test_path(thread_id, path.clone());
+        let store = crate::threads::db_store::open_path(path).await.unwrap();
         store
             .execute_script(
                 "CREATE TABLE pairs (a TEXT NOT NULL, b TEXT NOT NULL, note TEXT,

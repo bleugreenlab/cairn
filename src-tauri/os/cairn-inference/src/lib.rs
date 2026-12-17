@@ -1,3 +1,32 @@
+//! The cairn-inference facet: how each model is run and where.
+//!
+//! The records ([`profile`], [`deployment`], [`machine`]) describe how a model
+//! is run, which machines a deployment of it occupies, and, for a machine that
+//! is not an enrolled executor, where it answers; the [`inventory`] holds them
+//! together and validates them as a whole. [`Addresses`] is the one answer to
+//! where a machine is reached: its record, else what the fleet observes of the
+//! enrolled executor's connection and pool link.
+//! Which model runs when is not decided here: execution's placement
+//! holds a running model as a resident on a pool of machines it detects, and
+//! acquires, evicts and warms it like any other work (tenets 1336, 1337).
+//! [`served`] is what Cairn offers from its deployments: every deployed
+//! model under its real name, loaded or not, with what each model takes and
+//! gives and the context its engine can actually hold.
+//!
+//! [`metrics`] reads what a running engine says about itself in its
+//! Prometheus metrics, vLLM's or llama.cpp's, into rates and latencies.
+//!
+//! [`control`] is the act side: a deployment's phase as the orch holds it, and
+//! the transitions start and stop requests and the head's reports move it
+//! through.
+//!
+//! Every record is Cairn's own and the operator writes it, as a whole
+//! [`Inventory::from_yaml`] document or records [`Inventory::upsert`]ed into
+//! one. Records mirrored from bginf before it retired stay read-only until
+//! [`Inventory::adopt`] makes them Cairn's, keeping their ids.
+//!
+//! The crate owns no storage: the host persists the inventory. It depends only
+//! on the models facet's vocabulary, so it is hostable outside Cairn.
 pub mod control;
 pub mod deployment;
 pub mod engine_pins;
@@ -37,6 +66,7 @@ pub use served::{
     ServedModel,
 };
 
+/// A string identifier newtype: transparent in serde, ordered, displayable.
 macro_rules! string_id {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*

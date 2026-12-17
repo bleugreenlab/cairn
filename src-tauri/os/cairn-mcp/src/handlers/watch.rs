@@ -32,8 +32,8 @@ use cairn_core::internal::orchestrator::attention::{
     ExternalMessageReplyContent, IssueAttentionContext,
 };
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::storage::{DbError, LocalDb, RowExt};
 use cairn_core::models::{IssueAttention, IssueStatus};
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 
 /// Server-side long-poll budget. Comfortably under the CLI's 600s client
 /// timeout (mirrors the permission-prompt await convention). On expiry the

@@ -1,9 +1,45 @@
+//! Clone-only rehearsal of the archive offload (`archival::offload`).
+//!
+//! Never point this at live files or `~/.cairn/archive`. Production data requires
+//! the guarded window in docs/database.md "Taking a census", not bare `cp -c`.
+//! This example is not yet admitted: first add a reviewed bounded subcommand
+//! route to `validateConsumer` in scripts/db-census-window.ts, with archive
+//! output outside the owned clone and live directories, and prebuild the binary.
+//! Until then use synthetic data or an explicitly approved operator-run app-quit
+//! copy. Archive output must never target the production archive.
+//!
+//! Every subcommand refuses a database inside a live Cairn data directory, any
+//! path not ending in `.db` (Turso names the logical log from the extension;
+//! cairn/5590), and an archive inside a live data directory. Each opens the
+//! clone, applies any pending migrations, and prints one JSON document:
+//!
+//!   fold <db>                      TRUNCATE-checkpoint the clone's logical log
+//!   counts <db>                    inline pack rows and `archival_blobs` rows
+//!   snapshot <db> <archive> <n>    for the first <n> executions (by id) that
+//!                                  hold an inline pack or a blobbed event, the
+//!                                  sha256 of every job's `chat/raw` JSON and of
+//!                                  the execution's archived base-tip diff
+//!   compare <before.json> <after.json>
+//!                                  every snapshot hash that differs
+//!   offload <db> <archive>         run offload passes to completion through the
+//!                                  real pass, and report pages, write times,
+//!                                  folds, the log peak, and what moved
+//!   probe <db> <archive> <execution>
+//!                                  read one execution's diff and chat the way
+//!                                  the app does, and count labeled stubs (run
+//!                                  with the archive renamed to see the offline
+//!                                  shape; the store's log lines go to stderr)
+//!
+//! Usage:
+//!   cargo run --release -p cairn-core --features internal-api \
+//!     --example archive_offload_clone -- fold <clone>/cairn.db
+
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use cairn_core_base::archival::offload::{run_offload_pass, OffloadBudget};
-use cairn_core_base::storage::{
+use cairn_core::archival::offload::{run_offload_pass, OffloadBudget};
+use cairn_core::internal::storage::{
     DrainBudget, FileContentStore, LocalDb, MigrationRunner, RowExt, TURSO_MIGRATIONS,
 };
 use cairn_resources::render_job_chat_raw_json;
@@ -12,13 +48,14 @@ use sha2::{Digest, Sha256};
 
 type Res<T> = Result<T, String>;
 
+/// Data directories a live Cairn keeps its database in, relative to `$HOME`.
 const LIVE_DIRS: &[&str] = &[
     ".cairn",
     ".cairn-dev",
     "Library/Application Support/com.cairn.desktop",
 ];
 
-use cairn_core_base::storage::events::reconstruct::STUB_PREFIX;
+use cairn_core::internal::storage::events::reconstruct::STUB_PREFIX;
 
 struct Stderr;
 
@@ -66,7 +103,7 @@ async fn main() {
         ["offload", db, archive] => offload(db, archive).await,
         ["probe", db, archive, execution] => probe(db, archive, execution).await,
         _ => Err(
-            "usage: archive_offload_clone fold|counts|snapshot|compare|offload|probe ... (see the database-migrations skill)"
+            "usage: archive_offload_clone fold|counts|snapshot|compare|offload|probe ... (see the module docs)"
                 .to_string(),
         ),
     };
@@ -99,6 +136,8 @@ fn canonical_parent(path: &Path) -> Option<PathBuf> {
     std::fs::canonicalize(parent).ok()
 }
 
+/// Refuse a live database: the offload deletes rows, and this tool exists to
+/// rehearse it where a mistake costs a clone.
 fn check_db(path: &str) -> Res<()> {
     if !path.ends_with(".db") {
         return Err(format!(
@@ -108,12 +147,14 @@ fn check_db(path: &str) -> Res<()> {
     let dir = canonical_parent(Path::new(path));
     if live_dirs().iter().any(|live| Some(live) == dir.as_ref()) {
         return Err(format!(
-            "{path} is in a live Cairn data directory; clone it first (see \"Taking a census\" in docs/database.md)"
+            "{path} is in a live Cairn data directory; clone it first (see the module docs)"
         ));
     }
     Ok(())
 }
 
+/// Refuse a live archive (`archive` in a live data directory, the default
+/// root): a rehearsal's objects belong in scratch.
 fn check_archive(path: &str) -> Res<()> {
     let candidate = Path::new(path);
     let resolved = std::fs::canonicalize(candidate).ok().or_else(|| {
@@ -146,13 +187,16 @@ async fn open(path: &str, archive: Option<&str>) -> Res<(std::sync::Arc<LocalDb>
         .await
         .map_err(|e| format!("migrating {path}: {e}"))?;
     if let Some(archive) = archive {
+        // The boot install, so the clone sees the app's archive semantics:
+        // created only where the database has never had one.
         let settings_home = archive_settings_home(archive)?;
-        let storage = cairn_config::storage::load_storage_settings(&settings_home);
-        cairn_core::startup::install_private_archive(&db, &settings_home, &storage).await;
+        cairn_core::internal::db::install_private_archive(&db, &settings_home).await;
     }
     Ok((db, started.elapsed().as_secs_f64()))
 }
 
+/// A throwaway settings home whose `archive.path` names `archive`, so the boot
+/// install opens exactly that root.
 fn archive_settings_home(archive: &str) -> Res<PathBuf> {
     let home = std::env::temp_dir().join(format!("archive-offload-clone-{}", std::process::id()));
     std::fs::create_dir_all(&home).map_err(|e| format!("{}: {e}", home.display()))?;
@@ -203,6 +247,7 @@ fn sha(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
+/// The executions the offload touches: an inline pack, or a blobbed event.
 async fn candidates(db: &LocalDb, limit: i64) -> Res<Vec<String>> {
     db.query_all(
         "SELECT execution_id FROM (
@@ -230,8 +275,10 @@ async fn jobs_of(db: &LocalDb, execution: &str) -> Res<Vec<String>> {
     .map_err(|e| format!("jobs of {execution}: {e}"))
 }
 
+/// The archived base-tip diff, read the way the app reads it when no live
+/// branch resolves (no jj binary here, so it never does).
 async fn archived_diff(db: &LocalDb, job: &str) -> Res<Option<String>> {
-    let diff = cairn_core_base::diff::node_base_tip_diff(db, job, "", Path::new("/nonexistent"))
+    let diff = cairn_core::diff::node_base_tip_diff(db, job, "", Path::new("/nonexistent"))
         .await
         .map_err(|e| format!("diff of {job}: {e}"))?;
     Ok(diff.map(|diff| format!("{diff:?}")))
@@ -317,6 +364,7 @@ fn quantile(values: &[u64], q: f64) -> u64 {
     sorted[((sorted.len() - 1) as f64 * q).round() as usize]
 }
 
+/// Passes until one moves nothing (drained, or stopped on rows it skips).
 async fn offload(path: &str, archive: &str) -> Res<Json> {
     let (db, open_s) = open(path, Some(archive)).await?;
     let started = Instant::now();
@@ -382,12 +430,10 @@ async fn probe(path: &str, archive: &str, execution: &str) -> Res<Json> {
         }));
     }
     let diff = match jobs.first() {
-        Some(job) => {
-            cairn_core_base::diff::node_base_tip_diff(&db, job, "", Path::new("/nonexistent"))
-                .await
-                .map(|diff| diff.map(|diff| diff.files.len()))
-                .map_err(|e| e.to_string())
-        }
+        Some(job) => cairn_core::diff::node_base_tip_diff(&db, job, "", Path::new("/nonexistent"))
+            .await
+            .map(|diff| diff.map(|diff| diff.files.len()))
+            .map_err(|e| e.to_string()),
         None => Ok(None),
     };
     Ok(json!({

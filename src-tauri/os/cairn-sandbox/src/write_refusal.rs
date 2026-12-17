@@ -1,15 +1,37 @@
+//! Why a confined process could not write where it tried, said where it fails.
+//!
+//! A fenced spawn may write only its checkout, its scratch and temp
+//! directories, the toolchain caches, the executor's tool cache, the exact macOS
+//! account Metal cache (process-only, not a direct-write authorization), and the grants
+//! it carries (see [`crate::default_writable_extra`]). A tool that keeps state
+//! anywhere else fails with its own `Permission denied`, which reads as a
+//! file-mode problem. The specimen was `cargo install --root
+//! ~/.cairn/tools/tursodb` refused `.crates.toml` in a directory the same user
+//! owned and could write from any unconfined shell (cairn/5443): nothing in
+//! that output said the cell's boundary was the cause, or which scope the tool
+//! had needed.
+//!
+//! A kernel observation identifies the denied operation and path directly.
+//! Without one, a write hint requires a failed command, an output path outside
+//! the writable scopes, and file permissions that would allow an unconfined
+//! process to write there.
+
 use std::path::{Path, PathBuf};
 
 use crate::{Confinement, SandboxPolicy};
 
-// WHY: cargo prints the path, a blank line, "Caused by:", then the errno, so a refused path can sit
-// three lines above its denial.
+/// How many lines above a denial signature a refused path is looked for in.
+/// Tools commonly print the path and the errno on separate lines: cargo prints
+/// `error: failed to open: PATH`, a blank line, `Caused by:`, and only then
+/// `Permission denied (os error 13)`.
 const PRECEDING_LINES: usize = 3;
 
-// WHY: a refused write under /proc, /sys, or /dev is SELinux's fscreate warning, never a cache that
-// belongs elsewhere.
+/// Kernel pseudo-filesystems. A refused write there is never a cache that
+/// belongs somewhere else: the SELinux `fscreate` warning is the common case
+/// (see `is_selinux_creation_context_warning`).
 const PSEUDO_FILESYSTEMS: [&str; 3] = ["/proc", "/sys", "/dev"];
 
+/// Wording shared by the executor's output and consumers of its denial evidence.
 pub fn sandbox_denial_note(path: &Path, operation: Option<&str>) -> String {
     format!("Cairn: {}.", sandbox_denial_clause(path, operation))
 }
@@ -28,6 +50,8 @@ pub fn sandbox_denial_clause(path: &Path, operation: Option<&str>) -> String {
     }
 }
 
+/// Explain a failed fenced command's kernel-observed denial, or infer a write
+/// hint from its output when the platform supplied no violation record.
 pub fn out_of_bounds_write_note(
     confinement: &Confinement,
     exit_code: Option<i32>,
@@ -64,6 +88,8 @@ fn note(policy: &SandboxPolicy, refused: &Path) -> String {
         refused = refused.display(),
         scope = scope.display(),
     );
+    // Listing the writable scopes would invite a sibling of the one granted
+    // directory under the scratch root; the scratch refusal names the place.
     if crate::scratch_refusal::is_scratch_root_write(refused) {
         return format!(
             "{opening} {}",
@@ -95,6 +121,8 @@ fn note(policy: &SandboxPolicy, refused: &Path) -> String {
     format!("{opening} It may write {writable}. {where_caches_go}")
 }
 
+/// Absolute paths named by a refusal, excluding diagnostic stack frames.
+/// Only operand-less denials borrow evidence from the preceding lines.
 fn refused_paths_in_output(output: &str) -> Vec<PathBuf> {
     let lines: Vec<&str> = output.lines().collect();
     let mut paths = Vec::new();
@@ -102,6 +130,8 @@ fn refused_paths_in_output(output: &str) -> Vec<PathBuf> {
         if !crate::line_has_denial_signature(line) || is_stack_frame(line) {
             continue;
         }
+        // An explicit operand owns this denial, even if it is relative or
+        // inside a writable scope. Earlier paths cannot stand in for it.
         let start = if denial_has_operand(line) {
             index
         } else {
@@ -136,6 +166,8 @@ fn denial_has_operand(line: &str) -> bool {
     absolute_paths_in(line).next().is_some() || QUOTED_OPERAND.is_match(line)
 }
 
+/// Words in `line` that are absolute paths, with the quoting and trailing
+/// punctuation tools wrap them in removed.
 pub(crate) fn absolute_paths_in(line: &str) -> impl Iterator<Item = PathBuf> + '_ {
     line.split(|c: char| {
         c.is_whitespace()
@@ -153,6 +185,8 @@ pub(crate) fn refused_by_the_fence(policy: &SandboxPolicy, path: &Path) -> bool 
     if PSEUDO_FILESYSTEMS.iter().any(|root| path.starts_with(root)) {
         return false;
     }
+    // A denied read of an external credential store is the fence's prompt to
+    // raise, not a write that needed a scope.
     if policy
         .deny_read
         .iter()
@@ -163,6 +197,9 @@ pub(crate) fn refused_by_the_fence(policy: &SandboxPolicy, path: &Path) -> bool 
     !inside_a_writable_scope(policy, path) && permissions_allow_write(path)
 }
 
+/// Whether `path` lies inside one of the policy's writable roots or matches one
+/// of its writable patterns, spelled as given or through its deepest existing
+/// ancestor canonicalized.
 pub(crate) fn inside_a_writable_scope(policy: &SandboxPolicy, path: &Path) -> bool {
     let resolved = resolve_through_existing_ancestor(path);
     let inside_a_writable_root = policy.writable_paths().iter().any(|root| {
@@ -180,10 +217,14 @@ pub(crate) fn inside_a_writable_scope(policy: &SandboxPolicy, path: &Path) -> bo
         })
 }
 
+/// The deepest ancestor of `path` (or `path` itself) that exists.
 fn nearest_existing(path: &Path) -> Option<&Path> {
     path.ancestors().find(|ancestor| ancestor.exists())
 }
 
+/// `path` with its deepest existing ancestor canonicalized, so a refused path
+/// spelled through `/tmp` or `/var` on macOS compares against writable roots
+/// that resolve to `/private/...`.
 pub(crate) fn resolve_through_existing_ancestor(path: &Path) -> PathBuf {
     let Some(existing) = nearest_existing(path) else {
         return path.to_path_buf();
@@ -197,6 +238,8 @@ pub(crate) fn resolve_through_existing_ancestor(path: &Path) -> PathBuf {
     }
 }
 
+/// Whether this process, outside any sandbox, may write `path`, or create it in
+/// its deepest existing ancestor, by the file system's own permissions.
 #[cfg(unix)]
 fn permissions_allow_write(path: &Path) -> bool {
     use std::os::unix::ffi::OsStrExt;
@@ -219,6 +262,8 @@ fn permissions_allow_write(_path: &Path) -> bool {
 mod tests {
     use super::*;
 
+    /// A fenced policy whose only writable root is `worktree`, so a temp
+    /// directory beside it is genuinely outside the cell.
     fn fenced(worktree: &Path) -> Confinement {
         Confinement::Fenced(SandboxPolicy {
             worktree: worktree.to_path_buf(),
@@ -397,8 +442,8 @@ mod tests {
     #[test]
     fn a_file_mode_refusal_outside_the_cell_is_left_alone() {
         use std::os::unix::fs::PermissionsExt;
-        // WHY: root writes a directory whatever its mode, so the mode distinction this test pins is
-        // unobservable.
+        // Root may write a directory whatever its mode, so it cannot observe the
+        // distinction this test pins.
         if unsafe { libc::geteuid() } == 0 {
             return;
         }

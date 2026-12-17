@@ -1,3 +1,5 @@
+//! Moved from cairn-core `mcp/handlers/run/detached.rs` (`tests`).
+
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::runs::batches::detached::testing::*;
 use cairn_core::internal::runs::batches::detached::*;

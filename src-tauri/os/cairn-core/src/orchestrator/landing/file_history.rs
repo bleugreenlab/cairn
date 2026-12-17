@@ -3,7 +3,7 @@
 use crate::merge_requests::context::db_error;
 use crate::merge_requests::landing_journal::PublishedLanding;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, NodeDiffFile};
+use crate::storage::{LocalDb, NodeDiffFile};
 use cairn_db::turso::params;
 use std::path::Path;
 use uuid::Uuid;
@@ -72,7 +72,7 @@ fn render_landed_rows(
     base: &str,
     tip: &str,
 ) -> Result<Vec<NodeDiffFile>, String> {
-    let store = cairn_core_base::storage::ObjectStore::new(repo_path, None)?;
+    let store = crate::storage::ObjectStore::new(repo_path, None)?;
     cairn_codec::diff::render_range_file_diffs_with_patch_budget(&store, base, tip, Some(0))
         .map(|(files, _)| files)
 }
@@ -184,7 +184,7 @@ async fn store_file_changes(
                         params![job_id.as_str(), path.as_str()],
                     )
                     .await?;
-                let existing_id = cairn_core_base::storage::next_text(&mut rows, 0).await?;
+                let existing_id = crate::storage::next_text(&mut rows, 0).await?;
                 drop(rows);
 
                 if let Some(existing_id) = existing_id {
@@ -234,7 +234,7 @@ async fn store_file_changes(
 mod tests {
     use super::*;
     use crate::merge_requests::testing::merge_journal_test_db;
-    use cairn_core_base::storage::RowExt;
+    use crate::storage::RowExt;
 
     fn git(repo: &Path, args: &[&str]) -> String {
         let output = crate::env::git()

@@ -32,7 +32,7 @@ use std::time::{Duration, Instant};
 use cairn_db::turso::Value;
 
 use crate::embeddings::turns::{elapsed_ms, Decline, LaneTiming, QueryVector};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// How many of a search's ranked results are kept. A search ranks at least
 /// this deep, whatever page it shows, so its later pages read from the record
@@ -217,7 +217,26 @@ pub(crate) fn query_key(query: &str) -> String {
         .join(" ")
 }
 
-const VIEW_KEYS: &[&str] = &["offset", "limit", "format", "char_offset"];
+/// The keys a read's address carries to choose a page or a view of its
+/// target, never which target it is.
+const VIEW_KEYS: &[&str] = &[
+    "offset",
+    "limit",
+    "grep",
+    "-i",
+    "-n",
+    "-A",
+    "-B",
+    "-C",
+    "context",
+    "head_limit",
+    "head_offset",
+    "multiline",
+    "only_matching",
+    "output_mode",
+    "format",
+    "char_offset",
+];
 
 /// An address as a stored result and a later read of it are compared: its
 /// project segment canonical, its view keys (paging, grep, format) dropped,
@@ -234,9 +253,7 @@ pub(crate) fn normalise_for_match(uri: &str) -> String {
         .flat_map(|query| query.split('&'))
         .filter(|pair| {
             let key = pair.split_once('=').map_or(*pair, |(key, _)| key);
-            !pair.is_empty()
-                && !VIEW_KEYS.contains(&key)
-                && !cairn_common::query::GREP_MODIFIER_KEYS.contains(&key)
+            !pair.is_empty() && !VIEW_KEYS.contains(&key)
         })
         .collect();
     if kept.is_empty() {
@@ -637,7 +654,7 @@ pub(crate) fn count_reread(db: Arc<LocalDb>, search_id: i64) {
 
 async fn insert(db: &LocalDb, search: SearchRecord) -> DbResult<()> {
     let job_id = match search.run_id.as_deref() {
-        Some(run_id) => cairn_core_base::run_context::lookup_run_by_id(db, run_id)
+        Some(run_id) => crate::callback::run_context::lookup_run_by_id(db, run_id)
             .await
             .ok()
             .map(|run| run.job_id),

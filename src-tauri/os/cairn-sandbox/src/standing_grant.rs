@@ -1,3 +1,14 @@
+//! A cited standing grant (tenet 1531) carried into one fenced spawn, and the
+//! account each withheld signed-in tool's own configuration selects.
+//!
+//! A grant widens the run's own policy and nothing else: a granted home read
+//! comes off the read denylist and is re-allowed for reads (never writes), and
+//! a granted login is lifted from the withheld set with
+//! [`SandboxPolicy::lift_login`]. The operator credential floor stays the
+//! profile's last rule. A home read that would reach a withheld login is
+//! refused unless the same grant lifts that login, since a folder is never
+//! the way to a login.
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
@@ -7,6 +18,8 @@ use cairn_common::signed_in_tool::{SignedInTool, WITHHELD_FROM_FENCED_RUNS};
 use crate::SandboxPolicy;
 
 impl SandboxPolicy {
+    /// Widen this fenced policy by a cited grant, resolving home reads under
+    /// `home`, the executor account's home.
     pub fn apply_grant_widening(
         &mut self,
         widening: &GrantWidening,
@@ -41,6 +54,11 @@ impl SandboxPolicy {
 }
 
 impl SandboxPolicy {
+    /// [`Self::apply_grant_widening`] under this machine's own home.
+    /// [`Self::apply_grant_widening`] under this machine's own home, after
+    /// re-reading each lifted login's account now: a login that moved since
+    /// the citation is refused rather than opened under another account's
+    /// grant.
     pub fn apply_grant_widening_here(&mut self, widening: &GrantWidening) -> Result<(), String> {
         let home = crate::withheld_login::os_home()
             .ok_or("this executor cannot name its account's home")?;
@@ -53,6 +71,8 @@ impl SandboxPolicy {
     }
 }
 
+/// Each withheld tool's account on this machine, as its own local
+/// configuration selects it (see [`SignedInAccount`]).
 pub fn signed_in_accounts() -> Vec<SignedInAccount> {
     match crate::withheld_login::os_home() {
         Some(home) => signed_in_accounts_in(&home, |name| std::env::var_os(name)),
@@ -80,6 +100,8 @@ fn observe(
         account: None,
         unobservable: Some(why),
     };
+    // A token in the environment a granted spawn inherits overrides the
+    // tool's file, so the file no longer says which account acts.
     if let Some(name) = tool
         .env
         .iter()
@@ -130,6 +152,8 @@ fn gh_config_dir(home: &Path, env: &impl Fn(&str) -> Option<OsString>) -> PathBu
     }
 }
 
+/// The active `user:` directly under `host:` in gh's `hosts.yml`, never an
+/// entry of its `users:` map, which lists every account signed in.
 fn active_user(yaml: &str, host: &str) -> Option<String> {
     let unquote = |value: &str| {
         value
@@ -233,6 +257,9 @@ mod tests {
         }
     }
 
+    /// A login that moved after the citation (the file now names another
+    /// account, or an env token overrides it) is refused at spawn, and one
+    /// still naming the granted account passes.
     #[test]
     fn the_spawn_rechecks_the_granted_account_against_the_login_now() {
         let home = tempfile::tempdir().unwrap();
@@ -280,6 +307,8 @@ mod tests {
         assert!(!policy.withheld_logins.is_empty());
     }
 
+    /// The drift check: a `github` grant's policy is exactly the policy with
+    /// that one login lifted, and nothing else.
     #[test]
     fn a_github_grant_is_exactly_lift_login() {
         let home = Path::new("/Users/tester");
@@ -299,6 +328,7 @@ mod tests {
 
     #[test]
     fn a_read_reaching_a_withheld_login_or_leaving_the_home_is_refused() {
+        // The login is found under the account's own home, as at spawn.
         let Some(home) = crate::withheld_login::os_home() else {
             return;
         };
@@ -322,11 +352,14 @@ mod tests {
         assert!(policy
             .apply_grant_widening(&widening(&[], &["aws"]), home)
             .is_err());
+        // The same read beside the login it reaches is one grant of that login.
         policy
             .apply_grant_widening(&widening(&[".config/gh"], &["github"]), home)
             .unwrap();
     }
 
+    /// On macOS the granted read is re-allowed after the denylist, and the
+    /// operator credential floor is still the profile's last rule.
     #[cfg(target_os = "macos")]
     #[test]
     fn the_macos_profile_allows_the_grant_after_deny_read_and_keeps_the_floor_last() {

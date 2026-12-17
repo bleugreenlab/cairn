@@ -3,8 +3,10 @@
 //! [`SettlementReport`](crate::issues::status::SettlementReport), and the
 //! classification of each lane's missing verdict.
 
-use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::{
+    orchestrator::Orchestrator,
+    storage::{LocalDb, RowExt},
+};
 use cairn_db::turso::params;
 
 /// The state of the work a pull request's resolution was made against: each
@@ -349,7 +351,7 @@ pub fn short_head(head: &str) -> &str {
 /// Credit applicable lanes using the nearest recorded readings of the same patch.
 pub async fn credit_from_identical_heads<Fut: std::future::Future<Output = LaneObservation>>(
     orch: &crate::orchestrator::Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
     source: (&str, &str, &str),
     lanes: &mut [LaneAtResolution],

@@ -98,11 +98,11 @@ use crate::orchestrator::conflict_session::{
     record_marker_state, supersede_stale_sessions, ConflictSession, IncomingIdentity,
 };
 use crate::orchestrator::{JjStoreGuard, Orchestrator, StoreLockClass};
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 
 /// How many snapshot/compute/install rounds one preparation may take before a
 /// branch or base that keeps moving is reported instead of chased.
-pub const PREPARATION_ATTEMPTS: u32 = cairn_core_base::project_config_store::PUBLICATION_ATTEMPTS;
+pub const PREPARATION_ATTEMPTS: u32 = 3;
 
 /// How long one phase waits for the store writer lock before refusing as busy.
 pub(crate) const DEFAULT_LOCK_WAIT: Duration = crate::orchestrator::STORE_LOCK_TIMEOUT;
@@ -229,7 +229,7 @@ pub struct PreparationRequest {
     pub(crate) lock_wait: Duration,
     /// An already-authorized resolution carry for the captured head. This
     /// module never computes one.
-    pub(crate) carry: Option<Arc<cairn_core_base::jj::ResolutionCarry>>,
+    pub(crate) carry: Option<Arc<crate::jj::ResolutionCarry>>,
     /// The job whose turn-end review wave is capturing this preparation. An
     /// install keeps that wave (it is the one judging the prepared head);
     /// every other wave on the branch follows the patch rule.
@@ -492,7 +492,7 @@ pub(crate) enum Provenance {
     /// relationship its owner holds; revalidation reads that relationship again.
     Prepared { relationship: BaseRelationship },
     /// Taken exactly as it stands, never prepared: an operator request's
-    /// branch (`cairn_core_base::jj::REQUEST_BRANCH_PREFIX`), whose head is the run's
+    /// branch (`crate::jj::REQUEST_BRANCH_PREFIX`), whose head is the run's
     /// base and which lands only onto `target` while `target` is at `tip`. It
     /// has no owner and no relationship; revalidation compares `tip` and the
     /// head alone.
@@ -659,9 +659,8 @@ impl PreparedBranch {
         let (store, branch, target_name) =
             (self.store.clone(), self.branch.clone(), target.to_string());
         let (head, target_now) = tokio::task::spawn_blocking(move || {
-            let head = cairn_core_base::jj::read_local_branch_state(&store, &branch)?.bookmark;
-            let target_now =
-                cairn_core_base::jj::read_local_branch_state(&store, &target_name)?.bookmark;
+            let head = crate::jj::read_local_branch_state(&store, &branch)?.bookmark;
+            let target_now = crate::jj::read_local_branch_state(&store, &target_name)?.bookmark;
             Ok::<_, String>((head, target_now))
         })
         .await
@@ -748,7 +747,7 @@ pub enum PreparationRefusal {
     Unmanaged {
         branch: String,
     },
-    /// An operator request's branch (`cairn_core_base::jj::REQUEST_BRANCH_PREFIX`): its
+    /// An operator request's branch (`crate::jj::REQUEST_BRANCH_PREFIX`): its
     /// one commit lands exactly on the tip it was sealed on, or is discarded
     /// and sealed again, so nothing ever carries it onto a newer base.
     RequestBranch {
@@ -818,7 +817,7 @@ pub enum PreparationRefusal {
     /// with the refusal; nothing was installed.
     HealRefused {
         conflict: Box<BaseConflict>,
-        refusal: Box<cairn_core_base::jj::HealRefusal>,
+        refusal: Box<crate::jj::HealRefusal>,
     },
     /// An explicit replay identical to one the ancestry heal's guard already
     /// refused, which the open session records. The heal is deterministic, so
@@ -845,12 +844,6 @@ pub enum PreparationRefusal {
     /// step of this preparation left one: the refusal names the recovery, the
     /// budget class and the one supported route.
     Fenced {
-        refusal: String,
-    },
-    /// The merge queue holds the branch (tenet 1547): the head it checked in
-    /// is the exact head the queue tests, so nothing carries it until it lands
-    /// or is escalated. Not terminal; nothing was installed.
-    InMergeQueue {
         refusal: String,
     },
     Repository(String),
@@ -881,7 +874,6 @@ impl PreparationRefusal {
             Self::AlreadyPublished => "already published",
             Self::AmbiguousOwnership { .. } => "ambiguous ownership",
             Self::Fenced { .. } => "fenced",
-            Self::InMergeQueue { .. } => "in merge queue",
             Self::Repository(_) => "repository error",
         }
     }
@@ -1068,7 +1060,6 @@ impl std::fmt::Display for PreparationRefusal {
                  built on it cannot be told, so nothing was replayed"
             ),
             Self::Fenced { refusal } => write!(f, "{refusal}"),
-            Self::InMergeQueue { refusal } => write!(f, "{refusal}"),
             Self::Repository(error) => write!(f, "preparation failed: {error}"),
         }
     }
@@ -1166,7 +1157,7 @@ pub async fn prepare_branch(
     let started = std::time::Instant::now();
     // Before the relationship is read: the owner check would otherwise answer
     // first, and a request branch has no owner to find.
-    let mut result = if cairn_core_base::jj::is_request_branch(&branch) {
+    let mut result = if crate::jj::is_request_branch(&branch) {
         Err(PreparationRefusal::RequestBranch {
             branch: branch.clone(),
         })
@@ -1219,7 +1210,7 @@ pub async fn prepare_branch(
                     // A submitted head carried onto the new base stays
                     // submitted, as the next generation.
                     if let Ok(db) =
-                        cairn_core_base::routing::owning_db_for_job(&orch.db, &owner).await
+                        crate::execution::routing::owning_db_for_job(&orch.db, &owner).await
                     {
                         crate::merge_requests::submission::carry(
                             orch,
@@ -1384,7 +1375,7 @@ async fn tell_owner_of_held_check(
     let Some(named) = request.check_request.as_deref() else {
         return refusal;
     };
-    let db = match cairn_core_base::routing::owning_db_for_project(&orch.db, &request.project_id)
+    let db = match crate::execution::routing::owning_db_for_project(&orch.db, &request.project_id)
         .await
     {
         Ok(db) => db,
@@ -1425,7 +1416,7 @@ async fn tell_owner_of_held_check(
         log::warn!("tell job {owner} its check request was held: {error}");
         return refusal;
     }
-    let owner = cairn_core_base::jobs::queries::home_uri_for_job(&db, &owner)
+    let owner = crate::jobs::queries::home_uri_for_job(&db, &owner)
         .await
         .ok()
         .flatten()
@@ -1440,7 +1431,7 @@ async fn prepare_branch_unobserved(
     orch: &Orchestrator,
     request: PreparationRequest,
 ) -> Result<PreparedBranch, PreparationRefusal> {
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &request.project_id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &request.project_id)
         .await
         .map_err(|error| PreparationRefusal::Repository(error.to_string()))?;
     let repo_path = load_project_repo_path(&orch.db, &request.project_id)
@@ -1450,7 +1441,7 @@ async fn prepare_branch_unobserved(
         .ok_or_else(|| PreparationRefusal::Unmanaged {
             branch: request.branch.clone(),
         })?;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    let store = crate::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
     if let Some(inherited) = &request.reservation {
         if !inherited.covers(&store, &request.branch) {
             return Err(PreparationRefusal::Repository(format!(
@@ -1465,7 +1456,7 @@ async fn prepare_branch_unobserved(
         db: &db,
         shared_db: db.clone(),
         observation_ticket: std::sync::atomic::AtomicI64::new(0),
-        jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        jj: crate::jj::environment(&orch.jj_binary_path, &orch.config_dir),
         store,
         repo_path,
         request: &request,
@@ -1498,7 +1489,7 @@ async fn prepare_branch_unobserved(
 
 async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, PreparationRefusal> {
     let request = context.request;
-    if !cairn_core_base::jj::is_jj_dir(&context.store) {
+    if !crate::jj::is_jj_dir(&context.store) {
         // Only an owner's own commit or merge may create the store; a check,
         // a run or a read of a project with no store has nothing to prepare.
         if !request.purpose.actionable() {
@@ -1569,7 +1560,7 @@ async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, Preparation
 /// for the branch. `None` when every rollback in it was verified, or none ran,
 /// and no writer it killed may survive.
 ///
-/// A recorded fence is reported as [`cairn_core_base::jj::ROLLBACK_INCOMPLETE`]: the
+/// A recorded fence is reported as [`crate::jj::ROLLBACK_INCOMPLETE`]: the
 /// branch is fenced, never "unchanged". A recovery the database refuses is
 /// reported as such, and the store stays refused for this process (see
 /// [`crate::orchestrator::branch_recovery::record_recoveries`]).
@@ -1580,7 +1571,7 @@ pub(super) async fn persist_preparation_recoveries(
     branch: &str,
     explicit_replay: bool,
     operation: &str,
-    recoveries: Vec<cairn_core_base::jj::RecoveryCoordinates>,
+    recoveries: Vec<crate::jj::RecoveryCoordinates>,
 ) -> Option<String> {
     use crate::orchestrator::branch_recovery;
     if recoveries.is_empty() {
@@ -1612,7 +1603,7 @@ pub(super) async fn persist_preparation_recoveries(
     Some(format!(
         "{} the {operation} could not be verified, so `{branch}` is fenced, not known to be \
          unchanged.\n{note}",
-        cairn_core_base::jj::ROLLBACK_INCOMPLETE
+        crate::jj::ROLLBACK_INCOMPLETE
     ))
 }
 
@@ -1663,7 +1654,7 @@ enum Inherited {
     /// The snapshot is boxed: it dwarfs the timeout variant.
     Claims(
         JjStoreGuard,
-        Box<cairn_core_base::jj::BranchAdvanceSnapshot>,
+        Box<crate::jj::BranchAdvanceSnapshot>,
         Vec<String>,
     ),
     TimedOut,
@@ -2034,7 +2025,7 @@ async fn acceptance_claims(db: &LocalDb, id: &str) -> Result<Vec<String>, String
                     )
                     .await?;
                 let row = rows.next().await?.ok_or_else(|| {
-                    cairn_core_base::storage::DbError::Row("the accepted row vanished".to_string())
+                    crate::storage::DbError::Row("the accepted row vanished".to_string())
                 })?;
                 Ok((row.text(0)?, row.text(1)?, row.i64(2)?))
             })
@@ -2195,13 +2186,11 @@ async fn settle_acceptances_at(
     // first, from its stored copies against the bookmark and Git ref now.
     let state = if rows.iter().any(|row| row.bracket_id.is_some()) {
         let (store, branch) = (store.to_path_buf(), branch.to_string());
-        tokio::task::spawn_blocking(move || {
-            cairn_core_base::jj::read_local_branch_state(&store, &branch)
-        })
-        .await
-        .map_err(|error| error.to_string())
-        .and_then(|state| state)
-        .ok()
+        tokio::task::spawn_blocking(move || crate::jj::read_local_branch_state(&store, &branch))
+            .await
+            .map_err(|error| error.to_string())
+            .and_then(|state| state)
+            .ok()
     } else {
         None
     };
@@ -2399,7 +2388,7 @@ struct CachedMergeValidation {
 }
 
 impl CachedMergeConflict {
-    fn of(value: &cairn_core_base::jj::ConflictDiagnostic) -> Self {
+    fn of(value: &crate::jj::ConflictDiagnostic) -> Self {
         Self {
             base: value.base.clone(),
             ours: value.ours.clone(),
@@ -2435,56 +2424,51 @@ impl CachedMergeConflict {
                     (
                         file.path.clone(),
                         file.status.clone(),
-                        file.classification
-                            == cairn_core_base::jj::IncomingClassification::Conflicting,
+                        file.classification == crate::jj::IncomingClassification::Conflicting,
                     )
                 })
                 .collect(),
         }
     }
 
-    fn diagnostic(self) -> cairn_core_base::jj::ConflictDiagnostic {
-        cairn_core_base::jj::ConflictDiagnostic {
+    fn diagnostic(self) -> crate::jj::ConflictDiagnostic {
+        crate::jj::ConflictDiagnostic {
             base: self.base,
             ours: self.ours,
             theirs: self.theirs,
             conflicted_tip: self.conflicted_tip,
-            condition: cairn_core_base::jj::ConflictCondition::from_stored(&self.condition),
+            condition: crate::jj::ConflictCondition::from_stored(&self.condition),
             heal_refusal: None,
-            scaffolding: self.scaffolding.map(|(commit, entries)| {
-                cairn_core_base::jj::ScaffoldingRefusal { commit, entries }
+            scaffolding: self
+                .scaffolding
+                .map(|(commit, entries)| crate::jj::ScaffoldingRefusal { commit, entries }),
+            validation: self.validation.map(|value| crate::jj::ValidationRefusal {
+                commit: value.commit,
+                failures: value
+                    .failures
+                    .into_iter()
+                    .map(
+                        |(path, line, column, message)| cairn_vcs::parse_gate::ParseFailure {
+                            path,
+                            line,
+                            column,
+                            message,
+                        },
+                    )
+                    .collect(),
             }),
-            validation: self
-                .validation
-                .map(|value| cairn_core_base::jj::ValidationRefusal {
-                    commit: value.commit,
-                    failures: value
-                        .failures
-                        .into_iter()
-                        .map(
-                            |(path, line, column, message)| cairn_vcs::parse_gate::ParseFailure {
-                                path,
-                                line,
-                                column,
-                                message,
-                            },
-                        )
-                        .collect(),
-                }),
             incoming: self
                 .incoming
                 .into_iter()
-                .map(
-                    |(path, status, conflict)| cairn_core_base::jj::IncomingFile {
-                        path,
-                        status,
-                        classification: if conflict {
-                            cairn_core_base::jj::IncomingClassification::Conflicting
-                        } else {
-                            cairn_core_base::jj::IncomingClassification::CleanOnRetry
-                        },
+                .map(|(path, status, conflict)| crate::jj::IncomingFile {
+                    path,
+                    status,
+                    classification: if conflict {
+                        crate::jj::IncomingClassification::Conflicting
+                    } else {
+                        crate::jj::IncomingClassification::CleanOnRetry
                     },
-                )
+                })
                 .collect(),
         }
     }
@@ -2492,7 +2476,7 @@ impl CachedMergeConflict {
 
 /// What the base's declared merge rules make of a conflict.
 enum DeclaredOutcome {
-    Plan(cairn_core_base::jj::DeclaredMergeEdits),
+    Plan(crate::jj::DeclaredMergeEdits),
     /// The rules do not settle it.
     None,
     /// Proving the plan exceeded the request's budget.
@@ -2511,7 +2495,7 @@ struct RegenerablePlan {
 /// the engine may take the branch's side of.
 #[derive(Clone, Default)]
 struct Settlement {
-    declared: Option<Arc<cairn_core_base::jj::DeclaredMergeEdits>>,
+    declared: Option<Arc<crate::jj::DeclaredMergeEdits>>,
     regenerable: Option<Arc<RegenerablePlan>>,
 }
 
@@ -2544,7 +2528,7 @@ struct Context<'a> {
     /// The same database, owned, for a store-wide mutation's bracket.
     shared_db: Arc<LocalDb>,
     observation_ticket: std::sync::atomic::AtomicI64,
-    jj: cairn_core_base::jj::JjEnv,
+    jj: crate::jj::JjEnv,
     store: PathBuf,
     repo_path: String,
     request: &'a PreparationRequest,
@@ -2585,10 +2569,10 @@ struct Context<'a> {
 #[derive(Default)]
 struct AttemptCost {
     attempt_started: Option<std::time::Instant>,
-    coordinate: Option<cairn_core_base::jj::AdvanceCoordinate>,
+    coordinate: Option<crate::jj::AdvanceCoordinate>,
     merge_mode: bool,
     allowance: Option<Duration>,
-    probe: Option<cairn_core_base::jj::ReplayCostProbe>,
+    probe: Option<crate::jj::ReplayCostProbe>,
     phases: super::replay_cost::PhaseTimings,
     compute_exhausted: bool,
     failure_phase: Option<String>,
@@ -2643,7 +2627,7 @@ impl Context<'_> {
 
     fn timeout_key(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         merge_mode: bool,
     ) -> super::replay_cost::TimeoutKey {
         super::replay_cost::TimeoutKey {
@@ -2655,15 +2639,15 @@ impl Context<'_> {
             base: coordinate.base.clone(),
             mode: super::replay_cost::ReplayMode::of(merge_mode),
             resolution: self.resolution(),
-            engine_version: cairn_core_base::jj::REPLAY_ENGINE_VERSION,
+            engine_version: crate::jj::REPLAY_ENGINE_VERSION,
         }
     }
 
     /// All compute phases share the fixture allowance, including spawned requests.
-    fn compute_allowance(&self, bound: Duration) -> cairn_core_base::jj::ComputeBudget {
+    fn compute_allowance(&self, bound: Duration) -> crate::jj::ComputeBudget {
         #[cfg(test)]
         if self.request.deadline.is_none() && tests::compute_unbounded(&self.store) {
-            return cairn_core_base::jj::ComputeBudget::Unbounded;
+            return crate::jj::ComputeBudget::Unbounded;
         }
         within_deadline(self.request, bound).into()
     }
@@ -2683,7 +2667,7 @@ impl Context<'_> {
     /// waits never refuses a later one with that time back.
     async fn record_timeout_blocker(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
     ) -> Result<Option<super::replay_cost::TimeoutBlocker>, String> {
         use super::replay_cost;
         let (allowance, compute_ms, observed, merge_mode) = {
@@ -2693,7 +2677,7 @@ impl Context<'_> {
                 cost.phases.compute_ms,
                 cost.probe
                     .as_ref()
-                    .map(cairn_core_base::jj::ReplayCostProbe::observation)
+                    .map(crate::jj::ReplayCostProbe::observation)
                     .unwrap_or_default(),
                 cost.merge_mode,
             )
@@ -2747,7 +2731,7 @@ impl Context<'_> {
         let (host, load1) = replay_cost::host_context();
         let evidence = ReplayCostEvidence {
             version: replay_cost::EVIDENCE_VERSION,
-            engine_version: cairn_core_base::jj::REPLAY_ENGINE_VERSION,
+            engine_version: crate::jj::REPLAY_ENGINE_VERSION,
             build: replay_cost::build_identity().await,
             recorded_at: chrono::Utc::now().timestamp(),
             host,
@@ -2766,7 +2750,7 @@ impl Context<'_> {
             observed: cost
                 .probe
                 .as_ref()
-                .map(cairn_core_base::jj::ReplayCostProbe::observation)
+                .map(crate::jj::ReplayCostProbe::observation)
                 .unwrap_or_default(),
             phases: cost.phases,
             budget_ms: replay_cost::millis(self.request_budget()),
@@ -2836,7 +2820,7 @@ impl Context<'_> {
         &self,
         _guard: &JjStoreGuard,
         operation: &str,
-        recoveries: Vec<cairn_core_base::jj::RecoveryCoordinates>,
+        recoveries: Vec<crate::jj::RecoveryCoordinates>,
     ) -> Option<String> {
         let fenced = persist_preparation_recoveries(
             self.db,
@@ -3053,7 +3037,7 @@ impl Context<'_> {
             Ok(prepared) => prepared,
             // The probe ran out of the request's budget: the same typed timeout
             // and coordinate-keyed cooldown as a timed-out replay.
-            Err(cairn_core_base::jj::AdvanceComputeError::TimedOut) => {
+            Err(crate::jj::AdvanceComputeError::TimedOut) => {
                 drop(guard);
                 let timed_out = self
                     .timed_out(&relationship, &coordinate, TimeoutPhase::Probe)
@@ -3069,7 +3053,7 @@ impl Context<'_> {
                     )
                     .await;
             }
-            Err(cairn_core_base::jj::AdvanceComputeError::Repository(error)) => {
+            Err(crate::jj::AdvanceComputeError::Repository(error)) => {
                 return Err(PreparationRefusal::Repository(error));
             }
             Err(other) => {
@@ -3141,7 +3125,7 @@ impl Context<'_> {
         self.require_reserved()?;
         let (jj, store, own) = (self.jj.clone(), self.store.clone(), branch.to_string());
         let (guard, tracked) = under_guard(guard, "track own remote", move || {
-            cairn_core_base::jj::track_own_remote_of_same_lineage(&jj, &store, &own)
+            crate::jj::track_own_remote_of_same_lineage(&jj, &store, &own)
         })
         .await?;
         let (guard, snapshot) = match tracked {
@@ -3275,7 +3259,7 @@ impl Context<'_> {
             // cooldown; an owner's explicit replay request is never held by it,
             // and an owner's commit it meets publishes with the advance pending.
             if !request.explicit_replay
-                && quarantine.failure_kind == cairn_core_base::jj::RECONCILE_TIMEOUT
+                && quarantine.failure_kind == crate::jj::RECONCILE_TIMEOUT
                 && quarantine_blocks_automatic_replay(
                     &quarantine,
                     Some(&coordinate.head),
@@ -3330,7 +3314,7 @@ impl Context<'_> {
         attempt: u32,
         guard: JjStoreGuard,
         relationship: BaseRelationship,
-        snapshot: cairn_core_base::jj::BranchAdvanceSnapshot,
+        snapshot: crate::jj::BranchAdvanceSnapshot,
         recovered_export: PreparedExport,
         settlement: Settlement,
         merge_mode: bool,
@@ -3351,7 +3335,7 @@ impl Context<'_> {
                 if quarantine.observed_tip() == coordinate.head
                     && quarantine.observed_dest() == Some(coordinate.base.as_str())
                     && (!request.explicit_replay
-                        || quarantine.failure_kind == cairn_core_base::jj::MERGE_CATCH_UP_REFUSED)
+                        || quarantine.failure_kind == crate::jj::MERGE_CATCH_UP_REFUSED)
                 {
                     let cached = self.merge_quarantine_payload().await?;
                     if let Ok(cached) = serde_json::from_str::<CachedMergeConflict>(&cached) {
@@ -3465,24 +3449,24 @@ impl Context<'_> {
         let budget = self.compute_allowance(self.detached_budget);
         #[cfg(test)]
         let budget = match budget {
-            cairn_core_base::jj::ComputeBudget::Finite(allowance) => {
+            crate::jj::ComputeBudget::Finite(allowance) => {
                 tests::replay_allowance(&self.store, allowance, true).into()
             }
-            cairn_core_base::jj::ComputeBudget::Unbounded => budget,
+            crate::jj::ComputeBudget::Unbounded => budget,
         };
         #[cfg(test)]
         tests::observe_replay(
             &self.store,
             tests::ReplayAdmissionObservation::Compute { allowance: budget },
         );
-        let probe = cairn_core_base::jj::ReplayCostProbe::default();
+        let probe = crate::jj::ReplayCostProbe::default();
         let snapshot = snapshot.with_cost_probe(probe.clone());
         let snapshot = match &settlement.regenerable {
             Some(plan) => {
                 let plan = plan.clone();
-                snapshot.with_regenerable_paths(cairn_core_base::jj::RegenerablePaths::new(
-                    move |path| plan.rules.covers(path),
-                ))
+                snapshot.with_regenerable_paths(crate::jj::RegenerablePaths::new(move |path| {
+                    plan.rules.covers(path)
+                }))
             }
             None => snapshot,
         };
@@ -3512,14 +3496,9 @@ impl Context<'_> {
             #[cfg(test)]
             tests::during_compute(&hook_store);
             if merge_mode {
-                cairn_core_base::jj::compute_branch_merge_advance(
-                    &jj,
-                    snapshot,
-                    carry.as_deref(),
-                    budget,
-                )
+                crate::jj::compute_branch_merge_advance(&jj, snapshot, carry.as_deref(), budget)
             } else {
-                cairn_core_base::jj::compute_branch_advance_with_declared(
+                crate::jj::compute_branch_advance_with_declared(
                     &jj,
                     snapshot,
                     carry.as_deref(),
@@ -3538,14 +3517,14 @@ impl Context<'_> {
 
         let candidate = match computed {
             Ok(candidate) => candidate,
-            Err(cairn_core_base::jj::AdvanceComputeError::BaseConflicted { base }) => {
+            Err(crate::jj::AdvanceComputeError::BaseConflicted { base }) => {
                 return Err(PreparationRefusal::BaseConflicted {
                     base_branch: coordinate.base_branch,
                     base,
                 })
             }
-            Err(cairn_core_base::jj::AdvanceComputeError::Repository(error)) => {
-                if merge_mode && error.contains(cairn_core_base::jj::MERGE_CATCH_UP_REFUSAL) {
+            Err(crate::jj::AdvanceComputeError::Repository(error)) => {
+                if merge_mode && error.contains(crate::jj::MERGE_CATCH_UP_REFUSAL) {
                     let guard = self.lock("record merge refusal").await?;
                     if let Some(raced) = self.moved_since(&relationship, &coordinate).await? {
                         return Ok(Attempt::Raced(raced));
@@ -3553,12 +3532,12 @@ impl Context<'_> {
                     self.refuse_fenced(&guard, &[branch]).await?;
                     self.record_merge_quarantine(
                         &coordinate,
-                        cairn_core_base::jj::MERGE_CATCH_UP_REFUSED,
+                        crate::jj::MERGE_CATCH_UP_REFUSED,
                         &error,
                     )
                     .await?;
                     drop(guard);
-                    let mut report = cairn_core_base::jj::ReconcileReport::default();
+                    let mut report = crate::jj::ReconcileReport::default();
                     report
                         .merge_refused
                         .insert(branch.to_string(), error.clone());
@@ -3577,7 +3556,7 @@ impl Context<'_> {
                 }
                 return Err(PreparationRefusal::Repository(error));
             }
-            Err(cairn_core_base::jj::AdvanceComputeError::TimedOut) => {
+            Err(crate::jj::AdvanceComputeError::TimedOut) => {
                 #[cfg(test)]
                 tests::observe_replay(
                     &self.store,
@@ -3590,7 +3569,7 @@ impl Context<'_> {
                     .timed_out(&relationship, &coordinate, TimeoutPhase::Compute)
                     .await;
             }
-            Err(cairn_core_base::jj::AdvanceComputeError::AmbiguousOwnership { commit }) => {
+            Err(crate::jj::AdvanceComputeError::AmbiguousOwnership { commit }) => {
                 return Err(PreparationRefusal::AmbiguousOwnership {
                     branch: branch.to_string(),
                     commit,
@@ -3599,7 +3578,7 @@ impl Context<'_> {
             // The content is resolved and the rebase landed; only the heal of
             // the branch's own history was refused. It is recorded as its own
             // condition, never as a content conflict.
-            Err(cairn_core_base::jj::AdvanceComputeError::HealRefused(diagnostic)) => {
+            Err(crate::jj::AdvanceComputeError::HealRefused(diagnostic)) => {
                 let Some(refusal) = diagnostic.heal_refusal.clone() else {
                     return Err(PreparationRefusal::Repository(
                         "an ancestry heal refusal carried no guard".to_string(),
@@ -3625,7 +3604,7 @@ impl Context<'_> {
                     other => other,
                 };
             }
-            Err(cairn_core_base::jj::AdvanceComputeError::CoordinatesChanged) => {
+            Err(crate::jj::AdvanceComputeError::CoordinatesChanged) => {
                 return Ok(Attempt::Raced(
                     "the declared plan or carry no longer matches the captured head and base"
                         .to_string(),
@@ -3634,15 +3613,13 @@ impl Context<'_> {
             // Evidence the engine could not account for refuses; it is never
             // read as an answer.
             Err(
-                error @ (cairn_core_base::jj::AdvanceComputeError::UnknownEvidence { .. }
-                | cairn_core_base::jj::AdvanceComputeError::UnaccountedRemoteCommits {
-                    ..
-                }
-                | cairn_core_base::jj::AdvanceComputeError::EvidenceLimit { .. }),
+                error @ (crate::jj::AdvanceComputeError::UnknownEvidence { .. }
+                | crate::jj::AdvanceComputeError::UnaccountedRemoteCommits { .. }
+                | crate::jj::AdvanceComputeError::EvidenceLimit { .. }),
             ) => {
                 return Err(PreparationRefusal::Repository(error.to_string()));
             }
-            Err(cairn_core_base::jj::AdvanceComputeError::Conflict(diagnostic)) => {
+            Err(crate::jj::AdvanceComputeError::Conflict(diagnostic)) => {
                 let diagnostic = *diagnostic;
                 let mut assess_basis = true;
                 if !settlement_applied {
@@ -3785,7 +3762,6 @@ impl Context<'_> {
             return Ok(Attempt::Raced(relationship_change(&relationship, &current)));
         }
         self.refuse_held_branch(&current).await?;
-        self.refuse_merge_queue_hold(&current).await?;
         if let Some(clause) = self.held_by_batch() {
             // Bound to the branch while this candidate computed: the next
             // attempt defers the advance at its snapshot.
@@ -3834,14 +3810,14 @@ impl Context<'_> {
         let expired = false;
         let (guard, local) = under_guard(guard, "install prepared branch", move || {
             if expired {
-                return Err(cairn_core_base::jj::AdvanceInstallError::Expired);
+                return Err(crate::jj::AdvanceInstallError::Expired);
             }
-            cairn_core_base::jj::install_branch_advance_local(&jj, candidate)
+            crate::jj::install_branch_advance_local(&jj, candidate)
         })
         .await?;
         let local = match local {
             Ok(local) => local,
-            Err(cairn_core_base::jj::AdvanceInstallError::CoordinatesChanged) => {
+            Err(crate::jj::AdvanceInstallError::CoordinatesChanged) => {
                 self.abandon_acceptance(&acceptance).await;
                 super::regenerate::abandon(self.db, &request.project_id, &regenerations).await;
                 return Ok(Attempt::Raced(format!(
@@ -3849,7 +3825,7 @@ impl Context<'_> {
                     coordinate.base_branch
                 )));
             }
-            Err(cairn_core_base::jj::AdvanceInstallError::Expired) => {
+            Err(crate::jj::AdvanceInstallError::Expired) => {
                 self.abandon_acceptance(&acceptance).await;
                 super::regenerate::abandon(self.db, &request.project_id, &regenerations).await;
                 drop(guard);
@@ -3862,7 +3838,7 @@ impl Context<'_> {
             // regeneration row is dropped: one that holds a branch nothing
             // will dispatch for would hold it forever, and the declared
             // output's own lane still says whether it is fresh.
-            Err(cairn_core_base::jj::AdvanceInstallError::Repository(error)) => {
+            Err(crate::jj::AdvanceInstallError::Repository(error)) => {
                 super::regenerate::abandon(self.db, &request.project_id, &regenerations).await;
                 return Err(PreparationRefusal::Repository(error));
             }
@@ -3900,7 +3876,7 @@ impl Context<'_> {
             if inject_export_failure {
                 // A crash between acceptance and export: jj holds the
                 // install and Git never saw it.
-                return cairn_core_base::jj::InstalledBranchAdvance {
+                return crate::jj::InstalledBranchAdvance {
                     coordinate: local.coordinate,
                     head: local.head,
                     tree: local.tree,
@@ -3911,7 +3887,7 @@ impl Context<'_> {
                     recoveries: Vec::new(),
                 };
             }
-            cairn_core_base::jj::export_installed_branch_advance(&jj, local)
+            crate::jj::export_installed_branch_advance(&jj, local)
         })
         .await?;
         let mut installed = installed;
@@ -4012,7 +3988,7 @@ impl Context<'_> {
         &self,
         attempt: u32,
         relationship: &BaseRelationship,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         candidate: String,
         recovered_export: &PreparedExport,
     ) -> Result<Option<Attempt>, PreparationRefusal> {
@@ -4096,9 +4072,9 @@ impl Context<'_> {
     /// guard and before the install. Nothing when the candidate took none.
     async fn record_regenerations(
         &self,
-        candidate: &cairn_core_base::jj::BranchAdvanceCandidate,
+        candidate: &crate::jj::BranchAdvanceCandidate,
         settlement: &Settlement,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
     ) -> Result<Vec<i64>, PreparationRefusal> {
         let stale = candidate.stale_regenerable();
         if stale.is_empty() {
@@ -4188,7 +4164,7 @@ impl Context<'_> {
         &self,
         jobs: &[super::SiblingJob],
         relationship: &BaseRelationship,
-        installed: &cairn_core_base::jj::InstalledBranchAdvance,
+        installed: &crate::jj::InstalledBranchAdvance,
         warnings: &mut Vec<String>,
     ) {
         let request = self.request;
@@ -4315,7 +4291,7 @@ impl Context<'_> {
         }
 
         if merge_mode && installed.head != installed.coordinate.base {
-            let mut report = cairn_core_base::jj::ReconcileReport::default();
+            let mut report = crate::jj::ReconcileReport::default();
             let jj = self.jj.with_operation_budget(PATCH_COMPARE_BUDGET);
             let (store, before, base) = (
                 self.store.clone(),
@@ -4324,7 +4300,7 @@ impl Context<'_> {
             );
             let old_base = tokio::task::spawn_blocking(move || {
                 let jj = jj.pin_immutable_read(&store, &[before.as_str(), base.as_str()])?;
-                cairn_core_base::jj::merge_bases(&jj, &store, &before, &base)
+                crate::jj::merge_bases(&jj, &store, &before, &base)
             })
             .await
             .ok()
@@ -4333,7 +4309,7 @@ impl Context<'_> {
             if let Some(old_base) = old_base {
                 report.merged_clean.insert(
                     branch.to_string(),
-                    cairn_core_base::jj::MergedCatchUp {
+                    crate::jj::MergedCatchUp {
                         merge: installed.head.clone(),
                         old_base,
                         new_base: installed.coordinate.base.clone(),
@@ -4424,10 +4400,10 @@ impl Context<'_> {
                 self.shared_db.clone(),
                 &self.request.project_id,
                 move || {
-                    if cairn_core_base::jj::is_jj_dir(&store) {
+                    if crate::jj::is_jj_dir(&store) {
                         return Ok(());
                     }
-                    cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).map(|_| ())
+                    crate::jj::ensure_project_store(&jj, &store, &repo).map(|_| ())
                 },
             )
             .await
@@ -4449,7 +4425,7 @@ impl Context<'_> {
     async fn bound_session(
         &self,
         guard: JjStoreGuard,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         any_base: bool,
     ) -> Result<(JjStoreGuard, Option<BoundSession>), PreparationRefusal> {
         let Some(session) = load_active_session(self.db, &self.request.branch)
@@ -4481,7 +4457,7 @@ impl Context<'_> {
         }
         let (jj, store, head) = (self.jj.clone(), self.store.clone(), coordinate.head.clone());
         let (guard, descends) = under_guard(guard, "bind resolution commit", move || {
-            cairn_core_base::jj::revset_descends_from(&jj, &store, &head, &ours)
+            crate::jj::revset_descends_from(&jj, &store, &head, &ours)
         })
         .await?;
         Ok((guard, descends.then_some(bound)))
@@ -4500,7 +4476,7 @@ impl Context<'_> {
     /// branch is judged against the live base as before.
     async fn session_base_ahead(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
     ) -> Result<Option<ConflictSession>, PreparationRefusal> {
         let Some(session) = load_active_session(self.db, &self.request.branch)
             .await
@@ -4547,9 +4523,8 @@ impl Context<'_> {
         &self,
         guard: JjStoreGuard,
         relationship: &BaseRelationship,
-        snapshot: cairn_core_base::jj::BranchAdvanceSnapshot,
-    ) -> Result<(JjStoreGuard, cairn_core_base::jj::BranchAdvanceSnapshot), PreparationRefusal>
-    {
+        snapshot: crate::jj::BranchAdvanceSnapshot,
+    ) -> Result<(JjStoreGuard, crate::jj::BranchAdvanceSnapshot), PreparationRefusal> {
         let request = self.request;
         if request.exact_destination.is_some() || !request.purpose.actionable() {
             return Ok((guard, snapshot));
@@ -4592,7 +4567,7 @@ impl Context<'_> {
     /// or base, or by an older diagnostic version.
     async fn session_at(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
     ) -> Result<Option<Box<BaseConflict>>, PreparationRefusal> {
         let Some(session) = load_active_session(self.db, &self.request.branch)
             .await
@@ -4646,7 +4621,7 @@ impl Context<'_> {
         &self,
         merge_mode: bool,
         relationship: &BaseRelationship,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         attempt: u32,
         export: PreparedExport,
         outcome: Result<Attempt, PreparationRefusal>,
@@ -4745,7 +4720,7 @@ impl Context<'_> {
         guard: JjStoreGuard,
         commit: &str,
     ) -> Result<(JjStoreGuard, String), PreparationRefusal> {
-        let git_dir = cairn_core_base::jj::store_git_dir(&self.store).ok_or_else(|| {
+        let git_dir = crate::jj::store_git_dir(&self.store).ok_or_else(|| {
             PreparationRefusal::Repository(format!(
                 "no backing Git directory for {}",
                 self.store.display()
@@ -4826,39 +4801,6 @@ impl Context<'_> {
     /// batch: the hold is recorded ([`Self::held_by_batch`]), and the callers
     /// defer the advance at the snapshot and restart an install it appeared
     /// under, so the branch is never carried under the batch.
-    /// Refuse to install onto a branch the merge queue holds: a carry from a
-    /// check request, `run branch:`, an owner's `/rebase` or a fast-forward
-    /// would move the exact head the queue checked in. The same predicate as
-    /// the commit gate ([`crate::runs::branch::merge_queue_hold`]), asked for
-    /// the requesting job when there is one, so a queue-fix repair's own
-    /// preparations still install. Asked under the install lock, so the carried
-    /// branch's push after it never runs either.
-    async fn refuse_merge_queue_hold(
-        &self,
-        relationship: &BaseRelationship,
-    ) -> Result<(), PreparationRefusal> {
-        let job_id = self
-            .request
-            .owner_job_id
-            .as_deref()
-            .unwrap_or(&relationship.owner_job_id);
-        match crate::runs::branch::merge_queue_hold(self.db, job_id).await {
-            Ok(None) => Ok(()),
-            Ok(Some((entry_id, state))) => Err(PreparationRefusal::InMergeQueue {
-                refusal: crate::runs::branch::BranchFrozen {
-                    branch: self.request.branch.clone(),
-                    entry_id,
-                    state,
-                }
-                .to_string(),
-            }),
-            Err(error) => Err(PreparationRefusal::Repository(format!(
-                "whether the merge queue holds `{}` could not be read: {error}",
-                self.request.branch
-            ))),
-        }
-    }
-
     async fn refuse_held_branch(
         &self,
         relationship: &BaseRelationship,
@@ -4980,7 +4922,7 @@ impl Context<'_> {
     async fn inherited_drops(
         &self,
         guard: JjStoreGuard,
-        snapshot: cairn_core_base::jj::BranchAdvanceSnapshot,
+        snapshot: crate::jj::BranchAdvanceSnapshot,
     ) -> Result<Inherited, PreparationRefusal> {
         // Anchors only (ids and heads, no claim text); the newest reachable
         // one's union already carries every earlier ancestor's claims, so
@@ -5005,9 +4947,7 @@ impl Context<'_> {
         .await?;
         let reachable = match reachable {
             Ok(reachable) => reachable,
-            Err(cairn_core_base::jj::AdvanceComputeError::TimedOut) => {
-                return Ok(Inherited::TimedOut)
-            }
+            Err(crate::jj::AdvanceComputeError::TimedOut) => return Ok(Inherited::TimedOut),
             Err(other) => {
                 return Err(PreparationRefusal::Repository(format!(
                     "read which accepted installs this head carries: {other:?}"
@@ -5041,7 +4981,7 @@ impl Context<'_> {
                     .await?;
                 match reachable {
                     Ok(reachable) => (guard, snapshot, reachable.contains(&published)),
-                    Err(cairn_core_base::jj::AdvanceComputeError::TimedOut) => {
+                    Err(crate::jj::AdvanceComputeError::TimedOut) => {
                         return Ok(Inherited::TimedOut)
                     }
                     Err(other) => {
@@ -5074,7 +5014,7 @@ impl Context<'_> {
 
     async fn record_pending_acceptance(
         &self,
-        candidate: &cairn_core_base::jj::BranchAdvanceCandidate,
+        candidate: &crate::jj::BranchAdvanceCandidate,
         inherited: &[String],
     ) -> Result<String, PreparationRefusal> {
         let id = format!("acceptance-{}", uuid::Uuid::new_v4());
@@ -5173,8 +5113,7 @@ impl Context<'_> {
         &self,
         guard: JjStoreGuard,
         relationship: &BaseRelationship,
-    ) -> Result<(JjStoreGuard, cairn_core_base::jj::BranchAdvanceSnapshot), PreparationRefusal>
-    {
+    ) -> Result<(JjStoreGuard, crate::jj::BranchAdvanceSnapshot), PreparationRefusal> {
         let branch = self.request.branch.clone();
         let base = relationship.base_branch.clone();
         let (mut guard, captured) = self.capture_once(guard, &branch, &base).await?;
@@ -5182,7 +5121,7 @@ impl Context<'_> {
             Ok(snapshot) => return Ok((guard, snapshot)),
             Err(error) => error,
         };
-        if let cairn_core_base::jj::AdvanceCaptureError::UnsettledOperations { heads } = &error {
+        if let crate::jj::AdvanceCaptureError::UnsettledOperations { heads } = &error {
             // Concurrent operations left more than one head. Settling them is
             // the same merge jj's own loader performs, done here explicitly
             // under the lock rather than by any read. Settlement unions the
@@ -5203,7 +5142,7 @@ impl Context<'_> {
                     owned.as_deref(),
                     self.shared_db.clone(),
                     &self.request.project_id,
-                    move || cairn_core_base::jj::settle_operation_heads(&jj, &store),
+                    move || crate::jj::settle_operation_heads(&jj, &store),
                 )
                 .await
                 .map_err(|reason| PreparationRefusal::Unresolved {
@@ -5226,7 +5165,7 @@ impl Context<'_> {
             };
         }
         let name = match error {
-            cairn_core_base::jj::AdvanceCaptureError::UnresolvedCoordinate { name } => name,
+            crate::jj::AdvanceCaptureError::UnresolvedCoordinate { name } => name,
             other => return Err(capture_refusal(other, &self.store)),
         };
         // One named bookmark did not resolve to a single commit. Only a
@@ -5287,13 +5226,13 @@ impl Context<'_> {
         }
         self.refuse_fenced(&guard, &[name.as_str()]).await?;
         let authority = if name == relationship.project_default {
-            cairn_core_base::jj::BranchAuthority::Origin
+            crate::jj::BranchAuthority::Origin
         } else {
-            cairn_core_base::jj::BranchAuthority::Store
+            crate::jj::BranchAuthority::Store
         };
         let (jj, store, target) = (self.jj.clone(), self.store.clone(), name.clone());
         let (guard, repair) = under_guard(guard, "conflicted branch name repair", move || {
-            cairn_core_base::jj::repair_conflicted_branch_name(&jj, &store, &target, authority)
+            crate::jj::repair_conflicted_branch_name(&jj, &store, &target, authority)
                 .map_err(|error| error.to_string())
         })
         .await?;
@@ -5318,10 +5257,7 @@ impl Context<'_> {
     ) -> Result<
         (
             JjStoreGuard,
-            Result<
-                cairn_core_base::jj::BranchAdvanceSnapshot,
-                cairn_core_base::jj::AdvanceCaptureError,
-            >,
+            Result<crate::jj::BranchAdvanceSnapshot, crate::jj::AdvanceCaptureError>,
         ),
         PreparationRefusal,
     > {
@@ -5339,9 +5275,9 @@ impl Context<'_> {
             "capture branch and base",
             move || match destination {
                 Some(destination) => {
-                    cairn_core_base::jj::capture_branch_onto(&store, &branch, &base, &destination)
+                    crate::jj::capture_branch_onto(&store, &branch, &base, &destination)
                 }
-                None => cairn_core_base::jj::capture_branch_advance(&store, &branch, &base),
+                None => crate::jj::capture_branch_advance(&store, &branch, &base),
             },
         )
         .await
@@ -5463,7 +5399,7 @@ impl Context<'_> {
         // the caller can drop deliberately.
         let outcome = under_guard(guard, "recover prepared branch export", move || {
             // Exports only while the bookmark is exactly this head.
-            cairn_core_base::jj::export_accepted_branch(&jj, &store, &branch, &head)
+            crate::jj::export_accepted_branch(&jj, &store, &branch, &head)
         })
         .await;
         let (guard, result) = match outcome {
@@ -5495,7 +5431,7 @@ impl Context<'_> {
     async fn settle_export(
         &self,
         guard: JjStoreGuard,
-        installed: &cairn_core_base::jj::InstalledBranchAdvance,
+        installed: &crate::jj::InstalledBranchAdvance,
         acceptance: &str,
     ) -> (JjStoreGuard, PreparedExport) {
         let branch = &self.request.branch;
@@ -5645,7 +5581,7 @@ impl Context<'_> {
 
     async fn record_merge_quarantine(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         kind: &str,
         diagnostic: &str,
     ) -> Result<(), PreparationRefusal> {
@@ -5663,7 +5599,7 @@ impl Context<'_> {
     async fn timed_out(
         &self,
         relationship: &BaseRelationship,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         phase: TimeoutPhase,
     ) -> Result<Attempt, PreparationRefusal> {
         let guard = self.lock("record timeout").await?;
@@ -5679,7 +5615,7 @@ impl Context<'_> {
         };
         let error = format!(
             "{}: detached preparation exceeded its {}s budget in {}",
-            cairn_core_base::jj::RECONCILE_TIMEOUT,
+            crate::jj::RECONCILE_TIMEOUT,
             budget.as_secs(),
             phase.label()
         );
@@ -5753,13 +5689,12 @@ impl Context<'_> {
     /// regeneration would settle is pending on its owner instead.
     async fn settle_conflict(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
-        diagnostic: &cairn_core_base::jj::ConflictDiagnostic,
+        coordinate: &crate::jj::AdvanceCoordinate,
+        diagnostic: &crate::jj::ConflictDiagnostic,
         merge_mode: bool,
     ) -> Result<SettleOutcome, PreparationRefusal> {
         let paths = diagnostic.conflicting_paths();
-        let plain_conflict = diagnostic.condition
-            == cairn_core_base::jj::ConflictCondition::ContentConflict
+        let plain_conflict = diagnostic.condition == crate::jj::ConflictCondition::ContentConflict
             && diagnostic.validation.is_none()
             && diagnostic.scaffolding.is_none();
         // One selected config source for both readings of the base's
@@ -5835,7 +5770,7 @@ impl Context<'_> {
     /// read in what is left of the budget, which leaves the conflict standing.
     async fn regenerate_rules_at(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         config: Arc<crate::config::project_source_context::ProjectSourceContext>,
     ) -> Option<crate::orchestrator::landing::RegenerateRules> {
         let budget = self.compute_allowance(self.compute_budget);
@@ -5881,8 +5816,8 @@ impl Context<'_> {
     /// those `regenerable` covers aside.
     async fn declared_plan(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
-        diagnostic: &cairn_core_base::jj::ConflictDiagnostic,
+        coordinate: &crate::jj::AdvanceCoordinate,
+        diagnostic: &crate::jj::ConflictDiagnostic,
         regenerable: Option<Arc<RegenerablePlan>>,
         config: Arc<crate::config::project_source_context::ProjectSourceContext>,
     ) -> Result<DeclaredOutcome, PreparationRefusal> {
@@ -5945,7 +5880,7 @@ impl Context<'_> {
         let plan = match planned {
             Ok(Some(plan)) => plan,
             Ok(None) => return Ok(DeclaredOutcome::None),
-            Err(error) if cairn_core_base::jj::is_jj_timeout_error(&error) => {
+            Err(error) if crate::jj::is_jj_timeout_error(&error) => {
                 return Ok(DeclaredOutcome::TimedOut);
             }
             // A plan that cannot be proven leaves the conflict a conflict:
@@ -5974,13 +5909,11 @@ impl Context<'_> {
         if edits.len() != plan.paths.len() {
             return Ok(DeclaredOutcome::None);
         }
-        Ok(DeclaredOutcome::Plan(
-            cairn_core_base::jj::DeclaredMergeEdits {
-                expected_head: coordinate.head.clone(),
-                expected_base: coordinate.base.clone(),
-                edits,
-            },
-        ))
+        Ok(DeclaredOutcome::Plan(crate::jj::DeclaredMergeEdits {
+            expected_head: coordinate.head.clone(),
+            expected_base: coordinate.base.clone(),
+            edits,
+        }))
     }
 
     /// The resolution basis a session reopened at `diagnostic` inherits from
@@ -5994,9 +5927,9 @@ impl Context<'_> {
     /// at every base move, for an answer that only ever adds credit.
     async fn bounded_inherited_basis(
         &self,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         previous: Option<&crate::orchestrator::conflict_session::ConflictSession>,
-        diagnostic: &cairn_core_base::jj::ConflictDiagnostic,
+        diagnostic: &crate::jj::ConflictDiagnostic,
     ) -> crate::orchestrator::conflict_session::ResolutionBasis {
         use crate::orchestrator::conflict_session::{bounded_store_assessment, AssessmentScope};
         let (Some(previous), Some(ours)) = (previous, diagnostic.ours.clone()) else {
@@ -6045,8 +5978,8 @@ impl Context<'_> {
     async fn conflicted(
         &self,
         relationship: &BaseRelationship,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
-        diagnostic: cairn_core_base::jj::ConflictDiagnostic,
+        coordinate: &crate::jj::AdvanceCoordinate,
+        diagnostic: crate::jj::ConflictDiagnostic,
         assess_basis: bool,
     ) -> Result<Attempt, PreparationRefusal> {
         let branch = self.request.branch.as_str();
@@ -6093,7 +6026,7 @@ impl Context<'_> {
                 head: coordinate.head.clone(),
                 destination: coordinate.base.clone(),
                 resolution: self.resolution(),
-                engine_version: cairn_core_base::jj::REPLAY_ENGINE_VERSION,
+                engine_version: crate::jj::REPLAY_ENGINE_VERSION,
             }
         });
         if crate::orchestrator::catch_up::mode_for(
@@ -6202,7 +6135,7 @@ impl Context<'_> {
             self.steer_owner(&intent_id, coordinate, &diagnostic, already_open)
                 .await?;
             if !already_open {
-                let mut report = cairn_core_base::jj::ReconcileReport::default();
+                let mut report = crate::jj::ReconcileReport::default();
                 report
                     .conflict_diagnostics
                     .insert(branch.to_string(), diagnostic.clone());
@@ -6285,10 +6218,10 @@ impl Context<'_> {
     async fn record_check_evidence(
         &self,
         intent_id: &str,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
         fingerprint: &str,
         paths: &[String],
-        heal_refusal: Option<&cairn_core_base::jj::HealRefusal>,
+        heal_refusal: Option<&crate::jj::HealRefusal>,
     ) -> Result<(), PreparationRefusal> {
         let branch = self.request.branch.as_str();
         if item_has_session(self.db, intent_id, branch)
@@ -6341,8 +6274,8 @@ impl Context<'_> {
     async fn steer_owner(
         &self,
         intent_id: &str,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
-        diagnostic: &cairn_core_base::jj::ConflictDiagnostic,
+        coordinate: &crate::jj::AdvanceCoordinate,
+        diagnostic: &crate::jj::ConflictDiagnostic,
         already_open: bool,
     ) -> Result<(), PreparationRefusal> {
         let request = self.request;
@@ -6433,7 +6366,7 @@ impl Context<'_> {
         let mut named = Vec::with_capacity(owners.len());
         for owner in &owners {
             named.push(
-                cairn_core_base::jobs::queries::home_uri_for_job(self.db, &owner.id)
+                crate::jobs::queries::home_uri_for_job(self.db, &owner.id)
                     .await
                     .ok()
                     .flatten()
@@ -6461,7 +6394,7 @@ impl Context<'_> {
         &self,
         jobs: &[super::SiblingJob],
         relationship: &BaseRelationship,
-        installed: &cairn_core_base::jj::InstalledBranchAdvance,
+        installed: &crate::jj::InstalledBranchAdvance,
     ) {
         let request = self.request;
         if let Err(error) = crate::orchestrator::conflict_wake::clean_ordered(
@@ -6511,7 +6444,7 @@ impl Context<'_> {
     async fn moved_since(
         &self,
         relationship: &BaseRelationship,
-        coordinate: &cairn_core_base::jj::AdvanceCoordinate,
+        coordinate: &crate::jj::AdvanceCoordinate,
     ) -> Result<Option<String>, PreparationRefusal> {
         let current = self.relationship().await?;
         if !current.same_base(relationship) {
@@ -7035,33 +6968,28 @@ async fn set_item_outcome(
     .map_err(|error| format!("update branch item outcome: {error}"))
 }
 
-fn capture_refusal(
-    error: cairn_core_base::jj::AdvanceCaptureError,
-    store: &Path,
-) -> PreparationRefusal {
+fn capture_refusal(error: crate::jj::AdvanceCaptureError, store: &Path) -> PreparationRefusal {
     match error {
-        cairn_core_base::jj::AdvanceCaptureError::UnsettledOperations { heads } => {
+        crate::jj::AdvanceCaptureError::UnsettledOperations { heads } => {
             PreparationRefusal::Unresolved {
                 coordinate: store.display().to_string(),
                 reason: format!("{heads} operation heads remain unsettled"),
             }
         }
-        cairn_core_base::jj::AdvanceCaptureError::UnresolvedCoordinate { name } => {
+        crate::jj::AdvanceCaptureError::UnresolvedCoordinate { name } => {
             PreparationRefusal::Unresolved {
                 coordinate: name,
                 reason: "it does not resolve to a single commit".to_string(),
             }
         }
-        cairn_core_base::jj::AdvanceCaptureError::DestinationOffBase {
+        crate::jj::AdvanceCaptureError::DestinationOffBase {
             destination,
             base_branch,
         } => PreparationRefusal::Unresolved {
             coordinate: destination,
             reason: format!("it is no longer in `{base_branch}`'s history"),
         },
-        cairn_core_base::jj::AdvanceCaptureError::Repository(error) => {
-            PreparationRefusal::Repository(error)
-        }
+        crate::jj::AdvanceCaptureError::Repository(error) => PreparationRefusal::Repository(error),
     }
 }
 
@@ -7073,22 +7001,20 @@ fn capture_refusal(
 /// conflict again, and the session's list would oscillate between the two
 /// sets without ever landing.
 fn with_carried_paths(
-    mut diagnostic: cairn_core_base::jj::ConflictDiagnostic,
-    carry: &cairn_core_base::jj::ResolutionCarry,
-) -> cairn_core_base::jj::ConflictDiagnostic {
+    mut diagnostic: crate::jj::ConflictDiagnostic,
+    carry: &crate::jj::ResolutionCarry,
+) -> crate::jj::ConflictDiagnostic {
     for (path, _) in &carry.paths {
         match diagnostic
             .incoming
             .iter_mut()
             .find(|file| &file.path == path)
         {
-            Some(file) => {
-                file.classification = cairn_core_base::jj::IncomingClassification::Conflicting
-            }
-            None => diagnostic.incoming.push(cairn_core_base::jj::IncomingFile {
+            Some(file) => file.classification = crate::jj::IncomingClassification::Conflicting,
+            None => diagnostic.incoming.push(crate::jj::IncomingFile {
                 path: path.clone(),
                 status: "C".to_string(),
-                classification: cairn_core_base::jj::IncomingClassification::Conflicting,
+                classification: crate::jj::IncomingClassification::Conflicting,
             }),
         }
     }
@@ -7278,7 +7204,7 @@ fn build_preparation_heal_refused_note(
     base_branch: &str,
     base_commit: &str,
     purpose: PreparationPurpose,
-    refusal: &cairn_core_base::jj::HealRefusal,
+    refusal: &crate::jj::HealRefusal,
 ) -> String {
     format!(
         "⛔ BLOCKING [Base branch update] Your {} needed `{branch}` on its current base \
@@ -7320,7 +7246,7 @@ pub(super) mod tests;
 #[cfg(any(test, feature = "test-utils"))]
 pub mod testing {
     use super::*;
-    use cairn_core_base::storage::DbError;
+    use crate::storage::DbError;
     #[allow(unused_imports)]
     use std::collections::HashMap;
     use std::sync::{Mutex, OnceLock};
@@ -7348,7 +7274,7 @@ pub mod testing {
         pub _repo: TempDir,
         pub workspaces: TempDir,
         pub repo: PathBuf,
-        pub jj: cairn_core_base::jj::JjEnv,
+        pub jj: crate::jj::JjEnv,
         pub store: PathBuf,
         pub db: Arc<LocalDb>,
         pub orch: Orchestrator,
@@ -7380,15 +7306,15 @@ pub mod testing {
     }
 
     pub async fn harness(bin: &str, name: &str) -> Harness {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::SearchIndex;
+        use crate::db::DbState;
+        use crate::services::testing::TestServicesBuilder;
+        use crate::storage::SearchIndex;
 
         let home = tempfile::tempdir().unwrap();
         let repo = tempfile::tempdir().unwrap();
         let workspaces = tempfile::tempdir().unwrap();
-        let jj = cairn_core_base::jj::environment(bin, home.path());
-        let store = cairn_core_base::jj::project_store_dir(home.path(), repo.path());
+        let jj = crate::jj::environment(bin, home.path());
+        let store = crate::jj::project_store_dir(home.path(), repo.path());
         let main_ws = workspaces.path().join("main-line");
         let branch_ws = workspaces.path().join("branch");
         // `main` holding shared.txt, the store over it, and a workspace each
@@ -7407,28 +7333,14 @@ pub mod testing {
                 git(repo, &["config", "user.name", "Cairn tests"]);
                 git(repo, &["add", "-A"]);
                 git(repo, &["commit", "-q", "-m", "base"]);
-                cairn_core_base::jj::ensure_project_store(jj, &layout.store, repo).unwrap();
+                crate::jj::ensure_project_store(jj, &layout.store, repo).unwrap();
                 let [main_ws, branch_ws] = &layout.workspaces[..] else {
                     unreachable!("two workspaces")
                 };
-                cairn_core_base::jj::add_workspace(
-                    jj,
-                    &layout.store,
-                    main_ws,
-                    MAIN_LINE,
-                    "main",
-                    None,
-                )
-                .unwrap();
-                cairn_core_base::jj::add_workspace(
-                    jj,
-                    &layout.store,
-                    branch_ws,
-                    BRANCH,
-                    "main",
-                    None,
-                )
-                .unwrap();
+                crate::jj::add_workspace(jj, &layout.store, main_ws, MAIN_LINE, "main", None)
+                    .unwrap();
+                crate::jj::add_workspace(jj, &layout.store, branch_ws, BRANCH, "main", None)
+                    .unwrap();
             },
         )
         .materialize(&cairn_vcs::jj::testing::VcsLayout {
@@ -7438,7 +7350,7 @@ pub mod testing {
             workspaces: vec![main_ws.clone(), branch_ws.clone()],
         });
 
-        let db = Arc::new(cairn_core_base::storage::migrated_test_db(name).await);
+        let db = Arc::new(crate::storage::migrated_test_db(name).await);
         let repo_sql = repo.path().to_string_lossy().replace('\'', "''");
         db.execute_script(format!(
             "INSERT INTO projects (id, workspace_id, name, key, repo_path, default_branch, created_at, updated_at)
@@ -7488,10 +7400,10 @@ pub mod testing {
             file: &str,
             content: &str,
         ) -> String {
-            let _ = cairn_core_base::jj::update_stale(&self.jj, workspace);
+            let _ = crate::jj::update_stale(&self.jj, workspace);
             std::fs::write(workspace.join(file), content).unwrap();
             let message = format!("edit {file}");
-            if let Err(error) = cairn_core_base::jj::seal(&self.jj, workspace, &message, None) {
+            if let Err(error) = crate::jj::seal(&self.jj, workspace, &message, None) {
                 // An installed advance moved the bookmark past this workspace and
                 // seal refuses from behind its tip: commit on the tip instead.
                 let error = error.to_string();
@@ -7500,13 +7412,13 @@ pub mod testing {
                     .run(workspace, &["new", bookmark], "start on the bookmark tip")
                     .unwrap();
                 std::fs::write(workspace.join(file), content).unwrap();
-                cairn_core_base::jj::seal(&self.jj, workspace, &message, None).unwrap();
+                crate::jj::seal(&self.jj, workspace, &message, None).unwrap();
             }
             self.tip(bookmark)
         }
 
         pub fn tip(&self, bookmark: &str) -> String {
-            cairn_core_base::jj::bookmark_commit(&self.jj, &self.store, bookmark).unwrap()
+            crate::jj::bookmark_commit(&self.jj, &self.store, bookmark).unwrap()
         }
 
         pub fn set_bookmark(&self, bookmark: &str, revision: &str) {
@@ -7620,7 +7532,7 @@ pub mod testing {
         },
         Dependents,
         Compute {
-            allowance: cairn_core_base::jj::ComputeBudget,
+            allowance: crate::jj::ComputeBudget,
         },
         Timeout {
             phase: String,

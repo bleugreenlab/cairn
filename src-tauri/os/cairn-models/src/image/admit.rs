@@ -1,9 +1,15 @@
+//! Admission: whether an offer, over the wire that carries it, can honour a
+//! request, and the lowerings it takes to.
+
 use cairn_models_types::catalog::Wire;
 use cairn_models_types::image::{ImageCapabilities, Lowering, Ratio, Support};
 
 use crate::image_wire::sniff;
 use crate::interface::image::{ImageError, ImageFeature, ImageRequest, ImageShape};
 
+/// What a wire has a field for. A declaration can only be honoured where
+/// its wire carries it: there is no native label or orientation field
+/// anywhere, so those are only ever lowerings.
 struct Carries {
     aspect: bool,
     pixels: bool,
@@ -25,6 +31,8 @@ fn carries(wire: Wire) -> Carries {
             native_edit: true,
             mask: true,
         },
+        // Codex draws from its prompt and attached images alone; every
+        // other wire carries no image request at all.
         Wire::CodexAppServer
         | Wire::OpenAiChatCompletions
         | Wire::AnthropicMessages
@@ -64,6 +72,7 @@ fn ratios(ratios: &[Ratio]) -> String {
         .join(", ")
 }
 
+/// What any request must be, whatever offer it goes to.
 pub fn request_problems(request: &ImageRequest) -> Result<(), ImageError> {
     if request.prompt.trim().is_empty() {
         return Err(ImageError::InvalidRequest(
@@ -101,6 +110,15 @@ pub fn request_problems(request: &ImageRequest) -> Result<(), ImageError> {
     Ok(())
 }
 
+/// Check every feature of `request` against `capabilities` as `wire` carries
+/// them, in order: count, shape, edit and mask, then input images and
+/// labels. Returns the lowerings it takes, in the order they compose: the
+/// edit, the labels, then the orientation.
+///
+/// A declaration the wire cannot carry (a native label, a native
+/// orientation, an aspect ratio or a mask on a wire without one, a lowering
+/// in a feature it does not lower) is refused like an unsupported feature,
+/// never treated as honoured.
 pub fn admit(
     capabilities: &ImageCapabilities,
     wire: Wire,
@@ -258,6 +276,9 @@ pub fn admit(
         }
     }
 
+    // An edit's base is an input image wherever it goes: the first part of
+    // an Images edit, or reference 1 on a wire that has only references. So
+    // it counts against the same limit the references do.
     let mut label_lowering = None;
     let inputs = request.references.len() + usize::from(request.edit.is_some());
     if !request.references.is_empty() || request.edit.is_some() {
@@ -270,6 +291,7 @@ pub fn admit(
                     "this offer takes no reference images",
                 ))
             }
+            // Only an edit is left, and its base was admitted above.
             None => 1,
         };
         if inputs > max {

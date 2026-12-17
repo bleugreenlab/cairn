@@ -554,7 +554,7 @@ fn write_targets(run: &ServiceRun, payload: &Value) -> Vec<String> {
 /// Whether `run_id`'s job is a service job. A run no database knows is not
 /// one; the ownership fences answer for unknown runs.
 async fn run_belongs_to_a_service(orch: &Orchestrator, run_id: &str) -> Result<bool, String> {
-    let Ok(db) = cairn_core_base::routing::routing_db_for_id(&orch.db, run_id).await else {
+    let Ok(db) = crate::execution::routing::routing_db_for_id(&orch.db, run_id).await else {
         return Ok(false);
     };
     let config = db

@@ -1,13 +1,35 @@
+//! What the page-call policy admits: the programs a page's code may run, where
+//! each resolves, and which directory trees each needs to read.
+//!
+//! A page's service call may run code ([`crate::SandboxPolicy::for_page_call`]).
+//! Its reads are an allowlist, so every program it runs has to be named as a
+//! root, and that is the one place the allowlist could grow in a way nobody
+//! chose. The rule ([`validate_root`]): a root is the tool's own tree wherever
+//! it resolves, even inside a Cairn home (a headless executor's pinned bun lives
+//! under `<home>/tools/bun/<version>/`), but never a home itself or anything that
+//! contains one, never a home's `bin/` (which holds the `cairn` CLI), `tools/`
+//! or `tool-cache/` as a whole, and never a tree holding a credential or a
+//! database. A program whose tree breaks the rule is refused, never admitted
+//! with a wider allowlist.
+//!
+//! Python runs as `python3 -c`, the run tool's own fallback, never through
+//! `uv`: a page-call batch is offline and has no dependencies to resolve, so
+//! `uv` would add a binary, a cache and a managed-python tree to the allowlist
+//! and buy nothing.
+
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 use crate::OperatorCredentialFloor;
 
-// WHY: python3 runs directly, never through uv, so the batch's read roots gain no uv binary, cache,
-// or managed-python tree.
+/// Every program a page-call batch item may execute, as the run tool names
+/// them: `bun` for TypeScript and JavaScript, `python3` for Python, `sh` for a
+/// `command`.
 pub const PAGE_CALL_PROGRAMS: [&str; 3] = ["bun", "python3", "sh"];
 
+/// File names that mark a directory tree as holding Cairn state an
+/// interpreter root must never expose.
 const FORBIDDEN_NAMES: [&str; 4] = [
     cairn_common::auth::OPERATOR_SECRET_FILE,
     "mcp_auth_secret",
@@ -15,18 +37,28 @@ const FORBIDDEN_NAMES: [&str; 4] = [
     "credential",
 ];
 
+/// Directories directly in a Cairn home that are never a root as a whole.
 const FORBIDDEN_HOME_CHILDREN: [&str; 3] = ["bin", "tools", "tool-cache"];
 
+/// How deep a root inside a Cairn home is searched for forbidden files, and
+/// how many entries the search may visit before it refuses for want of an
+/// answer.
 const ROOT_SEARCH_DEPTH: usize = 8;
 const ROOT_SEARCH_ENTRIES: usize = 50_000;
 
+/// One program resolved for a page-call batch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedProgram {
+    /// The name a batch item executes.
     pub program: String,
+    /// Where it resolves after following every symlink and shim link.
     pub path: PathBuf,
+    /// The trees it reads, each checked by [`validate_root`].
     pub roots: Vec<PathBuf>,
 }
 
+/// Resolve `program` on this process's `PATH`, which is the `PATH` an
+/// executor's batch items resolve on.
 pub fn resolve_program(program: &str) -> Result<ResolvedProgram, String> {
     resolve_program_on(
         program,
@@ -97,6 +129,8 @@ fn is_executable(path: &Path) -> bool {
     path.is_file()
 }
 
+/// Whether `root` may be read by a page-call batch, given every Cairn home on
+/// the machine.
 pub fn validate_root(root: &Path, homes: &[PathBuf]) -> Result<(), String> {
     if !root.is_absolute() || root.parent().is_none() {
         return Err(format!("{} cannot be a read root", root.display()));
@@ -165,6 +199,8 @@ fn forbidden_file_beneath(root: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+/// The prefix a Python interpreter loads its standard library from, asked of
+/// the interpreter itself and memoized by the binary's identity.
 fn python_base_prefix(python: &Path) -> Result<PathBuf, String> {
     static PREFIXES: Mutex<Option<HashMap<FileIdentity, PathBuf>>> = Mutex::new(None);
     let identity = FileIdentity::of(python)?;
@@ -203,6 +239,8 @@ fn python_base_prefix(python: &Path) -> Result<PathBuf, String> {
     Ok(prefix)
 }
 
+/// A file as the kernel identifies it: an update in place, a replacement and a
+/// relink all change it.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct FileIdentity {
     path: PathBuf,
@@ -232,6 +270,8 @@ impl FileIdentity {
     }
 }
 
+/// The sha256 of a file, memoized by its identity, so a fingerprint that is
+/// recomputed before every spawn hashes an interpreter only when it changed.
 fn file_digest(path: &Path) -> Result<String, String> {
     static DIGESTS: Mutex<Option<HashMap<FileIdentity, String>>> = Mutex::new(None);
     let identity = FileIdentity::of(path)?;
@@ -253,6 +293,11 @@ fn file_digest(path: &Path) -> Result<String, String> {
     Ok(digest)
 }
 
+/// The `PageCallPolicy` invalidation input: everything that could widen what a
+/// page-call batch reads, as text that moves whenever any of it does. The
+/// system and shell roots, the profile shape, and each program's resolved
+/// path, digest and roots (or why it does not resolve). `None` only where no
+/// page-call policy exists at all.
 pub fn policy_input() -> Option<String> {
     let shape = profile_shape()?;
     let mut out = format!("shape:\n{shape}\n");
@@ -278,6 +323,8 @@ pub fn policy_input() -> Option<String> {
     Some(out)
 }
 
+/// The page-call policy this build installs, for a canonical directory and
+/// port, so a change to the generator moves the fingerprint.
 fn profile_shape() -> Option<String> {
     let mut policy = crate::SandboxPolicy::for_page_call(
         Path::new("/cairn/containment/page-call"),
@@ -302,10 +349,16 @@ fn profile_shape() -> Option<String> {
     }
 }
 
-// WHY: short, because a unix socket path under TMPDIR must fit sun_path.
+/// The names a page-call spawn's own directories take beneath its batch
+/// directory: its `HOME` and its `TMPDIR`. Short, because a unix socket path
+/// beneath `TMPDIR` has little room (cairn/5497).
 pub const HOME_DIR: &str = ".h";
 pub const TMP_DIR: &str = ".t";
 
+/// The whole environment a page-call spawn starts with, before the Cairn run
+/// variables the executor adds: a `PATH` of the programs' own directories and
+/// the system binaries, `HOME` and `TMPDIR` inside the batch directory, and a
+/// locale. Nothing the executor inherited.
 pub fn base_env(dir: &Path, programs: &[ResolvedProgram]) -> Vec<(String, String)> {
     let mut path: Vec<String> = Vec::new();
     for program in programs {
@@ -333,6 +386,7 @@ pub fn base_env(dir: &Path, programs: &[ResolvedProgram]) -> Vec<(String, String
     ]
 }
 
+/// Create a batch directory's own `HOME` and `TMPDIR`.
 pub fn prepare_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::create_dir_all(dir.join(HOME_DIR))?;
     std::fs::create_dir_all(dir.join(TMP_DIR))
@@ -395,6 +449,7 @@ mod tests {
         assert_eq!(resolved.path, real);
         assert_eq!(resolved.roots, vec![bundle.clone()]);
 
+        // A copy in the home's own bin/ would make the whole bin/ a root.
         std::fs::remove_file(shims.join("bun")).unwrap();
         std::fs::copy(&real, shims.join("bun")).unwrap();
         resolve_program_on("bun", Some(shims.as_os_str()), &floor).unwrap_err();

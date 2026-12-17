@@ -1,3 +1,16 @@
+//! What the window-drain fit reads (`cairn_models_types::drain`): every
+//! account's usage-window readings, the account-attributed token rollup
+//! priced at list rates per component, and the plan periods.
+//!
+//! Rollup rows are grouped by (account, hour, backend, model) and priced
+//! through [`crate::pricing`], each component at its prompt-length tier, so
+//! Haiku's long-prompt rate is respected. Thinking tokens are a subset of
+//! output tokens (both providers report reasoning inside output), so they are
+//! never priced again. A row whose model has no price, or whose model's maker
+//! is not the account's provider (an `opus`-keyed row on a Codex account), is
+//! left out and counted in [`DrainInputs::dropped`]. Rows attributed to no
+//! account (folded before the rollup carried one) are not read at all.
+
 use std::collections::{BTreeMap, HashMap};
 
 use cairn_db::storage::usage_readings::list_usage_readings;
@@ -11,6 +24,7 @@ use cairn_models_types::identity;
 use crate::pricing::{self, TieredUsage};
 use crate::subscriptions::plan_periods;
 
+/// The backend whose subscriptions serve a maker's models.
 fn maker_backend(maker: &str) -> Option<&'static str> {
     match maker {
         "anthropic" => Some("claude"),
@@ -19,6 +33,7 @@ fn maker_backend(maker: &str) -> Option<&'static str> {
     }
 }
 
+/// How far the fit's inputs currently reach.
 pub async fn drain_watermark(db: &LocalDb) -> DbResult<Watermark> {
     let reading_id = db
         .query_opt_i64("SELECT MAX(id) FROM usage_window_readings", ())
@@ -85,14 +100,20 @@ async fn rollup_rows(db: &LocalDb) -> DbResult<Vec<RollupRow>> {
     .await
 }
 
+/// A model a caller named, resolved to the generation it is priced as.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ListPrice {
     pub canonical: &'static str,
     pub rates: Rates,
 }
 
+/// The list price of a model a caller names: a concrete id or a bare alias,
+/// resolved through the identity table exactly as stored usage is (a bare
+/// Claude alias prices as the generation it runs), at its base tier. `None`
+/// for a model with no canonical id or no price row, so an unknown version
+/// is refused rather than priced as some other generation of its family.
 pub fn list_price(model: &str) -> Option<ListPrice> {
-    // WHY: Try Codex first because canonical_model already falls back to Claude offers.
+    // Codex first: `canonical_model` falls back to Claude's offers itself.
     let canonical = pricing::canonical_model("codex", model)?;
     let [input, cache_read, cache_write, output] = pricing::base_rates(canonical)?;
     Some(ListPrice {
@@ -106,6 +127,9 @@ pub fn list_price(model: &str) -> Option<ListPrice> {
     })
 }
 
+/// How far back [`current_readings`] reads before each account's oldest
+/// latest reading: the longest window (a week) and the day its burn is read
+/// over.
 const CURRENT_HORIZON_SECS: i64 = 8 * 24 * 3600;
 
 fn reading_of(row: cairn_db::storage::usage_readings::UsageWindowReadingRow) -> Reading {
@@ -122,6 +146,11 @@ fn reading_of(row: cairn_db::storage::usage_readings::UsageWindowReadingRow) -> 
     }
 }
 
+/// The readings that say what each window holds now: per account, everything
+/// from [`CURRENT_HORIZON_SECS`] before the oldest of its series' latest
+/// readings, which spans every series' current instance. This is read live on
+/// each capacity read, apart from the fit, so a reading that lands between
+/// refits is served at once.
 pub async fn current_readings(db: &LocalDb) -> DbResult<Vec<Reading>> {
     let horizons = db
         .query_all(
@@ -150,6 +179,7 @@ fn token_count(usage: &TieredUsage) -> f64 {
     (usage.all.prompt() + usage.all.output) as f64
 }
 
+/// Read the fit's inputs as they stand at `now`.
 pub async fn drain_inputs(db: &LocalDb, now: i64) -> DbResult<DrainInputs> {
     let plans: Vec<PlanSpan> = plan_periods(db)
         .await?
@@ -192,6 +222,7 @@ pub async fn drain_inputs(db: &LocalDb, now: i64) -> DbResult<DrainInputs> {
 
     let mut spend = Vec::new();
     let mut dropped: BTreeMap<(String, String, &'static str), f64> = BTreeMap::new();
+    // Each family's newest canonical model, whose rates price a named spend.
     let mut newest: BTreeMap<String, (i64, &'static str)> = BTreeMap::new();
     for row in rollup_rows(db).await? {
         let model = row.model.clone().unwrap_or_default();
@@ -334,10 +365,13 @@ mod tests {
         let db = seeded().await;
         let inputs = drain_inputs(&db, 9_000).await.unwrap();
 
+        // Readings arrive as used percent.
         assert_eq!(inputs.readings.len(), 1);
         assert_eq!(inputs.readings[0].used_pct, 30.0);
         assert_eq!(inputs.readings[0].duration_mins, Some(10080));
 
+        // The opus-keyed alias row and the concrete one are one family, each
+        // priced exactly as the price table prices it.
         let opus: Vec<&Spend> = inputs.spend.iter().filter(|s| s.family == "opus").collect();
         assert_eq!(opus.len(), 2);
         let concrete = TieredUsage {
@@ -356,8 +390,10 @@ mod tests {
             .unwrap()
             .mix;
         assert!((priced.usd.total() - expected).abs() < 1e-12);
+        // Thinking tokens are inside output, never added.
         assert_eq!(priced.tokens.output, 2000.0);
 
+        // Haiku's long-prompt part is priced at its long tier.
         let haiku = inputs.spend.iter().find(|s| s.family == "haiku").unwrap();
         let long = TieredUsage {
             all: pricing::Components {
@@ -376,6 +412,8 @@ mod tests {
         let expected = pricing::cost_usd("claude", Some("claude-haiku-5-5"), &long);
         assert!((haiku.mix.usd.total() - expected).abs() < 1e-12);
 
+        // An Opus row on the Codex account and an unknown model are left out
+        // and counted; an unattributed row is not read at all.
         let reasons: Vec<(&str, &str, f64)> = inputs
             .dropped
             .iter()
@@ -397,6 +435,7 @@ mod tests {
             1
         );
 
+        // Plans come from the periods; rates from each family's newest model.
         assert_eq!(inputs.plans.len(), 3);
         let open = inputs
             .plans
@@ -419,8 +458,10 @@ mod tests {
         assert_eq!(current.canonical, "claude-opus-5.5");
         assert_eq!(legacy.canonical, "claude-opus-4.1");
         assert_ne!(current.rates, legacy.rates);
+        // A bare alias is the generation it runs; Codex models resolve too.
         assert_eq!(list_price("opus").unwrap(), current);
         assert_eq!(list_price("gpt-6.1-sol").unwrap().canonical, "gpt-6.1-sol");
+        // An unknown version is refused, not priced as another Opus.
         assert!(list_price("claude-opus-99-7").is_none());
     }
 
@@ -451,6 +492,7 @@ mod tests {
                 .unwrap();
         }
         let readings = current_readings(&db).await.unwrap();
+        // Eight days before the latest: the reading from day 0 is left behind.
         assert_eq!(
             readings.iter().map(|r| r.used_pct).collect::<Vec<_>>(),
             [20.0, 30.0, 40.0]

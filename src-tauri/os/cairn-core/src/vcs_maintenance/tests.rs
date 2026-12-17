@@ -1,5 +1,5 @@
 use super::*;
-use cairn_core_base::jj::NamespaceRefs;
+use crate::jj::NamespaceRefs;
 
 #[test]
 fn production_holds_reclaimed_objects_for_five_minutes() {
@@ -135,7 +135,7 @@ fn the_operators_git_busies_the_object_store_but_a_leftover_packed_refs_lock_doe
 
 mod rows {
     use super::super::*;
-    use cairn_core_base::storage::{MigrationRunner, TURSO_MIGRATIONS};
+    use crate::storage::{MigrationRunner, TURSO_MIGRATIONS};
     use tempfile::TempDir;
 
     /// The rebuild that widens `kind` keeps every row a running installation
@@ -298,10 +298,10 @@ fn a_branch_is_finished_only_by_records_with_nothing_still_holding_it() {
 
 mod pass {
     use super::super::*;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::jj::tests::{git, git_stdout, init_project, jj_bin};
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::db::DbState;
+    use crate::jj::tests::{git, git_stdout, init_project, jj_bin};
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use std::sync::Arc;
     use tempfile::TempDir;
 
@@ -339,9 +339,9 @@ mod pass {
         let repo = temp.path().join("repo");
         std::fs::create_dir_all(&repo).unwrap();
         init_project(&repo);
-        let store = cairn_core_base::jj::project_store_dir(&config_dir, &repo);
-        let jj = cairn_core_base::jj::JjEnv::resolve(&bin, &config_dir);
-        cairn_core_base::jj::ensure_project_store(&jj, &store, &repo).unwrap();
+        let store = crate::jj::project_store_dir(&config_dir, &repo);
+        let jj = crate::jj::JjEnv::resolve(&bin, &config_dir);
+        crate::jj::ensure_project_store(&jj, &store, &repo).unwrap();
         orch.db
             .local
             .execute(
@@ -488,7 +488,7 @@ mod pass {
             eprintln!("skipping the view-sweep prune test: jj not resolvable");
             return;
         };
-        let jj = cairn_core_base::jj::environment(&fx.orch.jj_binary_path, &fx.orch.config_dir);
+        let jj = crate::jj::environment(&fx.orch.jj_binary_path, &fx.orch.config_dir);
         let jj_at = |args: &[&str], timestamp: Option<&str>| {
             let mut command = cairn_platform::env::command(jj.binary_path());
             command.current_dir(&fx.project.store).args(args);
@@ -666,19 +666,18 @@ mod pass {
             eprintln!("skipping truncation lock test: jj not resolvable");
             return;
         };
-        let jj = cairn_core_base::jj::environment(&fx.orch.jj_binary_path, &fx.orch.config_dir);
+        let jj = crate::jj::environment(&fx.orch.jj_binary_path, &fx.orch.config_dir);
         std::thread::sleep(Duration::from_millis(20));
         let cutoff = SystemTime::now();
         std::thread::sleep(Duration::from_millis(20));
         for name in ["one", "two"] {
-            cairn_core_base::jj::create_bookmark_at(&jj, &fx.project.store, name, &fx.commit)
-                .unwrap();
+            crate::jj::create_bookmark_at(&jj, &fx.project.store, name, &fx.commit).unwrap();
         }
         let deadline = Instant::now() + Duration::from_secs(600);
         let mut prepared = {
             let store = fx.project.store.clone();
             tokio::task::spawn_blocking(move || {
-                cairn_core_base::jj::prepare_operation_log_truncation(&store, cutoff, deadline)
+                crate::jj::prepare_operation_log_truncation(&store, cutoff, deadline)
             })
             .await
             .unwrap()
@@ -698,10 +697,8 @@ mod pass {
             .unwrap();
         let heads = op_heads(&fx.project.store);
 
-        cairn_core_base::jj::in_place_blocking(|| {
-            truncate_under_lock(&guard, &mut prepared, deadline)
-        })
-        .unwrap_err();
+        crate::jj::in_place_blocking(|| truncate_under_lock(&guard, &mut prepared, deadline))
+            .unwrap_err();
 
         assert_eq!(op_heads(&fx.project.store), heads);
         assert!(guard.phase_names().is_empty());
@@ -717,15 +714,11 @@ mod pass {
             )
             .await
             .unwrap();
-        let truncation = cairn_core_base::jj::in_place_blocking(|| {
-            truncate_under_lock(&own, &mut prepared, deadline)
-        })
-        .expect("under its own store's lock the truncation runs");
+        let truncation =
+            crate::jj::in_place_blocking(|| truncate_under_lock(&own, &mut prepared, deadline))
+                .expect("under its own store's lock the truncation runs");
         assert_eq!(truncation.reparented, 2);
-        assert_eq!(
-            own.phase_names(),
-            cairn_core_base::jj::TRUNCATION_FINISH_PHASES
-        );
+        assert_eq!(own.phase_names(), crate::jj::TRUNCATION_FINISH_PHASES);
         assert_ne!(op_heads(&fx.project.store), heads);
     }
 
@@ -741,7 +734,7 @@ mod pass {
             eprintln!("skipping finished-bookmark sweep test: jj not resolvable");
             return;
         };
-        let jj = cairn_core_base::jj::environment(&fx.orch.jj_binary_path, &fx.orch.config_dir);
+        let jj = crate::jj::environment(&fx.orch.jj_binary_path, &fx.orch.config_dir);
         let store = &fx.project.store;
         jj.run(
             store,
@@ -773,9 +766,9 @@ mod pass {
             .unwrap()
             .trim()
             .to_string();
-        cairn_core_base::jj::create_bookmark_at(&jj, store, "agent/landed", &fx.commit).unwrap();
-        cairn_core_base::jj::create_bookmark_at(&jj, store, "agent/moved", &after_landing).unwrap();
-        cairn_core_base::jj::create_bookmark_at(&jj, store, "agent/live", &fx.commit).unwrap();
+        crate::jj::create_bookmark_at(&jj, store, "agent/landed", &fx.commit).unwrap();
+        crate::jj::create_bookmark_at(&jj, store, "agent/moved", &after_landing).unwrap();
+        crate::jj::create_bookmark_at(&jj, store, "agent/live", &fx.commit).unwrap();
 
         let resolved = unix_now() - 40 * DAY as i64;
         fx.orch
@@ -817,7 +810,7 @@ mod pass {
         );
         assert_eq!(report.remaining, 0);
         assert_eq!(report.holds, 1);
-        let local = cairn_core_base::jj::local_bookmark_names(store).unwrap();
+        let local = crate::jj::local_bookmark_names(store).unwrap();
         assert!(!local.contains("agent/landed"));
         assert!(
             local.contains("agent/moved"),

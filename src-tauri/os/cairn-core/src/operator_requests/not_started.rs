@@ -158,7 +158,7 @@ pub(crate) async fn tell(
         let Some(guard) = durable_suspend::claim_resolver(orch, &record.id) else {
             continue;
         };
-        let handed = match cairn_core_base::run_context::lookup_home_uri_by_run_id(
+        let handed = match crate::callback::run_context::lookup_home_uri_by_run_id(
             &orch.db.local,
             &record.run_id,
         )

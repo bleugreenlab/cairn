@@ -105,13 +105,13 @@ impl MergeRules {
         if cairn_vcs::parse_gate::parse_failure(path, &merged).is_some() {
             return None;
         }
-        let text = |value: &str| cairn_core_base::jj::FileContent::Text(value.to_string());
+        let text = |value: &str| crate::jj::FileContent::Text(value.to_string());
         let holds = |side: &str| {
-            cairn_core_base::jj::assess_whole_file_restore(&cairn_core_base::jj::MergeSides {
+            crate::jj::assess_whole_file_restore(&crate::jj::MergeSides {
                 base: text(base),
                 ours: text(&merged),
                 theirs: text(side),
-            }) == cairn_core_base::jj::RestoreVerdict::Lossless
+            }) == crate::jj::RestoreVerdict::Lossless
         };
         (holds(theirs) && holds(ours)).then_some(merged)
     }
@@ -202,7 +202,7 @@ pub(crate) fn path_matches(globs: &[String], path: &str) -> bool {
 /// keeps the line merge and no identifier is bound.
 pub fn landing_settings_at(
     config: &ProjectConfigSource<'_>,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     rev: &str,
 ) -> LandingSettings {
@@ -248,7 +248,7 @@ pub fn landing_settings_at(
 /// The structural merges declared at `rev`.
 pub(crate) fn merge_rules_at(
     config: &ProjectConfigSource<'_>,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &crate::jj::JjEnv,
     store: &Path,
     rev: &str,
 ) -> MergeRules {

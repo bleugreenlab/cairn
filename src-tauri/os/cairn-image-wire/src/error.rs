@@ -1,13 +1,20 @@
+//! The one error every image wire returns.
+
 use serde_json::Value;
 
 #[derive(Debug, Clone, thiserror::Error, PartialEq, Eq)]
 pub enum ImageWireError {
     #[error("image request timed out")]
     Timeout,
+    /// The request could not be built (a bad header, an unencodable form).
     #[error("image request is invalid: {0}")]
     InvalidRequest(String),
+    /// The request never got an HTTP answer.
     #[error("{0}")]
     Transport(String),
+    /// The provider answered with an error status. `code` is the provider's
+    /// own error code when its body carried one (`moderation_blocked`,
+    /// OpenRouter's numeric `402`), `message` its sentence or else the body.
     #[error("HTTP {status}: {message}")]
     Http {
         status: u16,
@@ -19,6 +26,9 @@ pub enum ImageWireError {
 }
 
 impl ImageWireError {
+    /// An error status with `body`, read as `{"error": {"code", "message"}}`
+    /// when it is that shape and kept verbatim when it is not: an
+    /// unrecognised body is still evidence.
     pub fn from_status(status: u16, body: &str) -> Self {
         let parsed = serde_json::from_str::<Value>(body).ok();
         let error = parsed

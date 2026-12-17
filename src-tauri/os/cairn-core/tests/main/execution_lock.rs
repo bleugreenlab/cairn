@@ -9,7 +9,7 @@ use crate::common;
 use std::sync::Arc;
 
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_core::internal::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;
 

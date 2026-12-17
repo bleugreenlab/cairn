@@ -1,11 +1,23 @@
+//! Run the delegated-packet backfill on a COPY of a live database set and
+//! measure what a packet status change costs afterwards (cairn/5597).
+//!
+//! Migrates the copy, folds its log, runs `delegated_packets::run_backfill`
+//! and reports its time and log growth. It then takes the execution with the
+//! most packets, folds again, changes one of its packets' status through
+//! `delegated_packets::update_db`, and reports how many bytes that one change
+//! added to the logical log.
+//!
+//! Writes to the database it is given. Never point it at the live set.
+//!
+//! Usage:
+//!   cargo run -p cairn-workflow --example packet_backfill_clone -- <db>
+
 use std::time::{Duration, Instant};
 
 use cairn_workflow::delegated_packets::{self, PacketChange};
 use cairn_workflow::models::DelegatedStatus;
 use cairn_workflow::storage::{DrainBudget, LocalDb, RowExt};
 
-// WHY: this writes to the database it is given, so run it only on a copy,
-// never on the live set.
 #[tokio::main]
 async fn main() {
     let Some(path) = std::env::args().nth(1) else {

@@ -1,3 +1,13 @@
+//! A hermetic stand-in for the Anthropic Messages API, the egress trap, and a
+//! stand-in for Cairn's HTTP MCP server.
+//!
+//! One loopback listener plays two parts. As `ANTHROPIC_BASE_URL` it answers
+//! `POST /v1/messages` (the CLI adds `?beta=true`) with an SSE stream whose
+//! shape is chosen per request from a queue of [`Mode`]s. As `HTTPS_PROXY`
+//! it records and refuses every `CONNECT` (and every absolute-URL request), so
+//! any traffic the CLI tries to send off the machine is recorded rather than
+//! sent. A case asserts that record is empty.
+
 use std::collections::VecDeque;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -6,40 +16,61 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{json, Value};
 
+/// The text a [`Mode::Text`] turn streams, in [`TEXT_CHUNKS`].
 pub const FAKE_TEXT: &str = "Hello from the fake";
 const TEXT_CHUNKS: [&str; 3] = ["Hello", " from the", " fake"];
+/// The thinking a [`Mode::Text`] turn streams before its text.
 pub const FAKE_THINKING: &str = "Weighing the fake";
 
+/// The usage every streamed answer reports: `message_start` carries the
+/// input side, `message_delta` the output.
 pub const USAGE_INPUT: u32 = 12;
 pub const USAGE_CACHE_READ: u32 = 5;
 pub const USAGE_CACHE_CREATION: u32 = 3;
 pub const USAGE_OUTPUT: u32 = 7;
 
+/// The schema a structured call constrains its answer to, and the input the
+/// fake's `StructuredOutput` call fills it with.
 pub const STRUCTURED_SCHEMA: &str =
     r#"{"type":"object","required":["answer"],"properties":{"answer":{"type":"string"}}}"#;
 pub const STRUCTURED_INPUT: &str = r#"{"answer":"forty-two"}"#;
 
+/// The id of the tool call a [`Mode::Tool`] answer makes.
 pub const TOOL_USE_ID: &str = "toolu_contract_1";
 
+/// How the fake answers one `POST /v1/messages`.
 #[derive(Debug, Clone)]
 pub enum Mode {
+    /// Stream [`FAKE_THINKING`] then [`FAKE_TEXT`], and end the turn.
     Text,
     Reply(&'static str),
+    /// Stream a text delta every 250 ms until the client hangs up.
     Slow,
+    /// One call to the offered tool `name` with `args`, while the request
+    /// carries no tool result yet; otherwise a [`Mode::Text`] answer.
     Tool {
         name: &'static str,
         args: &'static str,
     },
+    /// One `StructuredOutput` call carrying [`STRUCTURED_INPUT`], while the
+    /// request offers that tool and carries no tool result yet.
     StructuredOutput,
+    /// A read sibling followed by a run sibling in one assistant message.
     SiblingTools,
+    /// Refuse with this HTTP status. With `rate_limit_headers`, the
+    /// `anthropic-ratelimit-unified-*` set rides along, its status
+    /// `unified_status`.
     Http {
         status: u16,
         rate_limit_headers: bool,
         unified_status: &'static str,
     },
+    /// A [`Mode::Text`] answer carrying the unified rate-limit headers at
+    /// `allowed_warning`.
     RateLimitHeaders,
 }
 
+/// One request the fake answered (egress is kept apart).
 #[derive(Debug, Clone)]
 pub struct Served {
     pub method: String,
@@ -50,15 +81,20 @@ pub struct Served {
 }
 
 impl Served {
+    /// An inference request: a Messages call, not a token count.
     pub fn is_inference(&self) -> bool {
         let path = self.target.split('?').next().unwrap_or_default();
         self.method == "POST" && path == "/v1/messages"
     }
 
+    /// The names of the tools the request offered the model.
     pub fn tools(&self) -> Vec<String> {
         offered_tools(&self.body)
     }
 
+    /// Every `tool_result` block in any message of the request. The CLI's
+    /// last message is not always the one carrying it (it can end with a
+    /// `role: system` message), so all are scanned.
     pub fn tool_results(&self) -> Vec<Value> {
         tool_results(&self.body)
     }
@@ -95,14 +131,18 @@ impl FakeMessages {
         Ok(Self { addr, state })
     }
 
+    /// `ANTHROPIC_BASE_URL`.
     pub fn base_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
+    /// The proxy every non-loopback request is sent through, and refused by.
     pub fn proxy_url(&self) -> String {
         format!("http://{}", self.addr)
     }
 
+    /// Answer the next inference requests with `modes`, in order; afterwards
+    /// [`Mode::Text`].
     pub fn queue(&self, modes: impl IntoIterator<Item = Mode>) {
         self.state.lock().unwrap().queue.extend(modes);
     }
@@ -111,6 +151,7 @@ impl FakeMessages {
         self.state.lock().unwrap().queue = modes.into_iter().collect();
     }
 
+    /// Answer any request carrying this bearer token with a 401.
     pub fn refuse(&self, token: &str) {
         self.state
             .lock()
@@ -123,6 +164,7 @@ impl FakeMessages {
         self.state.lock().unwrap().served.clone()
     }
 
+    /// The inference requests, in order.
     pub fn inference(&self) -> Vec<Served> {
         self.served()
             .into_iter()
@@ -130,17 +172,20 @@ impl FakeMessages {
             .collect()
     }
 
+    /// Whether any request body sent `needle` to the model.
     pub fn sent_to_the_model(&self, needle: &str) -> bool {
         self.served()
             .iter()
             .any(|served| served.body.to_string().contains(needle))
     }
 
+    /// Every attempt to reach anything but this fake.
     pub fn egress(&self) -> Vec<String> {
         self.state.lock().unwrap().egress.clone()
     }
 }
 
+/// The names of the tools a Messages request body offers the model.
 pub fn offered_tools(body: &Value) -> Vec<String> {
     body["tools"]
         .as_array()
@@ -169,7 +214,9 @@ fn now() -> u64 {
         .unwrap_or_default()
 }
 
-// WHY: the CLI builds rate_limit_event from these headers, and only under OAuth.
+/// The `anthropic-ratelimit-unified-*` set the CLI builds its
+/// `rate_limit_event` from (under OAuth only), its overall and five-hour
+/// status `status`.
 fn rate_limit_headers(status: &str) -> Vec<(String, String)> {
     let reset = (now() + 3600).to_string();
     let week = (now() + 3 * 86_400).to_string();
@@ -489,13 +536,19 @@ fn serve(mut stream: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     stream.flush()
 }
 
+/// A streamable-HTTP MCP server offering Cairn's three verbs, answering every
+/// request with plain JSON (no SSE stream).
 pub struct McpStub {
     pub url: String,
+    /// The JSON-RPC methods called, in order, and the bearer each carried.
     calls: Arc<Mutex<Vec<(String, String)>>>,
+    /// Every JSON-RPC message posted, whole, in order.
     bodies: Arc<Mutex<Vec<Value>>>,
     barrier: Arc<Mutex<Option<McpBarrier>>>,
 }
 
+/// A single tools/call cannot answer until the test releases it. Timeouts
+/// bound failures; they never establish the response/interrupt ordering.
 #[derive(Clone)]
 struct McpBarrier {
     entered: crossbeam_channel::Sender<()>,
@@ -526,6 +579,7 @@ impl Drop for McpResponseGate {
     }
 }
 
+/// What every `tools/call` answers.
 pub const MCP_TOOL_TEXT: &str = "contract read ok";
 
 impl McpStub {
@@ -628,7 +682,8 @@ fn serve_mcp(
         }
         reply
     } else {
-        // WHY: Claude Code takes a 405 to a GET as no server-initiated stream.
+        // No server-initiated stream: a GET for one is refused, which the
+        // client takes as "none offered".
         ("405 Method Not Allowed", String::new())
     };
     let mut stream = stream;
@@ -640,8 +695,10 @@ fn serve_mcp(
     stream.flush()
 }
 
+/// The status and body answering one JSON-RPC message.
 fn mcp_reply(method: &str, request: &Value) -> (&'static str, String) {
     let Some(id) = request.get("id").cloned() else {
+        // A notification (`notifications/initialized`): accepted, no body.
         return ("202 Accepted", String::new());
     };
     let answer = match method {

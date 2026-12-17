@@ -1,5 +1,8 @@
 use super::*;
 
+/// Run an advancement DB future to completion from synchronous code, through
+/// [`cairn_db::storage::run_db_blocking`] (which hands a runtime worker's core
+/// off before it blocks).
 pub fn run_advancement_db<T>(
     future: impl Future<Output = Result<T, String>> + Send + 'static,
 ) -> Result<T, String>
@@ -25,6 +28,9 @@ pub async fn load_job_by_id_conn(
         .transpose()
 }
 
+/// Load every job of an issue (across all its executions) in one query. Used by
+/// the review-readiness quiescence predicate, which needs each job's status and
+/// DAG-readiness coordinates.
 pub async fn load_jobs_for_issue_conn(
     conn: &cairn_db::storage::TrackedConnection,
     issue_id: &str,

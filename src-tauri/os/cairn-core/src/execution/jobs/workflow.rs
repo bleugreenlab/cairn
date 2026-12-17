@@ -108,7 +108,7 @@ pub(crate) fn prepare_workflow_run(
                     let dbs = orch.db.clone();
                     let parent_job_id = parent_job_id.clone();
                     async move {
-                        cairn_core_base::routing::owning_db_for_job(&dbs, &parent_job_id)
+                        crate::execution::routing::owning_db_for_job(&dbs, &parent_job_id)
                             .await
                             .map_err(|e| e.to_string())
                     }
@@ -148,7 +148,7 @@ pub(crate) fn prepare_workflow_run(
                     let dbs = orch.db.clone();
                     let project_id = project_id.clone();
                     async move {
-                        cairn_core_base::projects::crud::owning_db(&dbs, &project_id)
+                        crate::projects::crud::owning_db(&dbs, &project_id)
                             .await
                             .map_err(|e| e.to_string())
                     }
@@ -167,8 +167,8 @@ pub(crate) fn prepare_workflow_run(
     let project_path = run_db(load_project_path(orch.db.clone(), project_id.clone()))?
         .ok_or("Workflow project has no local repository path")?;
     let anchor_branch = anchor_branch.ok_or("Workflow execution anchor has no logical branch")?;
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, &project_path);
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let store = crate::jj::project_store_dir(&orch.config_dir, &project_path);
+    let jj = crate::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     super::lifecycle::import_project_store_locked(
         orch,
         &db,
@@ -180,7 +180,7 @@ pub(crate) fn prepare_workflow_run(
     )?;
     let base_commit = match inherited_head {
         Some(head) => head,
-        None => cairn_core_base::jj::resolve_base_rev(&jj, &store, &anchor_branch, |revision| {
+        None => crate::jj::resolve_base_rev(&jj, &store, &anchor_branch, |revision| {
             orch.services
                 .git
                 .rev_parse(&project_path, vec![revision.to_string()])
@@ -535,7 +535,7 @@ async fn redispatch_one_workflow(
     orch: &Orchestrator,
     row: &WorkflowRunRow,
 ) -> Result<bool, String> {
-    let owning = cairn_core_base::routing::owning_db_for_run(&orch.db, &row.run_id)
+    let owning = crate::execution::routing::owning_db_for_run(&orch.db, &row.run_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
 
@@ -605,7 +605,7 @@ async fn respawn_workflow_run(
     .await?;
 
     let (repository_path, _) =
-        cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, &row.project_id)
+        crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &row.project_id)
             .await
             .map_err(|error| error.to_string())?;
     let (home, package, script) = (
@@ -658,15 +658,14 @@ fn redispatch_package(
     script: &Path,
 ) -> Result<
     (
-        Option<cairn_core_base::project_config_store::WorkspaceSnapshot>,
+        Option<crate::config::project_config_store::WorkspaceSnapshot>,
         PathBuf,
         PathBuf,
     ),
     String,
 > {
-    let Some(view) = cairn_core_base::project_config_store::ProjectConfigStore::reacquire_view_of(
-        home, package,
-    )?
+    let Some(view) =
+        crate::config::project_config_store::ProjectConfigStore::reacquire_view_of(home, package)?
     else {
         return Ok((None, package.to_path_buf(), script.to_path_buf()));
     };
@@ -704,7 +703,7 @@ fn redispatch_package(
 /// (nothing stopped to restart) or whose record is gone (a cleanly-completed
 /// workflow is not restartable).
 pub async fn restart_workflow(orch: &Orchestrator, workflow_job_id: &str) -> Result<(), String> {
-    let owning = cairn_core_base::routing::owning_db_for_job(&orch.db, workflow_job_id)
+    let owning = crate::execution::routing::owning_db_for_job(&orch.db, workflow_job_id)
         .await
         .unwrap_or_else(|_| orch.db.local.clone());
     let Some(row) = load_workflow_run_row_by_job(&orch.db.local, workflow_job_id).await? else {
@@ -965,7 +964,7 @@ pub async fn launch_standalone_workflow(
     title: Option<String>,
 ) -> Result<LaunchedWorkflow, String> {
     // 1. Resolve project addressing + repo path + default branch.
-    let owning = cairn_core_base::projects::crud::owning_db(&orch.db, project_id)
+    let owning = crate::projects::crud::owning_db(&orch.db, project_id)
         .await
         .map_err(|e| e.to_string())?;
     let (project_key, stored_default_branch) = {
@@ -982,7 +981,7 @@ pub async fn launch_standalone_workflow(
                         .await?;
                     match rows.next().await? {
                         Some(row) => Ok((row.text(0)?, row.opt_text(1)?)),
-                        None => Err(cairn_core_base::storage::DbError::Row(format!(
+                        None => Err(crate::storage::DbError::Row(format!(
                             "Project not found: {project_id}"
                         ))),
                     }
@@ -1029,7 +1028,7 @@ pub async fn launch_standalone_workflow(
             backend_override: None,
             label_ids: None,
         },
-        cairn_core_base::issues::authorship::installation_machine_authorship(
+        crate::issues::crud::installation_machine_authorship(
             orch.anon_device_manager.device_id(),
             orch.services.clock.now(),
         )
@@ -1048,7 +1047,6 @@ pub async fn launch_standalone_workflow(
     let snapshot = crate::models::ExecutionSnapshot {
         contribution: None,
         cut: None,
-        adopted_branch: None,
         branch_target: Default::default(),
         continuity: Default::default(),
         // A workflow host node runs no recipe agents, so nothing was routed.
@@ -1204,10 +1202,10 @@ pub async fn launch_standalone_workflow(
 #[cfg(test)]
 mod redispatch_tests {
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use std::sync::Arc;
 
     async fn migrated_db() -> LocalDb {
@@ -1289,7 +1287,7 @@ mod redispatch_tests {
             db,
             Arc::new(
                 TestServicesBuilder::new()
-                    .with_git(cairn_core_base::services::RealGitClient)
+                    .with_git(crate::services::RealGitClient)
                     .build(),
             ),
             tempfile::tempdir().unwrap().keep(),
@@ -1698,7 +1696,7 @@ mod redispatch_tests {
     /// still-present view holds.
     #[test]
     fn a_restarted_workspace_workflow_runs_its_recorded_commit() {
-        use cairn_core_base::project_config_store::{ProjectConfigStore, StoreEffect};
+        use crate::config::project_config_store::{ProjectConfigStore, StoreEffect};
         let home = tempfile::tempdir().unwrap();
         let principal = cairn_common::identity::PrincipalRef::Machine {
             device_id: "restart-test".into(),

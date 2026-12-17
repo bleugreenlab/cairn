@@ -1,3 +1,14 @@
+//! What a Claude CLI says back about an interrupt Cairn sent it: its answer to
+//! the control request, and the `result` that ends the interrupted turn.
+//!
+//! Stream-json names no turn, so an interrupt is matched to the next `result`
+//! the CLI writes after it. [`ClaudeTurnEnds`] is shared by the session's
+//! [`super::ClaudeControl`], which records each interrupt it sends, and an
+//! [`ObservedStdout`] around the CLI's stdout, which reports each `result` and
+//! control answer as the session's reader takes it off the pipe: before the
+//! reader acts on that line, so a caller waiting on the end is released before
+//! the host's completion bookkeeping for it begins.
+
 use std::io::{self, Read};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
@@ -5,24 +16,32 @@ use std::time::Instant;
 use crate::interface::session::InterruptCause;
 use crate::wire::claude_stream::{parse_event, ClaudeEvent, ControlResponseInner};
 
+/// One Claude process's interrupts and the turn ends that answer them.
 #[derive(Clone, Default)]
 pub struct ClaudeTurnEnds(Arc<(Mutex<Ledger>, Condvar)>);
 
 #[derive(Default)]
 struct Ledger {
-    result_frames: u64,
+    /// Terminal `result` frames seen so far.
+    results: u64,
+    /// The interrupt sent last that no `result` has answered yet.
     pending: Option<Pending>,
+    /// The cause of the interrupt the latest `result` answered.
     answered: Option<InterruptCause>,
-    answered_accepted_at_unix_ms: Option<i64>,
+    /// When the CLI accepted that interrupt, in Unix milliseconds.
+    answered_accepted_at_ms: Option<i64>,
 }
 
 struct Pending {
     request_id: String,
     cause: InterruptCause,
-    accepted_at_unix_ms: Option<i64>,
+    /// When the CLI accepted the request, in Unix milliseconds.
+    accepted_at_ms: Option<i64>,
+    /// The CLI's refusal of the request.
     refused: Option<String>,
 }
 
+/// How the wait for an interrupted turn's end ended.
 pub(super) enum AwaitedEnd {
     Ended { accepted_at_ms: Option<i64> },
     Refused(String),
@@ -34,17 +53,22 @@ impl ClaudeTurnEnds {
         self.0 .0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Record an interrupt about to be sent as `request_id`. It replaces any
+    /// earlier one still unanswered: the next turn end answers the latest ask.
+    /// Returns the count of turn ends seen before it.
     pub(super) fn expect(&self, request_id: &str, cause: InterruptCause) -> u64 {
         let mut ledger = self.ledger();
         ledger.pending = Some(Pending {
             request_id: request_id.to_string(),
             cause,
-            accepted_at_unix_ms: None,
+            accepted_at_ms: None,
             refused: None,
         });
-        ledger.result_frames
+        ledger.results
     }
 
+    /// Take back the interrupt sent as `request_id`, if no turn end answered
+    /// it: a later abort must not be read as its answer.
     pub(super) fn withdraw(&self, request_id: &str) {
         let mut ledger = self.ledger();
         if ledger
@@ -56,13 +80,16 @@ impl ClaudeTurnEnds {
         }
     }
 
+    /// Wait until a turn end arrives after the `after`th, or the CLI refuses
+    /// `request_id`, or `deadline` passes. A refused or timed-out interrupt is
+    /// withdrawn.
     pub(super) fn await_end(&self, request_id: &str, after: u64, deadline: Instant) -> AwaitedEnd {
         let (_, ended) = &*self.0;
         let mut ledger = self.ledger();
         loop {
-            if ledger.result_frames > after {
+            if ledger.results > after {
                 return AwaitedEnd::Ended {
-                    accepted_at_ms: ledger.answered_accepted_at_unix_ms,
+                    accepted_at_ms: ledger.answered_accepted_at_ms,
                 };
             }
             let ours = ledger
@@ -87,10 +114,12 @@ impl ClaudeTurnEnds {
         }
     }
 
+    /// The cause of the interrupt the latest turn end answered, taken once.
     pub fn take_answered(&self) -> Option<InterruptCause> {
         self.ledger().answered.take()
     }
 
+    /// One line of the CLI's stdout, without its newline.
     pub fn observe(&self, line: &[u8]) {
         let Some(frame) = Frame::of(line) else {
             return;
@@ -98,11 +127,10 @@ impl ClaudeTurnEnds {
         let mut ledger = self.ledger();
         match frame {
             Frame::Result => {
-                ledger.result_frames += 1;
+                ledger.results += 1;
                 let answered = ledger.pending.take();
-                ledger.answered_accepted_at_unix_ms = answered
-                    .as_ref()
-                    .and_then(|pending| pending.accepted_at_unix_ms);
+                ledger.answered_accepted_at_ms =
+                    answered.as_ref().and_then(|pending| pending.accepted_at_ms);
                 ledger.answered = answered.map(|pending| pending.cause);
             }
             Frame::ControlResponse {
@@ -118,9 +146,7 @@ impl ClaudeTurnEnds {
                 };
                 match refusal {
                     Some(refusal) => pending.refused = Some(refusal),
-                    None => {
-                        pending.accepted_at_unix_ms = Some(chrono::Utc::now().timestamp_millis())
-                    }
+                    None => pending.accepted_at_ms = Some(chrono::Utc::now().timestamp_millis()),
                 }
             }
         }
@@ -129,6 +155,7 @@ impl ClaudeTurnEnds {
     }
 }
 
+/// The two stdout frames an interrupt's outcome is read from.
 enum Frame {
     Result,
     ControlResponse {
@@ -140,6 +167,9 @@ enum Frame {
 impl Frame {
     fn of(line: &[u8]) -> Option<Self> {
         let text = std::str::from_utf8(line).ok()?;
+        // Nearly every line is a stream delta; only parse the two frames that
+        // matter here. A string value carrying this text has its quotes
+        // escaped, so it does not match.
         if !text.contains(r#""type":"result""#) && !text.contains(r#""type":"control_response""#) {
             return None;
         }
@@ -162,6 +192,8 @@ impl Frame {
     }
 }
 
+/// A Claude CLI's stdout, reporting each line read through it to the
+/// session's [`ClaudeTurnEnds`].
 pub struct ObservedStdout<R> {
     inner: R,
     turn_ends: ClaudeTurnEnds,
@@ -208,6 +240,8 @@ mod tests {
         )
     }
 
+    /// Lines reach the ledger as the reader takes them, split across reads or
+    /// not, and the interrupt's cause goes to the result that answered it.
     #[test]
     fn the_result_after_an_interrupt_answers_it_through_the_reader() {
         let turn_ends = ClaudeTurnEnds::default();
@@ -240,6 +274,8 @@ mod tests {
         assert_eq!(turn_ends.take_answered(), None, "taken once");
     }
 
+    /// An interrupt nobody answered is taken back, so the next turn's end is
+    /// not attributed to it.
     #[test]
     fn a_timed_out_interrupt_is_withdrawn_before_a_late_result() {
         let turn_ends = ClaudeTurnEnds::default();

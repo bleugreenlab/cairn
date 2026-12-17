@@ -2,9 +2,8 @@
 //!
 //! A row stores the URIs it names, never job ids. The index lane asks here
 //! what each one is now: an issue (whose audience the resolver derives in the
-//! issue's own database), a project's `/all` address (whose open top-level
-//! threads it reads in the project's own database), or a home (a node, a task,
-//! a thread) as its stable recipient.
+//! issue's own database), a camp (whose census it reads in the camp's own
+//! database), or a home (a node, a task, a thread) as its stable recipient.
 //! The session that receives a delivery is resolved only at delivery, so a
 //! thread that rotates sessions receives on the new one and a retired home
 //! receives nothing.
@@ -14,19 +13,16 @@ use std::sync::Arc;
 use cairn_attention::wakes::StableRecipient;
 use cairn_uri::CairnResource;
 
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 
 /// What one addressed URI reaches.
 pub(crate) enum Addressed {
-    /// An issue: its parent edge and subscriptions, in its owning database.
+    /// An issue: its parent edge, subscriptions and camp, in its owning
+    /// database.
     Issue { db: Arc<LocalDb>, uri: String },
-    /// A project as one audience (`cairn://p/<project>/all`): its open
-    /// top-level threads, in the project's own database, so a team project is
-    /// judged against its team database.
-    Project {
-        db: Arc<LocalDb>,
-        project_id: String,
-    },
+    /// A camp: its members, in the camp's own project database, so a
+    /// team camp is judged against its team project.
+    Camp { db: Arc<LocalDb>, camp_id: String },
     /// A node, a sub-agent task or a thread: the recipient that home is.
     Home(StableRecipient),
     /// A citation, not a destination: a link says where to look, not who to
@@ -35,10 +31,7 @@ pub(crate) enum Addressed {
 }
 
 /// What `uri` reaches now.
-pub(crate) async fn addressed(
-    dbs: &cairn_core_base::db::DbState,
-    uri: &str,
-) -> Result<Addressed, String> {
+pub(crate) async fn addressed(dbs: &crate::db::DbState, uri: &str) -> Result<Addressed, String> {
     let Some(resource) = cairn_uri::parse_uri(uri) else {
         return Ok(Addressed::Nothing);
     };
@@ -47,10 +40,26 @@ pub(crate) async fn addressed(
             db: dbs.for_project(project).await,
             uri: cairn_uri::build_issue_uri(project, *number),
         }),
-        CairnResource::ProjectAll { project } => {
+        CairnResource::ProjectCamp { project, slug } => {
             let db = dbs.for_project(project).await;
-            let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
-            Ok(Addressed::Project { db, project_id })
+            let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
+            let slug = slug.clone();
+            let camp = db
+                .read(move |conn| {
+                    let (project_id, slug) = (project_id.clone(), slug.clone());
+                    Box::pin(async move {
+                        cairn_db::storage::camps::camp_by_slug_conn(conn, &project_id, &slug).await
+                    })
+                })
+                .await
+                .map_err(|error| format!("Failed to resolve camp {uri}: {error}"))?;
+            Ok(match camp {
+                Some(camp) => Addressed::Camp {
+                    db,
+                    camp_id: camp.id,
+                },
+                None => Addressed::Nothing,
+            })
         }
         // A node, a task or a thread's home; anything else resolves to no
         // home job, so it reaches nothing.
@@ -123,7 +132,7 @@ async fn home_job_for_resource(
             exec_seq,
             node_id,
         } => {
-            cairn_core_base::jobs::queries::job_id_for_node_coordinate(
+            crate::jobs::queries::job_id_for_node_coordinate(
                 db, project, *number, *exec_seq, node_id, None,
             )
             .await
@@ -135,7 +144,7 @@ async fn home_job_for_resource(
             node_id,
             task_name,
         } => {
-            cairn_core_base::jobs::queries::job_id_for_node_coordinate(
+            crate::jobs::queries::job_id_for_node_coordinate(
                 db,
                 project,
                 *number,
@@ -158,16 +167,11 @@ async fn home_job_for_resource(
                 Box::pin(async move {
                     match task {
                         None => {
-                            cairn_core_base::threads::address::session_job_id_by_home_conn(
-                                conn, &project, &home,
-                            )
-                            .await
+                            crate::threads::session_job_id_by_home_conn(conn, &project, &home).await
                         }
                         Some(task) => {
-                            cairn_core_base::threads::address::task_job_id_by_home_conn(
-                                conn, &project, &home, &task,
-                            )
-                            .await
+                            crate::threads::task_job_id_by_home_conn(conn, &project, &home, &task)
+                                .await
                         }
                     }
                 })
@@ -186,7 +190,7 @@ mod tests {
     /// the child's own session; its parent's resolves to the parent's.
     #[tokio::test]
     async fn a_child_threads_address_is_its_own_home() {
-        let db = cairn_core_base::storage::migrated_test_db("addressed-child.db").await;
+        let db = crate::storage::migrated_test_db("addressed-child.db").await;
         db.execute_batch(
             "INSERT INTO workspaces(id,name,created_at,updated_at) VALUES('w','W',1,1);
              INSERT INTO projects(id,workspace_id,name,key,repo_path,created_at,updated_at) VALUES('p','w','Cairn','cairn','/tmp/cairn',1,1);

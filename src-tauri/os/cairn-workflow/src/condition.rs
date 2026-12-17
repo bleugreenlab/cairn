@@ -1,27 +1,51 @@
+//! Condition evaluation module for recipe branching.
+//!
+//! A condition node routes on an evalexpr expression over upstream artifact
+//! data. A question answered by a model is a decision node, evaluated in
+//! `crate::conditions` through the host's `decide`.
+
 use evalexpr::ContextWithMutableVariables;
 use serde_json::Value;
 use std::collections::HashMap;
 
+/// Evaluate a programmatic condition expression against artifact data.
+///
+/// Supports simple expressions like:
+/// - `plan.risk_score > 7`
+/// - `implementation.files_changed > 10`
+/// - `analysis.has_breaking_changes == true`
+///
+/// Returns the matching port name based on the expression result.
 pub fn evaluate_programmatic_condition(
     expression: &str,
     artifact_data: &Value,
     ports: &[String],
 ) -> Result<String, String> {
+    // Build a context with flattened artifact data
     let context = build_evalexpr_context(artifact_data)?;
 
+    // Evaluate the expression
     let result = evalexpr::eval_with_context(expression, &context)
         .map_err(|e| format!("Expression evaluation error: {}", e))?;
 
+    // Determine which port to activate based on result
     match result {
-        evalexpr::Value::Boolean(true) => ports
-            .first()
-            .cloned()
-            .ok_or_else(|| "No ports defined".to_string()),
-        evalexpr::Value::Boolean(false) => ports
-            .get(1)
-            .cloned()
-            .ok_or_else(|| "Need at least 2 ports for boolean conditions".to_string()),
+        evalexpr::Value::Boolean(true) => {
+            // For boolean true, use first port (typically "yes" or "true")
+            ports
+                .first()
+                .cloned()
+                .ok_or_else(|| "No ports defined".to_string())
+        }
+        evalexpr::Value::Boolean(false) => {
+            // For boolean false, use second port (typically "no" or "false")
+            ports
+                .get(1)
+                .cloned()
+                .ok_or_else(|| "Need at least 2 ports for boolean conditions".to_string())
+        }
         evalexpr::Value::String(s) => {
+            // For string results, match against port names (case-insensitive)
             let s_lower = s.to_lowercase();
             ports
                 .iter()
@@ -30,6 +54,7 @@ pub fn evaluate_programmatic_condition(
                 .ok_or_else(|| format!("Result '{}' doesn't match any port: {:?}", s, ports))
         }
         evalexpr::Value::Int(i) => {
+            // For integer results, use as index into ports array
             let idx = i as usize;
             ports
                 .get(idx)
@@ -37,6 +62,7 @@ pub fn evaluate_programmatic_condition(
                 .ok_or_else(|| format!("Index {} out of range for ports: {:?}", idx, ports))
         }
         evalexpr::Value::Float(f) => {
+            // For float results, use floor as index
             let idx = f.floor() as usize;
             ports
                 .get(idx)
@@ -47,6 +73,10 @@ pub fn evaluate_programmatic_condition(
     }
 }
 
+/// Build an evalexpr context from JSON artifact data.
+///
+/// Flattens nested JSON into dot-notation variables:
+/// `{"plan": {"risk_score": 7}}` -> `plan.risk_score = 7`
 fn build_evalexpr_context(data: &Value) -> Result<evalexpr::HashMapContext, String> {
     let mut context = evalexpr::HashMapContext::new();
     let flat = flatten_json(data, "");
@@ -61,6 +91,7 @@ fn build_evalexpr_context(data: &Value) -> Result<evalexpr::HashMapContext, Stri
     Ok(context)
 }
 
+/// Flatten nested JSON into dot-notation keys.
 fn flatten_json(value: &Value, prefix: &str) -> HashMap<String, Value> {
     let mut result = HashMap::new();
 
@@ -80,6 +111,7 @@ fn flatten_json(value: &Value, prefix: &str) -> HashMap<String, Value> {
                 let new_prefix = format!("{}[{}]", prefix, i);
                 result.extend(flatten_json(v, &new_prefix));
             }
+            // Also set the array length
             if !prefix.is_empty() {
                 result.insert(
                     format!("{}.length", prefix),
@@ -97,6 +129,7 @@ fn flatten_json(value: &Value, prefix: &str) -> HashMap<String, Value> {
     result
 }
 
+/// Convert a JSON value to an evalexpr value.
 fn json_to_evalexpr_value(value: &Value) -> evalexpr::Value {
     match value {
         Value::Null => evalexpr::Value::Empty,
@@ -111,10 +144,14 @@ fn json_to_evalexpr_value(value: &Value) -> evalexpr::Value {
             }
         }
         Value::String(s) => evalexpr::Value::String(s.clone()),
-        Value::Array(_) | Value::Object(_) => evalexpr::Value::String(value.to_string()),
+        Value::Array(_) | Value::Object(_) => {
+            // Complex types become strings for comparison
+            evalexpr::Value::String(value.to_string())
+        }
     }
 }
 
+/// The upstream context a decision node's questions are asked about.
 pub fn serialize_context_for_ai(artifact_data: &Value) -> String {
     serde_json::to_string_pretty(artifact_data).unwrap_or_else(|_| "{}".to_string())
 }

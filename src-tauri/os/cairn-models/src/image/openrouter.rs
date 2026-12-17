@@ -1,3 +1,12 @@
+//! OpenRouter as an image provider: its route, and what its Image API serves
+//! as discovery reads it.
+//!
+//! Discovery reads the public listing, then every model's endpoint records.
+//! What a model can do is the intersection across its endpoints: OpenRouter
+//! routes a call to any of them and providers clamp a value they do not take,
+//! so anything one endpoint lacks is not something the model can be relied
+//! on for.
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -20,10 +29,13 @@ use crate::image_wire::ImagesEndpoint;
 use crate::interface::image::ImageRoute;
 use crate::openrouter::{headers, Attribution};
 
+/// The backend key OpenRouter's offers carry.
 pub const BACKEND_KEY: &str = "openrouter";
 
+/// How many endpoint records are read at once.
 const DISCOVERY_PARALLELISM: usize = 8;
 
+/// The route to OpenRouter's Image API on `api_key`, attributed to the host.
 pub fn endpoint(api_key: &str, attribution: &Attribution) -> ImageRoute {
     ImageRoute::OpenRouter(ImagesEndpoint {
         provider_name: "OpenRouter".into(),
@@ -33,16 +45,21 @@ pub fn endpoint(api_key: &str, attribution: &Attribution) -> ImageRoute {
     })
 }
 
+/// What one discovery pass found.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ImageDiscovery {
     pub models: Vec<DiscoveredModel>,
+    /// Models whose endpoint records could not be read, each as a sentence.
+    /// Those models are still listed, serving nothing.
     pub failures: Vec<String>,
 }
 
+/// Discover OpenRouter's image models. Needs no key.
 pub fn discover(timeout: Duration) -> Result<ImageDiscovery, String> {
     discover_from(API_BASE, timeout)
 }
 
+/// Discover the image models of the OpenRouter API at `base_url`.
 pub fn discover_from(base_url: &str, timeout: Duration) -> Result<ImageDiscovery, String> {
     let listing = list_image_models(base_url, timeout)
         .map_err(|error| format!("OpenRouter image model listing failed: {error}"))?;
@@ -79,6 +96,8 @@ pub fn discover_from(base_url: &str, timeout: Duration) -> Result<ImageDiscovery
     Ok(ImageDiscovery { models, failures })
 }
 
+/// One listed model as the catalog carries it. A model whose endpoint
+/// records could not be read, or that has none, serves nothing.
 pub fn discovered_model(
     model: &ImageModel,
     record: Result<&ModelEndpoints, &str>,
@@ -123,12 +142,14 @@ pub fn discovered_model(
         router: false,
         modalities,
         serves: Some(serves),
+        // An image offer's output is not budgeted in text tokens.
         availability: None,
         availability_by_verb: Default::default(),
         tokenizer: None,
     }
 }
 
+/// What every one of `endpoints` takes, or `None` when there are none.
 pub fn capabilities(endpoints: &[EndpointRecord]) -> Option<ImageCapabilities> {
     let first = endpoints.first()?;
     let parameter =
@@ -166,6 +187,7 @@ pub fn capabilities(endpoints: &[EndpointRecord]) -> Option<ImageCapabilities> {
         })
         .collect();
     let auto = shared.iter().any(|value| value == "auto");
+    // Values a `Ratio` cannot hold (`2.35:1`, `9:19.5`) are not offered.
     let aspect: Vec<Ratio> = shared
         .iter()
         .filter_map(|value| value.parse().ok())
@@ -174,6 +196,8 @@ pub fn capabilities(endpoints: &[EndpointRecord]) -> Option<ImageCapabilities> {
         .iter()
         .all(|record| matches!(parameter(record, "size"), Some(Descriptor::Boolean)));
     let pixels = sized.then_some(PixelRule::Free {
+        // OpenRouter normalizes an explicit size for its provider, so the
+        // only bound it publishes is its own aspect range, 1:8 to 8:1.
         multiple_of: 1,
         min_edge: 1,
         max_edge: 4096,
@@ -192,6 +216,7 @@ pub fn capabilities(endpoints: &[EndpointRecord]) -> Option<ImageCapabilities> {
             max: references,
             labels: Support::Lowered(Lowering::LabelsInPrompt),
         }),
+        // No mask is documented; an edit rides as reference 1.
         edit: (references > 0).then_some(EditSupport {
             base: Support::Lowered(Lowering::EditAsReference),
             mask: Support::Unsupported,
@@ -199,10 +224,13 @@ pub fn capabilities(endpoints: &[EndpointRecord]) -> Option<ImageCapabilities> {
     })
 }
 
+/// The aspect ratios an orientation is sent as, preferred first.
 const PORTRAITS: [Ratio; 3] = [Ratio::new(2, 3), Ratio::new(3, 4), Ratio::new(9, 16)];
 const LANDSCAPES: [Ratio; 3] = [Ratio::new(3, 2), Ratio::new(4, 3), Ratio::new(16, 9)];
 const SQUARE: Ratio = Ratio::new(1, 1);
 
+/// An orientation as a native aspect ratio when the offer has all three,
+/// and otherwise a sentence of the prompt.
 fn orientation_lowering(aspect: &[Ratio]) -> Lowering {
     let first = |candidates: &[Ratio]| {
         candidates
@@ -245,6 +273,10 @@ fn meter(billable: &str, unit: &str) -> Option<Meter> {
     })
 }
 
+/// The model's prices: one per meter where every endpoint agrees. A tiered
+/// line (`variant`), a line Cairn cannot place, or a meter the endpoints
+/// price differently is kept in `unplaced` as
+/// `{provider_slug}/{billable}/{unit}[/{variant}]`.
 pub fn pricing(endpoints: &[EndpointRecord]) -> ModelPricing {
     let mut unplaced = BTreeMap::new();
     let mut per_endpoint: Vec<Vec<(Meter, String, String)>> = Vec::new();

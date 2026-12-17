@@ -1,3 +1,35 @@
+//! `cairn:~/rebase` — the active conflict resolution session for a node's branch.
+//!
+//! When a base advance cannot replay a branch, the new base does not land and the
+//! branch remains on its pre-advance content. Replay may still rewrite the store
+//! commit identity, so the resource always publishes current coordinates. The
+//! preserved content is the safety property; the cost it used to
+//! carry was an information-free tree. This resource pays that cost back: it
+//! names what arrived, shows both sides of the merge, lists the incoming change's
+//! COMPLETE file set flagged conflicting versus clean-on-retry, states whether
+//! markers are actually present in the checkout, and offers the one sanctioned
+//! next action.
+//!
+//! Both sides are recomputed from immutable commits rather than stored, so the
+//! session never serves an aging patch. When an object is unavailable the read
+//! says so and keeps the stored identity and inventory — it never substitutes the
+//! rolled-back current tree, which answers a different question and would read as
+//! an authority.
+//!
+//! It also PERFORMS the merge rather than describing it. Two separate patches
+//! leave the agent to reconstruct the result by hand, which in practice meant
+//! shelling out to `git merge-file` over temporary files; `?view=merged` computes
+//! it line-wise from the same immutable commits and hands back either the
+//! three-way projection or the complete merged file. That same computation is
+//! what lets this page say, before a replay is requested, which conflicting files
+//! still carry incoming work the whole-file restore would discard — and it is the
+//! computation the replay request itself refuses on.
+//!
+//! Every probe here reads the branch's LIVE tip alongside the session's frozen
+//! `ours`. The frozen coordinate is one of three immutable facts and must stay
+//! that way, which is exactly why it cannot answer "has this been resolved yet":
+//! a resolution is a commit it has never heard of.
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use cairn_common::query::QueryParam;
@@ -5,7 +37,7 @@ use cairn_common::query::QueryParam;
 use super::common::{find_node_job, node_branch, read_resource};
 use cairn_core::internal::orchestrator::base_advance::{
     cancel_action, inflight_run_batch_on_branch, mutation_boundary_hold, terminal_checkout_hold,
-    terminal_checkout_holds, InflightRunBatch,
+    terminal_checkout_holds, InflightRunBatch, TerminalCheckoutHold,
 };
 use cairn_core::internal::orchestrator::conflict_session::{
     assess_session_tip, load_active_session, load_latest_session, load_reconcile_pass,
@@ -16,17 +48,24 @@ use cairn_core::internal::orchestrator::replay_base::{
 };
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::query::find_query_value;
+use cairn_core::internal::storage::RowExt;
 use cairn_core::merge_requests::conflict::{immutable_store_read, StoreView};
-use cairn_core_base::services::terminal_checkout::TerminalCheckoutHold;
-use cairn_core_base::storage::RowExt;
 
 use cairn_core::internal::resource_support::paging::{ReadLimits, RecordPage};
 
+/// The most patch lines one page of a model-facing read holds. A merge side can
+/// be enormous, so a larger `limit` is served as a page of this many, and the
+/// page says it was held to this number; its footer names the next page.
 const MAX_PATCH_LINES: usize = 400;
 const DEFAULT_PATCH_LINES: usize = 200;
+/// Ceiling on inventory rows in a model-facing summary. The counts stay exact.
 const MAX_FILE_ROWS: usize = 100;
 
+/// How many conflicting paths a model-facing merged view renders in its
+/// unscoped form. Each costs jj reads; a session with more than this is asking
+/// for the scoped form anyway.
 const MAX_MERGED_SECTIONS: usize = 10;
+/// Lines of context kept around a conflict region in the unscoped merged view.
 const MERGED_CONTEXT_LINES: usize = 3;
 
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
@@ -34,6 +73,12 @@ enum RebaseView {
     Summary,
     BaseOurs,
     BaseTheirs,
+    /// The three-way projection: base, ours, and theirs merged line-wise, with
+    /// everything non-overlapping already resolved.
+    ///
+    /// One view, not two. A diff3-style merge result IS the three-way projection
+    /// and the auto-merge candidate at the same time; building them separately
+    /// would be two implementations of one idea.
     Merged,
 }
 
@@ -42,8 +87,10 @@ struct RebaseRequest<'a> {
     view: RebaseView,
     file: Option<&'a str>,
     offset: usize,
+    /// Patch or file lines to serve; `None` is all of them.
     limit: Option<usize>,
     limits: ReadLimits,
+    /// Why `limit` differs from the one asked for, said on the page.
     limit_note: Option<String>,
 }
 
@@ -88,7 +135,9 @@ fn parse_rebase_request<'a>(
         }
     };
     let offset = parse_number("offset")?.unwrap_or(0);
-    // WHY: the model-facing cap is applied here, never trusted from the caller.
+    // A model-facing cap is applied here rather than trusted from the caller,
+    // so no model-facing request can ask the server for an unbounded read. A
+    // read from code takes what it asks for, and every line without a `limit`.
     let (limit, limit_note) = match (limits, parse_number("limit")?) {
         (ReadLimits::Whole, asked) => (asked.map(|asked| asked.max(1)), None),
         (ReadLimits::Paged, None) => (Some(DEFAULT_PATCH_LINES), None),
@@ -116,6 +165,12 @@ fn parse_rebase_request<'a>(
     })
 }
 
+/// The views that page a file or patch themselves (`view=base-ours`,
+/// `view=base-theirs`, and `view=merged` scoped to one `file`) as a page the
+/// read view continues in those lines. The renderer writes its own exact
+/// continuation; a page the budget cuts delivers none of its lines and
+/// continues as a smaller page from its own start. `None` for the summary and the unscoped merged overview,
+/// which page nothing, so the universal line window applies to them.
 pub(super) async fn read_node_rebase_page(
     orch: &Orchestrator,
     project: &str,
@@ -144,6 +199,9 @@ pub(super) async fn read_node_rebase_page(
             Ok(body) => body,
             Err(error) => return Some(Err(error)),
         };
+    // The renderer reports the lines it rendered only in its own footer; the
+    // page size asked for is what a smaller re-read is scaled from, and a read
+    // with no limit is scaled from the whole body.
     let shown = limit.unwrap_or_else(|| body.lines().count());
     Some(Ok(RecordPage {
         body,
@@ -207,7 +265,12 @@ async fn render_node_rebase(
             "{notices}This node has no branch, so it cannot have a rebase session."
         ));
     };
+    // One pinned view of the store for the whole page, so every section
+    // describes the same operation and none can settle a split log.
     let view = rebase_store_view(orch, &rows).await;
+    // Read before anything else on the page: while the name is conflicted, no
+    // replay can run, so everything below it describes a branch that cannot
+    // move until this is settled.
     let name_section = format!(
         "{notices}{}{}{}{}{}",
         recovery_fence_section(orch, &db, &rows, &branch).await,
@@ -216,6 +279,11 @@ async fn render_node_rebase(
         conflicted_name_section(&rows, &view, &branch).await,
         acceptance_debt(orch, &db, &rows, &view, &branch).await
     );
+    // The owner's own request, whatever any session says: a held plain
+    // request has no session at all, and a closed request's reason outlives one.
+    // What a replay of this branch costs follows it, before any request is made.
+    // One decision of whether the recorded evidence refuses a fresh replay,
+    // and every replay recommendation below follows it.
     let (cost_section, blocked) = replay_cost_section(orch, &db, &rows, &view, &branch).await;
     let regeneration_section = match rows.project_id() {
         Some(project_id) => {
@@ -315,9 +383,11 @@ async fn render_node_rebase(
     Ok(format!("{name_section}{rendered}"))
 }
 
+/// The branch's newest explicit replay request with the hold it is waiting
+/// on, or nothing when it has none.
 async fn explicit_request_section(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
     branch: &str,
 ) -> String {
@@ -339,9 +409,14 @@ async fn explicit_request_section(
     }
 }
 
+/// What a replay of this branch costs, from the evidence earlier attempts
+/// recorded (cairn/6456): never a scan of the branch's history on a read. The
+/// live head, base tip and catch-up mode only decide whether that evidence is
+/// current. The second value replaces the page's replay next action when a
+/// recorded timeout refuses a fresh request.
 async fn replay_cost_section(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -377,9 +452,11 @@ async fn replay_cost_section(
     )
 }
 
+/// A durable recovery fence on this branch, first on the page: while it
+/// stands, nothing below can move the branch.
 async fn recovery_fence_section(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &NodeRebaseRows,
     branch: &str,
 ) -> String {
@@ -409,6 +486,7 @@ async fn recovery_fence_section(
     }
 }
 
+/// Pure, so each state's wording is provable without a store.
 fn render_request_section(
     request: &cairn_core::internal::orchestrator::conflict_session::LatestReplayRequest,
     hold: &Result<Option<InflightRunBatch>, String>,
@@ -417,6 +495,8 @@ fn render_request_section(
     let at = cairn_core::internal::clock::stamp(request.requested_at)
         .map(|stamp| format!(", recorded {stamp}"))
         .unwrap_or_default();
+    // A following round is shown beside the landing that opened it, so its
+    // verdict reads as the increment's, never as the resolution's.
     let opened = match &request.opened_by {
         Some((parent, landed)) => format!(
             "Request `{parent}` **landed** on `{landed}`; increment onto `{}`: ",
@@ -475,7 +555,7 @@ fn render_request_section(
                         ),
                         false,
                     ),
-                    (_, Some(cairn_core_base::jj::ROLLBACK_FAILED)) => (
+                    (_, Some(cairn_core::internal::jj::ROLLBACK_FAILED)) => (
                         format!(
                             "**failed** onto `{destination}`, and its rollback did NOT complete, \
                              so the store may not be where the attempt found it. Do not publish \
@@ -483,7 +563,10 @@ fn render_request_section(
                         ),
                         false,
                     ),
-                    (_, Some(cairn_core_base::jj::RECONCILE_TIMEOUT)) => (
+                    // No unconditional invitation: whether an identical repeat
+                    // is now refused, and what would make a different attempt,
+                    // is the replay cost section's to say from the record.
+                    (_, Some(cairn_core::internal::jj::RECONCILE_TIMEOUT)) => (
                         format!(
                             "**timed out** onto `{destination}`. Nothing retries an explicit \
                              attempt on its own. The replay cost section below says whether an \
@@ -561,9 +644,24 @@ fn render_request_section(
     format!("\n## Your replay request\n\n{body}\n\n")
 }
 
+/// The page for a branch with no OPEN session.
+///
+/// A bare "nothing to do here" is the right answer for a branch that never
+/// conflicted, and the wrong one for a branch that just watched a replay land:
+/// the arc from queued through replaying to published would end by vanishing,
+/// which is what sent agents back to re-read a page that had already forgotten.
+/// So the most recent session is loaded whatever its state, and a closed one
+/// reports its outcome.
+///
+/// It is also the wrong answer for a branch whose base advanced without anything
+/// replaying it. Absence of a session is absence of a CONFLICT, not absence of a
+/// problem: an advance that was deferred, dropped, or never attempted leaves a
+/// branch silently behind its base, still green locally and unmergeable
+/// remotely. So this asks the store where the branch actually stands before
+/// telling anyone there is nothing to do.
 async fn render_closed_session(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -595,6 +693,13 @@ async fn render_closed_session(
             session.destination_commit
         ),
     };
+    // A closed session says where the branch was left, never where it now
+    // stands. The base can have moved again since — and if that advance was
+    // deferred or never fired, nothing reopened a session to say so. Reporting
+    // an old resolution as "nothing needs doing" is the same false clearance
+    // this page gives a branch that never conflicted at all, so it is answered
+    // the same way: from the store, and from what the reconcile record says
+    // happened to that advance.
     let standing = load_base_standing(orch, rows, view, branch).await;
     let now = match &standing {
         Ok(standing) if !standing.carries_base => {
@@ -642,6 +747,9 @@ async fn render_closed_session(
     )
 }
 
+/// The one sanctioned way to move a branch's ancestry, rendered for a page that
+/// has no session to quote a fingerprint from; or, when a recorded timeout
+/// refuses that exact request, what to do instead.
 fn replay_next_action(base_branch: &str, blocked: Option<&str>) -> String {
     if let Some(blocked) = blocked {
         return blocked.to_string();
@@ -655,17 +763,28 @@ fn replay_next_action(base_branch: &str, blocked: Option<&str>) -> String {
     )
 }
 
+/// Where a branch with no session stands relative to the base it will be
+/// replayed onto.
 struct BaseStanding {
     base_branch: String,
     destination: String,
+    /// The store the standing was read from, as reconcile intents record it.
     store_path: String,
+    /// True when the branch already has the base's current tip in its ancestry.
     carries_base: bool,
+    /// The recorded base this standing had to move past, present exactly when
+    /// that name no longer exists in the store.
     superseded: Option<String>,
     source: BaseSource,
+    /// Present when the store's copy of the base is known not to contain
+    /// origin's: "carries the base" is then only true of a stale copy.
     origin_drift: Option<cairn_core::internal::orchestrator::base_branch_sync::OriginDrift>,
 }
 
 impl BaseStanding {
+    /// Said whenever the base the standing is measured against is behind
+    /// origin, because every "carries" and "nothing to do" on the page is then
+    /// an answer about a tip origin has moved past.
     fn origin_note(&self) -> String {
         let Some(drift) = &self.origin_drift else {
             return String::new();
@@ -680,6 +799,9 @@ impl BaseStanding {
         )
     }
 
+    /// Said out loud whenever the branch named here is NOT the one the job
+    /// recorded. Silently measuring against a different base would make every
+    /// other number on the page unreadable.
     fn superseded_note(&self) -> String {
         let Some(superseded) = self.superseded.as_deref() else {
             return String::new();
@@ -695,6 +817,14 @@ impl BaseStanding {
     }
 }
 
+/// Ask the store where this branch stands relative to the base it will be
+/// replayed onto.
+///
+/// The failure is a SENTENCE, not an absence. "Base branch, repository, or store
+/// did not resolve" was one message for three unrelated situations, and the
+/// commonest of them — the recorded base was deleted when the parent merged —
+/// is both specifically diagnosable and specifically actionable, so each one now
+/// says which it is.
 async fn load_base_standing(
     orch: &Orchestrator,
     rows: &NodeRebaseRows,
@@ -709,7 +839,7 @@ async fn load_base_standing(
     let resolved =
         resolve_base(jj, store, branch, candidates).map_err(|error| error.to_string())?;
     let carries_base =
-        cairn_core_base::jj::branch_carries_commit(jj, store, branch, &resolved.commit);
+        cairn_core::internal::jj::branch_carries_commit(jj, store, branch, &resolved.commit);
     let origin_drift = match rows.project_id.as_deref() {
         Some(project_id) => {
             cairn_core::internal::orchestrator::base_branch_sync::known_drift(
@@ -733,6 +863,8 @@ async fn load_base_standing(
     })
 }
 
+/// The base branch a node's branch is measured against and replayed onto, as
+/// this page resolves it.
 pub(crate) async fn node_base_branch(
     orch: &Orchestrator,
     rows: &NodeRebaseRows,
@@ -744,9 +876,12 @@ pub(crate) async fn node_base_branch(
         .map(|standing| standing.base_branch)
 }
 
+/// The branch's owed acceptance rows, rendered against the head the page's
+/// pinned view reads. The journal is a database read keyed by the store, so it
+/// still answers when the view cannot; only the head is then left unstated.
 async fn acceptance_debt(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -771,6 +906,9 @@ async fn acceptance_debt(
     super::mutations::acceptance_debt_section(&debt, view.bookmark_commit(branch).as_deref())
 }
 
+/// The one pinned view of the branch store a `cairn:~/rebase` read describes.
+/// A split operation log, or a store that would not load, makes every live
+/// answer on the page unknown; nothing falls back to an unpinned read.
 async fn rebase_store_view(orch: &Orchestrator, rows: &NodeRebaseRows) -> StoreView {
     match rows.local_repo_path(orch).await {
         Ok(repo_path) => StoreView::capture(&orch.jj_binary_path, &orch.config_dir, &repo_path),
@@ -778,27 +916,35 @@ async fn rebase_store_view(orch: &Orchestrator, rows: &NodeRebaseRows) -> StoreV
     }
 }
 
-// WHY: loaded in one short read before any jj, origin or store-lock work; holding
-// a read across that work kept a transaction open while a replay waited on the lock.
+/// Every row the rebase page and the `cairn:~/rebase` actions read about a
+/// node, loaded in one short read before any of the jj, origin, or store-lock
+/// work they then do. Holding a read across that work is what kept a
+/// transaction open for thirteen minutes while a replay waited on the store
+/// lock (cairn/5502).
 pub(crate) struct NodeRebaseRows {
     pub(crate) job_id: String,
+    /// The node's bookmark, or `None` when it has no branch yet.
     pub(crate) branch: Option<String>,
     candidates: Result<BaseCandidates, String>,
     project_id: Option<String>,
 }
 
 impl NodeRebaseRows {
+    /// The id of the project this node's job belongs to, when it could be read.
     pub(crate) fn project_id(&self) -> Option<&str> {
         self.project_id.as_deref()
     }
 
+    /// The project's repository on this machine. Resolve after the row read
+    /// releases its connection. Team repositories belong to this machine's
+    /// private overlay, not the synced creator path.
     async fn local_repo_path(&self, orch: &Orchestrator) -> Result<String, String> {
         let project_id = self
             .project_id
             .as_deref()
             .ok_or_else(|| "This node's project identity could not be read".to_string())?;
         let (repo_path, key) =
-            cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+            cairn_core::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
                 .await
                 .map_err(|error| {
                     format!("This node's local repository path could not be read: {error}")
@@ -808,12 +954,13 @@ impl NodeRebaseRows {
         })
     }
 
+    /// The project's branch store, where this node's bookmark lives.
     pub(crate) async fn store_path(
         &self,
         orch: &Orchestrator,
     ) -> Result<std::path::PathBuf, String> {
         let repo_path = self.local_repo_path(orch).await?;
-        Ok(cairn_core_base::jj::project_store_dir(
+        Ok(cairn_core::internal::jj::project_store_dir(
             &orch.config_dir,
             std::path::Path::new(&repo_path),
         ))
@@ -821,7 +968,7 @@ impl NodeRebaseRows {
 
     #[track_caller]
     pub(crate) fn read<'s>(
-        db: &'s cairn_core_base::storage::LocalDb,
+        db: &'s cairn_core::internal::storage::LocalDb,
         project: &str,
         number: i32,
         exec_seq: i32,
@@ -870,9 +1017,13 @@ fn capitalized(sentence: &str) -> String {
     }
 }
 
+/// The page's section for a branch in merge catch-up mode, or nothing: who set
+/// it and when, the declared review paths, the owner's review mark and how
+/// many review-path changes the base has made since it, the last refusal if
+/// the last attempt was refused, and the recent audit trail.
 async fn catch_up_section(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -979,15 +1130,20 @@ async fn catch_up_section(
     out
 }
 
+/// The page's section for a node whose OWN branch the store knows to be behind
+/// origin, or nothing. Most often the parent of an issue whose child's pull
+/// request was merged into the parent's branch in GitHub's UI.
 async fn own_origin_section(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &NodeRebaseRows,
     branch: &str,
 ) -> String {
     let (Some(project_id), Ok(store)) = (rows.project_id(), rows.store_path(orch).await) else {
         return String::new();
     };
+    // A stewarding round's own branch is never on origin: what it publishes to
+    // is its PR's head branch, and its merge-origin pushes nothing.
     if let Ok(Some(contribution)) =
         cairn_core::internal::execution::contribution_branch::job_contribution(db, &rows.job_id)
             .await
@@ -1021,9 +1177,17 @@ async fn own_origin_section(
     )
 }
 
+/// What happened to the advance onto the base's current head, for a branch
+/// that does not carry it and has no open session.
+///
+/// Both reads are made here so the renderer stays pure: the reconcile row for
+/// this branch at that destination says whether a pass deferred it, attempted
+/// it, or never reached it, and the live suspension rows say whether a run
+/// batch on this branch — this node's or a child task's sharing it — holds
+/// the mutation boundary now.
 async fn load_advance_state(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     job_id: &str,
     branch: &str,
     standing: &BaseStanding,
@@ -1034,6 +1198,8 @@ async fn load_advance_state(
     advance_state(&standing.destination, &pass, &hold, terminals)
 }
 
+/// The terminal checkouts on this branch that a running command keeps behind
+/// it, as this runner holds them.
 fn held_terminals(
     orch: &Orchestrator,
     rows: &NodeRebaseRows,
@@ -1044,6 +1210,7 @@ fn held_terminals(
         .unwrap_or_default()
 }
 
+/// The live hold with where its batch stands now, when this runner holds it.
 fn with_live_progress(
     orch: &Orchestrator,
     hold: Result<Option<InflightRunBatch>, String>,
@@ -1051,10 +1218,17 @@ fn with_live_progress(
     hold.map(|batch| batch.map(|batch| batch.with_live_progress(orch)))
 }
 
+/// How this branch is carried onto its base from here. Base advance is lazy:
+/// nothing replays a branch on a timer or when the base moves.
 const LAZY_ADVANCE: &str = "Base advance is lazy: nothing replays this branch until it needs its \
      base, at its next commit, a requested check or `run branch:` capture, a merge, or an explicit \
      replay request on this page.";
 
+/// The advance's state in words, from the reconcile record and the live hold.
+///
+/// Each state the record can be in is said as itself, and one it cannot vouch
+/// for is said to be unknown. A record written by the retired base-advance
+/// queue is history: nothing retries or resumes it.
 fn advance_state(
     destination: &str,
     pass: &Result<Option<ReplayPass>, String>,
@@ -1103,7 +1277,7 @@ fn advance_state(
     let ref_lock = pass
         .failure_kind
         .as_deref()
-        .is_some_and(cairn_core_base::jj::reconcile_failure_is_ref_lock);
+        .is_some_and(cairn_core::internal::jj::reconcile_failure_is_ref_lock);
     match (intent, pass.outcome_kind.as_deref()) {
         (Some("running"), _) => format!(
             "**Unfinished.** A pass onto `{destination}` was recorded running by the retired \
@@ -1139,10 +1313,16 @@ fn advance_state(
     }
 }
 
+/// The page's section for a branch whose name the store holds conflicted, or
+/// nothing when it is not. Reads only: the page never settles the name, it
+/// says whether the next replay or branch read will, and when not, why and
+/// with which commands a maintainer can.
 async fn conflicted_name_section(rows: &NodeRebaseRows, view: &StoreView, branch: &str) -> String {
     let Ok((jj, store)) = view.pinned() else {
         return String::new();
     };
+    // The base names the column that says which version sits on the newer
+    // base; without it the table still renders, just without that column.
     let base_branch = match rows.candidates.as_ref() {
         Ok(candidates) => match resolve_base(jj, store, branch, candidates) {
             Ok(resolved) => Some(resolved.branch),
@@ -1153,7 +1333,7 @@ async fn conflicted_name_section(rows: &NodeRebaseRows, view: &StoreView, branch
         },
         Err(_) => None,
     };
-    match cairn_core_base::jj::assess_conflicted_bookmark_name(
+    match cairn_core::internal::jj::assess_conflicted_bookmark_name(
         jj,
         store,
         branch,
@@ -1170,8 +1350,10 @@ async fn conflicted_name_section(rows: &NodeRebaseRows, view: &StoreView, branch
     }
 }
 
-fn render_conflicted_name(assessment: &cairn_core_base::jj::ConflictedNameAssessment) -> String {
-    let cairn_core_base::jj::ConflictedNameAssessment {
+fn render_conflicted_name(
+    assessment: &cairn_core::internal::jj::ConflictedNameAssessment,
+) -> String {
+    let cairn_core::internal::jj::ConflictedNameAssessment {
         conflict,
         bases,
         outlook,
@@ -1214,7 +1396,7 @@ fn render_conflicted_name(assessment: &cairn_core_base::jj::ConflictedNameAssess
         ));
     }
     match outlook {
-        cairn_core_base::jj::ConflictedNameOutlook::Settleable { how, commands } => {
+        cairn_core::internal::jj::ConflictedNameOutlook::Settleable { how, commands } => {
             out.push_str(&format!(
                 "\n**Expected to settle automatically:** the next replay or branch read will try \
                  to {how}. That has not been attempted yet."
@@ -1229,7 +1411,7 @@ fn render_conflicted_name(assessment: &cairn_core_base::jj::ConflictedNameAssess
                 ));
             }
         }
-        cairn_core_base::jj::ConflictedNameOutlook::Refused(refusal) => out.push_str(&format!(
+        cairn_core::internal::jj::ConflictedNameOutlook::Refused(refusal) => out.push_str(&format!(
             "\n**Not settleable automatically:** {}. Choosing one version would silently drop \
              the other's commits, so the store will not. When one version is origin's copy of \
              the branch, this node can combine them in one two-parent merge, pushed to origin as \
@@ -1242,13 +1424,31 @@ fn render_conflicted_name(assessment: &cairn_core_base::jj::ConflictedNameAssess
     out
 }
 
+/// Where a branch with an open session stands NOW, read live from the store.
+///
+/// The session's coordinates are frozen at the advance that recorded it. The
+/// node diff measures from the live fork point, and the base may have moved
+/// again since; without these three live facts beside the frozen ones, the page
+/// and the diff disagree with nothing saying which is stale.
 struct LiveStanding {
     base_branch: String,
+    /// The base's head now.
     head: String,
+    /// The branch tip's merge-base with that head: the base the node diff uses.
     fork_point: Option<String>,
+    /// Whether the session's `ours` is still in the branch's ancestry.
     ours_in_ancestry: Option<bool>,
+    /// Each distinct incoming side the tip's resolved files were resolved
+    /// against, with the files resolved against it.
     resolved_against: BTreeMap<String, Vec<String>>,
+    /// Deletions and both-sides additions resolved by the requester's
+    /// statement rather than by content: path, the side it covered, and the
+    /// statement.
     attested: Vec<(String, String, String)>,
+    /// When the base moved past the session's recorded base: the files the
+    /// base's newer commits change that the branch also changes since its
+    /// fork from the recorded base. Possible conflicts of the following
+    /// round, not judged ones; `Err` when they could not be read in time.
     possible_conflicts: Option<Result<Vec<String>, String>>,
 }
 
@@ -1263,7 +1463,7 @@ async fn load_live_standing(
     let (jj, store) = view.pinned()?;
     let tip = view.bookmark_commit(branch);
     let fork_point = tip.as_deref().and_then(|tip| {
-        cairn_core_base::jj::revset_commit(
+        cairn_core::internal::jj::revset_commit(
             jj,
             store,
             &format!("heads(::{tip} & ::{})", base.destination),
@@ -1272,7 +1472,7 @@ async fn load_live_standing(
     let ours_in_ancestry = session
         .ours
         .as_deref()
-        .map(|ours| cairn_core_base::jj::branch_carries_commit(jj, store, branch, ours));
+        .map(|ours| cairn_core::internal::jj::branch_carries_commit(jj, store, branch, ours));
     let basis = tip
         .as_deref()
         .and_then(|tip| session.resolution_basis_at(jj, store, tip).ok())
@@ -1302,10 +1502,14 @@ async fn load_live_standing(
     })
 }
 
+/// Two name-only diffs; a page read that cannot answer in this says so.
 const POSSIBLE_CONFLICTS_BUDGET: std::time::Duration = std::time::Duration::from_secs(5);
 
+/// The files the base changed since the session's recorded base that the
+/// branch also changed since its fork from that base: where the following
+/// round may conflict. Bounded like every store assessment a page read makes.
 async fn possible_conflicts(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &cairn_core::internal::jj::JjEnv,
     store: &std::path::Path,
     branch: &str,
     session: &ConflictSession,
@@ -1328,23 +1532,26 @@ async fn possible_conflicts(
         POSSIBLE_CONFLICTS_BUDGET,
         scope,
         move |jj| {
-            let incoming = cairn_core_base::jj::paths_changed(jj, &store, &recorded, &head)?;
+            let incoming = cairn_core::internal::jj::paths_changed(jj, &store, &recorded, &head)?;
             if incoming.is_empty() {
                 return Ok(Vec::new());
             }
-            let fork = cairn_core_base::jj::revset_commit(
+            let fork = cairn_core::internal::jj::revset_commit(
                 jj,
                 &store,
                 &format!("heads(::{tip} & ::{recorded})"),
             )
             .ok_or_else(|| format!("the fork of `{tip}` with `{recorded}` did not resolve"))?;
-            let own = cairn_core_base::jj::paths_changed(jj, &store, &fork, &tip)?;
+            let own = cairn_core::internal::jj::paths_changed(jj, &store, &fork, &tip)?;
             Ok(incoming.intersection(&own).cloned().collect())
         },
     )
     .await
 }
 
+/// The page's statement of what is stale: the session's recorded destination
+/// beside the base's live head and the branch's live fork point, a branch
+/// rewritten since recording, and what the committed tip was resolved against.
 fn standing_section(session: &ConflictSession, standing: &Result<LiveStanding, String>) -> String {
     let standing = match standing {
         Ok(standing) => standing,
@@ -1427,9 +1634,16 @@ fn standing_section(session: &ConflictSession, standing: &Result<LiveStanding, S
     out
 }
 
+/// The page for a branch that has never had a conflict session at all.
+///
+/// The old text — "this branch has never hit a conflicting base advance,
+/// nothing needs doing here" — was true about conflicts and wrong about the
+/// branch whenever an advance had been owed and never ran. Those two branches
+/// are indistinguishable from the session table alone and completely distinct in
+/// the store, so the store is what decides which page this is.
 async fn render_no_session(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &NodeRebaseRows,
     view: &StoreView,
     branch: &str,
@@ -1592,9 +1806,13 @@ fn file_table(title: &str, files: &[&SessionFile], limits: ReadLimits) -> String
     out
 }
 
+/// What a take-committed-tip replay of `branch` would place from its tip, so
+/// the page judges the paths the guard judges. A mode that cannot be read is
+/// read as the rebase carry, the wider scope: the page then shows more, never
+/// less, than the guard can refuse on.
 async fn replay_scope(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     rows: &NodeRebaseRows,
     branch: &str,
 ) -> ReplayScope {
@@ -1629,6 +1847,8 @@ fn render_summary(
     let conflicting: Vec<&SessionFile> = session.conflicting().collect();
     let clean: Vec<&SessionFile> = session.clean_on_retry().collect();
 
+    // A session written by a different build may mean something else by these
+    // columns. Say so rather than interpreting it with this build's rules.
     let version_note = if session.version_is_current() {
         String::new()
     } else {
@@ -1641,6 +1861,9 @@ fn render_summary(
         )
     };
 
+    // The session's three coordinates are exact commits, read through a pin
+    // that indexes them; what depends on the live tip comes from the page's one
+    // view, and says so when that view cannot answer.
     let session_store = std::path::PathBuf::from(&session.store_path);
     let coordinates: Vec<&str> = [
         session.base.as_deref(),
@@ -1720,6 +1943,10 @@ fn render_summary(
         ""
     };
 
+    // One store probe answers three questions: has the agent committed anything
+    // since, does that commit already contain both sides, and would the
+    // whole-file restore drop anything. Computed once so the sections below can
+    // never disagree with each other or with the guard on the replay itself.
     let (assessment, assessment_unknown) = match view.pinned() {
         Ok((jj, store)) => (
             assess_session_tip(jj, store, session, placed),
@@ -1733,6 +1960,8 @@ fn render_summary(
             ),
         ),
     };
+    // A refused heal has no content left to resolve, so the sections that
+    // judge or guide a resolution would only invite edits that change nothing.
     let resolution = if heal_refused {
         String::new()
     } else {
@@ -1821,6 +2050,9 @@ fn render_summary(
     )
 }
 
+/// The condition of a session whose replay the ancestry heal's guard refused:
+/// the guard's finding in the words the replay answer and the log use, the
+/// trees it compared, and that the content is already resolved.
 fn heal_refused_condition(session: &ConflictSession) -> String {
     let Some(recorded) = session.heal_refusal.as_ref() else {
         return "**Condition: ancestry heal refused.** The replay rebased with your committed \
@@ -1863,6 +2095,8 @@ fn heal_refused_condition(session: &ConflictSession) -> String {
     )
 }
 
+/// The next action of a heal-refused session: nothing the agent edits or
+/// re-requests moves the branch, and merge catch-up mode is the exit.
 fn heal_refused_next_action() -> String {
     format!(
         "## Next action\n\nNothing editable in your checkout changes this, and requesting the \
@@ -1872,8 +2106,11 @@ fn heal_refused_next_action() -> String {
     )
 }
 
+/// The parser's first error in each conflicting file's line merge, recomputed
+/// from the session's three coordinates: a session stores its condition, not
+/// the failures that set it.
 fn unparseable_failures(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &cairn_core::internal::jj::JjEnv,
     store: &std::path::Path,
     session: &ConflictSession,
 ) -> String {
@@ -1889,17 +2126,17 @@ fn unparseable_failures(
         .map(|file| file.path.clone())
         .collect();
     let failures: Vec<cairn_vcs::parse_gate::ParseFailure> =
-        cairn_core_base::jj::read_sides_for_paths(jj, store, base, ours, theirs, &paths)
+        cairn_core::internal::jj::read_sides_for_paths(jj, store, base, ours, theirs, &paths)
             .into_iter()
             .filter_map(|(path, sides)| {
                 let sides = sides.ok()?;
-                let merged = match cairn_core_base::jj::merge_preview(
+                let merged = match cairn_core::internal::jj::merge_preview(
                     sides.base.mergeable()?,
                     sides.ours.mergeable()?,
                     sides.theirs.mergeable()?,
                 ) {
-                    cairn_core_base::jj::MergePreview::Clean(text) => text,
-                    cairn_core_base::jj::MergePreview::Conflicted { .. } => return None,
+                    cairn_core::internal::jj::MergePreview::Clean(text) => text,
+                    cairn_core::internal::jj::MergePreview::Conflicted { .. } => return None,
                 };
                 cairn_vcs::parse_gate::parse_failure(&path, &merged)
             })
@@ -1911,19 +2148,37 @@ fn unparseable_failures(
     }
     format!(
         " The parser's first error in each file's line merge:\n\n{}\n",
-        cairn_core_base::jj::render_failures(&failures)
+        cairn_core::internal::jj::render_failures(&failures)
     )
 }
 
+/// The advisory notice that rides on every merged rendering.
+///
+/// This view is the one most likely to be mistaken for an authority: it looks
+/// like a merge result because it is one, but the store's replay is judged by
+/// jj's merge and not by this one. Said where the content is, not in a footnote.
 const MERGED_ADVISORY: &str = "This merge is ADVISORY: computed line-wise in this process, while \
      the store's replay is the authority on what actually lands. It is here so you can see the \
      merge before requesting one, not so you can skip requesting it.";
 
+/// The warning that belongs beside rendered conflict markers.
 const MERGED_MARKER_WARNING: &str = "⚠️ The text below contains literal conflict markers. Cairn \
      REFUSES a commit containing them unless you supply `conflict_markers_reason`, so pasting this \
      form into a file and committing is correctly rejected. Resolve each region first, or read \
      `file=PATH` for the marker-free completion candidate.";
 
+/// The three-way projection and the auto-merge candidate, which are the same
+/// artifact seen at two scopes.
+///
+/// Unscoped: one section per conflicting path, showing the overlapping regions
+/// with context — the "show base, ours, and theirs together" view. Scoped to a
+/// file: the COMPLETE merged content, paged, which is what gets committed.
+///
+/// What it renders depends on whether the branch has moved. An unmoved tip has
+/// nothing resolved yet, so the markers are the point. A moved tip is showing a
+/// resolution in progress, so the candidate (conflicts already taken from the
+/// committed tip) plus the diff from the tip to it answers the more useful
+/// question: what does my resolution still not include.
 fn render_merged(
     store_view: &StoreView,
     project: &str,
@@ -1951,6 +2206,10 @@ fn render_merged(
         ));
     }
 
+    // The LIVE tip, not the session's frozen `ours`: a resolution the agent has
+    // already committed is exactly what this view needs to account for. A store
+    // the page could not pin has no live tip to offer, and nothing is
+    // substituted for it.
     let (jj, store) = match store_view.pinned() {
         Ok(pinned) => pinned,
         Err(reason) => {
@@ -1983,6 +2242,8 @@ fn render_merged(
         )),
     }?;
     Ok(if session.is_unparseable() {
+        // The line merge of an unparseable session reports no conflict, so
+        // nothing below looks wrong; it is the very text that was refused.
         format!(
             "> ⚠️ This session is an **unparseable merge**: the line merge below reports no \
              conflict and does not parse. It is the defect, not a resolution: do not commit it \
@@ -1995,7 +2256,7 @@ fn render_merged(
 
 #[allow(clippy::too_many_arguments)]
 fn render_merged_file(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &cairn_core::internal::jj::JjEnv,
     store: &std::path::Path,
     base_rev: &str,
     ours_rev: &str,
@@ -2006,7 +2267,7 @@ fn render_merged_file(
     uri: &str,
 ) -> Result<String, String> {
     let paths = vec![file.to_string()];
-    let Some((_, sides)) = cairn_core_base::jj::read_sides_for_paths(
+    let Some((_, sides)) = cairn_core::internal::jj::read_sides_for_paths(
         jj, store, base_rev, ours_rev, theirs_rev, &paths,
     )
     .into_iter()
@@ -2036,15 +2297,19 @@ fn render_merged_file(
         ));
     };
 
+    // An unmoved tip has nothing resolved yet, so the markers ARE the answer. A
+    // moved tip is mid-resolution, so the candidate plus the diff from the tip
+    // to it is the more useful one: it is directly committable and it names
+    // exactly what the resolution still lacks.
     let (heading, body, note) = if tip_moved {
-        let candidate = cairn_core_base::jj::completion_candidate(base, ours, theirs);
+        let candidate = cairn_core::internal::jj::completion_candidate(base, ours, theirs);
         let note = if candidate == ours || candidate.trim_end() == ours.trim_end() {
             format!(
                 "Your committed tip already contains both sides of this file. Nothing further to \
                  commit here — the replay's whole-file restore of `{file}` is exactly right."
             )
         } else {
-            let dropped = cairn_core_base::jj::create_patch_body(ours, &candidate);
+            let dropped = cairn_core::internal::jj::create_patch_body(ours, &candidate);
             format!(
                 "Your committed tip is missing part of the incoming change. This is what it still \
                  lacks, and committing the file below supplies it:\n\n```diff\n{dropped}\n```"
@@ -2056,7 +2321,7 @@ fn render_merged_file(
             format!("{note}\n\n{MERGED_ADVISORY}"),
         )
     } else {
-        let preview = cairn_core_base::jj::merge_preview(base, ours, theirs);
+        let preview = cairn_core::internal::jj::merge_preview(base, ours, theirs);
         let note = match preview.regions() {
             0 => format!(
                 "The two sides did not overlap in this file: this is the complete merged content, \
@@ -2106,7 +2371,7 @@ fn render_merged_file(
 
 #[allow(clippy::too_many_arguments)]
 fn render_merged_overview(
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &cairn_core::internal::jj::JjEnv,
     store: &std::path::Path,
     base_rev: &str,
     ours_rev: &str,
@@ -2140,9 +2405,9 @@ fn render_merged_overview(
     );
     let mut any_markers = false;
 
-    for (path, sides) in
-        cairn_core_base::jj::read_sides_for_paths(jj, store, base_rev, ours_rev, theirs_rev, &shown)
-    {
+    for (path, sides) in cairn_core::internal::jj::read_sides_for_paths(
+        jj, store, base_rev, ours_rev, theirs_rev, &shown,
+    ) {
         out.push_str(&format!("\n## `{path}`\n\n"));
         let sides = match sides {
             Ok(sides) => sides,
@@ -2162,7 +2427,7 @@ fn render_merged_overview(
             );
             continue;
         };
-        let preview = cairn_core_base::jj::merge_preview(base, ours, theirs);
+        let preview = cairn_core::internal::jj::merge_preview(base, ours, theirs);
         match preview.regions() {
             0 if tip_moved => out.push_str(
                 "Clean — your committed tip already carries both sides. Nothing to do here.\n",
@@ -2191,6 +2456,8 @@ fn render_merged_overview(
     out
 }
 
+/// The conflict regions of a merged file with a little surrounding context,
+/// so the overview shows the overlap rather than the whole file.
 fn conflict_excerpt(merged: &str) -> String {
     let lines: Vec<&str> = merged.lines().collect();
     let mut keep = vec![false; lines.len()];
@@ -2222,20 +2489,30 @@ fn conflict_excerpt(merged: &str) -> String {
             gap = !out.is_empty();
         }
     }
+    // A gap still open at the end means the file continues past the excerpt.
+    // Without this the reader cannot tell an excerpt that ends from a file that
+    // ends, which is the difference between "nothing more to resolve" and
+    // "there is more and you have not seen it".
     if gap {
         out.push("…".to_string());
     }
     out.join("\n")
 }
 
+/// Two files, one on each side, added into the same directory under the same
+/// zero-padded numeric prefix.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NumberCollision {
     directory: String,
     incoming: String,
     ours: String,
+    /// One past the highest prefix in that directory across both sides, padded
+    /// to the width the colliding name uses.
     suggested: String,
 }
 
+/// The leading zero-padded number of a name like `0148_channel_thread.sql`, with
+/// the width it was written at.
 fn numeric_prefix(name: &str) -> Option<(u64, usize)> {
     let digits: String = name.chars().take_while(char::is_ascii_digit).collect();
     if digits.is_empty() || !name[digits.len()..].starts_with('_') {
@@ -2244,6 +2521,8 @@ fn numeric_prefix(name: &str) -> Option<(u64, usize)> {
     digits.parse().ok().map(|value| (value, digits.len()))
 }
 
+/// The provisional spelling the landing binds: `0284_x.sql` becomes
+/// `NEXT_x.sql`. A name without a numeric prefix is returned as it is.
 fn provisional_name(name: &str) -> String {
     match numeric_prefix(name) {
         Some((_, width)) => format!("NEXT{}", &name[width..]),
@@ -2258,6 +2537,17 @@ fn split_directory(path: &str) -> (&str, &str) {
     }
 }
 
+/// Detect numeric-prefix collisions between files each side ADDED.
+///
+/// Structural rather than migration-aware on purpose: nothing here knows what a
+/// migration is. Any convention that numbers files in a directory — migrations,
+/// ordered fixtures, numbered docs — gets the same detection, and the check
+/// section below names `migrations` on its own because the colliding path
+/// matches that check's globs. The two compose without either hardcoding the
+/// other's knowledge.
+///
+/// `occupied` maps a directory to every name already in it on the incoming side,
+/// which is what makes the suggestion a real next value rather than a guess.
 fn detect_number_collisions(
     ours_added: &[String],
     incoming_added: &[String],
@@ -2277,6 +2567,9 @@ fn detect_number_collisions(
             if numeric_prefix(incoming_name).map(|(value, _)| value) != Some(value) {
                 continue;
             }
+            // The next free number has to clear BOTH sides: the incoming
+            // directory listing (which already includes the incoming addition)
+            // and this side's own additions, which that listing has never seen.
             let highest = occupied
                 .get(directory)
                 .into_iter()
@@ -2299,9 +2592,10 @@ fn detect_number_collisions(
     collisions
 }
 
+/// Render the collision section, probing the store for what each side added.
 fn collision_section(
     config: &cairn_core::config::project_source::ProjectConfigSource<'_>,
-    jj: &cairn_core_base::jj::JjEnv,
+    jj: &cairn_core::internal::jj::JjEnv,
     store: &std::path::Path,
     session: &ConflictSession,
 ) -> String {
@@ -2312,7 +2606,7 @@ fn collision_section(
     ) else {
         return String::new();
     };
-    let ours_added: Vec<String> = cairn_core_base::jj::diff_name_status(jj, store, base, ours)
+    let ours_added: Vec<String> = cairn_core::internal::jj::diff_name_status(jj, store, base, ours)
         .into_iter()
         .filter(|(status, _)| status == "A")
         .map(|(_, path)| path)
@@ -2327,6 +2621,8 @@ fn collision_section(
         .map(|file| file.path.clone())
         .collect();
 
+    // Only directories that could actually collide are listed, so the ordinary
+    // session pays no subprocess for this section at all.
     let mut occupied: BTreeMap<String, Vec<String>> = BTreeMap::new();
     let candidate_directories: BTreeSet<&str> = ours_added
         .iter()
@@ -2363,6 +2659,8 @@ fn collision_section(
     if collisions.is_empty() {
         return String::new();
     }
+    // The directories whose numbers the landing binds, as the destination
+    // declares them.
     let bound: BTreeSet<String> = cairn_core::internal::orchestrator::landing::identifier_rules(
         &cairn_core::internal::orchestrator::landing::landing_settings_at(
             config, jj, store, theirs,
@@ -2380,6 +2678,14 @@ fn collision_section(
     render_collisions(&collisions, &bound)
 }
 
+/// The collision section. In a directory the landing binds
+/// (`landing.identifiers` in the destination's config) the agent never picks a
+/// number, but it cannot leave the collision standing either: the replayed tree
+/// holds two files with one number until the branch lands, and a consumer of
+/// the directory may refuse that (cairn-db's build does). Renaming the branch's
+/// own file to its provisional `NEXT_` spelling clears the collision and leaves
+/// the numbering to the landing. Only a numbering convention nobody declared is
+/// renumbered by hand.
 fn render_collisions(collisions: &[NumberCollision], bound: &BTreeSet<String>) -> String {
     let mut out = String::from("\n## Numbered-file collisions\n\n");
     let mut by_hand = false;
@@ -2417,6 +2723,18 @@ fn render_collisions(collisions: &[NumberCollision], bound: &BTreeSet<String>) -
     out
 }
 
+/// Whether the branch's committed tip has already absorbed both sides.
+///
+/// The reviewer's case: a file that already contains both changes, a node diff
+/// showing no conflicts, and GitHub still reporting the PR as conflicting. Those
+/// are all true at once, and naming the distinction is the whole point of this
+/// section — content resolution and ancestry replay are separate facts, and only
+/// the second is what GitHub is looking at.
+///
+/// It reads the same [`TipAssessment`] the replay guard decides on, and words
+/// what would count as a resolution with the same
+/// [`TipAssessment::what_resolves`] the guard's refusal carries, so the page
+/// never recommends a request the guard refuses.
 fn resolution_section(assessment: Option<&TipAssessment>, base: &str) -> String {
     let Some(assessment) = assessment else {
         return String::new();
@@ -2455,6 +2773,8 @@ fn resolution_section(assessment: Option<&TipAssessment>, base: &str) -> String 
              a structural merge that settles it.\n\n",
         );
     }
+    // The guard's own predicate, so a deletion a statement covers is not
+    // listed as missing work.
     let lossy: Vec<&str> = assessment
         .unproven()
         .into_iter()
@@ -2478,10 +2798,20 @@ fn resolution_section(assessment: Option<&TipAssessment>, base: &str) -> String 
     out
 }
 
+/// Incoming hunks living inside conflicting files that the committed tip does
+/// not carry — outside the conflicting region, or inserted at the same spot as
+/// one of the branch's own lines — the work `take-committed-tip` discards
+/// without saying so.
+///
+/// Stated here, before the request is composed, because the guard on the request
+/// itself refuses rather than warns and this is what makes that refusal
+/// predictable instead of surprising.
 fn dropped_work_section(assessment: Option<&TipAssessment>, base: &str) -> String {
     let Some(assessment) = assessment else {
         return String::new();
     };
+    // The SAME predicate the replay guard refuses on, so this page and that
+    // refusal can never name different files.
     let unproven = assessment.unproven();
     if unproven.is_empty() {
         return String::new();
@@ -2553,11 +2883,12 @@ fn render_side(
         ));
     };
 
+    // Both ends are exact commits: read through a pin that indexes them.
     let store = std::path::PathBuf::from(&session.store_path);
     let patch =
         match immutable_store_read(&orch.jj_binary_path, &orch.config_dir, &store, &[from, to])
             .and_then(|jj| {
-                cairn_core_base::jj::merge_side_patch(&jj, &store, from, to, request.file)
+                cairn_core::internal::jj::merge_side_patch(&jj, &store, from, to, request.file)
             }) {
             Ok(patch) => patch,
             Err(error) => {
@@ -2622,6 +2953,9 @@ mod tests {
         }
     }
 
+    /// cairn/5038: a child that "already carries" its parent's integration
+    /// branch carries only the store's copy, and the page must not let that read
+    /// as current while origin's copy is known to be ahead.
     #[test]
     fn a_base_behind_origin_is_named_stale_with_both_commits_and_the_way_on() {
         let mut stale = standing(None);
@@ -2643,6 +2977,9 @@ mod tests {
         assert!(note.contains("origin's is at `d9e277c7`"), "{note}");
     }
 
+    /// Measuring a branch against a base it never recorded is only honest if the
+    /// page says so — otherwise every number on it answers a question the reader
+    /// did not ask.
     #[test]
     fn a_superseded_base_is_named_wherever_the_standing_is_reported() {
         let note = standing(Some("agent/cairn-1-planner-0")).superseded_note();
@@ -2701,6 +3038,9 @@ mod tests {
         }
     }
 
+    /// The specimen's page: recorded against a337fa4d while main is at
+    /// b5461a3b. It names both, and the fork point the node diff uses, instead
+    /// of reading as a current account.
     #[test]
     fn a_session_recorded_against_an_older_base_says_so_beside_the_live_coordinates() {
         let section = standing_section(&recorded_session(), &live("b5461a3b", true));
@@ -2709,6 +3049,8 @@ mod tests {
             "{section}"
         );
         assert!(section.contains("fork point is `fork0000`"), "{section}");
+        // cairn/7095: the resolution lands on the base it was made against,
+        // and the newer commits are a later round, never the same judgement.
         assert!(
             section.contains("replay lands your resolution on `a337fa4d`")
                 && section.contains(
@@ -2722,6 +3064,8 @@ mod tests {
             "{section}"
         );
         assert!(!section.contains("lands on `b5461a3b`"), "{section}");
+        // The tip moved off `ours`, so it was resolved against this session's
+        // own incoming side.
         assert!(
             section.contains("resolved against `a337fa4d`: `migrations.rs`")
                 && section.contains("carries each forward onto `a337fa4d`"),
@@ -2729,6 +3073,9 @@ mod tests {
         );
     }
 
+    /// cairn/5473: a deletion resolved by the requester's statement is named
+    /// on the page with the side it covered and the statement itself, apart
+    /// from the resolutions content earned.
     #[test]
     fn an_attested_deletion_is_named_with_its_reason() {
         let mut standing = live("a337fa4d", true);
@@ -2782,6 +3129,9 @@ mod tests {
         }))
     }
 
+    /// The 5069 specimen: main moved, no session opened, and the page said
+    /// "deferred or never ran" while the record knew it was deferred by the
+    /// builder's own run batch. Each recorded state is now said as itself.
     #[test]
     fn an_advance_owed_by_a_branch_with_no_session_is_stated_from_the_record() {
         let deferred = advance_state("279ddbcf", &Ok(Some(deferred_pass())), &held(), &[]);
@@ -2840,6 +3190,9 @@ mod tests {
         }
     }
 
+    /// A plain request a run batch held has no session at all, so the request
+    /// section alone shows it: its id, the tip and base it was accepted at, the
+    /// batch that holds it, and that it is served when that batch completes.
     #[test]
     fn a_held_request_names_its_coordinate_and_the_batch_that_serves_it() {
         use cairn_core::internal::orchestrator::conflict_session::ReplayRequestState;
@@ -2866,6 +3219,9 @@ mod tests {
         );
     }
 
+    /// A request served after its hold released shows the frozen verdict onto
+    /// the base it ran against, which may be newer than the one it was
+    /// accepted at; a closed one shows its reason and how to ask again.
     #[test]
     fn a_served_or_closed_request_shows_its_frozen_verdict_and_reason() {
         use cairn_core::internal::orchestrator::conflict_session::{
@@ -2908,6 +3264,8 @@ mod tests {
             "{closed}"
         );
 
+        // cairn/7095: a following round is shown beside the landing that
+        // opened it, so a conflict there reads as the increment's.
         let mut increment = latest(ReplayRequestState::Served {
             pass: ReplayPass {
                 outcome_kind: Some("conflicted".into()),
@@ -2929,8 +3287,8 @@ mod tests {
     #[test]
     fn a_heal_refused_session_names_the_guard_both_trees_and_merge_catch_up() {
         use cairn_core::internal::orchestrator::conflict_session::RecordedHealRefusal;
-        let refusal = cairn_core_base::jj::HealRefusal {
-            guard: cairn_core_base::jj::HealGuard::TipTreeChanged,
+        let refusal = cairn_core::internal::jj::HealRefusal {
+            guard: cairn_core::internal::jj::HealGuard::TipTreeChanged,
             pre_heal_tip: "1dc97f55".to_string(),
             pre_heal_tree: "0520dad1".to_string(),
             healed_tip: Some("920cd1ed".to_string()),
@@ -2938,7 +3296,7 @@ mod tests {
             paths: vec!["permission.rs".to_string()],
         };
         let mut session = recorded_session();
-        session.condition = cairn_core_base::jj::ConflictCondition::HealRefused
+        session.condition = cairn_core::internal::jj::ConflictCondition::HealRefused
             .as_str()
             .to_string();
         session.heal_refusal = Some(RecordedHealRefusal {
@@ -2946,7 +3304,7 @@ mod tests {
             head: "c9bcf33c".to_string(),
             destination: "a337fa4d".to_string(),
             resolution: "tip=true;drop=false;carry=00".to_string(),
-            engine_version: cairn_core_base::jj::REPLAY_ENGINE_VERSION,
+            engine_version: cairn_core::internal::jj::REPLAY_ENGINE_VERSION,
         });
 
         let condition = heal_refused_condition(&session);
@@ -2980,7 +3338,7 @@ mod tests {
         };
         let timed_out = render_request_section(
             &served(
-                cairn_core_base::jj::RECONCILE_TIMEOUT,
+                cairn_core::internal::jj::RECONCILE_TIMEOUT,
                 "Explicit replay of `agent/test` at `c9bcf33c` onto `main` at `b5461a3b` exceeded \
                  the 57.8s left of its explicit budget during the rebase, export and ancestry \
                  heal. Nothing was installed and `agent/test` is unchanged. No automatic cooldown \
@@ -2994,15 +3352,15 @@ mod tests {
         }
     }
 
-    fn conflicted(added: &[(&str, &str, &str)]) -> cairn_core_base::jj::ConflictedBookmark {
+    fn conflicted(added: &[(&str, &str, &str)]) -> cairn_core::internal::jj::ConflictedBookmark {
         let target = |(commit, change, description): &(&str, &str, &str)| {
-            cairn_core_base::jj::BookmarkTarget {
+            cairn_core::internal::jj::BookmarkTarget {
                 commit: commit.to_string(),
                 change: change.to_string(),
                 description: description.to_string(),
             }
         };
-        cairn_core_base::jj::ConflictedBookmark {
+        cairn_core::internal::jj::ConflictedBookmark {
             branch: "agent/cairn-4966-builder-0".into(),
             removed: vec![target(&("5dc58aff", "uvxqtrvw", "flatten"))],
             added: added.iter().map(target).collect(),
@@ -3015,10 +3373,10 @@ mod tests {
             ("c4e36dd2", "uvxqtrvw", "flatten"),
             ("f1c676bc", "sxznpoqz", "docs | protocol"),
         ]);
-        let page = render_conflicted_name(&cairn_core_base::jj::ConflictedNameAssessment {
+        let page = render_conflicted_name(&cairn_core::internal::jj::ConflictedNameAssessment {
             conflict,
             bases: vec![
-                Some(cairn_core_base::jj::VersionBase {
+                Some(cairn_core::internal::jj::VersionBase {
                     commit: "ad06afa2".into(),
                     description: "Newer thing (#4167)".into(),
                     pull_request: Some(4167),
@@ -3026,7 +3384,7 @@ mod tests {
                 }),
                 None,
             ],
-            outlook: cairn_core_base::jj::ConflictedNameOutlook::Settleable {
+            outlook: cairn_core::internal::jj::ConflictedNameOutlook::Settleable {
                 how: "replay 1 commit(s) of `f1c676bc` onto `c4e36dd2`".into(),
                 commands: vec!["jj -R '/store' --ignore-working-copy rebase -r '5dc58aff..f1c676bc' -d c4e36dd2".into()],
             },
@@ -3050,7 +3408,7 @@ mod tests {
     #[test]
     fn a_refused_conflicted_name_shows_the_reason_and_the_commands() {
         let conflict = conflicted(&[("aaaa1111", "kkkk", "one"), ("bbbb2222", "llll", "two")]);
-        let refusal = cairn_core_base::jj::RepairRefusal {
+        let refusal = cairn_core::internal::jj::RepairRefusal {
             branch: conflict.branch.clone(),
             conflict: conflict.clone(),
             reason: "neither version is a rewrite of the commit both moved away from".into(),
@@ -3059,10 +3417,12 @@ mod tests {
                 "jj -R '/store' --ignore-working-copy rebase -r '(aaaa1111..bbbb2222) ~ ::(bookmarks(~exact:\"agent/cairn-4966-builder-0\") | remote_bookmarks(~exact:\"agent/cairn-4966-builder-0\"))' -d aaaa1111".into(),
             ],
         };
-        let page = render_conflicted_name(&cairn_core_base::jj::ConflictedNameAssessment {
+        let page = render_conflicted_name(&cairn_core::internal::jj::ConflictedNameAssessment {
             conflict,
             bases: Vec::new(),
-            outlook: cairn_core_base::jj::ConflictedNameOutlook::Refused(Box::new(refusal.clone())),
+            outlook: cairn_core::internal::jj::ConflictedNameOutlook::Refused(Box::new(
+                refusal.clone(),
+            )),
         });
 
         assert!(
@@ -3079,6 +3439,8 @@ mod tests {
         paths.iter().map(|path| (*path).to_string()).collect()
     }
 
+    /// The live case this section was written from: the incoming change claimed
+    /// a migration number this branch had already used.
     #[test]
     fn two_files_claiming_one_number_in_one_directory_collide() {
         let occupied = BTreeMap::from([(
@@ -3098,6 +3460,8 @@ mod tests {
         assert_eq!(collisions[0].directory, "migrations");
     }
 
+    /// Both sides adding the SAME file is a merge, not a collision — the whole
+    /// point of a numbering convention is that one number names one thing.
     #[test]
     fn the_same_file_added_on_both_sides_is_not_a_collision() {
         let collisions = detect_number_collisions(
@@ -3108,6 +3472,8 @@ mod tests {
         assert!(collisions.is_empty(), "{collisions:?}");
     }
 
+    /// Numbering is per-directory. Two directories that each number from 0001
+    /// are not in conflict with each other.
     #[test]
     fn the_same_number_in_different_directories_does_not_collide() {
         let collisions = detect_number_collisions(
@@ -3118,6 +3484,8 @@ mod tests {
         assert!(collisions.is_empty(), "{collisions:?}");
     }
 
+    /// The suggestion is padded to the width the colliding name already uses, so
+    /// it sorts beside its siblings instead of ahead of or behind them.
     #[test]
     fn the_suggested_number_keeps_the_padding_width_in_use() {
         let occupied = BTreeMap::from([("m".to_string(), owned(&["007_theirs.sql"]))]);
@@ -3129,6 +3497,9 @@ mod tests {
         assert_eq!(collisions[0].suggested, "008");
     }
 
+    /// The suggestion has to clear this branch's OWN additions too: the incoming
+    /// directory listing has never seen them, so trusting it alone would suggest
+    /// a number this branch is already using.
     #[test]
     fn the_suggestion_clears_this_branch_s_own_additions() {
         let occupied = BTreeMap::from([("m".to_string(), owned(&["0149_theirs.sql"]))]);
@@ -3143,6 +3514,10 @@ mod tests {
         );
     }
 
+    /// A directory the landing binds tells the agent to rename its own file to
+    /// the provisional `NEXT_` spelling cairn-db's build demands, never to pick
+    /// a number; one nobody declared still says to renumber. The page never
+    /// offers both for one directory.
     #[test]
     fn a_bound_directory_is_made_provisional_and_an_undeclared_one_is_renumbered() {
         let collision = |directory: &str| NumberCollision {
@@ -3159,6 +3534,7 @@ mod tests {
         assert!(page.contains("Renumber yours to **0285**"), "{page}");
     }
 
+    /// An unnumbered file is not participating in a numbering convention.
     #[test]
     fn files_without_a_numeric_prefix_are_ignored() {
         assert_eq!(numeric_prefix("0148_a.sql"), Some((148, 4)));
@@ -3172,6 +3548,8 @@ mod tests {
         .is_empty());
     }
 
+    /// The overview shows the overlap, not the file. A long clean stretch
+    /// between two regions is elided, and the regions themselves are intact.
     #[test]
     fn the_overview_excerpt_keeps_regions_and_elides_the_rest() {
         let merged = format!(

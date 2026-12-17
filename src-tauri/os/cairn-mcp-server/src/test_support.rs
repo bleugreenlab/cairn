@@ -1,3 +1,4 @@
+//! Shared `#[cfg(test)]` helpers used across the module test suites.
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,8 +10,12 @@ use crate::schemas::RunInput;
 use crate::server::{CairnMcpServer, Caller};
 use crate::sink::CallbackSink;
 
+/// A sink that answers every call with one canned outcome and records each
+/// request it was handed.
 pub(crate) struct RecordingSink {
     outcome: CallbackOutcome,
+    /// How long each call is held before it answers, as a host holds a long
+    /// `run` or a blocking append.
     hold: Duration,
     requests: Mutex<Vec<CallbackRequest>>,
 }
@@ -52,6 +57,8 @@ impl CallbackSink for RecordingSink {
     }
 }
 
+/// A fixed-run server over a sink that answers every call with an empty
+/// success, for tests that exercise the server's own logic.
 pub(crate) fn test_server() -> CairnMcpServer {
     CairnMcpServer::new(
         RecordingSink::answering(CallbackOutcome {

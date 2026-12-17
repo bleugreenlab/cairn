@@ -1,7 +1,7 @@
 use super::CODEX_BACKEND_NAME;
 use crate::backends::run_state::run_backend_db;
 use crate::backends::SessionStart;
-use cairn_core_base::storage::{LocalDb, RowExt};
+use crate::storage::{LocalDb, RowExt};
 use cairn_db::turso::params;
 use std::sync::Arc;
 
@@ -58,7 +58,7 @@ pub(super) fn build_resume_fallback_prompt(
 async fn thread_transcript_rows(
     db: &LocalDb,
     session_id: &str,
-) -> cairn_core_base::storage::DbResult<Vec<(String, i32, String, String)>> {
+) -> crate::storage::DbResult<Vec<(String, i32, String, String)>> {
     let Some(job_id) = db
         .query_opt(
             "SELECT job_id FROM sessions WHERE id = ?1",

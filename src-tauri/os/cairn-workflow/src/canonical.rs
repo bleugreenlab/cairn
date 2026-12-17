@@ -1,16 +1,64 @@
+//! One canonical execution lineage per issue.
+//!
+//! An issue's current attempt is owned by exactly one execution. Every other
+//! execution of that issue is either **superseded** — fenced, so no turn starts
+//! and no tool effect lands — or a declared **parallel** alternative that runs
+//! freely but never claims to be the issue's implementation.
+//!
+//! ## Why this module exists
+//!
+//! On cairn/4658 an execution failed, an operator started a successor twenty-one
+//! seconds later, and twenty minutes after that a turn-end checks attention push
+//! — spawned before the failure and settled after a 28-minute cold build — woke
+//! the dead execution's builder. Two agents then corrected the same compile
+//! failure on two near-identical branches.
+//!
+//! The predicate that would have refused that wake already existed, inlined in
+//! exactly one place for one narrow purpose (`orchestrator::wakes::child`'s
+//! higher-seq check). This module is that predicate written once, made durable,
+//! and installed at every seam an effect can reach.
+//!
+//! ## Two ordered steps
+//!
+//! Cancelling rows prevents LATER effects. It does not stop a provider process
+//! that is already generating. So supersession does both, in this order:
+//!
+//! 1. **Publish the fence, transactionally.** Mark the prior canonical
+//!    executions superseded, cascade suspension to their jobs, sessions and
+//!    turns, insert the successor, and record the audit row.
+//! 2. **Stop the surviving processes**, best-effort, through the existing
+//!    `stop_job`.
+//!
+//! The order is what makes step 2 allowed to be best-effort. Once the fence is
+//! committed, a process that survives it can do nothing durable: its next turn
+//! is refused at admission and its next tool call is refused at dispatch. All
+//! step 2 saves is the tokens it would spend before hitting one of those, which
+//! in practice is a single tool call away. That is why there is no reconciler
+//! here — a crash between the two steps costs at most one turn of an agent
+//! whose work is already unable to land.
+
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::params;
 
 use crate::models::ExecutionLifecycle;
 use crate::storage::{DbResult, LocalDb, RowExt};
 
+/// `execution_supersessions.reason` for a supersession caused by creating the
+/// issue's next attempt.
 pub const REASON_SUCCESSOR_CREATED: &str = "successor_created";
 
+/// `turns.end_reason` written when supersession terminalizes a live turn.
 pub const TURN_END_REASON_SUPERSEDED: &str = "superseded";
 
+// ── The predicate ───────────────────────────────────────────────────────────
+
+/// Whether work belonging to a job or run may proceed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Fence {
+    /// This work owns its issue's attempt, or belongs to no issue attempt at
+    /// all: a thread run, a chat run, a project-scoped execution.
     Clear,
+    /// This work was superseded. The fact carries what a refusal needs to say.
     Superseded(Box<SupersessionFact>),
 }
 
@@ -19,6 +67,7 @@ impl Fence {
         matches!(self, Fence::Superseded(_))
     }
 
+    /// The refusal text, or `None` when the fence is clear.
     pub fn refusal(&self) -> Option<String> {
         match self {
             Fence::Clear => None,
@@ -27,11 +76,18 @@ impl Fence {
     }
 }
 
+/// Why work is fenced, and where the work actually went.
+///
+/// Every refusal names the successor node when there is one, so an agent or
+/// operator who hits the fence learns where to look rather than only that
+/// something stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SupersessionFact {
     pub execution_id: String,
     pub execution_seq: Option<i64>,
     pub issue_id: Option<String>,
+    /// The issue's canonical execution NOW, resolved at refusal time so the
+    /// pointer is current rather than a snapshot of who took over first.
     pub successor: Option<CanonicalSuccessor>,
 }
 
@@ -43,6 +99,12 @@ pub struct CanonicalSuccessor {
 }
 
 impl SupersessionFact {
+    /// What an agent reads instead of a tool result, or an operator instead of a
+    /// resume.
+    ///
+    /// Phrased to make a model stop rather than retry: it names the terminal
+    /// fact, rules out retrying, and says where the work is. Modelled on the
+    /// run-ownership refusal in core dispatch.
     pub fn refusal(&self) -> String {
         let attempt = match self.execution_seq {
             Some(seq) => format!("Execution {seq}"),
@@ -67,6 +129,7 @@ impl SupersessionFact {
     }
 }
 
+/// One execution's lineage columns.
 struct Lineage {
     execution_id: String,
     issue_id: Option<String>,
@@ -74,6 +137,10 @@ struct Lineage {
     lifecycle: ExecutionLifecycle,
 }
 
+/// Whether a JOB may take a turn.
+///
+/// A job with no execution — a thread session, a chat, a workflow agent — is
+/// `Clear`. Fencing those would fence the entire thread system on migration day.
 pub async fn fence_for_job_conn(conn: &TrackedConnection, job_id: &str) -> DbResult<Fence> {
     let mut rows = conn
         .query(
@@ -98,6 +165,8 @@ pub async fn fence_for_job_conn(conn: &TrackedConnection, job_id: &str) -> DbRes
     .await
 }
 
+/// Whether a RUN's effects may land. Same question as [`fence_for_job_conn`],
+/// asked from the coordinate a tool call carries.
 pub async fn fence_for_run_conn(conn: &TrackedConnection, run_id: &str) -> DbResult<Fence> {
     let mut rows = conn
         .query(
@@ -140,6 +209,7 @@ async fn fence_for(conn: &TrackedConnection, lineage: Lineage) -> DbResult<Fence
     })))
 }
 
+/// The issue's canonical execution and the node URI of its root job.
 async fn canonical_successor(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -188,6 +258,13 @@ async fn canonical_successor(
     }))
 }
 
+/// Whether an issue already has an execution that owns its attempt.
+///
+/// The question an AUTOMATIC launch has to ask. An operator starting a new
+/// execution has supplied the authority to take the attempt from live work; a
+/// webhook, a schedule, a `job_ended` trigger or a skill call has not, and must
+/// not be able to cancel a running builder and its sub-tasks as a side effect of
+/// firing.
 pub async fn issue_has_canonical_execution(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -201,6 +278,8 @@ pub async fn issue_has_canonical_execution(
         .await?;
     Ok(rows.next().await?.is_some())
 }
+
+// ── Database-handle and blocking wrappers ───────────────────────────────────
 
 pub async fn fence_for_job(db: &LocalDb, job_id: &str) -> DbResult<Fence> {
     let job_id = job_id.to_string();
@@ -220,6 +299,11 @@ pub async fn fence_for_run(db: &LocalDb, run_id: &str) -> DbResult<Fence> {
     .await
 }
 
+/// The refusal for a fenced job, or `None` when it may proceed.
+///
+/// FAILS CLOSED: an unreadable lineage produces a refusal, not an admission. A
+/// missed refusal is the incident; a spurious refusal is a legible error an
+/// operator can act on.
 pub fn job_refusal(db: &LocalDb, job_id: &str) -> Option<String> {
     let read = crate::storage::run_db_blocking(|| async {
         fence_for_job(db, job_id)
@@ -235,6 +319,9 @@ pub fn job_refusal(db: &LocalDb, job_id: &str) -> Option<String> {
     }
 }
 
+// ── Step 1: publishing the fence ───────────────────────────────────────────
+
+/// Who performed a supersession. Recorded on the audit row; display only.
 #[derive(Debug, Clone)]
 pub struct SupersessionActor {
     pub kind: &'static str,
@@ -264,6 +351,7 @@ impl SupersessionActor {
     }
 }
 
+/// One execution that step 1 fenced, and the jobs step 2 should interrupt.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Supersession {
     pub id: String,
@@ -271,8 +359,10 @@ pub struct Supersession {
     pub stop_targets: Vec<String>,
 }
 
-// WHY: read inside the transaction that inserts the execution; a `MAX` read
-// outside it can issue one seq twice.
+/// The next `seq` for a new execution on `issue_id`.
+///
+/// A per-issue maximum, so it must be read inside the same transaction that
+/// inserts the execution — which is what the caller does.
 pub async fn next_seq_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult<i32> {
     let mut rows = conn
         .query(
@@ -287,8 +377,20 @@ pub async fn next_seq_conn(conn: &TrackedConnection, issue_id: &str) -> DbResult
     Ok((max_seq + 1) as i32)
 }
 
-// WHY: the cascade reaches delegated jobs only through `jobs.execution_id`;
-// delegation materializes a child into its parent's execution, so it carries that id.
+/// Step 1, as one write inside the caller's transaction.
+///
+/// Marks every canonical execution of `issue_id` superseded, cascades suspension
+/// to their jobs, sessions and live turns, and writes one audit row per
+/// superseded execution carrying the jobs it froze.
+///
+/// The cascade reaches descendant sub-agent jobs without recursion because a
+/// delegated child job carries its parent's `execution_id`. Reusing the existing
+/// `cancelled` job status rather than minting a new one is deliberate: it
+/// already means "removed mid-flight, transcript preserved, excluded from the
+/// DAG", which is exactly right.
+///
+/// The outcome projection preserves the separate lifecycle fence. An attempt
+/// fenced before any run or action derives Superseded, never successful work.
 pub async fn supersede_canonical_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -315,8 +417,10 @@ pub async fn supersede_canonical_conn(
             params![execution_id.as_str()],
         )
         .await?;
-        // WHY: the cascade's job writes recomputed status while lifecycle was still
-        // canonical, so recompute again now that the fence is written.
+        // The cascade above recomputed while the execution was still live, so a
+        // blocked condition could have held it running and the issue waiting.
+        // Fenced now, the execution must reach a terminal status and the issue
+        // must stop waiting on it.
         crate::transitions::outcome::recompute_execution_status_conn(conn, &execution_id).await?;
         crate::transitions::outcome::recompute_issue_status_conn(conn, issue_id).await?;
 
@@ -348,8 +452,9 @@ pub async fn supersede_canonical_conn(
     Ok(written)
 }
 
-// WHY: runs before the successor insert in the filing transaction, so a failed
-// insert also rolls back the fence and its audit rows.
+/// Replace never-started next attempts without touching the canonical run.
+/// Called before the successor insert in the filing transaction, so insertion
+/// failure rolls back both the fence and its audit evidence.
 pub async fn supersede_pending_conn(
     conn: &TrackedConnection,
     issue_id: &str,
@@ -406,6 +511,8 @@ pub async fn supersede_pending_conn(
     Ok(written)
 }
 
+/// Cancel one execution's live jobs, close their sessions, terminalize their
+/// live turns, and return the frozen job ids.
 async fn freeze_execution_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -446,11 +553,13 @@ async fn freeze_execution_conn(
             cairn_db::stored_status::notifications::job_status_written(conn, job_id, "cancelled")
                 .await?;
     }
+    // Ended jobs may free a fleet slot or a thread's open-children count.
     if cancelled > 0 {
         conn.on_commit(cairn_db::admission_hint::evidence_changed);
     }
-    // WHY: closing a session does not stop its process;
-    // `lifecycle::sweep_process_lifetimes` retires the processes of closed sessions.
+    // A failed session keeps the reason it failed with; every other session
+    // closes as superseded, so a refusal can say why.
+    // No process access here: lifecycle::sweep_process_lifetimes stops retained session processes.
     conn.execute(
         "UPDATE sessions
             SET status = 'closed',

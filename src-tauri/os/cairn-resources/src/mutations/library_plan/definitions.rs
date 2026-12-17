@@ -1,12 +1,14 @@
+//! Pure library definition planning against the caller's logical branch tree.
+
 use std::collections::BTreeMap;
 
 use cairn_config::library::{LibraryKind, Origin};
 use cairn_core::agents::{agent_to_markdown, parse_agent_markdown, AgentExportData};
 use cairn_core::config::{agents::FileAgent, slugify};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
+use cairn_core::internal::text_edits::text_replacement::TextReplacement;
 use cairn_core::models::RecipeFile;
 use cairn_core::skills::{parse_skill_markdown, replace_section_in_prompt, validate_skill_name};
-use cairn_core_base::text_edits::text_replacement::TextReplacement;
 use serde_json::{json, Value};
 
 use super::super::{payload_str, payload_trimmed_non_empty_str, payload_value};
@@ -124,6 +126,7 @@ fn required_content(payload: &Value) -> Result<&str, String> {
 }
 
 fn validate_id(kind: LibraryKind, id: &str) -> Result<(), String> {
+    // Ids are a single path component, never a caller-supplied relative path.
     if id.is_empty() || id == "." || id == ".." || id.contains(['/', '\\', '\0']) || id.trim() != id
     {
         return Err(format!("Invalid library definition id: {id:?}"));
@@ -283,6 +286,7 @@ fn recipe_content(source: Option<&str>, payload: &Value) -> Result<String, Strin
         return Ok(updated);
     }
     let parsed = recipe(required_content(payload)?)?;
+    // Use the same internal conversion as save_recipe.
     let bundles = parsed.bundles.clone();
     let mut normalized: RecipeFile = parsed.into_recipe(None, None).into();
     normalized.bundles = bundles;

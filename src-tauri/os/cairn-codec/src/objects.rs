@@ -1,3 +1,14 @@
+//! In-memory, layered git object access for event reconstruction.
+//!
+//! An [`ObjectStore`] resolves objects against an optional in-memory execution
+//! pack first, then the project repository's on-disk object database. This
+//! per-object layering is what makes coordinate reads cheap: a read of an
+//! unmodified file at a worktree commit resolves the commit and trees from the
+//! range pack but the unchanged blob from the canonical repo, so unmodified
+//! content costs no archived bytes. Reconstruction never shells out to git and
+//! never materializes a `.git` directory — the range pack lives entirely in
+//! memory as a pair of blobs.
+
 use std::path::{Path, PathBuf};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
@@ -11,14 +22,21 @@ use gix_pack::cache;
 use gix_pack::data::decode::entry::ResolvedBase;
 use gix_pack::{data, index};
 
+/// All archived repositories use SHA-1 object names.
 const HASH_KIND: HashKind = HashKind::Sha1;
 
+/// Kind of an entry in a Git tree. Symlinks are blobs; gitlinks are rejected
+/// because their target is a commit rather than content in this object store.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TreeEntryKind {
     Tree,
     Blob,
 }
 
+/// One immediate tree entry.
+///
+/// Git tree names are arbitrary bytes. Cairn's read surface is UTF-8, so names
+/// that are not UTF-8 are rejected rather than lossily changing their identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeEntry {
     pub name: String,
@@ -27,6 +45,7 @@ pub struct TreeEntry {
     pub oid: String,
 }
 
+/// One recursively walked entry. Results are ordered by raw Git tree-name bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TreeItem {
     pub path: String,
@@ -52,6 +71,11 @@ pub struct NameStatus {
     pub new_mode: Option<u16>,
 }
 
+/// Cooperative bounds shared by all object-read operations.
+///
+/// The deadline and cancellation always apply. Path depth, entry count, and
+/// blob size bound only when set: `None` reads a path at any depth, every
+/// entry a walk reaches, and a blob of any size.
 #[derive(Debug, Clone)]
 pub struct ObjectReadLimits {
     pub max_path_depth: Option<usize>,
@@ -174,24 +198,31 @@ impl ReadBudget<'_> {
     }
 }
 
+/// One open tree of a depth-first walk. Walks keep these frames on an explicit
+/// stack instead of the call stack because unbounded limits admit any depth.
 struct WalkFrame {
     entries: std::vec::IntoIter<TreeEntry>,
     prefix: String,
     depth: usize,
 }
 
+/// One pending step of a depth-first name-status diff, kept on an explicit
+/// stack for the same reason as [`WalkFrame`].
 enum DiffFrame {
+    /// Name-paired entries of two differing trees still to compare.
     Diff {
         pairs: std::vec::IntoIter<(String, Option<TreeEntry>, Option<TreeEntry>)>,
         prefix: String,
         depth: usize,
     },
+    /// Entries of a tree present on one side only, all reported as `kind`.
     Collect {
         entries: std::vec::IntoIter<TreeEntry>,
         prefix: String,
         depth: usize,
         kind: NameStatusKind,
     },
+    /// A status that follows the subtree frame pushed above it.
     Emit {
         path: String,
         kind: NameStatusKind,
@@ -225,15 +256,34 @@ fn path_components<'a>(
     Ok(components)
 }
 
+/// Why a `resolve_path_at_commit` walk did not reach a blob.
+///
+/// Reconstruction degrades every variant to a coordinate stub, but the variant
+/// lets it tell a *legitimately absent* coordinate (the object was packed away
+/// with a dropped execution, or the pack is missing) apart from *drift or
+/// corruption* (an object exists but has the wrong kind, or a path component is
+/// gone) when deciding what to log. Distinguishing these was the refinement the
+/// 1544 ObjectStore builder asked reconstruction to own, rather than wrapping
+/// guesswork around an opaque `None`.
 #[derive(Debug, Clone)]
 pub enum ResolvePathError {
+    /// The path had no non-empty components.
     EmptyPath,
+    /// The commit coordinate was not a valid 40-hex SHA-1.
     InvalidCommitHex(String),
+    /// The commit object is in neither the pack nor the repo ODB.
     MissingCommit(ObjectId),
+    /// The addressed object exists but is not a commit (or its header is
+    /// undecodable as one).
     NotACommit(ObjectId),
+    /// A tree object on the walk is in neither layer — the usual "content no
+    /// longer resolvable" case once an execution's pack is dropped.
     MissingObject(ObjectId),
+    /// An intermediate path component resolved to a non-tree object (drift).
     NotATree(ObjectId),
+    /// A path component was not present in its parent tree (drift).
     NotFound { component: String },
+    /// The final component resolved to a non-blob object (drift).
     NotABlob(ObjectId),
 }
 
@@ -254,6 +304,7 @@ impl std::fmt::Display for ResolvePathError {
     }
 }
 
+/// An execution range pack held entirely in memory.
 struct RangePack {
     data: data::File<Vec<u8>>,
     index: index::File<Vec<u8>>,
@@ -269,12 +320,17 @@ impl RangePack {
     }
 }
 
+/// Layered object resolver: execution pack first, then the project repo ODB.
 pub struct ObjectStore {
     pack: Option<RangePack>,
     repo: gix_odb::Handle,
 }
 
 impl ObjectStore {
+    /// Build a store over the canonical repository at `repo_path`, optionally
+    /// layered over an in-memory execution pack `(pack, idx)`. Pass `None` when
+    /// the execution's range was empty; resolution then falls entirely to the
+    /// repo's object database.
     pub fn new(repo_path: &Path, pack: Option<(Vec<u8>, Vec<u8>)>) -> Result<Self, String> {
         let objects_dir = objects_dir(repo_path)?;
         let repo =
@@ -286,6 +342,9 @@ impl ObjectStore {
         Ok(Self { pack, repo })
     }
 
+    /// Resolve an object's kind and canonical (decompressed, undeltified) bytes,
+    /// trying the execution pack first and then the repo ODB. Returns `None` when
+    /// neither layer holds the object.
     pub fn resolve_object(&self, id: &oid) -> Option<(ObjectKind, Vec<u8>)> {
         if let Some(pack) = &self.pack {
             if let Some(found) = self.resolve_from_pack(pack, id) {
@@ -295,6 +354,7 @@ impl ObjectStore {
         self.resolve_from_repo(id)
     }
 
+    /// Read the parents from the raw Git object, without ref or replace lookup.
     pub fn commit_parents(&self, commit_hex: &str) -> Result<Vec<String>, String> {
         let commit = parse_oid(commit_hex).map_err(|error| error.to_string())?;
         let (kind, bytes) = self
@@ -439,6 +499,9 @@ impl ObjectStore {
         Err(ObjectReadError::InvalidPath(path.to_string()))
     }
 
+    /// Return path-level changes between arbitrary commits. Similarity and rename
+    /// detection are intentionally absent: a move is Deleted plus Added, even
+    /// when both paths name the same blob OID.
     pub fn name_status(
         &self,
         old_commit: &str,
@@ -581,6 +644,9 @@ impl ObjectStore {
         Ok(())
     }
 
+    /// Compare one name present in either tree at `depth`. Subtrees become
+    /// frames on `stack`; a status that must follow a subtree is pushed beneath
+    /// that subtree's frame.
     fn diff_entry(
         &self,
         path: String,
@@ -807,7 +873,6 @@ impl ObjectStore {
                 oid: tree.to_string(),
                 detail: error.to_string(),
             })?;
-            // WHY: Lossy decoding would change path identity at the UTF-8 read boundary.
             let name = std::str::from_utf8(entry.filename)
                 .map_err(|_| ObjectReadError::NonUtf8Path)?
                 .to_string();
@@ -879,6 +944,10 @@ impl ObjectStore {
         })
     }
 
+    /// Resolve the blob bytes at `path` as of `commit_oid`, walking commit → root
+    /// tree → nested trees → blob, each hop through the layered lookup. The
+    /// typed error tells legitimate absence apart from drift/corruption (see
+    /// [`ResolvePathError`]); reconstruction degrades both to a coordinate stub.
     pub fn resolve_path_at_commit(
         &self,
         commit_hex: &str,
@@ -931,6 +1000,8 @@ impl ObjectStore {
             }
             tree_id = entry_oid;
         }
+        // The final-component branch returns inside the loop; a non-empty
+        // component list always reaches it.
         Err(ResolvePathError::EmptyPath)
     }
 
@@ -945,6 +1016,10 @@ impl ObjectStore {
         let offset = pack.index.pack_offset_at_index(entry_index);
         let entry = pack.data.entry(offset).ok()?;
 
+        // A non-thin pack from `git pack-objects` resolves delta bases by offset
+        // within the pack. The ref-delta path is exercised only by unusual input;
+        // resolve such bases from the pack, then from the repo ODB, so the layered
+        // contract holds even there.
         let resolve = |base: &oid, out: &mut Vec<u8>| -> Option<ResolvedBase> {
             if let Some(base_index) = pack.index.lookup(base) {
                 let base_offset = pack.index.pack_offset_at_index(base_index);
@@ -972,6 +1047,7 @@ impl ObjectStore {
     }
 }
 
+/// Resolve the object-database directory for a canonical checkout or bare repo.
 fn objects_dir(repo_path: &Path) -> Result<PathBuf, String> {
     let with_git = repo_path.join(".git").join("objects");
     if with_git.is_dir() {
@@ -1016,6 +1092,9 @@ mod tests {
     use crate::packfile::build_execution_pack;
     use crate::testutil::{commit_all, git, init_repo, write_file};
 
+    /// origin (the canonical repo) holds main at the anchor; a separate clone
+    /// makes branch commits whose new objects never reach origin's ODB, so they
+    /// can only be resolved from the range pack.
     struct Fixture {
         _origin_dir: tempfile::TempDir,
         _clone_dir: tempfile::TempDir,
@@ -1045,6 +1124,7 @@ mod tests {
                 clone.to_str().unwrap(),
             ],
         );
+        // Work on a branch so the durable default branch ("main") stays at anchor.
         git(&clone, &["checkout", "-q", "-b", "work"]);
         write_file(&clone, "a.txt", b"A-modified");
         let tip = commit_all(&clone, "modify a");
@@ -1069,9 +1149,11 @@ mod tests {
         let fx = fixture();
         let store = ObjectStore::new(&fx.origin, Some((fx.pack.clone(), fx.idx.clone()))).unwrap();
 
+        // Commit, root tree and the modified blob all live only in the pack.
         let modified = store.resolve_path_at_commit(&fx.tip, "a.txt").unwrap();
         assert_eq!(modified, b"A-modified");
 
+        // Without the pack, origin's ODB lacks the branch commit entirely.
         let repo_only = ObjectStore::new(&fx.origin, None).unwrap();
         assert!(matches!(
             repo_only.resolve_path_at_commit(&fx.tip, "a.txt"),
@@ -1084,6 +1166,9 @@ mod tests {
         let fx = fixture();
         let store = ObjectStore::new(&fx.origin, Some((fx.pack, fx.idx))).unwrap();
 
+        // The commit and trees come from the pack, but dir/b.txt was untouched in
+        // the range, so its blob is absent from the pack and resolves from the
+        // origin ODB layer.
         let unchanged = store.resolve_path_at_commit(&fx.tip, "dir/b.txt").unwrap();
         assert_eq!(unchanged, b"B-unchanged");
     }
@@ -1093,6 +1178,8 @@ mod tests {
         let fx = fixture();
         let store = ObjectStore::new(&fx.origin, Some((fx.pack, fx.idx))).unwrap();
 
+        // The anchor commit is on main, not in the range pack; commit, tree and
+        // blob all resolve from the repo ODB.
         let at_anchor = store.resolve_path_at_commit(&fx.anchor, "a.txt").unwrap();
         assert_eq!(at_anchor, b"A");
     }
@@ -1104,6 +1191,7 @@ mod tests {
         init_repo(repo);
         write_file(repo, "a.txt", b"A");
         let anchor = commit_all(repo, "base");
+        // tip == anchor: the range is empty.
         assert!(
             build_execution_pack(repo, &[anchor.as_str()], &[anchor.as_str(), "main"])
                 .unwrap()
@@ -1160,6 +1248,8 @@ mod tests {
         init_repo(repo);
         write_file(repo, "dir/a.txt", b"oversized");
         write_file(repo, "dir/b.txt", b"B");
+        // Deeper than the default 128-component bound: bounded reads refuse it,
+        // unbounded reads walk and diff it on explicit stacks.
         let deep_dir = vec!["d"; 200].join("/");
         let deep_leaf = format!("{deep_dir}/leaf.txt");
         let deep_added = format!("{deep_dir}/added/new.txt");
@@ -1264,6 +1354,8 @@ mod tests {
         let new = commit_all(repo, "new");
         let store = ObjectStore::new(repo, None).unwrap();
 
+        // Two entries in each root tree plus one emitted change fit exactly. A
+        // dual full-tree walk would also visit all 20 entries below unchanged.
         let mut limits = ObjectReadLimits {
             max_entries: Some(5),
             ..ObjectReadLimits::default()

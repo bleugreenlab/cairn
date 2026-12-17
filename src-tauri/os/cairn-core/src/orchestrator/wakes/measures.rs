@@ -23,11 +23,11 @@ use super::rebuild::{
 use crate::callback::types::McpCallbackRequest;
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
+use crate::resource_support::sql_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
+use crate::storage::{AdHocRead, DbError, LocalDb, RowExt};
 use cairn_common::adjustment::edit_distance;
 use cairn_common::query::QueryParam;
 use cairn_common::read::{NaturalUnit, ReadSegment, SegmentKind, SegmentMeta};
-use cairn_core_base::storage::{AdHocRead, DbError, LocalDb, RowExt};
-use cairn_core_base::threads::db_schema::{quote_identifier, CATALOG_TABLE_PREDICATE};
 use cairn_db::turso::params;
 use cairn_uri::CairnResource;
 use futures_util::future::BoxFuture;
@@ -158,7 +158,7 @@ pub fn parse_due(at: Option<&str>, after: Option<&str>, now: i64) -> Result<i64,
             })?
             .timestamp(),
         (None, Some(after)) => {
-            let ms = cairn_core_base::duration::parse_duration_ms(after.trim())
+            let ms = crate::duration::parse_duration_ms(after.trim())
                 .map_err(|error| format!("invalid measure in \"{after}\": {error}"))?;
             if ms == 0 {
                 return Err("measure in must be longer than zero".to_string());
@@ -507,14 +507,9 @@ impl MergePatch for StoreMergePatch<'_> {
             }).await.map_err(|error| error.to_string())?
               .ok_or_else(|| "the open issue has no recorded branch".to_string())?;
             let repo = std::path::PathBuf::from(repo);
-            let range = cairn_core_base::diff::live_branch_range(
-                "",
-                &self.orch.config_dir,
-                &repo,
-                &branch,
-                &base,
-            )
-            .await?;
+            let range =
+                crate::diff::live_branch_range("", &self.orch.config_dir, &repo, &branch, &base)
+                    .await?;
             tokio::task::spawn_blocking(move || {
                 let store = cairn_codec::objects::ObjectStore::new(&repo, None)?;
                 cairn_codec::diff::render_range_patch(&store, &range.base, &range.tip, &|_| true)
@@ -532,7 +527,7 @@ impl MergePatch for StoreMergePatch<'_> {
     ) -> BoxFuture<'a, Result<String, String>> {
         Box::pin(async move {
             let db = self.orch.db.for_project(project).await;
-            let project_id = cairn_core_base::run_context::project_id_by_key(&db, project).await?;
+            let project_id = crate::callback::run_context::project_id_by_key(&db, project).await?;
             let objects =
                 crate::runs::branch::resolve_for_project_read(self.orch, &project_id, "main")
                     .await?
@@ -1591,7 +1586,7 @@ async fn run_measure_read(
     meta.record_prelude_lines = rendered.record_prelude_lines;
     meta.more_records = rendered.more_records;
     meta.unit_ends = rendered.unit_ends;
-    let text = cairn_core_base::storage::render::render_segment(
+    let text = crate::storage::render::render_segment(
         ReadSegment::text(rendered.content, meta),
         RESULT_TOKEN_BUDGET,
         &crate::token_meters::O200K_TOKEN_METER,
@@ -1663,10 +1658,10 @@ async fn comment_on_issue(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::SearchIndex;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::SearchIndex;
     use std::sync::Arc;
 
     fn orchestrator_over(db: Arc<DbState>) -> Orchestrator {
@@ -1682,7 +1677,7 @@ mod tests {
     /// A project `p` with issue 7, an active thread with a session and a run,
     /// and a `samples` table for measurements to count.
     async fn fixture(name: &str) -> (Arc<DbState>, String) {
-        let local = cairn_core_base::storage::migrated_test_db(name).await;
+        let local = crate::storage::migrated_test_db(name).await;
         local
             .execute_script(
                 "INSERT INTO workspaces(id, name, created_at, updated_at) VALUES('w','W',1,1);

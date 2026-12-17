@@ -1,12 +1,12 @@
 use crate::common;
 use crate::pr_actions_fixtures::*;
+use cairn_core::internal::db::DbState;
 use cairn_core::internal::effects::types::WorkflowEffect;
+use cairn_core::internal::jj;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::db::DbState;
-use cairn_core_base::jj;
-use cairn_core_base::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
-use cairn_core_base::services::HttpResponse;
-use cairn_core_base::storage::{LocalDb, RowExt, SearchIndex};
+use cairn_core::internal::services::testing::{MockGitClient, MockHttpClient, TestServicesBuilder};
+use cairn_core::internal::services::HttpResponse;
+use cairn_core::internal::storage::{LocalDb, RowExt, SearchIndex};
 use cairn_db::turso::params;
 use cairn_pr::actions;
 use std::path::Path;
@@ -14,6 +14,8 @@ use std::process::Command;
 use std::sync::Arc;
 use tempfile::TempDir;
 use tokio::sync::mpsc::UnboundedReceiver;
+/// Commit `contents` at `path` on a [`temp_jj_project`]'s `main`, before a store
+/// is provisioned from it.
 fn commit_to_project(repo: &Path, path: &str, contents: &str) {
     let file = repo.join(path);
     std::fs::create_dir_all(file.parent().unwrap()).unwrap();
@@ -27,6 +29,10 @@ fn commit_to_project(repo: &Path, path: &str, contents: &str) {
         assert!(status.success(), "git {args:?} failed");
     }
 }
+/// Provision a jj store whose `feature` bookmark carries a RECORDED conflict on
+/// `shared.txt`: feature edits the file, `main` then advances with a conflicting
+/// edit to the same path, and feature is rebased onto the advanced main — the
+/// out-of-band conflicted-history state the pre-flight diagnostic must report.
 fn provision_jj_conflict(bin: &str, config_dir: &Path, repo: &Path) {
     let ws = config_dir.join("feature-ws");
     common::provision_jj_workspace(config_dir, repo, &ws, "feature");
@@ -51,11 +57,15 @@ fn provision_jj_conflict(bin: &str, config_dir: &Path, repo: &Path) {
             String::from_utf8_lossy(&out.stderr)
         );
     };
+    // `main` advances with a conflicting change to the same file.
     jj_cmd(&["new", "main"]);
     std::fs::write(store.join("shared.txt"), "main-advanced\n").unwrap();
     jj_cmd(&["describe", "-m", "main advances shared"]);
     jj_cmd(&["bookmark", "set", "main", "-r", "@"]);
-    // WHY: `rebase_branch_onto` rolls a conflicting rebase back, and this fixture needs the conflict recorded.
+    // Rebasing feature onto the advanced main records a conflict on `feature`.
+    // Driven through raw jj rather than `rebase_branch_onto`, which now rolls a
+    // conflicting rebase back instead of leaving the conflict on the branch — and
+    // what this fixture needs is precisely a branch carrying one.
     jj_cmd(&[
         "rebase",
         "-b",
@@ -69,6 +79,8 @@ fn provision_jj_conflict(bin: &str, config_dir: &Path, repo: &Path) {
         "feature must carry a recorded conflict after rebase onto advanced main"
     );
 }
+/// Point a project repo's `origin` at github so `get_owner_repo` resolves the
+/// live-PR rendering path to (octo, widget).
 fn add_github_origin(repo: &Path) {
     let status = Command::new("git")
         .args([
@@ -85,6 +97,11 @@ fn add_github_origin(repo: &Path) {
 async fn orchestrator_with_http(db: LocalDb, http: MockHttpClient) -> (TempDir, Orchestrator) {
     orchestrator_with_http_and_git(db, http, MockGitClient::new()).await
 }
+/// Like [`orchestrator_with_http`], but rooted at a caller-owned temp dir.
+///
+/// Needed whenever the jj store must be provisioned BEFORE the HTTP mock is
+/// built — a test whose GitHub response has to carry the branch's real head
+/// commit cannot learn that commit until the store exists.
 async fn orchestrator_with_http_in(
     db: LocalDb,
     http: impl Into<Arc<MockHttpClient>>,
@@ -108,6 +125,8 @@ async fn orchestrator_with_http_in(
     )
     .build()
 }
+/// Build an orchestrator with a channel-backed `effect_tx` so tests can
+/// observe `WorkflowEffect`s pushed by code under test.
 async fn orchestrator_with_effect_channel(
     db: LocalDb,
     http: MockHttpClient,
@@ -193,6 +212,7 @@ async fn try_resolve_and_render_are_none_for_non_pr_job() {
     let project = create_project(&db, "np", "/tmp/none").await;
     let issue = create_issue(&db, &project, 1).await;
     let job = create_job(&db, &project, &issue).await;
+    // No merge_requests row for this job.
     let (_cfg, orch) = orchestrator_with_http(db, MockHttpClient::new()).await;
 
     let section = actions::render_live_pr_section(&orch, &job, "cairn://x", false, None).await;
@@ -223,6 +243,7 @@ async fn refresh_pr_for_job_updates_cache() {
     assert_eq!(cache.additions, Some(12));
     assert_eq!(cache.deletions, Some(3));
 
+    // Cache row updated with live github_state.
     let state = orch
         .db
         .local
@@ -247,6 +268,7 @@ async fn refresh_pr_for_job_populates_github_state_fields() {
     let Some(bin) = common::jj_bin() else {
         return;
     };
+    // A provider verdict describes the exact source and base under review.
     let (_temp, db) = common::migrated_db().await;
     let repo = temp_jj_project();
     add_github_origin(repo.path());
@@ -287,7 +309,7 @@ async fn refresh_pr_for_job_populates_github_state_fields() {
                     )
                     .await?;
                 let row = rows.next().await?.unwrap();
-                Ok::<_, cairn_core_base::storage::DbError>((
+                Ok::<_, cairn_core::internal::storage::DbError>((
                     row.opt_text(0)?,
                     row.opt_text(1)?,
                     row.opt_text(2)?,
@@ -297,6 +319,8 @@ async fn refresh_pr_for_job_populates_github_state_fields() {
         .await
         .unwrap();
 
+    // pr_response: mergeable true + clean state -> MERGEABLE; no reviews ->
+    // review NULL; one successful check -> SUCCESS.
     assert_eq!(mergeable.as_deref(), Some("MERGEABLE"));
     assert_eq!(review, None);
     assert_eq!(checks.as_deref(), Some("SUCCESS"));
@@ -316,6 +340,7 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
     let (_temp, db) = common::migrated_db().await;
     let repo = temp_jj_project();
     let main = common::head_sha(repo.path());
+    // The child starts from the parent issue's work, not from main.
     commit_to_project(repo.path(), "parent-only.txt", "parent work\n");
     add_github_origin(repo.path());
     insert_github_app(&db).await;
@@ -328,7 +353,7 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
     let config_dir = cfg.path().join("config");
     let workspace = cfg.path().join("feature");
     common::provision_jj_workspace(&config_dir, repo.path(), &workspace, "feature");
-    cairn_core_base::diff::write_wide_diff_fixture(&workspace);
+    cairn_core::diff::write_wide_diff_fixture(&workspace);
     jj::seal(
         &jj::environment(&bin, &config_dir),
         &workspace,
@@ -379,6 +404,8 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
     .await
     .unwrap();
     if state == "merged" {
+        // Landing can move both bookmarks before teardown records the archive.
+        // The accepted publication still describes the target delta.
         let result = Command::new(&bin)
             .args(["bookmark", "set", "parent", "-r", &head])
             .current_dir(&store)
@@ -476,7 +503,7 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
     assert!(!default.contains("parent-only.txt"), "{default}");
     assert!(!default.contains("```diff"));
     let cached_range = |patches| {
-        cairn_core_base::diff::node_cached_diff(
+        cairn_core::diff::node_cached_diff(
             &orch.db.local,
             &job,
             &orch.jj_binary_path,
@@ -534,6 +561,8 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
             )
         );
 
+        // Historical archives can have a usable range even when their merge
+        // record never stored the landing commit.
         let db = &orch.db.local;
         db.execute(
             "UPDATE execution_history SET base_sha = ?1, pack = NULL, pack_idx = NULL
@@ -554,15 +583,11 @@ async fn wide_artifact_case(state: &str, github_count: i64, no_live_range: bool)
         )
         .await
         .unwrap();
-        let archived = cairn_core_base::diff::node_base_tip_diff(
-            db,
-            &job,
-            &orch.jj_binary_path,
-            &orch.config_dir,
-        )
-        .await
-        .unwrap()
-        .unwrap();
+        let archived =
+            cairn_core::diff::node_base_tip_diff(db, &job, &orch.jj_binary_path, &orch.config_dir)
+                .await
+                .unwrap()
+                .unwrap();
         assert_eq!(archived.base_sha, base);
         assert_eq!(archived.tip_sha, head);
         assert_eq!(archived.files.len(), 73);
@@ -598,7 +623,7 @@ async fn reconcile_after_merge_for_action_run_owner_stores_files_under_parent_jo
     git.expect_run()
         .withf(|_, args| *args == ["symbolic-ref", "--quiet", "HEAD"])
         .returning(|_, _| {
-            Ok(cairn_core_base::services::GitOutput {
+            Ok(cairn_core::internal::services::GitOutput {
                 success: true,
                 stdout: "refs/heads/feature".to_string(),
                 stderr: String::new(),
@@ -650,6 +675,9 @@ pinBumps:
 fn tool_pin(version: &str) -> String {
     format!("{{\"integration\": 1, \"version\": \"{version}\", \"skip\": []}}\n")
 }
+/// A project whose `main` declares a pinBumps gate over `tools/tool-pin.json`
+/// at 1.0.0, with `feature` sealed one commit ahead bumping only that pin to
+/// 1.1.0. Returns the feature head commit.
 fn provision_pin_bump(bin: &str, config_dir: &Path) -> (TempDir, String) {
     let repo = temp_jj_project();
     std::fs::create_dir_all(repo.path().join(".cairn")).unwrap();
@@ -675,6 +703,7 @@ fn provision_pin_bump(bin: &str, config_dir: &Path) -> (TempDir, String) {
     let head = jj_bookmark_commit(bin, config_dir, repo.path(), "feature");
     (repo, head)
 }
+/// `(sequence, state, detail)` for every journal event of one merge request.
 async fn merge_journal(db: &LocalDb, mr_id: &str) -> Vec<(i64, String, Option<String>)> {
     let mr_id = mr_id.to_string();
     db.read(|conn| {
@@ -697,6 +726,8 @@ async fn merge_journal(db: &LocalDb, mr_id: &str) -> Vec<(i64, String, Option<St
     .await
     .unwrap()
 }
+/// Without verdicts at the head, a pin bump is refused naming the missing
+/// verdict, journaled as a `violation`, and nothing lands.
 #[tokio::test]
 async fn pin_bump_merge_refuses_without_head_verdicts_and_journals_the_violation() {
     let bin =
@@ -735,6 +766,10 @@ async fn pin_bump_merge_refuses_without_head_verdicts_and_journals_the_violation
         "nothing landed"
     );
 }
+/// FAIL-CLOSED: when origin refuses the landing's push (its receiver protects
+/// `main`), Cairn surfaces the refusal and marks NOTHING — the merge request
+/// stays open, the issue stays active, and neither origin's nor the store's
+/// `main` moves.
 #[cfg(unix)]
 #[tokio::test]
 async fn merge_pr_for_job_remote_refused_publication_leaves_unmarked() {
@@ -778,6 +813,9 @@ async fn merge_pr_for_job_remote_refused_publication_leaves_unmarked() {
     );
     assert_eq!(git_rev_parse(&origin, "main"), origin_before);
 }
+/// The landing rules a project declares for the binder tests: one numbered
+/// directory, one version heading, and the version-paragraphs merge that
+/// keeps two branches' protocol paragraphs.
 const LANDING_CONFIG: &str = "landing:
   identifiers:
     migration:
@@ -795,6 +833,8 @@ const LANDING_CONFIG: &str = "landing:
 ";
 const PROTOCOL_AT_7: &str =
     "/// Version 7 adds the base.\npub const EXECUTOR_PROTOCOL_VERSION: u32 = 7;\n";
+/// A project whose `main` declares [`LANDING_CONFIG`] and holds migration
+/// 0001 and protocol version 7.
 fn binding_project() -> TempDir {
     let repo = temp_jj_project();
     commit_to_project(repo.path(), ".cairn/config.yaml", LANDING_CONFIG);
@@ -806,6 +846,8 @@ fn binding_project() -> TempDir {
     commit_to_project(repo.path(), "protocol.rs", PROTOCOL_AT_7);
     repo
 }
+/// A producing job on `branch` with its own issue and execution, and a local
+/// merge request from `branch` into `main`.
 async fn branch_merge_request(
     db: &LocalDb,
     project_id: &str,
@@ -843,6 +885,7 @@ async fn branch_merge_request(
     .unwrap();
     (issue, job, mr)
 }
+/// Cut `branch` from `main` and seal `files` on it.
 fn seal_branch(config_dir: &Path, repo: &Path, branch: &str, files: &[(&str, &str)]) {
     let ws = config_dir.join(format!("{}-ws", branch.replace('/', "-")));
     common::provision_jj_workspace(config_dir, repo, &ws, branch);
@@ -853,6 +896,8 @@ fn seal_branch(config_dir: &Path, repo: &Path, branch: &str, files: &[(&str, &st
     }
     jj::seal(&jj::environment("jj", config_dir), &ws, branch, None).unwrap();
 }
+/// One change takes one version: a branch that heads two protocol versions is
+/// refused when it would land, and nothing moves.
 #[tokio::test]
 async fn a_branch_heading_two_protocol_versions_is_refused_before_it_lands() {
     let Some(bin) = common::jj_bin() else {
@@ -886,6 +931,10 @@ async fn a_branch_heading_two_protocol_versions_is_refused_before_it_lands() {
         main_before
     );
 }
+/// cairn/5926: a branch whose test selects its provisional migration by
+/// version, `"NEXT_gamma"`, is refused when it would land, naming the site,
+/// rather than rewritten to the stem `0002_gamma` while the bound version is
+/// `0002`. Neither `main` nor the branch moves.
 #[tokio::test]
 async fn a_branch_quoting_a_provisional_version_is_refused_before_it_lands() {
     let Some(bin) = common::jj_bin() else {
@@ -931,6 +980,17 @@ async fn a_branch_quoting_a_provisional_version_is_refused_before_it_lands() {
         "the prospective bind is undone"
     );
 }
+/// Review regression: a divergent head AND a conflicted current tip.
+///
+/// These two probes have different subjects — GitHub's mergeability is about the
+/// head the pull request holds, the conflict report is about the commit the
+/// branch holds now. When the head is stale, letting the conflict probe win
+/// would cache CONFLICTING as a property of a pull request whose tree does not
+/// contain that conflict at all. The verdict must stay UNKNOWN, and both facts
+/// must still be stated in prose.
+///
+/// This combination is the COMMON shape of the stale head in practice: the same
+/// rebase that conflicts a tip also moves the bookmark away from what was pushed.
 #[tokio::test]
 async fn render_live_pr_section_publishes_no_verdict_for_a_conflicted_tip_at_a_stale_head() {
     let Some(bin) = common::jj_bin() else {
@@ -950,6 +1010,7 @@ async fn render_live_pr_section_publishes_no_verdict_for_a_conflicted_tip_at_a_s
         .respond_to("access_tokens", token_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
         .respond_to("/check-runs", check_runs_response())
+        // head `abc123` is not the commit the branch holds: the PR is stale.
         .respond_to("/pulls/5", pr_response("open", false));
     let (cfg, orch) = orchestrator_with_http(db, http).await;
     let config_dir = cfg.path().join("config");
@@ -965,6 +1026,8 @@ async fn render_live_pr_section_publishes_no_verdict_for_a_conflicted_tip_at_a_s
         "still enumerates the conflicted history: {section}"
     );
 
+    // The refresh-on-read persists UNKNOWN, so the desktop's cached path cannot
+    // serve CONFLICTING about the pull request either.
     let cached = orch
         .db
         .local
@@ -984,6 +1047,14 @@ async fn render_live_pr_section_publishes_no_verdict_for_a_conflicted_tip_at_a_s
         .unwrap();
     assert_eq!(cached.as_deref(), Some("UNKNOWN"));
 }
+/// CAIRN-3197: a pull request whose head lags its branch read OPEN / MERGEABLE
+/// while the entire merge-blocking fix sat in commits the pull request did not
+/// contain. Every green signal described a tree nobody had validated.
+///
+/// GitHub reports `mergeable: true` for head `abc123`; the branch store holds a
+/// different commit for `feature`. The artifact must name both commits and must
+/// not publish an unqualified verdict — and the downgrade must reach the cached
+/// row too, since the desktop reads that row without probing.
 #[tokio::test]
 async fn render_live_pr_section_flags_a_pull_request_behind_its_branch() {
     let Some(bin) = common::jj_bin() else {
@@ -1005,9 +1076,12 @@ async fn render_live_pr_section_flags_a_pull_request_behind_its_branch() {
         .respond_to("access_tokens", token_response())
         .respond_to("/pulls/5/reviews", empty_array_response())
         .respond_to("/check-runs", check_runs_response())
+        // mergeable: true, mergeable_state: clean, head.sha: abc123.
         .respond_to("/pulls/5", pr_response("open", false));
     let (cfg, orch) = orchestrator_with_http(db, http).await;
     let config_dir = cfg.path().join("config");
+    // `feature` is sealed one commit ahead of `main`, so the store holds a real
+    // commit that is not the `abc123` GitHub reports as the pull request's head.
     provision_jj_merge(&config_dir, repo.path());
     let branch_head = jj_bookmark_commit(&bin, &config_dir, repo.path(), "feature");
 
@@ -1038,6 +1112,8 @@ async fn render_live_pr_section_flags_a_pull_request_behind_its_branch() {
         "names the commit the branch holds ({branch_head}): {section}"
     );
 
+    // The refresh-on-read persists the downgrade, so the desktop's cached path
+    // cannot keep serving the green verdict.
     let cached = orch
         .db
         .local
@@ -1099,6 +1175,9 @@ async fn helper_advances_when_mr_has_producing_execution() {
 }
 #[tokio::test]
 async fn helper_is_noop_when_mr_id_unknown() {
+    // No merge_requests row exists for this id at all — the JOIN returns
+    // nothing, modeling a webhook arriving for a PR Cairn doesn't track. The
+    // helper must swallow this silently rather than enqueue spurious work.
     let (_temp, db) = common::migrated_db().await;
     let (_cfg, orch, mut rx) = orchestrator_with_effect_channel(db, MockHttpClient::new()).await;
 
@@ -1118,6 +1197,7 @@ async fn helper_is_noop_when_job_has_no_execution_id() {
     let (_temp, db) = common::migrated_db().await;
     let project = create_project(&db, "ad3", "/tmp/ad3").await;
     let issue = create_issue(&db, &project, 1).await;
+    // Job exists but has no execution_id (non-recipe / one-off run).
     let job = create_job_with_execution(&db, &project, &issue, None).await;
     let mr = create_merge_request(&db, &job, &project, &issue, 11).await;
 
@@ -1216,17 +1296,23 @@ async fn merge_pr_for_job_advances_producing_execution() {
         "in-app merge must persist an advance_dag outbox row"
     );
 }
+/// One review lane that no wave ever runs in these fixtures, so it has no
+/// verdict on any head a merge lands.
 const SLOW_LANE_CONFIG: &str = "checks:
   slow-lane:
     command: \"true\"
     when: review
 ";
 
+/// One local merge of a fresh project, as an agent or as the operator in the
+/// app: the reply, the operator's notices, the stored lane snapshot, and the
+/// directories the merge ran in.
 async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, String, [TempDir; 3]) {
     let (temp, db) = common::migrated_db().await;
     let repo = temp_jj_project();
     commit_to_project(repo.path(), ".cairn/config.yaml", SLOW_LANE_CONFIG);
     let project = create_project(&db, key, repo.path().to_str().unwrap()).await;
+    // An in-tree check contract is read only from a trusted project.
     cairn_core::projects::library_trust::trust_for_test(&db, &project).await;
     let issue = create_issue(&db, &project, 1).await;
     let execution = format!("exec-{key}");
@@ -1238,6 +1324,8 @@ async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, Strin
     let (reply, notices) = if agent {
         let attribution =
             actions::PrResolutionAttribution::agent(format!("cairn://p/{key}/1/1/builder"));
+        // The entry a write to the PR node (`action:"merge"`) dispatches to,
+        // with the attribution an authenticated run's write carries.
         let reply = actions::merge_pr_for_job_preserving_run(
             &orch,
             &job,
@@ -1250,6 +1338,8 @@ async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, Strin
         .unwrap();
         (reply, Vec::new())
     } else {
+        // The operator's direct merge never passes through the merge queue:
+        // it succeeds with every queue table gone.
         orch.db
             .local
             .execute_script(
@@ -1276,6 +1366,9 @@ async fn merge_attributed(key: &str, agent: bool) -> (String, Vec<String>, Strin
     (reply, notices, stored, [temp, repo, cfg])
 }
 
+/// An agent's merge reply names the applicable review lane the merge left
+/// without a verdict, and why; the operator's merge carries no lane text in
+/// its reply or its notices (tenet 1500). Both record that lane as unverified.
 #[tokio::test]
 async fn only_an_agents_merge_reply_names_its_lanes() {
     let Some(_bin) = common::jj_bin() else {
@@ -1316,6 +1409,7 @@ async fn only_an_agents_merge_reply_names_its_lanes() {
     }
 }
 
+/// A failed record cannot undo a target installation or erase its recovery intent.
 #[tokio::test]
 async fn public_local_merge_recovers_after_its_mr_record_fails() {
     let Some(bin) = common::jj_bin() else {
@@ -1366,7 +1460,7 @@ async fn public_local_merge_recovers_after_its_mr_record_fails() {
                 .current_dir(repo)
                 .output()
                 .map_err(|error| error.to_string())?;
-            Ok(cairn_core_base::services::GitOutput {
+            Ok(cairn_core::internal::services::GitOutput {
                 success: output.status.success(),
                 stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
                 stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
@@ -1417,6 +1511,7 @@ async fn public_local_merge_recovers_after_its_mr_record_fails() {
         "the existing publication intent must remain unsettled",
     );
 
+    // Retry against the same immutable target while the record is still broken.
     assert!(actions::reconcile_pending_landings(&orch).await.is_empty());
     assert_eq!(
         text_column(

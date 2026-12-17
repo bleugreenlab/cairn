@@ -6,7 +6,7 @@ pub(crate) mod review_anchor;
 pub mod writes;
 
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, RowExt};
+use crate::storage::{DbError, RowExt};
 
 /// Resolve the producing job's logical bookmark, never a resident checkout's HEAD.
 /// Team repositories use this install's local route, not a synced foreign path.
@@ -14,7 +14,7 @@ use cairn_core_base::storage::{DbError, RowExt};
 /// provenance, never blocking the artifact write itself.
 pub(crate) async fn written_at_commit(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
 ) -> Option<String> {
     match resolve_written_at_commit(orch, db, job_id).await {
@@ -28,7 +28,7 @@ pub(crate) async fn written_at_commit(
 
 pub(crate) async fn resolve_written_at_commit(
     orch: &Orchestrator,
-    db: &cairn_core_base::storage::LocalDb,
+    db: &crate::storage::LocalDb,
     job_id: &str,
 ) -> Result<Option<String>, String> {
     let job_id = job_id.to_string();
@@ -57,7 +57,7 @@ pub(crate) async fn resolve_written_at_commit(
     let project_id =
         project_id.ok_or_else(|| "Artifact job has a branch but no project".to_string())?;
     let (repository, _) =
-        cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, &project_id)
+        crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, &project_id)
             .await
             .map_err(|e| format!("Failed to resolve artifact repository: {e}"))?;
     let repository = repository

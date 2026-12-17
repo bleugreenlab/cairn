@@ -36,7 +36,7 @@ use cairn_workflow::advancement::ResolvedInput;
 
 use crate::messages::queued::DeliveryUrgency;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, LocalDb, RowExt};
+use crate::storage::{DbError, LocalDb, RowExt};
 
 /// How long an artifact must go unwritten before its revision is delivered. A
 /// thread revising a plan in place lands several patches seconds apart (one
@@ -279,7 +279,7 @@ async fn writer_label(db: &LocalDb, run_id: Option<&str>) -> String {
     };
     let job_id = crate::messages::side_channel::job_id_for_run(db, run_id).await;
     let uri = match job_id {
-        Some(job_id) => cairn_core_base::jobs::queries::home_uri_for_job(db, &job_id)
+        Some(job_id) => crate::jobs::queries::home_uri_for_job(db, &job_id)
             .await
             .ok()
             .flatten(),
@@ -377,7 +377,7 @@ pub async fn deliver_artifact_revision(
     output_name: &str,
     writers: &[String],
 ) -> Result<usize, String> {
-    let db = cairn_core_base::routing::owning_db_for_job(&orch.db, producer_job_id)
+    let db = crate::execution::routing::owning_db_for_job(&orch.db, producer_job_id)
         .await
         .map_err(|e| e.to_string())?;
     // A resume gate's pending version waits on its gate owner; consumers move
@@ -395,7 +395,7 @@ pub async fn deliver_artifact_revision(
     if consumers.is_empty() {
         return Ok(0);
     }
-    let uri = cairn_core_base::jobs::queries::home_uri_for_job(&db, producer_job_id)
+    let uri = crate::jobs::queries::home_uri_for_job(&db, producer_job_id)
         .await
         .map_err(|e| e.to_string())?
         .map(|home| format!("{home}/{output_name}"))
@@ -666,7 +666,7 @@ async fn latest_run(db: &LocalDb, job_id: &str) -> Option<String> {
                     params![job_id.as_str()],
                 )
                 .await?;
-            cairn_core_base::storage::next_opt_text(&mut rows, 0).await
+            crate::storage::next_opt_text(&mut rows, 0).await
         })
     })
     .await

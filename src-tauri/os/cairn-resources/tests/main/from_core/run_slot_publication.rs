@@ -1,4 +1,7 @@
+//! Moved from cairn-core `mcp/handlers/run/mod.rs` (`slot_publication_tests`).
+
 use cairn_core::internal::callback::types::McpCallbackRequest;
+use cairn_core::internal::jj::tests::git_stdout;
 use cairn_core::internal::runs::batches::output::run_envelope;
 use cairn_core::internal::runs::batches::settlement::{BatchAnswer, RunFailure};
 use cairn_core::internal::runs::batches::{detached, BatchControl};
@@ -6,10 +9,17 @@ use cairn_core::internal::runs::publication::testing::*;
 use cairn_core::internal::runs::publication::{
     delta_barrier, prepare_slot_publication, SlotPublicationError,
 };
-use cairn_core_base::jj::tests::git_stdout;
 use cairn_mcp::handlers::run::slot_publication_testing::verify_queued_grant_binding;
 use cairn_mcp::handlers::run::*;
 
+/// A committing batch's provisional record before grace holds nothing, so an
+/// actual sibling writer lands while it waits for a machine. Its grant binds
+/// the head that writer left. A file write still lands after the grant, as a
+/// descendant of that bound base, which the batch's delta is merged onto at
+/// publication. Another batch's landing is still excluded, read under the
+/// barrier's guard, not only at preparation: a batch granted after the delta
+/// was prepared still holds the landing, and the sealed delta is held exactly
+/// as sealed.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
@@ -155,6 +165,8 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
     );
     assert_eq!(fx.bookmark(), written_head, "the branch did not move");
 
+    // A synchronous preparation failure still answers through the ordinary
+    // call tail, retiring the authority without a notice or a turn wake.
     let (tx, rx) = tokio::sync::oneshot::channel();
     tx.send(BatchAnswer::from_envelope(run_envelope(
         "preparation refused".into(),
@@ -179,6 +191,8 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
         .is_empty()
     );
 
+    // Cancellation may answer before preparation reaches its stop boundary.
+    // A late authority record still has a receiver that retires it quietly.
     let late = BatchControl::new(true);
     let (late_tx, late_rx) = tokio::sync::oneshot::channel();
     let mut cancelled = CallAnswer {
@@ -230,6 +244,8 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
         .is_empty()
     );
 
+    // A cancellation that loses to settlement still delivers the real
+    // answer through the same authority-retirement path.
     let settling = BatchControl::new(true);
     record_detached(&orch, &request, &settling, detached::INLINE_CAPTURE)
         .await
@@ -265,6 +281,7 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
         .is_empty()
     );
 
+    // The same pause after a commitless resolution records nothing.
     let commitless = BatchControl::new(false);
     resolve_provisional_for_batch(&orch, &request, &commitless, true, deadlines)
         .await
@@ -283,6 +300,8 @@ async fn a_committing_batch_binds_at_grant_and_still_admits_file_writes() {
     assert_eq!(fx.blob(&head, "after-inline.txt"), "after-inline.txt");
 }
 
+/// Queued sibling writes, live bound publication, restart adoption, and grant timeouts
+/// cross the real resource surface on one shared repository fixture.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn a_queued_committing_batch_binds_after_sibling_write_and_recovers_its_grant_base() {

@@ -1,7 +1,18 @@
+//! Agent configuration import/export.
+//!
+//! This module handles parsing agent markdown files for import/export.
+//! Supports Claude Code-compatible format.
+
 use crate::allotment::{parse_allotment, retired_model_key, AllotmentEntry};
 use crate::models::{Fence, LegacyOnEscape, LegacySandbox};
 use serde::{Deserialize, Serialize};
 
+/// Agent frontmatter from markdown files (Claude Code compatible).
+///
+/// Unknown keys are ignored rather than refused. That is how the retired
+/// `tools` and `disallowedTools` keys still load: every agent is granted the
+/// three Cairn verbs and nothing else is grantable, but files imported from
+/// Claude Code plugins and older workspace files still carry them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentFrontmatter {
@@ -11,29 +22,39 @@ pub struct AgentFrontmatter {
     description: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     bundles: Vec<String>,
+    /// The pools and `provider/model` pairs this agent selects within.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     models: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seed_budget_tokens: Option<i32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     seed_eras: Option<i32>,
+    /// The role reads and reports: it never changes files, commits, or runs
+    /// project checks. Its assembled prompt leaves out the authoring sections.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     read_only: bool,
+    /// Optional lucide icon name (kebab-case, e.g. `hammer`) giving the agent a
+    /// compact visual identity. Absent means no icon (a `Bot` fallback renders).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     icon: Option<String>,
+    /// Worktree fence behavior for sandbox escapes.
     #[serde(default)]
     #[serde(skip_serializing_if = "Option::is_none")]
     fence: Option<Fence>,
+    /// Skills to inject into the prompt
     #[serde(skip_serializing_if = "Option::is_none")]
     skills: Option<Vec<String>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     hooks: Option<serde_json::Value>,
+    /// Retired model keys, read only so a file still naming one is refused
+    /// with the instruction rather than run on the workspace default.
     #[serde(default, skip_serializing)]
     tier: Option<serde_yaml::Value>,
     #[serde(default, skip_serializing)]
     model: Option<serde_yaml::Value>,
     #[serde(default, skip_serializing, alias = "backendPreference")]
     backend: Option<serde_yaml::Value>,
+    /// Legacy permission fields accepted on read and collapsed into `fence`.
     #[serde(default)]
     #[serde(skip_serializing)]
     sandbox: Option<LegacySandbox>,
@@ -42,6 +63,7 @@ pub struct AgentFrontmatter {
     on_escape: Option<LegacyOnEscape>,
 }
 
+/// Parsed agent with inference metadata
 #[derive(Debug, Clone)]
 pub struct ParsedAgent {
     pub id: String,
@@ -49,6 +71,7 @@ pub struct ParsedAgent {
     pub name: String,
     pub description: String,
     pub prompt: String,
+    /// Empty when the file names no `models`: the workspace default applies.
     pub models: Vec<AllotmentEntry>,
     pub fence: Option<Fence>,
     pub hooks: Option<serde_json::Value>,
@@ -60,6 +83,7 @@ pub struct ParsedAgent {
     pub read_only: bool,
 }
 
+/// Generate a slug from a name (for ID generation)
 fn slugify(name: &str) -> String {
     name.to_lowercase()
         .chars()
@@ -71,13 +95,28 @@ fn slugify(name: &str) -> String {
         .join("-")
 }
 
+/// Parse agent markdown file with YAML frontmatter
+///
+/// Supports Claude Code-compatible format:
+/// ```markdown
+/// ---
+/// name: Agent Name
+/// description: Description
+/// models: [md]
+/// onEscape: allow
+/// ---
+///
+/// # Agent prompt content in markdown
+/// ```
 pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
     let (frontmatter_str, prompt) = crate::markdown_frontmatter::split_yaml_frontmatter(content)?;
 
+    // Parse YAML frontmatter
     let mut frontmatter: AgentFrontmatter = serde_yaml::from_str(frontmatter_str)
         .map_err(|e| format!("Failed to parse frontmatter: {}", e))?;
     crate::contextual_packages::normalize_bundles(&mut frontmatter.bundles)?;
 
+    // Validate required fields
     if frontmatter.name.is_empty() {
         return Err("Agent name cannot be empty".to_string());
     }
@@ -98,6 +137,7 @@ pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
         None => Vec::new(),
     };
 
+    // Generate ID if not provided
     let (id, id_generated) = if let Some(id) = frontmatter.id {
         if id.is_empty() {
             return Err("Agent id cannot be empty if provided".to_string());
@@ -132,6 +172,7 @@ pub fn parse_agent_markdown(content: &str) -> Result<ParsedAgent, String> {
     })
 }
 
+/// Parameters for converting an agent to markdown
 pub struct AgentExportData<'a> {
     #[allow(dead_code)]
     pub id: &'a str,
@@ -142,6 +183,7 @@ pub struct AgentExportData<'a> {
     pub fence: Option<Fence>,
     pub skills: Option<&'a [String]>,
     pub hooks: Option<&'a serde_json::Value>,
+    /// Optional lucide icon name; an `icon:` line is emitted only when set.
     pub icon: Option<&'a str>,
     pub bundles: &'a [String],
     pub seed_budget_tokens: Option<i32>,
@@ -149,6 +191,12 @@ pub struct AgentExportData<'a> {
     pub read_only: bool,
 }
 
+/// Convert agent to Claude Code-compatible markdown format for export.
+///
+/// The frontmatter is the [`AgentFrontmatter`] the loader deserializes,
+/// serialized by `serde_yaml`, so every value the loader accepts is quoted
+/// as YAML needs and the written file reloads to the same agent. Defaults
+/// are omitted: no `id`, no `fence` when it is `ask`, no empty lists.
 pub fn agent_to_markdown(data: AgentExportData) -> String {
     let AgentExportData {
         id: _,
@@ -187,8 +235,9 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
         sandbox: None,
         on_escape: None,
     };
-    let yaml =
-        serde_yaml::to_string(&frontmatter).expect("every agent frontmatter field has a YAML form");
+    // Strings, integers, booleans, unit enums and a JSON value always have a
+    // YAML form, so serialization cannot fail.
+    let yaml = serde_yaml::to_string(&frontmatter).expect("agent frontmatter serializes");
     let yaml = yaml.strip_prefix("---\n").unwrap_or(&yaml);
 
     format!("---\n{yaml}---\n\n{prompt}")
@@ -198,6 +247,7 @@ pub fn agent_to_markdown(data: AgentExportData) -> String {
 mod tests {
     use super::*;
 
+    /// An export with every optional field unset, for tests to override.
     fn export<'a>(name: &'a str, prompt: &'a str) -> AgentExportData<'a> {
         AgentExportData {
             id: "agent",
@@ -236,6 +286,9 @@ mod tests {
 
     #[test]
     fn empty_tools_roundtrips_through_writer_and_loader() {
+        // Mirrors exactly what the Settings agent form writes: no tools (the form
+        // has no tools editor and passes `tools: []`) plus an allotment. This is
+        // the save/load asymmetry from CAIRN-1656 — the written file must reload.
         let models = vec![
             AllotmentEntry::Pool("lg".into()),
             AllotmentEntry::parse("claude/fable").unwrap(),
@@ -250,7 +303,9 @@ mod tests {
     }
 
     #[test]
-    fn legacy_null_tools_key_loads() {
+    fn explicit_null_tools_field_is_accepted() {
+        // Pre-fix files written by the old writer carry a bare `tools:` line,
+        // which YAML parses as null. The loader must recover them, not reject.
         let content =
             "---\nname: Legacy\ndescription: legacy agent\ntools: \nmodels: [md]\n---\n\nprompt";
         let parsed = parse_agent_markdown(content).expect("null tools must parse");
@@ -265,6 +320,8 @@ mod tests {
         assert_eq!(parsed.prompt, "Prompt");
     }
 
+    /// A file still naming a retired model key is refused with the
+    /// instruction, never run on the workspace default in silence.
     #[test]
     fn retired_model_keys_are_refused_with_the_instruction() {
         for (line, key) in [
@@ -387,6 +444,11 @@ Prompt
         assert_eq!(agent.fence, Some(Fence::Allow));
     }
 
+    /// Files imported from Claude Code plugins and older workspace files still
+    /// carry `tools` and `disallowedTools`. Every agent gets the three Cairn
+    /// verbs and nothing else is grantable, so both keys load and are ignored,
+    /// in either the comma-separated or the YAML-list form, and a re-export
+    /// drops them.
     #[test]
     fn retired_tool_list_keys_are_ignored() {
         for keys in [
@@ -425,6 +487,7 @@ Build stuff.
         let agent = parse_agent_markdown(content).unwrap();
         assert!(agent.hooks.is_some());
 
+        // Export and verify hooks are preserved
         let markdown = agent_to_markdown(AgentExportData {
             description: &agent.description,
             hooks: agent.hooks.as_ref(),
@@ -450,6 +513,7 @@ Build stuff.
         let agent = parse_agent_markdown(content).unwrap();
         assert_eq!(agent.icon.as_deref(), Some("hammer"));
 
+        // Export and verify the icon line is preserved, then re-parse.
         let markdown = agent_to_markdown(AgentExportData {
             description: &agent.description,
             icon: agent.icon.as_deref(),
@@ -461,6 +525,9 @@ Build stuff.
         assert_eq!(reparsed.icon.as_deref(), Some("hammer"));
     }
 
+    /// Every value the loader accepts must survive the writer: values that
+    /// YAML would read as structure, a comment, another type or a block are
+    /// quoted, and the reparsed agent carries them byte for byte.
     #[test]
     fn frontmatter_scalars_roundtrip() {
         let awkward = [
@@ -512,6 +579,8 @@ Build stuff.
             assert_eq!(parsed.hooks.as_ref(), Some(&hooks), "{markdown}");
             assert_eq!(parsed.prompt, "Prompt body.", "{markdown}");
 
+            // With every optional field unset the description is the last
+            // field, so a block scalar ends right at the closing fence.
             let bare = agent_to_markdown(AgentExportData {
                 description: value,
                 ..export("Bare", "p")
@@ -539,6 +608,8 @@ Build stuff.
 
     #[test]
     fn test_icon_omitted_when_absent() {
+        // An agent with no icon must not emit an `icon:` line and must reload
+        // with `icon == None` — no save/load asymmetry for the optional field.
         let markdown = agent_to_markdown(export("Plain", "Do stuff."));
 
         let parsed = parse_agent_markdown(&markdown).unwrap();

@@ -1,3 +1,5 @@
+//! Workspace models for database records
+
 #[derive(Debug)]
 pub struct DbWorkspace {
     pub id: String,
@@ -10,7 +12,9 @@ pub struct DbWorkspace {
     pub max_thinking_tokens: Option<i32>,
     pub merge_type: Option<String>,
     pub pull_on_merge: Option<i32>,
+    /// Agent sync preference: None (ask), "auto_update", "always_skip"
     pub agent_sync_preference: Option<String>,
+    /// Auto-start agent jobs when they become ready
     pub auto_start_jobs: i32,
 }
 

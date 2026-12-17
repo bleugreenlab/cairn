@@ -1,3 +1,10 @@
+//! Encryption helpers for identity credential storage.
+//!
+//! Uses ChaCha20Poly1305 with a machine-derived key to encrypt sensitive
+//! identity fields (subscription OAuth tokens, API keys) at rest in
+//! credentials.yaml.
+//! Same pattern as `src-tauri/src/github/crypto.rs`.
+
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
@@ -6,19 +13,20 @@ use chacha20poly1305::{
 use rand::RngCore;
 use sha2::{Digest, Sha256};
 
+/// Stored ciphertext uses this domain across filename and crate migrations.
 const IDENTITY_KEY_DOMAIN: &[u8] = b"cairn-identity-v1";
 
-const FORMAT_VERSION: u8 = 0x01;
-const NONCE_LEN: usize = 12;
-const TAG_LEN: usize = 16;
-const MIN_ENCRYPTED_LEN: usize = 1 + NONCE_LEN + TAG_LEN;
-
+/// Encrypt a credential value for storage.
+///
+/// Format: [version: 1 byte][nonce: 12 bytes][ciphertext + 16-byte auth tag]
 pub(crate) fn encrypt_credential(plaintext: &str, machine_id: &str) -> Result<String, String> {
+    const VERSION: u8 = 0x01;
+
     let derived_key = derive_key(machine_id);
     let cipher = ChaCha20Poly1305::new_from_slice(&derived_key)
         .map_err(|e| format!("Failed to create cipher: {}", e))?;
 
-    let mut nonce_bytes = [0u8; NONCE_LEN];
+    let mut nonce_bytes = [0u8; 12];
     rand::rngs::OsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
 
@@ -26,31 +34,30 @@ pub(crate) fn encrypt_credential(plaintext: &str, machine_id: &str) -> Result<St
         .encrypt(nonce, plaintext.as_bytes())
         .map_err(|e| format!("Encryption failed: {}", e))?;
 
-    let mut output = Vec::with_capacity(1 + NONCE_LEN + ciphertext.len());
-    output.push(FORMAT_VERSION);
+    let mut output = Vec::with_capacity(1 + 12 + ciphertext.len());
+    output.push(VERSION);
     output.extend_from_slice(&nonce_bytes);
     output.extend_from_slice(&ciphertext);
 
     Ok(BASE64.encode(&output))
 }
 
+/// Decrypt a credential value from storage.
 pub(crate) fn decrypt_credential(encrypted_b64: &str, machine_id: &str) -> Result<String, String> {
     let encrypted = BASE64
         .decode(encrypted_b64)
         .map_err(|e| format!("Invalid base64: {}", e))?;
 
-    if encrypted.len() < MIN_ENCRYPTED_LEN {
+    if encrypted.len() < 29 {
         return Err("Encrypted data too short".to_string());
     }
 
-    if encrypted[0] != FORMAT_VERSION {
+    if encrypted[0] != 0x01 {
         return Err("Unknown encryption format version".to_string());
     }
 
-    let nonce_bytes: [u8; NONCE_LEN] = encrypted[1..1 + NONCE_LEN]
-        .try_into()
-        .map_err(|_| "Invalid nonce")?;
-    let ciphertext = &encrypted[1 + NONCE_LEN..];
+    let nonce_bytes: [u8; 12] = encrypted[1..13].try_into().map_err(|_| "Invalid nonce")?;
+    let ciphertext = &encrypted[13..];
 
     let derived_key = derive_key(machine_id);
     let cipher = ChaCha20Poly1305::new_from_slice(&derived_key)
@@ -64,6 +71,7 @@ pub(crate) fn decrypt_credential(encrypted_b64: &str, machine_id: &str) -> Resul
     String::from_utf8(plaintext).map_err(|e| format!("Invalid UTF-8: {}", e))
 }
 
+/// Derive a 32-byte key from machine ID for identity credential encryption.
 fn derive_key(machine_id: &str) -> [u8; 32] {
     let mut hasher = Sha256::new();
     hasher.update(machine_id.as_bytes());
@@ -71,6 +79,9 @@ fn derive_key(machine_id: &str) -> [u8; 32] {
     hasher.finalize().into()
 }
 
+/// Get a machine-specific identifier for key derivation.
+///
+/// Uses hardware UUID on macOS, falls back to hostname+username.
 pub fn get_machine_id() -> String {
     #[cfg(target_os = "macos")]
     {
@@ -100,6 +111,7 @@ pub fn get_machine_id() -> String {
         }
     }
 
+    // Fallback: hostname + username
     let hostname = hostname::get()
         .map(|h| h.to_string_lossy().to_string())
         .unwrap_or_else(|_| "unknown-host".to_string());

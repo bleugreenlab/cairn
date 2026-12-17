@@ -18,8 +18,8 @@
 
 use super::*;
 use crate::backends::start_attempt::StartAttempt;
-use cairn_core_base::services::host_network::LOCAL_HOST;
-use cairn_core_base::storage::PreparedOrdinaryLaunch;
+use crate::services::host_network::LOCAL_HOST;
+use crate::storage::PreparedOrdinaryLaunch;
 
 pub(super) const HOST_OFFLINE_EXIT_REASON: &str = "host_offline";
 
@@ -31,7 +31,7 @@ pub(super) fn attributable_outage(orch: &Orchestrator, attempt: &StartAttempt) -
     let failed_at = chrono::Utc::now().timestamp();
     let db = orch.db.local.clone();
     let episode = run_db(async move {
-        cairn_core_base::storage::host_network::host_network_episode_overlapping(
+        crate::storage::host_network::host_network_episode_overlapping(
             &db, LOCAL_HOST, since, failed_at,
         )
         .await
@@ -315,12 +315,12 @@ fn try_launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) -> R
                             )
                             .await?;
                         let row = rows.next().await?.ok_or_else(|| {
-                            cairn_core_base::storage::DbError::internal("owed successor's predecessor run is gone")
+                            crate::storage::DbError::internal("owed successor's predecessor run is gone")
                         })?;
                         (row.opt_text(0)?, row.opt_text(1)?, row.opt_text(2)?)
                     };
                     let project_id = project_id.ok_or_else(|| {
-                        cairn_core_base::storage::DbError::internal("owed successor's job has no project")
+                        crate::storage::DbError::internal("owed successor's job has no project")
                     })?;
                     super::super::persistence::insert_run_conn(
                         conn,
@@ -384,7 +384,7 @@ fn try_launch_owed_successor(orch: &Orchestrator, predecessor_run_id: &str) -> R
     let identity_override = launch.identity_override.clone().map(|metadata| {
         let mut identity = orch
             .resolve_identity_for_project(Some(&project_id), None)
-            .unwrap_or_else(|| cairn_core_base::identity::UserIdentity {
+            .unwrap_or_else(|| crate::identity::UserIdentity {
                 user_id: metadata.user_id.clone(),
                 email: metadata.email.clone(),
                 name: metadata.name.clone(),

@@ -3,7 +3,7 @@
 
 use crate::execution::review_rounds::{verdict_output_conn, VERDICT_TYPE};
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt, TrackedConnection};
 use cairn_db::turso::params;
 
 struct Round {
@@ -213,16 +213,14 @@ impl VerdictWrite {
 
 async fn render_range(orch: &Orchestrator, project_id: &str, before: &str, head: &str) -> String {
     use cairn_vcs::history::{log, LogQuery};
-    let repository =
-        cairn_core_base::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
-            .await
-            .ok()
-            .and_then(|(path, _)| path);
+    let repository = crate::projects::crud::resolve_local_repo_path_and_key(&orch.db, project_id)
+        .await
+        .ok()
+        .and_then(|(path, _)| path);
     let Some(repository) = repository else {
         return "Cairn could not read the project repository to list those commits.".to_string();
     };
-    let store =
-        cairn_core_base::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repository));
+    let store = crate::jj::project_store_dir(&orch.config_dir, std::path::Path::new(&repository));
     let query = LogQuery {
         to: head.to_string(),
         from: Some(before.to_string()),

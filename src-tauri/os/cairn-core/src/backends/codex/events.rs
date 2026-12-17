@@ -1,5 +1,4 @@
-use crate::{agent_process::stream::TokenCounts, orchestrator::Orchestrator};
-use cairn_core_base::storage::LocalDb;
+use crate::{agent_process::stream::TokenCounts, orchestrator::Orchestrator, storage::LocalDb};
 pub use cairn_session::backends::codex::events::*;
 use std::sync::{atomic::Ordering, Arc};
 pub(crate) fn terminal_tool_called_for_run(orch: &Orchestrator, run_id: &str) -> bool {
@@ -18,7 +17,7 @@ pub(crate) fn terminal_tool_called_for_run(orch: &Orchestrator, run_id: &str) ->
 pub(crate) fn store_usage_result_event(
     orch: &Orchestrator,
     run_db: &Arc<LocalDb>,
-    emitter: &Arc<dyn cairn_core_base::services::EventEmitter>,
+    emitter: &Arc<dyn crate::services::EventEmitter>,
     run_id: &str,
     session_id: Option<&str>,
     turn_id: Option<&str>,

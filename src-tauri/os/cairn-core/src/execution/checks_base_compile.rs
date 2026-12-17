@@ -13,7 +13,7 @@ pub(crate) use review::{
 };
 
 use crate::execution::checks::{StoredCompileEvidence, MAIN_COMPILE_LANES};
-use cairn_core_base::storage::{DbError, DbResult, LocalDb, RowExt};
+use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_db::turso::params;
 
 const PLATFORMS: &[&str] = &["macos", "linux", "windows"];

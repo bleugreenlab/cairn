@@ -30,8 +30,8 @@ use super::fit::FLOOR;
 use super::question::{self, sha256_hex};
 use super::store::{self, LabelRecord, LabelSource, LabelStatus, TextSource};
 use super::{AnswerError, AnswerInput, ScoreAnswer, ScoreAnswerer};
-use cairn_core_base::storage::events::history::{EventFilter, HistoryReader};
-use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
+use crate::storage::events::history::{EventFilter, HistoryReader};
+use crate::storage::{DbResult, LocalDb, RowExt};
 
 /// How much one pass may do.
 #[derive(Debug, Clone, Copy, PartialEq)]

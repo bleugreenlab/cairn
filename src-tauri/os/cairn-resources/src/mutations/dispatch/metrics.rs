@@ -1,3 +1,7 @@
+//! Project metric mutation dispatch: define (`append` to `cairn:@/metrics`),
+//! push (`append` to a metric), change, transfer and retire (`patch`). The
+//! service is cairn-core `orchestrator::wakes::metrics`.
+
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::wakes::metrics::{self, payload, Actor};
@@ -10,12 +14,19 @@ use cairn_uri::CairnResource;
 const RUN_LESS: &str = "metrics are written by a thread's own run, its service, or the desktop operator; this request is none of them";
 const NO_THREAD: &str = "only a thread of this project, or the operator, defines and changes metrics: this run acts for no thread of it";
 
+/// Who a metric write acts as. A thread's own run (or one of its tasks) acts
+/// as that thread; only a desktop-operator origin is the operator. A service may only
+/// push, and only a thread's service, as its owning thread: the metric's
+/// owner is rechecked against it when the reading is accepted.
 async fn actor(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
     project: &str,
     push: bool,
 ) -> Result<Actor, String> {
+    // The operator is a positive fact of the request's origin, never the
+    // absence of a run: an unverified local process, a relayed run-less
+    // process or an outside client speaks for no one here.
     if request.is_desktop_operator() {
         return Ok(Actor::Operator);
     }
@@ -33,6 +44,8 @@ async fn actor(
                 "may only push readings to a metric its thread owns; defining, changing and retiring are its thread's",
             ));
         }
+        // The owning thread by its stable id, never re-resolved by name: a
+        // renamed owner's freed name may belong to another thread now.
         let ServiceOwner::Thread {
             id: owner_id,
             home: owner,
@@ -52,6 +65,8 @@ async fn actor(
                 ));
             }
         }
+        // An authority check only: the writer of a service push is the
+        // service acting for this thread, not the thread itself.
         return Ok(Actor::Thread {
             id: owner_id.clone(),
             name: owner.path(),

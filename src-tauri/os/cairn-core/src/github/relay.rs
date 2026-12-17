@@ -15,6 +15,7 @@ use crate::{
     github::credentials,
     ingress::sync::{EventOutcome, RelayEvent},
     orchestrator::Orchestrator,
+    projects::remote::find_project_by_remote_full_name,
     routes::RouteFact,
 };
 
@@ -115,7 +116,7 @@ pub(crate) fn comment_context(
 pub(crate) fn comment_fact(
     comment: &CommentTrigger,
     project: &str,
-    origin: cairn_core_base::issues::authorship::IssueAuthorship,
+    origin: crate::issues::crud::IssueAuthorship,
 ) -> RouteFact {
     let title = format!(
         "GitHub {} #{} mention from @{}",
@@ -234,10 +235,7 @@ async fn handle_branch_push(
     };
     let source = crate::orchestrator::base_branch_sync::Source::Push;
     let observation = orch.base_branch_sync.observe();
-    if cairn_core_base::projects::remote::is_default_branch_push(
-        &push.git_ref,
-        &push.default_branch,
-    ) {
+    if crate::projects::remote::is_default_branch_push(&push.git_ref, &push.default_branch) {
         let outcome = crate::projects::remote::pull_project_on_default_branch_push(
             &orch.db.local,
             &orch.config_dir,
@@ -276,7 +274,7 @@ async fn handle_branch_push(
         }
         return Ok(BranchPushOutcome::Default(outcome));
     }
-    let Some(project) = cairn_core_base::projects::remote::find_project_by_remote_full_name(
+    let Some(project) = crate::projects::remote::find_project_by_remote_full_name(
         &orch.db.local,
         orch.services.git.as_ref(),
         &push.repository,
@@ -290,7 +288,7 @@ async fn handle_branch_push(
         .default_branch
         .clone()
         .unwrap_or_else(|| push.default_branch.clone());
-    let db = cairn_core_base::routing::owning_db_for_project(&orch.db, &project.id)
+    let db = crate::execution::routing::owning_db_for_project(&orch.db, &project.id)
         .await
         .map_err(|error| error.to_string())?;
     let tracked = crate::orchestrator::base_advance::load_tracked_base_branches(
@@ -325,7 +323,7 @@ pub async fn process_event(
     event_type: &str,
     payload: &Value,
     app_slug: &str,
-    origin: cairn_core_base::issues::authorship::IssueAuthorship,
+    origin: crate::issues::crud::IssueAuthorship,
 ) -> Result<ProcessEventOutcome, String> {
     if let Some(push) = branch_push(event_type, payload) {
         // Like minting, the relay's obligation ends at handing the push off:
@@ -356,7 +354,7 @@ pub async fn process_event(
         );
         return Ok(ProcessEventOutcome::Ignored);
     };
-    let Some(project) = cairn_core_base::projects::remote::find_project_by_remote_full_name(
+    let Some(project) = find_project_by_remote_full_name(
         &orch.db.local,
         orch.services.git.as_ref(),
         &comment.repository,
@@ -471,15 +469,13 @@ pub(crate) async fn handle_github_event(
 mod tests {
     use super::*;
 
-    use cairn_core_base::storage::migrated_test_db;
+    use crate::storage::migrated_test_db;
     use std::sync::Arc;
 
-    async fn test_orchestrator(
-        name: &str,
-    ) -> (Orchestrator, Arc<cairn_core_base::storage::LocalDb>) {
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
-        use cairn_core_base::storage::SearchIndex;
+    async fn test_orchestrator(name: &str) -> (Orchestrator, Arc<crate::storage::LocalDb>) {
+        use crate::db::DbState;
+        use crate::services::testing::{RecordingProcessSpawner, TestServicesBuilder};
+        use crate::storage::SearchIndex;
 
         let temp = tempfile::tempdir().unwrap().keep();
         let db = Arc::new(migrated_test_db(name).await);
@@ -498,7 +494,7 @@ mod tests {
         (orch, db)
     }
 
-    fn machine(orch: &Orchestrator) -> cairn_core_base::issues::authorship::IssueAuthorship {
+    fn machine(orch: &Orchestrator) -> crate::issues::crud::IssueAuthorship {
         crate::routes::installation_machine_origin(orch).unwrap()
     }
 
@@ -513,7 +509,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_replayed_mapped_mention_mints_one_fact_and_one_wake() {
-        use cairn_core_base::services::testing::{MockGitClient, TestServicesBuilder};
+        use crate::services::testing::{MockGitClient, TestServicesBuilder};
         let temp = tempfile::tempdir().unwrap();
         let mut git = MockGitClient::new();
         git.expect_remote_get_url()
@@ -625,7 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_default_branch_push_for_a_mapped_project_reaches_the_sync() {
-        use cairn_core_base::services::testing::MockGitClient;
+        use crate::services::testing::MockGitClient;
 
         let db = Arc::new(migrated_test_db("relay-default-push.db").await);
         db.execute(
@@ -648,15 +644,12 @@ mod tests {
             crate::orchestrator::base_branch_sync::tests::OutsideResolutionReads::default(),
         );
         let orch = Orchestrator::builder(
-            Arc::new(cairn_core_base::db::DbState::new(
+            Arc::new(crate::db::DbState::new(
                 db.clone(),
-                Arc::new(
-                    cairn_core_base::storage::SearchIndex::open_or_create(temp.join("search"))
-                        .unwrap(),
-                ),
+                Arc::new(crate::storage::SearchIndex::open_or_create(temp.join("search")).unwrap()),
             )),
             Arc::new(
-                cairn_core_base::services::testing::TestServicesBuilder::new()
+                crate::services::testing::TestServicesBuilder::new()
                     .with_git(git)
                     .build(),
             ),
@@ -731,7 +724,7 @@ mod tests {
     /// base-branch sync, and its row says so without keeping the body.
     #[tokio::test]
     async fn a_default_branch_push_through_the_app_endpoint_reaches_the_sync() {
-        use cairn_core_base::services::testing::MockGitClient;
+        use crate::services::testing::MockGitClient;
 
         let temp = tempfile::tempdir().unwrap();
         let mut git = MockGitClient::new();
@@ -747,7 +740,7 @@ mod tests {
         let (orch, db) = crate::routes::fixture::orchestrator_with_ports(
             temp.path(),
             &[],
-            cairn_core_base::services::testing::TestServicesBuilder::new().with_git(git),
+            crate::services::testing::TestServicesBuilder::new().with_git(git),
             outside_reads.surface_ports(),
         )
         .await;

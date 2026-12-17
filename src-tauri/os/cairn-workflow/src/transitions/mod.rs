@@ -3,6 +3,7 @@ pub mod projection;
 pub mod run;
 pub mod status;
 pub mod turn;
+/// Error type for invalid state transitions.
 #[derive(Debug, Clone)]
 pub struct TransitionError {
     pub entity: &'static str,

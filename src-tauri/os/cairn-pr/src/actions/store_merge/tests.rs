@@ -4,15 +4,15 @@ use crate::actions::test_support::migrated_db;
 use cairn_core::internal::orchestrator::base_advance::preparation::PreparationPurpose;
 use cairn_core::internal::orchestrator::base_advance::preparation::PreparedBranch;
 use cairn_core::internal::orchestrator::Orchestrator;
+use cairn_core::internal::services::testing::{MockGitClient, TestServicesBuilder};
+use cairn_core::internal::storage::{LocalDb, SearchIndex};
 use cairn_core::merge_requests::context::{LandingSubject, MergeMrContext, MrContext};
-use cairn_core_base::services::testing::{MockGitClient, TestServicesBuilder};
-use cairn_core_base::storage::{LocalDb, SearchIndex};
 use cairn_db::turso::params;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tempfile::TempDir;
 
-use cairn_core_base::jj::tests::jj_bin;
+use cairn_core::internal::jj::tests::jj_bin;
 
 fn git(repo: &Path, args: &[&str]) {
     assert!(
@@ -89,6 +89,8 @@ async fn seed_branch_jobs(
                     params![source_branch.as_str(), int_branch.as_str()],
                 )
                 .await?;
+                // The pull request the fixture's context lands: the final
+                // check reads its target again.
                 conn.execute(
                     "INSERT INTO merge_requests (id, job_id, project_id, title, source_branch,
                                                  target_branch, opened_at, updated_at)
@@ -103,13 +105,18 @@ async fn seed_branch_jobs(
         .unwrap();
 }
 
+/// A project with a bare origin, an integration branch published there, and a
+/// child cut from `main` that edits `shared.rs`, wired so landings run end to
+/// end: an Orchestrator whose `config_dir` keys the store, the jobs and the
+/// pull request seeded, and a `MergeMrContext` for the child→integration
+/// merge. TempDirs are kept alive by the struct.
 struct MergeFixture {
     _home: TempDir,
     _proj: TempDir,
     _wts: TempDir,
     _origin: TempDir,
     orch: Orchestrator,
-    jj: cairn_core_base::jj::JjEnv,
+    jj: cairn_core::internal::jj::JjEnv,
     store: PathBuf,
     origin_path: PathBuf,
     int: &'static str,
@@ -120,16 +127,19 @@ async fn setup_clean_merge(bin: &str) -> MergeFixture {
     setup_clean_merge_with_git(bin, MockGitClient::new()).await
 }
 
+/// [`setup_clean_merge`] with `git` as the orchestrator's git client, for a
+/// landing whose follow-ups read or repair the project checkout.
 async fn setup_clean_merge_with_git(
     bin: &str,
-    git_client: impl cairn_core_base::services::GitClient + 'static,
+    git_client: impl cairn_core::internal::services::GitClient + 'static,
 ) -> MergeFixture {
     setup_clean_merge_seeded(bin, git_client, &[]).await
 }
 
+/// [`setup_clean_merge_with_git`] whose base commit also holds `files`.
 async fn setup_clean_merge_seeded(
     bin: &str,
-    git_client: impl cairn_core_base::services::GitClient + 'static,
+    git_client: impl cairn_core::internal::services::GitClient + 'static,
     files: &[(&str, &str)],
 ) -> MergeFixture {
     let home_root = tempfile::tempdir().unwrap();
@@ -144,12 +154,13 @@ async fn setup_clean_merge_seeded(
     );
     git(proj.path(), &["push", "-q", "origin", "main"]);
 
-    // WHY: `store_merge_child` derives the store path from the orchestrator's config_dir.
+    // Orchestrator whose config_dir keys the store path `store_merge_child`
+    // computes, and whose jj binary matches the one under test.
     let config_dir = home_root.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let db = migrated_db().await;
     let orch = {
-        use cairn_core_base::db::DbState;
+        use cairn_core::internal::db::DbState;
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(db), search));
         let services = Arc::new(TestServicesBuilder::new().with_git(git_client).build());
@@ -163,21 +174,24 @@ async fn setup_clean_merge_seeded(
         .jj_binary_path(bin.to_string())
         .build()
     };
-    let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
+    let jj = cairn_core::internal::jj::environment(&orch.jj_binary_path, &orch.config_dir);
     let repo_path = proj.path().to_string_lossy().into_owned();
-    let store = cairn_core_base::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
-    cairn_core_base::jj::ensure_project_store(&jj, &store, proj.path()).unwrap();
+    let store =
+        cairn_core::internal::jj::project_store_dir(&orch.config_dir, Path::new(&repo_path));
+    cairn_core::internal::jj::ensure_project_store(&jj, &store, proj.path()).unwrap();
 
+    // Coordinator integration branch, published to origin at its pre-conflict tip.
     let int = "agent/PROJ-1-coordinator-0";
     let ws_coord = wts.path().join("coord");
-    cairn_core_base::jj::add_workspace(&jj, &store, &ws_coord, int, "main", None).unwrap();
-    cairn_core_base::jj::tests::push_bookmark_to_origin(&jj, &store, int);
+    cairn_core::internal::jj::add_workspace(&jj, &store, &ws_coord, int, "main", None).unwrap();
+    cairn_core::internal::jj::tests::push_bookmark_to_origin(&jj, &store, int);
 
+    // A child forked from `main` that edits shared.rs.
     let source = "agent/PROJ-2-builder-0";
     let ws_child = wts.path().join("child");
-    cairn_core_base::jj::add_workspace(&jj, &store, &ws_child, source, "main", None).unwrap();
+    cairn_core::internal::jj::add_workspace(&jj, &store, &ws_child, source, "main", None).unwrap();
     std::fs::write(ws_child.join("shared.rs"), "child-edit\n").unwrap();
-    cairn_core_base::jj::seal(&jj, &ws_child, "child edits shared", None).unwrap();
+    cairn_core::internal::jj::seal(&jj, &ws_child, "child edits shared", None).unwrap();
 
     seed_branch_jobs(
         &orch.db.local,
@@ -224,12 +238,15 @@ async fn setup_clean_merge_seeded(
     }
 }
 
+/// A landing's reservation of its source and target, shared as preparation
+/// inherits it.
 async fn reserve_landing_shared(
     fx: &MergeFixture,
 ) -> std::sync::Arc<cairn_core::internal::orchestrator::BranchReservation> {
     std::sync::Arc::new(reserve_landing(fx).await)
 }
 
+/// The child landing's reservation of its source and target.
 async fn reserve_landing(
     fx: &MergeFixture,
 ) -> cairn_core::internal::orchestrator::BranchReservation {
@@ -244,13 +261,18 @@ async fn reserve_landing(
         .unwrap()
 }
 
+// ── Landing preparation: the exact source and target a landing binds ────────────────
+
+/// A landing sizes no budget of its own, and an orchestrator that never opts
+/// into the fixture budget keeps the production bound, so widening the
+/// fixtures' budget can never widen production's silently.
 #[tokio::test]
 async fn a_landing_without_an_override_prepares_under_the_production_budget() {
     let home = tempfile::tempdir().unwrap();
     let config_dir = home.path().join("config");
     std::fs::create_dir_all(&config_dir).unwrap();
     let orch = {
-        use cairn_core_base::db::DbState;
+        use cairn_core::internal::db::DbState;
         let search = Arc::new(SearchIndex::open_or_create(config_dir.join("search")).unwrap());
         let db_state = Arc::new(DbState::new(Arc::new(migrated_db().await), search));
         let services = Arc::new(TestServicesBuilder::new().build());
@@ -286,30 +308,33 @@ async fn a_landing_without_an_override_prepares_under_the_production_budget() {
     assert_eq!(request.compute_budget(), None);
     assert_eq!(
         orch.automatic_compute_budget(),
-        cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET
+        cairn_core::internal::jj::BACKGROUND_RECONCILE_BUDGET
     );
     assert_eq!(request.purpose(), PreparationPurpose::OwnerMerge);
     assert_eq!(request.target_override(), Some(ctx.target_branch.as_str()));
     assert_ne!(
         cairn_core::internal::orchestrator::FIXTURE_COMPUTE_BUDGET,
-        cairn_core_base::jj::BACKGROUND_RECONCILE_BUDGET,
+        cairn_core::internal::jj::BACKGROUND_RECONCILE_BUDGET,
         "the fixture's budget is an override, not the production bound"
     );
 }
 
+/// Seal `content` into `file` in the fixture workspace `name`, returning the
+/// new tip of `bookmark`.
 fn seal_in(fx: &MergeFixture, name: &str, bookmark: &str, file: &str, content: &str) -> String {
     let workspace = fx._wts.path().join(name);
-    let _ = cairn_core_base::jj::update_stale(&fx.jj, &workspace);
+    let _ = cairn_core::internal::jj::update_stale(&fx.jj, &workspace);
     std::fs::write(workspace.join(file), content).unwrap();
-    cairn_core_base::jj::seal(&fx.jj, &workspace, &format!("edit {file}"), None).unwrap();
-    cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, bookmark).unwrap()
+    cairn_core::internal::jj::seal(&fx.jj, &workspace, &format!("edit {file}"), None).unwrap();
+    cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, bookmark).unwrap()
 }
 
+/// Advance `main` in the store through a workspace of its own.
 fn advance_main(fx: &MergeFixture, file: &str, content: &str) -> String {
     let line = "agent/main-line";
     let workspace = fx._wts.path().join("main-line");
     if !workspace.exists() {
-        cairn_core_base::jj::add_workspace(&fx.jj, &fx.store, &workspace, line, "main", None)
+        cairn_core::internal::jj::add_workspace(&fx.jj, &fx.store, &workspace, line, "main", None)
             .unwrap();
     }
     let tip = seal_in(fx, "main-line", line, file, content);
@@ -352,6 +377,8 @@ fn parents_of(fx: &MergeFixture, commit: &str) -> Vec<String> {
         .collect()
 }
 
+/// The final comparison before publication catches an owner commit and a
+/// target move made after preparation, each on its own, and holds otherwise.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_prepared_landing_stops_holding_when_its_source_or_target_moves() {
@@ -415,12 +442,14 @@ async fn a_prepared_landing_stops_holding_when_its_source_or_target_moves() {
     .unwrap();
     assert_eq!(
         again.base_commit,
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).unwrap(),
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).unwrap(),
         "preparing again takes the moved target"
     );
     assert!(holds(&again).await);
 }
 
+/// A default landing whose source forked before the target advanced is
+/// prepared onto the advanced target and lands as exactly one commit on it.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
@@ -428,8 +457,13 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
     let fx = setup_clean_merge(&bin).await;
     let origin_before = git_stdout(&fx.origin_path, &["rev-parse", "main"]);
     let original_head =
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch).unwrap();
-    cairn_core_base::jj::tests::push_bookmark_to_origin(&fx.jj, &fx.store, &fx.ctx.source_branch);
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch)
+            .unwrap();
+    cairn_core::internal::jj::tests::push_bookmark_to_origin(
+        &fx.jj,
+        &fx.store,
+        &fx.ctx.source_branch,
+    );
     fx.orch
         .db
         .local
@@ -440,6 +474,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         .await
         .unwrap();
     let target = advance_main(&fx, "incoming.rs", "incoming\n");
+    // Model an earlier local landing, rather than a foreign default writer.
     fx.orch
         .db
         .local
@@ -478,6 +513,8 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
     .await
     .expect("a clean stale source lands");
 
+    // The landing hands its reservation on: the source stays reserved until
+    // the caller records the merge, so no child can land into it meanwhile.
     let try_source = || {
         let (orch, store, source) = (fx.orch.clone(), fx.store.clone(), ctx.source_branch.clone());
         async move {
@@ -533,7 +570,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         "the landing leaves its own pull request on the consumed head, not the squash"
     );
     assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
         Some(commit.as_str()),
         "the squash re-points the source bookmark onto the landing commit"
     );
@@ -542,6 +579,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         Some(original_head.as_str()),
         "the landing names the head its merger decided on, before the carry"
     );
+    // The merge tail's own record of the landing, as `merge_pr_for_job` builds it.
     crate::actions::resolve_pr_node_landed_judged(
         &fx.orch,
         "job-src",
@@ -554,6 +592,8 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
     let attribution = crate::actions::latest_resolution_attribution(&fx.orch.db.local, "mr")
         .await
         .expect("resolution provenance");
+    // No lane can have run on a head the landing created; the lanes are
+    // judged on the head the merger decided on, and the carry is named.
     assert_eq!(
         attribution.lane_snapshot.head.as_deref(),
         Some(original_head.as_str()),
@@ -595,7 +635,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         "attempt-publication-1:1:executing"
     );
     assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
         Some(commit.as_str())
     );
     assert_eq!(
@@ -605,7 +645,7 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
     );
     for (file, content) in [("incoming.rs", "incoming\n"), ("shared.rs", "child-edit\n")] {
         assert_eq!(
-            cairn_core_base::jj::text_at_revision(&fx.jj, &fx.store, &commit, file)
+            cairn_core::internal::jj::text_at_revision(&fx.jj, &fx.store, &commit, file)
                 .unwrap()
                 .as_deref(),
             Some(content),
@@ -613,6 +653,8 @@ async fn a_local_default_landing_lands_exactly_onto_the_prepared_target() {
         );
     }
 }
+
+// ── Remote default landings: two-phase, leased publication ──────────────────────────
 
 use cairn_core::internal::orchestrator::landing::transaction::publication_barrier;
 
@@ -624,6 +666,7 @@ async fn remote_default_context(fx: &MergeFixture) -> MergeMrContext {
     ctx
 }
 
+/// Point the fixture's pull request at `target`.
 async fn retarget(fx: &MergeFixture, target: &str) {
     fx.orch
         .db
@@ -646,6 +689,7 @@ const JOURNAL: MergeAttemptJournal<'static> = MergeAttemptJournal {
     policy_json: "{}",
 };
 
+/// `attempt:sequence:state` for every journaled event, in order.
 async fn journal_events(fx: &MergeFixture) -> String {
     fx.orch
         .db
@@ -661,13 +705,18 @@ async fn journal_events(fx: &MergeFixture) -> String {
         .unwrap_or_default()
 }
 
+/// While a landing's push is pending the store lock is free, the store still
+/// names the prepared target (no other branch can prepare onto an unaccepted
+/// landing), the landing's source cannot be moved, and an unrelated branch
+/// can. Once origin accepts, origin and the store both hold one commit whose
+/// sole parent is the prepared target, and its intent was journaled first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_only_its_branches() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge(&bin).await;
     let ctx = remote_default_context(&fx).await;
-    let target = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let target = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), target);
 
     let (reached_tx, reached_rx) = std::sync::mpsc::channel::<()>();
@@ -684,7 +733,7 @@ async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_o
                 .await
                 .unwrap()
                 .unwrap();
-            let main = cairn_core_base::jj::bookmark_commit(&jj, &store, "main");
+            let main = cairn_core::internal::jj::bookmark_commit(&jj, &store, "main");
             let lock_free = orch
                 .acquire_jj_store_lock_with_timeout(
                     &store,
@@ -743,11 +792,11 @@ async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_o
     assert_eq!(git_stdout(&fx.origin_path, &["rev-parse", "main"]), commit);
     assert_eq!(parents_of(&fx, &commit), vec![target]);
     assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
         Some(commit.as_str())
     );
     assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
         Some(commit.as_str()),
         "the source moves with the target, so the landing contains it"
     );
@@ -758,6 +807,8 @@ async fn a_remote_landing_moves_the_store_only_after_origin_accepts_and_blocks_o
     );
 }
 
+/// A remote default landing run inside its own merge attempt, so its phases
+/// and attempts are recorded.
 async fn measured_landing(
     fx: &MergeFixture,
     ctx: &MergeMrContext,
@@ -784,8 +835,12 @@ async fn measured_landing(
     (attempt, landed)
 }
 
+/// Record the store's `main` as its tracked copy of origin's, through the
+/// writer every accepted publication and every origin take records with, so
+/// the store looks as it does after its first landing. A freshly created store
+/// holds origin's copy only as an untracked import. Returns the commit.
 fn record_origin_main(fx: &MergeFixture) -> String {
-    let main = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let main = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     cairn_vcs::record_origin_bookmarks(
         &fx.store,
         &[cairn_vcs::OriginRecord {
@@ -804,6 +859,8 @@ fn record_origin_main(fx: &MergeFixture) -> String {
     main
 }
 
+/// Push a commit onto origin's `main` from a clone of its own, as a merge made
+/// outside Cairn would. Returns the new commit.
 fn push_main_outside_cairn(fx: &MergeFixture, file: &str) -> String {
     let clone = tempfile::tempdir().unwrap();
     let checkout = clone.path().join("outside");
@@ -820,6 +877,10 @@ fn push_main_outside_cairn(fx: &MergeFixture, file: &str) -> String {
     git_stdout(&checkout, &["rev-parse", "HEAD"])
 }
 
+/// Every stretch of a publishing landing is a named phase of its merge
+/// attempt: the writer admission included, and what is left unattributed is
+/// only the short gaps between phases. A store whose `main` is its recorded
+/// copy of origin's leases on it: no fetch, no take, one attempt.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_publishing_landing_attributes_its_time_to_named_phases() {
@@ -850,6 +911,10 @@ async fn a_publishing_landing_attributes_its_time_to_named_phases() {
     record["unattributed_ms"].as_u64().unwrap();
 }
 
+/// Origin's `main` moved outside Cairn, so the landing's lease on the store's
+/// recorded copy is refused with nothing pushed. Only then does the landing
+/// fetch: it takes origin's copy, prepares again onto it, and lands on the
+/// second attempt, and the fetch is recorded as a look at origin.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_landing_whose_origin_target_moved_outside_cairn_fetches_once_and_lands_on_it() {
@@ -896,6 +961,10 @@ async fn a_landing_whose_origin_target_moved_outside_cairn_fetches_once_and_land
     assert!(sync.checked_at.is_some());
 }
 
+/// A store with no tracked record of origin's `main` (a fresh store holds only
+/// an untracked import of it) has nothing to lease on, so the landing fetches
+/// before its first attempt, as every landing used to. Its accepted
+/// publication leaves the tracked record the next landing leases on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_landing_without_a_recorded_origin_target_fetches_first() {
@@ -904,7 +973,7 @@ async fn a_landing_without_a_recorded_origin_target_fetches_first() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge(&bin).await;
     let ctx = remote_default_context(&fx).await;
-    let main = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let main = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     assert_eq!(
         cairn_vcs::recorded_origin_bookmark(&fx.store, "main").unwrap(),
         (Some(main), false),
@@ -939,6 +1008,9 @@ async fn a_landing_without_a_recorded_origin_target_fetches_first() {
         .is_some());
 }
 
+/// A refusal that is not a stale target lease (here origin's receiver declines
+/// every push) refuses the landing as it always did: no fetch, no second
+/// attempt, nothing published.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
@@ -973,8 +1045,14 @@ async fn a_landing_refused_for_any_other_reason_retries_nothing() {
     );
 }
 
+// ── Child landings onto an integration branch ─────────────────────────────────────────
+
 use crate::actions::landing_record::PublicationShape;
 
+// ── Landing admission: debts owed by the landing's branches ────────────────────────────
+
+/// Record, the way the acceptance journal does, that `branch` owes the
+/// acceptance of an install from `head_before` to `head_after`, in `status`.
 async fn owe(
     fx: &MergeFixture,
     branch: &str,
@@ -1009,15 +1087,18 @@ async fn owe(
     id
 }
 
+/// A landing whose target still owes an earlier install's acceptance, in a
+/// state settlement cannot resolve (unknown), is refused before anything
+/// moves: no fold, no push, and both the store's and origin's target unchanged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[serial_test::serial(jj)]
 async fn a_landing_onto_a_target_owing_an_unknown_acceptance_is_refused_before_anything_moves() {
     let Some(bin) = jj_bin() else { return };
     let fx = setup_clean_merge(&bin).await;
     let ctx = remote_default_context(&fx).await;
-    let target = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
+    let target = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").unwrap();
     let source =
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).unwrap();
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).unwrap();
     let owed = owe(&fx, "main", "unknown", &"1".repeat(40), &"2".repeat(40)).await;
 
     let refused = crate::actions::default_landing::land_on_default(
@@ -1037,7 +1118,7 @@ async fn a_landing_onto_a_target_owing_an_unknown_acceptance_is_refused_before_a
         "the refusal names the debt: {refused}"
     );
     assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, "main").as_deref(),
         Some(target.as_str()),
         "the store's target did not move"
     );
@@ -1047,7 +1128,7 @@ async fn a_landing_onto_a_target_owing_an_unknown_acceptance_is_refused_before_a
         "nothing was pushed"
     );
     assert_eq!(
-        cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
+        cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &ctx.source_branch).as_deref(),
         Some(source.as_str()),
         "the source was not prepared or folded either"
     );
@@ -1057,6 +1138,8 @@ async fn a_landing_onto_a_target_owing_an_unknown_acceptance_is_refused_before_a
         "no publication was attempted"
     );
 }
+
+// ── Landing acceptance: refusal, external movement, conflict wakes ────────────────────
 
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
@@ -1086,7 +1169,9 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
         .await;
     let store = store_of(&fx.orch, &LandingSubject::from(&fx.ctx));
     let before = cairn_vcs::read_local_bookmark_view(&fx.store).unwrap();
-    let git_dir = cairn_core_base::jj::store_git_dir(&fx.store).unwrap();
+    let git_dir = cairn_core::internal::jj::store_git_dir(&fx.store).unwrap();
+    // Detached computation retains its new objects under refs/jj/keep;
+    // every other Git ref must remain unchanged before installation.
     let live_refs = || {
         git_stdout(&git_dir, &["show-ref"])
             .lines()
@@ -1102,11 +1187,11 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
     let refs_before = live_refs();
     for method in ["merge", "squash"] {
         let edits = [
-            cairn_core_base::jj::LandingTreeEdit::Rename {
+            cairn_core::internal::jj::LandingTreeEdit::Rename {
                 from: "shared.rs".into(),
                 to: "bound.rs".into(),
             },
-            cairn_core_base::jj::LandingTreeEdit::Rewrite {
+            cairn_core::internal::jj::LandingTreeEdit::Rewrite {
                 path: "bound.rs".into(),
                 content: "fn bound() {}\n".into(),
             },
@@ -1144,7 +1229,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
         );
         let read = fx.jj.at_operation(&prospect.operation);
         assert_eq!(
-            cairn_core_base::jj::text_at_revision(
+            cairn_core::internal::jj::text_at_revision(
                 &read,
                 &fx.store,
                 &prospect.commit_id,
@@ -1153,7 +1238,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
             .unwrap(),
             Some("fn bound() {}\n".into()),
         );
-        assert!(cairn_core_base::jj::text_at_revision(
+        assert!(cairn_core::internal::jj::text_at_revision(
             &read,
             &fx.store,
             &prospect.commit_id,
@@ -1180,7 +1265,7 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
                     .unwrap();
             assert!(journal_events(&fx).await.contains(":executing"));
             assert_eq!(
-                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.target_branch),
+                cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.target_branch),
                 Some(prepared.base_commit.clone()),
             );
             advance_landing_bookmarks(
@@ -1200,11 +1285,11 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
             )
             .unwrap();
             assert_eq!(
-                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.target_branch),
+                cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.target_branch),
                 Some(prospect.commit_id.clone()),
             );
             assert_eq!(
-                cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch),
+                cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, &fx.ctx.source_branch),
                 Some(prospect.commit_id),
             );
             drop(published);
@@ -1213,6 +1298,9 @@ async fn detached_landing_keeps_live_coordinates_until_journaled_install() {
     }
 }
 
+// ── Previews are evidence, never a landing condition ──────────────────────────────
+
+/// What the branch's preview looks like when it lands.
 #[derive(Debug, Clone, Copy)]
 enum PreviewState {
     Absent,
@@ -1226,6 +1314,8 @@ const PREVIEW_STATES: [PreviewState; 3] = [
     PreviewState::Stale,
 ];
 
+/// A project whose committed policy makes its UI previewable, with a child
+/// that edits `src/App.tsx` and whose preview stands as `state`.
 async fn ui_change_with_preview(bin: &str, state: PreviewState) -> MergeFixture {
     use cairn_core::previews::{capture, store};
     let fx = setup_clean_merge_seeded(
@@ -1305,6 +1395,8 @@ async fn ui_change_with_preview(bin: &str, state: PreviewState) -> MergeFixture 
     fx
 }
 
+/// The landing journaled the diff as previewable: the change was one a
+/// preview applies to, and the landing went ahead without one.
 async fn journaled_as_relevant(fx: &MergeFixture) -> bool {
     fx.orch
         .db
@@ -1319,6 +1411,7 @@ async fn journaled_as_relevant(fx: &MergeFixture) -> bool {
         == Some(1)
 }
 
+/// A UI change lands on the default branch whatever its preview says.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_ui_change_lands_on_the_default_branch_whatever_its_preview_says() {
@@ -1344,7 +1437,7 @@ async fn a_ui_change_lands_on_the_default_branch_whatever_its_preview_says() {
             .clone()
             .expect("the fold names its commit");
         assert_eq!(
-            cairn_core_base::jj::text_at_revision(&fx.jj, &fx.store, &commit, "src/App.tsx")
+            cairn_core::internal::jj::text_at_revision(&fx.jj, &fx.store, &commit, "src/App.tsx")
                 .unwrap()
                 .as_deref(),
             Some("export default 1;\n"),
@@ -1354,6 +1447,7 @@ async fn a_ui_change_lands_on_the_default_branch_whatever_its_preview_says() {
     }
 }
 
+/// A UI change lands on its integration branch whatever its preview says.
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(jj)]
 async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says() {
@@ -1363,7 +1457,9 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
         let mut ctx = fx.ctx.clone();
         ctx.mr.is_local = true;
         let db = fx.orch.db.local.clone();
-        let before = cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, fx.int);
+        let before = cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int);
+        // A submission-gated agent merge pinned to a head the branch is not
+        // at is refused once preparation reads the source, landing nothing.
         let refused = crate::actions::child_landing::land_on_integration(
             &fx.orch,
             "job-src",
@@ -1380,7 +1476,7 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
             "{state:?}: {refused}"
         );
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, fx.int),
+            cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int),
             before,
             "{state:?}: the refused landing moved nothing"
         );
@@ -1394,7 +1490,7 @@ async fn a_ui_change_lands_on_its_integration_branch_whatever_its_preview_says()
             .clone()
             .expect("the landing names its commit");
         assert_eq!(
-            cairn_core_base::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).as_deref(),
+            cairn_core::internal::jj::bookmark_commit(&fx.jj, &fx.store, fx.int).as_deref(),
             Some(commit.as_str()),
             "{state:?}"
         );

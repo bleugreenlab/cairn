@@ -31,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use super::launch_ticket::Issuer;
 use crate::orchestrator::Orchestrator;
-use cairn_core_base::storage::RowExt;
+use crate::storage::RowExt;
 
 /// The file inside an instance home naming who created it.
 pub const CREATOR_RECORD: &str = "creator.json";
@@ -280,14 +280,14 @@ mod tests {
     use super::super::launch_ticket::TerminalIssuer;
     use super::super::{run_launch_session_from, DevInstanceResolution};
     use super::*;
+    use crate::db::DbState;
     use crate::orchestrator::OrchestratorBuilder;
+    use crate::services::testing::TestServicesBuilder;
+    use crate::storage::{LocalDb, SearchIndex};
     use cairn_common::dev_instance_protocol::{
         DevInstanceLaunchEvent, DevInstanceLaunchFailure, DevInstanceLaunchRequest,
     };
     use cairn_common::wire_vocabulary::ResidentRelayId;
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use tokio::sync::mpsc;

@@ -1,13 +1,28 @@
 use crate::census::{Census, CensusRow};
 use crate::identity::{KernelProcess, KernelRead, StartKey};
+/// Parse `/proc/<pid>/stat` into identity facts and cumulative CPU ticks
+/// (user plus system), or `None` for a zombie or a malformed line.
+///
+/// The comm field may contain spaces and parentheses, so fields are counted
+/// from after its final `)`: index 0 is the state, 1 the parent, 2 the group,
+/// 3 the session, 11 and 12 user and system time, 19 the start time.
 #[cfg(any(target_os = "linux", test))]
 pub fn parse_linux_stat(pid: u32, stat: &str) -> Option<(KernelProcess, u64)> {
+    // A zombie is not a process this census is about. It has released every
+    // resource it held — no descriptors, no working directory, nothing it can
+    // still write — and lingers only until its parent waits, keeping its pid
+    // and its start token the whole time. Reading it as live makes an identity
+    // check answer "still there" forever, which would strand a cell whose
+    // survivor this executor killed but has not yet reaped.
     if linux_stat_is_zombie(stat) {
         return None;
     }
     parse_linux_stat_record(pid, stat)
 }
 
+/// The identity facts a stat line records, a zombie's included. Only
+/// child identity capture wants a zombie's record; live measurement goes
+/// through [`parse_linux_stat`].
 #[cfg(any(target_os = "linux", test))]
 pub fn parse_linux_stat_record(pid: u32, stat: &str) -> Option<(KernelProcess, u64)> {
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace();
@@ -29,6 +44,7 @@ pub fn parse_linux_stat_record(pid: u32, stat: &str) -> Option<(KernelProcess, u
         user.saturating_add(system),
     ))
 }
+/// Whether a `/proc/<pid>/stat` line describes a zombie.
 #[cfg(any(target_os = "linux", test))]
 pub fn linux_stat_is_zombie(stat: &str) -> bool {
     stat.rsplit_once(')')
@@ -56,6 +72,7 @@ pub fn read_unreaped_child(pid: u32) -> Result<KernelProcess, String> {
         .ok_or_else(|| format!("/proc/{pid}/stat is malformed"))
 }
 
+/// The state a stat line describes, with its cumulative CPU ticks when live.
 pub fn linux_stat_state(pid: u32, stat: &str) -> (KernelRead, Option<u64>) {
     match parse_linux_stat(pid, stat) {
         Some((process, ticks)) => (KernelRead::Live(process), Some(ticks)),
@@ -63,12 +80,19 @@ pub fn linux_stat_state(pid: u32, stat: &str) -> (KernelRead, Option<u64>) {
         None => (KernelRead::Unreadable, None),
     }
 }
+/// The state letter of a `/proc/<pid>/stat` line: the first field after the
+/// parenthesized command, which may itself contain `)`.
 #[cfg(any(target_os = "linux", test))]
 fn linux_stat_state_letter(stat: &str) -> Option<&str> {
     stat.rsplit_once(')')
         .and_then(|(_, rest)| rest.split_whitespace().next())
 }
 
+/// Storage bytes from `/proc/<pid>/io`: what the process caused to be read
+/// from storage, written to it, and cancelled before writeback. Each is
+/// cumulative, so their sum moves exactly when any of them does. The
+/// syscall-level `rchar`/`wchar` are left out: they count pipe and page-cache
+/// traffic a wedged runner's own heartbeat can make.
 #[cfg(any(target_os = "linux", test))]
 pub fn parse_linux_storage_io(io: &str) -> Option<u64> {
     let mut total = 0_u64;
@@ -85,6 +109,7 @@ pub fn parse_linux_storage_io(io: &str) -> Option<u64> {
     (fields == 3).then_some(total)
 }
 
+/// Write-only counters from the same optional /proc/PID/io read as activity.
 pub fn parse_linux_write_evidence(io: &str) -> Option<crate::WriteEvidence> {
     let mut writes = None;
     let mut cancelled = None;
@@ -108,6 +133,10 @@ pub fn parse_linux_write_evidence(io: &str) -> Option<crate::WriteEvidence> {
     })
 }
 
+/// Proportional set size from `/proc/<pid>/smaps_rollup`, in bytes: private
+/// pages whole and each shared page divided among its sharers, which is the
+/// closest Linux reading to macOS's physical footprint. Only the bare `Pss:`
+/// line counts; `Pss_Anon:` and its siblings are its parts.
 #[cfg(any(target_os = "linux", test))]
 pub fn parse_smaps_rollup_pss(rollup: &str) -> Option<u64> {
     let line = rollup.lines().find_map(|line| line.strip_prefix("Pss:"))?;
@@ -116,10 +145,16 @@ pub fn parse_smaps_rollup_pss(rollup: &str) -> Option<u64> {
     (fields.next() == Some("kB")).then(|| kib.saturating_mul(1024))
 }
 
+/// Physical footprint as Linux can give it, `Pss`; `None` when `smaps_rollup`
+/// is unreadable (another user's process, or a kernel before 4.14), so the
+/// caller shows RSS instead.
 pub fn process_footprint_bytes(pid: u32) -> Option<u64> {
     parse_smaps_rollup_pss(&std::fs::read_to_string(format!("/proc/{pid}/smaps_rollup")).ok()?)
 }
 
+/// The page size and clock-tick rate, constant for the daemon's lifetime and
+/// cached so CPU measurement adds no syscall to the per-census or per-process
+/// path. A tick rate of zero is no rate.
 #[cfg(target_os = "linux")]
 pub fn linux_units() -> (u64, u64) {
     static UNITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -138,6 +173,10 @@ pub fn linux_units() -> (u64, u64) {
     })
 }
 
+/// On Linux one read of `stat` yields the identity facts, the CPU and the
+/// state letter, via the reaper's own parser, `statm` the resident size, and
+/// `io` (for watched members only) the storage bytes, through buffers reused
+/// across every process in a census.
 #[cfg(target_os = "linux")]
 pub fn census(out: &mut Census) -> bool {
     use std::io::Read;
@@ -202,6 +241,8 @@ pub fn census(out: &mut Census) -> bool {
                 });
             }
         }
+        // A process whose identity read but whose resident size did not is
+        // still a row: it is present, only partly measured.
         let resident_bytes = read_into(format!("/proc/{pid}/statm"), &mut buffer)
             .ok()
             .and_then(|()| buffer.split_whitespace().nth(1)?.parse::<u64>().ok())
@@ -219,7 +260,8 @@ pub fn census(out: &mut Census) -> bool {
         } else {
             (None, None)
         };
-        // WHY: smaps_rollup walks the page tables, so only watched trees pay for it.
+        // smaps_rollup walks the process's page tables, so only watched
+        // members pay for it, plus the children they spawned since last tick.
         let physical_footprint_bytes =
             if out.wants_footprint(pid) || out.wants_footprint(process.parent_pid) {
                 read_into(format!("/proc/{pid}/smaps_rollup"), &mut buffer)
@@ -249,6 +291,8 @@ pub fn census(out: &mut Census) -> bool {
     true
 }
 
+/// Every same-uid process's pipe and total descriptors from `/proc/<pid>/fd`,
+/// stopping at `deadline`. A pipe's link target reads `pipe:[inode]`.
 #[cfg(target_os = "linux")]
 pub fn fd_census_into(deadline: std::time::Instant, out: &mut crate::fd_census::FdCensus) -> bool {
     use std::os::unix::fs::MetadataExt;
@@ -414,13 +458,14 @@ cancelled_write_bytes: 3"
         ] {
             assert_eq!(parse_linux_write_evidence(bad), None);
         }
+        // Counters are raw cumulative observations, never cached or clamped
+        // against a previous observation when the kernel reports a reset.
         assert_eq!(
             parse_linux_write_evidence("write_bytes: 1\ncancelled_write_bytes: 0"),
             Some(Linux {
                 write_bytes: 1,
                 cancelled_write_bytes: 0
-            }),
-            "counters are raw cumulative readings, never clamped against an earlier one"
+            })
         );
     }
 

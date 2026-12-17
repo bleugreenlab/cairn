@@ -1,5 +1,7 @@
 use super::*;
 
+/// The operator's sketch, keystroke for keystroke: each line is typed at the
+/// prompt the previous line left behind.
 #[test]
 fn the_operators_sketch_resolves_step_by_step() {
     let project = resolve_relative(ROOT_URI, "p/cairn").unwrap();
@@ -12,6 +14,8 @@ fn the_operators_sketch_resolves_step_by_step() {
 
 #[test]
 fn dot_dot_climbs_past_segment_prefixes_that_name_nothing() {
+    // `cairn://p/cairn/4279/1` is not a resource, so a single pop would
+    // strand the cursor; the climb lands on the issue.
     assert_eq!(
         resolve_relative("cairn://p/cairn/4279/1/builder", "..").unwrap(),
         "cairn://p/cairn/4279"
@@ -20,6 +24,7 @@ fn dot_dot_climbs_past_segment_prefixes_that_name_nothing() {
         resolve_relative("cairn://p/cairn/4279", "..").unwrap(),
         "cairn://p/cairn"
     );
+    // `cairn://p` names nothing either, so the project climbs to the root.
     assert_eq!(resolve_relative("cairn://p/cairn", "..").unwrap(), ROOT_URI);
 }
 
@@ -89,6 +94,9 @@ fn a_query_string_rides_through_unchanged() {
 
 #[test]
 fn an_input_that_names_no_resource_is_rejected() {
+    // The parser is the sole judge: the shell never decides validity itself,
+    // which is also why a segment under a project resolves generously (it
+    // may name a thread) while these do not resolve at all.
     let error = resolve_relative(ROOT_URI, "nope").unwrap_err();
     assert!(error.contains("does not name a resource"), "{error}");
     assert!(resolve_relative("cairn://p/cairn/4279", "zz/builder").is_err());
@@ -110,52 +118,4 @@ fn segments_round_trip_through_the_root() {
     );
     assert!(uri_segments("file:src/lib.rs").is_err());
     assert_eq!(nearest_ancestor(ROOT_URI), None);
-}
-
-#[test]
-fn owning_home_is_the_node_task_or_thread_an_address_belongs_to() {
-    for (uri, home) in [
-        (
-            "cairn://p/cairn/9681/1/planner/plan",
-            Some("cairn://p/cairn/9681/1/planner"),
-        ),
-        (
-            "cairn://p/cairn/9681/1/planner",
-            Some("cairn://p/cairn/9681/1/planner"),
-        ),
-        (
-            "cairn://p/cairn/9686/1/builder/task/review/verdict",
-            Some("cairn://p/cairn/9686/1/builder/task/review"),
-        ),
-        (
-            "cairn://p/cairn/9686/1/builder/task/review/chat",
-            Some("cairn://p/cairn/9686/1/builder/task/review"),
-        ),
-        (
-            "cairn://p/cairn/uri-parity/questions/3",
-            Some("cairn://p/cairn/uri-parity"),
-        ),
-        (
-            "cairn://p/cairn/uri-parity/db/journal/12",
-            Some("cairn://p/cairn/uri-parity"),
-        ),
-        (
-            "cairn://p/cairn/uri-parity",
-            Some("cairn://p/cairn/uri-parity"),
-        ),
-        (
-            "cairn://p/cairn/design-review/task/probe/terminal/dev",
-            Some("cairn://p/cairn/design-review/task/probe"),
-        ),
-        (
-            "cairn://p/cairn/design-review/child-x/chat",
-            Some("cairn://p/cairn/design-review/child-x"),
-        ),
-        ("cairn://p/cairn/9681", None),
-        ("cairn://p/cairn/messages/346573", None),
-        ("cairn://posts/42", None),
-        ("https://example.com", None),
-    ] {
-        assert_eq!(owning_home(uri).as_deref(), home, "{uri}");
-    }
 }

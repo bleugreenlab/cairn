@@ -1,8 +1,8 @@
 use cairn_config::library::{LibraryKind, LibraryRoots, Origin};
 use cairn_core::config::skills::{self as config_skills, FileSkill, SkillMetaUpdate};
+use cairn_core::internal::callback::run_context;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
-use cairn_core_base::run_context;
 use cairn_uri::{build_project_skill_uri, build_skill_uri};
 
 fn payload_string_array(
@@ -25,6 +25,8 @@ fn payload_string_array(
     }
 }
 
+/// The skill directory to stage for a commit, given the SKILL.md path returned
+/// by `save_skill`.
 fn skill_dir_for_commit(skill_md: &std::path::Path) -> std::path::PathBuf {
     skill_md
         .parent()
@@ -58,6 +60,7 @@ fn reject_project_skill_write_from_agent(
     ))
 }
 
+/// Resolve source issue: explicit payload value, else the current run's issue key.
 async fn skill_source_issue(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -131,6 +134,8 @@ pub(super) async fn apply_skill_create(
 
     let path = config_skills::save_skill(&roots, &skill, None, Some(meta_update))?;
 
+    // Commit the skill directory (SKILL.md + .meta.json) to the owning repo: the
+    // project checkout for project scope, ~/.cairn for workspace scope.
     cairn_core::config::commit_config_paths(
         &[skill_dir_for_commit(&path)],
         &format!("cairn: create skill {name}"),
@@ -154,6 +159,9 @@ pub(super) async fn apply_skill_create(
     ))
 }
 
+/// The skill a write addresses: the project's own, in force or not, for an
+/// explicit project, else whatever the id resolves to. `None` when nothing
+/// defines it there.
 fn addressed_skill(
     roots: &LibraryRoots,
     skill_id: &str,
@@ -272,7 +280,8 @@ pub(super) async fn apply_skill_delete(
     explicit_project: Option<&str>,
 ) -> Result<String, String> {
     let roots = super::scope_roots(orch, request, explicit_project).await?;
-    // WHY: an explicit project URI must not delete the workspace skill via the store fallthrough.
+    // Enforce scope before deleting: an explicit project URI must not delete the
+    // shared workspace skill via get_skill/delete_skill's workspace fallthrough.
     let Some(skill) = addressed_skill(&roots, skill_id, explicit_project)? else {
         return Err(skill_not_found_message(skill_id, explicit_project));
     };

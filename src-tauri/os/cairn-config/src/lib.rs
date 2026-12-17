@@ -1,3 +1,6 @@
+//! File-based configuration and deterministic selection for Cairn.
+//! Runtime consumers provide paths and authored values; credentials, database
+//! reconciliation, and running services stay outside this crate.
 pub use cairn_domain as models;
 pub use cairn_packs as pack;
 pub use cairn_platform::env;
@@ -16,7 +19,6 @@ pub mod inference;
 pub mod legacy_presets;
 pub mod library;
 pub mod markdown_frontmatter;
-pub mod mcp_servers;
 pub mod project_reference;
 pub mod project_settings;
 pub mod project_source;

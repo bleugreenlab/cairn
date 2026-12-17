@@ -1,6 +1,6 @@
 //! Fixture for an execution whose PR node is wired to a producer's Create-PR artifact.
 
-use cairn_core_base::storage::LocalDb;
+use crate::storage::LocalDb;
 use cairn_db::turso::params;
 
 pub async fn seed_pr_node_merge_request_for_artifact_job(db: &LocalDb) {

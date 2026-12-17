@@ -1,3 +1,6 @@
+//! The data key in the platform keychain (macOS login keychain, Windows
+//! Credential Manager).
+
 use zeroize::Zeroizing;
 
 use super::{KeyCustody, KeyRead};
@@ -56,8 +59,8 @@ impl KeyCustody for KeychainCustody {
 
     fn create(&self, dek: &Dek) -> Result<(), String> {
         let entry = self.entry()?;
-        // WHY: the keychain write overwrites, so check first; the mint lock makes
-        // check-then-write safe.
+        // The keychain write overwrites, so check first; the mint lock is what
+        // makes check-then-write safe across Cairn's own processes.
         match entry.get_password() {
             Err(keyring::Error::NoEntry) => {}
             Ok(_) => return Err("a data key already exists".into()),
@@ -73,7 +76,8 @@ impl KeyCustody for KeychainCustody {
     }
 }
 
-// WHY: never format the error itself: `BadEncoding` carries the stored bytes.
+/// A non-secret description of a keychain failure. Never the error itself:
+/// `BadEncoding` carries the stored bytes.
 fn category(error: &keyring::Error) -> String {
     match error {
         keyring::Error::NoStorageAccess(_) => {

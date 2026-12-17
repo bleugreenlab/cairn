@@ -7,7 +7,7 @@
 use async_trait::async_trait;
 
 use crate::runs::watchdog_ledger::{list_open_watchdog_leases, WatchdogLease};
-use cairn_core_base::storage::{DbResult, LocalDb};
+use crate::storage::{DbResult, LocalDb};
 
 pub const DEFAULT_HEARTBEAT_GRACE_SECS: i64 = 90;
 
@@ -249,7 +249,7 @@ mod tests {
     /// claim between them. Looped, from OS threads.
     #[test]
     fn concurrent_reconcilers_produce_one_recovery_claim() {
-        let runtime = cairn_core_base::storage::race_runtime();
+        let runtime = crate::storage::race_runtime();
         for round in 0..20 {
             let (db, identity) = runtime.block_on(fixture("boot-a"));
             let recovery = CountingRecovery {
@@ -257,7 +257,7 @@ mod tests {
                 db: db.clone(),
             };
             let (rt, db_ref, recovery_ref) = (&runtime, &db, &recovery);
-            let claimed: usize = cairn_core_base::storage::race_on_threads((0..2).map(|_| {
+            let claimed: usize = crate::storage::race_on_threads((0..2).map(|_| {
                 move || {
                     rt.block_on(reconcile_watchdog_leases(
                         db_ref,

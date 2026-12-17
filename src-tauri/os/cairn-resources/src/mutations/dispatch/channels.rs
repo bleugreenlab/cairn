@@ -28,6 +28,9 @@ fn required_text<'a>(
         })
 }
 
+/// The channels resources' writes: an agent sending free text to a
+/// conversation it reaches, the verified operator setting a provider's
+/// purpose, and a label on an ambient routing.
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -53,6 +56,10 @@ pub(super) async fn dispatch(
     }
 }
 
+/// The message a send's `replyTo` names, resolved within the conversation the
+/// sender already reached: its Cairn id, and the provider id a native reply
+/// references (`None` when the provider has no native reply). Every refusal
+/// names what to do instead.
 async fn reply_target<'a>(
     orch: &Orchestrator,
     address: &cairn_core::channels::ConversationAddress,
@@ -98,6 +105,16 @@ async fn reply_target<'a>(
     ))
 }
 
+/// An agent sending free text to the conversation its target URI names,
+/// optionally as a reply (`replyTo`) to a message that conversation shows.
+///
+/// Every refusal happens before the intent is ledgered, in a fixed order: the
+/// payload shape, then that the sender is a live agent node (attribution comes
+/// from the authenticated run, never the payload), then that the sender reaches
+/// the conversation, then that it is sendable, then the provider's length
+/// limit, then the reply target. A successful write reports the enqueue and never claims delivery:
+/// the router sends it, and a failure lands on the `channel_outbound` row, which
+/// the conversation's resource shows.
 async fn send(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -120,7 +137,7 @@ async fn send(
             ))
         }
     };
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             build_failure(
@@ -136,6 +153,8 @@ async fn send(
         .map_err(|error| build_failure(index, item, error))?;
     let admitted = admit_reached(&reached).map_err(|error| build_failure(index, item, error))?;
     let provider = admitted.address.provider().id();
+    // Budget the message as it will be rendered: the sender's attribution line
+    // shares some providers' limits, so the body alone is not the measure.
     let header = agent_message::context_header(&agent.home);
     let (overflow, limit) = provider_notify_fit(provider, &header, content).unwrap_or((0, None));
     check_send_length(provider, overflow, limit)
@@ -199,12 +218,15 @@ async fn send(
 mod tests {
     use super::super::dispatch_resource_change;
     use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
+    use cairn_core::internal::db::DbState;
     use cairn_core::internal::orchestrator::{Orchestrator, OrchestratorBuilder};
-    use cairn_core_base::db::DbState;
-    use cairn_core_base::services::testing::TestServicesBuilder;
-    use cairn_core_base::storage::{LocalDb, SearchIndex};
+    use cairn_core::internal::services::testing::TestServicesBuilder;
+    use cairn_core::internal::storage::{LocalDb, SearchIndex};
     use std::sync::Arc;
 
+    /// A project `prj` with threads `general` (whose session has a live run)
+    /// and `other`, Discord enabled, and three bindings: `general`'s and
+    /// `other`'s channels and the project's ambient channel.
     async fn orchestrator() -> Orchestrator {
         use cairn_core::channels::bindings::{
             BindingKind, MESSAGE_CLASSES_ALL, MESSAGE_CLASS_AGENT_TEXT,
@@ -322,6 +344,9 @@ mod tests {
         error
     }
 
+    /// The purpose line is the verified desktop operator's: the channels door
+    /// sets and clears it, and an agent's or a run-less caller's patch is
+    /// refused.
     #[tokio::test]
     async fn only_the_verified_operator_sets_a_providers_purpose() {
         let orch = orchestrator().await;
@@ -394,6 +419,9 @@ mod tests {
         .unwrap_err();
     }
 
+    /// The default project is the verified desktop operator's too: the door
+    /// sets it to an existing project, refuses an unknown one by name, clears
+    /// it back to the oldest project, and drops the retired `defaultThread`.
     #[tokio::test]
     async fn only_the_verified_operator_sets_the_default_project() {
         let orch = orchestrator().await;
@@ -445,6 +473,8 @@ mod tests {
         assert_eq!(default_project(), None);
     }
 
+    /// The verified operator reaches every binding: the listing names another
+    /// thread's channel that no thread but its own reaches.
     #[tokio::test]
     async fn the_verified_operator_lists_every_binding_and_narrows_by_project() {
         let orch = orchestrator().await;
@@ -463,6 +493,8 @@ mod tests {
         );
     }
 
+    /// Only the channels door may stamp a request as the verified desktop
+    /// operator, so no other path can read or write the channels tree as one.
     #[test]
     fn only_the_channels_door_builds_a_desktop_operator_origin() {
         fn has_production_origin(source: &str) -> bool {
@@ -497,8 +529,10 @@ mod tests {
                     }
                 }
             }
-            // WHY: fixture files are scanned apart from their declaring module, so their origin
-            // constructors also carry an explicit cfg(test).
+            // Attributes are siblings of their item in the Rust grammar. Mask
+            // only that item's range, never the remainder of the source file.
+            // Fixture files are scanned independently of their declaring module,
+            // so their origin constructors also carry an explicit cfg(test).
             let ast = parse(source, SupportLang::Rust);
             let mut ranges = Vec::new();
             test_items(&ast.root(), &mut ranges);
@@ -538,7 +572,6 @@ mod tests {
         let mut found = Vec::new();
         visit(&manifest.join("src"), &mut found);
         visit(&manifest.join("../cairn-core/src"), &mut found);
-        visit(&manifest.join("../cairn-core-base/src"), &mut found);
         assert!(
             found
                 .iter()
@@ -553,6 +586,10 @@ mod tests {
         );
     }
 
+    /// `general`'s channel with a running Discord runtime (replying natively
+    /// or not) and its messages: `in-1` (with its own provider id), `in-old`
+    /// (recorded before ids were kept), `out-pending` (unsent) and `out-sent`
+    /// in `discord:1/2`, and `in-other` in `#other`.
     async fn reply_fixture(native_reply: bool) -> (Orchestrator, impl Drop) {
         use cairn_core::channels::ledger;
         let orch = orchestrator().await;
@@ -622,6 +659,7 @@ mod tests {
         }
     }
 
+    /// `(reply_to, reply_to_guid)` of the one agent message `answer` queued.
     async fn queued_reply(orch: &Orchestrator) -> (Option<String>, Option<String>) {
         orch.db
             .local
@@ -629,7 +667,7 @@ mod tests {
                 "SELECT reply_to, reply_to_guid FROM channel_outbound WHERE rendered_text = 'answer'",
                 (),
                 |row| {
-                    use cairn_core_base::storage::RowExt;
+                    use cairn_core::internal::storage::RowExt;
                     Ok((row.opt_text(0)?, row.opt_text(1)?))
                 },
             )
@@ -723,6 +761,8 @@ mod tests {
         }
     }
 
+    /// A thread reaches its own channel and its project's ambient channel; it
+    /// is refused there only because no Discord runtime is running in a test.
     #[tokio::test]
     async fn a_reachable_conversation_is_still_refused_while_its_provider_is_down() {
         let orch = orchestrator().await;

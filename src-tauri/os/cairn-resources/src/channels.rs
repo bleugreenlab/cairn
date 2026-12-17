@@ -83,6 +83,8 @@ fn row_for_status(
     .with_send_affordance()
 }
 
+/// The slice of a provider's runtime status that every one of its conversation
+/// rows carries.
 #[derive(Debug, Clone)]
 struct ProviderRowStatus {
     state: &'static str,
@@ -123,6 +125,8 @@ pub async fn configured_conversations(orch: &Orchestrator) -> Vec<ConversationRo
     .await
 }
 
+/// The provider's own title for each distinct conversation `provider` is bound
+/// to, keyed by address: one lookup per chat, each cached by `titles`.
 async fn conversation_titles(
     bindings: &[ledger::ActiveBinding],
     provider: ConversationProvider,
@@ -149,6 +153,11 @@ async fn conversation_titles(
     titles
 }
 
+/// Project active bindings onto conversation rows. A provider's status depends
+/// only on the provider, and reading it costs several database queries, so it is
+/// looked up once per enabled provider and shared by all of that provider's
+/// rows -- Discord alone carries a structural binding per issue thread.
+/// `titles` holds the provider's own name for a conversation, by address.
 async fn conversation_rows<Status, StatusFuture>(
     bindings: Vec<ledger::ActiveBinding>,
     titles: &HashMap<String, String>,
@@ -218,21 +227,42 @@ where
     rows
 }
 
+/// A send admitted to a conversation: its parsed canonical address, and the
+/// enumeration row that admitted it (whose `last_error`, if any, is a prior
+/// outbound failure the caller reports as a warning).
 #[derive(Debug, Clone)]
 pub struct AdmittedSend {
     pub address: ConversationAddress,
     pub row: ConversationRow,
 }
 
+/// Who reads or writes a channel conversation. One reachability rule,
+/// [`ChannelReader::reaches`], decides both what a reader may read and what it
+/// may send to; [`ConversationRow::sendable`] still applies on top of it.
+///
+/// The operator is a reader only when the request proves it: the runner's
+/// channels door ([`operator_read`], [`operator_write`]) stamps
+/// [`DispatchOrigin::DesktopOperator`] after the invoke presented the desktop
+/// operator credential. A request that merely speaks for no run proves nobody
+/// (the machine credential, a resident process, and a project service all
+/// arrive that way), so it is refused.
+///
+/// [`DispatchOrigin::DesktopOperator`]: cairn_common::protocol::DispatchOrigin::DesktopOperator
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ChannelReader {
+    /// The verified desktop operator: reaches every active binding.
     Operator,
+    /// A thread, or a task a thread spawned: reaches its thread's channel,
+    /// every conversation bound to the thread with agent text, and its
+    /// project's ambient channel.
     Thread {
         home: String,
         job_id: String,
         thread: String,
         project: String,
     },
+    /// An issue node or task: reaches its issue's channel and its project's
+    /// ambient channel.
     Issue {
         home: String,
         job_id: String,
@@ -245,6 +275,8 @@ impl ChannelReader {
     pub fn from_home(home: &str, job_id: &str) -> Result<Self, String> {
         let canonical = |project: &str| cairn_uri::canonical_project(project);
         let parsed = parse_uri(home);
+        // A thread's home or anything beneath it reads as that thread: a
+        // child as itself, never as its parent.
         if let Some((project, thread_home, _)) =
             parsed.as_ref().and_then(cairn_uri::thread_home_path)
         {
@@ -293,6 +325,8 @@ impl ChannelReader {
         }
     }
 
+    /// Whether this reader may read, and (when the row is sendable) send to,
+    /// the conversation `row` binds.
     pub fn reaches(&self, row: &ConversationRow) -> bool {
         let structural = row.binding == BindingKind::Structural.as_str();
         let home_ambient = self.project().is_some_and(|project| {
@@ -308,8 +342,14 @@ impl ChannelReader {
     }
 }
 
+/// The refusal a request that speaks for no run gets: nothing proves who sent
+/// it, so it reaches no conversation.
 const RUN_LESS_REFUSAL: &str = "Refused: this request speaks for no run and carries no operator credential, so it reaches no channel conversation. A live thread or issue node reaches its own; the operator reads them all from the desktop.";
 
+/// The reader a channels request comes from: the verified desktop operator
+/// when the channels door stamped it, otherwise the authenticated agent, which
+/// must be a thread or an issue node. A request that speaks for no run is
+/// refused rather than trusted.
 pub async fn channel_reader(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -320,7 +360,7 @@ pub async fn channel_reader(
     if request.run_id.as_deref().is_none_or(str::is_empty) || request.speaks_for_no_run() {
         return Err(RUN_LESS_REFUSAL.to_string());
     }
-    let agent = cairn_core_base::run_context::authenticated_agent(&orch.db, request)
+    let agent = cairn_core::internal::callback::run_context::authenticated_agent(&orch.db, request)
         .await
         .map_err(|error| {
             format!("Only a live thread or issue node reaches channel conversations, and this request's run could not be authenticated: {error}")
@@ -328,6 +368,7 @@ pub async fn channel_reader(
     ChannelReader::from_home(&agent.home, &agent.job_id)
 }
 
+/// Every active binding `reader` reaches on `provider`.
 pub async fn reachable(
     orch: &Orchestrator,
     reader: &ChannelReader,
@@ -340,6 +381,8 @@ pub async fn reachable(
         .collect()
 }
 
+/// Admit an agent message to a conversation [`reach_conversation`] resolved
+/// for its sender: a row the sender reaches must be sendable.
 pub fn admit_reached(reached: &ReachedConversation) -> Result<AdmittedSend, String> {
     admit_send_to(&reached.rows, &reached.resolved.conversation)
 }
@@ -348,6 +391,8 @@ fn provider_uri_of(provider: &str) -> String {
     format!("{}/{provider}", label::CHANNELS_URI)
 }
 
+/// The admission decision over an already-read (and reachability-filtered)
+/// enumeration. Every refusal names what would have been accepted.
 fn admit_send_to(rows: &[ConversationRow], conversation: &str) -> Result<AdmittedSend, String> {
     let address = conversation
         .parse::<ConversationAddress>()
@@ -391,6 +436,11 @@ fn admit_send_to(rows: &[ConversationRow], conversation: &str) -> Result<Admitte
         .unwrap_or_else(|| "this conversation is not sendable".to_string()))
 }
 
+/// Refuse content the provider would truncate, given the overflow its own
+/// renderer reports for the message as it will actually be sent (attribution
+/// line included). Providers cut over-long text rather than splitting it, so
+/// admitting it would silently drop the tail while the send still reports
+/// success.
 pub fn check_send_length(
     provider: &str,
     overflow: usize,
@@ -413,10 +463,14 @@ const PROVIDERS: [ConversationProvider; 3] = [
     ConversationProvider::Telegram,
 ];
 
+/// The in-app channel's provider word. It is a row on `cairn://channels` with a
+/// purpose line like any other, but not a transport: it has no conversations,
+/// and the messages it carries are the operator's own, at `cairn://operator`.
 pub const APP_PROVIDER: &str = "app";
 
 const OPERATOR_URI: &str = "cairn://operator";
 
+/// The refusal for a conversation path under the app channel.
 fn app_has_no_conversations() -> String {
     format!(
         "{}/{APP_PROVIDER} is the in-app channel and has no conversations: messages to the operator, whichever channel carries them, are at {OPERATOR_URI}.",
@@ -435,12 +489,14 @@ fn provider_named(provider: &str) -> Result<ConversationProvider, String> {
     })
 }
 
+/// An epoch-milliseconds instant as `2026-11-12 05:29:18.189Z`.
 pub(crate) fn at_ms(ms: i64) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|at| at.format("%Y-%m-%d %H:%M:%S%.3fZ").to_string())
         .unwrap_or_else(|| ms.to_string())
 }
 
+/// A serde enum's wire word (`present`, `bridgeUp`).
 fn word<T: Serialize + std::fmt::Debug>(value: &T) -> String {
     serde_json::to_value(value)
         .ok()
@@ -472,19 +528,27 @@ fn health_line(state: &str, detail: Option<&str>) -> String {
     }
 }
 
+/// How the operator sets a purpose line, for a channel that has none.
 pub const PURPOSE_HOW: &str =
     "the operator sets one with patch {provider, purpose} on cairn://channels, from the desktop";
 
+/// One channel provider as `cairn://channels` and `cairn://operator` both
+/// render it, so the two can never describe a channel differently.
 #[derive(Debug, Clone)]
 pub struct ProviderSummary {
+    /// `app`, `discord`, `imessage`, or `telegram`.
     pub provider: &'static str,
     pub display_name: &'static str,
+    /// `cairn://channels/{provider}`.
     pub uri: String,
     pub enabled: bool,
+    /// Whether the operator's own conversation on it is configured (iMessage
+    /// `to`, Telegram `chat_id`, Discord `guild_id`); always true for the app.
     pub configured: bool,
     pub purpose: Option<String>,
     pub health: String,
     pub presence: String,
+    /// What last-seen means on this channel, and when, in epoch milliseconds.
     pub last_seen_label: &'static str,
     pub last_seen_ms: Option<i64>,
 }
@@ -501,6 +565,8 @@ impl ProviderSummary {
     }
 }
 
+/// The app channel's last-seen: when the operator last moved his headline
+/// cursor on any thread, which is the app's one record of him reading.
 async fn last_read_headlines_ms(orch: &Orchestrator) -> Option<i64> {
     orch.db
         .local
@@ -508,7 +574,7 @@ async fn last_read_headlines_ms(orch: &Orchestrator) -> Option<i64> {
             "SELECT MAX(seen_at) FROM headline_read_cursors WHERE reader = ?1",
             cairn_db::turso::params![cairn_core::threads::headlines::OPERATOR_READER],
             |row| {
-                use cairn_core_base::storage::RowExt;
+                use cairn_core::internal::storage::RowExt;
                 row.opt_i64(0)
             },
         )
@@ -519,6 +585,7 @@ async fn last_read_headlines_ms(orch: &Orchestrator) -> Option<i64> {
         .map(|seconds| seconds * 1000)
 }
 
+/// Every channel provider's summary: the app first, then the transports.
 pub async fn provider_summaries(orch: &Orchestrator) -> Vec<ProviderSummary> {
     let channels = cairn_core::config::settings::load_settings(&orch.config_dir).channels;
     let app_presence = cairn_core::channels::operator_presence_status().await;
@@ -575,6 +642,9 @@ pub async fn provider_summaries(orch: &Orchestrator) -> Vec<ProviderSummary> {
     summaries
 }
 
+/// `cairn://channels`: one section per provider. Presence and when the
+/// operator last wrote are his, so the root answers the same readers the
+/// provider and conversation renders do: a run-less caller is refused.
 pub async fn render_channels(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -614,8 +684,11 @@ pub async fn render_channels(
     Ok(out)
 }
 
+/// How the operator sets the default project.
 const DEFAULT_PROJECT_HOW: &str = "the operator sets it under Settings > Channels > Default project, or with patch {defaultProject} on cairn://channels from the desktop; empty clears it";
 
+/// The `cairn://channels` section saying where bare phone text goes, ending
+/// with the thread the third rule resolves to right now.
 async fn unaddressed_text_section(orch: &Orchestrator) -> String {
     let resolved = match default_project::resolve(orch).await {
         Err(error) => format!("unknown; the default project could not be read: {error}"),
@@ -643,6 +716,8 @@ async fn unaddressed_text_section(orch: &Orchestrator) -> String {
     )
 }
 
+/// `cairn://channels/app`: the app channel's row, pointing at where its
+/// messages are.
 async fn render_app_provider(orch: &Orchestrator) -> String {
     let summaries = provider_summaries(orch).await;
     let app = summaries
@@ -659,6 +734,9 @@ async fn render_app_provider(orch: &Orchestrator) -> String {
     )
 }
 
+/// The operator's `patch {provider, purpose}` or `patch {defaultProject}` on
+/// `cairn://channels`. Only a request the channels door stamped as the verified
+/// desktop operator may make either. An empty value clears it.
 pub async fn set_purpose(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -743,12 +821,13 @@ pub async fn set_purpose(
     ))
 }
 
+/// Every project key in the workspace, canonical and sorted.
 async fn project_keys(orch: &Orchestrator) -> Result<Vec<String>, String> {
     let mut keys = Vec::new();
     for db in orch.db.all_dbs().await {
         keys.extend(
             db.query_all("SELECT key FROM projects", (), |row| {
-                use cairn_core_base::storage::RowExt;
+                use cairn_core::internal::storage::RowExt;
                 row.text(0)
             })
             .await
@@ -762,6 +841,10 @@ async fn project_keys(orch: &Orchestrator) -> Result<Vec<String>, String> {
     Ok(keys)
 }
 
+/// The operator's `patch {defaultProject}`: an existing project's canonical
+/// key, or an empty string to clear it back to the oldest project. Writing it
+/// also drops the retired `defaultThread`, which would otherwise be converted
+/// again on the next load.
 async fn set_default_project(
     orch: &Orchestrator,
     value: &serde_json::Value,
@@ -835,6 +918,9 @@ async fn set_default_project(
     })
 }
 
+/// The request the channels door makes its reads and writes with: no run, and
+/// the verified desktop operator as its origin. The door builds it only after
+/// the invoke presented the desktop operator credential.
 pub(super) fn operator_request(tool: &str) -> McpCallbackRequest {
     McpCallbackRequest {
         tool: tool.to_string(),
@@ -843,6 +929,8 @@ pub(super) fn operator_request(tool: &str) -> McpCallbackRequest {
     }
 }
 
+/// The resource a door target names, or the refusal for one the door does not
+/// open: the channels tree and the operator's own messages.
 fn channels_target(target: &str) -> Result<(CairnResource, Vec<QueryParam>), String> {
     let split = cairn_common::query::split_target_query(target)?;
     let resource = parse_uri(&split.identity)
@@ -864,6 +952,11 @@ fn channels_target(target: &str) -> Result<(CairnResource, Vec<QueryParam>), Str
     Ok((resource, split.params))
 }
 
+/// The verified desktop operator reading the channels tree (every provider,
+/// every active binding, every conversation's history) or his own messages.
+/// A read here writes nothing: the app marks a message seen with its own
+/// [`operator_write`] once it has rendered it. The caller has already checked
+/// the desktop operator credential.
 pub async fn operator_read(orch: &Orchestrator, target: &str) -> Result<String, String> {
     let (resource, params) = channels_target(target)?;
     let request = operator_request("read_batch");
@@ -890,6 +983,9 @@ pub async fn operator_read(orch: &Orchestrator, target: &str) -> Result<String, 
     }
 }
 
+/// The verified desktop operator writing under `cairn://channels`, through the
+/// same gate and dispatch an agent's write takes. The caller has already
+/// checked the desktop operator credential.
 pub async fn operator_write(
     orch: &Orchestrator,
     target: &str,
@@ -908,6 +1004,9 @@ pub async fn operator_write(
         .map_err(|failure| failure.error)
 }
 
+/// The row limit a listing applies: a requested `limit` below one counts as
+/// one, and [`ReadLimits`] decides the default and the maximum. `None` is
+/// every row.
 pub(crate) fn bounded_limit(
     params: &[QueryParam],
     uri: &str,
@@ -934,6 +1033,9 @@ pub(crate) fn bounded_limit(
     Ok(limits.limit(requested, default, Some(max)))
 }
 
+/// The canonical form of a conversation string an outbound or inbound row
+/// carries: a route row on Telegram or iMessage is keyed by the bare chat id
+/// or handle.
 fn canonical_row_conversation(provider: ConversationProvider, conversation: &str) -> String {
     if conversation.contains(':') {
         conversation.to_string()
@@ -942,6 +1044,8 @@ fn canonical_row_conversation(provider: ConversationProvider, conversation: &str
     }
 }
 
+/// `cairn://channels/{provider}`: the conversations the reader can reach,
+/// newest activity first.
 pub async fn render_provider(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1052,6 +1156,8 @@ async fn provider_listing(
     Ok(out)
 }
 
+/// `cairn://channels/{provider}/{conversation}`: one conversation's header and
+/// its messages, oldest first.
 pub async fn render_conversation(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -1064,6 +1170,7 @@ pub async fn render_conversation(
     conversation_view(orch, &reader, provider, path, params, limits).await
 }
 
+/// A conversation URI resolved, with the rows the reader reaches it through.
 pub struct ReachedConversation {
     pub resolved: label::ResolvedConversation,
     pub uri: String,
@@ -1071,6 +1178,8 @@ pub struct ReachedConversation {
 }
 
 impl ReachedConversation {
+    /// The row the conversation is presented and sent through: a sendable one
+    /// when there is one, else its first binding.
     pub fn row(&self) -> Option<&ConversationRow> {
         self.rows
             .iter()
@@ -1079,6 +1188,7 @@ impl ReachedConversation {
     }
 }
 
+/// A resolved conversation's label, carrying the provider's own title for it.
 async fn titled_label(resolved: &label::ResolvedConversation) -> String {
     let title =
         cairn_core::channels::titles::conversation_title(resolved.provider, &resolved.conversation)
@@ -1086,6 +1196,7 @@ async fn titled_label(resolved: &label::ResolvedConversation) -> String {
     resolved.label(title.as_deref())
 }
 
+/// Resolve a conversation URI and refuse it unless `reader` reaches it.
 pub async fn reach_conversation(
     orch: &Orchestrator,
     reader: &ChannelReader,
@@ -1131,6 +1242,8 @@ pub async fn reach_conversation(
     })
 }
 
+/// `default_project` is the default project as it resolves now, which is what
+/// a `no_default_thread` rejection names.
 fn inbound_rejection(reason: &str, default_project: Option<&str>) -> String {
     let why = match reason {
         "allowlist" => "the sender is not on this provider's allowlist".to_string(),
@@ -1152,8 +1265,10 @@ fn inbound_rejection(reason: &str, default_project: Option<&str>) -> String {
     }
 }
 
+/// The typed address an ambient message opened with, as a reader knows it:
+/// a Discord channel mention `<#id>` becomes `#name` through its binding.
 async fn render_addressed_by(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     conversation: &str,
     addressed_by: &str,
 ) -> String {
@@ -1195,8 +1310,11 @@ async fn render_addressed_by(
     tokens.join(" ")
 }
 
+/// An outbound row as an inbound's reason names it: an operator message by its
+/// `cairn://operator` URI, anything else by its `out` id, with when it was
+/// sent. `None` when the row is no longer in the ledger.
 async fn outbound_reference(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     outbound: &str,
 ) -> (String, Option<String>) {
     let record = ledger::get_by_id(db, outbound).await.ok().flatten();
@@ -1212,8 +1330,9 @@ async fn outbound_reference(
     (label, time)
 }
 
+/// Why an inbound reached `target`, from its `addressed_by` token.
 async fn inbound_reason(
-    db: &cairn_core_base::storage::LocalDb,
+    db: &cairn_core::internal::storage::LocalDb,
     provider: ConversationProvider,
     conversation: &str,
     target: &str,
@@ -1270,6 +1389,8 @@ fn outbound_sender(message: &ledger::ConversationMessage) -> String {
     label::sender_label(sender)
 }
 
+/// How long a presence-aware route notice may be held while the operator is at
+/// the desktop: the router's attention grace.
 const ATTENTION_GRACE_MS: i64 = 3 * 60 * 1000;
 const MAX_ATTEMPTS: i64 = 6;
 
@@ -1407,11 +1528,14 @@ async fn conversation_view(
         .map(|message| message.id.clone())
         .collect::<Vec<_>>();
     let firings = ledger::firings_for_inbound(db, &inbound_ids).await?;
+    // Each acknowledgement is found from its firing, so what became of an
+    // inbound message never depends on which outbound rows this page holds.
     let mut acknowledgements = Vec::with_capacity(firings.len());
     for firing in &firings {
         acknowledgements.push(ledger::route_acknowledgement(db, provider.id(), firing).await?);
     }
 
+    // Resolved only when a rejection on this page names it.
     let default_project = if messages
         .iter()
         .any(|message| message.state.as_deref() == Some("no_default_thread"))
@@ -1620,10 +1744,12 @@ mod tests {
             None,
         );
         let value = serde_json::to_value(&sendable).unwrap();
+        // Internal admission state never leaks into the projection.
         for hidden in ["message_classes", "runtime_state", "runtime_detail"] {
             assert!(value.get(hidden).is_none(), "{hidden} must not serialize");
         }
 
+        // Degraded only by a prior outbound failure: still sendable.
         assert!(row(
             ConversationAddress::discord("1", "2").unwrap(),
             MESSAGE_CLASS_AGENT_TEXT,
@@ -1688,7 +1814,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_ancient_failure_the_provider_has_sent_past_reads_ready() {
-        let db = cairn_core_base::storage::migrated_test_db("channels-ancient-failure.db").await;
+        let db =
+            cairn_core::internal::storage::migrated_test_db("channels-ancient-failure.db").await;
         let outbound =
             |id: &'static str, binding_ref: &'static str, created_at| ledger::NewOutbound {
                 id,
@@ -1701,6 +1828,7 @@ mod tests {
                 rendering: "text",
                 created_at,
             };
+        // Weeks ago: a review notice into a since-locked thread failed.
         assert!(
             ledger::insert_intent(&db, &outbound("locked", "review-1", 1_000))
                 .await
@@ -1712,6 +1840,7 @@ mod tests {
                 .await
                 .unwrap()
         );
+        // Since then, the provider has delivered.
         for (id, binding_ref, at) in [
             ("later-1", "review-2", 10_000),
             ("later-2", "review-3", 20_000),
@@ -1783,8 +1912,8 @@ mod tests {
     #[tokio::test]
     async fn the_operator_grant_moves_agent_text_and_refuses_what_cannot_deliver() {
         use cairn_core::channels::bindings::BindingKind;
-        let db =
-            cairn_core_base::storage::migrated_test_db("channels-operator-agent-text.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("channels-operator-agent-text.db")
+            .await;
         assert!(ledger::bind_target(
             &db,
             "discord",
@@ -1830,10 +1959,12 @@ mod tests {
         );
     }
 
+    /// An ambient conversation is enumerated, marked, and sendable like any
+    /// agent-text binding, but the operator's switch cannot change it.
     #[tokio::test]
     async fn ambient_conversations_are_marked_sendable_and_fixed() {
         use cairn_core::channels::bindings::BindingKind;
-        let db = cairn_core_base::storage::migrated_test_db("channels-ambient-row.db").await;
+        let db = cairn_core::internal::storage::migrated_test_db("channels-ambient-row.db").await;
         assert!(ledger::bind_target(
             &db,
             "discord",
@@ -1955,11 +2086,13 @@ mod tests {
 
     const MESSAGES_ALL_AGENT: i64 = MESSAGE_CLASSES_ALL | MESSAGE_CLASS_AGENT_TEXT;
 
+    /// A project `prj` with a `channels` thread, Discord enabled, its ambient
+    /// channel `discord:1/9`, and `#channels` at `discord:1/2`.
     async fn conversation_orchestrator() -> Orchestrator {
+        use cairn_core::internal::db::DbState;
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
-        use cairn_core_base::db::DbState;
-        use cairn_core_base::services::testing::TestServicesBuilder;
-        use cairn_core_base::storage::{LocalDb, SearchIndex};
+        use cairn_core::internal::services::testing::TestServicesBuilder;
+        use cairn_core::internal::storage::{LocalDb, SearchIndex};
         use std::sync::Arc;
         let local =
             LocalDb::open_migrated_for_test(tempfile::tempdir().unwrap().keep().join("t.db"))
@@ -2028,6 +2161,8 @@ mod tests {
         }
     }
 
+    /// The `channels` thread, which reaches `#channels` and the project's
+    /// `#ambient`.
     fn channels_thread() -> ChannelReader {
         ChannelReader::from_home("cairn://p/prj/channels", "job").unwrap()
     }
@@ -2056,9 +2191,14 @@ mod tests {
         .unwrap()
     }
 
+    /// A request that speaks for no run (the machine credential, a resident
+    /// process, a project service) proves nobody, so it lists no binding and
+    /// reads no history.
     #[tokio::test]
     async fn a_run_less_request_reaches_no_conversation() {
         let orch = conversation_orchestrator().await;
+        // A read_batch the machine credential makes, held exactly as the
+        // callback holds it.
         let mut machine = run_less_request(None);
         machine.tool = "read_batch".into();
         cairn_core::internal::callback::run_bearer::hold_to_machine_credential(&mut machine)
@@ -2087,9 +2227,12 @@ mod tests {
         }
     }
 
+    /// A bare route alias can be both an iMessage handle and a Telegram chat
+    /// id; one provider's conversation never shows the other's rows.
     #[tokio::test]
     async fn a_colliding_bare_alias_stays_within_its_provider() {
-        let db = cairn_core_base::storage::migrated_test_db("channels-alias-collision.db").await;
+        let db =
+            cairn_core::internal::storage::migrated_test_db("channels-alias-collision.db").await;
         for (id, channel) in [("o-imessage", "imessage"), ("o-telegram", "telegram")] {
             assert!(ledger::insert_intent(
                 &db,
@@ -2142,7 +2285,7 @@ mod tests {
     }
 
     async fn inbound(
-        db: &cairn_core_base::storage::LocalDb,
+        db: &cairn_core::internal::storage::LocalDb,
         id: &str,
         text: &str,
         target: &str,
@@ -2256,7 +2399,7 @@ mod tests {
         )
         .await
         .unwrap());
-        let sent = created + 183_782;
+        let sent = created + 183_782; // 2026-11-12 05:32:21.971Z
         assert!(ledger::mark_sent(db, "ack-1", "g-1", None, None, sent)
             .await
             .unwrap());
@@ -2302,6 +2445,8 @@ mod tests {
             "oldest first: {rendered}"
         );
 
+        // What became of a message does not depend on the page: with the
+        // acknowledgement itself filtered out, its delivery is still shown.
         let only_in = view(&orch, &["prj"], &[("direction", "in")]).await;
         assert!(
             !only_in.contains("out ack-1") && only_in.contains("in in-2"),
@@ -2380,6 +2525,8 @@ mod tests {
         }
     }
 
+    /// The root says where bare text goes and which thread the third rule
+    /// resolves to now, and says so when the project has no open thread.
     #[tokio::test]
     async fn the_root_names_the_thread_unaddressed_text_reaches() {
         let orch = conversation_orchestrator().await;

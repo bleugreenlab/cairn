@@ -1,3 +1,12 @@
+//! The library kinds: the definitions that resolve by bare name across the
+//! project, workspace and pack layers, and whose plural is both the layer
+//! directory they live in and the `<kind>` segment of a pack item address
+//! (`cairn://packs/<pack>/<kind>/<name>`).
+//!
+//! The vocabulary lives here rather than in `cairn-config` because the grammar
+//! has to name it and this crate must build for wasm32; `cairn-config`
+//! re-exports it as `cairn_config::library::LibraryKind`.
+
 use std::fmt;
 
 /// The library kinds that resolve by bare name.
@@ -27,6 +36,8 @@ impl LibraryKind {
         LibraryKind::Workflow,
     ];
 
+    /// The directory a layer keeps this kind in, which is also the plural
+    /// segment of its URIs.
     pub fn dir(self) -> &'static str {
         match self {
             LibraryKind::Agent => "agents",
@@ -49,10 +60,13 @@ impl LibraryKind {
         }
     }
 
+    /// The kind whose plural directory is `dir`: the reading the grammar
+    /// gives a pack item address's `<kind>` segment.
     pub fn from_dir(dir: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|kind| kind.dir() == dir)
     }
 
+    /// A kind by its singular (`agent`) or plural (`agents`) name.
     pub fn parse(value: &str) -> Option<Self> {
         Self::ALL
             .into_iter()

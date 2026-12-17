@@ -220,7 +220,7 @@ pub struct SessionConfig {
     pub(crate) bidirectional: bool,
     /// Pre-resolved identity for this session (includes project overrides).
     /// If set, backends use this instead of calling `orch.get_identity()`.
-    pub(crate) identity: Option<cairn_core_base::identity::UserIdentity>,
+    pub(crate) identity: Option<crate::identity::UserIdentity>,
     /// Durable account pin resolved before backend launch. This is metadata,
     /// never a credential, and records which auth was frozen into the process.
     pub(crate) account_id: Option<String>,
@@ -483,7 +483,7 @@ pub trait AgentBackend: Send + Sync {
     fn ordinary_placement(
         &self,
         _orch: &Orchestrator,
-        _identity: Option<&cairn_core_base::identity::UserIdentity>,
+        _identity: Option<&crate::identity::UserIdentity>,
     ) -> Option<OrdinaryPlacement> {
         None
     }
@@ -722,14 +722,17 @@ pub(crate) mod tests {
             Some("codex-oauth:account-a")
         );
 
-        let keyless = backend
+        // The call funnel classifies runtime cost before Codex auth resolves,
+        // so a keyless ephemeral call is a provisional claim, not a launch
+        // failure. Durable admission replaces the key before leasing.
+        let provisional = backend
             .runtime_launch_capability(&RuntimeLaunch {
                 is_ephemeral_call: true,
                 server_instance_key: None,
             })
-            .expect("a keyless ephemeral call classifies rather than failing");
-        assert_eq!(keyless.class, RuntimeClass::MultiplexedServer);
-        assert!(keyless.claim.server_instance_key.is_none());
+            .expect("a keyless ephemeral call classifies provisionally");
+        assert_eq!(provisional.class, RuntimeClass::MultiplexedServer);
+        assert!(provisional.claim.server_instance_key.is_none());
     }
 
     // =========================================================================

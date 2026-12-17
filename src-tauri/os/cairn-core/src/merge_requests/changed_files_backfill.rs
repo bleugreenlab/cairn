@@ -11,8 +11,8 @@
 //! boot pays one read. Open pull requests are left to refresh, which records
 //! GitHub's count.
 
+use crate::storage::{LocalDb, RowExt};
 use cairn_codec::objects::{ObjectReadLimits, ObjectStore};
-use cairn_core_base::storage::{LocalDb, RowExt};
 use std::collections::HashMap;
 use std::path::Path;
 
@@ -130,7 +130,7 @@ async fn write_page(
     db: &LocalDb,
     filled: Vec<(String, i64)>,
     cursor: i64,
-) -> cairn_core_base::storage::DbResult<()> {
+) -> crate::storage::DbResult<()> {
     db.write(move |conn| {
         let filled = filled.clone();
         Box::pin(async move {

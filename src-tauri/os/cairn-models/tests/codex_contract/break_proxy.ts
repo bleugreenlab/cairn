@@ -1,8 +1,18 @@
 #!/usr/bin/env bun
+/**
+ * The codex-contract gate negatives' stdio man-in-the-middle.
+ *
+ *   bun break_proxy.ts <surface> <real codex> app-server [args...]
+ *
+ * Runs the REAL binary and relays JSON-RPC lines both ways, rewriting exactly
+ * one surface so the case covering it must go red. Everything else passes
+ * through untouched, so a negative fails for its own reason only.
+ */
 import { connect } from "node:net";
 import { startRelay } from "../support/stdio_relay.ts";
 
 const [surface, codex, ...args] = process.argv.slice(2);
+// Strip only Cairn's explicit distrust, reproducing the pre-hardening launch.
 const forwarded = args.filter((arg, index) =>
   !(surface === "project-trust-removed" &&
     (arg.startsWith("projects=") || (arg === "-c" && args[index + 1]?.startsWith("projects=")))));
@@ -29,6 +39,7 @@ function replaceAll(line: string, from: string, to: string): string {
   return line.split(from).join(to);
 }
 
+/** A Codex message on its way to Cairn: answer the line(s) to relay. */
 function downstream(line: string): string[] {
   let message: Message;
   try {
@@ -85,6 +96,8 @@ function downstream(line: string): string[] {
       }
       return [line];
     case "thread-start-awaits-server-request":
+      // Withhold the thread/start answer until the client answers a server
+      // request, as a Codex that awaited its own token refresh would.
       if (answering === "thread/start" && !clientAnswered) {
         heldThreadStart = message.id;
         held.push(line);
@@ -98,6 +111,7 @@ function downstream(line: string): string[] {
   }
 }
 
+/** A Cairn message on its way to Codex: answer the line(s) to forward. */
 function upstream(line: string): string[] {
   let message: Message;
   try {
