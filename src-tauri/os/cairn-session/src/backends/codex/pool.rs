@@ -1104,7 +1104,7 @@ impl ThreadReservation {
         let (receiver, route) = server
             .router
             .route(&self.thread_id)
-            .map_err(|taken| AttachRefused::Held(taken))?;
+            .map_err(AttachRefused::Held)?;
         let identity = AttachmentIdentity {
             server_id: server.id.clone(),
             thread_id: self.thread_id.clone(),
