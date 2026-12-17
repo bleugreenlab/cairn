@@ -12138,6 +12138,12 @@ pub struct LearnedResourceEstimate {
 /// own environment; `PreviewSandbox` and the evidence's shape are unchanged.
 /// An older executor keeps reporting the probes, which a runner reads exactly
 /// as it does today.
+///
+/// cairn/9691 does not move the number. The runner counts, for itself alone,
+/// when an executor attaches, its link ends, or its advertisement carries a
+/// different `publishIsolation`, so a publication leg waiting for a settling
+/// publisher wakes on it. Nothing is sent or read that was not before; an
+/// older executor's attach and advertisements move the same count.
 pub const EXECUTOR_PROTOCOL_VERSION: u32 = 206;
 
 /// The version `build.rs` derived from the paragraphs above

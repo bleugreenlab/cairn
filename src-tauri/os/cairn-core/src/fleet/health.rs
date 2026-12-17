@@ -241,6 +241,8 @@ impl Fleet {
         // link back on the same connection is the only event that says so.
         let containment_changed =
             advertisement.capabilities.containment != entry.advertisement.capabilities.containment;
+        let isolation_changed = advertisement.capabilities.publish_isolation
+            != entry.advertisement.capabilities.publish_isolation;
         let was_stale = executor_link_status(entry, unix_time_ms()) == ExecutorHealthStatus::Stale;
         if !entry.colocated
             && entry.advertisement.identity.display_name != advertisement.identity.display_name
@@ -254,6 +256,9 @@ impl Fleet {
             && executor_link_status(entry, unix_time_ms()) == ExecutorHealthStatus::Online;
         self.observe_shared_memory(entry, super::host_memory::elapsed_ms());
         drop(connections);
+        if isolation_changed {
+            self.publisher_changes.bump();
+        }
         if containment_changed || recovered {
             crate::operator_requests::republish::signal(
                 crate::operator_requests::republish::FactsInput::Executor(executor_id.to_owned()),

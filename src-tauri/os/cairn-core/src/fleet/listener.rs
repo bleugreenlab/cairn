@@ -632,6 +632,7 @@ impl Fleet {
         }
         self.dispatcher_attached(&executor_id, generation);
         self.connection_ready.notify_waiters();
+        self.publisher_changes.bump();
         Ok(generation)
     }
 
@@ -841,6 +842,7 @@ impl Fleet {
             );
         }
         self.connection_ready.notify_waiters();
+        self.publisher_changes.bump();
     }
 
     /// State where this runner's executor listener answers. Re-publishing sends

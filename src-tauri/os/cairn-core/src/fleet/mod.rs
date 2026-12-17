@@ -237,7 +237,9 @@ use selection::{
     queued_placement_evidence, repository_is_transferable, selected_executor, survey_candidates,
     waits_on_machine, Placement, PlacementRejectionLog, ReservationPlan, SelectedExecutor,
 };
-pub(crate) use selection::{project_config_refusal, publication_role_rejection, PlacementScope};
+pub(crate) use selection::{
+    project_config_refusal, publication_role_rejection, publish_kind_refusal, PlacementScope,
+};
 
 #[cfg(test)]
 use cairn_common::executor_protocol::{
@@ -1488,6 +1490,9 @@ pub struct Fleet {
     /// Moves whenever merge-queue room may have changed
     /// ([`Fleet::merge_queue_room_changes`]).
     merge_queue_room: merge_queue_readiness::MergeQueueRoomChanges,
+    /// Moves whenever a publisher's evidence may have changed
+    /// ([`Fleet::publisher_changes`]).
+    publisher_changes: publishers::PublisherChanges,
     /// Whether this fleet's placement deadline task has been started.
     placing_task: Arc<std::sync::atomic::AtomicBool>,
     /// Every execution this runner has admitted but not yet settled: waiting to

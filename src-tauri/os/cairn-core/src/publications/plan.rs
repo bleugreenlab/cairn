@@ -3,9 +3,9 @@
 //! Nothing here touches the fleet, the ledger, or a clock.
 use crate::execution::checks::CheckExecutionFailure;
 use crate::execution::checks::SubstrateFailureShape;
-use crate::fleet::{KnownMachinePlatform, PlacementWorkClass, PublicationCustody};
+use crate::fleet::{KnownMachinePlatform, MachineRole, PlacementWorkClass, PublicationCustody};
 use crate::runs::batches::checks::CheckExecResult;
-use cairn_common::executor_protocol::PublicationKind;
+use cairn_common::executor_protocol::{PublicationKind, PublishIsolationVerdict};
 use serde_json::Value;
 
 /// The prefix `scripts/publish-leg.ts` writes its result line with.
@@ -136,11 +136,7 @@ pub(crate) fn builders_for(
             "{} ({}/{})",
             machine.name, machine.os, machine.arch
         ));
-        let has_rust = machine
-            .toolchains
-            .as_ref()
-            .is_none_or(|toolchains| toolchains.iter().any(|toolchain| toolchain == RUST));
-        if machine.arch != spec.builder_arch || !has_rust {
+        if machine.arch != spec.builder_arch || !has_rust(machine) {
             builders.avoid.push(machine.executor_id.clone());
             continue;
         }
@@ -167,6 +163,59 @@ pub(crate) fn builders_for(
     builders.same_os.sort();
     builders.refusals.sort();
     builders
+}
+
+/// Publishers that may yet take a secret-bearing leg for `spec` but have not
+/// reported a judged isolation verdict: enrolled for `custody.kind`, on the
+/// target's platform, and either not attached (no evidence yet) or attached
+/// with its verdict Unmeasured (the probe pending, or not judged). A FAIL, a
+/// stale PASS, another kind or another role never becomes eligible by
+/// waiting, and neither does an attached executor with no isolation evidence
+/// at all (not started as a publisher), so none of those is settling. Empty when the leg needs no publisher. Sorted
+/// by name.
+pub(crate) fn settling_publishers(
+    spec: TargetSpec,
+    machines: &[KnownMachinePlatform],
+    custody: PublicationCustody,
+) -> Vec<String> {
+    if !custody.publisher_required {
+        return Vec::new();
+    }
+    let mut names: Vec<String> = machines
+        .iter()
+        .filter(|machine| machine.os == spec.os && machine.arch == spec.builder_arch)
+        .filter(|machine| has_rust(machine))
+        .filter(|machine| machine.role == MachineRole::PublishOnly)
+        .filter(|machine| {
+            crate::fleet::publish_kind_refusal(machine.role, &machine.publish_kinds, custody.kind)
+                .is_none()
+        })
+        .filter(|machine| {
+            match machine
+                .publish_isolation
+                .as_ref()
+                .map(|evidence| &evidence.verdict)
+            {
+                // Only an unattached machine has advertised no toolchains.
+                None => machine.toolchains.is_none(),
+                Some(PublishIsolationVerdict::Unmeasured { .. }) => true,
+                Some(_) => false,
+            }
+        })
+        .map(|machine| machine.name.clone())
+        .collect();
+    names.sort();
+    names.dedup();
+    names
+}
+
+/// Whether `machine` has the rust toolchain, or has not attached and so has
+/// not said.
+fn has_rust(machine: &KnownMachinePlatform) -> bool {
+    machine
+        .toolchains
+        .as_ref()
+        .is_none_or(|toolchains| toolchains.iter().any(|toolchain| toolchain == RUST))
 }
 
 /// Tenet 953's wording for a target no builder can take.
@@ -606,6 +655,94 @@ mod tests {
                 "a shadow build may go to either"
             );
         }
+    }
+
+    /// Only a publisher that may yet measure PASS is worth waiting for.
+    #[test]
+    fn settling_publishers_names_only_publishers_that_may_yet_pass() {
+        use cairn_common::executor_protocol::PublishIsolationEvidence;
+        let now = 10_000_000_000;
+        let spec = target_spec("x86_64-unknown-linux-gnu").unwrap();
+        let evidence = |verdict: PublishIsolationVerdict, at: u64| {
+            Some(PublishIsolationEvidence {
+                verdict,
+                measured_at_unix_ms: at,
+                lines: Vec::new(),
+            })
+        };
+        let publisher = |isolation: Option<PublishIsolationEvidence>| {
+            let mut machine = machine("p", "linux", "x86_64", Some(&["rust"]));
+            machine.role = MachineRole::PublishOnly;
+            machine.publish_isolation = isolation;
+            machine
+        };
+        let unattached = {
+            let mut machine = publisher(None);
+            machine.toolchains = None;
+            machine
+        };
+        let unmeasured = PublishIsolationVerdict::Unmeasured {
+            reason: "probe pending".into(),
+        };
+        let fail = PublishIsolationVerdict::Fail {
+            reason: "home is open".into(),
+        };
+        let desktop_only = {
+            let mut machine = unattached.clone();
+            machine.publish_kinds = vec![PublicationKind::DesktopRelease];
+            machine
+        };
+        let general = {
+            let mut machine = unattached.clone();
+            machine.role = MachineRole::General;
+            machine
+        };
+        let wrong_arch = {
+            let mut machine = unattached.clone();
+            machine.arch = "aarch64".into();
+            machine
+        };
+        let without_rust = {
+            let mut machine = publisher(evidence(unmeasured.clone(), now));
+            machine.toolchains = Some(vec!["bun".into()]);
+            machine
+        };
+        let cases = [
+            ("unattached", unattached.clone(), true),
+            (
+                "attached, probe pending",
+                publisher(evidence(unmeasured.clone(), now)),
+                true,
+            ),
+            (
+                "attached, not started as a publisher",
+                publisher(None),
+                false,
+            ),
+            ("FAIL", publisher(evidence(fail, now)), false),
+            (
+                "stale PASS",
+                publisher(evidence(PublishIsolationVerdict::Pass, 0)),
+                false,
+            ),
+            (
+                "fresh PASS",
+                publisher(evidence(PublishIsolationVerdict::Pass, now)),
+                false,
+            ),
+            ("another kind", desktop_only, false),
+            ("general role", general, false),
+            ("wrong arch", wrong_arch, false),
+            ("attached without rust", without_rust, false),
+        ];
+        for (case, machine, settling) in cases {
+            let names = settling_publishers(spec, &[machine], custody_for(true));
+            assert_eq!(names == ["p"], settling, "{case}: {names:?}");
+        }
+        assert!(
+            settling_publishers(spec, &[unattached], custody_for(false)).is_empty(),
+            "a shadow leg waits for no publisher"
+        );
     }
 
     #[test]

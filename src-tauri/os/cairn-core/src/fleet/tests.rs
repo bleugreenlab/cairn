@@ -9239,6 +9239,48 @@ fn assert_renamed_executor_telemetry(enrolled_name: &str) {
     assert_stored(&advertisement);
 }
 
+/// A publication leg waiting for a publisher wakes on attach and on a new
+/// isolation verdict, and not on an advertisement that changes nothing a
+/// publisher's eligibility reads.
+#[test]
+fn publisher_changes_moves_on_attach_and_on_a_new_isolation_verdict_only() {
+    use cairn_common::executor_protocol::BuildPrerequisiteStatus;
+    let fleet = Fleet::default();
+    let mut changes = fleet.publisher_changes();
+    let (generation, mut advertisement) = attach_telemetry_test_executor(&fleet, "fedora");
+    assert!(changes.has_changed().unwrap(), "attach moves it");
+    changes.mark_unchanged();
+
+    advertisement.observed_at_unix_ms += 30_000;
+    advertisement.capabilities.publish_isolation = Some(PublishIsolationEvidence {
+        verdict: PublishIsolationVerdict::Pass,
+        measured_at_unix_ms: advertisement.observed_at_unix_ms,
+        lines: Vec::new(),
+    });
+    assert!(fleet.handle_executor_message(
+        "fedora",
+        generation,
+        ExecutorMessage::AdvertisementUpdated {
+            advertisement: advertisement.clone(),
+        },
+    ));
+    assert!(changes.has_changed().unwrap(), "a new verdict moves it");
+    changes.mark_unchanged();
+
+    advertisement.observed_at_unix_ms += 30_000;
+    advertisement.capabilities.build_prerequisites =
+        Some(prerequisites(BuildPrerequisiteStatus::Missing));
+    assert!(fleet.handle_executor_message(
+        "fedora",
+        generation,
+        ExecutorMessage::AdvertisementUpdated { advertisement },
+    ));
+    assert!(
+        !changes.has_changed().unwrap(),
+        "an advertisement with the same verdict does not"
+    );
+}
+
 #[test]
 fn renamed_executor_telemetry_still_requires_machine_ids_and_current_generation() {
     let fleet = Fleet::default();
