@@ -1,16 +1,3 @@
-//! Check execution provenance shared by the runner and executor.
-//!
-//! Its source-sensitive build identities live above the shared protocol and
-//! storage crates, so a workload implementation edit cannot invalidate them.
-//! The identities themselves are computed in `cairn-build-id`, which only
-//! binary packages link, and installed here at startup: no library compiles
-//! against them. The walks and hashes they compute live in [`source_identity`].
-//!
-//! Two are installed. The implementation identity names the whole build and is
-//! recorded as the runner build id. The check-semantics identity covers only
-//! the sources that decide what a verdict means, and is what verdict reuse keys
-//! and environment fingerprints carry.
-
 pub mod source_identity;
 
 use std::ffi::OsStr;
@@ -24,31 +11,15 @@ const ENVIRONMENT_IDENTITY_VERSION: &str = "check-environment-v1";
 const VERDICT_ENVIRONMENT_IDENTITY_VERSION: &str = "verdict-environment-v1";
 const VERDICT_RUNTIME_IDENTITY_VERSION: &str = "verdict-runtime-v1";
 
-/// The instruments the probe records, in the order a composed identity carries them.
 pub const RUNTIME_INSTRUMENTS: &[&str] = &["rustc", "bun", "node"];
 
-/// The probed instruments that can enter verdict keys and environment fingerprints.
 pub const KEYED_INSTRUMENTS: &[&str] = &["rustc", "bun"];
 
-/// The version an instrument reads as when the run's toolchain was never
-/// measured (a lane whose executor report was lost). No probe produces it, so a
-/// verdict whose runtime nobody measured never answers a lookup that expects one.
 const UNRECORDED: &str = "unrecorded";
 
 static IMPLEMENTATION_IDENTITY: OnceLock<&'static str> = OnceLock::new();
 static CHECK_SEMANTICS_IDENTITY: OnceLock<&'static str> = OnceLock::new();
 
-/// Install this process's source-sensitive implementation identity. Binaries
-/// call it through `cairn_build_id::install()`, first in `main`; examples
-/// through [`install_checkout_identity`].
-///
-/// The value must be `cairn_build_id::IMPLEMENTATION_ID` or the same hash
-/// computed over the same tree, never a literal: that
-/// is what keeps it equal in every runner and executor built from the same
-/// workspace source, and different in any two builds that are not, which is
-/// what lets verdict reuse and the runner build id compare it across
-/// processes. A second install of a different value panics, because one
-/// process keying its verdicts under two identities would mix them.
 pub fn set_implementation_identity(identity: &'static str) {
     let installed = *IMPLEMENTATION_IDENTITY.get_or_init(|| identity);
     assert_eq!(
@@ -57,15 +28,6 @@ pub fn set_implementation_identity(identity: &'static str) {
     );
 }
 
-/// Install the identity of the source checkout containing `manifest_dir`,
-/// computed now: the nearest ancestor holding `Cargo.lock` is the workspace
-/// walked, exactly as `cairn-build-id`'s build script walks it.
-///
-/// For examples, which run from the checkout they were just built from and so
-/// report the identity a binary built from that tree would. They cannot link
-/// `cairn-build-id`: an example takes its package's dev-dependencies, and a
-/// dev-dependency reaches every test target of that package, so the library's
-/// tests would recompile on every edit in the workspace.
 pub fn install_checkout_identity(manifest_dir: impl AsRef<Path>) {
     let manifest_dir = manifest_dir.as_ref();
     let workspace = manifest_dir
@@ -87,10 +49,6 @@ pub fn install_checkout_identity(manifest_dir: impl AsRef<Path>) {
     set_check_semantics_identity(Box::leak(semantics.into_boxed_str()));
 }
 
-/// The identity [`set_implementation_identity`] installed.
-///
-/// Panics when nothing installed it rather than defaulting: a defaulted identity
-/// would let two different builds share verdicts.
 pub fn implementation_identity() -> &'static str {
     IMPLEMENTATION_IDENTITY.get().copied().unwrap_or_else(|| {
         panic!(
@@ -101,16 +59,6 @@ pub fn implementation_identity() -> &'static str {
     })
 }
 
-/// Install this process's check-semantics identity, the hash of the sources
-/// that decide what a check verdict means
-/// ([`source_identity::CHECK_SEMANTICS_ROOTS`]). Installed beside the
-/// implementation identity by `cairn_build_id::install()` and
-/// [`install_checkout_identity`], under the same rules: never a literal, and a
-/// second install of a different value panics.
-///
-/// Verdict reuse keys and environment fingerprints carry this value, not the
-/// implementation identity, so two builds whose check semantics agree share
-/// verdicts while each still records its own runner build id.
 pub fn set_check_semantics_identity(identity: &'static str) {
     let installed = *CHECK_SEMANTICS_IDENTITY.get_or_init(|| identity);
     assert_eq!(
@@ -119,10 +67,6 @@ pub fn set_check_semantics_identity(identity: &'static str) {
     );
 }
 
-/// The identity [`set_check_semantics_identity`] installed.
-///
-/// Panics when nothing installed it, for the reason
-/// [`implementation_identity`] does.
 pub fn check_semantics_identity() -> &'static str {
     CHECK_SEMANTICS_IDENTITY.get().copied().unwrap_or_else(|| {
         panic!(
@@ -133,29 +77,18 @@ pub fn check_semantics_identity() -> &'static str {
     })
 }
 
-/// The fixed identity test binaries run under. It is not a source hash, so no
-/// verdict a real lane records can ever match one keyed under it.
 #[cfg(feature = "test-utils")]
 pub const TEST_IMPLEMENTATION_IDENTITY: &str = "test-implementation-identity";
 
-/// The fixed check-semantics identity test binaries run under; like
-/// [`TEST_IMPLEMENTATION_IDENTITY`], no real build produces it.
 #[cfg(feature = "test-utils")]
 pub const TEST_CHECK_SEMANTICS_IDENTITY: &str = "test-check-semantics-identity";
 
-/// Install [`TEST_IMPLEMENTATION_IDENTITY`] and
-/// [`TEST_CHECK_SEMANTICS_IDENTITY`], from a test binary's constructor.
 #[cfg(feature = "test-utils")]
 pub fn install_test_identity() {
     set_implementation_identity(TEST_IMPLEMENTATION_IDENTITY);
     set_check_semantics_identity(TEST_CHECK_SEMANTICS_IDENTITY);
 }
 
-/// Hash only the environment variables a check declares as verdict inputs.
-/// Platform, architecture, and build identity are deliberately not part of this
-/// value; they are recorded as separate execution facts. The toolchains a check
-/// declares as its runtime instruments join it through
-/// [`verdict_environment_with_runtime`], which every reuse key is made with.
 pub fn verdict_environment_hash(
     variable_names: impl IntoIterator<Item = String>,
     read_variable: impl Fn(&str) -> Option<String>,
@@ -179,19 +112,6 @@ pub fn verdict_environment_hash(
     digest(hasher)
 }
 
-/// A check's verdict environment: its declared-variable hash
-/// ([`verdict_environment_hash`]) extended by the version of every toolchain
-/// the check declares as a runtime instrument.
-///
-/// A check's runtime is an axis of its verdict when the check runs under it: the
-/// same `bun test` on the same tree fails 101 of 839 tests under Bun 1.3.14 and
-/// none under 1.4.4. Reuse matches this value exactly, so a verdict produced
-/// under one instrument version never answers a lookup that expects another.
-/// Only the declared instruments enter it, so a Bun bump leaves a rustc-only
-/// check's verdicts standing and a rustc bump leaves a Bun-only check's.
-///
-/// `runtime` pairs each instrument with its version, from [`runtime_versions`];
-/// order and repeats do not matter.
 pub fn verdict_environment_with_runtime(declared: &str, runtime: &[(String, String)]) -> String {
     let mut runtime = runtime.to_vec();
     runtime.sort();
@@ -207,16 +127,6 @@ pub fn verdict_environment_with_runtime(declared: &str, runtime: &[(String, Stri
     digest(hasher)
 }
 
-/// The version of one instrument in a composed identity
-/// (`rustc=…;bun=…;node=…`).
-///
-/// rustc's component is `rustc --version --verbose`, whose later lines name the
-/// host triple and LLVM build. Only its first line (`rustc 1.97.1 (8bab26f4f
-/// 2026-07-14)`) is the release, so a Linux run and a macOS run of one pinned
-/// compiler read as the same version, which a check that trusts both platforms
-/// needs. `None` for an instrument the identity does not record (one composed
-/// before that instrument was probed, such as a `rustc=…;bun=…` row and
-/// `node`), or for a value that is not a composed identity.
 pub fn instrument_version<'a>(identity: &'a str, instrument: &str) -> Option<&'a str> {
     let value = identity_fields(identity)?
         .into_iter()
@@ -227,12 +137,6 @@ pub fn instrument_version<'a>(identity: &'a str, instrument: &str) -> Option<&'a
     }
 }
 
-/// The `name=value` fields of a composed identity, in order.
-///
-/// A field opens at the start of the identity or after a `;`, and only where a
-/// probed instrument's `name=` follows; any other `;` belongs to the value
-/// before it. So a tool whose version output happened to contain `;` cannot
-/// open a field of its own. `None` unless the identity opens with a field.
 fn identity_fields(identity: &str) -> Option<Vec<(&'static str, &str)>> {
     let opens = |rest: &str| {
         RUNTIME_INSTRUMENTS.iter().copied().find(|name| {
@@ -260,26 +164,19 @@ fn identity_fields(identity: &str) -> Option<Vec<(&'static str, &str)>> {
     Some(fields)
 }
 
-/// `identity` with only its [`KEYED_INSTRUMENTS`] fields, each value exactly as
-/// probed, in probe order: `rustc=…;bun=…`, which is byte-for-byte the identity
-/// composed before Node was probed. A value that is not a composed identity is
-/// returned as it is.
 pub fn keyed_identity(identity: &str) -> String {
     keyed_identity_for(identity, KEYED_INSTRUMENTS)
 }
 
-/// The keyable fields selected by the lane, in probe order.
 pub fn keyed_identity_for(identity: &str, instruments: &[&str]) -> String {
     if instruments.is_empty() {
         return String::new();
     }
     let Some(fields) = identity_fields(identity) else {
-        // Preserve the legacy encoding for an unstructured identity only
-        // when keeping every keyable field.
-        return if KEYED_INSTRUMENTS
+        let keeps_every_keyed_instrument = KEYED_INSTRUMENTS
             .iter()
-            .all(|name| instruments.contains(name))
-        {
+            .all(|name| instruments.contains(name));
+        return if keeps_every_keyed_instrument {
             identity.to_string()
         } else {
             String::new()
@@ -293,9 +190,6 @@ pub fn keyed_identity_for(identity: &str, instruments: &[&str]) -> String {
         .join(";")
 }
 
-/// The instruments `identity` actually records, each with its version, in
-/// probe order. What a page shows for a stored run: an instrument the run was
-/// never probed for is left out rather than printed as `unrecorded`.
 pub fn recorded_runtime(identity: &str) -> Vec<(String, String)> {
     RUNTIME_INSTRUMENTS
         .iter()
@@ -306,12 +200,6 @@ pub fn recorded_runtime(identity: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Each of `instruments` paired with the version `identity` records for it,
-/// the input [`verdict_environment_with_runtime`] takes.
-///
-/// An identity that was never recorded reads `unrecorded` for every
-/// instrument, and one that cannot be parsed reads the same, so neither can
-/// ever equal a probed expectation.
 pub fn runtime_versions<'a>(
     instruments: impl IntoIterator<Item = &'a str>,
     identity: Option<&str>,
@@ -353,10 +241,6 @@ fn digest(hasher: Sha256) -> String {
     format!("{:x}", hasher.finalize())
 }
 
-/// The environment fingerprint that partitions stored verdicts. `check_semantics`
-/// is the check-semantics identity of the build that ran or looks up the
-/// verdict ([`check_semantics_identity`]), so builds whose check semantics
-/// agree land in one partition.
 pub fn fingerprint(
     os: &str,
     arch: &str,
@@ -398,7 +282,6 @@ pub fn fingerprint(
 const UNAVAILABLE: &str = "unavailable";
 const RUSTC_VERSION_ARGS: &[&str] = &["--version", "--verbose"];
 
-/// One tool's version output, or `None` (logged) when it cannot be read.
 fn probe(command: &mut Command, program: &str) -> Option<String> {
     match command.output() {
         Ok(output) if output.status.success() => {
@@ -421,7 +304,6 @@ fn probe(command: &mut Command, program: &str) -> Option<String> {
     }
 }
 
-/// The arguments that make `instrument` print its version.
 fn version_args(instrument: &str) -> &'static [&'static str] {
     match instrument {
         "rustc" => RUSTC_VERSION_ARGS,
@@ -429,8 +311,6 @@ fn version_args(instrument: &str) -> &'static [&'static str] {
     }
 }
 
-/// One probe's output as the identity records it. `node --version` prints
-/// `v24.22.2` where the pin, and every other instrument, says `24.22.2`.
 fn normalized_version<'a>(instrument: &str, output: &'a str) -> &'a str {
     match instrument {
         "node" => output.strip_prefix('v').unwrap_or(output),
@@ -438,9 +318,6 @@ fn normalized_version<'a>(instrument: &str, output: &'a str) -> &'a str {
     }
 }
 
-/// `rustc=…;bun=…;node=…`: every [`RUNTIME_INSTRUMENTS`] entry, probed with
-/// `probe(program, args)`, in order, with `unavailable` for one that could not
-/// be read.
 fn compose_identity(mut probe: impl FnMut(&str, &[&str]) -> Option<String>) -> String {
     RUNTIME_INSTRUMENTS
         .iter()
@@ -455,25 +332,8 @@ fn compose_identity(mut probe: impl FnMut(&str, &[&str]) -> Option<String>) -> S
         .join(";")
 }
 
-/// The host identity [`toolchain_identity`] last probed. Each value is leaked so
-/// callers keep a `&'static str`; a new one is minted only when
-/// [`refresh_toolchain_identity`] finds the host's tools changed, so the leak is
-/// bounded by how often a machine's tools actually change, not by how often
-/// they are looked at.
 static IDENTITY: RwLock<Option<&'static str>> = RwLock::new(None);
 
-/// The toolchains this process resolves from its own working directory and the
-/// PATH it installed for itself at startup (the agent shell PATH for a runner,
-/// the executor's PATH led by its own home's `bin` for an executor), which is
-/// the machine's default unless the process happens to start beneath a
-/// `rust-toolchain` pin. It identifies the host, not any particular check: use
-/// [`toolchain_identity_in`] for what a command ran under.
-///
-/// Probed once and then held, because it keys every check verdict this process
-/// computes. A process that changes what its PATH resolves (an executor
-/// installing the published `bun` into its own bin) calls
-/// [`refresh_toolchain_identity`], or the held answer would keep naming the
-/// tool it replaced until the process restarted.
 pub fn toolchain_identity() -> &'static str {
     if let Some(identity) = *IDENTITY
         .read()
@@ -487,9 +347,6 @@ pub fn toolchain_identity() -> &'static str {
     held.get_or_insert_with(|| Box::leak(probe_host_identity().into_boxed_str()))
 }
 
-/// [`keyed_identity`] of [`toolchain_identity`]: what every key and environment
-/// fingerprint this process computes is made with. Minted again only when the
-/// held identity is replaced.
 pub fn keyed_toolchain_identity() -> &'static str {
     static KEYED: Mutex<Option<(&'static str, &'static str)>> = Mutex::new(None);
     let full = toolchain_identity();
@@ -506,24 +363,10 @@ pub fn keyed_toolchain_identity() -> &'static str {
     keyed
 }
 
-/// Probe the host identity again and, when it differs from the held one, hold
-/// the new answer and drop every expectation probed under the old one. Returns
-/// the new identity when it changed, `None` when the host still resolves the
-/// same tools.
-///
-/// Cheap enough to call on a timer: it costs one probe of each instrument, and
-/// mints nothing when nothing moved. That is what lets a host-side change no
-/// install of ours made (an `apt install nodejs` on a resident machine) reach
-/// the next verdict's fingerprint without a restart.
 pub fn refresh_toolchain_identity() -> Option<&'static str> {
     hold_identity(probe_host_identity())
 }
 
-/// How often a long-lived process calls [`refresh_toolchain_identity`]: every
-/// executor's tool-refresh pass, and the runner's own re-probe beside it. Both
-/// processes on one machine resolve the same PATH, so they follow a host tool
-/// change on one cadence, and a colocated verdict's fingerprint and the
-/// runner's lookup for it are apart for at most one interval.
 pub const HOST_IDENTITY_REFRESH_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(30 * 60);
 
@@ -543,30 +386,8 @@ fn hold_identity(probed: String) -> Option<&'static str> {
     Some(identity)
 }
 
-/// Expectations [`expected_toolchain_identity_in`] has probed, keyed by the
-/// Rust toolchain pin in force where each was probed.
 static EXPECTED: Mutex<Vec<(Option<String>, String)>> = Mutex::new(Vec::new());
 
-/// The toolchains a check launched by this process in the checkout at `dir`
-/// would resolve, which is what a reuse lookup expects a stored verdict's
-/// runtime instruments to be.
-///
-/// It is the same question [`toolchain_identity_in`] answers for a command that
-/// ran, asked before anything runs, because the two must be comparable: an
-/// executor records the toolchain resolved inside the checkout, where rustup
-/// applies the tree's `rust-toolchain` pin. The host identity
-/// ([`toolchain_identity`]) is probed outside any checkout and names rustup's
-/// default instead, which a `rustup update` moves off the pin while every lane
-/// keeps compiling with the pin.
-///
-/// Held per pin rather than per directory, because every worktree of one tree
-/// resolves the same pin and planning runs on every commit; the probe itself
-/// costs two process starts. An answer in which any instrument is unavailable
-/// is not held, so a toolchain installed later is seen on the next plan. A
-/// stale answer costs reuse, never correctness: a stored verdict answers only
-/// when its own measured runtime equals the expectation, so a wrong expectation
-/// can only miss. [`refresh_toolchain_identity`] drops every held answer. A
-/// `dir` that does not exist has no launch context, and reads as the host.
 pub fn expected_toolchain_identity_in(dir: &Path) -> String {
     if !dir.is_dir() {
         return toolchain_identity().to_string();
@@ -585,8 +406,6 @@ pub fn expected_toolchain_identity_in(dir: &Path) -> String {
     identity
 }
 
-/// A scoped checkout expectation for planner tests, independent of the tools
-/// installed on the executor. The pin must be unique to the fixture.
 #[cfg(feature = "test-utils")]
 pub fn fixture_expected_toolchain(dir: &Path, identity: String) -> impl Drop {
     struct Fixture(Option<String>);
@@ -603,9 +422,6 @@ pub fn fixture_expected_toolchain(dir: &Path, identity: String) -> impl Drop {
     Fixture(pin)
 }
 
-/// The `rust-toolchain` file rustup would apply in `dir`: the nearest one in
-/// `dir` or an ancestor, named and with its contents, since either decides
-/// which compiler resolves. `None` when no ancestor holds one.
 fn rust_toolchain_pin(dir: &Path) -> Option<String> {
     dir.ancestors().find_map(|ancestor| {
         ["rust-toolchain", "rust-toolchain.toml"]
@@ -625,30 +441,14 @@ fn probe_host_identity() -> String {
     })
 }
 
-/// The PATH the host identity is probed under: this process's own, which both
-/// the runner (`install_process_path`) and the executor
-/// (`install_executor_process_path`) set before anything else runs. Only a
-/// process that installed none falls back to the agent shell PATH. Probing the
-/// agent shell PATH from an executor would skip the executor's own bin and
-/// fingerprint whatever older install `~/.cairn/bin` happens to hold.
+// WHY: an executor's own PATH leads with its bin; the agent shell PATH would
+// fingerprint a stale ~/.cairn/bin install.
 fn host_probe_path() -> std::ffi::OsString {
     std::env::var_os("PATH")
         .filter(|path| !path.is_empty())
         .unwrap_or_else(|| cairn_common::toolchain_path::agent_shell_path().into())
 }
 
-/// The toolchains a command launched in `dir` with `env` layered over this
-/// process's environment resolves to, which is what that command actually ran
-/// under. rustup chooses the Rust toolchain from the launch context (a
-/// `RUSTUP_TOOLCHAIN` variable, a directory override, a `rust-toolchain[.toml]`
-/// in `dir` or an ancestor, then the machine default), and `env` decides which
-/// executables PATH finds, so the caller passes exactly the environment it
-/// launches the command with.
-///
-/// Nothing is cached: no key short of the full launch context is sound, and a
-/// probe costs a few milliseconds. The probe never installs a toolchain (a pin
-/// this machine lacks is installed by the command that needs it); a probe that
-/// fails reports `unavailable`.
 pub fn toolchain_identity_in<K, V>(dir: &Path, env: impl IntoIterator<Item = (K, V)>) -> String
 where
     K: AsRef<OsStr>,
@@ -685,23 +485,18 @@ pub fn local_fingerprint(variable_names: impl IntoIterator<Item = String>) -> St
 mod tests {
     use super::*;
 
-    /// Nothing in this test binary installs an identity, so a read must refuse.
     #[test]
     #[should_panic(expected = "call cairn_build_id::install() first in main")]
     fn reading_the_identity_before_it_is_installed_fails() {
         implementation_identity();
     }
 
-    /// Nothing installs a check-semantics identity either.
     #[test]
     #[should_panic(expected = "the check-semantics identity was read before it was installed")]
     fn reading_the_semantics_identity_before_it_is_installed_fails() {
         check_semantics_identity();
     }
 
-    /// `touches_check_semantics` over the changed paths of recorded rebuild
-    /// boundaries (cairn/9397), repo-relative as `git diff --name-only` lists
-    /// them. Only `src-tauri/` paths can move a build identity at all.
     fn moved_by(paths: &[&str]) -> Vec<String> {
         paths
             .iter()
@@ -711,8 +506,6 @@ mod tests {
             .collect()
     }
 
-    /// 97e0482da42f..cb57d8ab5550 rebuilt for a version bump and test-only
-    /// edits: every verdict must survive it.
     #[test]
     fn a_version_bump_and_test_edits_leave_check_semantics_alone() {
         assert!(moved_by(&[
@@ -728,9 +521,6 @@ mod tests {
         .is_empty());
     }
 
-    /// ecd98eb006c4..9d7457543d83 and 9d7457543d83..97e0482da42f changed the
-    /// runner itself (a sample of each diff), so they re-key, and their
-    /// unrelated paths do not count towards it.
     #[test]
     fn the_earlier_rebuild_boundaries_changed_check_semantics() {
         assert_eq!(
@@ -763,8 +553,6 @@ mod tests {
         );
     }
 
-    /// One path per kind of check semantics moves the identity; test-only
-    /// files inside the roots and look-alike neighbours do not.
     #[test]
     fn each_semantics_category_moves_the_identity() {
         for path in [
@@ -829,10 +617,8 @@ mod tests {
         assert_ne!(first, verdict_environment_hash(["A".into()], read));
     }
 
-    /// Stand-ins for rustc and bun that report the launch context they were
-    /// given, so the test sees exactly what a real toolchain resolver would.
-    /// They use only shell builtins and expansions: the probe's PATH holds just
-    /// this directory, so an external program such as `dirname` is not found.
+    // WHY: the probe's PATH holds only this directory, so the stand-ins use shell
+    // builtins and expansions (no dirname).
     #[cfg(unix)]
     fn reporting_toolchain(root: &Path) -> std::path::PathBuf {
         use std::os::unix::fs::PermissionsExt;
@@ -900,10 +686,8 @@ mod tests {
         );
     }
 
-    /// The held identity is what every verdict this process keys reads, so a
-    /// refresh has to replace it rather than leave the first probe standing,
-    /// and only when the tools moved, since it runs on every refresh pass.
-    /// One test, because the held identity is process-wide.
+    // WHY: the held identity is process-wide, so this stays one test and ends by
+    // restoring the host's real identity.
     #[test]
     fn a_refresh_replaces_the_held_identity_only_when_it_changed() {
         let held = toolchain_identity();
@@ -926,7 +710,6 @@ mod tests {
         assert_eq!(hold_identity(installed.clone()), Some(installed.as_str()));
         assert_eq!(toolchain_identity(), installed);
 
-        // Back to what this host really resolves, for anything after.
         refresh_toolchain_identity();
         assert_eq!(refresh_toolchain_identity(), None);
     }
@@ -951,9 +734,6 @@ mod tests {
         })
     }
 
-    /// Keys are made from the keyed projection, which drops node and keeps
-    /// rustc and bun byte for byte, so a key is the one main made and does not
-    /// move with the host's Node.
     #[test]
     fn the_keyed_identity_is_the_pre_node_identity_whatever_node_is() {
         let before_node = format!("rustc={RUSTC_VERBOSE};bun=1.4.4");
@@ -978,8 +758,6 @@ mod tests {
         assert!(!keyed_toolchain_identity().contains(";node="));
     }
 
-    /// Rows recorded before node was probed are `rustc=…;bun=…`; they must keep
-    /// answering for rustc and bun exactly as before, and read node as absent.
     #[test]
     fn an_identity_recorded_before_node_still_reads_rustc_and_bun() {
         let old = format!("rustc={RUSTC_VERBOSE};bun=1.4.4");
@@ -1005,8 +783,6 @@ mod tests {
         );
     }
 
-    /// npm is managed beside Node, but its version is a function of the Node
-    /// pin, so it enters neither the recorded identity nor any verdict key.
     #[test]
     fn npm_is_never_an_instrument() {
         assert!(!RUNTIME_INSTRUMENTS.contains(&"npm"));
@@ -1024,21 +800,14 @@ mod tests {
             instrument_version(&composed, "rustc"),
             Some("rustc 1.97.1 (8bab26f4f 2026-07-14)")
         );
-        // A `;` inside a value that does not open an instrument's field stays in
-        // the value.
-        assert_eq!(
-            instrument_version("rustc=a;b;bun=1.4.4;node=24.22.2", "rustc"),
-            Some("a;b")
-        );
+        let semicolon_in_value = "rustc=a;b;bun=1.4.4;node=24.22.2";
+        assert_eq!(instrument_version(semicolon_in_value, "rustc"), Some("a;b"));
         assert_eq!(
             instrument_version("rustc=a;bunx=1;bun=1.4.4", "bun"),
             Some("1.4.4")
         );
     }
 
-    /// The version of each instrument is read from the composed identity, and
-    /// rustc's is its release line alone, so one pinned compiler reads the same
-    /// on every host triple.
     #[test]
     fn instrument_versions_are_read_from_a_composed_identity() {
         let linux = identity(RUSTC_VERBOSE, "1.4.4");
@@ -1064,9 +833,6 @@ mod tests {
         assert_eq!(instrument_version("tools-1", "bun"), None);
     }
 
-    /// Only the declared instruments enter the verdict environment: two runs a
-    /// Bun version apart separate a Bun check and leave a rustc check whole, and
-    /// two runs a Node apart separate a Node check and leave a Bun check whole.
     #[test]
     fn only_declared_instruments_enter_the_verdict_environment() {
         let host_node = identity_with_node(RUSTC_VERBOSE, "1.4.4", "v18.19.1");
@@ -1112,8 +878,6 @@ mod tests {
         );
     }
 
-    /// A run whose toolchain nobody measured has a runtime no probe produces,
-    /// so it cannot stand in for any expectation, even an unavailable one.
     #[test]
     fn an_unrecorded_runtime_matches_no_expectation() {
         let unrecorded = runtime_versions(["bun"], None);
