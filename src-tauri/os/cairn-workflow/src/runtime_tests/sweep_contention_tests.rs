@@ -1,18 +1,3 @@
-//! Sibling sessions of one execution ending their turns together.
-//!
-//! Every turn end recomputes its whole execution, so a fan-out of delegated
-//! tasks, or the teardown of their warm sessions, is many concurrent sweeps of
-//! one execution. These pin what that may cost: how many sweeps actually run,
-//! how many write attempts they make, what they rewrite, and how many
-//! statements one sweep prepares.
-//!
-//! Overlapping writers of one row do not abort at once here: the later one
-//! waits in the engine on its connection's busy timeout until the earlier
-//! commits. At this size the waits succeed, so the cost of N sweeps shows as
-//! N sweeps serialized on each other's row locks, which `Host::sweeps` counts.
-//! At production size (the bench's) the waits outlast the busy timeout and
-//! surface as retried attempts.
-
 use super::*;
 use std::sync::Barrier;
 use std::time::Instant;
@@ -21,18 +6,10 @@ const EXEC: &str = "exec";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Shape {
-    /// Every sibling's turn has completed while its job still reads `running`,
-    /// so each sweep has rows to write.
     FanOut,
-    /// The execution and every job already read `complete`. The sessions are
-    /// being torn down and no sweep has anything to write.
     Teardown,
 }
 
-/// One execution of `n` agent nodes with one job each, plus `n` context nodes
-/// carrying `context_bytes` of content apiece (the inline task prompts that
-/// make a real fan-out's snapshot large). Each job has one completed turn on an
-/// exited run.
 async fn seed_siblings(db: &LocalDb, n: usize, context_bytes: usize, shape: Shape) {
     let content = "x".repeat(context_bytes);
     let mut nodes = Vec::with_capacity(2 * n);
@@ -60,9 +37,8 @@ async fn seed_siblings(db: &LocalDb, n: usize, context_bytes: usize, shape: Shap
     }
     db.execute_script(script).await.unwrap();
     if shape == Shape::Teardown {
-        // Settle the issue's projection off the finished execution, then put
-        // the execution's completion stamp back where the seed had it, so a
-        // later restamp is visible.
+        // WHY: the first sweep restamps the execution; the `UPDATE` restores the
+        // seeded completion stamp so a later restamp stays visible.
         sweep_once(db).await;
         db.execute(
             "UPDATE executions SET status = 'complete', completed_at = 1 WHERE id = ?1",
@@ -92,8 +68,6 @@ async fn text(db: &LocalDb, sql: &str) -> String {
     .unwrap()
 }
 
-/// Every row stamp a sweep could move: each job's status and timestamps, and
-/// the execution's status and completion stamp.
 async fn stamps(db: &LocalDb) -> (String, String) {
     let jobs = text(
         db,
@@ -109,8 +83,8 @@ async fn stamps(db: &LocalDb) -> (String, String) {
     (jobs, execution)
 }
 
-/// `recompute_job` for every sibling at once, each from its own plain thread,
-/// the way each backend's reader thread calls it at its session's EOF.
+// WHY: plain threads, not tasks, because each backend's reader thread calls
+// `recompute_job` at its session's EOF.
 fn recompute_siblings_at_once(
     rt: &tokio::runtime::Runtime,
     runtime: &WorkflowRuntime,
@@ -135,8 +109,6 @@ fn recompute_siblings_at_once(
         .collect()
 }
 
-/// However many callers arrive, one sweep of the execution runs and one waits
-/// at a time; every other caller joins the waiting one.
 fn assert_one_running_and_one_waiting(runtime: &WorkflowRuntime) {
     let stats = runtime.sweeps.stats();
     assert!(
@@ -146,10 +118,8 @@ fn assert_one_running_and_one_waiting(runtime: &WorkflowRuntime) {
     assert!(stats.joins > 0, "{stats:?}");
 }
 
-/// A fan-out's siblings all finish at once. Each recompute must land, most of
-/// them by joining a sweep another caller runs rather than running their own,
-/// the wave must cost a bounded number of write attempts, and every job must
-/// end on its derived status.
+// WHY: at 64 siblings overlapping writers wait out the busy timeout and
+// serialize, so the cost shows as sweeps; retries appear only at bench size.
 #[test]
 fn siblings_ending_turns_together_recompute_without_a_retry_storm() {
     const N: usize = 64;
@@ -187,9 +157,6 @@ fn siblings_ending_turns_together_recompute_without_a_retry_storm() {
     );
 }
 
-/// The warm sessions of a finished execution all reach EOF together. Nothing
-/// needs writing, so no sweep may rewrite a row or retry, and most callers
-/// join a sweep rather than run one.
 #[test]
 fn tearing_down_a_finished_execution_rewrites_nothing_and_never_retries() {
     const N: usize = 64;
@@ -222,8 +189,6 @@ fn tearing_down_a_finished_execution_rewrites_nothing_and_never_retries() {
     );
 }
 
-/// The per-job facts are read through statements prepared once per sweep, so
-/// what a sweep prepares does not grow with the number of jobs.
 #[tokio::test]
 async fn one_sweep_prepares_the_same_statements_whatever_the_execution_size() {
     let mut prepared = Vec::new();
@@ -240,7 +205,6 @@ async fn one_sweep_prepares_the_same_statements_whatever_the_execution_size() {
     );
 }
 
-/// `recompute_execution_jobs` on the calling thread, as a turn end calls it.
 async fn recompute_execution(runtime: &WorkflowRuntime) -> Result<(), String> {
     let runtime = runtime.clone();
     tokio::task::spawn_blocking(move || advancement::recompute_execution_jobs(&runtime, EXEC))
@@ -248,10 +212,6 @@ async fn recompute_execution(runtime: &WorkflowRuntime) -> Result<(), String> {
         .unwrap()
 }
 
-/// A recompute whose sweep changes nothing writes nothing, so it cannot
-/// conflict with a transaction that has written the execution row and is
-/// still open, and the execution keeps the completion stamp it was given on
-/// finishing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sweep_with_nothing_to_change_leaves_an_open_execution_write_alone() {
     let (runtime, host, _dir) = fixture(false).await;
@@ -310,13 +270,8 @@ async fn a_sweep_with_nothing_to_change_leaves_an_open_execution_write_alone() {
     );
 }
 
-/// A blocked condition verdict and the sweep that completes the execution's
-/// last job commit concurrently, on an execution with no issue to share a
-/// write. Each reads the other's input as it was: the verdict's transaction
-/// sees the job still running, the sweep sees no blocked verdict. Their
-/// execution writes are what make one of them retry against the other's
-/// facts; without them both commit and the execution reads `complete` while a
-/// condition is still blocked, which nothing later repairs.
+// WHY: both transactions write the execution row, so one retries against the
+// other's facts; otherwise the execution reads complete under a blocked condition.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_blocked_verdict_racing_the_last_jobs_sweep_keeps_the_execution_running() {
     let (runtime, host, _dir) = fixture(false).await;
@@ -399,17 +354,14 @@ async fn a_blocked_verdict_racing_the_last_jobs_sweep_keeps_the_execution_runnin
     );
 }
 
-/// A turn end's sweep fails and is its execution's last event, so the job it
-/// should have settled stays `running` and the execution is owed. A repair
-/// attempt that fails keeps the debt; the next one projects the job and
-/// clears it.
 #[test]
 fn a_failed_last_event_sweep_is_repaired_by_a_later_attempt() {
     let rt = storage::race_runtime();
     let (runtime, host, _dir) = rt.block_on(fixture(false));
     let db = host.owning.clone();
     rt.block_on(seed_siblings(&db, 4, 0, Shape::FanOut));
-    // The turn end's turn at the gate ended without a commit.
+    // WHY: dropping the gate without a commit is how a failed turn-end sweep
+    // leaves its execution owed (`advancement/sweep_gate.rs`).
     rt.block_on(async {
         drop(
             runtime
@@ -435,9 +387,6 @@ fn a_failed_last_event_sweep_is_repaired_by_a_later_attempt() {
     assert_eq!(rt.block_on(count(&db, running)), 0);
 }
 
-/// A snapshot that is absent is the snapshot's fault, not the read's: the
-/// sweep leaves the execution as it is and commits. Only that kind of error
-/// is absorbed; a failed read fails the sweep instead.
 #[tokio::test]
 async fn an_execution_without_a_snapshot_is_skipped_not_failed() {
     let (_runtime, host, _dir) = fixture(false).await;
@@ -460,6 +409,8 @@ async fn an_execution_without_a_snapshot_is_skipped_not_failed() {
     assert!(outcome.changes.is_empty());
 }
 
+// WHY: this test binary installs no `CountingAllocator`, so these CPU seconds
+// exclude allocator contention.
 fn cpu_seconds() -> f64 {
     // SAFETY: getrusage fills a zeroed rusage for RUSAGE_SELF.
     let usage = unsafe {
@@ -471,12 +422,6 @@ fn cpu_seconds() -> f64 {
     seconds(usage.ru_utime) + seconds(usage.ru_stime)
 }
 
-/// The 2026-12-11 incident's shape: 154 siblings over a 24 MB snapshot, both
-/// as a fan-out and as a teardown. Prints one row per shape. The test binary
-/// does not install the counting allocator, so the CPU seconds exclude its
-/// contention.
-///
-/// `cargo test -p cairn-workflow --lib bench_sibling_recompute_storm -- --ignored --nocapture`
 #[test]
 #[ignore = "bench: run by hand with --ignored --nocapture"]
 fn bench_sibling_recompute_storm() {

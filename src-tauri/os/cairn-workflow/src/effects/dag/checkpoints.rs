@@ -38,9 +38,6 @@ pub fn handle_checkpoint_node(
     Ok(())
 }
 
-/// Resolve the branch coordinate a checkpoint verifies. A checkpoint attached to
-/// a parent node follows that parent's newest live job; otherwise it verifies its
-/// own job branch. Neither case allocates or inspects a checkout.
 fn resolve_checkpoint_coordinate(
     runtime: &WorkflowRuntime,
     db: &Arc<LocalDb>,

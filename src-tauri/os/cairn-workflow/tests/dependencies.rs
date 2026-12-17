@@ -1,4 +1,3 @@
-//! A workflow engine must build and test without importing its application host.
 #[path = "../../cairn-models/tests/support/workspace_metadata.rs"]
 mod workspace_metadata;
 
@@ -52,8 +51,8 @@ fn workflow_runtime_and_tests_do_not_depend_on_application_hosts() {
                 "{root} must not reach application host {name}"
             );
             for dependency in nodes[id]["deps"].as_array().unwrap() {
-                // Include normal/build edges everywhere and dev edges at the
-                // root. Dependency crates' tests are not part of this build.
+                // WHY: only the root's dev edges are followed; a dependency's dev edges are
+                // not built for this test.
                 if dependency["dep_kinds"]
                     .as_array()
                     .unwrap()

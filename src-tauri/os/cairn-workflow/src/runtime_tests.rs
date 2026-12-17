@@ -1,4 +1,3 @@
-//! Exercises the engine against real schemas while the host only executes workloads.
 use super::*;
 use crate::runtime::BoxFuture;
 use cairn_db::turso::params;
@@ -30,17 +29,11 @@ struct Host {
     fail_approval: AtomicBool,
     job_database_countdown: AtomicUsize,
     head: Mutex<String>,
-    /// The host's answer to a decision node; `None` means none is expected.
     condition_answer: Mutex<Option<Result<Decision, String>>>,
     condition_requests: Mutex<Vec<DecisionRequest>>,
-    /// The outcome each `condition_evaluated` call reported, in order.
     condition_outcomes: Mutex<Vec<models::ConditionOutcome>>,
-    /// SQL the host runs against the owning database while it answers a
-    /// decision: whatever lands while the model call is in flight.
     during_condition: Mutex<Option<String>>,
-    /// The stored `output` an action completes with; `None` stores none.
     action_output: Mutex<Option<String>>,
-    /// How many execution sweeps have run and been published.
     sweeps: AtomicUsize,
 }
 
@@ -155,7 +148,8 @@ impl WorkflowHost for Host {
             if let Some(gate) = gate {
                 gate.notified().await;
             }
-            // History resolves the job once before approval resolves it again.
+            // WHY: the second job-database lookup is the approval's; History resolves
+            // the job first.
             if self.fail_approval.swap(false, Ordering::SeqCst) {
                 self.job_database_countdown.store(2, Ordering::SeqCst);
             }
@@ -279,11 +273,6 @@ async fn count(db: &LocalDb, sql: &str) -> i64 {
     .await
     .unwrap()
 }
-/// Two runs of one checkpoint record at once. Each counts the job's rows and
-/// inserts the next attempt as its own row, so only a key over (job, attempt)
-/// makes them conflict; without it both record the same attempt and the cap
-/// undercounts (cairn/6166). Looped because the interleaving is a matter of
-/// luck on any one round.
 #[test]
 fn racing_checkpoint_records_never_reuse_an_attempt_number() {
     let tokio = tokio::runtime::Builder::new_multi_thread()
@@ -332,7 +321,6 @@ fn advance(id: Option<String>) -> WorkflowEffect {
     }
 }
 
-/// A decision node with id `condition`.
 fn decision_node(definition: DecisionNode) -> serde_json::Value {
     let mut decision = node("condition", "decision");
     decision["decisionConfig"] = serde_json::to_value(definition).unwrap();
@@ -357,7 +345,6 @@ fn decided(answer: DecisionAnswer) -> Decision {
     }
 }
 
-/// A native answer picking `port` at probability 0.9.
 fn picked(port: &str) -> Decision {
     decided(DecisionAnswer::Choice {
         name: PORT_QUESTION_NAME.into(),
@@ -378,15 +365,12 @@ fn refused() -> Decision {
 
 const REFUSED_REASON: &str = "the model refused to answer 'route': not enough context";
 
-/// A frozen pre-decision snapshot's condition node, as stored before the
-/// `decision` node kind existed.
 fn legacy_ai_condition(config: serde_json::Value) -> serde_json::Value {
     let mut condition = node("condition", "condition");
     condition["conditionConfig"] = config;
     condition
 }
 
-/// Seed trigger -> `condition`, with the condition's `no` port feeding an agent.
 async fn seed_condition(host: &Host, condition: serde_json::Value) {
     seed(
         &host.owning,
@@ -404,7 +388,6 @@ async fn seed_condition(host: &Host, condition: serde_json::Value) {
     host.owning.execute_script("INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,node_name,uri_segment,created_at,updated_at) VALUES('job','exec','agent','issue','p','pending','agent','agent',1,1)").await.unwrap();
 }
 
-/// The typed answer stored on every condition row, oldest first.
 async fn stored_decisions(db: &LocalDb) -> Vec<Option<Decision>> {
     db.query_all(
         "SELECT raw_result FROM condition_evaluations ORDER BY evaluated_at, rowid".to_string(),
@@ -427,8 +410,6 @@ fn pool(id: &str) -> Option<Vec<crate::models::allotment::AllotmentEntry>> {
     )])
 }
 
-/// The loop's profiler span names every effect kind it ran and the slowest,
-/// follow-on effects included, so a stall names its effect.
 #[tokio::test]
 async fn the_effect_loop_span_names_the_effect_kinds_it_ran() {
     let (runtime, host, _dir) = fixture(true).await;
@@ -485,7 +466,6 @@ async fn a_frozen_ai_condition_is_asked_as_a_decision() {
     assert_eq!(*host.calls.lock().unwrap(), ["condition", "agent"]);
 }
 
-/// The condition node's entry in the execution's node-status projection.
 async fn condition_node_status(db: &LocalDb) -> Option<String> {
     db.read(|conn| Box::pin(async move { queries::node_statuses_conn(conn, "exec").await }))
         .await
@@ -493,7 +473,6 @@ async fn condition_node_status(db: &LocalDb) -> Option<String> {
         .remove("condition")
 }
 
-/// `(outcome, result_port, error_message)` for every condition row, oldest first.
 async fn condition_rows(db: &LocalDb) -> Vec<(String, String, Option<String>)> {
     db.query_all(
         "SELECT outcome, result_port, error_message FROM condition_evaluations ORDER BY evaluated_at, rowid"
@@ -508,10 +487,6 @@ async fn condition_rows(db: &LocalDb) -> Vec<(String, String, Option<String>)> {
     .unwrap()
 }
 
-/// Run `condition` with the host answering `answer` (`None` for a node that
-/// must not ask), and assert it left exactly one blocked row carrying
-/// `reason`, started nothing downstream, told the host it blocked, and stays
-/// parked on a replayed advance.
 async fn assert_condition_blocks(
     condition: serde_json::Value,
     answer: Option<Result<Decision, String>>,
@@ -569,8 +544,6 @@ async fn assert_condition_blocks(
     (host, dir)
 }
 
-/// A legacy `useDefault` survives migration as configuration nobody reads: a
-/// decision has no default port, so a refusal never becomes one.
 #[tokio::test]
 async fn a_refused_frozen_ai_condition_never_takes_its_default_port() {
     assert_condition_blocks(
@@ -658,8 +631,6 @@ async fn reevaluating_a_blocked_condition_routes_and_keeps_the_blocked_row() {
         .unwrap_err();
 }
 
-/// Seed the decision node and block it once on a failed call, leaving one blocked
-/// row and an answer of `no` ready for the next evaluation.
 async fn block_condition_once(runtime: &WorkflowRuntime, host: &Host) {
     seed_condition(host, decision_node(yes_or_no())).await;
     *host.condition_answer.lock().unwrap() = Some(Err("no configured account".into()));
@@ -715,9 +686,6 @@ async fn supersession_during_reevaluation_discards_the_result() {
     );
 }
 
-/// Two overlapping re-evaluations: the other one routes `yes` while this one
-/// waits on the model, then this one answers `no`. Only the first decision
-/// stands; the late `no` must not start the `no` branch too.
 #[tokio::test]
 async fn a_route_recorded_during_reevaluation_wins_and_the_late_answer_is_discarded() {
     let (runtime, host, _dir) = fixture(true).await;
@@ -965,8 +933,8 @@ async fn failed_pr_publication_retry_revives_review_and_advances_resolution_once
         assert!(pr_publish_attempts::claim_dispatch(&runtime, &id)
             .await
             .unwrap());
-        // Mirror the host's successful publication boundary: open port first,
-        // then the blocked merge/close gate and the settled publication attempt.
+        // WHY: same order as the host's publication: the `open` port fires while the
+        // action runs, then its completion blocks the row and settles the attempt.
         ports::fire_pr_node_port(&host.owning, "exec", "pr", "open")
             .await
             .unwrap();
@@ -1195,7 +1163,6 @@ async fn pr_retry_missing_baseline_snapshot_type_and_supersession_fail_closed() 
     assert!(advancement::rearm_failed_pr_actions(&runtime, "exec")
         .unwrap()
         .is_empty());
-    // The SQL builtin marker alone must never authorize an ordinary action.
     host.owning.execute_script("UPDATE executions SET snapshot=replace(snapshot,'\"nodeType\":\"pr\"','\"nodeType\":\"action\"') WHERE id='exec'").await.unwrap();
     pr_publish_attempts::validate_pr_publish_retry(&runtime, &id)
         .await
@@ -1318,9 +1285,6 @@ async fn initial_pr_insert_failure_acknowledges_unclaimed_intent() {
     );
 }
 
-/// A builder wired to its PR by `publish` opens the PR from its published
-/// `create-pr` while its turn is still running, and once that turn ends it
-/// rests Idle: the PR opening is something it did, not what ended it.
 #[tokio::test]
 async fn a_publish_edge_opens_the_pr_mid_turn_and_the_builder_rests_idle() {
     let (runtime, host, _dir) = fixture(false).await;
@@ -1351,8 +1315,6 @@ async fn a_publish_edge_opens_the_pr_mid_turn_and_the_builder_rests_idle() {
     assert!(!dispatched(&effects), "nothing published yet");
 
     host.owning.execute_script("INSERT INTO artifacts(id,job_id,artifact_type,schema_version,data,version,output_name,created_at,updated_at,confirmed) VALUES('pr-artifact','builder-job','create-pr',1,'{\"title\":\"T\",\"body\":\"B\"}',1,'create-pr',3,3,1);").await.unwrap();
-    // The artifact write's own recompute: the builder is mid-turn, so it
-    // announces nothing. The PR is released by the reduction alone.
     let mid_turn = host
         .owning
         .write(|conn| {
@@ -1989,7 +1951,6 @@ async fn a_live_retry_after_quiet_failure_gets_a_new_resolution_identity() {
     assert_eq!(count(&host.owning, "SELECT COUNT(*) FROM issues WHERE status='failed' AND quiet_failure_generation <> resolution_generation").await, 1, "the historical quiet marker must not suppress the retry's new failure");
 }
 
-// These tests use real reductions and real outbox rows; only external work is gated.
 fn dispatcher(
     runtime: &WorkflowRuntime,
     backoff: Duration,
@@ -2003,7 +1964,6 @@ fn dispatcher(
     (tx, task, starts)
 }
 
-/// Route `rx` into lanes that run chains on `runtime`; `starts` counts chains.
 fn dispatch_from(
     runtime: &WorkflowRuntime,
     rx: tokio::sync::mpsc::UnboundedReceiver<WorkflowEffect>,
@@ -2148,10 +2108,6 @@ async fn slow_checkpoint_on_a_does_not_block_advance_of_b() {
         .unwrap();
 }
 
-/// A PR push holds its action open for seconds. With an effect queue the
-/// action runs detached: a later advance of the same execution starts its
-/// work meanwhile, and the action's completion returns through the queue as
-/// a persisted advance.
 #[tokio::test]
 async fn slow_action_does_not_hold_its_execution_lane() {
     let (mut runtime, host, _dir) = fixture(true).await;
@@ -2174,7 +2130,8 @@ async fn slow_action_does_not_hold_its_execution_lane() {
 
     tx.send(advance(None)).unwrap();
     wait_until(|| host.calls.lock().unwrap().contains(&"action".into())).await;
-    // The agent's job appears only now, so only a second advance can start it.
+    // WHY: the job is inserted after the action starts, so only the second advance
+    // can start the agent.
     host.owning.execute_script("INSERT INTO jobs(id,execution_id,recipe_node_id,issue_id,project_id,status,node_name,uri_segment,branch,created_at,updated_at) VALUES('agent-job','exec','agent','issue','p','pending','agent','agent','test-branch',1,1)").await.unwrap();
     tx.send(advance(None)).unwrap();
     wait_until(|| host.calls.lock().unwrap().contains(&"agent".into())).await;
@@ -2215,7 +2172,8 @@ async fn chains_of_one_execution_never_overlap() {
     tx.send(advance(None)).unwrap();
     wait_until(|| host.condition_requests.lock().unwrap().len() == 1).await;
     tx.send(advance(None)).unwrap();
-    // Give the router time to accept the second root while the first model call is blocked.
+    // WHY: no event reports the router accepting the second root, so a 20 ms
+    // sleep bounds the negative checks.
     tokio::time::sleep(Duration::from_millis(20)).await;
     assert_eq!(starts.load(Ordering::SeqCst), 1);
     assert_eq!(
@@ -2353,7 +2311,6 @@ async fn parked_reservation_row_is_not_retried() {
     seed_ready_job(&host, "exec", "agent").await;
     retry_entry(&runtime, "exec").await;
     let (tx, task, starts) = dispatcher(&runtime, Duration::from_millis(1));
-    // An unrelated failing root exercises retry while the parked execution stays untouched.
     tx.send(advance_execution("missing")).unwrap();
     wait_count(
         &runtime.private_db,

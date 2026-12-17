@@ -18,8 +18,6 @@ async fn fire_pr_node_port_conn(
     Ok(())
 }
 
-/// Fire a `pr` node port for a known execution + recipe node. Used by the PR
-/// action handler, which already holds both ids on its action_run.
 pub async fn fire_pr_node_port(
     db: &LocalDb,
     execution_id: &str,
@@ -41,11 +39,8 @@ pub async fn fire_pr_node_port(
     .map_err(|error| format!("Failed to fire PR node port: {error}"))
 }
 
-/// Fire a `pr` node port for the PR's producing job id (`merge_requests.job_id`).
-/// A first-class `pr` node is represented by an `action_runs` row whose
-/// `parent_job_id` is that producing job; legacy `create_pr` rows have no PR node
-/// port and no-op here. The action-run-id lookup remains as a compatibility
-/// fallback for unrepaired historical rows.
+// WHY: `merge_requests.job_id` names a producing job or an `action_runs` row
+// (migration 0019), so the owner may be the action itself.
 pub async fn fire_pr_node_port_for_owner(
     db: &LocalDb,
     owner_id: &str,

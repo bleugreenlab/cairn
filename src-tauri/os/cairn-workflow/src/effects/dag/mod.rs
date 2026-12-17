@@ -1,13 +1,3 @@
-//! DAG reduction for the effect loop.
-//!
-//! `reduce_dag` advances the execution DAG and produces typed `WorkflowEffect`s
-//! for each operation that requires host resources (process spawning, worktree
-//! creation, shell commands, LLM calls).
-//!
-//! DB reads/writes happen inside `reduce_dag` (claiming pending→running,
-//! creating action_run records). Everything that
-//! crosses the host boundary is returned as an effect.
-
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -40,20 +30,6 @@ use checkpoints::*;
 use delegation::*;
 pub use graph::*;
 
-/// Advance the DAG for an execution and produce effects.
-///
-/// Returns `(agent_jobs, effects)`:
-/// - `agent_jobs`: Agent-type jobs ready to start (host spawns processes)
-/// - `effects`: Follow-on effects for non-agent node types
-///
-/// This is the synchronous replacement for `advance_execution_with_actions`.
-/// All DB mutations happen here; host-crossing operations are returned as effects.
-///
-/// This is the only reduction entry point. It holds the host's execution
-/// snapshot guard (`WorkflowHost::execution_snapshot_guard`) for the reduction
-/// and nothing else, so top-level advancement and a cascading `AdvanceDag` in
-/// the effect loop are serialized with packet writers alike, and no effect — a
-/// checkpoint command can run for minutes — ever runs under it.
 pub async fn reduce_dag(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -62,8 +38,6 @@ pub async fn reduce_dag(
         let _guard = runtime.host.execution_snapshot_guard(execution_id).await;
         reduce_dag_under_guard(runtime, execution_id)?
     };
-    // Initial PR publication revision capture belongs to dispatch, where the
-    // action permit bounds it together with the external action.
     Ok((agent_jobs, effects))
 }
 
@@ -71,38 +45,21 @@ fn reduce_dag_under_guard(
     runtime: &WorkflowRuntime,
     execution_id: &str,
 ) -> Result<(Vec<Job>, Vec<WorkflowEffect>), crate::advancement::AdvanceError> {
-    // Resolve the execution's OWNING database once (CAIRN-2197). A team
-    // execution's rows live in its synced replica, not the private DB; every
-    // snapshot/job/node read below threads this handle so the DAG actually
-    // advances for team executions instead of failing with "Execution has no
-    // snapshot". Fail-closed: a team replica that is not open errors rather than
-    // silently resolving the private DB. For a local execution the private DB
-    // owns the row, so this is a strict no-op.
     let owning_db = runtime.database(WorkflowOwner::Execution(execution_id))?;
 
-    // Step 0: Re-arm any Blocked command checkpoints whose upstream agent has
-    // committed a fix since the last run. This re-pends them so the pending-scan
-    // below re-runs the command against the new worktree HEAD. Gated by the
-    // SHA-change progress check, upstream-not-running, and the attempt cap, so
-    // it is a cheap no-op on every other advance.
     crate::advancement::rearm_blocked_checkpoints(runtime, execution_id)?;
 
-    // Step 0b: Existing action rows are never readiness candidates. A revised
-    // failed PR claims its same row and explicitly dispatches the next attempt.
     let rearmed_pr_dispatches: Vec<WorkflowEffect> =
         crate::advancement::rearm_failed_pr_actions(runtime, execution_id)?
             .iter()
             .map(|action| action.effect())
             .collect();
 
-    // Step 1: Materialize pending delegated packets, then advance the DAG.
     expand_delegated_packets(runtime, &owning_db, execution_id)?;
     let ready_jobs = advance_execution_impl(runtime, execution_id)?;
 
-    // Every ready job is now claimed, and no later advancement will see it
-    // again. A failure from here on must carry the claimed agent jobs back to
-    // the caller instead of dropping them, so they are named before anything
-    // else can fail.
+    // WHY: these jobs are already claimed in the store, so any later failure must
+    // return them in `AdvanceError`, or no caller ever starts them.
     let mut node_map: HashMap<String, DbRecipeNode> = HashMap::new();
     if let Some(first_job) = ready_jobs.first() {
         if let Some(exec_id) = &first_job.execution_id {
@@ -139,9 +96,6 @@ fn reduce_dag_under_guard(
     })
 }
 
-/// The part of [`reduce_dag`] that runs after its claim: dispatch the claimed
-/// jobs by node type and produce the follow-on effects, after any `effects`
-/// produced before the claim.
 fn reduce_claimed_jobs(
     runtime: &WorkflowRuntime,
     owning_db: &Arc<LocalDb>,
@@ -150,7 +104,6 @@ fn reduce_claimed_jobs(
     node_map: &HashMap<String, DbRecipeNode>,
     mut effects: Vec<WorkflowEffect>,
 ) -> Result<(Vec<Job>, Vec<WorkflowEffect>), String> {
-    // Step 2: Categorize jobs by their node type
     let mut agent_jobs = Vec::new();
     let mut node_jobs: Vec<(DbJob, DbRecipeNode)> = Vec::new();
 
@@ -168,7 +121,6 @@ fn reduce_claimed_jobs(
         }
     }
 
-    // Step 3: Handle node-based jobs
     for (db_job, node) in node_jobs {
         match node.node_type.as_str() {
             "checkpoint" => {
@@ -195,7 +147,6 @@ fn reduce_claimed_jobs(
         }
     }
 
-    // Step 4: Dispatch ready action nodes
     {
         let ready_action_nodes =
             crate::advancement::find_ready_action_nodes(owning_db.clone(), execution_id)?;
@@ -218,7 +169,6 @@ fn reduce_claimed_jobs(
         }
     }
 
-    // Step 5: Dispatch ready condition nodes
     {
         let ready_condition_nodes = find_ready_condition_nodes(owning_db.clone(), execution_id)?;
 

@@ -1,5 +1,3 @@
-//! Turn CRUD operations.
-
 use crate::models::{Turn, TurnStartReason, TurnState};
 use crate::storage::{DbError, DbResult, LocalDb, RowExt};
 use cairn_common::ids;

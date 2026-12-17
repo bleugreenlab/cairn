@@ -1,16 +1,9 @@
-//! DAG helper functions for recipe execution.
-//!
-//! Graph traversal, node reachability analysis, and schema resolution for recipe nodes.
-//! All recipe data is now loaded from execution snapshots rather than database tables.
-
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use crate::db_records::{DbRecipeEdge, DbRecipeNode};
 use crate::models::{RecipeEdge, RecipeNode};
 
-/// Convert RecipeNode (from snapshot) to DbRecipeNode (for job creation).
 pub fn recipe_node_to_db(node: &RecipeNode, recipe_id: &str) -> DbRecipeNode {
-    // Serialize the config parts back to JSON
     let config = {
         let mut config_map = serde_json::Map::new();
         if let Some(ref agent_cfg) = node.agent_config {
@@ -58,13 +51,12 @@ pub fn recipe_node_to_db(node: &RecipeNode, recipe_id: &str) -> DbRecipeNode {
         position_x: node.position.x,
         position_y: node.position.y,
         config,
-        created_at: 0, // Not used for job creation
-        updated_at: 0, // Not used for job creation
+        created_at: 0,
+        updated_at: 0,
         parent_id: node.parent_id.clone(),
     }
 }
 
-/// Convert RecipeEdge (from snapshot) to DbRecipeEdge (for job creation).
 pub fn recipe_edge_to_db(edge: &RecipeEdge, recipe_id: &str) -> DbRecipeEdge {
     DbRecipeEdge {
         id: edge.id.clone(),
@@ -74,21 +66,17 @@ pub fn recipe_edge_to_db(edge: &RecipeEdge, recipe_id: &str) -> DbRecipeEdge {
         source_handle: edge.source_handle.clone(),
         target_handle: edge.target_handle.clone(),
         edge_type: edge.edge_type.to_string(),
-        created_at: 0, // Not used for job creation
+        created_at: 0,
     }
 }
 
-/// Find all nodes reachable from trigger nodes via control edges.
-/// Returns nodes in BFS order (distance from trigger), ensuring parents before children.
 pub fn find_reachable_nodes(nodes: &[DbRecipeNode], edges: &[DbRecipeEdge]) -> Vec<String> {
-    // Find all trigger nodes
     let triggers: Vec<_> = nodes
         .iter()
         .filter(|n| n.node_type == "trigger")
         .map(|n| n.id.clone())
         .collect();
 
-    // Build adjacency list from control edges
     let mut adjacency: HashMap<String, Vec<String>> = HashMap::new();
     for edge in edges {
         if edge.edge_type == "control" {
@@ -99,7 +87,6 @@ pub fn find_reachable_nodes(nodes: &[DbRecipeNode], edges: &[DbRecipeEdge]) -> V
         }
     }
 
-    // BFS from all triggers - preserve order for deterministic parent-before-child processing
     let mut reachable_ordered = Vec::new();
     let mut visited = HashSet::new();
     let mut queue: VecDeque<String> = triggers.into();

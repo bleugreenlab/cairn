@@ -1,35 +1,13 @@
-//! Drives workflow effects to quiescence. Each batch finishes before its
-//! results are reduced into the next batch. External operations use the host;
-//! workflow state changes and outbox acknowledgement remain in the engine.
-
 use super::reduce::reduce_effect_result;
 use super::types::{EffectResult, WorkflowEffect};
 use crate::advancement::AdvanceError;
 use crate::runtime::{WorkflowOwner, WorkflowRuntime, Workload};
 
-/// Summary of what happened during effect execution.
 #[derive(Debug, Default)]
 pub struct EffectLoopReport {
     pub effects_executed: usize,
 }
 
-/// Drive the reduce→execute→reduce loop until quiescent.
-///
-/// The engine handles workflow mutations and dispatches external workloads. `EffectResult`s
-/// feed back into `reduce_effect_result` which may produce more effects.
-///
-/// A cascading `AdvanceDag` claims jobs just as top-level advancement does, and
-/// queues their start as a later `StartAgentJobs` effect. When any effect fails,
-/// the error therefore carries every agent job claimed and not yet handed over:
-/// the failing reduction's own claims, every start still queued in this batch
-/// or the next, and a start whose handover itself failed.
-///
-/// The loop awaits its effects one at a time, so one slow effect is the whole
-/// loop's duration: the `effect_loop` span names every kind it ran and the
-/// slowest one ([`EffectLoopAttribution`]). The exception is an action's host
-/// work: when the runtime has an effect queue, a claimed action runs detached
-/// and its result returns through the queue ([`detach_action`]), so
-/// `ExecuteAction` here times only its preflight and claim.
 #[tracing::instrument(
     target = "profiler",
     name = "effect_loop",
@@ -70,8 +48,6 @@ pub async fn execute_effects(
                 Ok(true) => report.effects_executed += 1,
                 Ok(false) => {}
                 Err(mut error) => {
-                    // A failed StartAgentJobs already placed its jobs in the
-                    // error; settlement owns the handover, never chain retry.
                     if !matches!(retry_effect, WorkflowEffect::StartAgentJobs { .. }) {
                         error.unexecuted.push(retry_effect);
                     }
@@ -106,20 +82,12 @@ pub async fn execute_effects(
     Ok(report)
 }
 
-/// An effect at least this slow is logged with its identifiers, so a stall is
-/// named even while the profiler is off.
 const SLOW_EFFECT: std::time::Duration = std::time::Duration::from_secs(1);
 
-/// The attribution name for acknowledging the loop's outbox entries, which
-/// runs after every effect and is timed like one.
 const OUTBOX_ACK: &str = "OutboxAck";
 
-/// Which effect kinds one effect loop ran, and which single one took longest.
-/// Recorded onto the loop's span when the loop ends, whether it returns, fails,
-/// or is dropped mid-effect.
 struct EffectLoopAttribution {
     span: tracing::Span,
-    /// Each kind with how many times it ran, in order of first appearance.
     kinds: Vec<(&'static str, usize)>,
     attempted: usize,
     slowest: Option<(&'static str, std::time::Duration)>,
@@ -148,7 +116,6 @@ impl EffectLoopAttribution {
         }
     }
 
-    /// `AdvanceDag=2,StartAgentJobs=1`.
     fn kinds_field(&self) -> String {
         self.kinds
             .iter()
@@ -175,14 +142,6 @@ impl Drop for EffectLoopAttribution {
     }
 }
 
-/// Execute one effect, queueing any follow-on effects onto `effects`.
-/// Returns whether it executed: a PR dispatch another pass already claimed is
-/// skipped and not counted.
-///
-/// Retry invariant: an error must precede the external side effect, or the
-/// operation must be idempotent. Completed effects are never retried. Agent
-/// handovers are settled separately, and checkpoint/decision failures become
-/// typed results rather than errors after their external call.
 async fn execute_effect(
     runtime: &WorkflowRuntime,
     effect: WorkflowEffect,
@@ -190,7 +149,6 @@ async fn execute_effect(
     acks: &mut Vec<String>,
 ) -> Result<bool, AdvanceError> {
     match effect {
-        // ── DAG advancement ──
         WorkflowEffect::AdvanceDag {
             execution_id,
             outbox_entry_id,
@@ -207,11 +165,8 @@ async fn execute_effect(
                 });
             }
             effects.extend(new_effects);
-
-            // Acknowledge only after every cascading effect has completed.
         }
 
-        // ── Lifecycle messaging ──
         WorkflowEffect::EmitLifecycleMessage {
             job_id,
             run_id,
@@ -222,7 +177,6 @@ async fn execute_effect(
                 .lifecycle_message(&job_id, run_id.as_deref(), event);
         }
 
-        // ── Condition evaluation ──
         WorkflowEffect::StoreConditionEvaluation {
             execution_id,
             node_id,
@@ -253,20 +207,13 @@ async fn execute_effect(
             }));
         }
 
-        // ── Checkpoint handling ──
         WorkflowEffect::ApplyCheckpointApproval { job_id } => {
             let new_effects = crate::effects::checkpoint::approve_job_pure(runtime, &job_id)?;
             effects.extend(new_effects);
         }
 
         WorkflowEffect::BlockCheckpointJob { job_id } => {
-            // Command checkpoint failed: block the job (seed unconfirmed
-            // artifact + recompute -> Blocked). Resumable, not terminal.
             crate::advancement::block_job(runtime, &job_id)?;
-            // Then wake the upstream agent with the captured failure so it
-            // can fix and commit; the checkpoint re-runs automatically when
-            // the agent goes idle. Best-effort — a failed wake leaves the
-            // checkpoint Blocked for manual resolution.
             if let Err(e) =
                 crate::advancement::wake_upstream_after_checkpoint_failure(runtime, &job_id)
             {
@@ -289,7 +236,6 @@ async fn execute_effect(
             effects.extend(reduce_effect_result(result));
         }
 
-        // ── Failure marking ──
         WorkflowEffect::MarkJobFailed { job_id, error } => {
             crate::advancement::mark_job_failed(runtime, &job_id, &error)?;
         }
@@ -302,8 +248,6 @@ async fn execute_effect(
             crate::advancement::mark_action_run_failed(runtime, &action_run_id, &error)?;
         }
 
-        // Workload execution is the host's responsibility; only the
-        // workflow engine turns its result into subsequent effects.
         WorkflowEffect::StartAgentJobs { jobs, cause } => {
             if let Err(message) = runtime
                 .host
@@ -351,13 +295,6 @@ async fn execute_effect(
     Ok(true)
 }
 
-// ── Helper functions for effect handling ──────────────────────────────────
-
-/// Run a claimed action on the host, bounded by the action permits.
-///
-/// The claim is already spent, so a host error becomes `ActionFailed` rather
-/// than a retryable error: a retried `ExecuteAction` would find a PR claim
-/// taken and skip it, stranding the run in `running`.
 async fn run_claimed_action(runtime: &WorkflowRuntime, action: Workload) -> Option<EffectResult> {
     let Workload::Action {
         ref action_run_id,
@@ -384,16 +321,6 @@ async fn run_claimed_action(runtime: &WorkflowRuntime, action: Workload) -> Opti
     }
 }
 
-/// Run a claimed action off the effect loop and return its follow-ons to the
-/// effect queue once it settles.
-///
-/// An action is a `git push` and a forge round trip, often ten seconds or
-/// more; awaited inline it holds its execution's lane, and any direct caller
-/// of [`execute_effects`], for that long. Detaching it acknowledges the
-/// triggering advance before the action finishes, which loses nothing: a PR
-/// dispatch is recovered from its own `pr_publish` intent, and an advance row
-/// never re-dispatched a non-PR action anyway (an existing action row
-/// suppresses readiness).
 fn detach_action(
     runtime: WorkflowRuntime,
     queue: tokio::sync::mpsc::UnboundedSender<WorkflowEffect>,
@@ -419,10 +346,6 @@ fn detach_action(
     });
 }
 
-/// Send a detached action's follow-ons to the effect queue in order. Every
-/// follow-on is keyed to the action's execution, so they share one lane and
-/// run in the order sent. An advance is persisted before it is sent, so one
-/// the queue never runs (the host shutting down) replays at the next boot.
 async fn requeue_follow_ons(
     runtime: &WorkflowRuntime,
     queue: &tokio::sync::mpsc::UnboundedSender<WorkflowEffect>,
@@ -456,9 +379,6 @@ async fn requeue_follow_ons(
     }
 }
 
-/// Run a programmatic checkpoint command. Every actual run (pass or fail) is
-/// recorded in `checkpoint_runs` — the durable history that drives the auto-fix
-/// loop (attempt count, last-run SHA, and the failure output shown on wake).
 pub async fn run_checkpoint(
     runtime: &WorkflowRuntime,
     job_id: &str,
@@ -490,8 +410,6 @@ pub async fn run_checkpoint(
     let (commit_sha, output) = match checkpoint_result {
         Ok(result) => (Some(result.coordinate), result.output),
         Err(e) => {
-            // The command could not even be spawned. Record it as a failed run
-            // (exit -1) so the loop treats it like any other failure.
             log::error!("Programmatic checkpoint '{}' error: {}", node_name, e);
             (
                 None,
@@ -542,15 +460,10 @@ pub async fn run_checkpoint(
     }
 }
 
-/// What recording a condition verdict did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RecordedVerdict {
-    /// Stored, and routed: downstream edges on its port may fire.
     Routed,
-    /// Stored, and blocked: the node parks until it is re-evaluated.
     Blocked,
-    /// Refused by the store guard (already routed, or the execution is no
-    /// longer live). Nothing was written.
     Refused,
 }
 
@@ -560,18 +473,12 @@ impl RecordedVerdict {
     }
 }
 
-/// Store a condition verdict in the execution's owning database and tell the
-/// host. The single path both the automatic evaluation and an explicit
-/// re-evaluation record through; the caller advances only on `Routed`.
 pub(crate) async fn record_condition_verdict(
     runtime: &WorkflowRuntime,
     execution_id: &str,
     node_id: &str,
     verdict: &crate::conditions::ConditionVerdict,
 ) -> Result<RecordedVerdict, String> {
-    // The condition evaluation row lands in the execution's owning database
-    // (CAIRN-2197) — the synced replica for a team execution, the private DB
-    // otherwise.
     let db = runtime.database(WorkflowOwner::Execution(execution_id))?;
     let stored = crate::conditions::store_condition_evaluation(
         &db,
@@ -599,10 +506,6 @@ pub(crate) async fn record_condition_verdict(
     })
 }
 
-/// Evaluate a condition node to a routed or blocked verdict.
-///
-/// Ownership lookup failures are retryable before any model call. Other
-/// failures remain typed blocked verdicts that the store records durably.
 pub(crate) async fn evaluate_condition(
     runtime: &WorkflowRuntime,
     execution_id: &str,
@@ -611,9 +514,6 @@ pub(crate) async fn evaluate_condition(
 ) -> Result<crate::conditions::ConditionVerdict, String> {
     use crate::conditions::ConditionVerdict;
 
-    // Condition nodes read the execution snapshot + upstream artifacts; for a
-    // team execution those rows live in the synced replica, so resolve the
-    // owning database rather than reading the private DB (CAIRN-2197).
     let db = runtime
         .database(WorkflowOwner::Execution(execution_id))
         .map_err(|error| {
@@ -684,8 +584,6 @@ async fn mark_outbox_done(runtime: &WorkflowRuntime, id: &str) -> Result<(), Str
         .map_err(|error| format!("Failed to mark outbox entry done: {error}"))
 }
 
-/// Resolve action preflight before claiming its dispatch. Once claimed, hosts
-/// report action failures as typed results rather than retryable errors.
 pub async fn load_action_node(
     runtime: &WorkflowRuntime,
     action_run_id: &str,

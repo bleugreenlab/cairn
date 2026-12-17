@@ -1,8 +1,3 @@
-//! Routes roots into disposable serial execution lanes. A chain, including its
-//! retries, owns its lane until quiescence; unrelated executions keep moving.
-//! There is deliberately no pending-row sweeper: reservation rows are pending
-//! too, and only the live lane retains the unfinished follow-on effects.
-
 use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::sync::{Arc, Mutex};
@@ -18,8 +13,6 @@ pub const INITIAL_RETRY_BACKOFF: Duration = Duration::from_secs(1);
 pub const MAX_RETRY_BACKOFF: Duration = Duration::from_secs(5 * 60);
 pub const MAX_CHAIN_ATTEMPTS: usize = 8;
 
-/// Unfinished work after the host has settled all claimed agent jobs.
-/// Successful effects are never included: retrying them could repeat a command.
 #[derive(Debug)]
 pub struct ChainFailure {
     pub unexecuted: Vec<WorkflowEffect>,
@@ -31,7 +24,6 @@ pub struct ChainFailure {
 pub struct RetryPolicy {
     pub initial_backoff: Duration,
     pub max_backoff: Duration,
-    /// Total chain attempts, including the original invocation.
     pub max_attempts: usize,
 }
 
@@ -50,9 +42,6 @@ type Lanes = Arc<Mutex<HashMap<Option<String>, VecDeque<WorkflowEffect>>>>;
 pub struct EffectDispatcher;
 
 impl EffectDispatcher {
-    /// Spawn the router. Closing the input drains all existing lanes before
-    /// this handle completes. Idle lanes remove themselves under the same lock
-    /// used to enqueue roots, so an arrival cannot be stranded during exit.
     pub fn spawn<R, F>(
         receiver: UnboundedReceiver<WorkflowEffect>,
         runner: R,
@@ -95,6 +84,8 @@ impl EffectDispatcher {
                             (lanes.clone(), runner.clone(), private_db.clone());
                         workers.spawn(async move {
                             loop {
+                                // WHY: an empty lane is removed under the lock that arrivals push under,
+                                // so an arrival never lands in a lane that is being dropped.
                                 let root = {
                                     let mut queues = lanes.lock().unwrap();
                                     let queue = queues.get_mut(&key).expect("live execution lane");
@@ -140,9 +131,8 @@ async fn run_chain<R, F>(
     let mut debt: Vec<String> = Vec::new();
     let mut backoff = policy.initial_backoff.min(policy.max_backoff);
     for attempt in 1..=policy.max_attempts {
-        // Finish unfinished work before the final re-derivation. Appending an
-        // advance to the same batch could reduce twice before either reduction's
-        // condition follow-ons have stored their evaluation rows.
+        // WHY: a debt advance runs as its own runner call; appended to the batch it
+        // could reduce twice before either reduction's condition rows are stored.
         let result = async {
             if !effects.is_empty() {
                 runner(effects).await?;
@@ -188,8 +178,6 @@ async fn run_chain<R, F>(
             outbox::schedule_retry_async(db, &debt, &failure.message, retry_at).await
         };
         if let Err(error) = persisted {
-            // Retain the unfinished work in this lane even if the private DB is
-            // temporarily unavailable; existing unacknowledged rows remain owed.
             log::error!("Failed to persist effect retry for {execution_id:?}: {error}");
         }
         if attempt == policy.max_attempts {
@@ -211,8 +199,6 @@ async fn run_chain<R, F>(
         tokio::time::sleep(backoff).await;
         backoff = backoff.saturating_mul(2).min(policy.max_backoff);
         effects = failure.unexecuted;
-        // A retry's first phase must not acknowledge debt: all unfinished work
-        // must settle before the final debt-carrying advance runs to quiescence.
         for effect in &mut effects {
             if let WorkflowEffect::AdvanceDag {
                 outbox_entry_id, ..

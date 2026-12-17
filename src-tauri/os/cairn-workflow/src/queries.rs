@@ -1,8 +1,3 @@
-//! Execution and job query functions.
-//!
-//! Canonical home for read-only execution queries (snapshots, node statuses,
-//! listing, detail) and job query helpers.
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -20,31 +15,17 @@ const EXECUTION_COLUMNS: &str = "id, recipe_id, issue_id, project_id, status, st
     completed_at, snapshot, seq, initiator_sub, initiator_org_id,
     triggered_by, runner_device_id, lifecycle, released_at, release_override_json";
 
-/// [`EXECUTION_COLUMNS`] with the snapshot read as NULL, for the queries that
-/// only build [`Execution`] values, which never carry it.
-///
-/// A snapshot runs to hundreds of kilobytes; selecting it on a list the DTO
-/// then drops was most of a nine-second issue route under load (cairn/5206).
-/// Positions match [`EXECUTION_COLUMNS`] exactly, so [`db_execution_from_row`]
-/// and [`EXECUTION_COLUMN_COUNT`] serve both;
-/// `execution_list_columns_match_execution_columns` holds that.
+// WHY: snapshots run to hundreds of kilobytes, so list queries read `NULL` in
+// their place.
 const EXECUTION_LIST_COLUMNS: &str = "id, recipe_id, issue_id, project_id, status, started_at,
     completed_at, NULL AS snapshot, seq, initiator_sub, initiator_org_id,
     triggered_by, runner_device_id, lifecycle, released_at, release_override_json";
 
-/// How many columns [`EXECUTION_COLUMNS`] selects.
-///
-/// A query that appends joined columns after that block reads them at
-/// `EXECUTION_COLUMN_COUNT + n`, so adding a column to the block moves them
-/// automatically. `execution_column_count_matches_the_column_list` holds this
-/// honest — the coupling used to be a comment, and a comment does not fail.
 const EXECUTION_COLUMN_COUNT: usize = 16;
 
 const ACTION_RUN_COLUMNS: &str = "id, execution_id, recipe_node_id, action_config_id,
     issue_id, project_id, status, inputs, output, error_message, started_at, completed_at,
     created_at, parent_job_id, uri_segment";
-
-// ── Execution queries ────────────────────────────────────────────
 
 pub fn get_execution_snapshot(
     db: Arc<LocalDb>,
@@ -69,17 +50,6 @@ pub fn get_execution_node_statuses(
     })
 }
 
-/// Connection-level node→status projection: the newest live (non-cancelled) job
-/// status per recipe node, plus each evaluated condition node.
-///
-/// Restart-node archives a node's prior job as `cancelled` and creates a fresh
-/// one, so a node can map to several rows. Excluding cancelled archives and
-/// ordering oldest→newest means the newest live attempt wins the per-node
-/// collapse (a `HashMap` keeps the last value inserted for a key).
-///
-/// A condition node has no job, so its status comes from its latest evaluation:
-/// `blocked` when it routed nowhere (the same status a blocked checkpoint
-/// shows), `complete` once it routed.
 pub async fn node_statuses_conn(
     conn: &cairn_db::storage::TrackedConnection,
     execution_id: &str,
@@ -118,10 +88,6 @@ pub async fn node_statuses_conn(
     Ok(map)
 }
 
-/// List every attempt (job row) for a recipe node within an execution, oldest
-/// to newest, **including** archived (`cancelled`) attempts. Powers the
-/// attempt-lineage view: a restarted node keeps its prior attempts reachable and
-/// comparable rather than dropping them from history.
 pub fn get_execution_for_issue(
     db: Arc<LocalDb>,
     issue_id: &str,
@@ -270,8 +236,6 @@ async fn list_all_executions_async(
     let project_id = filters.project_id.clone();
     let triggered_by = filters.triggered_by.clone();
 
-    // Each waiting band supplies execution ids independently, so neither the
-    // gate source nor the launch-hold source is buried under an OR.
     let status_clause = if status.as_deref() == Some("held") {
         concat!(
             "e.id IN (SELECT e.id FROM executions e WHERE ",
@@ -342,9 +306,6 @@ async fn list_all_executions_async(
                 offset
             ],
             |row| {
-                // i.number, i.project_id and p.name follow the EXECUTION_COLUMNS
-                // block, so their indices track its width rather than being
-                // spelled out.
                 Ok((
                     db_execution_from_row(row)?,
                     row.opt_i64(EXECUTION_COLUMN_COUNT)?
@@ -457,8 +418,6 @@ async fn get_execution_detail_async(
         gates,
     })
 }
-
-// ── Job queries ──────────────────────────────────────────────────
 
 fn run_query_db<T, Fut>(future: Fut) -> Result<T, String>
 where
@@ -684,8 +643,6 @@ fn db_action_run_from_row(row: &cairn_db::turso::Row) -> Result<DbActionRun, DbE
 mod tests {
     use super::*;
 
-    /// The list columns are the full columns with only the snapshot nulled, in
-    /// the same positions, so one row mapper reads both.
     #[test]
     fn execution_list_columns_match_execution_columns() {
         let full: Vec<&str> = EXECUTION_COLUMNS.split(',').map(str::trim).collect();
@@ -699,8 +656,6 @@ mod tests {
         }
     }
 
-    /// An issue's executions list without their snapshot and still map every
-    /// other column.
     #[tokio::test]
     async fn issue_executions_list_without_reading_the_snapshot() {
         let db = migrated_db().await;
@@ -749,13 +704,6 @@ mod tests {
         db
     }
 
-    /// Regression for the positional mapper in `list_all_executions_async`: the
-    /// three joined columns (`i.number`, `i.project_id`, `p.name`) are read by
-    /// index immediately after the `EXECUTION_COLUMNS` block, so their indices
-    /// must track its width. Removing `initiator_auth_mode` shrank the block
-    /// from 13 to 12 columns, shifting the joins to 12/13/14. If they drift,
-    /// `issue_number` reads `i.project_id` (a TEXT) and `project_name` reads
-    /// past the last selected column.
     #[tokio::test]
     async fn list_all_executions_maps_joined_issue_and_project_columns() {
         let db = migrated_db().await;
@@ -798,9 +746,6 @@ mod tests {
         );
     }
 
-    /// The `held` filter selects and counts only executions still waiting to
-    /// start. A superseded gated row and one on a merged issue both project
-    /// `held`, but neither will ever start, so neither is in the filter.
     #[tokio::test]
     async fn the_held_filter_counts_and_pages_only_waiting_executions() {
         let db = migrated_db().await;

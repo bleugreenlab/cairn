@@ -1,13 +1,3 @@
-//! Resolve an execution's branch target into recipe topology, once, at launch.
-//!
-//! The branch target is one property of the execution — where its work lands —
-//! and every downstream derivation reads the snapshot, not the recipe file. So
-//! the whole difference between "mint a branch and ship a PR" and "work on the
-//! base branch" is a transform over the snapshot graph: agent nodes lose their
-//! branch, and terminal PR nodes are pruned. The standing-node behaviour then
-//! falls out of the existing topology derivation (`is_long_running_node`) with
-//! no special-casing anywhere else.
-
 use std::collections::{HashMap, HashSet};
 
 use crate::models::{
@@ -15,30 +5,10 @@ use crate::models::{
     RecipeNodeType,
 };
 
-/// The target an execution takes when its launch named none: the recipe's FIRST
-/// declared target.
-///
-/// `branchTargets` is ordered by intent — a recipe's first entry is the posture
-/// it is written for — so a recipe that declares only `base` (a thread, which
-/// owns no branch and ships no PR) is launchable through every path that omits
-/// the target: the scheduler, an `executions` append with no `branch` key, a
-/// trigger. Reading the default off the recipe rather than off the global
-/// [`BranchTarget::default`] changes nothing for the recipes that keep the
-/// implicit `[new]`, which is every recipe whose file omits `branchTargets`.
 fn default_target(declared: &[BranchTarget]) -> BranchTarget {
     declared.first().cloned().unwrap_or_default()
 }
 
-/// Transform `snapshot` in place for `requested`, which must be one the recipe
-/// declares (`branchTargets` in the recipe file). `None` — a launch that named no
-/// target — resolves to [`default_target`] here rather than at the call site, so
-/// no launch path can answer "which target" differently from any other.
-///
-/// `New` is the identity: agent nodes keep their authored branch mode and the
-/// terminal PR node ships the branch they mint. `Base` rewrites every agent node
-/// to [`BranchMode::None`] and drops every `pr` node together with its edges —
-/// legal only because a recipe may declare `base` only when each of its PR nodes
-/// is control-terminal (enforced by `RecipeFile::validate`).
 pub fn apply_branch_target(
     snapshot: &mut ExecutionSnapshot,
     requested: Option<BranchTarget>,
@@ -66,9 +36,6 @@ pub fn apply_branch_target(
     Ok(())
 }
 
-/// The graph rewrite itself, over bare nodes and edges so the same transform
-/// serves a snapshot being launched and a recipe being inspected before one
-/// exists. `New` is the identity; `Base` is described on [`apply_branch_target`].
 fn transform_for_target(
     nodes: &mut Vec<RecipeNode>,
     edges: &mut Vec<crate::models::RecipeEdge>,
@@ -95,6 +62,8 @@ fn transform_for_target(
             .branch_mode = BranchMode::None;
     }
 
+    // WHY: dropping PR nodes is safe only while `RecipeFile::validate` rejects
+    // `base` for a recipe whose PR node has an outgoing control edge.
     let pruned: HashSet<String> = nodes
         .iter()
         .filter(|node| node.node_type == RecipeNodeType::Pr)
@@ -106,30 +75,14 @@ fn transform_for_target(
     });
 }
 
-/// The refusal for a recipe an execution stewarding an upstream PR cannot run.
 pub const CONTRIBUTION_RECIPE_REFUSAL: &str = "`contribution` runs only on a recipe whose \
 PR node is fed by one builder node and is either terminal or fires only nodes that wait on it \
 opening (a review): the operator-accepted `update` push to the existing upstream PR replaces \
 that PR step, and a review moves to follow the builder. Name a recipe that builds and ends in \
 a PR (cairn://p/PROJECT/recipes lists them). Nothing was filed.";
 
-/// The PR node's port that fires once the PR is open, which is the one signal
-/// a builder's handoff stands in for. `merged` and `closed` have no stand-in.
 const PR_OPEN_PORT: &str = "open";
 
-/// Reshape `snapshot` for an execution that stewards an existing upstream PR
-/// (`execution.contribution`): its PR step is replaced by the operator-accepted
-/// `update` push, so every `pr` node is pruned. A node the PR's `open` port
-/// fired (the review) is kept and rewired to the PR's own control input, the
-/// builder's `control-out`, so it reviews the builder's handoff before the
-/// round is published. Agent nodes keep their branch: the round's branch is
-/// minted at the adopted fork tip.
-///
-/// Accepted only when each PR node has exactly one control input, from an
-/// agent node (the builder), and every surviving node it fires is fired only
-/// through PR `open` ports. Anything else (a node also waiting on another
-/// node, or on a PR merging or closing) is refused with
-/// [`CONTRIBUTION_RECIPE_REFUSAL`] and the graph is left as it was.
 pub fn prune_for_contribution(snapshot: &mut ExecutionSnapshot) -> Result<(), String> {
     let (pruned, edges) = contribution_graph(&snapshot.recipe.nodes, &snapshot.recipe.edges)?;
     snapshot
@@ -140,26 +93,18 @@ pub fn prune_for_contribution(snapshot: &mut ExecutionSnapshot) -> Result<(), St
     Ok(())
 }
 
-/// The refusal for a recipe an execution porting fork landings upstream
-/// cannot run.
 pub const CUT_RECIPE_REFUSAL: &str = "`cutFrom` runs only on a recipe whose PR node is fed by \
 one builder node and is either terminal or fires only nodes that wait on it opening (a review): \
 the PR step files the contribution request for the builder's branch, and the review checks that \
 branch before anything leaves Cairn. Name a recipe that builds and ends in a PR \
 (cairn://p/PROJECT/recipes lists them). Nothing was filed.";
 
-/// Whether `snapshot` has the shape an execution filed with
-/// `execution.cutFrom` needs: the shape [`prune_for_contribution`] accepts.
-/// Nothing is pruned: a cut keeps its PR node, which files the contribution
-/// request instead of opening a pull request.
 pub fn check_cut_shape(snapshot: &ExecutionSnapshot) -> Result<(), String> {
     contribution_graph(&snapshot.recipe.nodes, &snapshot.recipe.edges)
         .map(|_| ())
         .map_err(|_| CUT_RECIPE_REFUSAL.to_string())
 }
 
-/// The nodes [`prune_for_contribution`] removes and the edges that remain,
-/// rewired, or its refusal.
 fn contribution_graph(
     nodes: &[RecipeNode],
     edges: &[crate::models::RecipeEdge],
@@ -202,7 +147,6 @@ fn contribution_graph(
             kept.push(edge.clone());
             continue;
         }
-        // A PR's context output describes a PR that will not exist.
         if !control(edge) {
             continue;
         }
@@ -214,10 +158,6 @@ fn contribution_graph(
             return refuse();
         }
         let from = feeder[edge.source_node_id.as_str()];
-        // A builder that publishes its PR mid-session has no PR to publish
-        // here: the operator-accepted `update` push replaces it, and the round
-        // keeps the handoff contract, so the review follows the builder's
-        // completion, not a publication that no longer exists.
         let source_handle = if from.source_handle == crate::models::PUBLISH_HANDLE {
             "control-out".to_string()
         } else {
@@ -242,12 +182,6 @@ fn contribution_graph(
     Ok((pruned, kept))
 }
 
-/// Whether `node_id` is the node that ends a contribution round, the one told
-/// to file the `update` act: an agent that owns its branch and whose control
-/// successors, if any, are agents that only inherit it. After
-/// [`prune_for_contribution`] that is the builder: the review rewired after it
-/// inherits its branch, and the planner before it feeds a node that mints its
-/// own.
 pub fn ends_contribution_round(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
     let nodes = &snapshot.recipe.nodes;
     let inherits = inherits_branch;
@@ -281,10 +215,6 @@ fn inherits_branch(node: &RecipeNode) -> bool {
         .is_some_and(|git| git.branch_mode == BranchMode::Inherit)
 }
 
-/// Whether `node_id` reviews a contribution round on the round's own branch:
-/// an agent that inherits its branch, fired by the node that ends the round.
-/// Only such a review's verdict can be stored and delivered to the builder, so
-/// only it can approve an `update`.
 pub fn reviews_contribution_round(snapshot: &ExecutionSnapshot, node_id: &str) -> bool {
     let Some(node) = snapshot.recipe.nodes.iter().find(|node| node.id == node_id) else {
         return false;
@@ -337,8 +267,7 @@ mod tests {
         (snapshot, declared)
     }
 
-    /// The coordinator agent node's id. `into_recipe` reassigns node ids to fresh
-    /// UUIDs, so nodes are keyed by their agent config instead.
+    // WHY: `into_recipe` reassigns node ids, so the coordinator is found by its agent config id.
     fn coordinator_node_id(snapshot: &ExecutionSnapshot) -> String {
         snapshot
             .recipe
@@ -367,7 +296,6 @@ mod tests {
             serde_json::to_value(&before).unwrap(),
             "the new target leaves the graph untouched"
         );
-        // Untransformed, the coordinator ships a PR: it is not long-running.
         let node_id = coordinator_node_id(&snapshot);
         assert!(!crate::inputs::is_long_running_node(
             &snapshot, &node_id, false
@@ -418,15 +346,11 @@ mod tests {
             );
         }
 
-        // The whole point: with no terminal action node and a contract-less
-        // control-terminal coordinator, the standing-mission behaviour falls out
-        // of the existing topology derivation.
         let node_id = coordinator_node_id(&snapshot);
         assert!(crate::inputs::is_long_running_node(
             &snapshot, &node_id, false
         ));
 
-        // The living board survives: context-self edges are never touched.
         assert!(snapshot
             .recipe
             .nodes
@@ -434,13 +358,6 @@ mod tests {
             .any(|node| node.node_type == RecipeNodeType::Artifact));
     }
 
-    /// A launch that names no target takes the recipe's OWN first declared one,
-    /// resolved inside the transform so every launch path — the composer, the
-    /// scheduler, a trigger, an `executions` append with no `branch` key —
-    /// answers it identically. Both directions are pinned: the recipes that keep
-    /// the implicit `[new]` are unaffected, which is what makes the change safe,
-    /// and a recipe written for one posture gets that posture instead of being
-    /// refused.
     #[test]
     fn an_unnamed_launch_takes_the_recipes_own_default() {
         assert_eq!(
@@ -448,8 +365,6 @@ mod tests {
             BranchTarget::New
         );
 
-        // A recipe whose file omits `branchTargets` is untouched: unnamed still
-        // means `new`, and `new` is still the identity transform.
         let (mut build, build_declared) = snapshot_from_yaml(CHORE_YAML);
         apply_branch_target(&mut build, None, &build_declared).unwrap();
         assert_eq!(build.branch_target, BranchTarget::New);
@@ -463,8 +378,6 @@ mod tests {
         );
     }
 
-    /// A recipe written inline, so the tests name recipes by what they contain
-    /// rather than by pack ids that are being renamed.
     fn inline_recipe(nodes: &str, edges: &str) -> ExecutionSnapshot {
         let yaml = format!(
             "cairnVersion: 1\nname: Inline\ndescription: test\ntrigger: manual\nnodes:\n\
@@ -510,11 +423,6 @@ mod tests {
             .clone()
     }
 
-    /// The bundled `build` shape: a planner, a builder, a PR, and a review the
-    /// PR's `open` port fires. The PR goes; the review stays, fired by the
-    /// builder's `control-out` instead, so it reviews the round before the
-    /// `update` push. No edge dangles, and the builder (not the review that
-    /// now follows it) is the node that ends the round.
     #[test]
     fn a_contribution_prunes_the_pr_step_and_rewires_its_review_to_the_builder() {
         let mut snapshot = inline_recipe(
@@ -589,7 +497,6 @@ mod tests {
         assert!(!ends_contribution_round(&snapshot, &planner));
     }
 
-    /// The bundled `build` recipe itself is accepted, and its review survives.
     #[test]
     fn the_bundled_build_recipe_keeps_its_review_under_contribution() {
         let (mut snapshot, _) = snapshot_from_yaml(BUILD_YAML);
@@ -603,7 +510,6 @@ mod tests {
             .nodes
             .iter()
             .any(|node| node.node_type == RecipeNodeType::Pr));
-        // The review still writes its verdict, which gates every `update`.
         let id = |name: &str| {
             snapshot
                 .recipe
@@ -622,9 +528,6 @@ mod tests {
         }));
     }
 
-    /// A recipe with no PR step, a PR no agent builds, a node waiting on a PR
-    /// and on another node, and a node waiting on a PR merging are refused,
-    /// and the refusal leaves the graph whole.
     #[test]
     fn a_recipe_whose_pr_step_cannot_be_rewired_is_refused() {
         let no_pr = inline_recipe(
@@ -675,9 +578,6 @@ mod tests {
         }
     }
 
-    /// Pruned of its PR step a builder is control-terminal in a recipe with no
-    /// terminal action, which alone would make it a standing node that rests
-    /// idle. The contribution is its terminal action, so it completes.
     #[test]
     fn a_contribution_builder_completes_rather_than_standing() {
         let mut snapshot = inline_recipe(
@@ -722,7 +622,6 @@ mod tests {
             &[BranchTarget::New],
         )
         .expect_err("a recipe that declares only `new` refuses `base`");
-        // A rejected target leaves the graph exactly as it was.
         assert!(snapshot
             .recipe
             .nodes
