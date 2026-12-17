@@ -1,5 +1,3 @@
-//! Per-call JavaScript module setup. No user source is retained between cells.
-
 #[cfg(not(panic = "unwind"))]
 compile_error!("In-process JavaScript cells require an unwind-enabled native build.");
 
@@ -16,9 +14,8 @@ pub(super) const ENTRY_MODULE: &str = "cell.ts";
 pub(super) const ENTRY_FUNCTION: &str = "cell";
 const CELL_TIME: Duration = Duration::from_secs(90);
 
-// The builtin prototypes must be writable during setup to remove the original
-// dynamic constructors. The replacement properties are irreversible, and the
-// user's module does not share this script's lexical scope.
+// WHY: builtin prototype constructors must be writable to be replaced, the
+// replacement cannot be undone, and user code runs outside this script's scope.
 const BOOTSTRAP: &str = r#"
 (() => {
     'use strict';
@@ -71,9 +68,8 @@ fn build(body: &str, host_functions: Vec<HostFn>) -> Result<Image, Error> {
         .build()
 }
 
-/// The caller keeps its cell permit for the execution as well. The blocking
-/// worker owns a second reference so cancellation cannot admit another cell
-/// while this compiler is still running.
+// WHY: the blocking worker holds its own permit reference, so a cancelled caller
+// cannot admit another cell while the compiler still runs.
 pub(super) async fn prepare(
     body: &str,
     deadline: Instant,
@@ -110,9 +106,6 @@ const VALUE_BYTES: usize = 1024 * 1024;
 const READ_MANY_REPLY_BYTES: usize = 12 * VALUE_BYTES;
 const TOTAL_CROSSING_BYTES: usize = 16 * VALUE_BYTES;
 const ARGUMENT_LIMIT: usize = 8;
-/// How long a cell that ends with host calls in flight waits for them to
-/// settle after it interrupts them, so an interrupted completion can still
-/// write its journal row.
 const END_DRAIN: Duration = Duration::from_secs(2);
 
 pub(super) struct Invocation {
@@ -195,8 +188,6 @@ impl Driver {
             Step::HostCall(id) => (vec![id], true),
             Step::Wait(ids) => (ids, false),
         };
-        // Only async bindings enter Cairn dispatch. Local synchronous helpers
-        // still pay for crossing bytes and run inside the cell deadline.
         if !sync {
             if ids.len() > HOST_CALL_LIMIT.saturating_sub(self.calls)
                 || ids.len() > HOST_IN_FLIGHT_LIMIT.saturating_sub(in_flight)
@@ -213,8 +204,8 @@ impl Driver {
             }
             let function = call.fn_id();
             let mut args = Vec::with_capacity(call.len());
-            // Each wire copy is independently limited by the VM arena. Do not
-            // materialize a host Data tree until the smaller crossing limit passes.
+            // WHY: a wire copy can reach the VM arena size, so the 1 MiB crossing check runs
+            // before the Data tree is built.
             for index in 0..call.len() {
                 let wire = self.vm.host_call(id)?.arg(index).to_wire()?;
                 self.charge(wire.len(), VALUE_BYTES)?;
@@ -270,13 +261,6 @@ async fn on_worker<T: Send + 'static>(
         .map_err(|_| Error::Panicked("JavaScript worker failed".into()))?
 }
 
-/// Drive one instance. Host futures borrow the caller's authority and are never
-/// spawned or detached by the cell. Admitted durable effects belong to the host.
-///
-/// When the cell ends (a result, `exit()`, a throw, an abort or the deadline)
-/// with host calls still in flight, `on_end` runs once so the host can
-/// interrupt them, and they get [`END_DRAIN`] to settle before the rest are
-/// dropped.
 pub(super) async fn drive<F>(
     image: Image,
     permit: Arc<tokio::sync::OwnedSemaphorePermit>,
@@ -318,14 +302,10 @@ where
             match event {
                 Event::Done(result) => return Ok(result),
                 Event::Yield => {
-                    // Poll already admitted host work even if the script has VM work
-                    // left, but do not spend the rest of its budget on one reactor poll.
                     reply = pending.next().now_or_never().flatten();
                     tokio::task::yield_now().await;
                 }
                 Event::Sync(call) => {
-                    // The VM cannot step past a synchronous call until that exact
-                    // call is answered, even if an older async result is ready.
                     let function = call.request.function;
                     let value = tokio::time::timeout_at(deadline, host(call.request))
                         .await
@@ -389,8 +369,6 @@ impl Binding {
         (Self::Store, "store"),
         (Self::Load, "load"),
     ];
-    /// A model call changes no repository or resource, so `ask` belongs with
-    /// the reads.
     const READ: [(Self, &str); 5] = [
         (Self::Read, "__cairn_read"),
         (Self::ReadMany, "__cairn_readMany"),
@@ -525,7 +503,6 @@ const OUTPUT_TEXT_LIMIT: usize = 64 * 1024;
 const OUTPUT_IMAGE_LIMIT: usize = 8;
 const OUTPUT_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
-/// One cell's ordered output. Only the host can supply a resolved image.
 #[derive(Default)]
 pub(super) struct Output {
     result: cairn_common::js_call::CellEnvelope,
@@ -586,7 +563,6 @@ impl Output {
                 Error::Panicked(_) | Error::Poisoned => "the JavaScript engine failed".into(),
                 error => error.to_string(),
             };
-            // Reserve the status even if emissions consumed the full budget.
             let detail = cairn_common::read::elide_tail_biased(&detail, 1024);
             self.result.text.push_str("\nJavaScript cell failed: ");
             self.result.text.push_str(&detail);
@@ -1025,8 +1001,6 @@ mod tests {
         assert!(matches!(result, Ok(Data::Undefined)));
     }
 
-    /// `exit()` with a host call in flight runs `on_end` once, and the call
-    /// it interrupts still settles inside the drain.
     #[tokio::test]
     async fn exit_interrupts_and_drains_in_flight_calls() {
         let deadline = Instant::now() + CELL_TIME;

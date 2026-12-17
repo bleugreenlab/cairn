@@ -1,17 +1,3 @@
-//! Core facade for the REPL surface.
-//!
-//! A REPL is two things at once. Its **namespace** is a live interpreter heap in
-//! the runner-owned orchestrator's in-memory `repl_state` registry; its **logical
-//! identity** is a durable `job_repls` row carrying the language, the dependency
-//! set, the fate of the last process, and a transcript that spans every
-//! generation. These functions join the two: listing REPLs (running and exited)
-//! for facet projection and the tab list, replaying a transcript into a
-//! newly-opened tab, opening or resuming a session, stopping and then discarding
-//! one, and sending user code into the shared namespace through the same
-//! [`send_recorded`](crate::repl::send::send_recorded) funnel the agent
-//! uses — so a user send and an agent send interleave in one namespace and one
-//! transcript.
-
 use std::time::Duration;
 
 use crate::repl::send::send_recorded;
@@ -29,8 +15,6 @@ use cairn_db::turso::params;
 
 use crate::repl::{self, ReplInfo};
 
-/// Join a durable listing with the live registry: the row supplies identity and
-/// fate, the registry supplies liveness.
 fn join_liveness(orch: &Orchestrator, rows: Vec<ReplListing>) -> Vec<ReplInfo> {
     let liveness = orch.repl_state.liveness();
     rows.into_iter()
@@ -55,7 +39,6 @@ fn join_liveness(orch: &Orchestrator, rows: Vec<ReplListing>) -> Vec<ReplInfo> {
         .collect()
 }
 
-/// Every REPL belonging to one job (facet projection + tab list), running or not.
 pub async fn get_job_repls(orch: &Orchestrator, job_id: String) -> Vec<ReplInfo> {
     let rows = store::list_for_job(&orch.db.local, &job_id)
         .await
@@ -63,14 +46,11 @@ pub async fn get_job_repls(orch: &Orchestrator, job_id: String) -> Vec<ReplInfo>
     join_liveness(orch, rows)
 }
 
-/// Every REPL on this host (global facet source), running or not.
 pub async fn get_running_repls(orch: &Orchestrator) -> Vec<ReplInfo> {
     let rows = store::list_all(&orch.db.local).await.unwrap_or_default();
     join_liveness(orch, rows)
 }
 
-/// The durable exchange transcript for a REPL (oldest first, spanning every
-/// generation), or empty when the slug has no row at all.
 pub async fn get_repl_history(
     orch: &Orchestrator,
     job_id: String,
@@ -84,32 +64,21 @@ pub async fn get_repl_history(
         .unwrap_or_default()
 }
 
-/// What opening a REPL actually did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ReplOpenKind {
-    /// No row existed: generation 1 of a brand-new REPL.
     Created,
-    /// An exited row was brought back as the next generation.
     Resumed,
-    /// A live session already served this slug; nothing changed.
     AlreadyRunning,
 }
 
-/// Result of [`open_repl`]: the listing plus what the call did, so each caller
-/// can phrase its own confirmation.
 #[derive(Debug, Clone)]
 pub struct ReplOpen {
     pub info: ReplInfo,
     pub kind: ReplOpenKind,
-    /// " on **machine**", plus a note when its environment moved there: where
-    /// the interpreter runs, said at the moment it starts.
     pub placement: String,
 }
 
 impl ReplOpen {
-    /// The agent-facing confirmation. A resume says plainly that the namespace
-    /// starts empty — the transcript survives, the bindings do not, and anything
-    /// vaguer would mislead.
     pub fn summary(&self) -> String {
         let ReplOpen {
             info,
@@ -143,12 +112,6 @@ async fn info_for(orch: &Orchestrator, job_id: &str, slug: &str) -> Result<ReplI
         .ok_or_else(|| format!("REPL '{slug}' vanished immediately after creation."))
 }
 
-/// Open a REPL: create it, or resume an exited one as the next generation.
-///
-/// `interpreter` and `deps` are what the caller's payload asked for. Both are
-/// inherited from an exited row when omitted, which is what makes resuming
-/// ergonomic; a payload naming a *different* interpreter is rejected, because the
-/// transcript's language would become incoherent.
 #[allow(clippy::too_many_arguments)]
 pub async fn open_repl(
     orch: &Orchestrator,
@@ -161,19 +124,12 @@ pub async fn open_repl(
     deps: Option<Vec<String>>,
     selector: Option<&cairn_common::executor_protocol::ExecutorSelector>,
 ) -> Result<ReplOpen, String> {
-    // Creating a generation spans a durable write (`store::begin`, inside
-    // `spawn_session`) and a registry claim (`insert_if_absent`). Hold the slug's
-    // lifecycle lock across BOTH so they land as one step: otherwise two
-    // concurrent opens each see a vacant registry, each bump the row's
-    // generation, and only then does one win the slot — leaving the winner's
-    // generation disagreeing with the row, and the loser having already mutated
-    // an identity it lost.
+    // WHY: the durable generation write and the registry claim are one step under this
+    // lock, or a concurrent open bumps the generation and then loses its claim.
     let lifecycle = orch.repl_state.lifecycle_lock(job_id, slug);
     let _lifecycle = lifecycle.lock().await;
 
     if let Some(running) = orch.repl_state.get(job_id, slug) {
-        // A live REPL cannot move, so a create naming a machine it is not on
-        // is refused rather than answered with the session somewhere else.
         let machine = cairn_core::internal::fleet::residency::verify_resident_landing(
             orch,
             running.holder(),
@@ -240,16 +196,12 @@ pub async fn open_repl(
     )
     .await?;
     let placement = session.landing().describe();
-    // Insert only if the slot is still vacant: a concurrent create that spawned
-    // between the check above and here must not have its session orphaned.
     if !orch
         .repl_state
         .insert_if_absent(job_id.to_string(), slug.to_string(), session.clone())
     {
-        // Unreachable while the lifecycle lock is held (the vacancy check above
-        // and this claim are one step). Kept as a belt-and-braces guard, and it
-        // must undo the generation this spawn opened rather than leave the row
-        // claiming a process that is about to be killed.
+        // WHY: unreachable under the lifecycle lock; a lost claim still marks this spawn's
+        // generation exited rather than leave the row claiming a process about to be killed.
         let generation = session.generation;
         session.stop_and_release(orch).await;
         let _ = store::mark_exited(
@@ -277,8 +229,6 @@ pub async fn open_repl(
     })
 }
 
-/// Resolve the project and recreate the job's scratch process residence. The
-/// executor residency resolves repository content from the job coordinate.
 async fn resolve_job_residence(db: &LocalDb, job_id: &str) -> Result<(String, String), String> {
     let job_id = job_id.to_string();
     db.read(|conn| {
@@ -305,10 +255,6 @@ async fn resolve_job_residence(db: &LocalDb, job_id: &str) -> Result<(String, St
     .map_err(|error| error.to_string())
 }
 
-/// Create or resume a REPL from the UI. The cwd/project are resolved server-side
-/// from the job (never caller-supplied), so a UI create spawns without a live
-/// run, and a system message tells the agent a user REPL exists (parity with
-/// `emit_terminal_created`).
 pub async fn create_job_repl(
     orch: &Orchestrator,
     job_id: String,
@@ -335,17 +281,11 @@ pub async fn create_job_repl(
     Ok(opened.info)
 }
 
-/// Stop, then discard. Stopping and discarding are different acts now that the
-/// transcript outlives the process: the first `delete` kills the interpreter and
-/// leaves the REPL readable as `exited`, and a second `delete` removes the row
-/// and its transcript. Idempotent at both stages.
 pub async fn close_job_repl(
     orch: &Orchestrator,
     job_id: String,
     slug: String,
 ) -> Result<String, String> {
-    // Held across the stop so a resume cannot install the next generation while
-    // this close is still tearing the old one down.
     let lifecycle = orch.repl_state.lifecycle_lock(&job_id, &slug);
     let _lifecycle = lifecycle.lock().await;
 
@@ -381,12 +321,6 @@ pub async fn close_job_repl(
     }
 }
 
-/// Startup reap. No interpreter survives a runner restart, so the registry is
-/// empty by definition and any `running` row is a lie: mark every one of them
-/// exited via `host_restart` and settle the sends that were in flight. This is
-/// deliberately simpler than terminal recovery — a recovered REPL process would
-/// have an empty namespace and is worth nothing, so there is nothing to
-/// reconcile, only to record.
 pub async fn reap_orphaned_repls(orch: &Orchestrator) -> Result<u64, String> {
     let reaped = store::reap_orphans(&orch.db.local)
         .await
@@ -398,13 +332,6 @@ pub async fn reap_orphaned_repls(orch: &Orchestrator) -> Result<u64, String> {
     Ok(reaped)
 }
 
-/// Send user code into a live REPL through the shared funnel (origin `User`).
-///
-/// Default 120s, capped at 600s — an interactive bound for a person watching a
-/// cell, deliberately distinct from the run-item bound an agent's `run` send
-/// gets (`clamp_run_item_timeout_ms`). A person can re-send; a batch item
-/// cannot. Returns the settled exchange; the funnel has already recorded it,
-/// emitted its `db-change`s, and performed any dead/timeout kill.
 pub async fn repl_send(
     orch: &Orchestrator,
     job_id: String,

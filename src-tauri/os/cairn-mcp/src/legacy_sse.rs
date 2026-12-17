@@ -1,9 +1,3 @@
-//! Deprecated MCP HTTP+SSE client transport retained for the compatibility offramp.
-//!
-//! This is intentionally isolated from streamable HTTP. Legacy SSE opens a GET
-//! event stream, learns a separate POST endpoint from the `endpoint` event, and
-//! sends JSON-RPC messages to that endpoint.
-
 use std::future::Future;
 use std::pin::Pin;
 

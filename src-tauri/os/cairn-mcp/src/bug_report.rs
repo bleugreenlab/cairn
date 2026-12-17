@@ -1,15 +1,9 @@
-//! Bug report handler — sends agent-reported issues to the Cairn team.
-
 use serde::{Deserialize, Serialize};
 
 use cairn_core::config::settings::load_settings;
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::storage::{DbResult, LocalDb, RowExt};
-
-// ============================================================================
-// Payload Types
-// ============================================================================
 
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -32,17 +26,6 @@ struct BugReportRequest {
     os: Option<String>,
 }
 
-// ============================================================================
-// Handler
-// ============================================================================
-
-/// Submit a bug report via `change → cairn://bug, append`.
-///
-/// Checks the opt-out setting, enriches with agent context, and fires the
-/// report to the Cairn bug report API in the background.
-///
-/// `payload_value` must contain `category` (String), `title` (String), `description` (String),
-/// and optionally `toolName` (String).
 pub async fn submit_bug_report(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -51,13 +34,11 @@ pub async fn submit_bug_report(
     let payload: BugReportPayload = serde_json::from_value(payload_value.clone())
         .map_err(|e| format!("Invalid payload: {e}"))?;
 
-    // Check opt-out setting
     let settings = load_settings(&orch.config_dir);
     if !settings.bug_reports {
         return Ok("Bug reports are disabled in settings.".to_string());
     }
 
-    // Look up agent context for enrichment
     let agent_type = match lookup_agent_type(&orch.db.local, request).await {
         Ok(agent_type) => agent_type,
         Err(error) => {
@@ -77,7 +58,6 @@ pub async fn submit_bug_report(
         os: Some(std::env::consts::OS.to_string()),
     };
 
-    // Fire-and-forget HTTP POST
     cairn_common::task::spawn(async move {
         let bug_report_url = cairn_core_base::api::ApiConfig::default().bug_report_url();
         match cairn_tls::client()

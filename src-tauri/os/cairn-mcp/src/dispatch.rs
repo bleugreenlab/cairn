@@ -1,12 +1,3 @@
-//! Shared tool dispatch for first-party MCP callback hosts.
-//!
-//! Two of the four typed secret crossings live here (CAIRN-3822). Inbound,
-//! [`cairn_core::internal::security::CheckedInvocation`] stands between a parsed request and
-//! every handler, so a model-originated call carrying a registered credential is
-//! refused before it can produce a side effect. Outbound, every result leaves as
-//! an [`cairn_core::internal::security::ObservedSafe`], so no return branch — success, handler
-//! error, refusal, reminder — can skip sanitization.
-
 use cairn_core::internal::callback::delivery::Delivery;
 use cairn_core::internal::callback::dispatch_types::DispatchOutput;
 use cairn_core::internal::callback::reminders::FinalDelivery;
@@ -18,13 +9,8 @@ mod js;
 mod js_ask;
 pub use answer_deadline::{answer_deadline, race_answer, DeadlineAnswer, Raced};
 
-/// The least of a write's report kept beside its reminders: its failure line,
-/// the head of the report, and the `continue:` to the rest.
 const WRITE_STRUCTURE_BYTES: usize = 2048;
 
-/// The text a transport edge renders from `content` for `tool`, before
-/// reminders: a read or run envelope's text and images, a write's report led
-/// by its failure line, anything else as it is.
 fn result_text(tool: &str, content: &str) -> (String, Vec<cairn_common::read::ImageBlock>) {
     if matches!(tool, "run" | "read_batch") {
         if let Ok(cell) = serde_json::from_str::<cairn_common::js_call::CellEnvelope>(content) {
@@ -57,9 +43,6 @@ fn result_text(tool: &str, content: &str) -> (String, Vec<cairn_common::read::Im
     (content.to_string(), Vec::new())
 }
 
-/// The structure a call's result keeps when no composer claimed its reminders:
-/// a write's report can be cut to [`WRITE_STRUCTURE_BYTES`], anything else is
-/// already composed and keeps all of itself.
 fn final_structure_bytes(tool: &str, content: &str) -> usize {
     let (text, images) = result_text(tool, content);
     let bytes = cairn_common::delivery::delivered_text_bytes(&text, &images);
@@ -70,15 +53,6 @@ fn final_structure_bytes(tool: &str, content: &str) -> usize {
     }
 }
 
-/// `output` with its final text, measured after sanitization as the transport
-/// edge renders it, held to `limit`. Reminders are never cut: the content
-/// yields. A write's report keeps what fits and continues at its recorded
-/// transcript event. A run batch can arrive here past the limit through the
-/// notes it adds after composing, and is elided tail-biased, its images kept.
-/// A read cannot: it composes under exactly what its reminders leave, and the
-/// final crossing's exact scrub never lengthens text (a registered secret is
-/// longer than its replacement), so a read is never sliced here, where a cut
-/// would drop its frames and `continue:` footers.
 async fn hold_to_limit(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
@@ -92,11 +66,12 @@ async fn hold_to_limit(
     }
     let framing = cairn_common::delivery::reminder_framing_bytes(&output.reminders);
     let mut inner = output.into_inner();
-    // Each image split may cost one joining newline.
     let room = limit.saturating_sub(framing).saturating_sub(images.len());
     inner.content = if cairn_core::internal::callback::types::is_change_tool_name(&request.tool) {
         crate::handlers::write::fit_report_to_delivery(orch, request, inner.content, room).await
     } else if request.tool == "read_batch" && request.payload.get("js").is_none() {
+        // WHY: a cut would drop a read's frames and `continue:` footers, and the final
+        // scrub never lengthens text, so a read over the limit is logged, never cut.
         log::error!(
             "a composed read's final text was {bytes} bytes against its {limit}-byte limit"
         );
@@ -111,8 +86,6 @@ async fn hold_to_limit(
     ObservedSafe::observe(inner, Crossing::FinalResponse)
 }
 
-/// `content`'s rendered text elided tail-biased to `budget`, inside its
-/// envelope when it has one so its images and structured fields survive.
 fn elide_result_text(tool: &str, content: String, budget: usize) -> String {
     fn elide(
         text: String,
@@ -141,12 +114,6 @@ fn elide_result_text(tool: &str, content: String, budget: usize) -> String {
     cairn_common::read::elide_tail_biased(&content, budget)
 }
 
-/// Hand a finished call's result to its transport, or, when the transport gave
-/// up first, report it late. Called by the task that served the call, at
-/// response handoff (after formatting), so a drop during formatting still
-/// leaves the result with an owner. Only a write reports late: its effect may
-/// have outlived its answer. Another tool's late result is simply dropped, as
-/// before.
 pub async fn finish_delivery(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
@@ -156,18 +123,15 @@ pub async fn finish_delivery(
     if delivery.claim_inline() {
         return;
     }
+    // WHY: only a write's effect can outlive its answer, so only a late write is reported.
     if cairn_core::internal::callback::types::is_change_tool_name(&request.tool) {
         crate::handlers::write::outcome::finish_late(orch, request, delivery, &output.content)
             .await;
     }
 }
 
-/// `process_info` response when the windowless runner has no desktop connected.
-/// This must never fall back to the runner's own pid: callers use the value to
-/// target the native GUI, and the daemon cannot own that window.
 pub const NO_ATTACHED_UI_PID: &str = "No desktop UI is attached";
 
-/// Record authenticated runner ingress, not the later start of the handler.
 pub fn observe_callback_arrival(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
@@ -204,25 +168,10 @@ pub fn observe_callback_arrival(
     }
 }
 
-/// Dispatch a tool call to the appropriate cairn-core handler.
-///
-/// On the way out, queued user follow-ups, child side-channel notices, and this
-/// busy agent's rousing attention pushes (direct messages now ride the push
-/// queue — CAIRN-1900) plus the dirty-worktree notice are collected into
-/// [`DispatchOutput::reminders`] for the calling run. This is the Codex-side
-/// delivery path (Codex has no Claude-CLI hook surface) and a redundant
-/// belt-and-suspenders path for Claude. Push delivery is stamped atomically with
-/// its carrying event, so neither boundary double-delivers. Delivery applies
-/// only to a model-facing call (see [`MODEL_FACING_ORIGIN`]); a program's call
-/// under the same run claims nothing.
-///
-/// [`MODEL_FACING_ORIGIN`]: cairn_common::protocol::MODEL_FACING_ORIGIN
 pub async fn dispatch_tool(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
 ) -> ObservedSafe<DispatchOutput> {
-    // A task-local scope holds its child by value; keep the served call out
-    // of both this poll frame and the scope's frame in unoptimized builds.
     let future = off_frame(|| serve_tool(orch, request));
     let output = if cairn_core::internal::callback::types::is_change_tool_name(&request.tool) {
         cairn_core::internal::callback::write_replay::scope_delivery(future).await
@@ -232,8 +181,6 @@ pub async fn dispatch_tool(
     if output.refusal.is_none() || !request.is_model_facing() {
         return output;
     }
-    // A refusal answers before any handler ran and claims no reminders: its
-    // sentence is the whole result, held to the limit like any other.
     let limit = cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
         orch,
         request.run_id.as_deref(),
@@ -246,7 +193,6 @@ pub async fn dispatch_tool(
     ObservedSafe::observe(inner, Crossing::FinalResponse)
 }
 
-/// Admit a resolved request before any handler or delivery slot runs.
 async fn admit_resolved_invocation<'a>(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &'a cairn_core::internal::callback::types::McpCallbackRequest,
@@ -254,29 +200,16 @@ async fn admit_resolved_invocation<'a>(
     CheckedInvocation<'a, cairn_core::internal::callback::types::McpCallbackRequest>,
     DispatchOutput,
 > {
-    // Ownership fence (CAIRN-3287). Fenced AFTER pooled resolution so a pooled
-    // Codex call is judged on the run it actually belongs to, and BEFORE any
-    // handler runs so a refusal costs no side effects.
     if let Some(refusal) = refuse_disowned_run(orch, request).await {
         return Err(refusal);
     }
 
-    // Canonical fence (CAIRN-4665). Every file write, artifact publication, PR
-    // open, check trigger, and terminal launch is a tool call, and every tool
-    // call passes through here — so this one check is the whole of "a superseded
-    // execution cannot produce effects".
-    //
-    // A SEPARATE refusal rather than another arm of `disowned_reason`: the
-    // run-ownership fence deliberately requires two independent signals to avoid
-    // false positives, whereas the durable lifecycle column IS the authority and
-    // one signal is correct.
+    // WHY: apart from `disowned_reason`, whose fence needs two signals against false
+    // positives; the execution lifecycle column is authoritative on its own.
     if let Some(refusal) = refuse_superseded_execution(orch, request).await {
         return Err(refusal);
     }
 
-    // A project service's runs carry a fixed scope: its own home outside a
-    // call, the service-and-caller intersection inside one. Asked here, before
-    // any handler, for the same reason as the fences above.
     if let Some(refusal) =
         cairn_core::internal::project_services::authority::refuse(orch, request).await
     {
@@ -286,9 +219,6 @@ async fn admit_resolved_invocation<'a>(
         ));
     }
 
-    // An inference profile generation's agent is held to its own work by the
-    // same reasoning: judged on the pool-resolved run, from this host's own
-    // records of that run and its generation, before any handler.
     if let Some(refusal) =
         cairn_core::internal::orchestrator::inference_generate::scope::refuse(orch, request).await
     {
@@ -298,10 +228,6 @@ async fn admit_resolved_invocation<'a>(
         ));
     }
 
-    // Inbound crossing (CAIRN-3822). Placed after ownership fencing, which costs
-    // no side effects either, and before continuation restoration and every handler. Every authenticated dispatch
-    // entry reaches handlers through this one function, and the functions below
-    // it take only `CheckedInvocation`, so there is no second door.
     let checked = match CheckedInvocation::from_model(request) {
         Ok(checked) => checked,
         Err(rejected) => {
@@ -312,8 +238,8 @@ async fn admit_resolved_invocation<'a>(
         }
     };
 
-    // A run-less write whose receipt could not fit its client is refused
-    // before any effect (no transcript could hold the rest).
+    // WHY: a run-less write has no transcript to hold an overflowing receipt, so it is
+    // refused before any effect.
     let runless_limit = cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
         orch,
         request.run_id.as_deref(),
@@ -327,15 +253,10 @@ async fn admit_resolved_invocation<'a>(
     Ok(checked)
 }
 
-/// [`dispatch_tool`] up to its final crossing: every fence, the handler, and
-/// the reminders, with a handler's result held to its client's limit.
 async fn serve_tool(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
 ) -> ObservedSafe<DispatchOutput> {
-    // An enrolled outside agent is judged first, before anything reads a run
-    // or a thread it may have claimed: a refusal here costs no side effects
-    // and answers both endpoints alike.
     if let Some(refusal) =
         cairn_core::internal::callback::api_client::refuse_call(orch, request).await
     {
@@ -345,29 +266,12 @@ async fn serve_tool(
         );
     }
 
-    // A pooled Codex call's run was set where its credential was accepted:
-    // only a pool-scoped credential resolves a `thread_id`, and only against
-    // its own server's bindings (`run_bearer::bind_request_to_pool_thread`).
-    // Every other credential drops the thread. Dispatch never attributes a
-    // call by its thread, so no request reaches a run through a thread its
-    // credential does not speak for.
-
-    // A job's terminal or REPL speaks for its job, and its relay set no run:
-    // the job's own rows decide which run it is dispatched as. Resolved before
-    // anything reads the run, the fences included, so each fence judges the
-    // run the call will act as. A relayed call carries no thread (its relay
-    // cleared it), so pooled resolution above never applies to one.
     let job_resolved = match resolve_job_process_request(orch, request).await {
         Ok(resolved) => resolved,
         Err(refusal) => return ObservedSafe::observe(refusal, Crossing::FinalResponse),
     };
     let request = job_resolved.as_ref().unwrap_or(request);
 
-    // The provider is waiting on this call whether or not its own event stream
-    // announced one (a Codex functions.exec cell does not), so the run's
-    // supervisor hears from the host itself, on the pool-resolved run, until
-    // this function returns or its future is dropped. A job's terminal or REPL
-    // is not the provider: its call is no tool call of whichever turn is live.
     let _serving = request
         .run_id
         .as_deref()
@@ -412,9 +316,6 @@ async fn serve_tool(
         }
     };
 
-    // Only a model-facing call is handed reminders, and only its final text is
-    // held to a client's declared limit. A program's call under the same run
-    // claims nothing and earns no nudge; what it reads is parsed by code.
     let final_delivery = request.is_model_facing().then(|| {
         std::sync::Arc::new(FinalDelivery::new(
             cairn_core::internal::backends::tool_result_delivery_bytes_for_run(
@@ -434,9 +335,6 @@ async fn serve_tool(
         None => (execute.await, Vec::new()),
     };
 
-    // Final-response crossing. One construction point for every branch above, so
-    // a new return path cannot forget it: the signature will not allow a bare
-    // `DispatchOutput` out of this function.
     let output = ObservedSafe::observe(
         DispatchOutput {
             content,
@@ -476,23 +374,6 @@ async fn serve_tool(
     output
 }
 
-/// Resolve a job's terminal or REPL call to the run it is dispatched as.
-///
-/// The relay verified which process called and that it was started for
-/// `job_id`, and set no run. The job's own rows decide: its live run, the head
-/// turn's first and then one this host holds a process for; between turns,
-/// when it has none, the head turn's run; failing that, its newest run. So a
-/// terminal that outlives the turn that created it keeps acting as its job,
-/// as the current turn while one runs and as the last one between turns.
-///
-/// A run the request claims (the terminal's `CAIRN_RUN_ID`, the run current
-/// when it was started) must be one of the job's own, so a terminal never
-/// speaks for another job. A superseded execution's terminal therefore
-/// resolves only within its own job, whose run the canonical fence refuses.
-///
-/// Refused once the job has ended or has no run at all; a record that cannot
-/// be read refuses only this call, as retryable. `Ok(None)` for any request
-/// that is not a job process's.
 async fn resolve_job_process_request(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
@@ -561,24 +442,16 @@ async fn resolve_job_process_request(
     Ok(Some(resolved))
 }
 
-/// The rows that decide which run a job's terminal or REPL acts as.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct JobRuns {
     status: Option<String>,
-    /// `starting` or `live` runs, newest first.
     live: Vec<String>,
-    /// The run of the job's head turn (`jobs.current_turn_id`).
     head: Option<String>,
-    /// The job's newest run, whatever its status.
     newest: Option<String>,
-    /// Whether the run the request claimed, if any, is one of the job's.
     claimed_in_job: bool,
 }
 
 impl JobRuns {
-    /// The job's status, when it is terminal. An absent or unparseable status
-    /// says nothing about the job and does not refuse; the fences that follow
-    /// still judge the run.
     fn ended(&self) -> Option<cairn_core::models::JobStatus> {
         self.status
             .as_deref()
@@ -586,10 +459,6 @@ impl JobRuns {
             .filter(cairn_core::models::JobStatus::is_terminal)
     }
 
-    /// The run to dispatch as, preferring what is serving the job now: the
-    /// head turn's run when it is live or has a process here, then a live run
-    /// with a process here, then any live run; between turns the head turn's
-    /// run, then the newest.
     fn dispatch_run(&self, has_process: impl Fn(&str) -> bool) -> Option<String> {
         if let Some(head) = &self.head {
             if self.live.contains(head) || has_process(head) {
@@ -606,8 +475,6 @@ impl JobRuns {
     }
 }
 
-/// Read [`JobRuns`] from the job's routed database: `Ok(None)` when that
-/// database answered and holds no row for the job.
 async fn read_job_runs(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     job_id: &str,
@@ -687,8 +554,6 @@ async fn read_job_runs(
     .map_err(UnreadableRunRecord::new)
 }
 
-/// What a job's terminal or REPL reads once its job has ended, or when the job
-/// no longer exists (`None`).
 fn job_ended_refusal(status: Option<cairn_core::models::JobStatus>) -> String {
     match status {
         Some(status) => format!(
@@ -704,49 +569,6 @@ fn job_ended_refusal(status: Option<cairn_core::models::JobStatus>) -> String {
     }
 }
 
-/// Refuse a tool call whose run this runner process does not own, before any
-/// handler can produce a side effect (CAIRN-3287).
-///
-/// An agent process outlives the runner that spawned it: the child handle's drop
-/// does not signal the OS process, so a runner that exits leaves its agents
-/// reparented and running. Their tool calls keep arriving here with a bearer
-/// token that is machine-global and stable across restarts, and the successor
-/// runner used to serve them — for 38 minutes in the specimen incident, changing
-/// files the whole time. Nothing recorded any of it, because transcript
-/// ingestion is an in-process reader thread over the agent's stdout that died
-/// with its runner. Serving such a call is therefore strictly worse than
-/// refusing it: the work happens and leaves no record that it happened.
-///
-/// The run's row is read first, on every call, because its absence is decisive
-/// on its own. Run rows are deleted only when their issue or thread is erased
-/// (`jobs::cleanup::delete_owned_jobs`), and every launch path commits the row
-/// before the process can call, so a routed database that answers with no row
-/// means the run was erased or its id is stale or forged: [`Disowned::Erased`].
-/// A process this runner spawned is no exception — its job can be erased while
-/// it runs, and then nothing records what it does.
-///
-/// A row that is present disowns its run only on two independent signals, both
-/// required, so a false positive (which would block every tool call of a
-/// genuinely live agent) needs both to be wrong at once:
-///
-/// 1. The run has no handle in this runner's process registry. That registry is
-///    in-memory and starts empty at boot, so a run it holds was spawned here by
-///    definition — and every serving run reaches the registry at spawn.
-/// 2. The run's own row disowns it — see [`disowned_reason`].
-///
-/// A routing failure or a read error is not absence: it refuses only the call it
-/// hit, as an [`UnreadableRunRecord`], and the next call reads again. A request
-/// with no run id (the CLI, the operator) is not fenced.
-///
-/// A job's terminal or REPL ([`resolve_job_process_request`]) is exempt from
-/// [`Disowned::Finalized`] alone. It outlives turns by design, so between turns
-/// it acts as its job's finished head run, and that is no zombie: its relay
-/// context exists only in this runner's memory, only while its process lives,
-/// and only for the holder, process, generation and capability it was started
-/// with. That is a stronger proof that this runner serves the caller than
-/// signal 1 above, and the incident this fence was built for (a process from a
-/// predecessor runner) cannot present one. [`Disowned::PredatesBoot`] and
-/// [`Disowned::Erased`] still refuse it, as does the canonical fence after this.
 async fn refuse_disowned_run(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
@@ -774,8 +596,6 @@ async fn refuse_disowned_run(
         Err(unreadable) => return Some(unreadable.refuse("run_ownership_fence", request, run_id)),
     };
 
-    // An operator seeing this line is seeing a zombie run — the signal that was
-    // entirely absent from the incident's logs.
     log::warn!(
         "run_ownership_fence: refused tool={} run={run_id} reason={reason:?} boot_at={}",
         request.tool,
@@ -792,12 +612,6 @@ async fn refuse_disowned_run(
     ))
 }
 
-/// A fence could not read the run's record for this call: the id did not route
-/// (a closed team replica, an unparseable id) or the database read failed.
-///
-/// Deliberately not a [`Disowned`] reason. Nothing is known about the run, so
-/// only this call is refused, as retryable, and nothing is latched: the next
-/// call reads again and is served if the record is there.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct UnreadableRunRecord {
     error: String,
@@ -810,8 +624,6 @@ impl UnreadableRunRecord {
         }
     }
 
-    /// What the agent reads instead of a tool result. Phrased as the opposite of
-    /// the disowned refusals: transient, nothing done, retry.
     fn refusal(&self) -> String {
         format!(
             "This tool call was not served: Cairn could not read this run's record just now \
@@ -840,11 +652,6 @@ impl UnreadableRunRecord {
     }
 }
 
-/// The run's ownership columns from its routed database: `Ok(None)` when that
-/// database answered and holds no row for it.
-///
-/// Routed the way every other run-scoped read routes it: a team replica's run
-/// resolves against that replica, never the private database.
 async fn read_run_ownership(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     run_id: &str,
@@ -857,19 +664,6 @@ async fn read_run_ownership(
         .map_err(UnreadableRunRecord::new)
 }
 
-/// Refuse a tool call from a run whose execution no longer owns its issue's
-/// attempt (CAIRN-4665).
-///
-/// On cairn/4658 a superseded execution's builder ran five more turns against
-/// the same files its successor was editing, and every one of those edits
-/// arrived as an ordinary tool call. This is the seam that refuses them.
-///
-/// Proceeds only where there is genuinely nothing to judge: a request with no
-/// run id, or a run with no job or no execution (thread runs, chat runs). A run
-/// with no row at all never reaches here; [`refuse_disowned_run`] refused it. A
-/// run whose lineage says superseded, or whose admission generation no longer
-/// matches its execution's, is refused, and a lineage that cannot be read
-/// refuses this call as an [`UnreadableRunRecord`].
 async fn refuse_superseded_execution(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     request: &cairn_core::internal::callback::types::McpCallbackRequest,
@@ -899,7 +693,6 @@ async fn refuse_superseded_execution(
     ))
 }
 
-/// The `runs` columns that decide whether this runner owns a run.
 #[derive(Debug, Clone)]
 struct RunOwnership {
     started_at: Option<i64>,
@@ -907,35 +700,20 @@ struct RunOwnership {
     status: Option<String>,
 }
 
-/// Why a run is not this runner process's to serve.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Disowned {
-    /// Spawned before this runner booted, so its owner was a predecessor process
-    /// — which took the transcript reader with it when it exited.
     PredatesBoot,
-    /// Already finalized: whatever is still calling tools for it has outlived
-    /// the bookkeeping that would record what it does.
     Finalized,
-    /// Its routed database holds no row for it: the issue or thread that owned
-    /// it was erased, or the id is stale or forged.
     Erased,
 }
 
 impl Disowned {
-    /// What the agent reads instead of a tool result.
-    ///
-    /// [`DispatchOutput`] has no error channel by design, so a refusal is
-    /// content. Phrased to make a model stop rather than retry: it names the
-    /// terminal fact (nothing is recording this run), rules out retrying, and
-    /// names what would work instead. Modelled on the closed-session refusal in
-    /// `execution::jobs::lifecycle`.
     fn refusal(self) -> String {
         let cause = match self {
             Disowned::PredatesBoot => {
                 "The Cairn runner process that started this session has exited"
             }
             Disowned::Finalized => "This run has already been finalized",
-            // No successor execution to point at: the issue itself may be gone.
             Disowned::Erased => {
                 return "This run is no longer served. Its record no longer exists: the issue \
                         or thread it belonged to was erased, or this run id is not one Cairn \
@@ -954,9 +732,6 @@ impl Disowned {
         )
     }
 
-    /// What a job's terminal or REPL reads instead. Its run was resolved from
-    /// its job, so the remedy is the job's next turn, not a new execution, and
-    /// the same terminal is served again once that turn runs.
     fn relayed_refusal(self) -> String {
         let cause = match self {
             Disowned::PredatesBoot => {
@@ -974,13 +749,9 @@ impl Disowned {
     }
 }
 
-/// Whether a run's own row disowns it, given the host's boot time.
-///
-/// The pre-boot test is [`cairn_core::internal::runs::ownership::predates_host_boot`], the single
-/// definition of that boundary — startup reconciliation selects its candidates
-/// with the same predicate, so the fence and the sweep cannot disagree about which
-/// runs a predecessor left behind.
 fn disowned_reason(ownership: &RunOwnership, boot_at: i64) -> Option<Disowned> {
+    // WHY: startup reconciliation selects with the same predicate, so the fence and the
+    // sweep agree on which runs a predecessor left behind.
     if cairn_core::internal::runs::ownership::predates_host_boot(
         ownership.started_at,
         ownership.created_at,
@@ -988,16 +759,8 @@ fn disowned_reason(ownership: &RunOwnership, boot_at: i64) -> Option<Disowned> {
     ) {
         return Some(Disowned::PredatesBoot);
     }
-    // Defense in depth for the window before startup reconciliation has swept —
-    // it took 15s in the specimen incident while the callback was already being
-    // served. Every path that marks a run terminal either kills its process
-    // first (`lifecycle::kill_session_with_reason`, `finalize_run` on exit) or is
-    // reconciling a run whose process is already unregistered, so an agent
-    // process still calling tools for a terminal run is an anomaly by
-    // construction. A job's terminal or REPL is not an agent process: it
-    // outlives turns by design, and `refuse_disowned_run` exempts it from this
-    // arm alone. An absent or unparseable status is not terminal, and fails
-    // open.
+    // WHY: covers the window before startup reconciliation sweeps terminal runs; an
+    // agent process still calling for one is anomalous.
     ownership
         .status
         .as_deref()
@@ -1006,7 +769,6 @@ fn disowned_reason(ownership: &RunOwnership, boot_at: i64) -> Option<Disowned> {
         .map(|_| Disowned::Finalized)
 }
 
-/// Read one run's ownership columns. `Ok(None)` when the row is absent.
 async fn load_run_ownership(
     db: &cairn_core_base::storage::LocalDb,
     run_id: &str,
@@ -1035,27 +797,14 @@ async fn load_run_ownership(
     .await
 }
 
-/// Dispatch a tool call to the appropriate cairn-core handler.
-///
-/// Takes a [`CheckedInvocation`] rather than a request: this is the function that
-/// hands input to handlers, and the parameter type is what makes "was this input
-/// checked?" a compile-time question.
 async fn execute_tool(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     checked: &CheckedInvocation<'_, cairn_core::internal::callback::types::McpCallbackRequest>,
 ) -> String {
     let request = checked.request();
     match request.tool.as_str() {
-        // File and resource mutation tool
-        // Type-erased, not just boxed: the transport requires the whole
-        // tool-dispatch future to be `Send`, and proving that walks every
-        // concrete future nested inside it. Every resource-write arm nests
-        // beneath `handle_write`, so its concrete type is the deepest; on
-        // Windows (deeper `mio` types) it overflowed the trait solver's
-        // recursion limit. A `dyn Future + Send` here proves the write subtree
-        // once, from this shallower root.
-        // An enrolled outside agent's write is judged item by item; each item
-        // it may make is then served alone by the ordinary write.
+        // WHY: type-erased so the write subtree's `Send` proof happens once; its concrete
+        // type overflowed the trait solver's recursion limit on Windows.
         "write" if request.api_client().is_some() => {
             let write: std::pin::Pin<Box<dyn std::future::Future<Output = String> + Send + '_>> =
                 Box::pin(crate::handlers::write::serve_client_write(orch, request));
@@ -1069,12 +818,6 @@ async fn execute_tool(
         "read" => off_frame(|| crate::handlers::read::handle_read_file(orch, request)).await,
         "read_batch" => off_frame(|| crate::handlers::read::handle_read_batch(orch, request)).await,
 
-        // Host process introspection for `cairn://dev/pid`, which relays this to
-        // a dev instance so an external tool (e.g. Axon accessibility) can target
-        // the instance's window. Since the runner-daemon split the callback is
-        // served by the windowless `cairn-runner`, so return the desktop UI pid
-        // it registered over `/ws` when a window is attached. A runner pid is
-        // never a valid substitute because the daemon owns no native window.
         "process_info" => orch
             .attached_ui_pid()
             .map(|pid| pid.to_string())
@@ -1082,14 +825,10 @@ async fn execute_tool(
 
         "run" => off_frame(|| crate::handlers::run::handle_run(orch, request)).await,
 
-        // Externally-driven attention long-poll (no polling)
         "watch" => off_frame(|| crate::handlers::watch::handle_watch(orch, request)).await,
 
-        // Web + local-PDF reads (routed from `read` to the active web-fetch
-        // provider and PDF service)
         "read_web" => off_frame(|| crate::handlers::web::handle_read_web(orch, request)).await,
 
-        // Resource tools
         "read_resource" => {
             off_frame(|| crate::handlers::resources::handle_read_resource(orch, request)).await
         }
@@ -1104,7 +843,6 @@ async fn execute_tool(
     }
 }
 
-/// Hash an affordance block for session-scoped collapse.
 pub(crate) fn hash_content(content: &str) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1136,9 +874,6 @@ mod placed_image_redaction_tests {
         registry
     }
 
-    /// A batch whose first item echoes a credential and whose second item is
-    /// an MCP tool's `[image, text]`, cited in place, crosses the final
-    /// response with its image still immediately after its citation.
     #[test]
     fn an_echoed_credential_before_a_placed_image_does_not_move_it() {
         let registry = registry();
@@ -1195,8 +930,6 @@ mod placed_image_redaction_tests {
         assert_eq!(joined, envelope.text);
     }
 
-    /// An envelope with no placed images, or anything that is not an
-    /// envelope, is sanitized as plain text, exactly as before.
     #[test]
     fn content_without_placed_images_is_sanitized_as_text() {
         let registry = registry();
@@ -1271,8 +1004,6 @@ mod tests {
 
     #[test]
     fn disowned_reason_fails_open_on_an_unreadable_status() {
-        // An absent or unrecognized status says nothing about liveness, and the
-        // fence must never refuse on a guess.
         for status in [None, Some("running".to_string()), Some(String::new())] {
             assert_eq!(
                 disowned_reason(
@@ -1306,8 +1037,6 @@ mod tests {
         }
     }
 
-    /// A call the gateway serves is reported to the run's witness when it
-    /// starts and again when it answers, though no provider item announced it.
     #[tokio::test]
     async fn a_served_call_is_witnessed_from_start_to_answer() {
         let orch = orch_with_tracked_turn("run-1", "turn-1").await;
@@ -1333,9 +1062,6 @@ mod tests {
     }
 }
 
-/// A job's terminal or REPL acts as its job (cairn/6113): the live run, or
-/// between turns the head run, and never past the job's end, its execution's
-/// supersession, or another job's run.
 #[cfg(test)]
 mod job_process_tests {
     use super::*;
@@ -1344,9 +1070,6 @@ mod job_process_tests {
 
     const BOOT: i64 = 100;
 
-    /// One issue whose execution `e2` superseded `e1`. Job `j` (on `e2`) is
-    /// between turns: both its runs exited, its head turn on `r-2`. Job `j-old`
-    /// (on `e1`) is the superseded execution's builder, its run `r-old`.
     async fn world() -> cairn_core::internal::orchestrator::Orchestrator {
         use cairn_core::internal::orchestrator::Orchestrator;
         use cairn_core_base::db::DbState;
@@ -1385,8 +1108,6 @@ mod job_process_tests {
         .build()
     }
 
-    /// A read from `job`'s terminal, as its relay hands it on: the job-process
-    /// origin, and the run its environment claims, if any.
     fn relayed(job: &str, claimed: Option<&str>) -> McpCallbackRequest {
         let mut payload = serde_json::json!({ "paths": ["cairn:~/todos"] });
         cairn_common::protocol::stamp_callback_origin(&mut payload, "cli");
@@ -1467,9 +1188,6 @@ mod job_process_tests {
         assert_eq!(runs(&[], None, None).dispatch_run(none), None);
     }
 
-    /// The cairn/5944 case: a terminal whose creating turn has ended files a
-    /// check between turns. It acts as the head run, which has exited, and
-    /// is served; an agent process claiming that same run is still fenced.
     #[tokio::test]
     async fn between_turns_a_job_process_acts_as_the_head_run_past_the_finalized_fence() {
         let orch = world().await;
@@ -1486,7 +1204,6 @@ mod job_process_tests {
         assert_eq!(output.refusal, Some(RefusalClass::RunNotServed));
     }
 
-    /// While a turn runs, the terminal acts as that turn's run.
     #[tokio::test]
     async fn during_a_turn_a_job_process_acts_as_the_live_run() {
         let orch = world().await;
@@ -1504,7 +1221,6 @@ mod job_process_tests {
         assert_eq!(dispatch(&orch, &request).await.refusal, None);
     }
 
-    /// Once the job has ended its terminal speaks for no one, and is told so.
     #[tokio::test]
     async fn a_job_process_of_an_ended_job_is_refused_before_any_handler() {
         let orch = world().await;
@@ -1524,9 +1240,6 @@ mod job_process_tests {
         assert_eq!(output.refusal, Some(RefusalClass::JobEnded));
     }
 
-    /// A superseded execution's terminal resolves only within its own job,
-    /// whose run the canonical fence refuses, and cannot reach its successor
-    /// by claiming the successor's run.
     #[tokio::test]
     async fn a_superseded_executions_terminal_cannot_act_for_its_successor() {
         let orch = world().await;
@@ -1542,9 +1255,6 @@ mod job_process_tests {
         assert_eq!(successor.refusal, Some(RefusalClass::OutOfScope));
     }
 
-    /// The exemption belongs to the relay's marking alone. A body naming the
-    /// origin, as an agent's HTTP callback could send it, is decoded without
-    /// one and fenced as the agent call it is.
     #[tokio::test]
     async fn a_forged_job_process_origin_buys_no_exemption() {
         let orch = world().await;
@@ -1562,8 +1272,6 @@ mod job_process_tests {
         assert_eq!(output.refusal, Some(RefusalClass::RunNotServed));
     }
 
-    /// A predecessor runner's last turn is still fenced for the terminal, and
-    /// the terminal is told how its calls come back.
     #[tokio::test]
     async fn a_job_process_whose_head_run_predates_boot_is_told_to_call_from_its_turn() {
         let orch = world().await;
@@ -1577,15 +1285,11 @@ mod job_process_tests {
     }
 }
 
-/// The dispatcher answers a generating issue's out-of-scope call with the
-/// generation scope's own refusal, before any handler runs.
 #[cfg(test)]
 mod generation_scope_tests {
     use cairn_core::internal::orchestrator::inference_generate::scope::{self, testing::*};
     use serde_json::{json, Value};
 
-    /// The real dispatcher asks the scope after its fences and before any
-    /// handler, and answers with the scope's own refusal.
     #[tokio::test]
     async fn the_dispatcher_refuses_a_scoped_call_before_any_handler() {
         let orch = scoped_orchestrator().await;
@@ -1609,16 +1313,10 @@ mod generation_scope_tests {
             let output = super::dispatch_tool(&orch, &call).await.into_inner();
             assert_eq!(output.content, expected, "{run} {tool}");
         }
-        // An unrelated issue's run is not answered by the scope.
         let builder = request("r-builder", "write", file_edit());
         assert!(scope::refuse(&orch, &builder).await.is_none());
     }
 
-    /// A pooled Codex call names no run of its own: its server's `cairn-cmd`
-    /// carries the pool sentinel, and the call is attributed by its thread.
-    /// The scope judges the run that thread is bound to, whatever run the
-    /// request claimed, both as the pool's credential binds it and as the
-    /// dispatcher resolves it.
     #[tokio::test]
     async fn a_pooled_call_is_scoped_by_the_run_its_thread_is_bound_to() {
         use cairn_core::internal::callback::run_bearer::{
@@ -1651,9 +1349,6 @@ mod generation_scope_tests {
             call
         };
 
-        // The pool's credential attributes each thread to its own run, and
-        // the scope answers for that run: the bound session may draft, its
-        // sibling on the issue may not, and neither may edit files.
         let agent_draft = bound("thread-agent", "write", draft());
         assert_eq!(agent_draft.run_id.as_deref(), Some("r-agent"));
         assert!(scope::refuse(&orch, &agent_draft).await.is_none());
@@ -1669,13 +1364,10 @@ mod generation_scope_tests {
             let output = super::dispatch_tool(&orch, &call).await.into_inner();
             assert_eq!(output.content, expected, "{thread}");
         }
-        // An unrelated issue's thread is not the scope's to answer.
         let builder = bound("thread-builder", "write", file_edit());
         assert_eq!(builder.run_id.as_deref(), Some("r-builder"));
         assert!(scope::refuse(&orch, &builder).await.is_none());
 
-        // A generation's thread cannot claim another run past the pool's
-        // credential.
         let mut claimed = pooled("thread-agent", "r-builder", "write", file_edit());
         let refusal = bind_request_to_pool_thread(
             orch.codex_pool(),
@@ -1686,9 +1378,6 @@ mod generation_scope_tests {
         .unwrap_err();
         assert!(refusal.contains("belongs to run r-agent"), "{refusal}");
 
-        // A credential that is not the pool's speaks for none of its threads:
-        // the machine credential drops the thread a call names, so the call
-        // stays run-less however live the thread it named.
         let mut unpooled = pooled("thread-agent", "", "read_batch", serde_json::json!({}));
         cairn_core::internal::callback::run_bearer::hold_to_machine_credential(&mut unpooled)
             .unwrap();
@@ -1696,10 +1385,6 @@ mod generation_scope_tests {
         assert_eq!(unpooled.run_id, None);
     }
 
-    /// A process on another machine reaches the runner through its executor's
-    /// relay, and the relay context the runner opened for it says which run it
-    /// speaks for. A call relayed for a generation's run is held to that run's
-    /// scope exactly as a local one is.
     #[tokio::test]
     async fn a_relayed_remote_call_is_scoped_by_the_run_its_relay_speaks_for() {
         use cairn_common::executor_protocol::{RelayAuthorization, ResidencyHolder};
@@ -1709,8 +1394,6 @@ mod generation_scope_tests {
         };
 
         let orch = scoped_orchestrator().await;
-        // A relay opened on machine-b's link 7 for one process of `run`'s job,
-        // whose start was answered at generation 4.
         let open = |run: &str, job: &str| {
             let holder = ResidencyHolder::Job { job_id: job.into() };
             let mut relays = orch.fleet.resident_relays();
@@ -1774,14 +1457,11 @@ mod generation_scope_tests {
         assert_eq!(unrelated.run_id.as_deref(), Some("r-builder"));
         assert!(scope::refuse(&orch, &unrelated).await.is_none());
 
-        // The generation's relay credential cannot speak for another run.
         let refusal = relayed(&agent, Some("r-builder"), file_edit()).unwrap_err();
         assert!(refusal.contains("speaks for run r-agent"), "{refusal}");
     }
 }
 
-/// A resident process's call reaches the dispatcher through its relay and is
-/// served as the job it speaks for (cairn/6113).
 #[cfg(test)]
 mod resident_callback_tests {
     use cairn_common::executor_protocol::ResidencyHolder;
@@ -1795,13 +1475,6 @@ mod resident_callback_tests {
         super::dispatch_tool(orch, request).await.into_inner()
     }
 
-    /// cairn/6113 review: a thread session's terminal lives in the live
-    /// checkout under a `ProjectTerminals` holder, yet speaks for its job.
-    /// Through the real door, relay authorization and dispatch, its call
-    /// between turns is marked as the job's and served past the finalized
-    /// fence. The control is the old mechanism in the same composition: a
-    /// capability bound to the finalized run that created the terminal is
-    /// refused as a run no longer served. A project terminal stays run-less.
     #[tokio::test]
     async fn a_branchless_jobs_terminal_speaks_for_its_job_between_turns() {
         let orch = orchestrator().await;
@@ -1859,10 +1532,6 @@ mod resident_callback_tests {
         assert!(project_terminal.relayed_run_less_process().is_some());
     }
 
-    /// cairn/6113 review: a REPL the UI opens or resumes has no caller run,
-    /// yet speaks for its job. Through the real door, relay authorization and
-    /// dispatch, its call is served as the job's last run; a job that has
-    /// never run has no run to act as and is refused as such.
     #[tokio::test]
     async fn a_ui_opened_repl_with_no_caller_run_speaks_for_its_job() {
         let orch = orchestrator().await;
