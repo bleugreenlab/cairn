@@ -41,8 +41,6 @@ fn small_packs() -> PackLimits {
     PackLimits::new(8 * 1024, 1_000_000, u64::MAX)
 }
 
-/// A [`GitDirPackSource`] that counts its builds and, while `hold` is set,
-/// pauses each build after its first pack until released or cancelled.
 struct CountingSource {
     inner: GitDirPackSource,
     builds: AtomicUsize,
@@ -117,7 +115,6 @@ impl PackSource for CountingSource {
     }
 }
 
-/// `len` xorshift bytes from `seed`, which will not compress.
 fn incompressible(seed: u64, len: usize) -> Vec<u8> {
     let mut state = seed;
     (0..len)
@@ -130,8 +127,6 @@ fn incompressible(seed: u64, len: usize) -> Vec<u8> {
         .collect()
 }
 
-/// A repository of six commits, each adding 4 KiB that will not compress, so
-/// the closure needs several packs under [`small_packs`].
 fn six_blob_repository(repository: &Path) -> String {
     testutil::init_repo(repository);
     let mut tip = String::new();
@@ -143,10 +138,10 @@ fn six_blob_repository(repository: &Path) -> String {
     tip
 }
 
+// WHY: must exceed FETCH_STREAM_CHANNEL_CHUNKS less the Begin and pack-header slots, so an
+// unread stream parks inside the pack.
 const LARGE_BLOB_BYTES: usize = 4 * crate::FETCH_STREAM_CHUNK_BYTES;
 
-/// One commit holding a single blob of [`LARGE_BLOB_BYTES`] that will not
-/// compress, so its one pack spans more stream chunks than the channel holds.
 fn one_large_blob_repository(repository: &Path) -> String {
     testutil::init_repo(repository);
     testutil::write_file(
@@ -234,14 +229,10 @@ async fn next_outcome(outcomes: &mut Outcomes) -> StreamOutcome {
 
 #[derive(Debug, Default)]
 struct Received {
-    /// Each pack's SHA-256, in order.
     packs: Vec<String>,
     objects: Vec<u64>,
-    /// Each pack's declared size.
     sizes: Vec<u64>,
-    /// Packs whose data arrived whole and matched their SHA-256.
     completed: usize,
-    /// Pack data received, across every pack.
     pack_bytes: u64,
     ended: bool,
     failure: Option<ObjectFetchFailure>,
@@ -267,8 +258,6 @@ impl Received {
     }
 }
 
-/// A stream decoded as its chunks arrive, so a test can act at a frame
-/// boundary it has observed.
 struct Receiving {
     decoder: object_fetch_stream::StreamDecoder,
     received: Received,
@@ -292,7 +281,6 @@ impl Receiving {
             .unwrap();
     }
 
-    /// Read until `packs` packs have arrived whole.
     async fn until_packs_complete(&mut self, stream: &mut RunnerFetchStream, packs: usize) {
         while self.received.completed < packs {
             let chunk = tokio::time::timeout(Duration::from_secs(10), stream.chunks.recv())
@@ -308,8 +296,6 @@ impl Receiving {
         }
     }
 
-    /// Read the rest of the stream, returning what arrived and whether the
-    /// decoder accepts where it ended.
     async fn drain(mut self, mut stream: RunnerFetchStream) -> (Received, Result<(), String>) {
         while let Some(chunk) = tokio::time::timeout(Duration::from_secs(10), stream.chunks.recv())
             .await
@@ -332,7 +318,6 @@ async fn receive(stream: RunnerFetchStream) -> Received {
     receiving.received
 }
 
-/// Poll `condition` for up to `within`.
 async fn eventually(within: Duration, condition: impl Fn() -> bool) -> bool {
     let deadline = tokio::time::Instant::now() + within;
     while tokio::time::Instant::now() < deadline {
@@ -344,7 +329,6 @@ async fn eventually(within: Duration, condition: impl Fn() -> bool) -> bool {
     condition()
 }
 
-/// What a fetch served: the packs' object counts, in order.
 async fn served(
     repository: &Path,
     tip: &str,
@@ -374,8 +358,6 @@ async fn served(
         0,
         "a served fetch leaves no spool behind"
     );
-    // A refusal after the first pack arrives as the stream's Error record,
-    // which the executor takes as the fetch's failure.
     if let Some(failure) = received.failure {
         return Err(failure);
     }
@@ -408,10 +390,6 @@ async fn a_closure_past_one_pack_is_served_as_several_and_an_unpackable_object_i
     assert_eq!(unknown.code, ObjectFetchFailureCode::CommitUnresolvable);
 }
 
-/// An executor's checkout can stand on a commit it sealed that has not
-/// reached the source yet. Offered as a have, that commit narrows nothing
-/// rather than failing the fetch, and a have the source does hold still
-/// narrows the pack to what the requester lacks.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unknown_have_does_not_fail_the_fetch_and_a_known_one_narrows_it() {
     const UNKNOWN: &str = "1111111111111111111111111111111111111111";
@@ -625,7 +603,6 @@ async fn the_last_reader_leaving_cancels_the_build_and_removes_its_packs() {
         )
     };
 
-    // Two readers: one leaving keeps the build alive for the other.
     let leaving = open("leaving").await.unwrap();
     let staying = open("staying").await.unwrap();
     drop(leaving);
@@ -644,7 +621,6 @@ async fn the_last_reader_leaving_cancels_the_build_and_removes_its_packs() {
         StreamResult::Served
     );
 
-    // The only reader leaving after its first pack cancels the build.
     let fixture = Fixture::new();
     let tip = six_blob_repository(&fixture.repository);
     let source = CountingSource::new(&fixture.repository, true);
@@ -668,7 +644,6 @@ async fn the_last_reader_leaving_cancels_the_build_and_removes_its_packs() {
         .await,
         "the build was not cancelled and removed within a second"
     );
-    // Nothing of it remains to be joined.
     source.release();
     assert!(
         receive(
@@ -767,7 +742,6 @@ async fn a_build_is_a_hit_only_once_done_and_an_entry_being_read_is_never_evicte
     let fixture = Fixture::new();
     let tip = six_blob_repository(&fixture.repository);
     let source = CountingSource::new(&fixture.repository, true);
-    // Any completed build is over this cap.
     let coalescer = fixture.coalescer(1);
     let (sink, mut outcomes) = outcomes();
     let open = |request: &str| {
@@ -791,7 +765,6 @@ async fn a_build_is_a_hit_only_once_done_and_an_entry_being_read_is_never_evicte
         "a running build was a hit"
     );
 
-    // Over the cap, but a reader still holds it.
     tokio::time::sleep(Duration::from_millis(100)).await;
     assert_eq!(fixture.cache_entries().len(), 1);
     drop(unread);
@@ -824,9 +797,6 @@ async fn cancel_all_ends_every_stream_and_build_and_refuses_new_requests() {
         )
         .await
         .unwrap();
-    // Once pack 0 has arrived whole the stream has no shutdown check left
-    // inside it, and the held build never publishes pack 1, so shutdown is
-    // met between packs, where it is framed as an Error record.
     let mut receiving = Receiving::new();
     receiving.until_packs_complete(&mut stream, 1).await;
     tokio::time::timeout(Duration::from_secs(5), coalescer.cancel_all())
@@ -856,8 +826,6 @@ async fn cancel_all_ends_every_stream_and_build_and_refuses_new_requests() {
     assert!(refused.is_err());
 }
 
-/// Shutdown met inside a pack cannot be framed: the stream is cut short, and
-/// the requester's decoder refuses the partial pack rather than taking it.
 #[tokio::test(flavor = "multi_thread")]
 async fn cancel_all_mid_pack_cuts_the_stream_and_the_decoder_refuses_it() {
     let fixture = Fixture::new();
@@ -873,9 +841,6 @@ async fn cancel_all_mid_pack_cuts_the_stream_and_the_decoder_refuses_it() {
         )
         .await
         .unwrap();
-    // Unread, the channel fills with the Begin record, pack 0's header and
-    // its first two data chunks; pack 0 spans at least four chunks, so the
-    // stream is parked inside the pack.
     assert!(
         eventually(Duration::from_secs(10), || stream.chunks.len()
             == stream.chunks.max_capacity())

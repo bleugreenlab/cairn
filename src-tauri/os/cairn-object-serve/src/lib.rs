@@ -1,14 +1,3 @@
-//! Serving a commit's closure as an object fetch stream (see
-//! [`cairn_common::executor_protocol::object_fetch_stream`]).
-//!
-//! The runner serves executors' object fetches from its project stores, and an
-//! executor's object mirror serves its peers from its own; both answer through
-//! the one [`Coalescer`] here. A [`PackSource`] is what a closure is built
-//! from, and the coalescer is what turns a request into a stream: it builds
-//! each distinct closure once, however many requesters ask for it at once,
-//! caches the finished packs on disk, and streams each requester its own
-//! records from them.
-
 mod coalescer;
 mod source;
 
@@ -30,15 +19,9 @@ pub use coalescer::{
 };
 pub use source::{GitDirPackSource, PackSource};
 
-/// How many chunks of pack data wait between a stream and the network. A
-/// stream blocks once they are full, so a slow requester slows only its own
-/// stream rather than filling memory or holding up the build.
 const FETCH_STREAM_CHANNEL_CHUNKS: usize = 4;
 const FETCH_STREAM_CHUNK_BYTES: usize = 1024 * 1024;
 
-/// An object fetch that has begun: the closure, as a fetch stream, fed one
-/// chunk at a time. Dropping it (the requester went away) ends its stream,
-/// and a build no other stream still wants is cancelled.
 pub struct RunnerFetchStream {
     chunks: tokio::sync::mpsc::Receiver<Bytes>,
 }
@@ -60,8 +43,6 @@ impl RunnerFetchStream {
     }
 }
 
-/// The HTTP answer to a refused object request: the status its class names,
-/// with the typed failure as the body, which is what the executor reads.
 pub fn object_fetch_refusal(failure: &ObjectFetchFailure) -> axum::response::Response {
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -77,26 +58,16 @@ pub fn object_fetch_refusal(failure: &ObjectFetchFailure) -> axum::response::Res
     (status, axum::Json(failure.clone())).into_response()
 }
 
-/// How old an entry in a fetch spool directory must be before a later build
-/// removes it. Every build removes its own spool on every return, so an older
-/// one was left by a process that died mid-build; a live build is never this
-/// old, because the executor's whole-request deadline is ten minutes.
+// WHY: far past the executor's MANAGED_OBJECT_REQUEST_TIMEOUT_SECONDS deadline, so no live
+// build's spool is this old.
 pub(crate) const STALE_FETCH_SCRATCH: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Sweep `spools`, the directory builds spool their listings and candidate
-/// packs under. It must hold nothing else: everything in it past
-/// [`STALE_FETCH_SCRATCH`] is removed, so a coalescer's pack cache is never
-/// placed beneath it.
 fn reclaim_stale_fetch_scratch(spools: &Path) {
     reclaim_stale_entries(spools, STALE_FETCH_SCRATCH, "object fetch scratch", |_| {
         false
     });
 }
 
-/// Remove every entry of `dir` last modified more than `max_age` ago, other
-/// than those `keep` claims. What a process tracks only in memory is orphaned
-/// on disk when the process dies; an age past the tracking's own expiry is
-/// what proves an entry orphaned, so this is safe beside live work.
 pub fn reclaim_stale_entries(
     dir: &Path,
     max_age: Duration,
@@ -128,7 +99,6 @@ pub fn reclaim_stale_entries(
     }
 }
 
-/// The typed failure a bounded pack build ended in.
 fn bounded_pack_failure(error: cairn_codec::transfer::BoundedPackError) -> ObjectFetchFailure {
     use cairn_codec::transfer::{BoundedPackError, LimitDimension};
     use cairn_common::executor_protocol::{
@@ -162,7 +132,6 @@ fn bounded_pack_failure(error: cairn_codec::transfer::BoundedPackError) -> Objec
     }
 }
 
-/// The SHA-256 of a file's contents and its length.
 fn sha256_file(path: &Path) -> Result<(String, u64), String> {
     let mut file =
         std::fs::File::open(path).map_err(|error| format!("reading cached pack: {error}"))?;

@@ -1,15 +1,3 @@
-//! One build per distinct closure, however many requesters ask for it.
-//!
-//! A request becomes a [`BuildKey`]; the first requester for a key leads a
-//! build on a blocking thread, which writes each validated pack into the
-//! pack cache and announces it through a `watch` channel. Every requester,
-//! leader or not, is a reader: it writes its own Begin record with its own
-//! coordinate, then streams each announced pack from disk through its own
-//! bounded channel, so a slow reader stalls only itself. A build whose last
-//! reader leaves before it is done is cancelled and its packs deleted; one
-//! that completes stays as a cache entry until it idles out or the cache
-//! needs its bytes.
-
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -31,17 +19,13 @@ use crate::{
     FETCH_STREAM_CHANNEL_CHUNKS, FETCH_STREAM_CHUNK_BYTES,
 };
 
-/// How long a completed build stays cached after its last stream started.
 pub const DEFAULT_IDLE_TTL: Duration = Duration::from_secs(15 * 60);
 
-/// What makes two requests the same build. Builds are never merged by want
-/// alone: two requesters holding different haves are owed different packs.
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct BuildKey {
     pub repository_id: String,
     pub object_format: String,
     pub want: String,
-    /// SHA-256 of the effective haves, sorted and newline-joined.
     pub haves_digest: String,
     pub limits: PackLimits,
 }
@@ -64,7 +48,6 @@ impl BuildKey {
         }
     }
 
-    /// The key as a fixed-width name, for the build's cache directory.
     pub fn hex(&self) -> String {
         let limits = format!("{:?}", self.limits);
         let mut hasher = Sha256::new();
@@ -82,15 +65,6 @@ impl BuildKey {
     }
 }
 
-/// The haves a build is keyed and built on, from the ones the source holds.
-///
-/// A requester holding every direct parent of `want` holds the parents'
-/// whole closures, so `want --not parents` already omits everything it has;
-/// whatever else it holds (other branches, older heads) cannot narrow the
-/// pack further except by objects `want` shares with unrelated history.
-/// Keying on the parents alone lets requesters with different side branches
-/// share one build. Without every parent, the full set is the only sound
-/// narrowing. A requester that already holds `want` is owed no objects.
 fn effective_haves(want: &str, parents: &[String], mut known: Vec<String>) -> Vec<String> {
     known.sort();
     known.dedup();
@@ -113,10 +87,6 @@ fn effective_haves(want: &str, parents: &[String], mut known: Vec<String>) -> Ve
     known
 }
 
-/// A fetch whose requester has been authorized for this repository and want:
-/// by its bearer token and request authority on the runner, by the grant
-/// verifier on a mirror. The coalescer serves nothing else, and serves one
-/// only the request its scope covers.
 #[derive(Clone, Debug)]
 pub struct AuthorizedFetch {
     repository_id: String,
@@ -126,8 +96,8 @@ pub struct AuthorizedFetch {
 }
 
 impl AuthorizedFetch {
-    /// Construct only once the request has passed its authorization check;
-    /// holding one is the coalescer's proof that it did.
+    // WHY: constructing this asserts the caller's own authorization check passed; the coalescer
+    // checks only scope.
     pub fn new(
         repository_id: impl Into<String>,
         want_commit: impl Into<String>,
@@ -178,11 +148,8 @@ impl AuthorizedFetch {
     }
 }
 
-/// What a requester asks of a source.
 pub struct PackRequest {
     pub source: Arc<dyn PackSource>,
-    /// Where a build spools its listing and candidate packs. It holds nothing
-    /// else: stale entries in it are swept.
     pub spool: PathBuf,
     pub repository: RepositoryIdentity,
     pub want_commit: String,
@@ -190,14 +157,10 @@ pub struct PackRequest {
     pub limits: PackLimits,
 }
 
-/// How a stream's packs came to exist.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BuildKind {
-    /// This request led the build.
     Built,
-    /// This request joined a build already running.
     Coalesced,
-    /// This request read a completed build from the cache.
     Cached,
 }
 
@@ -211,42 +174,32 @@ impl BuildKind {
     }
 }
 
-/// How one stream ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StreamResult {
-    /// The End record was sent.
     Served,
-    /// Refused, before the stream began or by its Error record.
     Refused(ObjectFetchFailure),
-    /// The requester stopped reading.
     Disconnected,
-    /// The coalescer was shut down under it.
     Aborted,
 }
 
-/// One stream's account, delivered once for every [`Coalescer::open`].
 #[derive(Clone, Debug)]
 pub struct StreamOutcome {
     pub coordinate: ObjectTransferCoordinate,
     pub grant_id: Option<String>,
     pub want_commit: String,
-    /// `None` when the request was refused before it reached a build.
     pub kind: Option<BuildKind>,
     pub packs: u64,
     pub objects: u64,
     pub bytes: u64,
-    /// How long the build took, once it is done.
     pub build_ms: Option<u64>,
     pub result: StreamResult,
 }
 
-/// Running totals since the coalescer was made.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CoalescerCounters {
     pub built: u64,
     pub coalesced: u64,
     pub cached: u64,
-    /// Pack bytes streamed to requesters.
     pub bytes: u64,
 }
 
@@ -269,8 +222,6 @@ struct BuildProgress {
 
 struct Build {
     key: BuildKey,
-    /// `<pack cache>/<key hex>-<serial>`: unique per build, so a doomed
-    /// build's late deletion never reaches a newer build of the same key.
     dir: PathBuf,
     cancel: CancelToken,
     progress: watch::Sender<BuildProgress>,
@@ -279,16 +230,13 @@ struct Build {
 
 #[derive(Default)]
 struct BuildState {
-    /// Readers holding the build, each until its file handles are closed.
     readers: usize,
     leader_running: bool,
-    /// Out of the table, to be deleted once nothing holds it.
     doomed: bool,
     deleted: bool,
 }
 
 impl BuildState {
-    /// Whether the build's directory should be deleted now; true once.
     fn retire(&mut self) -> bool {
         if self.doomed && self.readers == 0 && !self.leader_running && !self.deleted {
             self.deleted = true;
@@ -301,9 +249,6 @@ impl BuildState {
 struct Entry {
     build: Arc<Build>,
     last_start: Instant,
-    /// Set once the build completed and every pack was written and hashed:
-    /// only then is it a cache hit, and only then does it count against the
-    /// cap.
     published_bytes: Option<u64>,
 }
 
@@ -321,7 +266,6 @@ struct Shared {
     table: Mutex<Table>,
     closed: AtomicBool,
     shutdown: watch::Sender<bool>,
-    /// Leaders and readers alive, for [`Coalescer::cancel_all`] to wait on.
     activity: watch::Sender<usize>,
     built: AtomicU64,
     coalesced: AtomicU64,
@@ -335,13 +279,6 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-/// Delete a retired build's directory off the async workers: a build can
-/// hold hundreds of megabytes of packs, and unlinking them on a busy disk
-/// must not stall the runtime. Safe to finish late because every build's
-/// directory is unique (`<key hex>-<serial>`), so it never reaches a newer
-/// build, and a directory already gone is not an error. `hold` keeps
-/// [`Coalescer::cancel_all`] waiting until the directory is gone; a site that
-/// can run during a cancel passes one.
 fn discard_build_dir(dir: PathBuf, hold: Option<Active>) {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) => {
@@ -393,7 +330,6 @@ fn integrity_failure(detail: String) -> ObjectFetchFailure {
     ObjectFetchFailure::new(ObjectFetchFailureCode::Integrity, detail)
 }
 
-/// Counts toward [`Shared::activity`] while it lives.
 struct Active(Arc<Shared>);
 
 impl Active {
@@ -409,8 +345,6 @@ impl Drop for Active {
     }
 }
 
-/// A reader's hold on its build. The last reader to leave a build that is
-/// not done cancels it.
 struct Reader {
     build: Arc<Build>,
     _active: Active,
@@ -445,7 +379,6 @@ impl Drop for Reader {
     }
 }
 
-/// Delivers a stream's [`StreamOutcome`] exactly once, when dropped.
 struct Report {
     outcome: StreamOutcome,
     sink: Option<Box<dyn FnOnce(StreamOutcome) + Send>>,
@@ -466,15 +399,10 @@ impl Drop for Report {
     }
 }
 
-/// Builds each distinct closure once and serves it to every requester from
-/// its pack cache. Cheap to clone; clones share one cache.
 #[derive(Clone)]
 pub struct Coalescer(Arc<Shared>);
 
 impl Coalescer {
-    /// A coalescer over `cache_dir`, which it owns outright: whatever is
-    /// there is deleted, because the cache's index lives only in memory and
-    /// a previous process's entries are unknown to this one.
     pub fn new(cache_dir: PathBuf, cap_bytes: u64, idle_ttl: Duration) -> Self {
         remove_build_dir(&cache_dir);
         if let Err(error) = std::fs::create_dir_all(&cache_dir) {
@@ -507,20 +435,6 @@ impl Coalescer {
         }
     }
 
-    /// Begin serving `request` to the requester `fetch` authorizes.
-    ///
-    /// Resolves once the closure's first pack is built (or it is known to
-    /// need none), so a refusal decided before any byte is sent (an
-    /// authorization that does not cover the request, an unknown commit, an
-    /// object no pack can hold among the first) is an ordinary typed error. A
-    /// failure after that ends the stream with its Error record.
-    ///
-    /// A have the source does not hold narrows nothing and is dropped, rather
-    /// than failing the fetch: a requester offers its checkouts' heads, and
-    /// one may stand on a commit the source has not received.
-    ///
-    /// `on_outcome` is called exactly once, when the stream ends or the
-    /// request is refused.
     pub async fn open(
         &self,
         request: PackRequest,
@@ -612,9 +526,6 @@ impl Coalescer {
         Ok(RunnerFetchStream { chunks })
     }
 
-    /// Stop serving: refuse new requests, cancel every build, end every
-    /// stream, and return once every build's git processes are reaped and
-    /// every stream has closed its files. The cache's entries are deleted.
     pub async fn cancel_all(&self) {
         self.0.closed.store(true, Ordering::SeqCst);
         self.0.shutdown.send_replace(true);
@@ -637,8 +548,8 @@ impl Coalescer {
                 remove_build_dir(&dir);
             }
         };
-        // `try_reclaim` drives this through `block_on` on a thread that may
-        // have no runtime entered; there it is already off the workers.
+        // WHY: cairn-exec's object mirror drives this through futures::executor::block_on, outside
+        // any Tokio runtime.
         match tokio::runtime::Handle::try_current() {
             Ok(handle) => {
                 let _ = handle.spawn_blocking(remove).await;
@@ -651,8 +562,6 @@ impl Coalescer {
 }
 
 impl Shared {
-    /// Join the build for `key`, or start it. `None` once shut down. The
-    /// second value is the leader's activity hold when this request leads.
     fn join_or_lead(
         self: &Arc<Self>,
         key: BuildKey,
@@ -682,6 +591,8 @@ impl Shared {
                 None,
             ));
         }
+        // WHY: a doomed build's directory is unlinked late; the serial keeps that from reaching a
+        // newer build of the same key.
         table.serial += 1;
         let build = Arc::new(Build {
             dir: self
@@ -715,8 +626,6 @@ impl Shared {
         ))
     }
 
-    /// Record a leader's end: publish a completed build as a cache entry, or
-    /// take a failed or cancelled one out of the table.
     fn finish(&self, build: &Arc<Build>, result: Result<(), ObjectFetchFailure>, took: Duration) {
         let build_ms = took.as_millis() as u64;
         let (delete, published) = {
@@ -760,8 +669,6 @@ impl Shared {
             }
             (state.retire(), published)
         };
-        // A leader finishes on the blocking pool, under the leader's own
-        // activity hold, so this unlinks in place and cancel_all waits for it.
         if delete {
             remove_build_dir(&build.dir);
         }
@@ -770,8 +677,6 @@ impl Shared {
         }
     }
 
-    /// Take `build` out of the cache because one of its packs failed
-    /// verification; it is deleted once its readers have left.
     fn evict(&self, build: &Arc<Build>) {
         let delete = {
             let mut table = lock(&self.table);
@@ -785,9 +690,6 @@ impl Shared {
         }
     }
 
-    /// Drop completed entries past their idle TTL, then the least recently
-    /// started until the cache is within its cap. An entry with a reader is
-    /// never dropped.
     fn enforce_cap(&self) {
         let deletable = {
             let mut table = lock(&self.table);
@@ -824,7 +726,6 @@ impl Shared {
     }
 }
 
-/// Resolve the want and the haves the build is keyed on.
 fn prepare(
     source: &dyn PackSource,
     want: &str,
@@ -857,7 +758,6 @@ fn pack_file_name(sequence: u64) -> String {
     format!("{sequence}.pack")
 }
 
-/// The leader's work: the boundary, then each pack into the cache.
 fn lead(
     build: &Build,
     source: &dyn PackSource,
@@ -905,9 +805,6 @@ fn lead(
         .map_err(bounded_pack_failure)
 }
 
-/// Copy a validated pack into the build's cache directory under its
-/// sequence number, hashing it on the way: a temporary file, flushed to disk,
-/// then renamed, so a pack a reader can see is always whole.
 fn write_cached_pack(
     dir: &Path,
     sequence: u64,
@@ -948,15 +845,12 @@ fn write_cached_pack(
     })
 }
 
-/// Resolves once `shutdown` is set.
 async fn shut(shutdown: &mut watch::Receiver<bool>) {
     if shutdown.wait_for(|stopped| *stopped).await.is_err() {
         std::future::pending::<()>().await;
     }
 }
 
-/// Wait until the build has its first pack or is done; a refusal before any
-/// pack is the request's refusal.
 async fn first_step(
     progress: &mut watch::Receiver<BuildProgress>,
 ) -> Result<(), ObjectFetchFailure> {
@@ -989,7 +883,6 @@ async fn next_step(progress: &mut watch::Receiver<BuildProgress>, sequence: usiz
     }
 }
 
-/// One reader's stream, from Begin to its terminal record.
 async fn serve(
     shared: Arc<Shared>,
     reader: Reader,
@@ -999,7 +892,6 @@ async fn serve(
 ) {
     let result = stream_records(&shared, &reader.build, &fetch, &sender, &mut report.outcome).await;
     report.outcome.result = result;
-    // Every file this stream opened is closed by now.
     drop(reader);
 }
 
@@ -1067,10 +959,6 @@ async fn stream_records(
     }
 }
 
-/// Stream one cached pack: verified before it is announced, so a corrupt
-/// entry is refused with a clean Error record, and hashed again as it is
-/// sent, so one that changes underneath is cut off rather than delivered.
-/// Either evicts the entry.
 async fn send_pack(
     shared: &Shared,
     build: &Arc<Build>,
@@ -1113,8 +1001,8 @@ async fn send_pack(
     if sender.send(Bytes::from(header)).await.is_err() {
         return Err(StreamResult::Disconnected);
     }
-    // From here a failure cannot be framed; the stream is cut short, which
-    // the requester's decoder refuses.
+    // WHY: a Pack header owes exactly its bytes, so a failure from here can only cut the stream,
+    // which the decoder refuses.
     let cut = |detail: String| {
         shared.evict(build);
         StreamResult::Refused(integrity_failure(detail))
