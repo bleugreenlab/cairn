@@ -1,38 +1,3 @@
-//! Composing the seed a rebuilt session resumes from: a thread's (CAIRN-3388)
-//! and, at the end of this module, any other node's.
-//!
-//! A full-fidelity digest of the whole transcript gets more expensive with every
-//! turn while carrying less of what matters, and a session seeded with one near
-//! its window's trigger rotates again before it has done anything. So every
-//! seed is held to one token budget (`seed_budget_tokens`, measured by
-//! [`seed_tokens`]). The thread composer bounds every generated part of a
-//! rebuilt seed while leaving the thread's authored record outside that budget.
-//! It renders, in order:
-//!
-//! 1. the thread's record, read from its own store: the `intent` row verbatim,
-//!    the `journal` under [`JOURNAL_BUDGET_TOKENS`] (every open row first, then
-//!    the newest entries), and its tenets: the selected ones in full under
-//!    [`TENET_FULL_BUDGET_TOKENS`], the awaiting-verdict list under
-//!    [`TENET_AWAITING_BUDGET_TOKENS`] and the one-line index under
-//!    [`TENET_INDEX_BUDGET_TOKENS`], each counting what it leaves out on one
-//!    line with the address that lists it;
-//! 2. a live, bounded children census;
-//! 3. recent persisted era summaries with an address to older eras; and
-//! 4. a V5-token-budgeted verbatim selection with an unconditional recency floor,
-//!    bounded unresolved-child priority, and addressable markers for omitted runs.
-//!
-//! Two of those rules are richer than a budget can promise on its own: every
-//! open child renders in full, and the newest turns survive whatever they weigh.
-//! Either input, large enough, exceeds the whole budget before any arithmetic
-//! runs. So the bound is made true at final composition, where an oversized body
-//! is recomposed under an inverted priority — the newest turn at the center,
-//! every child collapsed to the line that addresses it, and a tokenizer cut as
-//! the last boundary. The record stays outside it, bounded by its own budgets.
-//!
-//! Chapters remain internal natural fold boundaries. They never render, and eras
-//! replace their lifetime accumulation with generation-independent summaries.
-//! Nothing here decides *when* to rotate; that remains the lifecycle trigger's job.
-
 use cairn_core::internal::resource_support::values::{
     seed_tokens, NodeSeed, SeedPolicy, ThreadSeed, VerbatimTurns,
 };
@@ -58,26 +23,14 @@ use cairn_core::transcripts::history::{load_job_history_reporting, HistoryMode};
 use cairn_db::storage::message_replacements::HistoryReplacement;
 use cairn_models::continuation::DigestOptions;
 
-/// How many turns survive verbatim. Compaction is worth doing hard or not at
-/// all — halving a prefix takes ~20 turns to pay back its cache write, cutting
-/// it to a tenth pays back in ~3 — and children are re-fetchable, which is what
-/// makes cutting hard safe.
 const RECENCY_FLOOR_TURNS: usize = 3;
 const UNRESOLVED_CHILD_SHARE: usize = 50;
 const ERA_MIN_SOURCE_TOKENS: usize = 8_000;
 
-/// Where to end `text` so that `seed_tokens` measures the prefix at or under
-/// `budget`. The returned offset is a UTF-8 boundary in the source, so the
-/// prefix is directly sliceable.
-///
-/// `cut` budgets content tokens and deliberately excludes message framing,
-/// while `seed_tokens` counts a string as a message and charges that framing on
-/// top. Charging the framing before cutting gets close, but tokenization is not
-/// additive at that boundary, so the chosen prefix is measured and retreated
-/// until it actually fits. A budget below the framing itself cannot be met by any
-/// string, the empty one included.
 fn seed_cut(text: &str, budget: usize) -> usize {
     let mut content = budget.saturating_sub(seed_tokens(""));
+    // WHY: tokenization is not additive at the message-framing boundary, so the
+    // cut is measured and retreated until it fits.
     loop {
         let offset = cairn_tokenize::cut(text, content.min(u32::MAX as usize) as u32, Family::V5)
             .byte_offset;
@@ -93,45 +46,30 @@ const INTENT_MISSING_NOTICE: &str = "_No intent written. Patch `cairn:~/db/inten
 
 const JOURNAL_EMPTY_NOTICE: &str = "_The journal is empty. Append what this thread decides, learns and watches to `cairn:~/db/journal`; see cairn://skills/thread-db._";
 
-/// Where the open journal rows past the seed are, newest first.
 const JOURNAL_OPEN_URI: &str = "cairn:~/db?sql=SELECT * FROM journal WHERE resolved_at IS NULL AND kind IN ('watch','question','queue') ORDER BY id DESC";
 
 const JOURNAL_FULL_LINE: &str = "Full journal: `cairn:~/db/journal?order=-id`\n";
 
 const HEADLINES_EMPTY_NOTICE: &str = "_No live headlines. When something happens that an operator away for eight hours should know, append one line with its link to `cairn:~/db/headlines`; see cairn://skills/thread-db._";
 
-/// Where the live headlines past the seed's read are, newest first.
 const HEADLINES_LIVE_URI: &str = "cairn:~/db?sql=SELECT * FROM headlines WHERE until > strftime('%Y-%m-%dT%H:%M:%SZ','now') ORDER BY id DESC";
 
-/// A live headline closer than this to its `until` says so, so the thread
-/// renews it or lets it go on purpose.
 const HEADLINE_EXPIRY_NOTICE_SECS: i64 = 24 * 3600;
 
-/// What the journal section may weigh.
 pub(crate) const JOURNAL_BUDGET_TOKENS: usize = 2_000;
 
-/// How much of one journal note the seed carries; the row's URI has the rest.
 const JOURNAL_NOTE_CHARS: usize = 400;
 
 const NO_HISTORY_NOTICE: &str =
     "_Nothing has been compacted yet; the whole session so far is below._";
 
-/// Framing for the children census. It says where the lines came from, because
-/// a resumed thread that reads them as prose it once wrote will re-verify them.
 const CHILDREN_NOTICE: &str = "_Read from live state as this seed was composed — not authored, not inherited. Trust it over anything your intent or journal says about where a child stands, and re-read a child only when you need detail this line does not carry._";
 
-/// The census's framing once the budget forces it to collapse. It keeps the
-/// provenance claim in a fraction of the tokens and adds the one fact only a
-/// degraded seed carries: the detail is not here, the address for it is.
 const CHILDREN_COLLAPSED_NOTICE: &str = "_Live state at composition, one line per child; an open child's detail is at its URI. This seed exceeded its budget, so it carries addresses where it would otherwise carry detail._";
 
 const NO_CHILDREN_NOTICE: &str = "_This thread has no children._\n\n";
 const CENSUS_TERMINAL_CHILDREN: usize = 30;
 
-/// Compose the seed for `job`'s next thread session.
-///
-/// Fails rather than returning a partial seed: the caller preserves the existing
-/// session on any error, exactly as the ordinary reseed path does.
 #[cfg(test)]
 pub(crate) async fn compose_thread_seed(
     db: &LocalDb,
@@ -148,7 +86,6 @@ pub(crate) async fn compose_thread_seed(
     .await
 }
 
-/// Compose the thread's record and its children's authored-gate census.
 pub(crate) async fn compose_thread_seed_with_policy(
     db: &LocalDb,
     job_id: &str,
@@ -156,10 +93,8 @@ pub(crate) async fn compose_thread_seed_with_policy(
     policy: SeedPolicy,
     observer: &WorkObserver,
 ) -> Result<ThreadSeed, String> {
-    // No connection is held across the transcript load or the composition
-    // below: either would keep a transaction open for as long as a long
-    // session takes to read and render, which blocks the checkpoint
-    // (tenet 1260).
+    // WHY: a connection held across the transcript load or composition keeps a
+    // read open for the whole render and blocks the WAL checkpoint.
     let ActiveSource {
         ids,
         events,
@@ -174,9 +109,6 @@ pub(crate) async fn compose_thread_seed_with_policy(
         );
     }
 
-    // The node's own point lookups share one read. The census statements each
-    // take their own (`load_children`), so no single read spans the whole
-    // census, however many children a thread has.
     let job = job_id.to_owned();
     let (coordinates, source_session_id, thread_id) = read_resource(db, move |conn| {
         Box::pin(async move {
@@ -198,8 +130,6 @@ pub(crate) async fn compose_thread_seed_with_policy(
     let children = load_children(db, thread_id.as_deref(), observer)
         .await
         .map_err(|error| format!("Failed to resolve this thread's children: {error}"))?;
-    // The thread's own store is a second database, opened and counted after
-    // every main read has released.
     let place = match thread_id.as_deref() {
         Some(id) => format!(
             "{}{}",
@@ -313,9 +243,6 @@ pub(crate) async fn compose_thread_seed_with_policy(
     } else {
         format!("## Queue placement update (pending delivery)\n\n{pending}\n\n")
     };
-    // The durable push retains full text. A seed carries only a bounded preview,
-    // reserved ahead of history so neither composition nor budget pressure can
-    // turn a preview into a delivery receipt.
     queue_summary.truncate(seed_cut(
         &queue_summary,
         (policy.budget_tokens / 4).min(512),
@@ -358,12 +285,8 @@ pub(crate) async fn compose_thread_seed_with_policy(
             .events
             .last()
             .map_or(now, |event| event.created_at);
-        // An era is history: it is credited only with resolutions that happened
-        // by its end. A child resolved later stays unconsumed for the era that
-        // contains its resolution. There is deliberately no lower bound: a mark
-        // landing between the previous era's last event and this era's first
-        // (the resolution that prompts the next turn) belongs here, and nothing
-        // earlier could have claimed it. Both sides are epoch seconds.
+        // WHY: no lower bound on `marked_at`: a resolution landing between the
+        // previous era's end and this era's first event belongs to this era.
         let era_children: Vec<ChildMark> = marks
             .iter()
             .filter(|mark| {
@@ -400,8 +323,6 @@ pub(crate) async fn compose_thread_seed_with_policy(
         covered_through = Some(end_index as i64);
     }
 
-    // Selection priority differs from render order: preserve immediate recency,
-    // then unresolved-child turns within half the window, then fill newest-first.
     let mut selected: Vec<usize> = (floor_start..blocks.len()).collect();
     let pinned_cap = verbatim_budget * UNRESOLVED_CHILD_SHARE / 100;
     let mut pinned_tokens = 0usize;
@@ -445,10 +366,6 @@ pub(crate) async fn compose_thread_seed_with_policy(
     body.push_str(&render_gap_markers(&selected, blocks.len(), &chat_uri));
     body.push_str(&render_blocks(&blocks, &selected, &chat_uri, &meta));
 
-    // Where the configured bound becomes true rather than merely intended.
-    // Everything above budgets the parts it is free to choose, around two it is
-    // not: the whole open-child census and the recency floor. Measuring the
-    // composed body is the only check that sees what those two actually cost.
     let mut recency_start = floor_start;
     if seed_tokens(&body) > policy.budget_tokens {
         let degraded = degrade_to_budget(
@@ -510,8 +427,6 @@ pub(crate) async fn compose_thread_seed_with_policy(
     })
 }
 
-/// A job's active history in canonical source order, with the replacements it
-/// was projected through. `ids` is index-aligned with `events`.
 struct ActiveSource {
     ids: Vec<String>,
     events: Vec<EventRow>,
@@ -531,8 +446,6 @@ async fn load_active_source(db: &LocalDb, job_id: &str) -> DbResult<ActiveSource
     })
 }
 
-/// The `## Eras` section: the newest `inline` eras in full, oldest first, after
-/// one line addressing the rest.
 fn render_era_section(
     eras: &[cairn_core::threads::eras::ThreadEra],
     inline: usize,
@@ -576,9 +489,6 @@ const REPLACEMENT_EMPTY_PREFIX_NOTICE: &str =
 
 const REPLACEMENT_REBUILT_SEED_NOTICE: &str = "_This session was rebuilt from the active history after an operator message was replaced, because no reply showed the previous session had received it. The history below includes the corrected message and everything since; your next input follows this seed._";
 
-/// Where a replacement seed's source ends: strictly before the replaced
-/// delivery, or the end of one complete read of active history at an installed
-/// revision.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum ReplacementSourceCut<'a> {
     Before {
@@ -599,24 +509,6 @@ impl ReplacementSourceCut<'_> {
     }
 }
 
-/// Compose the seed a thread's replacement session starts from, ending strictly
-/// before `boundary`.
-///
-/// Pure: nothing is persisted, so the replacement owner can store the exact text
-/// it launches and recover with it. Everything rendered is either derived from
-/// the safe prefix or proven to predate the cut:
-///
-/// - the verbatim turns and their table of contents come from the exact prefix
-///   the cold-resume digest uses ([`prefix_rows_before`]), so a later tool
-///   result never pairs backward into a retained call;
-/// - an era is carried only if it was folded from blocks that are complete
-///   before the cut and that no later replacement rewrote;
-/// - the children census names only children created before `cut_at`; a child
-///   the replaced exchange created is an effect, reported separately;
-/// - the thread record, store census and queue placement are mutable live state
-///   with no proof of what they held at the cut, so they are not carried.
-///
-/// Missing or unverifiable source fails rather than resuming from the tip.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn compose_replacement_thread_seed(
     db: &LocalDb,
@@ -692,16 +584,6 @@ pub(crate) async fn compose_replacement_thread_seed(
     ))
 }
 
-/// The seed body a non-thread node's replacement session starts from.
-///
-/// The ordinary node seed's shape over the exact prefix: the newest prefix
-/// turns verbatim and a table of contents addressing the earlier ones, whose
-/// chat positions are unchanged by the replacement. Its working documents are
-/// the issue, todos and only the artifacts left untouched since before
-/// `cut_at`; one the replaced exchange wrote is an effect, reported
-/// separately. Held to
-/// `budget_tokens` exactly as a node reseed is, so a long history stays
-/// editable rather than refusing a seed it cannot carry whole.
 pub(crate) async fn compose_replacement_node_seed(
     db: &LocalDb,
     job: &cairn_core::db_records::DbJob,
@@ -748,25 +630,16 @@ pub(crate) async fn compose_replacement_node_seed(
     Ok(format!("## Replacement\n\n{}\n\n{body}", cut.seed_notice()))
 }
 
-/// Whether nothing the provider received precedes the replaced message: the
-/// prefix is empty or holds only launch bookkeeping, by the same rule that
-/// makes the message its conversation's start.
 fn conversation_is_empty(prefix: &[EventRow]) -> bool {
     prefix
         .iter()
         .all(|row| cairn_core::messages::replacement::is_launch_bookkeeping_type(&row.event_type))
 }
 
-/// The exact prefix a replacement seed is composed from, and the active history
-/// it was cut from.
 struct ReplacementPrefix {
     prefix: Vec<EventRow>,
     source: ActiveSource,
-    /// The cut falls inside the turn the prefix ends in, so that turn's block is
-    /// shorter than any cached span folded over it.
     cut_inside_last: bool,
-    /// When the source ends (epoch seconds): artifacts and children created
-    /// after it are not part of the history the seed carries.
     cut_at: i64,
 }
 
@@ -833,7 +706,6 @@ async fn load_replacement_prefix(
     })
 }
 
-/// The addresses of a thread's children created at or after `cut_at`.
 async fn children_created_since(
     db: &LocalDb,
     thread_id: Option<&str>,
@@ -863,20 +735,6 @@ fn current_revision(replacements: &[HistoryReplacement]) -> i64 {
     replacements.last().map_or(0, |change| change.revision)
 }
 
-/// Decides which cached, block-indexed thread context (eras and a prior table of
-/// contents) may be reused against the active history now being composed.
-///
-/// Cached material records the history revision it was composed from. A
-/// replacement installed after that revision leaves every block before its cut
-/// unchanged and rewrites the rest, so material composed earlier is reusable
-/// only where it ends before the first block any later replacement touched. The
-/// block holding the event just before that position is counted as touched:
-/// a cut inside a turn shortens the block it falls in.
-///
-/// A replacement whose context boundary precedes its cut also abandoned rows
-/// before the corrected slot. Those rows are absent from active history, so
-/// `audit_ids` (the physical order, loaded only when such a replacement exists)
-/// locates the active row that preceded the boundary.
 struct CacheReuse<'a, 'b> {
     ids: &'a [String],
     blocks: &'a [TurnBlock<'b>],
@@ -884,8 +742,6 @@ struct CacheReuse<'a, 'b> {
     audit_ids: Option<&'a [String]>,
 }
 
-/// The job's physical event order, when some installed replacement abandoned
-/// context before its cut; `None` otherwise, at no cost.
 async fn audit_order_if_needed(
     db: &LocalDb,
     job_id: &str,
@@ -906,7 +762,6 @@ async fn audit_order_if_needed(
 }
 
 impl CacheReuse<'_, '_> {
-    /// The first block material composed at `revision` may not cover.
     fn limit(&self, revision: i64) -> Result<usize, String> {
         let later: Vec<&HistoryReplacement> = self
             .replacements
@@ -916,10 +771,6 @@ impl CacheReuse<'_, '_> {
         if later.is_empty() {
             return Ok(usize::MAX);
         }
-        // Each later replacement places its corrected message (or, inside a
-        // bundled delivery, the items it retained) where its cut was, and a
-        // replacement of that correction takes the same place. The earliest
-        // such row is where the oldest unseen change begins.
         let position = self
             .ids
             .iter()
@@ -967,7 +818,6 @@ impl CacheReuse<'_, '_> {
     }
 }
 
-/// The block holding event `position`. Blocks partition the events in order.
 fn block_index_of(blocks: &[TurnBlock<'_>], position: usize) -> usize {
     let mut end = 0;
     for (index, block) in blocks.iter().enumerate() {
@@ -983,13 +833,6 @@ fn block_before(end_block: i64, limit: usize) -> bool {
     usize::try_from(end_block).is_ok_and(|end| end < limit)
 }
 
-/// Persisted eras that may still stand for their span, newest sequence first.
-///
-/// The kept eras are a run from the oldest: once one era reaches a changed
-/// block, it and every later one are left out, because a seed folds onward from
-/// the last kept era's end. `limit` further bounds them to the blocks the caller
-/// is composing from.
-/// Discarded eras stay persisted as the audit record of what was folded.
 async fn reusable_eras(
     db: &LocalDb,
     job_id: &str,
@@ -1012,10 +855,6 @@ async fn reusable_eras(
     Ok(kept)
 }
 
-/// What each turn weighs as era source: the tokens of its raw event payloads,
-/// the text an era summary is written from (`era_source_digest`). Tokenizing
-/// payloads is the costliest step in composing a seed, so a turn is measured on
-/// first use and at most once.
 struct SourceWeights<'a, 'b> {
     blocks: &'a [TurnBlock<'b>],
     measured: Vec<Option<usize>>,
@@ -1035,16 +874,6 @@ impl<'a, 'b> SourceWeights<'a, 'b> {
     }
 }
 
-/// Where the era this composition mints ends (exclusive), or `None` when the
-/// live turns `live_start..len` are not folded.
-///
-/// The live history folds once it outweighs the verbatim budget. The fold takes
-/// the oldest live turns until what stays live weighs at most half that budget,
-/// takes at least `ERA_MIN_SOURCE_TOKENS`, and never reaches the recency floor.
-/// Past `max(budget, ERA_MIN_SOURCE_TOKENS + budget / 2)` of newest weight the
-/// fold is certain, exceeds its minimum, and ends where the newest half budget
-/// begins, so a backward scan stops there. A long history is never weighed
-/// whole, and a short one is decided by the rule above as written.
 fn era_fold_end(
     len: usize,
     live_start: usize,
@@ -1057,8 +886,6 @@ fn era_fold_end(
     }
     let keep = verbatim_budget / 2;
     let decisive = verbatim_budget.max(ERA_MIN_SOURCE_TOKENS + keep);
-    // `newest` weighs the turns from `index` on; `kept_from` is the oldest turn
-    // from which the newest turns still weigh at most `keep`.
     let (mut newest, mut kept_from, mut index) = (0usize, len, len);
     while index > live_start {
         index -= 1;
@@ -1084,8 +911,6 @@ fn era_fold_end(
     (end > live_start).then_some(end)
 }
 
-/// The session the job is on right now. Composition is measured against it, and
-/// the generation it produces is pending until the job leaves it.
 async fn current_session_id(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1100,13 +925,9 @@ async fn current_session_id(
     rows.next().await.ok()??.opt_text(0).ok()?
 }
 
-// ── Chapter planning ────────────────────────────────────────────────────────
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ChapterKind {
-    /// Every turn in the range discussed one terminal child.
     Child(usize),
-    /// Conversation with no live child in it.
     Interstitial,
 }
 
@@ -1121,13 +942,6 @@ struct ChapterPlan {
     chapters: Vec<Chapter>,
 }
 
-/// Decide, per turn below `recency_start`, whether it is dropped into a chapter
-/// or kept verbatim. Turns from `recency_start` on are never chaptered.
-///
-/// Classification is per turn rather than per contiguous range on purpose: two
-/// children worked in the same stretch of conversation interleave, and treating
-/// their combined span as one compactable range would drop turns belonging to
-/// whichever child is still open.
 fn plan_chapters(
     blocks: &[TurnBlock<'_>],
     marks: &[ChildMark],
@@ -1146,8 +960,6 @@ fn plan_chapters(
     let mut open: Option<Chapter> = None;
 
     for (index, block) in blocks.iter().enumerate() {
-        // A turn already standing behind a chapter from an earlier generation is
-        // neither re-compacted nor re-rendered: its entry was carried forward.
         if already_compacted(index) {
             if let Some(chapter) = open.take() {
                 chapters.push(chapter);
@@ -1162,7 +974,6 @@ fn plan_chapters(
         }
 
         if open_children.iter().any(|uri| mentions.names(index, uri)) {
-            // Never drop a turn that also touches work still in flight.
             if let Some(chapter) = open.take() {
                 chapters.push(chapter);
             }
@@ -1177,9 +988,7 @@ fn plan_chapters(
             None => ChapterKind::Interstitial,
         };
         let extends = match (&open, kind) {
-            // Adjacent turns coalesce only when they are about the same child.
             (Some(current), ChapterKind::Child(mark)) => current.kind == ChapterKind::Child(mark),
-            // Interstitial conversation is bounded at user-turn boundaries.
             (Some(current), ChapterKind::Interstitial) => {
                 current.kind == ChapterKind::Interstitial && !opens_with_user_message(block)
             }
@@ -1242,18 +1051,7 @@ fn build_entry(
     }
 }
 
-// ── Rendering ───────────────────────────────────────────────────────────────
-
-/// Render a set of turns through the ordinary transcript renderer at reseed
-/// fidelity, so kept turns read exactly as they would have without compaction.
-///
-/// Turns are labelled by their index in the job's whole block sequence, not by
-/// their position in the rendered subset, so "turns 1–4" in the table of
-/// contents and "Turn 5" in the verbatim section describe one numbering. A
-/// subset-relative label would tell a thread its oldest kept turn is turn 1.
 fn render_gap_markers(selected: &[usize], total: usize, chat_uri: &str) -> String {
-    // A set, because a node's history can run to thousands of turns and this is
-    // measured once per candidate selection.
     let selected: HashSet<usize> = selected.iter().copied().collect();
     let mut out = String::new();
     let mut start = None;
@@ -1272,8 +1070,6 @@ fn render_gap_markers(selected: &[usize], total: usize, chat_uri: &str) -> Strin
     out
 }
 
-/// The one line that stands for the turns `start..end` (block indices, end
-/// exclusive) and says where to read them in full.
 fn omitted_range_marker(start: usize, end: usize, chat_uri: &str) -> String {
     format!(
         "_Turns {}–{end} omitted → `{chat_uri}?offset={start}&limit={}`._\n\n",
@@ -1333,25 +1129,11 @@ fn render_blocks(
     )
 }
 
-// ── The budget's last boundary ──────────────────────────────────────────────
-
-/// The body below the record, recomposed to fit, and the turns that survived
-/// into it.
 struct DegradedBody {
     body: String,
     selected: Vec<usize>,
 }
 
-/// Recompose the body below the record when the ordinary policy does not fit
-/// `budget`.
-///
-/// Trimming that policy would not help: what fails to fit is its shape, not its
-/// margin. A thread with sixty open children pays their detail blocks whatever
-/// the budget says, and one turn carrying a large file read outweighs the budget
-/// by itself. So this composes a smaller shape under an inverted priority. The
-/// newest turn is the center, because it is the only part of a seed that no
-/// other address carries as cheaply; every child collapses to the one line that
-/// addresses it; and nothing is dropped without leaving the URI that reaches it.
 #[allow(clippy::too_many_arguments)]
 fn degrade_to_budget(
     budget: usize,
@@ -1364,11 +1146,6 @@ fn degrade_to_budget(
     meta: &DigestMeta<'_>,
 ) -> DegradedBody {
     let eras = collapsed_eras(era_count);
-    // What the newest turn actually costs, capped at half the budget. The census
-    // may take everything that reserve does not: children are usually the bulk
-    // of a seed, and holding a fixed half open for a two-line turn would drop
-    // children to protect space nothing uses. The cap is what keeps the reverse
-    // true — a thread with sixty children cannot crowd out its own present.
     let reserve = blocks
         .len()
         .checked_sub(1)
@@ -1396,9 +1173,6 @@ fn degrade_to_budget(
         };
     }
 
-    // A budget smaller than the framing that introduces it. The census and the
-    // eras each have an address of their own and the turn does not, so the turn
-    // takes what is left and the cut makes that literally true.
     let recent = bounded_recent(blocks, budget, chat_uri, meta, RECENCY_FLOOR_TURNS);
     let mut body = recent.section;
     if seed_tokens(&body) > budget {
@@ -1410,8 +1184,6 @@ fn degrade_to_budget(
     }
 }
 
-/// The eras as a single address. An era summary is a sentence and three of them
-/// render inline; under pressure the collection URI carries all of it.
 async fn thread_store_census(thread_id: Option<String>, now: i64) -> String {
     let Some(thread_id) = thread_id else {
         return String::new();
@@ -1422,7 +1194,6 @@ async fn thread_store_census(thread_id: Option<String>, now: i64) -> String {
     render_thread_store_census(&census, now)
 }
 
-/// The thread a session job belongs to. Statements only.
 async fn job_thread_id(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -1535,14 +1306,6 @@ fn collapsed_eras(count: usize) -> String {
     out
 }
 
-/// Every child on one line, fitted to `budget`, with an address for the rest.
-///
-/// Open children lose their detail blocks here, and terminal ones lose the
-/// separate cap they carry in an ordinary census — the fit is the only bound
-/// this needs. Dropping detail before dropping children is the right order:
-/// detail is live state one read away at the URI still on the line, while a
-/// child that vanishes from the census is a child the thread does not know it
-/// has.
 fn collapsed_census(children: &[ChildStatus], thread_uri: &str, budget: usize) -> String {
     let (mut open, mut terminal): (Vec<_>, Vec<_>) =
         children.iter().partition(|child| child.is_open());
@@ -1554,10 +1317,6 @@ fn collapsed_census(children: &[ChildStatus], thread_uri: &str, budget: usize) -
         .map(ChildStatus::census_line)
         .collect();
 
-    // The longest prefix that fits. Only a measured candidate is ever accepted,
-    // so the bound holds whatever the search converges on, and the marker
-    // standing for the rest is inside every measurement rather than added to a
-    // section already sized.
     let best = largest_fitting(0, lines.len(), |take| {
         seed_tokens(&render_collapsed_census(&lines, take, thread_uri)) <= budget
     });
@@ -1585,21 +1344,11 @@ fn render_collapsed_census(lines: &[String], take: usize, thread_uri: &str) -> S
     out
 }
 
-/// The `## Recent` section and the turns it carries.
 struct BoundedRecent {
     section: String,
     selected: Vec<usize>,
 }
 
-/// The newest turns that fit `budget`, at most `max_turns` and never fewer than
-/// one.
-///
-/// A degrading thread seed passes its recency floor as the ceiling; a node seed
-/// passes no ceiling, because its verbatim window is all the history it carries.
-/// Either way this takes newest-first and stops at the first turn that would not
-/// fit — and when even the newest turn is bigger than the budget, keeps its head
-/// and says where the rest of it is. An over-budget seed and an empty one are
-/// both worse than a turn an agent can see was cut.
 fn bounded_recent(
     blocks: &[TurnBlock<'_>],
     budget: usize,
@@ -1633,14 +1382,6 @@ fn bounded_recent(
     }
 }
 
-/// The largest count in `floor..=ceiling` for which `fits` holds, `floor` taken
-/// as fitting without a measurement.
-///
-/// Every caller measures a section that grows with the count, so the counts
-/// that fit are a prefix of the range. The search gallops up from `floor` and
-/// bisects the last step, so it takes logarithmically many measurements and
-/// each stays near the answer: a measurement costs what its section weighs, and
-/// the answer usually sits far below `ceiling`.
 fn largest_fitting(floor: usize, ceiling: usize, mut fits: impl FnMut(usize) -> bool) -> usize {
     let (mut fit, mut step) = (floor, 1usize);
     while fit < ceiling {
@@ -1663,7 +1404,6 @@ fn largest_fitting(floor: usize, ceiling: usize, mut fits: impl FnMut(usize) -> 
     fit
 }
 
-/// The head of one turn, under `budget`, followed by the address of the whole.
 fn cut_newest_turn(
     blocks: &[TurnBlock<'_>],
     index: usize,
@@ -1679,8 +1419,8 @@ fn cut_newest_turn(
     );
     let rendered = render_blocks(blocks, &[index], chat_uri, meta);
 
-    // A cut prefix does not cost what the same tokens cost mid-document, so the
-    // allowance is corrected against the assembled section rather than trusted.
+    // WHY: a cut prefix does not tokenize as the same text does mid-document,
+    // so the allowance is re-measured against the assembled section.
     let mut allowance = budget.saturating_sub(seed_tokens(&head) + seed_tokens(&marker));
     loop {
         let section = format!(
@@ -1713,8 +1453,6 @@ async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> RenderedRecord {
                 .await;
             render_thread_record(&record, &ranked)
         }
-        // A seed still composes; it says the one irreplaceable section is
-        // unread, and where it lives.
         Err(error) => {
             log::warn!("thread record could not be read for job {job_id}: {error}");
             let text = format!(
@@ -1731,21 +1469,11 @@ async fn render_record(db: &LocalDb, job_id: &str, now: i64) -> RenderedRecord {
     }
 }
 
-/// A rendered thread record and what each of its sections weighed.
 pub(crate) struct RenderedRecord {
     pub text: String,
     pub sections: RecordSections,
 }
 
-/// Render a thread's record: `## Intent` verbatim, `## Journal` under
-/// [`JOURNAL_BUDGET_TOKENS`], `## Headlines` (the live lines, which the
-/// insert cap holds to a screen), then `## Tenets` (awaiting a verdict under
-/// [`TENET_AWAITING_BUDGET_TOKENS`], the selected ones in full under
-/// [`TENET_FULL_BUDGET_TOKENS`], related tenets from other threads, and a
-/// one-line index of the rest under [`TENET_INDEX_BUDGET_TOKENS`]).
-///
-/// Each section is measured as it is rendered, headings included, so the
-/// section weights sum to the whole and a calibration can see which one grew.
 pub(crate) fn render_thread_record(
     record: &ThreadRecord,
     ranked: &[RankedTenet],
@@ -1755,7 +1483,6 @@ pub(crate) fn render_thread_record(
     let headlines = format!("\n## Headlines\n\n{}", render_headlines(record));
     let mut tenets = render_tenets(record, ranked);
     if !tenets.is_empty() {
-        // The section heading is charged to the first tenet section present.
         let first = [
             &mut tenets.awaiting,
             &mut tenets.full,
@@ -1786,8 +1513,6 @@ pub(crate) fn render_thread_record(
     }
 }
 
-/// The intent row, copied exactly. It is the one authored section a rebuilt
-/// session cannot regenerate, so it is exempt from every budget.
 fn render_intent(intent: &Intent) -> String {
     let mut out = String::new();
     match intent.current_intent.trim() {
@@ -1804,10 +1529,6 @@ fn render_intent(intent: &Intent) -> String {
     out
 }
 
-/// The journal within [`JOURNAL_BUDGET_TOKENS`]: open rows first, newest
-/// first, then the newest entries in what remains. Open rows the budget or
-/// the read leaves out are counted on one line with their address; a cut note
-/// carries its row's.
 fn render_journal(record: &ThreadRecord) -> String {
     if record.open_total == 0 && record.journal_recent.is_empty() {
         return format!("{JOURNAL_EMPTY_NOTICE}\n");
@@ -1819,8 +1540,6 @@ fn render_journal(record: &ThreadRecord) -> String {
             format!("_{hidden} more open → `{JOURNAL_OPEN_URI}`_\n")
         }
     };
-    // Measured against the widest pointer this section could carry, so the
-    // pointer actually rendered never pushes it past the budget.
     let reserve = format!("{}\n{JOURNAL_FULL_LINE}", pointer(record.open_total));
     let fits = |lines: &str| seed_tokens(&format!("{lines}{reserve}")) <= JOURNAL_BUDGET_TOKENS;
 
@@ -1847,7 +1566,6 @@ fn render_journal(record: &ThreadRecord) -> String {
     )
 }
 
-/// `- **watch** #42 · 2026-11-06 — note (refs: …)`, on one line.
 fn journal_line(row: &JournalRow) -> String {
     let collapsed = row.note.split_whitespace().collect::<Vec<_>>().join(" ");
     let note = if collapsed.chars().count() > JOURNAL_NOTE_CHARS {
@@ -1865,14 +1583,10 @@ fn journal_line(row: &JournalRow) -> String {
     line
 }
 
-/// The live headlines, newest first. Live lines past the read are counted on
-/// one line with the query that lists them.
 fn render_headlines(record: &ThreadRecord) -> String {
     let reader = &record.headline_reader;
     let read_through = format!("{}\n", reader.read_through_line(record.read_at));
     if record.headlines.is_empty() && record.headlines_live == 0 {
-        // Past lines may all have expired; how far the reader read them still
-        // says whether it knows.
         let mut out = format!("{HEADLINES_EMPTY_NOTICE}\n");
         if reader.cursor.is_some() {
             out.push_str(&read_through);
@@ -1893,9 +1607,6 @@ fn render_headlines(record: &ThreadRecord) -> String {
     out
 }
 
-/// `- #3 · new — line (link) · expires in 5h`, on one line: `new` until the
-/// reader's cursor (the operator's, or a child's parent's) passes the line,
-/// then `seen`; the expiry only within [`HEADLINE_EXPIRY_NOTICE_SECS`].
 fn headline_line(
     row: &HeadlineRow,
     reader: &cairn_core::threads::headlines::ReaderCursor,
@@ -1908,7 +1619,6 @@ fn headline_line(
     };
     let mut line = format!("- #{} · {mark} — {text} ({})", row.id, row.link);
     if row.seconds_left <= HEADLINE_EXPIRY_NOTICE_SECS {
-        // Rounded up, so a line never reads as expiring sooner than it does.
         let hours = ((row.seconds_left + 3599) / 3600).max(1);
         line.push_str(&format!(" · expires in {hours}h"));
     }
@@ -1916,54 +1626,33 @@ fn headline_line(
     line
 }
 
-// ── Tenets in the record ───────────────────────────────────────────────────────
-
-/// What the full-form tenets section may weigh. Tenets past it are still
-/// listed, one line each, in the index.
 pub(crate) const TENET_FULL_BUDGET_TOKENS: usize = 3_000;
 
-/// What the awaiting-verdict list may weigh. A thread can have proposed far
-/// more than a seed should carry; the oldest proposals are listed, the rest
-/// counted on one line with the query that lists them.
 pub(crate) const TENET_AWAITING_BUDGET_TOKENS: usize = 1_500;
 
-/// What the one-line tenet index may weigh. The newest are listed; the older
-/// ones are counted on one line with the query that lists them all.
 pub(crate) const TENET_INDEX_BUDGET_TOKENS: usize = 1_500;
 
-/// How long an index line's first sentence may run.
 const TENET_INDEX_SENTENCE_CHARS: usize = 160;
 
-/// The cosine similarity another thread's tenet needs to some piece of this
-/// thread's work to be shown as related.
 const RELATED_MIN_SIMILARITY: f32 = 0.5;
 
-/// What recent evidence adds to a tenet's relevance score.
 const RECENT_EVIDENCE_BOOST: f32 = 0.05;
 
-/// What a selector ranks from.
 pub(crate) struct TenetSelection<'a> {
     pub thread_id: &'a str,
     pub project_id: &'a str,
     pub project_key: &'a str,
-    /// Every tenet this thread proposed, oldest first.
     pub own: &'a [TenetView],
-    /// The private database holding resource vectors. Composition only reads
-    /// stored vectors; it never reaches the embedding gateway.
     pub vectors: &'a LocalDb,
     pub now: i64,
 }
 
-/// One tenet a selector chose to show in full, in the order it should appear.
 #[derive(Debug, Clone)]
 pub(crate) struct RankedTenet {
     pub tenet: TenetView,
-    /// Proposed by this thread, rather than related from another.
     pub own: bool,
 }
 
-/// Which tenets a seed shows in full, best first. The composer owns the
-/// budget, the index, and the awaiting-verdict list; a selector only orders.
 pub(crate) trait TenetSelector: Send + Sync {
     fn rank<'a>(
         &'a self,
@@ -1972,7 +1661,6 @@ pub(crate) trait TenetSelector: Send + Sync {
     ) -> BoxFuture<'a, Vec<RankedTenet>>;
 }
 
-/// The thread's own approved tenets, most recently answered first.
 pub(crate) struct RecencySelector;
 
 impl TenetSelector for RecencySelector {
@@ -2003,11 +1691,6 @@ fn recency_rank(own: &[TenetView]) -> Vec<RankedTenet> {
         .collect()
 }
 
-/// Tenets ranked by how near they are to what the thread is working on: its
-/// open child issues. The thread's own approved tenets come first, best first,
-/// then its own tenets that have no vector yet in recency order; other threads'
-/// approved tenets follow when they are near enough. With no vector for any
-/// open child, this is [`RecencySelector`].
 pub(crate) struct RelevanceSelector;
 
 impl TenetSelector for RelevanceSelector {
@@ -2074,9 +1757,6 @@ async fn relevance_rank(
         },
     )
     .await?;
-    // The tenets ranked: the thread's own approved ones and every other
-    // thread's. Each is compared through a vector of its wording as it reads
-    // now, never one left over from a wording a rewording replaced.
     let candidates: Vec<TenetView> = input
         .own
         .iter()
@@ -2090,7 +1770,6 @@ async fn relevance_rank(
         )
         .collect();
 
-    // A piece of work is compared only with tenets embedded in its own space.
     let mut tenet_vectors: Vec<(
         cairn_core::internal::embeddings::VectorKey,
         HashMap<String, Vec<f32>>,
@@ -2170,8 +1849,6 @@ pub(crate) fn default_tenet_selector() -> &'static dyn TenetSelector {
     &RelevanceSelector
 }
 
-/// The four tenet sections, each with its own heading, empty when it has
-/// nothing to show. The index carries the closing address line.
 #[derive(Default)]
 struct RenderedTenets {
     awaiting: String,
@@ -2189,10 +1866,6 @@ impl RenderedTenets {
     }
 }
 
-/// `heading` and as many of `lines`, in order, as fit `budget` with the
-/// overflow line, then the overflow line for the `total - shown` left out.
-/// Stops at the first line that does not fit, so what is shown is always a
-/// contiguous run from the front and the overflow is the rest of it.
 fn bounded_section(
     heading: &str,
     lines: impl Iterator<Item = String>,
@@ -2200,8 +1873,6 @@ fn bounded_section(
     budget: usize,
     overflow: impl Fn(usize) -> String,
 ) -> String {
-    // Measured against the widest overflow line this section could carry, so
-    // the one actually rendered never pushes it past the budget.
     let reserve = overflow(total);
     let mut body = String::new();
     let mut shown = 0;
@@ -2216,14 +1887,6 @@ fn bounded_section(
     format!("{heading}{body}{}", overflow(total - shown))
 }
 
-/// The tenet sections: the thread's tenets awaiting a verdict under
-/// [`TENET_AWAITING_BUDGET_TOKENS`], its selected tenets in full under
-/// [`TENET_FULL_BUDGET_TOKENS`], related tenets from other threads in what
-/// that leaves, and a one-line index of the rest under
-/// [`TENET_INDEX_BUDGET_TOKENS`]. Empty for a thread with no tenets to show.
-///
-/// A withdrawn tenet never renders. A declined or superseded one is never in
-/// the full slice, so it always lands in the index.
 fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> RenderedTenets {
     let mut out = RenderedTenets::default();
     let tenets = cairn_uri::build_project_tenets_uri(&projection.project_key);
@@ -2234,9 +1897,6 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> RenderedT
         .iter()
         .filter(|view| view.row.status != TenetStatus::Withdrawn)
         .collect();
-    // The thread's proposals awaiting a verdict, and its rewordings of
-    // approved tenets awaiting one; every other section reads the wording in
-    // force.
     let mut awaiting: Vec<&TenetView> = visible
         .iter()
         .copied()
@@ -2274,8 +1934,6 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> RenderedT
             shown.insert(view.row.number);
         }
     }
-    // Other threads' tenets take whatever budget the thread's own leave, and
-    // never reach the index, which lists only this thread's tenets.
     let mut related = String::new();
     for ranked in ranked.iter().filter(|ranked| !ranked.own) {
         let view = &ranked.tenet;
@@ -2302,8 +1960,6 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> RenderedT
                 view.row.status != TenetStatus::Proposed && !shown.contains(&view.row.number)
             })
             .collect();
-        // Newest first: a long-lived thread's recent tenets are the ones its
-        // current work is likeliest to touch.
         index.sort_by_key(|view| std::cmp::Reverse(view.row.number));
         if !index.is_empty() {
             out.index = bounded_section(
@@ -2328,7 +1984,6 @@ fn render_tenets(projection: &ThreadRecord, ranked: &[RankedTenet]) -> RenderedT
     out
 }
 
-/// A UTC calendar date, as tenets print beside a verdict.
 fn tenet_date(at: i64) -> String {
     chrono::DateTime::from_timestamp(at, 0)
         .map(|date| date.format("%Y-%m-%d").to_string())
@@ -2360,7 +2015,6 @@ fn render_full_tenet(view: &TenetView) -> String {
     render_tenet_entry(view, None)
 }
 
-/// Another thread's tenet, named by the thread that proposed it.
 fn render_related_tenet(view: &TenetView) -> String {
     render_tenet_entry(view, Some(&view.proposing_thread))
 }
@@ -2392,7 +2046,6 @@ fn render_tenet_entry(view: &TenetView, from_thread: Option<&str>) -> String {
             entry.push_str(&format!("  slug: `{slug}`\n"));
         }
     }
-    // The newest few references; the tenet's own record carries them all.
     if !view.evidence.is_empty() {
         let references = view
             .evidence
@@ -2434,9 +2087,6 @@ fn render_index_tenet(view: &TenetView) -> String {
     line
 }
 
-/// The first sentence of a tenet, on one line, capped at `max` characters.
-/// Unlike a turn overview a tenet carries no clock stamp to strip, and its
-/// opening sentence is the claim itself, so it gets more room.
 fn tenet_first_sentence(text: &str, max: usize) -> String {
     let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let end = collapsed
@@ -2458,8 +2108,6 @@ fn tenet_first_sentence(text: &str, max: usize) -> String {
     format!("{}…", truncated.trim_end())
 }
 
-// ── Turn inspection ─────────────────────────────────────────────────────────
-
 fn block_text(block: &TurnBlock<'_>) -> String {
     let mut text = String::new();
     for event in block.events.iter() {
@@ -2469,11 +2117,6 @@ fn block_text(block: &TurnBlock<'_>) -> String {
     text
 }
 
-/// Whether any of the turn's events names `uri` as a whole issue address.
-///
-/// Each payload is searched on its own. That finds exactly what a search of the
-/// joined turn would, since an address never spans the newline that joins two
-/// payloads, and it never copies a turn's payloads to search them.
 fn block_mentions(block: &TurnBlock<'_>, uri: &str) -> bool {
     block
         .events
@@ -2483,15 +2126,6 @@ fn block_mentions(block: &TurnBlock<'_>, uri: &str) -> bool {
 
 const ISSUE_SCHEME: &str = "cairn://p/";
 
-/// The issue addresses each turn names, among the URIs a composition asks about.
-///
-/// A thread asks of every turn whether it mentions each open child and each
-/// marked child, and asked a URI at a time that is a search of every payload per
-/// URI. A canonical issue address (`cairn://p/{project}/{number}`) is indexed
-/// instead, in one pass: each occurrence of the scheme is read to the end of its
-/// number, and is a mention of exactly the address it spells, which is
-/// [`mentions_uri`]'s rule that a longer number names another issue. A URI of
-/// any other shape is searched for as before.
 struct Mentions<'a, 'b> {
     blocks: &'a [TurnBlock<'b>],
     ids: HashMap<String, u32>,
@@ -2538,7 +2172,6 @@ impl<'a, 'b> Mentions<'a, 'b> {
         Self { blocks, ids, named }
     }
 
-    /// Whether turn `index` mentions `uri` as a whole issue address.
     fn names(&self, index: usize, uri: &str) -> bool {
         match self.ids.get(uri) {
             Some(id) => self.named[index].contains(id),
@@ -2547,17 +2180,12 @@ impl<'a, 'b> Mentions<'a, 'b> {
     }
 }
 
-/// The project segment of a canonical issue address, `None` for any other URI.
 fn canonical_issue_project(uri: &str) -> Option<&str> {
     let (project, number) = uri.strip_prefix(ISSUE_SCHEME)?.split_once('/')?;
     (!project.is_empty() && !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit()))
         .then_some(project)
 }
 
-/// The canonical issue address spelled at `at`, where `text` holds the scheme,
-/// read through the whole of its number. A project segment longer than
-/// `longest_project` cannot be one the caller indexed, so the read stops there
-/// rather than searching an arbitrarily long tail for its slash.
 fn issue_uri_at(text: &str, at: usize, longest_project: usize) -> Option<&str> {
     let start = at + ISSUE_SCHEME.len();
     let rest = &text.as_bytes()[start..];
@@ -2573,10 +2201,6 @@ fn issue_uri_at(text: &str, at: usize, longest_project: usize) -> Option<&str> {
     (digits > 0).then(|| &text[at..start + slash + 1 + digits])
 }
 
-/// Whether `haystack` names `uri` as a whole issue address.
-///
-/// Issue URIs are prefixes of each other (`.../339` sits inside `.../3390`), so
-/// a plain substring test would attribute one child's turns to another.
 fn mentions_uri(haystack: &str, uri: &str) -> bool {
     let mut from = 0;
     while let Some(offset) = haystack[from..].find(uri) {
@@ -2594,10 +2218,6 @@ fn opens_with_user_message(block: &TurnBlock<'_>) -> bool {
     user_message(block).is_some()
 }
 
-/// The turn's own leading user message, if it has one. Later `user` events in a
-/// turn are injections (attention pushes, base-branch updates), not the message
-/// that started it, and Cairn's own seed and continuation events are not user
-/// messages at all.
 fn user_message(block: &TurnBlock<'_>) -> Option<String> {
     for event in block.events.iter() {
         if event.event_type != "user" {
@@ -2626,8 +2246,6 @@ fn assistant_message(block: &TurnBlock<'_>) -> Option<String> {
     })
 }
 
-/// The one-line overview for a stretch of conversation: the first real sentence
-/// of the message that started it.
 fn interstitial_overview(block: &TurnBlock<'_>) -> String {
     let source = user_message(block)
         .or_else(|| assistant_message(block))
@@ -2640,8 +2258,6 @@ fn interstitial_overview(block: &TurnBlock<'_>) -> String {
     }
 }
 
-/// Strip the machinery that leads a resumed turn — the `[Fri 09:12 PDT — resumed]`
-/// clock stamp and any system-reminder block — then take the first sentence.
 fn first_sentence(content: &str) -> String {
     let mut body = content.trim();
     while body.starts_with('[') {
@@ -2665,8 +2281,6 @@ fn first_sentence(content: &str) -> String {
     one_line(body[..end].trim_end_matches(['.', '\n']))
 }
 
-/// Collapse to a single trimmed line, capped so one chapter cannot outweigh the
-/// range it stands in for.
 fn one_line(value: &str) -> String {
     const MAX: usize = 120;
     let collapsed = value.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -2677,15 +2291,10 @@ fn one_line(value: &str) -> String {
     format!("{}…", truncated.trim_end())
 }
 
-// ── Coordinates and children ────────────────────────────────────────────────
-
 struct NodeCoordinates {
     base_uri: String,
     project_key: String,
-    /// The owning thread, when this job is one. Threads have no issue number,
-    /// so this is what the seed header names instead of an issue coordinate.
     thread_name: Option<String>,
-    /// The thread's home, when the node is a thread's session or task.
     thread_home: Option<cairn_uri::ThreadHome>,
     number: i32,
     exec_seq: i32,
@@ -2705,9 +2314,6 @@ impl NodeCoordinates {
     }
 }
 
-/// Resolve the node's canonical address. Chapter URIs are only worth writing if
-/// they resolve, so a job Cairn cannot address is a composition failure rather
-/// than a seed full of dead links.
 async fn node_coordinates(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -2716,10 +2322,6 @@ async fn node_coordinates(
         .await
         .ok()
         .flatten()?;
-    // Every join to the issue side is optional: this composes the seed for a
-    // THREAD, which owns no issue at all. Requiring one resolved to no row, so
-    // composition failed with "the node has no addressable coordinates" for
-    // exactly the sessions rolling compaction exists to serve.
     let mut rows = conn
         .query(
             "SELECT p.key, i.number, COALESCE(e.seq, 1),
@@ -2756,24 +2358,9 @@ async fn node_coordinates(
     })
 }
 
-// ── Census statements ──────────────────────────────────────────────────────────
-//
-// Every statement the census runs, each bound to the thread id alone and each
-// run on its own pooled read by `thread_rows`. They start from the thread's
-// children through `idx_issues_parent_thread_id` and reach every facet table by
-// an index seek per child; `census_statements_seek_from_the_threads_children`
-// pins those plans. Turso keeps no statistics, so left to choose it enumerates
-// by walking `idx_issues_number` and drives a facet from the facet table: it
-// scanned `jobs`, `merge_requests`, `prompts` and every check observation, and
-// walked every event of every child's runs (cairn/6004). An index on
-// `parent_thread_id` does not settle that, so these name the indexes that hold
-// them to this drive.
-//
-// The facet statements skip merged and closed children. A resolved child renders
-// as its address line alone, so its facets would be read for nothing, and
-// resolved children are nearly all of a long-lived thread's (297 of 298 under
-// the `main` thread on 11-04). What orders them is on their own row.
-
+// WHY: Turso keeps no statistics. Left to choose, it drove these statements
+// from the facet tables and scanned them whole, so each names the indexes that
+// start from the thread's children and seek each facet per child.
 const CHILDREN_SQL: &str = "SELECT child.id, p.key, child.number, child.title, child.status,
             parent_project.key, parent.number,
             COALESCE(child.merged_at, child.closed_at, child.done_at, child.completed_at),
@@ -2785,13 +2372,6 @@ const CHILDREN_SQL: &str = "SELECT child.id, p.key, child.number, child.title, c
       WHERE child.parent_thread_id = ?1
       ORDER BY child.number ASC";
 
-/// The newest execution's current top-level node attempts. Older executions
-/// and replaced jobs describe superseded work, not a live status or failure.
-/// CROSS JOIN keeps the child-driven order even with the current-attempt
-/// predicate; the execution lookup must use its covering facts, not its snapshot.
-/// A node whose job reads `running` but has no run yet is projected as
-/// `not_launched`: it is claimed and nothing is executing it, whether its launch
-/// is still being prepared or a restart cut it off before any run existed.
 const CHILD_NODES_SQL: &str = concat!("SELECT child.id, COALESCE(j.node_name, j.uri_segment),
             CASE WHEN j.status = 'running'
                        AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.job_id = j.id)
@@ -2812,8 +2392,6 @@ const CHILD_NODES_SQL: &str = concat!("SELECT child.id, COALESCE(j.node_name, j.
                      ORDER BY latest.created_at DESC, latest.rowid DESC LIMIT 1)
       ORDER BY j.created_at ASC");
 
-/// Oldest first, so the last write per child is its newest pull request. A
-/// non-positive number is a phantom binding, not a pull request.
 const CHILD_PRS_SQL: &str = concat!(
     "SELECT child.id, m.github_pr_number, m.status
        FROM issues child INDEXED BY idx_issues_parent_thread_id
@@ -2846,15 +2424,6 @@ const CHILD_QUESTIONS_SQL: &str = concat!(
       GROUP BY child.id"
 );
 
-/// The thread's own questions still waiting on the operator, newest first,
-/// with the open `moot_when` of each.
-///
-/// Scoped to the session job on purpose. A thread question's address,
-/// `cairn://p/P/<thread>/questions/q-N`, resolves through the thread's one
-/// session job, and segments are numbered per job, so a question on any other
-/// job would be listed under an address that names a different question. A
-/// rebuild or compaction opens a new session and run on the same job, which
-/// this reads through.
 const OWN_OPEN_QUESTIONS_SQL: &str = concat!(
     "SELECT p.uri_segment, p.questions, p.created_at, p.background,
             (SELECT c.until_json FROM ask_conditions c
@@ -2869,15 +2438,8 @@ const OWN_OPEN_QUESTIONS_SQL: &str = concat!(
       ORDER BY p.created_at DESC, p.id DESC"
 );
 
-/// How many open questions the seed lists before pointing at the rest.
 const OPEN_QUESTIONS_CAP: usize = 10;
 
-/// The seed's `## Questions awaiting the operator` census: each question the
-/// thread asked that still waits on the operator, by URI, one line and age,
-/// so a rebuilt session knows the address without restating the content.
-/// Named apart from the journal's open questions, which are things the thread
-/// itself holds open. Generated from live state, never authored; empty when
-/// there are none.
 async fn open_questions_census(db: &LocalDb, job_id: &str, base_uri: &str, now: i64) -> String {
     let rows: Vec<_> = db
         .query_all(OWN_OPEN_QUESTIONS_SQL, (job_id.to_string(),), |row| {
@@ -2896,8 +2458,6 @@ async fn open_questions_census(db: &LocalDb, job_id: &str, base_uri: &str, now: 
         })
         .into_iter()
         .filter_map(|(segment, questions, created_at, background, until)| {
-            // A row with no segment has no address to point at; listing one
-            // would hand the reader a URI that resolves to nothing.
             let Some(uri) = segment.as_deref().and_then(|segment| {
                 cairn_core::internal::authorization::prompts::question_uri_under_home(
                     base_uri, segment,
@@ -2952,13 +2512,6 @@ async fn open_questions_census(db: &LocalDb, job_id: &str, base_uri: &str, now: 
     out
 }
 
-/// Oldest first again: the newest observation of a check name replaces the
-/// one before it, so each child ends with one current observation per check,
-/// named by where it sits in its job's ledger and judged afterwards
-/// ([`job_observation_verdicts`]). Read from `idx_check_result_observations_job`
-/// alone; an observation's row carries its output tail.
-///
-/// [`job_observation_verdicts`]: cairn_core::internal::execution::checks_status::job_observation_verdicts
 const CHILD_CHECKS_SQL: &str = concat!(
     "SELECT child.id, o.check_name, o.job_id, o.ran_at
        FROM issues child INDEXED BY idx_issues_parent_thread_id
@@ -2971,8 +2524,6 @@ const CHILD_CHECKS_SQL: &str = concat!(
       ORDER BY o.ran_at ASC"
 );
 
-/// The hot half of the child activity statements: run `r`'s last-written
-/// event's timestamp.
 macro_rules! child_run_newest_event {
     () => {
         "(SELECT e.timestamp FROM events e INDEXED BY idx_events_run_sequence
@@ -2981,19 +2532,6 @@ macro_rules! child_run_newest_event {
     };
 }
 
-/// Each unresolved child run's last-written event, one row per run: one reverse
-/// seek of `idx_events_run_sequence`, which has to be named, because left to choose the
-/// planner takes `idx_events_run_id` and sorts the run's whole history. Events
-/// are numbered as they are written, and a stamp can lag its neighbour, so this
-/// can read a second behind the run's largest timestamp (2 of 40 sampled runs on
-/// 11-03). The census renders this as an age, where that does not show.
-/// `MAX(e.timestamp)` read every event of every run instead: 13.9 s cold for the
-/// 1,223 runs under a 298-child thread on the 11-03 clone.
-///
-/// A run whose execution was archived has no hot events (a child reopened after
-/// an earlier execution of it was archived still has those runs), so its time
-/// is its catalog mapping's `last_event_at`, two primary-key seeks, ahead of the
-/// hot seek. A team replica has no catalog and reads [`CHILD_ACTIVITY_HOT_SQL`].
 const CHILD_ACTIVITY_SQL: &str = concat!(
     "SELECT child.id,
             COALESCE(
@@ -3013,7 +2551,6 @@ const CHILD_ACTIVITY_SQL: &str = concat!(
     )
 );
 
-/// [`CHILD_ACTIVITY_SQL`] on a database with no history catalog.
 const CHILD_ACTIVITY_HOT_SQL: &str = concat!(
     "SELECT child.id, ",
     child_run_newest_event!(),
@@ -3028,10 +2565,6 @@ const CHILD_ACTIVITY_HOT_SQL: &str = concat!(
     )
 );
 
-/// The child activity statement this database can run: a team replica has no
-/// history catalog, and [`archived_run_sql`] is constant false exactly there.
-///
-/// [`archived_run_sql`]: cairn_core_base::storage::events::history::archived_run_sql
 fn child_activity_sql(db: &LocalDb) -> &'static str {
     if cairn_core_base::storage::events::history::archived_run_sql(db, "r.id") == "0" {
         CHILD_ACTIVITY_HOT_SQL
@@ -3040,9 +2573,6 @@ fn child_activity_sql(db: &LocalDb) -> &'static str {
     }
 }
 
-/// One census statement, bound to `thread_id`, on its own pooled read. `row`
-/// maps each row, `Ok(None)` skipping one the census has no use for. The
-/// connection is released before the caller assembles anything from the rows.
 #[track_caller]
 fn thread_rows<'s, T, F>(
     db: &'s LocalDb,
@@ -3072,70 +2602,37 @@ where
     })
 }
 
-/// Where one child issue stands at composition time.
-///
-/// Every field is read live. None of it is new state: it is the same data an
-/// issue read returns, assembled into one line so a resumed thread does not have
-/// to fetch five issues to learn what Cairn already knows.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ChildStatus {
     uri: String,
     title: String,
     status: String,
-    /// The newest execution's top-level nodes, in creation order.
     nodes: Vec<(String, String)>,
-    /// Failed current nodes remain visible when history drops its detail block.
     failures: Vec<String>,
     pr: Option<(i64, String)>,
-    /// The newest verdict per check name across this child's jobs.
-    /// Each check's newest observation, judged.
     checks: Vec<(
         String,
         cairn_core::internal::execution::checks_status::VerdictState,
     )>,
     unanswered_questions: i64,
     last_activity_at: Option<i64>,
-    /// When the child reached its resolution, which is what orders resolved
-    /// children. Its facets above are read only while it is not merged or closed.
     resolved_at: Option<i64>,
-    /// The title of the report a `done` child resolved with, so the census
-    /// says what the work produced without a read.
     done_report: Option<String>,
-    /// One gate-census line per held execution (`exec N — held, waiting on
-    /// ...`). A child whose only execution is held derives Backlog and has no
-    /// nodes, so without these it would read exactly like a child nobody
-    /// started.
     held: Vec<String>,
-    /// One census line per gated execution that can never start (`exec N —
-    /// won't start: superseded by exec M`). Detail only: such an execution
-    /// is not something the child waits on, so it earns no `held` marker and
-    /// does not keep a failed child live.
     wont_start: Vec<String>,
-    /// Gated artifacts waiting on their approver (`execution::approvals`).
     approvals: Vec<CensusApproval>,
-    /// Nodes whose turn ended without the output they owe
-    /// (`execution::missing_output`). Nobody approves these; the mark says why
-    /// the node stopped.
     missing_outputs: Vec<CensusMissingOutput>,
 }
 
-/// One node blocked because its turn ended without the output it owes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CensusMissingOutput {
-    /// The node it holds, as the node facet names it.
     node: String,
-    /// What is missing: `plan`, `create-pr`, `output`.
     what: String,
-    /// When the turn that owed it ended.
     since: i64,
-    /// The node was steered once for it and ended another turn without it
-    /// (`execution::handoff_followup`): nothing will resume it automatically.
     unhanded: bool,
 }
 
 impl CensusMissingOutput {
-    /// `no plan · 3d 2h 5m`. No `stale` and no approver: nothing is waiting on
-    /// anyone, so the age alone says how long the node has been stopped.
     fn facet(&self, now: i64) -> String {
         let age =
             cairn_core::internal::clock::format_elapsed(now.saturating_sub(self.since).max(0));
@@ -3146,22 +2643,13 @@ impl CensusMissingOutput {
     }
 }
 
-/// One gated artifact a child's node waits on its approver for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct CensusApproval {
-    /// The node it holds, as the node facet names it.
     node: String,
-    /// What waits: `plan`, `create-pr`.
     what: String,
-    /// `None` when the reader approves it. The census lists a thread's own
-    /// children, and a thread-parented child's gate routes to that thread's
-    /// session, so the reader is the approver unless the child also has a
-    /// parent issue, whose coordinator approves it instead (named by its
-    /// short reference). An operator approver cannot occur for a live reader.
     approver: Option<String>,
     artifact_uri: String,
     pending_since: i64,
-    /// The open deferral's clauses, rendered as a held gate's are.
     deferred_until: Option<String>,
 }
 
@@ -3174,10 +2662,6 @@ impl CensusApproval {
         self.deferred_until.is_some()
     }
 
-    /// `plan awaiting you · 3d 2h`, `plan deferred until issue … merged · 72d`,
-    /// `plan awaiting you · 12d · stale`. The age uses the
-    /// same formatter as `active … ago`; `stale` is factual and last, and never
-    /// on a deferred gate, whose cause is its explanation.
     fn facet(&self, now: i64) -> String {
         let waited = now.saturating_sub(self.pending_since).max(0);
         let age = cairn_core::internal::clock::format_elapsed(waited);
@@ -3193,36 +2677,20 @@ impl CensusApproval {
     }
 }
 
-/// Statuses that end an issue. A child in one of these is history: its turns may
-/// be compacted into a chapter, and its census line carries no live detail.
 const TERMINAL_ISSUE_STATUSES: [&str; 4] = ["merged", "closed", "done", "failed"];
 
 impl ChildStatus {
-    /// Whether this child is live work rather than history. A failed child
-    /// with a held rerun is waiting on its gates, not finished: it keeps its
-    /// detail lines, stays out of the resolved-history cap, and keeps its
-    /// turns out of era compaction.
     fn is_open(&self) -> bool {
         !TERMINAL_ISSUE_STATUSES.contains(&self.status.as_str())
             || (self.status == "failed" && !self.held.is_empty())
     }
 
-    /// Whether the child's resolution ended its work (merged, closed, done).
-    /// Narrower than `!is_open`: a failed child is history to a seed but still
-    /// something a reader of the thread's root has to act on.
     fn is_resolved(&self) -> bool {
         matches!(self.status.as_str(), "merged" | "closed" | "done")
     }
 
-    /// The one line that addresses a child: where it lives, where it stands,
-    /// what it is. Every census renders this; what a census decides is whether
-    /// an open child also gets its detail block underneath.
     fn census_line(&self) -> String {
-        // The held marker rides on the address line, not the detail block, so
-        // a collapsed census that drops detail still says a child is held.
         let held = if self.held.is_empty() { "" } else { " · held" };
-        // The collapsed census keeps the approval marker too. A gate someone
-        // can act on takes precedence over one waiting on a cause.
         let approval_marker =
             if let Some(approval) = self.approvals.iter().find(|a| !a.is_deferred()) {
                 format!(" · awaiting {}", approval.who())
@@ -3235,7 +2703,6 @@ impl ChildStatus {
             } else {
                 String::new()
             };
-        // A node stopped on a missing output is the same kind of fact again.
         let blocked = self
             .missing_outputs
             .first()
@@ -3265,10 +2732,6 @@ impl ChildStatus {
         )
     }
 
-    /// The facets of a live child, in the order a thread asks about them: who is
-    /// working it, whether a PR is out, whether the checks are green, whether it
-    /// is blocked on the user, and when it last moved. An absent facet is
-    /// omitted rather than rendered empty — "no PR" is not news.
     fn detail_line(&self, now: i64) -> String {
         let mut facets: Vec<String> = Vec::new();
         if !self.nodes.is_empty() {
@@ -3276,8 +2739,6 @@ impl ChildStatus {
                 self.nodes
                     .iter()
                     .map(|(name, status)| {
-                        // A node whose gated artifact waits is not running,
-                        // whatever its job row says: it gets its own glyph.
                         let icon = if self.approvals.iter().any(|a| a.node == *name) {
                             "⏸"
                         } else if status == "not_launched" {
@@ -3297,7 +2758,6 @@ impl ChildStatus {
         if let Some(checks) = self.check_summary() {
             facets.push(checks);
         }
-        // Blocked on the user: approvals first, then questions.
         for approval in &self.approvals {
             facets.push(approval.facet(now));
         }
@@ -3316,16 +2776,12 @@ impl ChildStatus {
                     "active {} ago",
                     cairn_core::internal::clock::format_elapsed(elapsed)
                 ),
-                // Sub-minute precision is noise here for the same reason it is at
-                // a turn boundary: it implies accuracy nothing acts on.
                 false => "active just now".to_string(),
             });
         }
         facets.join(" · ")
     }
 
-    /// Check state as a count plus the names that are red, because the count
-    /// alone tells a thread something is wrong without telling it what.
     fn check_summary(&self) -> Option<String> {
         if self.checks.is_empty() {
             return None;
@@ -3352,11 +2808,6 @@ impl ChildStatus {
     }
 }
 
-/// Render the census. Open children carry their full detail line; a terminal
-/// child collapses to one line, because its detail is history and the table of
-/// contents below already addresses it. Without that asymmetry a thread with
-/// forty merged children would pay two lines each, forever, for state nothing
-/// acts on.
 fn render_children(children: &[ChildStatus], now: i64) -> String {
     let mut out = String::from("## Children\n\n");
     out.push_str(CHILDREN_NOTICE);
@@ -3387,7 +2838,6 @@ fn render_children(children: &[ChildStatus], now: i64) -> String {
     out
 }
 
-/// A child's address line, and with `detail` the live-state block beneath it.
 fn census_entry(child: &ChildStatus, now: i64, detail: bool) -> String {
     let mut out = child.census_line();
     if !detail {
@@ -3397,8 +2847,6 @@ fn census_entry(child: &ChildStatus, now: i64, detail: bool) -> String {
     if !facets.is_empty() {
         out.push_str(&format!("  {facets}\n"));
     }
-    // The one census facet that is an action for the reader: the address to
-    // confirm, so approving is a copy rather than a read.
     for approval in child
         .approvals
         .iter()
@@ -3412,19 +2860,12 @@ fn census_entry(child: &ChildStatus, now: i64, detail: bool) -> String {
     out
 }
 
-/// Live children in the order a reader picks one up: the work that moved last
-/// first. The sort is stable, so children with no recorded activity keep issue
-/// order after every child that has some.
 fn most_recently_active_first(children: &mut [&ChildStatus]) {
     children.sort_by_key(|child| std::cmp::Reverse(child.last_activity_at));
 }
 
-/// Which of a thread's children its root read lists: the `children` query key
-/// on `cairn://p/{project}/{name}`. Both the children census and the child
-/// branch table follow it, so the two sections always describe one set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum ChildSelection {
-    /// Unresolved children only; resolved ones fold into a count line.
     #[default]
     Live,
     Resolved,
@@ -3443,7 +2884,6 @@ impl ChildSelection {
         }
     }
 
-    /// The same selection as a predicate over an `issues` row aliased `i`.
     pub(crate) fn issue_predicate(self) -> &'static str {
         match self {
             Self::Live => concat!(
@@ -3461,13 +2901,6 @@ impl ChildSelection {
     }
 }
 
-/// The `## Children` section of a thread's root read, from the same census a
-/// rebuilt thread session is seeded with.
-///
-/// The root is a jumping-off point, not a history: by default it lists the
-/// unresolved children with their live detail, most recently active first, and
-/// counts the resolved ones on one line whose address lists them. A long-lived
-/// thread's resolved children outnumber its live ones by hundreds.
 pub(crate) async fn render_root_children(
     db: &LocalDb,
     thread_id: &str,
@@ -3536,18 +2969,6 @@ fn render_root_census(
     out
 }
 
-/// Assemble every child issue's live status.
-///
-/// Each statement takes its own pooled read, so a thread's whole census is never
-/// one snapshot: a child's line can be a moment newer than the list it sits in,
-/// which a census read live at composition already allows. Its cost follows one
-/// row per child and the unresolved children's work, not the size of the tables
-/// it reads.
-///
-/// Enumerating the children is strict: a census that silently omits one is the
-/// staleness this block exists to remove. Enriching them is best-effort — a
-/// facet that cannot be read is left off the line, which is what the renderer
-/// does for a facet that simply does not exist.
 async fn load_children(
     db: &LocalDb,
     thread_id: Option<&str>,
@@ -3558,8 +2979,6 @@ async fn load_children(
     };
     let mut children: Vec<ChildStatus> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
-    // A child that also has a parent issue is approved by that issue's
-    // coordinator, not by the reading thread.
     let mut approvers: HashMap<String, String> = HashMap::new();
 
     let enumerated = thread_rows(db, CHILDREN_SQL, thread_id, |row| {
@@ -3602,9 +3021,6 @@ async fn load_children(
             missing_outputs: Vec::new(),
         });
     }
-    // A merged or closed child's resolution already ended its work; a gated
-    // execution or artifact left on it is not something to wait on, and its
-    // history line already says the child is done.
     let unresolved: Vec<String> = at
         .iter()
         .filter(|(_, index)| !children[**index].is_resolved())
@@ -3614,9 +3030,6 @@ async fn load_children(
         return Ok(children);
     }
 
-    // Held executions are read strictly, like the enumeration itself: a held
-    // child produces no attention on its own, so the census line is the only
-    // place a thread learns it is waiting.
     let ids = unresolved.clone();
     let gated = read_resource(db, move |conn| {
         Box::pin(async move {
@@ -3639,8 +3052,6 @@ async fn load_children(
         }
     }
 
-    // Nodes stopped on a missing output: a seek of blocked top-level jobs,
-    // then each one's facts. Best-effort like the facets below.
     let scope =
         cairn_core::internal::execution::approvals::ApprovalScope::Issues(unresolved.clone());
     if let Ok(blocked) = read_resource(db, move |conn| {
@@ -3664,8 +3075,6 @@ async fn load_children(
         }
     }
 
-    // Gated artifacts waiting on their approver: one keyed read, index-only on
-    // artifacts. Best-effort like the facets below.
     let scope = cairn_core::internal::execution::approvals::ApprovalScope::Issues(unresolved);
     if let Ok(approvals) = read_resource(db, move |conn| {
         Box::pin(async move {
@@ -3693,9 +3102,6 @@ async fn load_children(
         }
     }
 
-    // The facets are best-effort: a facet that cannot be read leaves its
-    // field empty rather than failing the census, and a row missing a field
-    // the line needs is skipped.
     let nodes = thread_rows(db, CHILD_NODES_SQL, thread_id, |row| {
         Ok(
             match (row.text(0), row.opt_text(1), row.text(2), row.text(3)) {
@@ -3711,9 +3117,6 @@ async fn load_children(
     for (issue_id, name, status, job_id) in nodes {
         if let Some(child) = at.get(&issue_id).map(|index| &mut children[*index]) {
             if status == "failed" {
-                // The node rows have released their connection. Read only this
-                // failed job's bounded evidence on a separate short pooled read,
-                // never an issue-wide scan of snapshot-carrying executions.
                 let reason = read_resource(db, move |conn| {
                     Box::pin(async move {
                         cairn_attention::delivery::job_failure_reason_conn(conn, &job_id)
@@ -3771,7 +3174,6 @@ async fn load_children(
     })
     .await
     .unwrap_or_default();
-    // Each child's newest observation per check, then each judged once.
     let mut newest: Vec<(usize, String, String, i64)> = Vec::new();
     for (issue_id, name, job_id, ran_at) in checks {
         let Some(&index) = at.get(&issue_id) else {
@@ -3803,8 +3205,6 @@ async fn load_children(
         }
     }
 
-    // Last activity is the newest event under the child, not `issues.updated_at`:
-    // patching an issue's labels is not the work moving.
     let activity = thread_rows(db, child_activity_sql(db), thread_id, |row| {
         Ok(match (row.text(0), row.opt_i64(1)) {
             (Ok(issue_id), Ok(Some(timestamp))) => Some((issue_id, timestamp)),
@@ -3822,41 +3222,18 @@ async fn load_children(
     Ok(children)
 }
 
-// ── Non-thread seeds ───────────────────────────────────────────────────────────
-
-/// Framing for the pointers. The plan state lives in these documents and not in
-/// the seed, so the seed says so rather than letting a turn below stand in for it.
 const WORKING_DOCUMENTS_NOTICE: &str =
     "_Your plan state lives in these, not in this seed. Re-read them before acting._";
 
 const EARLIER_TURNS_NOTICE: &str = "_One line per stretch of conversation, each starting where a message reached you, with the address that reads it in full. Read a range only when it bears on what you are doing now: re-reading costs more than it saves unless the range is load-bearing._";
 
-/// The share of a node seed's budget, in percent, the table of contents may
-/// claim from the verbatim window once the whole history no longer fits. The
-/// newest turns are the one part of a seed no address carries as cheaply, so
-/// they keep the rest.
 const NODE_TOC_SHARE: usize = 25;
 
-/// Compose the seed a non-thread node's rebuilt session starts from: pointers to
-/// its working documents, a table of contents of the turns that did not fit, and
-/// the newest turns verbatim, all within `budget_tokens` as [`seed_tokens`]
-/// measures it.
-///
-/// An issue's node has an objective and an ending, but one that lives long — a
-/// coordinator running for days — accumulates history exactly as a thread does,
-/// and a seed that carries all of it opens the next session as full as the one
-/// it replaced. A node has no record, eras, or children, and nothing here persists:
-/// every composition reads the transcript afresh, so the table of contents is
-/// derived each time rather than carried between generations.
-///
-/// `Ok(None)` when no transcript rows could be loaded. That is not evidence of an
-/// empty history, so the caller settles it with a direct count.
 pub(crate) async fn compose_node_seed(
     db: &LocalDb,
     job: &cairn_core::db_records::DbJob,
     budget_tokens: usize,
 ) -> Result<Option<NodeSeed>, String> {
-    // As in the thread composer: no connection outlives the small reads.
     let events = load_job_events_ordered(db, &job.id)
         .await
         .map_err(|error| {
@@ -3892,9 +3269,6 @@ pub(crate) async fn compose_node_seed(
                 status: &coordinates.status,
             },
         ),
-        // Every node that can run resolves a home URI, so this is a job Cairn
-        // cannot address canonically. Its agent can still reach its own
-        // documents and transcript relative to itself.
         None => (
             "cairn:~".to_string(),
             DigestMeta {
@@ -3917,7 +3291,6 @@ pub(crate) async fn compose_node_seed(
     )))
 }
 
-/// The documents, pointers, and turns of a node seed, fitted to `budget`.
 fn compose_node_body(
     budget: usize,
     documents: &str,
@@ -3926,8 +3299,6 @@ fn compose_node_body(
     meta: &DigestMeta<'_>,
 ) -> NodeSeed {
     let available = budget.saturating_sub(seed_tokens(documents));
-    // A history that fits whole needs no table of contents, and holding a share
-    // open for one would drop turns to protect space nothing uses.
     let whole = bounded_recent(blocks, available, chat_uri, meta, usize::MAX);
     let (recent, toc) = if whole.selected.first() == Some(&0) {
         (whole, String::new())
@@ -3959,10 +3330,6 @@ fn compose_node_body(
         };
     }
 
-    // Sections measured apart do not quite sum to the whole, and pointers past
-    // the budget leave nothing to apportion. The table of contents collapses to
-    // the one line that addresses all of it, and a tokenizer cut is the last
-    // boundary, so no input shape produces an over-budget seed.
     let toc = earlier_turns(blocks, recent_start(&recent, blocks.len()), chat_uri, 0);
     let mut body = format!("{documents}{toc}{}", recent.section);
     if seed_tokens(&body) > budget {
@@ -3978,12 +3345,6 @@ fn recent_start(recent: &BoundedRecent, total: usize) -> usize {
     recent.selected.first().copied().unwrap_or(total)
 }
 
-/// The table of contents for turns `0..end`, fitted to `budget`.
-///
-/// The chapters are the thread planner's, with nothing marked and nothing open,
-/// so every turn below `end` lands in exactly one stretch bounded where a message
-/// reached the agent. The newest stretches render one line each; everything older
-/// collapses into the single marker that addresses it.
 fn earlier_turns(blocks: &[TurnBlock<'_>], end: usize, chat_uri: &str, budget: usize) -> String {
     if end == 0 {
         return String::new();
@@ -3994,16 +3355,12 @@ fn earlier_turns(blocks: &[TurnBlock<'_>], end: usize, chat_uri: &str, budget: u
         .map(|chapter| build_entry(chapter, blocks, &[], chat_uri))
         .collect();
 
-    // The most entries that fit, as the collapsed census is fitted. Only a
-    // measured candidate is accepted.
     let best = largest_fitting(0, entries.len(), |take| {
         seed_tokens(&render_earlier_turns(&entries, take, end, chat_uri)) <= budget
     });
     render_earlier_turns(&entries, best, end, chat_uri)
 }
 
-/// The newest `take` of `entries`, after one marker for every turn older than
-/// them. `entries` cover `0..end` contiguously.
 fn render_earlier_turns(entries: &[TocEntry], take: usize, end: usize, chat_uri: &str) -> String {
     let mut out = String::from("## Earlier turns\n\n");
     out.push_str(EARLIER_TURNS_NOTICE);
@@ -4031,8 +3388,6 @@ fn render_earlier_turns(entries: &[TocEntry], take: usize, end: usize, chat_uri:
     out
 }
 
-/// Where the node's own working documents are: the issue (or thread) it serves,
-/// its todos, and every artifact it has written.
 fn render_working_documents(
     coordinates: Option<&NodeCoordinates>,
     home: &str,
@@ -4062,9 +3417,6 @@ fn render_working_documents(
     out
 }
 
-/// The names of a node's artifacts. With `unchanged_since`, only those whose
-/// every version was written and last updated before it: a document revised
-/// after a replacement's cut may carry the replaced exchange's content.
 async fn artifact_names(
     conn: &cairn_db::storage::TrackedConnection,
     job_id: &str,
@@ -4097,12 +3449,8 @@ mod tests {
     const DONE_CHILD: &str = "cairn://p/prj/20";
     const OPEN_CHILD: &str = "cairn://p/prj/21";
 
-    /// Composition time for every test. The fixture's newest event is at 141, so
-    /// a child's last activity reads as a couple of hours old.
     const NOW: i64 = 10_000;
 
-    /// The era fold as it was written before the scan: weigh the whole live
-    /// history, then take from the oldest turn.
     fn whole_history_fold_end(
         weights: &[usize],
         live_start: usize,
@@ -4340,9 +3688,6 @@ mod tests {
         render_thread_record(&record(tenets), &ranked).text
     }
 
-    /// A thread that has proposed hundreds of tenets — post-monitor's shape —
-    /// carries a bounded tenet section, and says how many it left out and
-    /// where they are. Without the caps this renders every one of them.
     #[test]
     fn hundreds_of_tenets_render_within_bounded_sections_with_overflow_pointers() {
         let statement = |number: i64| {
@@ -4402,13 +3747,11 @@ mod tests {
             )),
             "{index}"
         );
-        // The newest unshown tenet leads the index.
         assert!(
             index.contains(&format!("- #{} · approved · ", 520 - shown_full)),
             "{index}"
         );
 
-        // The section weights account for the whole record, tenet by section.
         let sections = rendered.sections;
         assert_eq!(
             sections.intent
@@ -4590,10 +3933,6 @@ mod tests {
         assert!(seed_tokens(journal) <= JOURNAL_BUDGET_TOKENS + 10);
     }
 
-    /// A thread with fourteen turns: four old ones behind the recency window,
-    /// then ten recent. Of the four old turns, one is plain conversation, two
-    /// discuss a child that has since merged, and one touches a child that is
-    /// still open.
     struct ThreadFixture {
         db: LocalDb,
         thread_id: String,
@@ -4610,13 +3949,10 @@ mod tests {
     async fn thread_fixture(name: &str) -> ThreadFixture {
         let db = migrated_test_db(name).await;
         let thread_id = format!("seed-{}", uuid::Uuid::new_v4());
-        // Redirects are keyed by thread id. Each fixture owns an id and path
-        // that no parallel fixture can re-point or write into.
         cairn_core_base::threads::store::use_test_path(
             &thread_id,
             tempfile::tempdir().unwrap().keep().join("thread.db"),
         );
-        // A thread mints its store at creation, before composing its seed.
         cairn_core_base::threads::store::open(&thread_id)
             .await
             .unwrap();
@@ -4643,9 +3979,7 @@ mod tests {
         .await
         .unwrap();
 
-        // Turn 1: plain conversation, no child in it.
         turn(&db, 1, "Shape of the executor protocol. We should settle on lease-based residency before anything else.", None).await;
-        // Turns 2 and 3: one merged child, worked across two turns.
         turn(
             &db,
             2,
@@ -4660,7 +3994,6 @@ mod tests {
             Some("MERGED_CHILD_TURN_THREE"),
         )
         .await;
-        // Turn 4: touches a child that has NOT resolved.
         turn(
             &db,
             4,
@@ -4728,8 +4061,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Move the job onto a successor session, which is what makes a persisted
-    /// generation applied.
     async fn rotate_session(db: &LocalDb, session_id: &str) {
         db.execute(
             "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
@@ -4755,7 +4086,6 @@ mod tests {
                 child_issue_uri: DONE_CHILD.to_string(),
                 child_title: "Running panel for the executor fleet".to_string(),
                 final_status: "merged".to_string(),
-                // Between turn 3, where the child is worked, and turn 4.
                 marked_at: 35,
             },
         )
@@ -4763,7 +4093,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Patch the fixture thread's intent row, as `cairn:~/db/intent/1` does.
     async fn write_intent(thread_id: &str, intent: &str) {
         cairn_core_base::threads::store::open(thread_id)
             .await
@@ -4776,7 +4105,6 @@ mod tests {
             .unwrap();
     }
 
-    /// Append one row to the fixture thread's journal.
     async fn append_journal(thread_id: &str, kind: &str, note: &str) {
         cairn_core_base::threads::store::open(thread_id)
             .await
@@ -4793,8 +4121,6 @@ mod tests {
     async fn a_composed_seed_uses_eras_and_a_token_budget_without_rendering_chapters() {
         let db = thread_fixture("thread-seed-compose.db").await;
         mark_done_child(&db).await;
-        // A child the era mentions but whose resolution lands after the era's
-        // last event: crediting it would put a later fact into this history.
         compaction::mark_child_terminal(
             &db,
             THREAD_JOB,
@@ -4815,9 +4141,6 @@ mod tests {
         .await;
         append_journal(&db.thread_id, "question", "Who owns lease renewal?").await;
 
-        // A budget the composed seed can actually honor. At 300 this fixture
-        // costs more than the bound it is given, so what it demonstrated was the
-        // gap that bound had rather than the policy inside it.
         let seed = compose_thread_seed_with_policy(
             &db,
             THREAD_JOB,
@@ -4850,13 +4173,9 @@ mod tests {
             .collect();
         assert_eq!(credited, vec!["i-done"]);
         assert!(!era.summary.contains(OPEN_CHILD));
-        // Not consuming the late mark is what keeps it for a later era.
         assert_eq!(seed.consumed_child_issue_ids, vec!["i-done".to_string()]);
     }
 
-    /// Give the open child everything a live child accumulates: a running
-    /// execution, a pull request, a red check beside green ones, an unanswered
-    /// question, and recent activity.
     async fn make_open_child_live(db: &LocalDb) {
         db.execute_script(
             "INSERT INTO executions(id, recipe_id, issue_id, project_id, status, started_at, seq, lifecycle)
@@ -4891,9 +4210,6 @@ mod tests {
         }
     }
 
-    /// One check observation against the open child's build node. Written with an
-    /// id derived from an incrementing clock so the newest verdict per check name
-    /// is unambiguous.
     async fn observe_check(db: &LocalDb, check_name: &str, verdict: &str) {
         static RAN_AT: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(100);
         let ran_at = RAN_AT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -4911,9 +4227,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A failed child with a held rerun is waiting, not history: it keeps its
-    /// gate lines and is never cut by the resolved-history cap, however many
-    /// finished children sort ahead of it.
     #[tokio::test]
     async fn a_failed_child_with_a_held_rerun_is_live_not_history() {
         use cairn_core::internal::execution::gates::census::test_support::{
@@ -4949,9 +4262,6 @@ mod tests {
         );
     }
 
-    /// A child whose planner waits on the reader to confirm its plan, its job
-    /// stored `running` as cairn/4527's was. The plan was written `age` seconds
-    /// before `now`; with `deferred_until` the reader deferred it on issue 22.
     async fn child_with_pending_plan(db: &LocalDb, now: i64, age: i64, deferred: bool) {
         let written = now - age;
         db.execute_script(format!(
@@ -4998,8 +4308,6 @@ mod tests {
         assert!(!seed.content.contains("Planner ◐"), "{}", seed.content);
     }
 
-    /// A child whose planner ended its turn `age` seconds before `now` without
-    /// writing its plan, its job stored `blocked`.
     async fn child_with_missing_plan(db: &LocalDb, now: i64, age: i64) {
         cairn_core::internal::execution::missing_output::testing::seed_blocked_planner(
             db,
@@ -5017,9 +4325,6 @@ mod tests {
         .unwrap();
     }
 
-    /// cairn/5960: a planner whose turn ended without its plan is marked on
-    /// the address line and in its detail, with no approver and no confirm
-    /// line, because nobody can approve a plan that was never written.
     #[tokio::test]
     async fn the_census_marks_a_childs_missing_plan() {
         let db = thread_fixture("thread-seed-missing-output.db").await;
@@ -5043,10 +4348,6 @@ mod tests {
         assert!(!seed.content.contains("stale"), "{}", seed.content);
     }
 
-    /// cairn/5960: the missing-output mark is read, never sent. A planner
-    /// driven to Blocked through the real sweep, then read through every
-    /// surface that marks it, now and a month later, produces no message, no
-    /// attention push and no new turn or run (no re-prompt).
     #[tokio::test]
     async fn a_missing_output_block_sends_nothing_now_or_a_month_later() {
         use cairn_core::internal::orchestrator::OrchestratorBuilder;
@@ -5062,7 +4363,6 @@ mod tests {
         );
         let now = NOW + 100 * DAY;
         child_with_missing_plan(&db, now, 3600).await;
-        // The sweep has not yet seen the turn end: the job still reads running.
         db.execute(
             "UPDATE jobs SET status = 'running' WHERE id = 'job-planner'",
             (),
@@ -5248,7 +4548,6 @@ mod tests {
         let seed = compose_thread_seed(&db, THREAD_JOB, now).await.unwrap();
         assert_deferred_plan_census(&seed.content, "3d 2h 5m");
 
-        // Pin the census's reading of a latched row; the sweep's own tests cover latching.
         db.execute(
             "UPDATE ask_conditions
                 SET fired_at = ?1, fired_kind = 'satisfied',
@@ -5287,8 +4586,6 @@ mod tests {
         assert_deferred_plan_census(&content, "72d");
     }
 
-    /// A check whose newest observation is no verdict is counted and named
-    /// apart from both the passing and the failing ones.
     #[test]
     fn the_census_counts_and_names_unverified_checks_apart() {
         use cairn_core::internal::execution::checks_status::VerdictState;
@@ -5364,8 +4661,6 @@ mod tests {
         );
     }
 
-    /// A thread child that also has a parent issue is approved by that issue's
-    /// coordinator: the census names it, and offers the reader no confirm line.
     #[tokio::test]
     async fn an_approval_owed_to_a_parent_issue_names_it() {
         let db = thread_fixture("thread-seed-parent-approver.db").await;
@@ -5391,9 +4686,6 @@ mod tests {
         );
     }
 
-    /// A node claimed `running` with no run is not active work: its launch is
-    /// still being prepared, or a restart cut it off before any run existed.
-    /// The census says it has not launched rather than drawing it running.
     #[tokio::test]
     async fn a_claimed_node_with_no_run_reads_as_not_launched() {
         let db = thread_fixture("thread-seed-not-launched.db").await;
@@ -5434,9 +4726,6 @@ mod tests {
 
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
 
-        // The live child carries every facet a thread would otherwise re-read it
-        // to learn, and reads its nodes from the NEWEST execution: the failed
-        // builder of the superseded attempt is not where this work stands.
         assert!(
             seed.content.contains(
                 "- `cairn://p/prj/21` **active** · Lease renewal backoff\n  \
@@ -5447,8 +4736,6 @@ mod tests {
             seed.content
         );
 
-        // A finished child collapses to one line. Its detail is history, and the
-        // table of contents below already addresses it.
         assert!(
             seed.content.contains(
                 "- `cairn://p/prj/20` **merged** · Running panel for the executor fleet\n"
@@ -5457,7 +4744,6 @@ mod tests {
             seed.content
         );
 
-        // The record opens the seed; the census sits between it and the eras.
         assert!(seed.content.starts_with("## Intent\n"), "{}", seed.content);
         let journal = seed.content.find("## Journal").expect("a journal section");
         let children = seed
@@ -5589,12 +4875,7 @@ mod tests {
         assert_eq!(db.live_connections(), 0);
     }
 
-    /// The part of a composed seed the budget governs. The record sits outside
-    /// it under budgets of its own, so measuring it here would be measuring
-    /// what this bound does not claim.
     fn body_below_record(content: &str) -> &str {
-        // Whichever generated section comes first. Under a budget too small for
-        // the census the body opens at a later header, or is empty outright.
         ["## Children", "## Eras", "## Recent"]
             .iter()
             .filter_map(|header| content.find(header))
@@ -5602,8 +4883,6 @@ mod tests {
             .map_or("", |at| &content[at..])
     }
 
-    /// Live open children, each carrying the facets a live child accumulates.
-    /// A census line without them is not the line that costs anything.
     async fn many_live_open_children(db: &LocalDb, count: i64) {
         for n in 0..count {
             let issue = format!("i-many-{n}");
@@ -5629,9 +4908,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_census_too_large_for_the_budget_collapses_without_losing_a_child() {
-        // The census is framing every rebuilt turn pays for, so an unbounded one
-        // is unbounded forever. Twenty live children in full detail outweigh
-        // this budget; the same twenty as one addressable line each do not.
         let db = thread_fixture("thread-seed-oversized-census.db").await;
         many_live_open_children(&db, 20).await;
         write_intent(
@@ -5650,14 +4926,11 @@ mod tests {
                 .unwrap();
         let body = body_below_record(&seed.content);
 
-        // Measured the way production measures, not by a bytes-over-four guess.
         assert!(
             seed_tokens(body) <= policy.budget_tokens,
             "the composed seed exceeded its own budget at {} tokens:\n{body}",
             seed_tokens(body)
         );
-        // Collapsing costs detail, never a child: each one still carries the URI
-        // the detail is one read away at.
         for number in 100..120 {
             assert!(
                 body.contains(&format!("`cairn://p/prj/{number}`")),
@@ -5665,7 +4938,6 @@ mod tests {
             );
         }
 
-        // Without this, a fixture that was never oversized would pass silently.
         let generous = compose_thread_seed_with_policy(
             &db,
             THREAD_JOB,
@@ -5686,9 +4958,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_newest_turn_larger_than_the_budget_is_cut_rather_than_dropped() {
-        // One turn carrying a large read outweighs the whole budget. The recency
-        // floor would pass it straight through, and dropping it would hand the
-        // thread a seed with no present in it.
         let db = thread_fixture("thread-seed-oversized-turn.db").await;
         write_intent(
             &db.thread_id,
@@ -5733,11 +5002,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_budget_below_its_own_framing_falls_back_and_still_holds() {
-        // The terminal boundary, reached when the section headers that introduce
-        // a seed do not themselves fit. Nothing here survives as content worth
-        // reading, which is exactly why the only thing asserted is the bound: it
-        // is the one property that must hold for every input, including inputs no
-        // caller should ever pass.
         let db = thread_fixture("thread-seed-budget-below-framing.db").await;
         make_open_child_live(&db).await;
         write_intent(
@@ -5746,8 +5010,6 @@ mod tests {
         )
         .await;
 
-        // Below the tokenizer's own message framing no string can qualify, the
-        // empty one included, so the sweep starts where the claim is meaningful.
         for budget in [seed_tokens(""), 12, 30, 60, 120, 240] {
             let seed = compose_thread_seed_with_policy(
                 &db,
@@ -5767,7 +5029,6 @@ mod tests {
                 "a budget of {budget} composed a {}-token body:\n{body}",
                 seed_tokens(body)
             );
-            // The intent is exempt, so it survives a budget that leaves nothing else.
             assert!(seed
                 .content
                 .contains("Getting the fleet onto lease-based residency."));
@@ -5776,8 +5037,6 @@ mod tests {
 
     #[tokio::test]
     async fn an_unmarked_child_is_never_folded_into_a_chapter() {
-        // Without the terminal mark, the same turns are conversation. They may be
-        // compacted as interstitial chapters, but never attributed to the child.
         let db = thread_fixture("thread-seed-unmarked.db").await;
 
         let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
@@ -5818,8 +5077,6 @@ mod tests {
         assert_eq!(lines.len(), 2, "{block}");
         assert!(!block.contains("Already answered"), "{block}");
 
-        // A rebuild opens a new session and run on the same job; the question
-        // asked in the old session keeps its address in the new seed.
         db.execute_script(
             "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
                VALUES ('sess-2','job-thread','claude','open',2,500,500);
@@ -5840,7 +5097,6 @@ mod tests {
         );
     }
 
-    /// Overwrite one fixture event's text with a canary.
     async fn set_event_text(db: &LocalDb, id: &str, text: &str) {
         db.execute(
             "UPDATE events SET data = ?2 WHERE id = ?1",
@@ -5850,8 +5106,6 @@ mod tests {
         .unwrap();
     }
 
-    /// Persist, at history revision 0 and from a session the job has left, a
-    /// generation minting the given eras and carrying the given chapters.
     async fn cache_before_replacement(
         db: &LocalDb,
         eras: &[(i64, i64, &str)],
@@ -5893,14 +5147,10 @@ mod tests {
         .unwrap();
     }
 
-    /// Install revision 1: the operator replaced turn 10's message, abandoning
-    /// turns 10–14, and the corrected message runs in its own turn.
     async fn install_turn_ten_replacement(db: &LocalDb) {
         let abandoned: Vec<String> = (10..=14)
             .flat_map(|turn| [format!("ev-{turn}-user"), format!("ev-{turn}-assistant")])
             .collect();
-        // The successor installation creates: its own session, run and turn,
-        // with the corrected event in that run.
         db.execute_script(
             "INSERT INTO sessions(id, job_id, backend, status, sequence, created_at, updated_at)
                VALUES ('sess-fix','job-thread','claude','open',2,200,200);
@@ -5947,10 +5197,6 @@ mod tests {
         }
     }
 
-    /// A replacement rewrites history from its cut on, so an era or chapter
-    /// composed before it is reused only where it ends before the first changed
-    /// turn. The superseded era stays persisted as audit; the seed never shows
-    /// it, the abandoned turn, or the chapter that summarized it.
     #[tokio::test]
     async fn a_thread_seed_never_reuses_cached_context_that_spans_a_replaced_message() {
         let db = thread_fixture("thread-seed-replaced-cache.db").await;
@@ -6004,9 +5250,6 @@ mod tests {
         assert_eq!(audit.len(), 2, "superseded eras remain the audit record");
     }
 
-    /// The replacement seed ends strictly before the replaced message and
-    /// carries nothing the replaced exchange could have written: not an era
-    /// folded over the cut, not the mutable record, not a child it created.
     #[tokio::test]
     async fn a_thread_replacement_seed_carries_only_the_prefix_and_pre_cut_context() {
         let db = thread_fixture("thread-replacement-seed.db").await;
@@ -6066,10 +5309,6 @@ mod tests {
         }
     }
 
-    /// Rebuilding a correction's unproven context reads the whole active
-    /// history at its installed revision: the correction once with what
-    /// preceded it, nothing it replaced, no mutable record. A read at another
-    /// revision is refused rather than composed.
     #[tokio::test]
     async fn a_thread_rebuilt_through_its_active_tip_carries_the_correction_once() {
         let db = thread_fixture("thread-replacement-active-tip.db").await;
@@ -6118,8 +5357,6 @@ mod tests {
 
     #[tokio::test]
     async fn the_intent_changes_the_seed_without_changing_the_chapters() {
-        // Authored intent and generated chapters are produced by different
-        // things, so editing one must not move the other.
         let db = thread_fixture("thread-seed-intent-independence.db").await;
         mark_done_child(&db).await;
         write_intent(&db.thread_id, "FIRST INTENT").await;
@@ -6177,13 +5414,6 @@ mod tests {
         );
     }
 
-    /// The incident's path end to end through real publication: a placement
-    /// delivered once is never re-announced by a restart, a re-application at
-    /// the same position, or an unrelated note; only a changed position is.
-    /// The unrelated note is itself a passive carrier obligation: it mints no
-    /// push or source row and wakes nothing, the seed previews it without
-    /// consuming it, and only a durable carrying event spends it, which a
-    /// reverted delivery gives back for redelivery.
     #[tokio::test]
     async fn delivered_placement_is_not_republished_across_boots_or_unrelated_notes() {
         use cairn_attention::push::{self, Boundary, PushReceipt, Wake};
@@ -6207,8 +5437,6 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let search = Arc::new(SearchIndex::open_or_create(dir.path().join("search")).unwrap());
         let (effect_tx, mut effects) = tokio::sync::mpsc::unbounded_channel();
-        // A boot is a fresh orchestrator over the same durable state. Installing
-        // fixture settings must not schedule work outside the publication under test.
         let boot = |effect_tx: Option<tokio::sync::mpsc::UnboundedSender<_>>| {
             let orch = OrchestratorBuilder::new(
                 Arc::new(DbState::new(db.clone(), search.clone())),
@@ -6224,7 +5452,6 @@ mod tests {
             });
             orch
         };
-        // One seat: x0 runs, x1 is queued 1, x2 is queued 2.
         for n in 30..=32 {
             let x = n - 30;
             db.execute_script(format!(
@@ -6286,8 +5513,6 @@ mod tests {
             .await
             .unwrap()
         };
-        // The thread's own source rows. Runs are scoped to the thread job so
-        // the first boot's settlement of the queued jobs cannot race them.
         let source_counts = || async {
             let mut counts = Vec::new();
             for sql in [
@@ -6301,8 +5526,6 @@ mod tests {
             }
             counts
         };
-        // Carry the one pending summary on a durable event, as a boundary
-        // does, and return the rendered boundary text it carried.
         let carry = |orch: &Orchestrator, event_id: &'static str, sequence: i64| {
             let db = db.clone();
             let orch = orch.clone();
@@ -6354,21 +5577,17 @@ mod tests {
             }
         };
 
-        // Placement at 2 is published once and stamped delivered.
         assert_eq!(publish(&orch).await, 1);
         assert_eq!(pending().await, "prj/32: queued 2");
         carry(&orch, "placement-carry", 2001).await;
         assert_eq!(publish(&orch).await, 0);
         assert!(settled().await);
 
-        // Boot: nothing is owed again, and the carrier stays acknowledged.
         orch = boot(Some(effect_tx.clone()));
         assert_eq!(publish(&orch).await, 0);
         assert!(pending().await.is_empty());
         assert!(settled().await);
 
-        // A re-application at the unchanged position leaves only already
-        // delivered placements: the empty summary settles, never stays owed.
         bump().await;
         assert_eq!(publish(&orch).await, 0);
         assert!(pending().await.is_empty());
@@ -6379,8 +5598,6 @@ mod tests {
         assert_eq!(passive::publish_pending_summaries(&orch).await.unwrap(), 0);
         assert!(settled().await);
 
-        // An unrelated note advances the generation as a carrier obligation:
-        // the worker mints no push and no source row, and wakes nothing.
         let before = source_counts().await;
         let pushes_before = push_count().await;
         let note = "prj/21: premise may have changed: see PR #42.";
@@ -6399,8 +5616,6 @@ mod tests {
         assert_eq!(source_counts().await, before);
         assert!(effects.try_recv().is_err());
 
-        // After a boot only the note is new, published once as a passive
-        // summary that waits for the next event boundary.
         orch = boot(Some(effect_tx.clone()));
         assert_eq!(publish(&orch).await, 1);
         assert_eq!(publish(&orch).await, 0);
@@ -6426,7 +5641,6 @@ mod tests {
         let summary: push::QueuePlacementSummary =
             serde_json::from_str(&pushes[0].content_ref).unwrap();
         assert_eq!(summary.text, note, "a delivered placement was replayed");
-        // The seed previews the owed note without consuming it.
         for _ in 0..2 {
             let seed = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
             assert!(seed.content.contains(note), "{}", seed.content);
@@ -6455,8 +5669,6 @@ mod tests {
         assert_eq!(publish(&orch).await, 0);
         assert!(settled().await);
 
-        // Reverting the carrying event owes the note again without a new
-        // publication, and a later boundary redelivers it.
         push::revert_delivery(&db, "note-carry").await.unwrap();
         assert_eq!(publish(&orch).await, 0);
         assert_eq!(pending().await, note);
@@ -6467,7 +5679,6 @@ mod tests {
         assert_eq!(source_counts().await, before);
         assert!(effects.try_recv().is_err());
 
-        // The issue ahead merges, so x2 really moves to 1: told exactly once.
         db.execute_script(
             "UPDATE issues SET status='merged',completed_at=5000,merged_at=5000 WHERE id='i-x1';",
         )
@@ -6483,8 +5694,6 @@ mod tests {
         assert!(!moved.contains("prj/31"), "{moved}");
         carry(&orch, "moved-carry", 2004).await;
 
-        // Notes still replay on later generations (a separate follow-up), so
-        // the last boot keeps the generation: the moved placement is not owed.
         orch = boot(Some(effect_tx.clone()));
         assert_eq!(publish(&orch).await, 0);
         assert!(pending().await.is_empty());
@@ -6495,12 +5704,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_seed_whose_rotation_failed_recomposes_identically_while_still_warm() {
-        // The end-to-end shape of the retry guarantee: persistence happens
-        // before rotation, so if the rotation fails the job is still on the same
-        // session. The next continuation must compose exactly what the first one
-        // did — same chapters, same folded marks, same size measurement — or the
-        // size trigger can never select again and the thread carries its whole
-        // live prefix until the one-hour expiry.
         let db = thread_fixture("thread-seed-retry-while-warm.db").await;
         mark_done_child(&db).await;
         let placement = cairn_attention::push::QueuePlacementSummary {
@@ -6543,7 +5746,6 @@ mod tests {
         )
         .await
         .unwrap();
-        // No rotation: the job stays on the session the seed was composed from.
 
         let retry = compose_thread_seed(&db, THREAD_JOB, NOW).await.unwrap();
 
@@ -6570,8 +5772,6 @@ mod tests {
 
     #[tokio::test]
     async fn a_nested_seed_event_never_re_expands() {
-        // A thread reseeds over and over, so a seed's body must not reappear
-        // inside the next seed; otherwise every compaction grows the one before.
         let db = thread_fixture("thread-seed-nested.db").await;
         insert_event(
             &db,
@@ -6606,8 +5806,6 @@ mod tests {
         assert!(compose_thread_seed(&db, THREAD_JOB, NOW).await.is_err());
     }
 
-    // ── Relevance ranking ────────────────────────────────────────────────────────
-
     const RANK_NOW: i64 = 1_800_000_000;
 
     #[test]
@@ -6616,8 +5814,6 @@ mod tests {
         assert_eq!(first_sentence(content), "Land the residency lease change");
     }
 
-    /// A project `prj` whose thread `topic` (the `projection()` thread) has a
-    /// sibling thread `other`.
     async fn relevance_db(name: &str) -> LocalDb {
         let db = migrated_test_db(name).await;
         db.execute_script(
@@ -6677,7 +5873,6 @@ mod tests {
             .collect()
     }
 
-    /// An open child of `topic`, whose vector stands for the thread's work.
     async fn open_child_uri(db: &LocalDb) -> String {
         db.execute_script(
             "INSERT INTO issues (id, project_id, number, title, status, parent_thread_id, created_at, updated_at)
@@ -6717,7 +5912,6 @@ mod tests {
             tenet(1, TenetStatus::Approved, "One"),
             tenet(2, TenetStatus::Approved, "Two"),
             tenet(3, TenetStatus::Approved, "Three, no vector yet"),
-            // Ties #1 on similarity; recent evidence lifts it ahead.
             with_recent_evidence(tenet(4, TenetStatus::Approved, "Four"), RANK_NOW - 86_400),
             tenet(5, TenetStatus::Declined, "Five"),
         ];
@@ -6727,7 +5921,6 @@ mod tests {
             "#11 is below the related floor; #5 is not approved"
         );
 
-        // Old evidence is no boost, so the tie falls back to number order.
         let mut stale = own.clone();
         stale[3] = with_recent_evidence(
             tenet(4, TenetStatus::Approved, "Four"),
@@ -6739,9 +5932,6 @@ mod tests {
         );
     }
 
-    /// A vector stored for wording a tenet no longer carries (an embedding of
-    /// the old wording that landed after a rewording was approved) does not
-    /// rank it; one of the wording in force does.
     #[tokio::test]
     async fn a_vector_of_replaced_wording_does_not_rank_a_tenet() {
         let db = relevance_db("seed-relevance-stale.db").await;
@@ -6829,8 +6019,6 @@ mod tests {
         );
     }
 
-    // ── Non-thread seeds ──
-
     const NODE_JOB: &str = "job-node";
     const NODE_HOME: &str = "cairn://p/prj/7/1/coordinator";
 
@@ -6872,9 +6060,6 @@ mod tests {
         assert!(!rendered[index..].contains("#10"), "{rendered}");
     }
 
-    /// A coordinator on issue 7 with a `plan` artifact and `turns` turns, each a
-    /// user message and an assistant reply of `body` repeated. The newest
-    /// assistant reply carries `NEWEST_TURN_MARKER`.
     async fn node_fixture(name: &str, turns: i64, body: &str, addressed: bool) -> LocalDb {
         let db = migrated_test_db(name).await;
         let issue = if addressed { "'i-node'" } else { "NULL" };
@@ -6956,8 +6141,6 @@ mod tests {
             .content
     }
 
-    /// The whole history rendered at reseed fidelity, as the retired
-    /// full-history digest carried it.
     async fn whole_history_tokens(db: &LocalDb) -> usize {
         let events = load_job_events_ordered(db, NODE_JOB).await.unwrap();
         let blocks = group_turn_blocks(&events);
@@ -6971,8 +6154,6 @@ mod tests {
         seed_tokens(&render_blocks(&blocks, &all, "chat", &meta))
     }
 
-    /// Every statement the children census runs, by the name the probe and
-    /// the plan pin report it under.
     const CENSUS_STATEMENTS: [(&str, &str); 6] = [
         ("children", CHILDREN_SQL),
         ("nodes", CHILD_NODES_SQL),
@@ -6994,15 +6175,6 @@ mod tests {
         .collect()
     }
 
-    /// Each census statement starts from the thread's children through
-    /// `idx_issues_parent_thread_id` and reaches its facet table by a seek per
-    /// child. Left to choose, Turso, which keeps no statistics, walked
-    /// `idx_issues_number` for the enumeration and drove the facets from the
-    /// facet side: full scans of `jobs`, `merge_requests`, `prompts` and
-    /// `check_result_observations`, and a walk of every event of every child
-    /// run, 18 s cold for a 298-child thread on the 11-04 clone (cairn/6004).
-    /// The rows are the same either way, so only the plan witnesses a
-    /// regression.
     #[tokio::test]
     async fn census_statements_seek_from_the_threads_children() {
         let db = migrated_test_db("thread-census-plan.db").await;
@@ -7047,8 +6219,6 @@ mod tests {
         );
     }
 
-    /// Last activity is the newest event across all of a child's runs, and an
-    /// older run can hold it: two nodes of one execution run side by side.
     #[tokio::test]
     async fn last_activity_is_the_newest_event_of_any_of_a_childs_runs() {
         let db = thread_fixture("thread-seed-last-activity.db").await;
@@ -7078,14 +6248,6 @@ mod tests {
         assert_eq!(child.last_activity_at, Some(9500));
     }
 
-    /// A resolved child renders as its address line, so no facet statement reads
-    /// it: nearly all of a long-lived thread's children are resolved, and their
-    /// jobs, runs and events are where a census pays. The same rows come back the
-    /// moment the child is live again, which is what makes the empty answer mean
-    /// "skipped" rather than "the fixture has nothing to find".
-    /// A child reopened after an execution of it was archived: those runs have
-    /// no hot events, and their activity time comes from the catalog instead,
-    /// unchanged.
     #[tokio::test]
     async fn an_archived_child_run_keeps_its_activity_time() {
         use cairn_core_base::storage::history_pack::testing::{
@@ -7191,10 +6353,6 @@ mod tests {
         }
     }
 
-    /// The most recently resolved children lead the capped history, by the stamp
-    /// on their own row: a merged child carries `merged_at`, a closed one
-    /// `closed_at`, and a failed one only `completed_at`, which older merged and
-    /// closed rows also lack.
     #[tokio::test]
     async fn resolved_children_are_listed_by_when_they_resolved() {
         let db = thread_fixture("thread-seed-resolved-order.db").await;
@@ -7229,8 +6387,6 @@ mod tests {
         assert!(at("cairn://p/prj/30`") < at(DONE_CHILD), "{rendered}");
     }
 
-    /// A job that belongs to no thread has no census to read, rather than one
-    /// that fails.
     #[tokio::test]
     async fn a_job_outside_any_thread_has_an_empty_census() {
         let db = thread_fixture("thread-seed-no-thread.db").await;
@@ -7240,8 +6396,6 @@ mod tests {
             .is_empty());
     }
 
-    /// A node's replacement seed is the ordinary budgeted node shape over the
-    /// exact prefix, and points only at documents no later write has touched.
     #[tokio::test]
     async fn a_node_replacement_seed_ends_before_the_cut_and_omits_revised_documents() {
         let db = node_fixture("node-replacement-seed.db", 6, "body", true).await;
@@ -7302,7 +6456,6 @@ mod tests {
             "{} tokens against a {budget}-token budget",
             seed_tokens(&seed)
         );
-        // Working documents, as canonical addresses the agent can re-read.
         for pointer in [
             "- Issue: `cairn://p/prj/7`".to_string(),
             format!("- Artifact `plan`: `{NODE_HOME}/plan`"),
@@ -7310,8 +6463,6 @@ mod tests {
             assert!(seed.contains(&pointer), "missing {pointer}: {seed}");
         }
         assert!(seed.contains("NEWEST_TURN_MARKER"), "{seed}");
-        // A table of contents addressing older turns by chat offset: the newest
-        // of them one line each, the rest behind the one marker that reaches it.
         let toc = &seed[seed.find("## Earlier turns").expect("a table of contents")
             ..seed.find("## Recent").expect("a verbatim window")];
         assert!(

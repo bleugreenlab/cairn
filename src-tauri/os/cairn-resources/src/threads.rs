@@ -1,8 +1,3 @@
-//! First-class thread resource rendering and migration-address resolution.
-//! A thread's sub-path never reaches this module raw: read, write and `run`
-//! first normalize it with `cairn_uri::delegate_thread_descendant`, which maps
-//! it onto the node-family resource that answers for it.
-
 use super::common::{lookup_project_by_key, read_resource};
 use super::thread_seed::{render_root_children, ChildSelection};
 use cairn_core::internal::execution::jobs::liveness::WorkObserver;
@@ -26,7 +21,6 @@ pub(super) async fn resolve_thread_id(
     .map_err(|error| format!("Failed to resolve thread: {error}"))
 }
 
-/// A thread's queue is a filtered slice, never a second classification.
 pub(crate) async fn read_thread_queue(
     orch: &cairn_core::internal::orchestrator::Orchestrator,
     db: &LocalDb,
@@ -62,11 +56,8 @@ pub(super) async fn resolve_migrated_thread_uri(
     let Ok(_number) = parts[1].parse::<i64>() else {
         return Ok(None);
     };
-    // The alias is a best-effort fallback: a project (or thread) that does not
-    // resolve means "no alias here", never a new failure path. Erroring out
-    // would preempt the canonical handling downstream — e.g. the contract
-    // gate's "Unsupported resource mutation" rejection, which must win even
-    // when the database knows nothing about the project in the URI.
+    // WHY: an unresolved alias is `None`, never an error, so the contract gate's
+    // unsupported-mutation rejection downstream still wins.
     let alias = format!("cairn://p/{}/{}", parts[0], parts[1]);
     let lookup = alias.clone();
     let resolved = read_resource(db, move |conn| {
@@ -102,12 +93,6 @@ pub(super) async fn read_project_threads(
                 Ok(v) => v,
                 Err(e) => return Err(e),
             };
-            // Active only. This collection is what an agent reads to find the threads it
-            // can address, so a closed thread must not appear in it — while its own
-            // canonical URI keeps resolving, transcript and children intact, so it can be
-            // read and reopened.
-            // A child thread is listed under its parent, indented (tenet 1510),
-            // so the order is each parent followed by its children.
             let mut rows = match conn.query("SELECT t.name, t.jurisdiction, t.status, t.attention, t.updated_at, parent.name
                  FROM threads t LEFT JOIN threads parent ON parent.id = t.parent_thread_id
                  WHERE t.project_id = ?1 AND t.status = 'active'
@@ -144,8 +129,6 @@ pub(super) async fn read_project_threads(
     .await
 }
 
-/// A top-level thread's child threads: the Child threads section, and how to
-/// create one when there are none.
 pub(super) async fn read_thread_children(
     db: &LocalDb,
     project_key: &str,
@@ -166,10 +149,6 @@ pub(super) async fn read_thread_children(
     })
 }
 
-/// What appending to a thread does to its session, said where a caller decides
-/// to append. Thread messages are delivered as `DeliveryUrgency::Steer`: an
-/// idle (or not yet started) session is woken and the message starts its turn;
-/// a running turn receives it at its next tool or turn boundary.
 fn thread_delivery_semantics(status: &str) -> &'static str {
     if status == "closed" {
         "Messaging: this thread is closed, so an append is refused until it is patched back to `status:\"active\"`."
@@ -178,12 +157,6 @@ fn thread_delivery_semantics(status: &str) -> &'static str {
     }
 }
 
-/// Render a thread's overview.
-///
-/// Only the overview: every addressable descendant is normalized onto its
-/// node-family resource by [`cairn_uri::delegate_thread_descendant`] before dispatch
-/// reaches here, so there is no sub-path interpretation left in this function.
-///
 pub(super) async fn read_thread(
     db: &LocalDb,
     dbs: &[std::sync::Arc<LocalDb>],
@@ -196,8 +169,8 @@ pub(super) async fn read_thread(
     let project_key = project_key.to_owned();
     let home = home.clone();
     let path = path.to_vec();
-    // The header is read on one connection; the census below takes its own
-    // pooled reads, so it must not run while this one is held.
+    // WHY: the census below takes its own pooled reads, so this connection is
+    // released before it runs.
     let header = read_resource(db, move |conn| {
             Box::pin(async move {
             let project_key = project_key.as_str();
@@ -252,9 +225,6 @@ pub(super) async fn read_thread(
                 .ok()
                 .flatten()
                 .and_then(|row| Some((row.text(0).ok()?, row.opt_text(1).ok()?, row.text(2).ok()?)));
-            // Every addressable descendant was normalized onto its node-family resource
-            // by `cairn_uri::delegate_thread_descendant` before dispatch reached here, so anything
-            // still arriving with a path is a shape nothing answers for.
             if !path.is_empty() {
                 return Err(format!(
                     "Unknown thread session resource '{}'. Read {} for the thread overview.",
@@ -540,10 +510,6 @@ mod tests {
         assert!(collection.contains("Jurisdiction: Own architecture decisions"));
     }
 
-    /// The collection is an ACTIVE listing and the canonical URI is not. That
-    /// asymmetry is the whole shape of dormancy: a closed thread stops being
-    /// offered to agents while staying fully readable at its own address, which
-    /// is what makes closing reversible from the outside.
     #[tokio::test]
     async fn the_collection_hides_a_closed_thread_that_its_own_uri_still_renders() {
         let db = fixture().await;
@@ -580,8 +546,6 @@ mod tests {
         );
     }
 
-    /// A thread's wakes name only the children that can still wake it, in the
-    /// thread's own words, and point at an address that really lists the rest.
     #[tokio::test]
     async fn thread_wakes_count_resolved_children_at_an_address_that_lists_them() {
         let db = fixture().await;
@@ -626,7 +590,6 @@ mod tests {
         }
     }
 
-    /// Read a thread root at a printed address, honouring its `children` key.
     async fn read_root(db: &LocalDb, address: &str) -> String {
         let (path, query) = address.split_once('?').unwrap_or((address, ""));
         let children = query
@@ -646,9 +609,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The root is a jumping-off point: live children are listed, the many
-    /// resolved ones are one count line, and the address on that line lists
-    /// exactly the resolved ones.
     #[tokio::test]
     async fn the_root_lists_live_children_and_folds_resolved_ones_behind_a_count() {
         let db = fixture().await;
@@ -752,12 +712,6 @@ mod tests {
         );
     }
 
-    /// A thread's descendants are read by the ORDINARY node renderers, reached
-    /// through the reserved coordinate the normalizer produces.
-    ///
-    /// Driving the node renderers directly is what this proves: no thread-specific
-    /// read path is involved, and the URIs they render address the thread rather
-    /// than a `0/0` placeholder.
     #[tokio::test]
     async fn thread_descendants_read_through_the_ordinary_node_renderers() {
         let db = fixture().await;
@@ -771,8 +725,6 @@ mod tests {
         .await
         .unwrap();
 
-        // The session job is what a thread coordinate resolves to, and a task it
-        // spawned resolves beneath it.
         assert_eq!(
             cairn_core_base::jobs::queries::job_id_for_node_coordinate(
                 &db,
@@ -803,8 +755,6 @@ mod tests {
         );
     }
 
-    /// A read of a dormant thread degrades to its overview and, crucially, does
-    /// not bring the session job into existence.
     #[tokio::test]
     async fn reading_a_thread_without_a_session_creates_nothing() {
         let db = fixture().await;
@@ -846,10 +796,6 @@ mod tests {
         );
     }
 
-    /// An era's rendered range derives from the thread's CURRENT coordinates
-    /// rather than a value baked in at mint time -- the point of not
-    /// persisting `range_uri` (CAIRN-4302 amendment): a rename never orphans
-    /// it.
     #[tokio::test]
     async fn thread_eras_render_through_the_node_family_with_a_live_derived_range() {
         let db = fixture().await;

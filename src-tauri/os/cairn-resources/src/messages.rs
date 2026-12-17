@@ -1,5 +1,3 @@
-//! Project and issue message resource readers.
-
 use super::common::{lookup_project_by_key, parse_optional_i64_param, read_resource};
 use cairn_core::internal::resource_support::query::find_query_value;
 
@@ -8,18 +6,9 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::paging::{record_end, ReadLimits, RecordPage};
 use cairn_core_base::storage::LocalDb;
 
-/// The default page of a message stream.
 const DEFAULT_MESSAGE_LIMIT: i64 = 50;
-/// The most messages one page of a model's read holds; a larger `limit` reads
-/// this many, and the page's footer names the next.
 pub(super) const MAX_MESSAGE_LIMIT: i64 = 200;
 
-// ============================================================================
-// Message Resource Readers
-// ============================================================================
-
-/// A message stream read: the cursors and `since` choose which messages, and
-/// `offset`/`limit` the page of them.
 struct MessageQuery {
     before: Option<String>,
     after: Option<String>,
@@ -30,9 +19,6 @@ struct MessageQuery {
 }
 
 impl MessageQuery {
-    /// The page size to read. A model's read takes the requested `limit` or
-    /// the default, at most [`MAX_MESSAGE_LIMIT`]; a read from code takes the
-    /// requested `limit` exactly, and every message without one (`None`).
     fn limit(&self, limits: ReadLimits) -> Option<i64> {
         match limits {
             ReadLimits::Paged => Some(
@@ -45,8 +31,6 @@ impl MessageQuery {
     }
 }
 
-/// Parse a message resource's query params. Channels take the `before` and
-/// `after` cursors; a node or task's direct stream does not.
 fn parse_message_query(params: &[QueryParam], cursors: bool) -> Result<MessageQuery, String> {
     let accepted: &[&str] = if cursors {
         &["before", "after", "since", "until", "offset", "limit"]
@@ -98,8 +82,6 @@ fn parse_message_query(params: &[QueryParam], cursors: bool) -> Result<MessageQu
     })
 }
 
-/// A page of messages read off one stream, for the read view to continue in
-/// messages.
 fn message_page(
     body: String,
     unit_ends: Vec<usize>,
@@ -121,8 +103,6 @@ fn message_page(
     }
 }
 
-/// A page's count line: how many messages it holds, and which of the whole
-/// stream when it holds fewer than all of them.
 fn count_line(offset: usize, shown: usize, total: usize) -> String {
     if shown == 0 || shown == total {
         format!("{shown} message(s)\n\n")
@@ -135,8 +115,6 @@ fn count_line(offset: usize, shown: usize, total: usize) -> String {
     }
 }
 
-/// Append one line per message to `out`, each with its citable address,
-/// returning where each ends (a message's content may span lines).
 fn push_messages(
     out: &mut String,
     messages: &[cairn_core::models::Message],
@@ -162,10 +140,6 @@ fn push_messages(
     ends
 }
 
-/// The storage id a `before`/`after` cursor names. A cursor is what a page
-/// prints: the message number or its address (any prefix up to the last
-/// `/messages/` is dropped), or a storage id. One that names no message is
-/// refused rather than read as no cursor.
 async fn resolve_cursor(db: &LocalDb, cursor: Option<&str>) -> Result<Option<String>, String> {
     use cairn_db::storage::address_numbers::{resolve, Numbered};
     let Some(cursor) = cursor else {
@@ -183,8 +157,6 @@ async fn resolve_cursor(db: &LocalDb, cursor: Option<&str>) -> Result<Option<Str
     }
 }
 
-/// One channel page for `query`: the newest messages unless the query reads
-/// forward from `after`, `since` or `offset`.
 async fn read_channel_page(
     db: &LocalDb,
     channel_type: &cairn_core::models::ChannelType,
@@ -208,10 +180,6 @@ async fn read_channel_page(
     .map_err(|e| format!("Failed to query messages: {}", e))
 }
 
-/// The line that ends a newest or `before` page with earlier messages, naming
-/// the read of the page before it. A forward page (`after`, `since`, `offset`)
-/// gets none: its view footer pages it, and a `before` read would drop its
-/// lower bound. `base` is the channel's resource address.
 fn earlier_line(
     base: &str,
     page: &cairn_core_base::messages::ChannelPage,
@@ -243,9 +211,6 @@ fn earlier_line(
     )
 }
 
-/// The references block for what a page of messages cites, after the page.
-/// One block for the page, so a URI several messages cite is explained once;
-/// each message's own content is scanned, never its sender's address.
 async fn references_after(orch: &Orchestrator, messages: &[cairn_core::models::Message]) -> String {
     let cited = messages
         .iter()
@@ -270,9 +235,6 @@ pub(super) async fn read_project_messages(
         .map(|page| page.body)
 }
 
-/// One page of a project's board, oldest first. A model's read is bounded to
-/// one page and its footer names the next; a read from code takes every
-/// message unless it asks for fewer.
 pub(super) async fn project_messages_page(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -280,8 +242,6 @@ pub(super) async fn project_messages_page(
     params: &[QueryParam],
     limits: ReadLimits,
 ) -> Result<RecordPage, String> {
-    // Validate project exists. The lookup's read releases before the channel
-    // query, which runs on a blocking worker of its own.
     let key = project_key.to_owned();
     let project_ctx = read_resource(db, move |conn| {
         Box::pin(async move {
@@ -316,9 +276,6 @@ pub(super) async fn project_messages_page(
     Ok(message_page(out, ends, page.offset, limit, page.total))
 }
 
-/// What the project board is for, said on the board itself. Nothing routes a
-/// project-channel message to a session, so a caller choosing between this
-/// page and a live thread needs to know that before posting.
 fn project_board_purpose(project_key: &str) -> String {
     let threads = cairn_uri::build_project_threads_uri(project_key);
     format!(
@@ -328,18 +285,11 @@ fn project_board_purpose(project_key: &str) -> String {
     )
 }
 
-/// The citable address of a message read from `project_key`'s database: in
-/// its first recipient's project when that recipient has an address.
 fn cite_uri(msg: &cairn_core::models::Message, project_key: &str) -> String {
     cairn_attention::message_render::message_uri(msg)
         .unwrap_or_else(|| cairn_uri::build_message_uri(project_key, msg.number))
 }
 
-/// A direct message's line carries its citable address, its delivery urgency
-/// (whether it woke its recipient or rode along is part of what was said), and,
-/// when it went to several recipients, all of them in the order they were
-/// named. Rows written before system directs recorded urgency show none.
-/// Returns where each message ends in `out`.
 fn push_direct_messages(
     out: &mut String,
     messages: &[cairn_core::models::Message],
@@ -380,9 +330,6 @@ fn push_direct_messages(
     ends
 }
 
-/// Whether a message belongs to `project_key`: a direct when one of its
-/// recipients is a job of that project, a channel message when its channel
-/// is the project, one of its issues, or one of its threads.
 async fn message_in_project(
     db: &LocalDb,
     msg: &cairn_core::models::Message,
@@ -439,9 +386,6 @@ async fn message_in_project(
     }
 }
 
-/// Read one stored message by its citable address: who sent it, when, at what
-/// urgency, every recipient in position order with the wake its own mutes
-/// left it, and the content with what it cites.
 pub(super) async fn read_project_message(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -507,12 +451,6 @@ pub(super) async fn read_project_message(
     Ok(with_legacy_line(&resolved, &received, &uri, out))
 }
 
-/// Read the direct-message stream for a node, thread, or sub-agent task.
-/// Symmetric with the `/messages` append target: `task_name = None` reads the
-/// home's own direct messages, `Some` reads a sub-task's. Returns the direct
-/// messages where the resolved job is sender or recipient across all of its
-/// runs, oldest first, windowed as [`cairn_core_base::messages::query_directs_for_job`]
-/// describes.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn read_node_messages(
     orch: &Orchestrator,
@@ -540,10 +478,6 @@ pub(super) async fn read_node_messages(
     .map(|page| page.body)
 }
 
-/// One page of a node or task's direct stream. Without `since` or `offset`
-/// it is the newest `limit` messages (the whole stream when the read takes no
-/// `limit`), and the page says where that window sits in the whole stream so
-/// the earlier messages stay in reach.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn node_messages_page(
     orch: &Orchestrator,
@@ -612,7 +546,6 @@ pub(super) async fn read_issue_messages(
         .map(|page| page.body)
 }
 
-/// One page of an issue's channel, oldest first.
 pub(super) async fn issue_messages_page(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -621,7 +554,6 @@ pub(super) async fn issue_messages_page(
     params: &[QueryParam],
     limits: ReadLimits,
 ) -> Result<RecordPage, String> {
-    // Use KEY/NUMBER as channel_id (matches how messages are stored)
     let issue_key = format!("{}/{}", project_key, number);
 
     let query = parse_message_query(params, true)?;
@@ -743,9 +675,6 @@ mod tests {
         }
     }
 
-    /// A thread's `/messages` is its session's direct stream across every run
-    /// the session has had, newest window first, each line with its urgency,
-    /// headed by the thread's own address.
     #[tokio::test(flavor = "current_thread")]
     async fn a_threads_messages_show_its_newest_directs_across_runs_with_urgency() {
         let db = cairn_core_base::storage::migrated_test_db("thread-node-messages.db").await;
@@ -757,7 +686,6 @@ mod tests {
              INSERT INTO runs(id,job_id,project_id,status,created_at,updated_at) VALUES('r1','j','p','crashed',1,1);
              INSERT INTO runs(id,job_id,project_id,status,created_at,updated_at) VALUES('r2','j','p','live',2,2);",
         );
-        // Sixty older directs to the first run: more than one default page.
         for i in 0..60 {
             script.push_str(&format!(
                 "INSERT INTO messages(id,channel_type,sender_name,content,created_at,urgency) \
@@ -841,8 +769,6 @@ mod tests {
             "`since` reads forward: {forward}"
         );
 
-        // A model's page is held to the maximum, counted, so its footer can
-        // name the rest.
         let window = |offset: &str, limit: &str| {
             vec![
                 cairn_common::query::QueryParam {
@@ -873,7 +799,6 @@ mod tests {
             (0, Some(MAX_MESSAGE_LIMIT as usize), Some(61))
         );
 
-        // A read from code takes exactly the window it asks for.
         let oldest = node_messages_page(
             &orch,
             db,
@@ -896,8 +821,6 @@ mod tests {
         assert!(!oldest.body.contains("history 03"), "{}", oldest.body);
     }
 
-    /// A project board and an issue channel of sixty messages each, written
-    /// in order a second apart.
     async fn channels_of_sixty() -> cairn_core::internal::orchestrator::Orchestrator {
         let db = cairn_core_base::storage::migrated_test_db("channel-pages.db").await;
         let mut script = String::from(
@@ -927,7 +850,6 @@ mod tests {
             .collect()
     }
 
-    /// The `<kind> line NN` contents of a page's message lines, in page order.
     fn lines_of(body: &str, kind: &str) -> Vec<String> {
         body.lines()
             .filter(|line| line.starts_with('[') && line.contains(&format!(": {kind} line ")))
@@ -951,8 +873,6 @@ mod tests {
             "{}",
             page.body
         );
-        // Message numbers are database-wide, so the cursor is the number the
-        // page's first line prints.
         let first = page
             .body
             .split(" \u{b7} cairn://p/p/messages/")
@@ -967,7 +887,6 @@ mod tests {
             page.body
         );
 
-        // A page holding the whole channel names no earlier read.
         let whole = project_messages_page(
             &orch,
             db,
@@ -979,8 +898,6 @@ mod tests {
         .unwrap();
         assert!(!whole.body.contains("earlier:"), "{}", whole.body);
 
-        // A forward page names no earlier read even past its first message:
-        // a `before` read would drop its `since`, `after` or `offset`.
         let cursor = "project-5";
         for params in [
             query(&[("since", "1001"), ("offset", "40"), ("limit", "10")]),
