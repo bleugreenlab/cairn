@@ -917,7 +917,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
         "the builder is mid-turn, so the issue has not rested"
     );
     end_turn(&orch).await;
-    let announced = reviews(&f.db).await;
+    let announced = await_review(&f.db, &first.fingerprint(), "submission 1").await;
     assert_eq!(
         announced
             .iter()
@@ -1049,7 +1049,7 @@ async fn a_delivery_builders_submissions_drive_its_notices_checks_and_landing() 
     );
     assert_eq!(reviews(&f.db).await, announced, "mid-turn, nothing yet");
     end_turn(&orch).await;
-    let reannounced = reviews(&f.db).await;
+    let reannounced = await_review(&f.db, &second.fingerprint(), "submission 2").await;
     assert_eq!(
         reannounced.last().map(|(_, fp)| fp.clone()),
         Some(second.fingerprint()),
