@@ -1,11 +1,3 @@
-//! Landing readiness: one dry run of the landing validation a merge would run,
-//! so a surface never offers a merge that landing would refuse.
-//!
-//! Readiness is a list of named refusal sources ([`RefusalSource`]), each
-//! judged by the same predicate the merge path uses for it. The dry run reads;
-//! it never publishes held commits, journals a merge attempt, takes a store
-//! lock, or launches a check.
-
 use super::merge::{
     enforce_human_base_merge_policy, load_stored_base_merge_policy, resolve_project_default_branch,
     unsettled_approval_refusal, BaseMergeGate,
@@ -21,24 +13,13 @@ use cairn_core::runs::batches::held::{blocking_rows, PrBarrier};
 use cairn_db::models::HumanBaseMergePolicyReadState;
 use std::path::Path;
 
-/// Whether landing would accept a merge right now.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct LandingReadiness {
     pub mergeable: bool,
-    /// Why landing would refuse right now; empty exactly when `mergeable`.
     pub refusals: Vec<String>,
-    /// What landing still does itself at merge time that may refuse then: gate
-    /// checks with no verdict at this head, the human approval ceremony.
     pub notes: Vec<String>,
-    /// GitHub has not computed the open pull request's mergeability yet
-    /// (normal for about a minute after a push or a base advance). A reader
-    /// asks again until it settles; each ask re-reads the projection, which
-    /// re-polls GitHub.
     pub settling: bool,
-    /// The pull request this answer judged, so a reader holding it can tell
-    /// which `db-change` frames (naming a job, a project, or a source branch)
-    /// can have moved it.
     pub scope: Option<ReadinessScope>,
 }
 
@@ -50,23 +31,13 @@ pub struct ReadinessScope {
     pub source_branch: String,
 }
 
-/// Every gate landing applies, in the order the dry run reports them. A new
-/// landing precondition is a new source here, judged by the predicate the
-/// merge path itself uses. A branch preview is never one: it is evidence on
-/// the PR card and gates nothing (`docs/previews.md`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RefusalSource {
-    /// The pull request is open and not a draft.
     PullRequest,
-    /// The source branch holds no commit the pull request does not carry.
     HeldCommits,
-    /// The provably-human base-merge policy can be read and admits the merge.
     BaseMergePolicy,
-    /// A default-branch landing needs a clean project checkout.
     MainCheckout,
-    /// The change merges cleanly onto its base.
     Conflicts,
-    /// No gate check has a real failure at this head.
     GateChecks,
 }
 
@@ -85,42 +56,28 @@ enum Finding {
     Notes(String),
 }
 
-/// What the pull request projection says about the change.
 #[derive(Debug, Clone)]
 struct PullRequestFacts {
     state: PrState,
     is_draft: bool,
     mergeable: MergeableState,
-    /// Why `mergeable` is UNKNOWN, when Cairn rather than GitHub is the one
-    /// that could not judge it.
     unknown_reason: Option<String>,
 }
 
-/// Everything landing would judge, read without moving anything.
 #[derive(Debug, Clone)]
 struct LandingFacts {
-    /// `refuse_merge` of the source branch's held-commit barrier, read rather
-    /// than drained.
     held: Result<(), String>,
     base_gate: BaseMergeGate,
-    /// The earlier approved merge still being reconciled, when the base gate
-    /// requires approval.
     unsettled_approval: Result<Option<String>, String>,
-    /// The checkout gate read without healing, when the merge lands on the
-    /// default branch: a refusal, or a note for a stale index the merge heals.
     main_checkout: Option<Result<Option<String>, String>>,
-    /// The current base-conflict diagnostic for the source head.
     base_conflict: Option<String>,
-    /// The node's check lanes; `None` when the ledger could not be read.
     checks: Option<Vec<NodeCheckStatus>>,
-    /// The source branch's head, which the approval ceremony judges checks at.
     head: Option<String>,
 }
 
 #[derive(Debug, Clone)]
 struct ReadinessInputs {
     pull_request: PullRequestFacts,
-    /// `None` when the pull request is not open: nothing would land.
     landing: Option<LandingFacts>,
 }
 
@@ -214,9 +171,6 @@ fn base_policy_findings(landing: &LandingFacts) -> Vec<Finding> {
     }
 }
 
-/// The projection's mergeability already folds GitHub's bit and the store's
-/// conflict probe together (`refresh::published_mergeable`); UNKNOWN is held to
-/// the same bar as CONFLICTING, as every merge surface has.
 fn conflict_findings(pull_request: &PullRequestFacts, landing: &LandingFacts) -> Vec<Finding> {
     let mut findings = Vec::new();
     match pull_request.mergeable {
@@ -241,16 +195,8 @@ fn conflict_findings(pull_request: &PullRequestFacts, landing: &LandingFacts) ->
     findings
 }
 
-/// What one gate lane says about landing at the current head.
 pub(super) use cairn_core::execution::checks_status::submitted_gate_refusals;
 
-/// The gate lanes' findings. A red verdict refuses: landing's combined-tree
-/// gate reuses the verdicts recorded for a tree, so when the landed tree is the
-/// head's tree the failure is the one landing would meet. A lane with no
-/// verdict is only a note, because landing runs it at merge. When the base gate
-/// requires approval (`approval_head` is `Some`), the ceremony asks the phone
-/// only once every gate lane passed on the head, so its own judgement
-/// ([`super::human_approval::gate_checks`]) refuses too.
 fn gate_check_findings(
     checks: Option<&[NodeCheckStatus]>,
     approval_head: Option<Option<&str>>,
@@ -309,26 +255,6 @@ fn short(oid: &str) -> &str {
     &oid[..oid.len().min(12)]
 }
 
-/// Dry-run landing validation for the pull request `job_id` owns: whether
-/// [`super::merge_pr_for_job`] would refuse right now, and why.
-///
-/// Each refusal source is judged by the merge path's own predicate: the merge
-/// request context and pull request projection, the held-commit barrier's
-/// `refuse_merge` (over the held rows as they stand, since the dry run never
-/// drains them), the base-merge policy gate and its unsettled-approval guard,
-/// the default-branch checkout assertion, the store's conflict verdicts, and
-/// the node's gate check lanes. Gate lanes are judged at the current head:
-/// landing's combined-tree gate (`verify_review_tree`) keys its verdicts by
-/// tree, so it reuses these verdicts when the landed tree is the head's tree
-/// and runs any lane that has none.
-///
-/// It reads only: no held commit is published, no merge attempt journaled, no
-/// store lock held, no check launched, and the project checkout is classified
-/// but never repaired (the merge heals a stale index). The checkout read shells
-/// out to git, so it runs on the blocking pool, overlapping the database and
-/// store reads rather than holding an async worker. The source and base
-/// coordinates are resolved once for the conflict diagnostic, the gate lanes
-/// and the approval head together ([`landing_check_read`]).
 pub async fn landing_readiness(
     orch: &Orchestrator,
     job_id: &str,
@@ -480,8 +406,6 @@ mod tests {
         );
     }
 
-    /// UNKNOWN mergeability refuses, but says it will settle on its own so the
-    /// card keeps asking instead of waiting for an unrelated invalidation.
     #[test]
     fn unknown_mergeability_refuses_and_is_settling() {
         let mut inputs = open_with(Vec::new());
@@ -599,9 +523,6 @@ mod tests {
         );
     }
 
-    /// Readiness runs on every pull-request render, so over the stale index an
-    /// interrupted repair leaves it names the state without resetting the
-    /// user's checkout, and does not block the merge that will heal it.
     #[test]
     fn readiness_reads_a_stale_index_without_healing_it() {
         let checkout = cairn_core::merge_requests::testing::StaleCheckout::new();
@@ -638,9 +559,8 @@ mod tests {
         assert_eq!(checkout.git(&["symbolic-ref", "--short", "HEAD"]), "main");
     }
 
-    /// The frontend refreshes an answer only for frames naming the job, project
-    /// or branch it reports; an answer without its scope would take the
-    /// unknown-scope fallback on every frame.
+    // WHY: an answer without its scope takes the frontend's unknown-scope fallback
+    // and refreshes on every db-change frame.
     #[tokio::test(flavor = "current_thread")]
     async fn a_readiness_answer_names_the_pull_request_it_judged() {
         use crate::actions::test_support::{migrated_db, test_orchestrator};

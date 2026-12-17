@@ -1,6 +1,3 @@
-//! Read-side PR presentation: GitHub / local cache refresh, the live `/pr`
-//! markdown section.
-
 use crate::publication::{
     classify_heads, probe_unbound_publication, publication_summary, short_commit, DiscoveredPr,
     HeadComparison, Publication, UnboundProbe, UNVERIFIED_VERDICT_NOTE,
@@ -40,30 +37,6 @@ use cairn_core::merge_requests::context::{
     MrContext, PrNodeResolution,
 };
 
-/// The mergeability an artifact may publish for a live pull request.
-///
-/// The precedence here is the whole point, because the three inputs do not all
-/// have the same subject. GitHub's bit is about the head the pull request holds.
-/// The conflict probe is about the commit the branch holds now.
-///
-/// When those are the same commit, both describe the change under review, and
-/// the local probe wins: GitHub reports a jj-conflicted commit as mergeable, and
-/// it is not.
-///
-/// When they are NOT the same commit, the two answers have different subjects
-/// and neither is a verdict on this pull request. The answer is then UNKNOWN,
-/// and the artifact states both facts in prose rather than compressing two
-/// subjects into one word — attributing a property of the branch's current tree
-/// to a pull request that does not contain it is the same error as the green
-/// signal this whole path exists to stop.
-///
-/// UNKNOWN is not a weaker block than CONFLICTING. The merge boundary
-/// (`merge_pr_for_job`) refuses a conflicted source from the store itself, and
-/// the desktop enables its merge button only on MERGEABLE.
-///
-/// A conflict state the store could not answer is UNKNOWN as well: GitHub's bit
-/// cannot see a jj-recorded conflict, so passing it through would publish the
-/// same unverified green.
 fn published_mergeable(
     github: MergeableState,
     diverged: bool,
@@ -79,16 +52,10 @@ fn published_mergeable(
     }
 }
 
-/// The store pair a refresh probes for an open pull request, or why it has none.
 #[derive(Debug, PartialEq, Eq)]
 enum ProbePair {
-    /// The pull request holds the branch head, so a probe of it against the
-    /// store's base is a verdict on the change under review.
     PullRequest { source: String, base: String },
-    /// The pull request lags or departs from the branch. The branch head is
-    /// probed for its own history only; the divergence decides mergeability.
-    Branch { head: String, base: String },
-    /// No exact pair can be named, and which side is missing.
+    DivergedBranch { head: String, base: String },
     Unreadable(String),
 }
 
@@ -103,7 +70,7 @@ fn probe_pair(
             source: source.clone(),
             base,
         },
-        (HeadComparison::Divergent(divergence), Some(base)) => ProbePair::Branch {
+        (HeadComparison::Divergent(divergence), Some(base)) => ProbePair::DivergedBranch {
             head: divergence.branch_head.clone(),
             base,
         },
@@ -118,16 +85,6 @@ fn probe_pair(
     }
 }
 
-/// The mergeability and conflict state an exact-pair probe publishes.
-///
-/// GitHub's `base.sha` is the base GitHub last synchronized the pull request
-/// against, and it moves only when the pull request does. Once anything else
-/// lands on the target it lags the store's base for every open pull request, so
-/// requiring the two to agree before probing left every such pull request
-/// UNKNOWN until its branch was pushed again. The probe reads the base a merge
-/// would actually meet, so a conclusive probe is the answer whichever base
-/// GitHub last saw. GitHub's bit stands in for an inconclusive probe only when
-/// it judged that same base; inconclusive evidence never gates Merge on its own.
 fn settle_exact_pair(
     provider: MergeableState,
     provider_base: Option<&str>,
@@ -140,12 +97,11 @@ fn settle_exact_pair(
     if probe.outcome == ProbeOutcome::Conflicting {
         return (MergeableState::Conflicting, conflicts);
     }
-    if provider_base == Some(base) {
+    if provider_judged_base(provider_base, base) {
         return (provider, conflicts);
     }
     match probe.outcome {
         ProbeOutcome::Clean => (MergeableState::Mergeable, conflicts),
-        // A native store failure already names its own cause.
         _ if conflicts.unknown().is_some() => (provider, conflicts),
         _ => (
             provider,
@@ -157,6 +113,12 @@ fn settle_exact_pair(
             )),
         ),
     }
+}
+
+// WHY: GitHub's `base.sha` moves only with the pull request, so its mergeable bit
+// describes this pair only when it judged the same base.
+fn provider_judged_base(provider_base: Option<&str>, base: &str) -> bool {
+    provider_base == Some(base)
 }
 
 fn provider_base_reason(
@@ -177,14 +139,6 @@ fn provider_base_reason(
     )
 }
 
-/// The persisted PR projection a refresh can move.
-///
-/// Comparing this before writing is what makes an unchanged refresh silent. The
-/// `merge_requests` row also carries `github_fetched_at`/`updated_at`, and
-/// writing only those is a timestamp-only refresh: it changes no fact anyone
-/// renders, but it still emits a `db-change` that invalidates every mounted PR
-/// query, which re-enters this path. That loop is the self-excitation, so a
-/// no-op refresh must not write and must not emit.
 #[derive(Debug, PartialEq, Eq)]
 struct PersistedProjection {
     title: Option<String>,
@@ -197,15 +151,11 @@ struct PersistedProjection {
     github_state: Option<String>,
     github_review: Option<String>,
     github_mergeable: Option<String>,
-    /// A row that has never been fetched must be written even when every other
-    /// field matches, because `fetched_at == 0` is itself what the desktop reads
-    /// as "this cache has never been populated" and re-fetches on.
-    fetched: bool,
+    // WHY: the desktop reads `github_fetched_at = 0` as never populated, so an
+    // unfetched row is written even when every other field matches.
+    ever_fetched: bool,
 }
 
-/// The persisted projection plus the timestamp of the fetch that produced it.
-/// The timestamp is deliberately outside the compared struct: it moves on every
-/// refresh and comparing it would make every refresh look like a change.
 async fn load_persisted_projection(
     db: &LocalDb,
     mr_id: &str,
@@ -239,7 +189,7 @@ async fn load_persisted_projection(
                     github_review: row.opt_text(7)?,
                     github_mergeable: row.opt_text(8)?,
                     changed_files: row.opt_i64(10)?,
-                    fetched: fetched_at > 0,
+                    ever_fetched: fetched_at > 0,
                 },
                 fetched_at,
             )))
@@ -250,18 +200,11 @@ async fn load_persisted_projection(
     .flatten()
 }
 
-/// What one persist attempt did: whether the row moved, and the fetch timestamp
-/// the projection should now carry (the new one on a write, the stored one when
-/// nothing moved).
 struct CacheWrite {
     changed: bool,
     fetched_at: i64,
 }
 
-/// Persist a freshly fetched projection, returning whether anything moved.
-///
-/// `false` means the row already said exactly this, so no write happened and the
-/// caller must not emit.
 async fn update_merge_request_github_cache(
     db: &LocalDb,
     mr_id: &str,
@@ -289,7 +232,7 @@ async fn update_merge_request_github_cache(
             .as_ref()
             .map(|decision| decision.to_string()),
         github_mergeable: Some(pr_details.mergeable.to_string()),
-        fetched: true,
+        ever_fetched: true,
     };
     if let Some((persisted, fetched_at)) = load_persisted_projection(db, mr_id).await {
         if persisted == incoming {
@@ -360,16 +303,6 @@ async fn update_merge_request_github_cache(
     })
 }
 
-/// The `db-change` a `merge_requests` mutation emits, carrying the scope every
-/// consumer needs to decide whether it is affected.
-///
-/// An unscoped emit forces the frontend to invalidate the whole PR family, and
-/// the whole project's status rollups with it, for a change to one row. Scope is
-/// available at every mutation boundary here, so there is no reason to make
-/// every reader recompute.
-///
-/// `status` is the row's recorded status when the caller has it; an `open`
-/// row's refresh then moves only its own job's readers.
 fn emit_merge_request_change(
     orch: &Orchestrator,
     mr_context: &MrContext,
@@ -389,13 +322,6 @@ fn emit_merge_request_change(
     );
 }
 
-/// Compare the commit the pull request describes against the commit the branch
-/// actually holds in `view`.
-///
-/// A pull request whose head lags its branch reports mergeability, checks and a
-/// diffstat for the head it holds. Every one of those signals is then a verdict
-/// on a version nobody has reviewed — the shape in which a pull request read
-/// green while the entire merge-blocking fix sat in commits it did not contain.
 fn compare_heads(view: &StoreView, source_branch: &str, pr_head_sha: &str) -> HeadComparison {
     let branch_head = if pr_head_sha.is_empty() {
         None
@@ -407,13 +333,6 @@ fn compare_heads(view: &StoreView, source_branch: &str, pr_head_sha: &str) -> He
     })
 }
 
-/// Record a pull request discovered by head branch onto the merge request that
-/// had lost its binding.
-///
-/// The repair half of "a refresh can bind a PR that was opened outside Cairn":
-/// once the number is back on the row, every downstream path that trusts the
-/// record — the artifact, the merge action, the issue's resolution guard —
-/// follows the real pull request again instead of a stranded row.
 async fn bind_discovered_pr(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -446,8 +365,6 @@ async fn bind_discovered_pr(
     Ok(())
 }
 
-/// Bind the pull request an unbound refresh discovered, returning its number and
-/// url so the caller can continue on the live-PR path.
 async fn adopt_discovered_binding(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -465,9 +382,6 @@ async fn adopt_discovered_binding(
                 discovered.number,
                 discovered.url
             );
-            // The row's binding is what every downstream projection is keyed on,
-            // so the snapshot computed under the old (unbound) generation must
-            // not be published for the now-bound change.
             orch.invalidate_pr_refresh(&mr_context.job_id, "pull-request-bound");
             Some((discovered.number, discovered.url.clone()))
         }
@@ -478,10 +392,6 @@ async fn adopt_discovered_binding(
     }
 }
 
-/// The state a bound pull request renders: Cairn's recorded merge, else what
-/// GitHub reports. A change Cairn landed by publishing a squash onto the
-/// target is merged though GitHub shows it closed (or, briefly, open); the
-/// converse never holds, because only a proven landing moves the row.
 fn effective_state(recorded_status: Option<&str>, github: PrState) -> PrState {
     if recorded_status == Some("merged") {
         PrState::Merged
@@ -490,10 +400,6 @@ fn effective_state(recorded_status: Option<&str>, github: PrState) -> PrState {
     }
 }
 
-/// What a fetched pull request says the row has not recorded yet, if anything.
-///
-/// Asked only of a pull request GitHub reports merged or closed, so an open one
-/// pays nothing for it.
 fn observe_resolution(
     mr_context: &MrContext,
     pr_details: &ParsedPrDetails,
@@ -506,8 +412,6 @@ fn observe_resolution(
         PrState::Open | PrState::Unpublished => return None,
     };
     let recorded = recorded?;
-    // A terminal row records landing, not completion of its settlement. A
-    // repeated observation repairs a crash between those two operations.
     let can_settle = match resolution {
         PrNodeResolution::Merge => true,
         PrNodeResolution::Close => recorded != "merged",
@@ -532,13 +436,6 @@ fn observe_resolution(
     })
 }
 
-/// Resolve the pull request a snapshot saw GitHub resolve.
-///
-/// This runs after the single flight rather than inside it. The resolution
-/// invalidates this job's snapshot, and an invalidation inside the computation
-/// would reject the very computation that observed it and fetch GitHub again.
-/// Every reader that joined the flight arrives here with the same observation;
-/// the row's claim lets exactly one of them resolve it.
 async fn settle_observed_resolution(orch: &Orchestrator, snapshot: &PrSnapshot) {
     let Some(observed) = snapshot.observed.as_ref() else {
         return;
@@ -549,8 +446,6 @@ async fn settle_observed_resolution(orch: &Orchestrator, snapshot: &PrSnapshot) 
         observed.resolution,
         super::Landed {
             commit: observed.merged_commit.as_deref(),
-            // GitHub merges the head it shows without moving the branch, so
-            // that head is both what the lanes judged and what cleanup expects.
             source: observed.merged_source.as_deref(),
             consumed_source: observed.merged_source.as_deref(),
             resolved_at: observed.resolved_at,
@@ -565,8 +460,6 @@ async fn settle_observed_resolution(orch: &Orchestrator, snapshot: &PrSnapshot) 
                 observed.owner_id,
                 observed.resolution
             );
-            // A merge Cairn did not perform moved the target on origin and
-            // nothing told the store. Take it now rather than at the next poll.
             if let (PrNodeResolution::Merge, Some(target)) =
                 (observed.resolution, observed.target_branch.clone())
             {
@@ -591,12 +484,6 @@ async fn settle_observed_resolution(orch: &Orchestrator, snapshot: &PrSnapshot) 
     }
 }
 
-/// Do what the snapshot found Cairn's landing record owes its pull request.
-///
-/// Like an observed resolution this runs after the single flight, because it
-/// invalidates the snapshot it acts on. Both halves are safe for every joined
-/// reader to attempt: recovery and GitHub settlement each let one caller in
-/// this process drive a given attempt or pull request.
 async fn settle_landing_follow_up(orch: &Orchestrator, job_id: &str, snapshot: &PrSnapshot) {
     match snapshot.landing_follow_up {
         None => {}
@@ -623,8 +510,6 @@ async fn settle_landing_follow_up(orch: &Orchestrator, job_id: &str, snapshot: &
     }
 }
 
-/// An open, bound pull request into a branch, as [`observe_external_resolutions`]
-/// considers it.
 struct OpenPull {
     owner_id: String,
     number: i32,
@@ -669,17 +554,6 @@ async fn open_pulls_into(
     .map_err(|e| db_error("Failed to load the branch's open pull requests", e))
 }
 
-/// Find the pull requests into `branch` that GitHub resolved without Cairn,
-/// and settle each as a reader's refresh would.
-///
-/// Called when origin's `branch` has advanced past the store. Cairn's own
-/// merges land through the store, so an advance the store lacks was made
-/// elsewhere, most often by a pull request merged on GitHub. Before this, such
-/// a merge stayed unseen until something happened to read its pull request,
-/// which took hours, and once days. One listing of recently closed pull
-/// requests per repository names the candidates; each open row it names is
-/// refreshed live, and that refresh's observation resolves it (and restores
-/// its record if it was written over meanwhile).
 pub async fn observe_external_resolutions(orch: &Orchestrator, project_id: &str, branch: &str) {
     let pulls = match cairn_core_base::routing::owning_db_for_project(&orch.db, project_id).await {
         Ok(db) => open_pulls_into(&db, project_id, branch).await,
@@ -741,8 +615,6 @@ pub async fn observe_external_resolutions(orch: &Orchestrator, project_id: &str,
     }
 }
 
-/// The active merge-queue entry of the merge request's issue, if any. A read
-/// failure is no entry: refresh never refuses for the queue.
 async fn queued_entry_for_mr(
     db: &cairn_db::storage::LocalDb,
     mr_id: &str,
@@ -761,18 +633,6 @@ async fn queued_entry_for_mr(
         .flatten()
 }
 
-/// The one place a PR projection is produced.
-///
-/// Every surface — the desktop panel, the `/pr` artifact, the invoke command —
-/// reads through here, so concurrent readers of one pull request share exactly
-/// one GitHub fetch and one bounded set of `jj` probes, and a read of unchanged
-/// state performs neither.
-///
-/// `refresh_demanded_at` is explicit operator refresh, made at that instant: the
-/// answer must not be a projection that had already settled by then. A burst of
-/// refresh presses advances the generation once and every press joins or
-/// consumes the single flight that advance created, so the burst still costs
-/// one refresh however its requests are scheduled.
 pub async fn pr_snapshot_for_job(
     orch: &Orchestrator,
     job_id: &str,
@@ -780,19 +640,14 @@ pub async fn pr_snapshot_for_job(
 ) -> Result<Arc<PrSnapshot>, String> {
     let cache = orch.pr_refresh_cache();
     if refresh_demanded_at.is_none() {
-        // Every mounted reader observes the same expired snapshot at the moment
-        // a freshness window elapses, so the decision to advance has to be made
-        // under the same lock as the advance itself.
+        // WHY: every mounted reader sees a snapshot expire at the same instant, so the
+        // decision to advance is made under the lock that advances it.
         let now = chrono::Utc::now().timestamp();
         cache.invalidate_stale(job_id, "freshness-window-elapsed", |snapshot| {
             snapshot.is_expired(now)
         });
     }
 
-    // A computation that fails is not a fact about the pull request, so it is
-    // never published. Its error still has to reach the caller that ran it; a
-    // reader that merely joined someone else's failed flight gets the generic
-    // message, because the specific one belongs to the reader that produced it.
     let failure: Mutex<Option<String>> = Mutex::new(None);
     let compute = || async {
         match compute_pr_snapshot(orch, job_id).await {
@@ -805,8 +660,6 @@ pub async fn pr_snapshot_for_job(
             }
         }
     };
-    // An explicit demand chooses and reserves the replacement generation in one
-    // cache operation. Ordinary reads simply join or consume that generation.
     let snapshot = match refresh_demanded_at {
         Some(demanded_at) => cache.refresh_or_compute(job_id, demanded_at, compute).await,
         None => cache.get_or_compute(job_id, compute).await,
@@ -818,16 +671,14 @@ pub async fn pr_snapshot_for_job(
                 observation.settle(orch, job_id).await;
             }
             settle_observed_resolution(orch, &snapshot).await;
-            // A local landing has no GitHub observation to replay. Its terminal
-            // MR row can survive a crash before the issue cascade, too.
+            // WHY: a terminal row can outlive a crash before its cascade, and a local landing
+            // has no GitHub observation to replay it.
             if snapshot.observed.is_none() {
                 let resolution = match snapshot.cache.state {
                     PrState::Merged => Some(PrNodeResolution::Merge),
                     PrState::Closed if snapshot.unbound.is_some() => Some(PrNodeResolution::Close),
                     _ => None,
                 };
-                // Only while the resolution still owes something: a settled
-                // merged pull request's read writes and emits nothing.
                 let owed = match resolution {
                     Some(_) => super::resolution::recorded_resolution_owed(orch, job_id)
                         .await
@@ -840,8 +691,6 @@ pub async fn pr_snapshot_for_job(
                     None => false,
                 };
                 if let (Some(resolution), true) = (resolution, owed) {
-                    // A read never waits out another resolution's settlement
-                    // of the same issue; that resolution finishes the job.
                     if let Err(error) = resolve_recorded_pr_node(
                         orch,
                         job_id,
@@ -865,18 +714,10 @@ pub async fn pr_snapshot_for_job(
     }
 }
 
-/// The canonical, uncached PR computation: fetch remote PR and check state,
-/// probe local head divergence and source conflicts, persist the projection.
-///
-/// Nothing calls this directly — it runs inside the coordinator's single flight,
-/// so "one refresh" is enforced here rather than trusted at each call site.
 async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnapshot, String> {
     let read_at = chrono::Utc::now().timestamp();
-    // Route to the database that owns this job — the team replica for a team
-    // execution, the private DB for a local one. The `merge_requests` row and its
-    // producing job live wholly in that database; reading `orch.db.local` for a
-    // team job would miss the row. GitHub credentials stay on the private DB
-    // below: `github_credentials` is a private, un-synced table.
+    // WHY: a team job's `merge_requests` row lives in its replica while
+    // `github_credentials` stays private, so the two reads route to different databases.
     let db = cairn_core_base::routing::owning_db_for_job(&orch.db, job_id)
         .await
         .map_err(|e| e.to_string())?;
@@ -888,10 +729,6 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     let pr_number = match mr_context.github_pr_number {
         Some(number) => number,
         None => {
-            // Nothing is bound. The single probe that establishes the honest
-            // unpublished state also finds a pull request opened outside Cairn,
-            // or one whose binding a failed open never recorded — which is what
-            // turns a stranded artifact back into a usable one.
             let unbound = refresh_unbound_pr_for_job(orch, &db, job_id, &mr_context).await?;
             match adopt_discovered_binding(orch, &db, &mr_context, unbound.publication.as_ref())
                 .await
@@ -935,18 +772,12 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     let (owner, repo) = get_owner_repo_for_pr(&pr_url, &repo_path)?;
     let auth = installation_authority(&orch.db.local, &owner).await?;
 
-    // The merge-queue entry this refresh may judge, read before GitHub is
-    // asked: an observation can only say that this entry's head moved, never
-    // one checked in while the fetch was in flight.
+    // WHY: read before the fetch, so a head-moved judgement never applies to an entry
+    // checked in while the fetch was in flight.
     let queued = queued_entry_for_mr(&db, &mr_id).await;
     let http = &*orch.services.http;
     let mut pr_details = fetch_pr_via_api(http, &auth, &owner, &repo, pr_number).await?;
     let branches = load_mr_branches(&db, &mr_id).await.ok().flatten();
-    // A green signal on a head the branch has moved past is a verdict on a tree
-    // nobody validated; both surfaces render which commit each side holds. This
-    // and the conflict probe feed one decision, so the two cannot overwrite each
-    // other — see `published_mergeable`. Both read one pinned view of the store,
-    // so they describe the same moment and neither can settle the store.
     let observation_ticket = if let Some((source, _)) = &branches {
         cairn_core::internal::orchestrator::conflict_wake::begin(
             &db,
@@ -958,9 +789,6 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     } else {
         None
     };
-    // GitHub's head is authoritative for the PR: when someone pushed to the
-    // branch outside Cairn (which records no submission), the head the merge
-    // queue holds is no longer the PR's, so its entry is withdrawn.
     if let (Some((source_branch, _)), PrState::Open, Some(entry)) =
         (branches.as_ref(), &pr_details.state, queued.as_ref())
     {
@@ -1012,11 +840,9 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
                     .await
                     {
                         Ok(probe) => {
-                            // GitHub's own conflict report is evidence about this
-                            // pair only when GitHub judged the same base.
-                            let provider_conflicting = pr_details.base_sha.as_deref()
-                                == Some(base.as_str())
-                                && pr_details.mergeable == MergeableState::Conflicting;
+                            let provider_conflicting =
+                                provider_judged_base(pr_details.base_sha.as_deref(), &base)
+                                    && pr_details.mergeable == MergeableState::Conflicting;
                             let (mergeable, conflicts) = settle_exact_pair(
                                 pr_details.mergeable.clone(),
                                 pr_details.base_sha.as_deref(),
@@ -1043,10 +869,7 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
                         Err(error) => SourceConflicts::Unknown(error),
                     }
                 }
-                ProbePair::Branch { head, base } => {
-                    // This report describes the local branch, not the stale PR.
-                    // Preserve its native-history detail without settling any
-                    // observation about a pull request with different subjects.
+                ProbePair::DivergedBranch { head, base } => {
                     match cairn_core::merge_requests::conflict_probe::cached_probe(
                         &db,
                         &mr_context.project_id,
@@ -1108,9 +931,8 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
     if write.changed {
         emit_merge_request_change(orch, &mr_context, "update", recorded.as_deref());
     }
-    // A publication whose outcome is unknown may be on the target already, so
-    // GitHub reporting the pull request closed is not "closed without
-    // merging": recovery settles it from the target's history instead.
+    // WHY: an unsettled landing may already be on the target, so GitHub reporting
+    // closed is not evidence of a close without merge.
     let unsettled_landing = recorded.as_deref() == Some("open")
         && cairn_core::merge_requests::landing_journal::has_unsettled_landing(&db, &mr_id).await;
     let observed = if unsettled_landing {
@@ -1149,8 +971,6 @@ async fn compute_pr_snapshot(orch: &Orchestrator, job_id: &str) -> Result<PrSnap
         conflict_wake: None,
     };
 
-    // Owed landing work keeps the snapshot live, so a follow-up that failed is
-    // retried rather than settled behind a merged state that never expires.
     let expires_at = match landing_follow_up {
         Some(_) => Some(now + UNRESOLVED_FRESHNESS_SECS),
         None => PrSnapshot::expiry(&cache, now),
@@ -1190,19 +1010,14 @@ async fn hydrate_conflict_wake(orch: &Orchestrator, job_id: &str, cache: &mut Pr
     }
 }
 
-/// The PR projection for a job, served from the generation-fenced snapshot.
 pub async fn refresh_pr_for_job(orch: &Orchestrator, job_id: &str) -> Result<PrCache, String> {
     let mut cache = pr_snapshot_for_job(orch, job_id, None).await?.cache.clone();
     hydrate_conflict_wake(orch, job_id, &mut cache).await;
     Ok(cache)
 }
 
-/// Explicit operator refresh: a projection that had not yet settled when the
-/// demand was made.
-///
-/// `demanded_at` belongs to the boundary the demand arrived at. Taking it there
-/// rather than here is what keeps the time a request spends waiting to be
-/// scheduled from splitting one burst of presses into several refreshes.
+// WHY: `demanded_at` is stamped where the request arrived; a later stamp lets
+// scheduling split one burst of presses into several refreshes.
 pub async fn refresh_pr_for_job_live(
     orch: &Orchestrator,
     job_id: &str,
@@ -1216,53 +1031,29 @@ pub async fn refresh_pr_for_job_live(
     Ok(cache)
 }
 
-/// The publication facts behind an artifact with no pull request bound to it,
-/// carried beside the cache row so the renderer states them instead of
-/// re-deriving them.
 struct UnboundPr {
     conflict_observation: Option<ConflictObservation>,
     cache: PrCache,
-    /// What one probe of the world established, or `None` for a change that is
-    /// already merged or closed and has nothing left to publish.
     publication: Option<Publication>,
     source_branch: String,
-    /// Why the most recent attempt to open a pull request failed, when it did.
     failure: Option<String>,
 }
 
-/// Whether a change size and a mergeability verdict computed here would describe
-/// the change the world can see.
-///
-/// This is the whole of the honesty rule in one predicate. Measuring is fine;
-/// measuring *something other than what is under review* and presenting the
-/// result as the pull request's is not.
 fn verdict_is_licensed(
     publication: &Publication,
     origin_tip: Option<&str>,
     source_commit: Option<&str>,
 ) -> bool {
     match publication {
-        // No remote at all: this machine's branch is the whole world's view of
-        // the change, so measuring it measures exactly what is under review.
         Publication::LocalOnly => true,
-        // On the remote but with no pull request: measurable only while the
-        // published branch IS the branch being measured.
         Publication::NoPullRequest => match (origin_tip, source_commit) {
             (Some(origin), Some(store)) => origin == store,
             _ => false,
         },
-        // Not on the remote, unreachable remote, or a live pull request whose
-        // own head is the thing to compare against.
         Publication::BranchAbsent | Publication::Unknown { .. } | Publication::Bound(_) => false,
     }
 }
 
-/// The error text of the most recent failed attempt to open a pull request for
-/// this change.
-///
-/// The attempt is an action run and its failure is already recorded there; what
-/// was missing is that the artifact — the surface a person actually reads — never
-/// showed it, so a failed open was indistinguishable from a slow one.
 async fn last_publication_failure(db: &LocalDb, job_id: &str) -> Option<String> {
     let job_id = job_id.to_string();
     db.query_opt_text(
@@ -1280,19 +1071,6 @@ async fn last_publication_failure(db: &LocalDb, job_id: &str) -> Option<String> 
     .filter(|text| !text.trim().is_empty())
 }
 
-/// Refresh a merge request that carries no pull-request number.
-///
-/// This is the path that rendered "PR #0 — OPEN, MERGEABLE, +2,126,840 −30" for
-/// a pull request that had never been opened. Every claim came from the row:
-/// `status` said open so the artifact said OPEN; a local `git merge-tree`
-/// against whatever the checkout happened to hold said MERGEABLE; a local
-/// `git diff --numstat` against that same ref supplied the counts, and its
-/// failures were swallowed into zeros.
-///
-/// Now the row supplies only prose (title, body) and lifecycle (merged/closed).
-/// Whether a pull request exists at all, and whether the change being measured
-/// is the change the world can see, are established by probe — and a question
-/// that cannot be answered renders as unknown rather than as a number.
 async fn refresh_unbound_pr_for_job(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -1330,10 +1108,6 @@ async fn refresh_unbound_pr_for_job(
 
     let open = status == "open";
 
-    // A merged or closed change has nothing left to publish, so it is not probed:
-    // the network call would serve a question nobody is asking. The probe waits
-    // on `git ls-remote` and `gh`, so it runs on the blocking pool rather than
-    // holding the async worker every reader of this snapshot shares.
     let probe = if open {
         let (probe_git, probe_repo, probe_branch, has_remote) = (
             orch.services.git.clone(),
@@ -1362,10 +1136,6 @@ async fn refresh_unbound_pr_for_job(
         None
     };
 
-    // Both sides of the measurement come from one pinned view of the branch
-    // store, the branch authority. An open change whose branch the view cannot
-    // resolve is one whose current version is unknown — which is an answer, not
-    // a licence to measure whatever the checkout happens to hold.
     let observation_ticket = cairn_core::internal::orchestrator::conflict_wake::begin(
         db,
         &mr_context.project_id,
@@ -1449,13 +1219,10 @@ async fn refresh_unbound_pr_for_job(
     }
     let now = chrono::Utc::now().timestamp();
     let mergeable_str = mergeable.to_string();
-    // Same no-op rule as the bound path: an unbound refresh that re-derives the
-    // values already on the row must not write and must not emit, or a mounted
-    // `/pr` surface re-enters this probe (and its `jj` fan-out) on its own event.
     let unchanged = load_persisted_projection(db, &mr_id)
         .await
         .is_some_and(|(persisted, _)| {
-            persisted.fetched
+            persisted.ever_fetched
                 && persisted.github_mergeable.as_deref() == Some(mergeable_str.as_str())
                 && persisted.additions == additions
                 && persisted.deletions == deletions
@@ -1494,10 +1261,6 @@ async fn refresh_unbound_pr_for_job(
     let state = match status.as_str() {
         "merged" => PrState::Merged,
         "closed" => PrState::Closed,
-        // An open row is OPEN only when there is something open to point at. A
-        // local-only change is open by construction; a change that has a remote
-        // and no bound pull request has nothing that could be open, and saying
-        // OPEN would assert a pull request exists.
         _ => match publication {
             Some(Publication::LocalOnly) => PrState::Open,
             _ => PrState::Unpublished,
@@ -1539,13 +1302,6 @@ async fn refresh_unbound_pr_for_job(
     })
 }
 
-/// The line that dates a render's perishable facts: when the snapshot behind
-/// them read the world, and how long before this render that was.
-///
-/// The snapshot is shared across readers while the age is computed per render,
-/// so a reader served a cached snapshot sees the facts' true age rather than
-/// the moment of its own read — which is what tells it whether a refresh is
-/// worth asking for.
 fn checked_line(read_at: i64, now: i64) -> String {
     let at = chrono::DateTime::from_timestamp(read_at, 0)
         .map(|at| at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true))
@@ -1559,15 +1315,6 @@ fn checked_line(read_at: i64, now: i64) -> String {
     )
 }
 
-/// The artifact section for a change with no pull request bound to it.
-///
-/// It states what is true, why it is true, and — when an attempt was made and
-/// failed — what the failure said. It renders no pull-request number, and no
-/// mergeability verdict or change counts unless the change measured is the
-/// change the world can see.
-///
-/// It dates its facts only when the snapshot probed something: a merged or
-/// closed change is not probed, so claiming a check there would be false.
 fn render_unbound_section(
     cache: &PrCache,
     unbound: &UnboundFacts,
@@ -1615,14 +1362,10 @@ fn render_unbound_section(
         out.push('\n');
     }
     match cache.state {
-        // A local-only change really is an open PR: it merges through the branch
-        // store, so the full action set applies.
         PrState::Open => out.push_str(&format!(
             "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). {MERGE_PRACTICE}\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed and retires its branch, stopping the issue's live work; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it.\n- [refresh]({uri}): patch with action:\"refresh\".",
             uri = artifact_uri
         )),
-        // Nothing is open, so there is nothing to merge. `refresh` is the repair:
-        // it re-probes and binds the pull request if one now exists.
         PrState::Unpublished => out.push_str(&format!(
             "\n## actions\n- [refresh]({uri}): patch with action:\"refresh\" to re-check GitHub and bind the pull request if one now exists.\n- [close]({uri}): patch with action:\"close\" to abandon this change: it resolves the issue as closed, stopping its live work, and retires its branch, which is then the only copy of its commits; continuing takes a successor issue.",
             uri = artifact_uri
@@ -1726,17 +1469,6 @@ fn check_icon(state: &CheckState) -> &'static str {
     }
 }
 
-/// Render the live-PR markdown section for a node `/pr` artifact whose job owns
-/// a `merge_requests` row. Returns `None` when the job has no PR, so non-PR
-/// artifacts (e.g. `plan`) are unaffected.
-///
-/// The section renders the generation-fenced snapshot: one reader materializes
-/// the GitHub state and the `jj` probes behind it, and every other reader of the
-/// same unchanged pull request — including this one — gets it for free. When the
-/// PR is open, an `## actions` block advertising merge/close/refresh is appended.
-/// `artifact_uri` is the `/pr` URI used in the action examples; `diff_full`
-/// inlines the full patch text per file. `artifact_body` is the stored description
-/// already rendered above this section, not the artifact's full rendered markdown.
 pub async fn render_live_pr_section(
     orch: &Orchestrator,
     job_id: &str,
@@ -1744,11 +1476,6 @@ pub async fn render_live_pr_section(
     diff_full: bool,
     artifact_body: Option<&str>,
 ) -> Option<String> {
-    // Route to the owning database (team replica or private DB). A team node's
-    // `merge_requests` row lives in its replica; a closed replica yields no PR
-    // section rather than a wrong read against the private DB. This resolve is a
-    // single indexed row read and answers "is there a PR here at all", which has
-    // to be decided before entering the coordinator.
     let db = match cairn_core_base::routing::routing_db_for_id(&orch.db, job_id).await {
         Ok(db) => db,
         Err(_) => return None,
@@ -1759,8 +1486,8 @@ pub async fn render_live_pr_section(
         Err(e) => return Some(format!("## Pull Request\n\n(failed to resolve PR: {e})\n")),
     };
 
-    // The snapshot is keyed by the row's owner. `job_id` may be the `pr` action
-    // run the node surface addresses, which owns no row of its own.
+    // WHY: the node surface addresses the `pr` action run, which owns no
+    // `merge_requests` row of its own.
     let snapshot = pr_snapshot_for_job(orch, &mr_context.job_id, None).await;
     let (diff, node) = match resolve_pr_change_job(&db, &mr_context.mr_id).await {
         Ok(change_job) => (
@@ -1841,8 +1568,6 @@ pub async fn render_live_pr_section(
     {
         let links = provenance_links(&db, &mr_context.job_id, &attribution.lane_snapshot).await;
         out.push_str(&render_resolution_provenance(&attribution, &links));
-        // A landing that recorded more than an ordinary one (a pin bump's
-        // evidence, a config notice) says so.
         if attribution.action == "merge" {
             if let Some(record) = super::merge::landing_record(&db, &mr_context.mr_id).await {
                 out.push_str(&format!("Landed with: {record}\n"));
@@ -1879,8 +1604,6 @@ pub async fn render_live_pr_section(
             out.push_str(&warning);
             out.push('\n');
         }
-        // Declared outputs a replay left stale: the hold while they
-        // regenerate, or the named fact once regenerating them failed.
         if let Some(note) =
             cairn_core::internal::orchestrator::base_advance::regenerate::pull_request_note(
                 orch,
@@ -1949,8 +1672,6 @@ pub async fn render_live_pr_section(
             out.push_str(&conflict_recovery_hint(src.as_str(), Some(tgt.as_str())));
             out.push('\n');
         } else {
-            // Clean tip, conflicted intermediates: the merge is not blocked — the
-            // guarded flatten collapses these away automatically at merge time.
             out.push_str(
                 "\n♻️ Auto-recoverable history — the branch tip is clean; these conflicted intermediate commits are flattened automatically at merge:\n",
             );
@@ -1975,9 +1696,6 @@ pub async fn render_live_pr_section(
         }
     }
 
-    // Turn-end (when:idle/when:review) project checks: live log tail while a suite
-    // is in flight, else the cached per-check verdicts for this node's sealed tree.
-    // Queued lanes' placement accounts are summarized here; `/checks` has them whole.
     if let Some(section) = cairn_core::execution::checks_turn_end::render_turn_end_checks_section(
         orch,
         job_id,
@@ -1994,7 +1712,6 @@ pub async fn render_live_pr_section(
         out.push_str(&format!("\n{note}\n"));
     }
 
-    // Actions are valid only while the PR is open.
     if matches!(cache.state, PrState::Open) {
         out.push_str(&open_pr_actions(artifact_uri, divergence.is_some()));
     }
@@ -2002,13 +1719,8 @@ pub async fn render_live_pr_section(
     Some(out)
 }
 
-/// Tenet 1529, said where an agent decides to merge. Practice, not a gate: the
-/// merge action neither waits nor refuses for it (tenet 1359).
 const MERGE_PRACTICE: &str = "An agent merges a head only once each branch lane that applies to the change has a verdict on it (tenet 1529): wait with run({commands:[{waitFor:{kind:\"checks\",ref:\"<node>/checks\",on:\"settled\"}}]}) first; a fix for a main red may merge on targeted evidence its merge note names.";
 
-/// The `## actions` block for an open, bound pull request. `publish` is offered
-/// exactly when it is useful: the pull request holds a head the branch has
-/// moved past.
 fn open_pr_actions(uri: &str, offer_publish: bool) -> String {
     let mut actions = format!(
         "\n## actions\n- [merge]({uri}): patch with action:\"merge\" (optional method, default squash; optional precondition:\"pinBump\" lands only a verified upstream tool-pin bump). {MERGE_PRACTICE} e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"merge\",method:\"squash\"}}}}]}})\n- [close]({uri}): patch with action:\"close\" to abandon this change: it closes the PR, resolves the issue as closed (stopping its live work) and retires its branch; the commits stay recoverable from the PR's GitHub ref (refs/pull/N/head), and continuing takes a successor issue. No route sets a PR aside while keeping its issue: every close resolves it. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"close\"}}}}]}})\n- [refresh]({uri}): patch with action:\"refresh\" to re-fetch live PR state. e.g. write({{changes:[{{target:\"{uri}\",mode:\"patch\",payload:{{action:\"refresh\"}}}}]}})"
@@ -2255,7 +1967,6 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        // A cache hit must return even when no readable store is supplied.
         let cached = cairn_core::merge_requests::conflict_probe::cached_probe(
             &orch.db.local,
             "proj-u",
@@ -2417,8 +2128,6 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
-        // Native branch detail still renders independently of the stale PR;
-        // it is cached, but never settled as a provider conflict observation.
         assert_eq!(
             orch.db
                 .local
@@ -2429,9 +2138,6 @@ mod tests {
         );
     }
 
-    /// Advance the store's `main` by one empty commit, the shape every open pull
-    /// request meets when another one lands: GitHub's `base.sha` still names the
-    /// old tip, because it moves only when the pull request itself does.
     fn advance_store_main(orch: &Orchestrator, store: &std::path::Path) -> String {
         let jj = cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir);
         jj.run(
@@ -2468,10 +2174,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The condition behind the stuck cards: GitHub reports the pull request
-    /// MERGEABLE against a base the store's `main` has moved past. The refresh
-    /// must still probe the exact pair the merge would meet and publish its real
-    /// answer, clean or conflicting, rather than UNKNOWN.
     async fn refresh_with_lagging_provider_base(overlap: bool) -> MergeableState {
         let (_repo, orch, store, source, provider_base) =
             conflict_refresh_fixture_with_provider_state(true, false, overlap, false, false).await;
@@ -2529,8 +2231,6 @@ mod tests {
             "move store base away from provider",
         )
         .unwrap();
-        // GitHub's "dirty" judged a base the store no longer holds; the store's
-        // probe of the pair a merge would meet is clean, and that is the answer.
         assert_eq!(
             refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
             MergeableState::Mergeable
@@ -2628,7 +2328,6 @@ mod tests {
             "INSERT INTO jj_reconcile_items(intent_id,bookmark,updated_at,resolution_state,diagnostic_version)
              VALUES ('parent-session','main',1,'open',1)", (),
         ).await.unwrap();
-        // It may still render a prospective conflict, but this is not a child wake.
         assert_eq!(
             refresh_pr_for_job(&orch, "job-u").await.unwrap().mergeable,
             MergeableState::Conflicting
@@ -2688,8 +2387,6 @@ mod tests {
                 .unwrap(),
             Some(0)
         );
-        // Simulate a restart and a later poll without sleeping. A persisted
-        // reservation, not the lifetime of a runtime lock, controls the retry.
         let mut persisted = serde_json::to_value(&timed_out).unwrap();
         assert_eq!(persisted["attempts"], 1);
         assert_eq!(persisted["next_retry_at"], now + 60);
@@ -2961,12 +2658,6 @@ mod tests {
     use cairn_db::turso::params;
     use std::sync::Arc;
 
-    /// An open merge request against a project WITH a GitHub remote that carries
-    /// no bound pull-request number — the shape a failed open leaves behind, and
-    /// the shape that rendered "PR #0 — OPEN, MERGEABLE".
-    ///
-    /// `recorded_number` seeds `github_pr_number` directly so the phantom `0`
-    /// binding can be reproduced as it was found in the field.
     async fn seed_open_unbound_mr(db: &LocalDb, job_id: &str, recorded_number: Option<i64>) {
         let job_id = job_id.to_string();
         db.write(|conn| {
@@ -3009,8 +2700,7 @@ mod tests {
         .unwrap();
     }
 
-    /// A git client whose only answer is "origin does not have that branch":
-    /// `ls-remote` reports absence as a zero exit with empty output.
+    // WHY: `git ls-remote` reports an absent branch as success with empty output.
     fn git_without_the_branch_on_origin() -> MockGitClient {
         let mut git = MockGitClient::new();
         git.expect_run().returning(|_, _| {
@@ -3023,11 +2713,6 @@ mod tests {
         git
     }
 
-    /// The CAIRN-3189 regression. A row that says `open` over a branch origin has
-    /// never seen must not render as an open pull request, must carry no
-    /// pull-request number, and must publish no mergeability verdict or change
-    /// counts — the stored `+2,126,840 −30` (conflict wreckage measured locally)
-    /// is precisely what must not survive a refresh.
     #[tokio::test(flavor = "current_thread")]
     async fn an_unreached_branch_is_not_an_open_pull_request() {
         let orch = test_orchestrator(migrated_db().await, git_without_the_branch_on_origin());
@@ -3044,9 +2729,8 @@ mod tests {
         );
         assert_eq!(cache.deletions, None);
 
-        // And it is cleared from the row, not merely hidden by this read: the
-        // desktop's cached path reads those columns directly, so a stale value
-        // left behind would keep rendering the wreckage.
+        // WHY: the desktop's cached path reads these columns directly, so a stale value
+        // must be cleared from the row, not only hidden by this read.
         let stored: (Option<i64>, Option<i64>) = orch
             .db
             .local
@@ -3067,9 +2751,6 @@ mod tests {
         assert_eq!(stored, (None, None));
     }
 
-    /// A recorded `0` is not a binding. Left intact it survives every refresh and
-    /// makes the row outrank reality — which is how an issue could not be marked
-    /// merged because a pull request that never existed was not merged.
     #[tokio::test(flavor = "current_thread")]
     async fn a_zero_binding_is_treated_as_no_pull_request() {
         let orch = test_orchestrator(migrated_db().await, git_without_the_branch_on_origin());
@@ -3084,16 +2765,11 @@ mod tests {
             "a zero must not present itself as pull request #0"
         );
 
-        // And the refresh takes the unbound path rather than asking GitHub about
-        // pull request number zero.
         let cache = refresh_pr_for_job(&orch, "job-u").await.unwrap();
         assert_eq!(cache.pr_number, None);
         assert_eq!(cache.state, PrState::Unpublished);
     }
 
-    /// The read time belongs to the snapshot: it is taken before the read, and
-    /// every reader served that snapshot is shown the same moment, so a cached
-    /// render cannot pass off old facts as just checked.
     #[tokio::test(flavor = "current_thread")]
     async fn a_shared_snapshot_carries_the_time_it_read() {
         let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
@@ -3268,8 +2944,6 @@ mod tests {
                         .await
                         .unwrap();
                     assert!(!matches!(before.as_deref(), Some("merged" | "closed")));
-                    // Supply the exact terminal GitHub observation through the
-                    // shared snapshot cache, without network or git processes.
                     orch.invalidate_pr_refresh("builder-job", "reopen-test");
                     let mut snapshot = compute_pr_snapshot(&orch, "builder-job").await.unwrap();
                     if bound {
@@ -3366,9 +3040,6 @@ mod tests {
         }
     }
 
-    /// A failed `gh pr create` records its error on the action run that ran it.
-    /// The artifact is where a person looks, so the failure has to be visible
-    /// there — otherwise a failed open is indistinguishable from a slow one.
     #[tokio::test(flavor = "current_thread")]
     async fn a_failed_open_shows_its_failure_on_the_artifact() {
         let orch = test_orchestrator(migrated_db().await, git_without_the_branch_on_origin());
@@ -3412,9 +3083,6 @@ mod tests {
         }
     }
 
-    /// A project with no GitHub remote is not "unpublished": its branch IS the
-    /// change under review, so it is open by construction and keeps the full
-    /// action set.
     #[tokio::test(flavor = "current_thread")]
     async fn a_local_only_change_stays_open() {
         let mut git = MockGitClient::new();
@@ -3453,9 +3121,6 @@ mod tests {
         assert_eq!(cache.pr_number, None, "a local change has no PR number");
     }
 
-    /// The repair, persisted: binding a pull request found by head branch makes
-    /// every downstream reader — artifact, merge action, issue-resolution guard —
-    /// follow the real pull request instead of the stranded row.
     #[tokio::test(flavor = "current_thread")]
     async fn a_discovered_pull_request_is_bound_to_the_row() {
         let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
@@ -3488,13 +3153,6 @@ mod tests {
         assert_eq!(context.github_pr_number, Some(2797));
     }
 
-    /// The precedence among three answers with two different subjects.
-    ///
-    /// The middle case is the one a review caught: with a divergent head AND a
-    /// conflicted current tip, the local conflict must not overwrite the
-    /// divergence downgrade. CONFLICTING would be a claim about the branch's
-    /// current tree stated as a property of a pull request that does not contain
-    /// it — the same category of error as the green signal.
     #[test]
     fn a_divergent_head_outranks_the_local_conflict_probe() {
         let conflicted = |tip_conflicted| {
@@ -3505,29 +3163,22 @@ mod tests {
                 },
             )
         };
-        // Same commit on both sides: both answers describe the change under
-        // review, and the local probe wins over GitHub's bit, which reports a
-        // jj-conflicted commit as mergeable.
         assert_eq!(
             published_mergeable(MergeableState::Mergeable, false, &conflicted(true)),
             MergeableState::Conflicting
         );
-        // Divergent head, conflicted current tip: two subjects, no verdict.
         assert_eq!(
             published_mergeable(MergeableState::Mergeable, true, &conflicted(true)),
             MergeableState::Unknown
         );
-        // Divergent head alone.
         assert_eq!(
             published_mergeable(MergeableState::Mergeable, true, &SourceConflicts::Clean),
             MergeableState::Unknown
         );
-        // Agreed head, clean tip: GitHub is describing the change under review.
         assert_eq!(
             published_mergeable(MergeableState::Mergeable, false, &SourceConflicts::Clean),
             MergeableState::Mergeable
         );
-        // Conflicted intermediates under a clean tip do not block.
         assert_eq!(
             published_mergeable(MergeableState::Mergeable, false, &conflicted(false)),
             MergeableState::Mergeable
@@ -3536,7 +3187,6 @@ mod tests {
             published_mergeable(MergeableState::Conflicting, false, &SourceConflicts::Clean),
             MergeableState::Conflicting
         );
-        // A store the pass could not read is no verdict, whatever GitHub says.
         let unknown = SourceConflicts::Unknown("the store has 2 concurrent operation heads".into());
         assert_eq!(
             published_mergeable(MergeableState::Mergeable, false, &unknown),
@@ -3544,12 +3194,10 @@ mod tests {
         );
     }
 
-    /// Each way a refresh can fail to judge a pair says which one it is.
     #[test]
     fn each_unjudged_pair_names_its_own_cause() {
         use cairn_core::merge_requests::conflict_probe::{CachedProbe, ProbeOutcome};
         let (src, tgt) = ("agent/x", "main");
-        // (a) The store cannot name the source or the base.
         let ProbePair::Unreadable(no_source) =
             probe_pair(&HeadComparison::Unknown, Some("b".into()), src, tgt)
         else {
@@ -3570,7 +3218,6 @@ mod tests {
             "{no_base}"
         );
         assert!(no_base.contains("`main` bookmark"), "{no_base}");
-        // An agreed head is probed against the store's base, whatever GitHub's base.
         assert_eq!(
             probe_pair(
                 &HeadComparison::Equal("s".into()),
@@ -3584,7 +3231,6 @@ mod tests {
             }
         );
 
-        // (b) GitHub judged another base and the store's probe did not conclude.
         let inconclusive = CachedProbe::unknown("merge-tree timed out".into());
         for provider_base in [Some("0123456789abcdef"), None] {
             let (mergeable, conflicts) = settle_exact_pair(
@@ -3603,7 +3249,6 @@ mod tests {
                 "GitHub's bit about another base is not a verdict on this pair"
             );
         }
-        // The same inconclusive probe with GitHub on the same base keeps its bit.
         let (mergeable, conflicts) = settle_exact_pair(
             MergeableState::Mergeable,
             Some("b"),
@@ -3613,7 +3258,6 @@ mod tests {
         );
         assert!(conflicts.unknown().is_none());
         assert_eq!(mergeable, MergeableState::Mergeable);
-        // A conclusive probe is the answer whichever base GitHub last saw.
         let mut clean = CachedProbe::unknown(String::new());
         clean.outcome = ProbeOutcome::Clean;
         assert_eq!(
@@ -3634,7 +3278,6 @@ mod tests {
             MergeableState::Conflicting
         );
 
-        // (c) The pull request holds another head than the branch.
         let reason = heads_differ_reason(
             &HeadDivergence {
                 pr_head: "aaaaaaaaaaaaaaaa".into(),
@@ -3649,30 +3292,23 @@ mod tests {
         );
     }
 
-    /// The honesty rule as a predicate. A measurement is publishable only when
-    /// the thing measured is the thing the world can see.
     #[test]
     fn a_verdict_needs_the_version_the_world_can_see() {
-        // No remote: this machine's branch is the whole world's view of it.
         assert!(verdict_is_licensed(
             &Publication::LocalOnly,
             None,
             Some("aaaa")
         ));
-        // Published and identical: measurable.
         assert!(verdict_is_licensed(
             &Publication::NoPullRequest,
             Some("aaaa"),
             Some("aaaa")
         ));
-        // Published but the local branch has moved on: measuring it would
-        // describe a version nobody else holds.
         assert!(!verdict_is_licensed(
             &Publication::NoPullRequest,
             Some("aaaa"),
             Some("bbbb")
         ));
-        // Never reached the remote, or the probe could not tell.
         assert!(!verdict_is_licensed(
             &Publication::BranchAbsent,
             None,
@@ -3687,9 +3323,6 @@ mod tests {
         ));
     }
 
-    /// A closed, local (no-GitHub) merge request keyed by `job_id`. Closed status
-    /// keeps `refresh_local_pr_for_job` off the git client, so the test isolates
-    /// the database routing.
     async fn seed_closed_local_mr(db: &LocalDb, job_id: &str) {
         let job_id = job_id.to_string();
         db.write(|conn| {
@@ -3720,10 +3353,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A local-only open change: every read of it runs the branch-store probes
-    /// (`store_branch_commit` twice, the publication probe, the local diff) with
-    /// no GitHub involved, so it is the cleanest way to count what a repeat read
-    /// actually costs.
     async fn seed_local_open_mr(db: &LocalDb, job_id: &str) {
         let job_id = job_id.to_string();
         db.write(|conn| {
@@ -3766,10 +3395,6 @@ mod tests {
             .count()
     }
 
-    /// The idle case the runner was burning cores on. Once one read has
-    /// materialized the projection, every repeat read of unchanged state does no
-    /// probe work at all — and, just as importantly, emits nothing, because an
-    /// emit is what sends every mounted PR query back around this loop.
     #[tokio::test(flavor = "current_thread")]
     async fn a_repeat_read_of_unchanged_state_probes_nothing_and_emits_nothing() {
         let (orch, emitter) =
@@ -3799,8 +3424,6 @@ mod tests {
         assert_eq!(orch.pr_refresh_cache().counters().hits, 8);
     }
 
-    /// Sixteen readers arriving together — the desktop panel, the artifact, the
-    /// sidebar — share one computation rather than each running their own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn concurrent_reads_of_one_pull_request_compute_once() {
         let orch =
@@ -3828,9 +3451,6 @@ mod tests {
         );
     }
 
-    /// An explicit operator refresh is the one caller that demands new state, and
-    /// it gets exactly one recomputation — not one per press of the button, and
-    /// not one per mounted surface.
     #[tokio::test(flavor = "current_thread")]
     async fn an_explicit_refresh_recomputes_once() {
         let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
@@ -3852,8 +3472,6 @@ mod tests {
         );
     }
 
-    /// One job's transition leaves every other job's projection warm. Without
-    /// this, a single PR moving would re-probe every open pull request.
     #[tokio::test(flavor = "current_thread")]
     async fn invalidating_one_job_leaves_another_warm() {
         let orch = test_orchestrator(migrated_db().await, MockGitClient::new());
@@ -3875,8 +3493,6 @@ mod tests {
         assert_eq!(orch.pr_refresh_cache().counters().misses, 3);
     }
 
-    /// A merged or closed change is settled: it has no freshness window, so it
-    /// stays warm until an exact invalidation rather than re-reading on a timer.
     #[tokio::test(flavor = "current_thread")]
     async fn a_resolved_change_settles_and_an_open_one_stays_live() {
         let now = chrono::Utc::now().timestamp();

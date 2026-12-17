@@ -1,21 +1,3 @@
-//! What a PR artifact is allowed to claim, and how each claim is established.
-//!
-//! Every state in this module is the result of a probe against something
-//! outside Cairn's own database: origin's refs, GitHub's pull-request list, the
-//! branch store's bookmark. The `merge_requests` row records what Cairn
-//! *intended* to publish; only these probes establish what the world actually
-//! holds.
-//!
-//! Rendering the row's intention as verified fact is how an artifact came to
-//! describe a pull request that had never been opened — "OPEN, MERGEABLE,
-//! +2,126,840 −30" over a branch that never reached origin — and how a pull
-//! request four commits behind its branch came to read as mergeable. Both
-//! numbers were locally computed against a ref nobody else could see.
-//!
-//! The vocabulary here is deliberately the vocabulary of the work rather than of
-//! the machinery: an artifact says "the branch has not reached GitHub yet", never
-//! "the bookmark failed to export".
-
 pub(crate) use cairn_core::merge_requests::snapshot::{
     classify_heads, short_commit, DiscoveredPr, HeadComparison, Publication,
 };
@@ -23,12 +5,6 @@ use cairn_core_base::git::origin_branch_tip;
 use cairn_core_base::services::GitClient;
 use std::path::Path;
 
-/// Ask GitHub whether a pull request exists for this head branch.
-///
-/// The capability that turns a stranded artifact back into a usable one: a row
-/// whose pull-request number was never recorded — because the open failed, or
-/// because a person opened the PR outside Cairn — can be re-bound to the real
-/// pull request from the branch alone.
 pub(crate) fn discover_pull_request_for_head(
     repo_path: &Path,
     branch: &str,
@@ -46,12 +22,6 @@ pub(crate) fn discover_pull_request_for_head(
     select_discovered_pr(&String::from_utf8_lossy(&output.stdout))
 }
 
-/// Pick the pull request to bind from a `gh pr list --json number,url,state`
-/// payload.
-///
-/// An open PR wins over a merged one and a merged one over a closed one: a
-/// branch can accumulate several pull requests over its life, and the one the
-/// artifact should describe is the live one.
 pub(crate) fn select_discovered_pr(stdout: &str) -> Result<Option<DiscoveredPr>, String> {
     let stdout = stdout.trim();
     if stdout.is_empty() {
@@ -63,8 +33,6 @@ pub(crate) fn select_discovered_pr(stdout: &str) -> Result<Option<DiscoveredPr>,
         .iter()
         .filter_map(|entry| {
             let number = i32::try_from(entry.get("number")?.as_i64()?).ok()?;
-            // A zero or negative number is not a pull request identity; refusing
-            // it here is what keeps the `#0` phantom from being re-bound.
             if number <= 0 {
                 return None;
             }
@@ -87,23 +55,12 @@ pub(crate) fn select_discovered_pr(stdout: &str) -> Result<Option<DiscoveredPr>,
     Ok(discovered.into_iter().next())
 }
 
-/// What one probe of the world established about an unbound change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct UnboundProbe {
     pub(crate) publication: Publication,
-    /// The commit origin holds for the branch, when origin has it. Carried
-    /// alongside the state because "the branch is published" and "the published
-    /// branch is the one measured here" are different questions, and a diffstat
-    /// is honest only when both answer yes.
     pub(crate) origin_tip: Option<String>,
 }
 
-/// Establish what the world holds for a change whose row carries no
-/// pull-request number.
-///
-/// `has_remote` is the creation-time fact recorded on the row (`is_local`
-/// inverted), not an inference from the missing number: a remote PR also lacks
-/// its number during the window between opening it and GitHub answering.
 pub(crate) fn probe_unbound_publication(
     git: &dyn GitClient,
     repo_path: &Path,
@@ -119,8 +76,6 @@ pub(crate) fn probe_unbound_publication(
     )
 }
 
-/// [`probe_unbound_publication`] with the GitHub lookup supplied, so the state
-/// machine can be exercised without a `gh` subprocess.
 fn probe_unbound_publication_with(
     git: &dyn GitClient,
     repo_path: &Path,
@@ -157,8 +112,6 @@ fn probe_unbound_publication_with(
     }
 }
 
-/// The sentence an agent or a person reads for a change that is not a live pull
-/// request.
 pub(crate) fn publication_summary(publication: &Publication, source_branch: &str) -> String {
     match publication {
         Publication::LocalOnly => format!(
@@ -177,11 +130,6 @@ pub(crate) fn publication_summary(publication: &Publication, source_branch: &str
     }
 }
 
-/// Why an unpublished change shows no mergeability verdict and no change counts.
-///
-/// Both would be computed against a version of the change that nobody else can
-/// see, which is exactly how conflict wreckage in a local checkout once rendered
-/// as a pull request's diffstat.
 pub(crate) const UNVERIFIED_VERDICT_NOTE: &str =
     "No mergeability verdict and no change counts are shown: both would describe a version of this change that only this machine can see.";
 
@@ -230,9 +178,6 @@ mod tests {
         ));
     }
 
-    /// The branch is on the remote and GitHub has no pull request for it. This
-    /// is the "pushed but never opened" state, and it must be its own answer:
-    /// the change is public, but there is nothing to review.
     #[test]
     fn probe_reports_no_pull_request_for_a_published_branch_without_one() {
         let mut git = MockGitClient::new();
@@ -246,8 +191,6 @@ mod tests {
         assert_eq!(probe.origin_tip.as_deref(), Some("abc123"));
     }
 
-    /// The repair: a pull request that exists for this head branch is found and
-    /// offered for binding, even though the row never recorded it.
     #[test]
     fn probe_binds_a_pull_request_found_by_head_branch() {
         let mut git = MockGitClient::new();
@@ -300,15 +243,12 @@ mod tests {
         assert_eq!(select_discovered_pr("").unwrap(), None);
     }
 
-    /// The repair must never re-create the phantom it exists to clear: a `#0`
-    /// entry is not a pull request identity and is refused as a binding target.
     #[test]
     fn discovery_refuses_a_zero_pull_request_number() {
         let payload = r#"[{"number": 0, "url": "https://github.com/o/r/pull/0", "state": "OPEN"}]"#;
         assert_eq!(select_discovered_pr(payload).unwrap(), None);
     }
 
-    /// A comparison that could not run is `Unknown`, never `Equal`.
     #[test]
     fn heads_are_equal_only_when_both_were_read_and_match() {
         let never = |_: &str| panic!("direction is asked only for differing heads");
