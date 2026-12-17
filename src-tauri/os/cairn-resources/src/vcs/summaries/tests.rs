@@ -129,8 +129,6 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
     .await;
     assert!(thread.contains("| 2 | `agent/nested`"), "{thread}");
     assert!(thread.contains("`agent/literal` | unknown"), "{thread}");
-    // The table follows the root read's child selection: a merged child's
-    // branches leave the default listing and stay under `children=resolved`.
     orch.db
         .local
         .execute("UPDATE issues SET status = 'merged' WHERE id = 'i2'", ())
@@ -151,7 +149,6 @@ async fn absent_store_is_unknown_and_is_not_initialized() {
         resolved.contains("| 2 |") && !resolved.contains("| 1 |"),
         "{resolved}"
     );
-    // Through the read frame, the root's `children` key reaches both sections.
     let request = cairn_core::internal::callback::types::McpCallbackRequest {
         answer_bound_ms: None,
         thread_id: None,

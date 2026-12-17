@@ -1,52 +1,3 @@
-//! Rehearsal of the history pack pass (`archival::pack`) on a disposable copy
-//! of a database and its archive, never on the live ones.
-//!
-//! docs/database.md "Taking a census" owns capture policy. This full-copy
-//! rehearsal requires an exceptional longer-workload path, not an unmonitored
-//! clone-and-transfer sequence. The legacy scripts/measure-history-pack.py
-//! driver does not enforce the current checkpoint budgets or exclusive lease
-//! and must not capture a running production database. Prepare an approved
-//! disposable database and archive copy; opening the archive mutates it.
-//! The whole copy must be deleted by the batch that measures. The copy's
-//! root holds a `HISTORY-PACK-CLONE` marker file; every subcommand refuses a
-//! database or archive that is not below a marked root, any database path not
-//! ending in `.db` (Turso names the logical log from the extension), and any
-//! path inside a live Cairn data directory. The archive is opened with
-//! `FileContentStore::open_existing`, which clears its `tmp/`, so it must be the
-//! copy.
-//!
-//! Each subcommand prints one JSON document:
-//!
-//!   fold <db>                         TRUNCATE-checkpoint the copy's logical log
-//!   snapshot <db> <archive> <n>       for the first <n> executions the pass
-//!                                     would visit, the sha256 of every job's
-//!                                     hot `chat/raw` JSON and app tail window
-//!   compare <before.json> <after.json>
-//!                                     every snapshot hash that differs
-//!   pack <db> <archive> <n>           run the real pass until <n> executions
-//!                                     are packed, sampling the logical log;
-//!                                     report every pass line, write times,
-//!                                     gate wait and hold, folds, the log peak,
-//!                                     peak RSS, and `events` rows before and
-//!                                     after
-//!   identity <db> <archive> <n>       for the first <n> catalogued executions,
-//!                                     each job's `chat/raw` JSON and app tail
-//!                                     window read hot and read from its pack;
-//!                                     count the differences
-//!   report <db>                       catalogued pack bytes against measured hot
-//!                                     bytes and the estimate: totals,
-//!                                     distribution, largest
-//!   decode <archive> <n>              with no database open, read the first <n>
-//!                                     packs named in the archive's objects and
-//!                                     verify the ones that open as packs
-//!
-//! `scripts/measure-history-pack.py` makes the copy, runs every step in order
-//! with its memory and host load sampled, and deletes the copy.
-//!
-//! Usage:
-//!   cargo run --release -p cairn-core --features internal-api \
-//!     --example history_pack_clone -- pack <copy>/cairn.db <copy>/archive 1000
-
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -110,7 +61,7 @@ async fn main() {
         ["report", db] => report(db).await,
         ["decode", archive, n] => decode(archive, n).await,
         _ => Err(
-            "usage: history_pack_clone fold|snapshot|compare|pack|identity|report|decode ... (see the module docs)"
+            "usage: history_pack_clone fold|snapshot|compare|pack|identity|report|decode ... (see the database-migrations skill)"
                 .to_string(),
         ),
     };
@@ -123,8 +74,6 @@ async fn main() {
     }
 }
 
-/// The marked disposable root above `path`, refusing anything in a live data
-/// directory.
 fn marked_root(path: &Path) -> Res<PathBuf> {
     let resolved = path
         .canonicalize()
@@ -218,8 +167,6 @@ fn cutoff() -> i64 {
     chrono::Utc::now().timestamp() - WINDOW_DAYS * DAY
 }
 
-/// The executions the pass visits first: resolved past the window, in its
-/// order, whether or not they are packed yet.
 async fn pass_order(db: &LocalDb, limit: i64) -> Res<Vec<String>> {
     db.query_all(
         concat!(
@@ -248,9 +195,8 @@ async fn jobs_of(db: &LocalDb, execution: &str) -> Res<Vec<String>> {
     .map_err(|e| format!("jobs of {execution}: {e}"))
 }
 
-/// `value` with every object's keys in sorted order, so equal content hashes
-/// equally: the app window carries `HashMap`s, which serialize in a randomized
-/// order.
+// WHY: the app window serializes HashMaps in randomized key order; sort so equal
+// content hashes equally.
 fn canonical(value: Json) -> Json {
     match value {
         Json::Object(map) => {
@@ -268,8 +214,6 @@ fn canonical(value: Json) -> Json {
     }
 }
 
-/// One job read as the app and the resources read it: its `chat/raw` JSON, and
-/// its app tail window as canonical JSON (or the error it read as).
 struct JobViews {
     raw: Result<String, String>,
     tail: Result<Json, String>,
@@ -292,16 +236,11 @@ fn tail_hash(tail: &Result<Json, String>) -> String {
     }
 }
 
-/// The sha256 of one job's `chat/raw` JSON and of its canonical app tail
-/// window.
 async fn job_hashes(db: &LocalDb, job: &str) -> Json {
     let views = job_views(db, job).await;
     json!({ "raw": views.raw.as_ref().map(|raw| sha(raw.as_bytes())).unwrap_or_else(|error| format!("error: {error}")), "tail": tail_hash(&views.tail) })
 }
 
-/// Where two app windows differ, by structure only: counts, the first
-/// differing event's id and field names, and which cursors differ. Never
-/// content.
 fn window_difference(left: &Result<Json, String>, right: &Result<Json, String>) -> Json {
     let (Ok(left), Ok(right)) = (left, right) else {
         return json!({
@@ -402,7 +341,6 @@ fn quantile(values: &[u64], q: f64) -> u64 {
     sorted[((sorted.len() - 1) as f64 * q).round() as usize]
 }
 
-/// This process's peak resident set, in bytes.
 fn peak_rss_bytes() -> u64 {
     let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
     // SAFETY: getrusage writes one rusage for this process.
@@ -411,7 +349,7 @@ fn peak_rss_bytes() -> u64 {
     }
     // SAFETY: initialized by the successful call above.
     let max = unsafe { usage.assume_init() }.ru_maxrss as u64;
-    // macOS reports bytes, Linux kibibytes.
+    // WHY: ru_maxrss is bytes on macOS and KiB on Linux.
     if cfg!(target_os = "macos") {
         max
     } else {
@@ -427,8 +365,8 @@ async fn pack(path: &str, archive: &str, n: &str) -> Res<Json> {
     let events_before = count(&db, "SELECT COUNT(*) FROM events").await?;
     let log_at_start = db.logical_log_bytes();
 
-    // The pass observes the log between pages; this samples it between those
-    // too, so the peak is the log's, not the pass's view of it.
+    // WHY: the pass observes the log only between pages, so a separate sampler is
+    // needed to catch the true peak.
     let sampled_peak = Arc::new(AtomicU64::new(log_at_start));
     let sampling = Arc::new(AtomicBool::new(true));
     let sampler = {
@@ -549,8 +487,6 @@ async fn identity(path: &str, archive: &str, n: &str) -> Res<Json> {
     let (mut outside_events, mut outside_jobs) = (0usize, Vec::new());
     for execution in &executions {
         for job in jobs_of(&db, execution).await? {
-            // Two hot reads first: a view that differs between them is the
-            // reader's own nondeterminism, not the pack's.
             db.set_history_source_override(Some(HistorySource::Hot));
             let hot = job_views(&db, &job).await;
             let again = job_views(&db, &job).await;
@@ -577,8 +513,6 @@ async fn identity(path: &str, archive: &str, n: &str) -> Res<Json> {
                     "where": window_difference(&hot.tail, &packed.tail),
                 }));
             }
-            // The containment the pack's source rule rests on: every event of
-            // a job's window belongs to a run of the job's own execution.
             if let Ok(window) = &hot.tail {
                 let runs: std::collections::BTreeSet<String> = window["events"]
                     .as_array()
@@ -682,7 +616,6 @@ async fn report(path: &str) -> Res<Json> {
 async fn decode(archive: &str, n: &str) -> Res<Json> {
     marked_root(Path::new(archive))?;
     let n: usize = n.parse().map_err(|_| format!("bad count {n}"))?;
-    // No database is opened: the archive alone must decode.
     let store = FileContentStore::open_existing(archive);
     store.status().map_err(|e| e.to_string())?;
     let objects = Path::new(archive).join("objects");

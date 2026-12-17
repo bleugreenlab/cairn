@@ -1,4 +1,3 @@
-//! Literal branch standing for overview reads; no preparation or bookmark repair.
 use std::collections::{BTreeSet, HashMap};
 
 use cairn_db::turso::params;
@@ -11,7 +10,6 @@ use cairn_core_base::storage::{LocalDb, RowExt};
 
 pub(crate) enum BranchSummaryScope {
     Issue(i32),
-    /// A thread's children's branches, for the children its root read lists.
     Thread(String, ChildSelection),
 }
 
@@ -22,8 +20,6 @@ struct BranchRow {
     base: String,
 }
 
-/// Kept separate from the database-only renderers so graph reads never hold a
-/// database read connection while waiting for the store.
 pub(crate) async fn branch_summaries(
     orch: &Orchestrator,
     db: &LocalDb,
@@ -54,8 +50,8 @@ pub(crate) async fn branch_summaries(
                 })
             })
             .await?;
-        // Read outside the database read: the selected source may be a
-        // workspace config store, and no read connection waits on it.
+        // WHY: the config source may be a workspace store; never hold a database read
+        // connection while loading it or waiting on the graph.
         let config = match repo_path.as_deref().filter(|path| !path.trim().is_empty()) {
             Some(_) => Some(
                 cairn_core::config::project_source_context::ProjectSourceContext::load_in(
@@ -168,8 +164,6 @@ pub(crate) async fn branch_summaries(
     render_summaries(heading, &rows, &coordinates, &answers)
 }
 
-/// Both resolution and ancestry share one overview-wide deadline. Stop
-/// admitting work when it expires, retaining every uncompleted key as unknown.
 async fn collect_with_deadline<K, V, F, Fut>(
     keys: Vec<K>,
     deadline: tokio::time::Instant,

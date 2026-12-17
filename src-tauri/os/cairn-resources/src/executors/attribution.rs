@@ -1,6 +1,3 @@
-//! Runner-owned identities joined to occupancy by physical request and attempt.
-//! No executor-local paths or process-tree guesses participate in attribution.
-
 use std::collections::HashMap;
 
 use cairn_common::executor_protocol::ExecutorInspection;
@@ -17,7 +14,6 @@ pub(crate) struct RunningAttribution {
     pub project: Option<String>,
     pub commit: Option<String>,
     pub suites: Vec<String>,
-    /// The open check requests waiting on the lane, by number.
     pub handles: Vec<u64>,
 }
 
@@ -262,7 +258,6 @@ mod tests {
             let row = &map[&("request".into(), "attempt".into())];
             assert_eq!(row.owner.as_deref(), Some("cairn://p/proj/7/1/builder"));
             assert_eq!(row.commit.as_deref(), Some("aaaaaaaaaaaa1111"));
-            // Numbered in the order they were filed.
             assert_eq!(row.handles, [1, 2]);
             let diagnostic =
                 "running on [fedora](cairn://executors/fedora), slot-43 since 09:01:00Z";

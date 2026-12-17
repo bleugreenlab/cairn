@@ -48,8 +48,6 @@ fn library() -> LibraryContext {
     }
 }
 
-/// A workspace with pack `core` installed, holding agent and recipe `build`
-/// and skill `matlab` (with references).
 fn workspace() -> (tempfile::TempDir, PathBuf) {
     cairn_core::config::secrets::mock_keychain::install();
     let temp = tempdir().unwrap();
@@ -100,7 +98,6 @@ fn an_unshadowed_pack_item_reads_as_its_definition_and_says_it_is_in_force() {
         "{recipe}"
     );
 
-    // In force, a skill renders as `cairn://skills/<id>` does, links and all.
     let skill = read(&config_dir, "core", LibraryKind::Skill, "matlab").unwrap();
     assert!(skill.contains("Pack body for matlab."), "{skill}");
     assert!(skill.contains("[pack core]"), "{skill}");
@@ -130,8 +127,6 @@ fn a_shadowed_pack_item_still_reads_as_the_packs_and_names_what_wins() {
         skill.contains("shadowed by ~ (cairn://skills/matlab)"),
         "{skill}"
     );
-    // The pack's package files have no address while shadowed, and the
-    // pack's version is never edited.
     assert!(skill.contains("- references/\n"), "{skill}");
     assert!(
         !skill.contains("](cairn://skills/matlab/references)"),
@@ -156,7 +151,6 @@ fn a_missing_pack_or_item_is_refused_with_what_there_is() {
     assert!(item.contains("cairn://packs/core"), "{item}");
 }
 
-/// Every `cairn://` token in `text`, as written.
 fn cairn_links(text: &str) -> Vec<String> {
     text.match_indices("cairn://")
         .map(|(at, _)| {
@@ -181,11 +175,6 @@ fn assert_every_link_parses(page: &str) -> usize {
     links.len()
 }
 
-/// The rule the grammar holds: every cairn:// string a listing renders parses.
-/// The collections (`cairn://agents`, `cairn://recipes`, `cairn://skills` and
-/// their siblings all render through `render_collection`), an item's origin
-/// lines, the pack catalog and a pack's page, with pack items both in force
-/// and shadowed.
 #[test]
 fn every_link_the_library_listings_render_parses() {
     let (_temp, config_dir) = workspace();
@@ -246,9 +235,6 @@ fn every_link_the_library_listings_render_parses() {
             })
             .count();
     }
-    // Pack items are linked from the collections and the shadows line, so
-    // the assertion above covered them. (A pack page's shadowed-item links
-    // are pinned in `packs::tests`, whose fixture carries item states.)
     assert!(pack_items >= 3, "{pages:#?}");
 
     for kind in [LibraryKind::Agent, LibraryKind::Recipe, LibraryKind::Skill] {

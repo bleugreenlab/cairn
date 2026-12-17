@@ -6,9 +6,6 @@ use std::sync::Arc;
 
 impl StoreAnswer for String {}
 
-/// The cache is keyed by resolved commit ids: a repeat read is served without
-/// touching the store, and a ref that moved resolves to a different id, so its
-/// key differs and the answer is recomputed.
 #[tokio::test]
 async fn a_repeat_read_is_served_from_the_cache_and_a_moved_ref_misses() {
     let computed = Arc::new(AtomicUsize::new(0));
@@ -50,7 +47,6 @@ async fn a_repeat_read_is_served_from_the_cache_and_a_moved_ref_misses() {
     );
 }
 
-/// A computation that counts its runs and takes `duration` to answer.
 fn slow(
     computed: &Arc<AtomicUsize>,
     duration: Duration,
@@ -63,8 +59,6 @@ fn slow(
     }
 }
 
-/// Two reads of one key while it computes share the computation: identical
-/// expensive work is never stacked.
 #[tokio::test]
 async fn concurrent_reads_of_one_key_share_one_computation() {
     let computed = Arc::new(AtomicUsize::new(0));
@@ -78,9 +72,6 @@ async fn concurrent_reads_of_one_key_share_one_computation() {
     assert_eq!(computed.load(Ordering::SeqCst), 1);
 }
 
-/// A read that times out is told so, but its computation keeps running and
-/// caches its answer; the retry joins the flight while it runs and is served
-/// from the cache once it lands, without ever computing again.
 #[tokio::test]
 async fn a_timed_out_read_leaves_its_computation_to_answer_the_retry() {
     let computed = Arc::new(AtomicUsize::new(0));
@@ -96,7 +87,6 @@ async fn a_timed_out_read_leaves_its_computation_to_answer_the_retry() {
     .await
     .unwrap_err();
 
-    // The retry arrives mid-flight and joins it rather than starting another.
     let joined = cached_within(
         Duration::from_secs(5),
         "diff",
@@ -107,7 +97,6 @@ async fn a_timed_out_read_leaves_its_computation_to_answer_the_retry() {
     .unwrap();
     assert_eq!(joined, "answer");
 
-    // And a later read is a cache hit.
     let again = cached_within(
         limit,
         "diff",
@@ -120,8 +109,6 @@ async fn a_timed_out_read_leaves_its_computation_to_answer_the_retry() {
     assert_eq!(computed.load(Ordering::SeqCst), 1);
 }
 
-/// An abandoned computation still lands: with no reader waiting at all, its
-/// answer is cached when it completes.
 #[tokio::test]
 async fn an_abandoned_computation_caches_its_answer_when_it_lands() {
     let computed = Arc::new(AtomicUsize::new(0));
@@ -241,9 +228,6 @@ fn parsed(op: VcsOp, query: &str) -> Result<VcsQuery, String> {
     parse_query(op, &parse_query_params(query).unwrap(), ReadLimits::Paged)
 }
 
-/// `branch=` and `path=` are the keys file reads take, so callers reach for
-/// them here. Each means exactly one key per operation, is read as that key,
-/// and the reply says so.
 #[test]
 fn branch_path_and_file_read_as_the_one_key_each_operation_means() {
     let diff = parsed(VcsOp::Diff, "branch=agent/x&path=src/lib.rs").unwrap();
@@ -273,20 +257,15 @@ fn branch_path_and_file_read_as_the_one_key_each_operation_means() {
     );
     assert_eq!(blame.adjustments.len(), 2);
 
-    // Ancestry compares whole revisions, so `path` means nothing there: it is
-    // refused in the form the read layer reports as an ignored key.
     assert!(parsed(VcsOp::Ancestry, "path=a.rs")
         .unwrap_err()
         .starts_with("Unsupported query parameter 'path'"));
-    // A query with no alias reports nothing.
     assert!(parsed(VcsOp::Diff, "to=agent/x")
         .unwrap()
         .adjustments
         .is_empty());
 }
 
-/// An alias beside the key it means could be either value: refused naming
-/// both, never resolved by picking one.
 #[test]
 fn an_alias_beside_the_key_it_means_is_refused_naming_both() {
     let refused = parsed(VcsOp::Diff, "branch=agent/x&to=agent/y").unwrap_err();
@@ -316,9 +295,6 @@ fn blame_answer_of(path: &str, lines: usize) -> BlameAnswer {
     }
 }
 
-/// `offset`/`limit` on blame count source lines, one rendered row each, so
-/// the view can continue a page in lines; `lines=A-B` bounds the same lines
-/// and composes with the offset a continuation adds.
 #[test]
 fn blame_pages_source_lines_with_offset_and_limit() {
     let rev = endpoint("main", "5384310f5384310f5384310f5384310f5384310f");
@@ -337,7 +313,6 @@ fn blame_pages_source_lines_with_offset_and_limit() {
     assert!(rows[0].ends_with("1471| source 1471"), "{}", page.body);
     assert!(rows[13].ends_with("1484| source 1484"), "{}", page.body);
 
-    // A continuation's offset beside `lines=` reads the rest of that range.
     let query = parsed(VcsOp::Blame, "path=a.rs&lines=10-20&offset=15").unwrap();
     let page = render_blame("cairn", &query, &rev, blame_answer_of("a.rs", 2000));
     assert_eq!((page.offset, page.shown, page.total), (15, 5, None));
@@ -353,8 +328,6 @@ fn blame_pages_source_lines_with_offset_and_limit() {
     );
 }
 
-/// The path a compiler prints, resolved to the one tracked file ending in it,
-/// is blamed under that file's path and named in exactly one `Adjusted:` line.
 #[test]
 fn a_resolved_blame_path_is_reported_as_one_adjustment() {
     let rev = endpoint("main", "5384310f5384310f5384310f5384310f5384310f");
@@ -379,7 +352,6 @@ fn a_resolved_blame_path_is_reported_as_one_adjustment() {
     assert!(body.contains(&format!("# Store blame - cairn / {tracked}")));
 }
 
-/// A JSON answer carries its adjustments as a field, so it still parses.
 #[test]
 fn a_json_answer_carries_its_adjustments_as_a_field() {
     let query = parsed(VcsOp::Diff, "branch=agent/x&format=json").unwrap();
@@ -392,9 +364,6 @@ fn a_json_answer_carries_its_adjustments_as_a_field() {
         .contains("`to=agent/x`"));
 }
 
-/// A caller with no branch of its own defaults both endpoints to the default
-/// branch; that comparison is refused with an example rather than answered
-/// as "no changes". Naming either endpoint makes the request complete.
 #[test]
 fn a_defaulted_range_from_a_branchless_caller_is_refused_with_an_example() {
     let main = endpoint("main", "5384310f5384310f5384310f5384310f5384310f");
@@ -410,9 +379,7 @@ fn a_defaulted_range_from_a_branchless_caller_is_refused_with_an_example() {
             .unwrap_err()
             .contains("vcs/ancestry?to=<branch>")
     );
-    // A node with its own branch answers a bare read.
     assert!(refuse_unnamed_self_range(VcsOp::Diff, "cairn", &bare, &main, &branch).is_ok());
-    // An explicit endpoint is a complete request, even one naming main.
     for named in ["to=main", "from=main", "branch=main"] {
         let query = parsed(VcsOp::Diff, named).unwrap();
         assert!(

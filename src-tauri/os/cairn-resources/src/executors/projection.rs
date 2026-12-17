@@ -1,23 +1,3 @@
-//! The `format=json` projections of `cairn://executors` and
-//! `cairn://executors/<name>`, and the storage slice `view=storage` reads.
-//!
-//! These are the facts the Markdown pages render, typed, for scripts that sweep
-//! the fleet instead of parsing prose. Each section borrows the protocol record
-//! the page renders from rather than re-deriving it, so the two representations
-//! cannot disagree about a value. The few figures the page derives itself (the
-//! link sentence, the custodial verdict) are derived here by the same helpers.
-//! Nothing here reads anything the page does not: no probe, no host I/O.
-//!
-//! One entry shape answers for a machine wherever it appears: the detail
-//! document's `executor` and each element of the collection's `executors` are
-//! the same [`ExecutorEntry`], so a sweep of the fleet and a read of one machine
-//! parse alike.
-//!
-//! Names, never identities, holds here as on the pages. No section carries the
-//! executor or device identifier, which is why the advertisement's identity is
-//! never embedded and [`ExecutorDrainState`] (whose key is the executor
-//! identifier) is projected field by field.
-
 use serde::Serialize;
 
 use cairn_common::executor_protocol::{
@@ -34,28 +14,20 @@ use cairn_common::executor_protocol::{
 use cairn_common::wire_vocabulary::Measurement;
 use cairn_core::internal::fleet::management::EnrollmentOperation;
 
-/// Names the shape of the detail document, so a script can refuse one it was
-/// not written for rather than misread it.
 pub(crate) const EXECUTOR_SCHEMA: &str = "cairn.executor.v1";
 pub(crate) const FLEET_SCHEMA: &str = "cairn.executors.v1";
 pub(crate) const STORAGE_SCHEMA: &str = "cairn.executor.storage.v1";
 
-/// One machine, in whichever state the runner knows it.
 #[derive(Serialize)]
 #[serde(tag = "state", rename_all = "camelCase")]
 pub(crate) enum ExecutorEntry<'a> {
-    /// Attached and reporting: every section is the machine's own account.
     Attached(Box<AttachedExecutor<'a>>),
-    /// Enrolled and not reporting. Nothing the machine measures is here,
-    /// because none of it was measured; a zero would describe an idle machine
-    /// rather than an absent one.
     Detached(DetachedExecutor<'a>),
-    /// An enrollment in flight has reserved this name.
     Enrolling(EnrollingExecutor<'a>),
-    /// The runner's own executor, not attached. Its supervisor's account is on
-    /// the Markdown page.
     #[serde(rename_all = "camelCase")]
-    ColocatedUnattached { name: &'a str },
+    ColocatedUnattached {
+        name: &'a str,
+    },
 }
 
 impl<'a> ExecutorEntry<'a> {
@@ -98,11 +70,8 @@ pub(crate) struct AttachedExecutor<'a> {
     drain: Drain<'a>,
     capacity: Capacity<'a>,
     storage: Storage<'a>,
-    /// `None` from an executor that predates containment reporting, which is
-    /// refused every envelope.
     containment: Option<Containment<'a>>,
     occupancy: Occupancy<'a>,
-    /// Present only for an assigned object-plane mirror.
     #[serde(skip_serializing_if = "Option::is_none")]
     object_mirror: Option<&'a cairn_common::executor_protocol::ObjectMirrorCounters>,
 }
@@ -197,9 +166,7 @@ impl<'a> AttachedExecutor<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 enum Attachment {
-    /// Supervised inside the runner's own process tree.
     Colocated,
-    /// Attached over the executor protocol.
     Enrolled,
 }
 
@@ -207,8 +174,6 @@ enum Attachment {
 #[serde(rename_all = "camelCase")]
 struct Identity<'a> {
     attachment: Attachment,
-    /// The machine's own name for itself, present only when it differs from
-    /// the name this runner addresses it by.
     #[serde(skip_serializing_if = "Option::is_none")]
     advertised_name: Option<&'a str>,
     role: MachineRole,
@@ -216,7 +181,6 @@ struct Identity<'a> {
     arch: &'a str,
     logical_cores: usize,
     toolchains: &'a [String],
-    /// Empty means every project.
     projects_served: &'a [String],
 }
 
@@ -224,11 +188,7 @@ struct Identity<'a> {
 #[serde(rename_all = "camelCase")]
 struct Link<'a> {
     status: ExecutorHealthStatus,
-    /// The page's `Status:` sentence, which folds in a substrate state that
-    /// keeps an online machine from taking work.
     summary: String,
-    /// `None` for a link the executor listener did not accept (the colocated
-    /// executor's).
     through_tunnel: Option<bool>,
     heartbeat_age_ms: u64,
     liveness_age_ms: Option<u64>,
@@ -244,14 +204,12 @@ struct Build<'a> {
     protocol_version: Option<u32>,
     runner_protocol_version: u32,
     last_update: Option<&'a UpdateReport>,
-    /// `None` for the colocated executor, whose binary the runner launches.
     self_update: Option<&'a SelfUpdateStatus>,
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Drain<'a> {
-    /// Whether any owned drain or fence refuses new admission.
     draining: bool,
     effect: Option<&'a ExecutorDrainAdmissionEffect>,
     machine_revision: u64,
@@ -278,7 +236,6 @@ impl<'a> Drain<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Capacity<'a> {
-    /// `None` when the executor does not state it; `u32::MAX` is unbounded.
     concurrency_capacity: Option<u32>,
     concurrency_reserved: u32,
     memory_budget_bytes: Option<u64>,
@@ -287,39 +244,26 @@ struct Capacity<'a> {
     memory: &'a Measurement<MachineMemory>,
     memory_pressure: &'a Measurement<MemoryPressure>,
     io_pressure: &'a Measurement<IoPressure>,
-    /// The most over `standingMemoryWindowMs` that was neither Cairn's work
-    /// nor the executor. `None` until measured.
     standing_memory_bytes: Option<u64>,
     standing_memory_window_ms: Option<u64>,
     admission: &'a AdmissionHealth,
     queues: &'a [QueueClassHealth],
-    /// The room this machine last announced: compile slots, cores, memory and
-    /// disk allowances. `None` until its link has announced.
     room: Option<&'a RoomAnnouncement>,
 }
 
-/// Storage accounting, volume health, owned bytes and the storage guard: what
-/// `view=storage` renders.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct Storage<'a> {
     verdict: StorageVerdict,
-    /// The home's volume.
     volume: &'a Measurement<MachineVolume>,
-    /// What Cairn holds on the home's volume, by category.
     accounting: &'a Measurement<DiskAccounting>,
-    /// The build root, when the executor keeps one apart from its home.
     build_root: Option<&'a BuildVolumeReport>,
     build_volume: Option<&'a Measurement<MachineVolume>>,
     build_accounting: Option<&'a Measurement<DiskAccounting>>,
-    /// The last walk's named holdings, while `accounting` has no walk of this
-    /// process's yet.
     restored_holdings: Option<&'a RestoredHoldings>,
     former_build_roots: &'a [FormerBuildRootReport],
     host_temp: Option<&'a Measurement<HostTempVolume>>,
     guard: Option<&'a StorageGuardReport>,
-    /// Thresholds, sweep and cleanup state, reclamation alarms, the last
-    /// pressure pass, accounting cadence, discards and the cell target budget.
     disk: &'a DiskHealth,
     quarantines: Option<&'a QuarantineCensus>,
 }
@@ -345,19 +289,14 @@ impl<'a> Storage<'a> {
     }
 }
 
-/// The page's `Verdict:` line. Two verdicts, never one: how much room is left,
-/// and whether the executor still owns bytes it has admitted it cannot reclaim.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StorageVerdict {
     volume: DiskHealthStatus,
     custody: Custody,
     sweep: StorageSweepStatus,
-    /// Every admission is refused until the cleanup error clears.
     cleanup_blocked: bool,
-    /// Entries the last sweep skipped; above zero the sweep was partial.
     skipped_entries: usize,
-    /// `None` when the executor does not report reclamation.
     outstanding_alarms: Option<usize>,
 }
 
@@ -384,7 +323,6 @@ impl StorageVerdict {
 enum Custody {
     Ok,
     Degraded,
-    /// The executor does not report reclamation; not a clean bill of health.
     Unreported,
 }
 
@@ -423,11 +361,6 @@ struct ContainmentEdge<'a> {
     edge: &'a EdgeId,
     disposition: &'a EdgeDisposition,
     observed_at_unix_ms: u64,
-    /// Whether this evidence still stands, by the one currency rule placement
-    /// refuses with (`ContainmentObservations::edge_currency`): false for an
-    /// unmeasured edge, a probe from another build, boot, platform or claim, a
-    /// failed positive control, or an invalidation input that moved or cannot
-    /// be read. The page marks the same edges stale or not current.
     current: bool,
 }
 
@@ -436,8 +369,6 @@ struct ContainmentEdge<'a> {
 struct Occupancy<'a> {
     cells: &'a CellInventoryHealth,
     running: usize,
-    /// The machine's own queue; check requests the runner holds for it are not
-    /// counted here.
     queued: usize,
     preparing: usize,
     finishing: usize,
@@ -454,7 +385,6 @@ pub(crate) struct DetachedExecutor<'a> {
     arch: &'a str,
     role: MachineRole,
     link: &'a RemoteLinkState,
-    /// The page's `Link:` sentence.
     summary: String,
     last_seen_unix_ms: Option<u64>,
     absence_since_unix_ms: Option<u64>,
@@ -501,7 +431,6 @@ impl<'a> EnrollingExecutor<'a> {
     }
 }
 
-/// `cairn://executors/<name>?format=json`.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ExecutorDocument<'a> {
@@ -518,8 +447,6 @@ pub(crate) fn executor_json(entry: ExecutorEntry<'_>, captured_at_unix_ms: u64) 
     })
 }
 
-/// `cairn://executors/<name>?view=storage&format=json`. `storage` is `None`
-/// for a machine that is not attached: nothing it holds was measured.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct StorageDocument<'a, 'b> {
@@ -545,19 +472,14 @@ pub(crate) fn storage_json(entry: &ExecutorEntry<'_>, captured_at_unix_ms: u64) 
     })
 }
 
-/// `cairn://executors?format=json`: every machine the listing shows, in the
-/// listing's order, and the counts its prose states.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct FleetDocument<'a> {
     schema: &'static str,
     captured_at_unix_ms: u64,
-    /// No executor has reported yet in this runner session.
     warming_up: bool,
     summary: FleetSummary,
     executors: Vec<ExecutorEntry<'a>>,
-    /// Release publishers: a role of their host rather than machines, so they
-    /// are neither listed in `executors` nor counted.
     publishers: Vec<Publisher<'a>>,
 }
 
@@ -579,8 +501,6 @@ struct Publisher<'a> {
     not_ready: Option<&'a str>,
 }
 
-/// The collection, with each `publishOnly` executor among `publishers` taken
-/// out of the machines exactly as the Markdown listing takes it out.
 pub(crate) fn fleet_json(
     executors: &[ExecutorInspection],
     enrolled: &[EnrolledRemote],
@@ -644,8 +564,6 @@ pub(crate) fn fleet_json(
 }
 
 fn to_json(value: &impl Serialize) -> String {
-    // Every field is a protocol type that already crosses the wire as JSON, so
-    // a failure here is a defect in a Serialize impl, not a runtime condition.
     serde_json::to_string_pretty(value).expect("executor projection serializes")
 }
 
@@ -657,7 +575,6 @@ mod tests {
     use serde_json::Value;
 
     const GIB: u64 = 1024 * 1024 * 1024;
-    /// The fixtures' opaque identities, which no projection may carry.
     const OPAQUE: [&str; 3] = ["executor-7b21ce", "device-9f3c1a", "remote-id-5e1d"];
 
     fn measured(name: &str) -> ExecutorInspection {
@@ -673,7 +590,6 @@ mod tests {
                 free_bytes: 54 * GIB,
             },
         );
-        // The drain key is the executor identifier; it must not ride along.
         executor.drain_state.drain_key = "executor-7b21ce".into();
         executor
     }
@@ -736,10 +652,8 @@ mod tests {
         for section in ["capacity", "storage", "occupancy"] {
             assert!(entry[section].is_object(), "{section} missing");
         }
-        // A machine that predates containment reporting says so as null.
         assert!(entry["containment"].is_null());
 
-        // The same reading the page renders, as a number rather than prose.
         let storage = &entry["storage"];
         assert_eq!(storage["volume"]["reading"]["value"]["freeBytes"], 54 * GIB);
         assert_eq!(storage["verdict"]["volume"], "tight");
@@ -784,7 +698,6 @@ mod tests {
         ));
         assert_eq!(json["storage"], full["executor"]["storage"]);
 
-        // Nothing was measured on a machine that is away: null, never zeros.
         let remote = detached("spark");
         let json = parse(&storage_json(
             &ExecutorEntry::detached(&remote, CAPTURED_AT),
@@ -822,7 +735,6 @@ mod tests {
         assert_eq!(fleet["summary"]["enrolledNotAttached"], 1);
         assert_eq!(fleet["summary"]["enrolling"], 0);
         let executors = fleet["executors"].as_array().unwrap();
-        // A publisher is a role of its host, not a machine.
         assert_eq!(executors.len(), 2);
         assert_eq!(fleet["publishers"][0]["name"], "cairn-publish");
         assert_eq!(fleet["publishers"][0]["ready"], false);
