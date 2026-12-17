@@ -1,21 +1,10 @@
-//! Execution and issue status projection helpers.
-
 use crate::models::JobStatus;
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use cairn_platform::services::emitter::EventEmitter;
 
-/// Execution lifecycle status.
-///
-/// The canonical derivation logic is `recompute_execution_status` below; the
-/// enum itself now lives in `models::execution`, re-exported here so existing
-/// `transitions::ExecutionStatus` callers keep resolving.
 pub use crate::models::ExecutionStatus;
 
-/// How an issue resolved: its code landed (`Merged`), it was abandoned
-/// (`Closed`), or its work succeeded without landing code (`Done`). The artifact
-/// a `Done` resolution records is read in the resolving write itself, so this
-/// stays a plain tag.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Resolution {
@@ -25,7 +14,6 @@ pub enum Resolution {
 }
 
 impl Resolution {
-    /// The issue status this resolution writes.
     pub fn status(self) -> &'static str {
         match self {
             Resolution::Merged => "merged",
@@ -68,8 +56,6 @@ pub async fn recompute_issue_status(db: &LocalDb, issue_id: &str) {
         .await;
 }
 
-/// Transition a job between non-archival readiness states and emit the scoped
-/// invalidations needed by issue and execution job-list panes.
 pub async fn transition_job_readiness(
     db: &LocalDb,
     emitter: &dyn EventEmitter,
@@ -186,7 +172,6 @@ pub async fn transition_job_readiness(
             ),
         );
     }
-    // A job outside any issue (a thread's) moved no issue row.
     if let Some(issue_id) = issue_id.as_deref() {
         let _ = emitter.emit(
             "db-change",

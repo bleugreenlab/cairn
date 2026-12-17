@@ -1,5 +1,3 @@
-//! Turn state transitions.
-
 use crate::models::{TurnEndReason, TurnState, TurnYieldReason};
 use crate::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
@@ -131,9 +129,8 @@ pub async fn yield_turn(
     Ok(())
 }
 
-/// Yield a running turn inside the caller's write transaction, so whatever owns
-/// the wait can be recorded atomically with the yielded head. Returns whether the
-/// turn was running; the caller decides whether any other state is acceptable.
+// WHY: runs in the caller's transaction so whatever owns the wait commits together
+// with the yielded head.
 pub async fn yield_running_turn_conn(
     conn: &cairn_db::storage::TrackedConnection,
     turn_id: &str,
@@ -162,7 +159,6 @@ pub async fn yield_running_turn_conn(
             now,
         )
         .await?;
-        // A parked turn may free its execution's fleet slot.
         conn.on_commit(cairn_db::admission_hint::evidence_changed);
     }
     Ok(changed > 0)
@@ -274,7 +270,6 @@ async fn update_terminal_turn(
                 let _ = stored::turn_state_written(conn, &turn_id, stored::FailureOwner::Operator)
                     .await?;
             }
-            // Every state this writes is terminal: the head is no longer due.
             let _ = cairn_db::stored_status::jobs::set_head_turn_at(
                 conn,
                 &turn_id,
@@ -326,9 +321,6 @@ mod tests {
     use cairn_db::admission_hint::sent_on_this_thread;
     use cairn_platform::services::emitter::CapturingEmitter;
 
-    /// A delivery job's turns are marked, as they start, against the job's
-    /// first completion, which later transitions never reset; a turn of any
-    /// other job is left unmarked.
     #[tokio::test(flavor = "current_thread")]
     async fn a_turn_start_is_marked_against_its_delivery_jobs_first_completion() {
         let db = crate::storage::migrated_test_db("turn-delivery-mark.db").await;

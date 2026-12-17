@@ -1,13 +1,3 @@
-//! CAIRN-2499: the workflow monitoring panel's node-scoped read query.
-//!
-//! `get_workflow_monitor` composes one workflow node's live picture from data
-//! that already exists on the base: the durable `workflow_progress` phase/log
-//! timeline, the node's child `agent()` call runs (`runs.label`/`runs.phase`,
-//! `jobs.model`, `runs.status`, run timing), and the analytics rollups keyed by
-//! run (`token_rollup.billable_tokens`, `tool_invocations`). It is a JOIN over
-//! those tables plus a Rust-side phase-spine fold -- reusing the analytics
-//! extraction rather than building a parallel one.
-
 use serde::Serialize;
 
 use cairn_db::turso::params;
@@ -15,62 +5,36 @@ use cairn_db::turso::params;
 use super::{list_entries, ProgressEntry};
 use crate::storage::{LocalDb, RowExt};
 
-/// One child `agent()` call run under the workflow node.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowCall {
     run_id: String,
-    /// The call's job id — the target for drilling into the call's own detail.
     job_id: String,
     label: Option<String>,
     phase: Option<String>,
     model: Option<String>,
-    /// Raw run status text (starting | live | exited | crashed, plus legacy).
     status: Option<String>,
     started_at: Option<i64>,
     exited_at: Option<i64>,
-    /// Summed billable tokens across the run's rollup rows (0 if none folded).
-    ///
-    /// This is CUMULATIVE billed tokens across every request the call made, not
-    /// the call's context size: for Claude each request re-bills the whole
-    /// context (`input + cache_read + cache_create + output`), so a multi-turn
-    /// call legitimately sums to several times the context window (the re-sent
-    /// `cache_read` dominates). The panel shows this compactly (e.g. `393k`) with
-    /// the composition + a "cumulative across every request" note in a tooltip,
-    /// so it reads as billed throughput rather than an impossible context size.
     tokens: i64,
-    /// Token components summed across the run's rollup rows, backing the display
-    /// tooltip's composition breakdown (which shows where the cumulative billed
-    /// total went — the re-sent `cache_read` dominates).
     input_tokens: i64,
     cache_read_tokens: i64,
     cache_create_tokens: i64,
     output_tokens: i64,
-    /// Tool-invocation count for the run (0 if none extracted).
     tools: i64,
-    /// The run's `exit_reason`, e.g. `"user_stop"` for a deliberately stopped
-    /// call. Lets the panel render a stop distinctly from a clean completion.
     exit_reason: Option<String>,
-    /// True while this call's `workflow_call` journal link still exists — the
-    /// call is in-flight/undelivered and thus restartable. A delivered call
-    /// (link deleted at finalize) reads false, so restart is refused.
     undelivered: bool,
 }
 
-/// One phase in the spine: a `phase()` boundary or a phase tag seen only on
-/// calls (e.g. deep-research's interleaved `fetch`). `done`/`total` count the
-/// calls tagged with this phase.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowPhase {
     name: String,
-    /// The `phase()` boundary timestamp, else the earliest start among its calls.
     started_at: Option<i64>,
     total: i64,
     done: i64,
 }
 
-/// One `log()` line from the progress timeline.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowLog {
@@ -78,51 +42,30 @@ pub struct WorkflowLog {
     created_at: i64,
 }
 
-/// The workflow node's OWN latest run status — the authoritative source for the
-/// header's Running / Stopped / Failed / Complete state, replacing the
-/// calls-only `anyLive` heuristic the panel inferred from before.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowNodeStatus {
-    /// Latest run status text (starting | live | exited | crashed | failed), or
-    /// `None` when the node has no run yet.
     status: Option<String>,
-    /// The latest run's `exit_reason`; `"user_stop"` marks a deliberate stop,
-    /// which the header renders as Stopped rather than a crash or a clean exit.
     exit_reason: Option<String>,
 }
 
-/// The workflow node's identity: which workflow package it is and the args it
-/// was invoked with. `workflow_id` is durable (parsed from the node job's
-/// `"Workflow: {id}"` description); `args` is the raw invocation `args_json`
-/// read best-effort from the private, runner-transient `workflow_run` record,
-/// which is dropped on clean completion — so `args` reads `None` once a workflow
-/// finishes cleanly. Both are `None` for a job that is not a workflow node.
 #[derive(Debug, Clone, Serialize, PartialEq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowIdentity {
     workflow_id: Option<String>,
-    /// Raw invocation args JSON (verbatim as validated at spawn), or `None`.
     args: Option<String>,
 }
 
-/// The full monitoring picture for a workflow node.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkflowMonitor {
-    /// The workflow node's own run status — drives the header's stop/restart
-    /// affordances (Running -> Stop, Stopped/Failed -> Restart).
     workflow: WorkflowNodeStatus,
-    /// What the workflow IS: its package id and invocation args, for the panel's
-    /// identity line (CAIRN-2636).
     identity: WorkflowIdentity,
     phases: Vec<WorkflowPhase>,
     calls: Vec<WorkflowCall>,
     logs: Vec<WorkflowLog>,
 }
 
-/// A run counts as "done" once its process has terminated. Mirrors
-/// `RunStatus::is_terminal` plus the legacy stored spellings.
 fn is_terminal(status: Option<&str>) -> bool {
     matches!(
         status,
@@ -130,16 +73,6 @@ fn is_terminal(status: Option<&str>) -> bool {
     )
 }
 
-/// Build the phase spine from the progress `phase` entries and the call rows.
-///
-/// The spine is the ordered UNION of (a) phases declared via `phase()` (in
-/// append order, carrying their boundary timestamp) and (b) any phase tag seen
-/// only on calls, appended in first-seen order. The union is load-bearing: a
-/// workflow can tag calls with a phase it never announces a boundary for
-/// (deep-research's fetches run interleaved inside the search pipeline with no
-/// `phase("fetch")` call), and those calls must still attribute to a spine phase
-/// rather than vanish into a 0/0. Each phase's `total`/`done` counts its tagged
-/// calls; a call-only phase's `started_at` is the earliest call start.
 fn build_phase_spine(calls: &[WorkflowCall], entries: &[ProgressEntry]) -> Vec<WorkflowPhase> {
     let mut phases: Vec<WorkflowPhase> = Vec::new();
     let mut seen: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -187,22 +120,14 @@ fn build_phase_spine(calls: &[WorkflowCall], entries: &[ProgressEntry]) -> Vec<W
     phases
 }
 
-/// Query the monitoring picture for a workflow node's job.
-///
-/// `db` owns the node's jobs/runs (a team replica for a team workflow, else the
-/// private db). `private_db` is always the local/private db, which is where the
-/// runner-transient `workflow_call` links live — they never replicate, so the
-/// undelivered flag is resolved from a separate query against it rather than a
-/// cross-database JOIN (which would error with "no such table" on a replica).
 pub async fn get_workflow_monitor(
     db: &LocalDb,
     private_db: &LocalDb,
     node_job_id: &str,
 ) -> Result<WorkflowMonitor, String> {
     let mut calls = list_calls(db, node_job_id).await?;
-    // Mark each call undelivered iff its run still has a `workflow_call` link
-    // (in-flight; the link is deleted at finalize). The transient table is tiny,
-    // so loading the full run-id set and intersecting is cheaper than a join.
+    // WHY: workflow_call links are private and never replicate, so a JOIN from a team
+    // replica fails; they are read from the private db and intersected here.
     let undelivered = undelivered_call_run_ids(private_db).await?;
     for call in &mut calls {
         call.undelivered = undelivered.contains(&call.run_id);
@@ -228,25 +153,16 @@ pub async fn get_workflow_monitor(
     })
 }
 
-/// Resolve a workflow node's identity: its package id (durable, from the job's
-/// `"Workflow: {id}"` description) and its invocation args (best-effort, from the
-/// private `workflow_run` record which is dropped on clean completion). A
-/// non-workflow job yields an all-`None` identity.
 async fn workflow_identity(
     db: &LocalDb,
     private_db: &LocalDb,
     node_job_id: &str,
 ) -> Result<WorkflowIdentity, String> {
     let workflow_id = node_workflow_id(db, node_job_id).await?;
-    // Best-effort: the transient record is gone after a clean completion, so a
-    // read error / absent row degrades to `None` rather than failing the panel.
     let args = workflow_args(private_db, node_job_id).await.ok().flatten();
     Ok(WorkflowIdentity { workflow_id, args })
 }
 
-/// The workflow package id parsed from the node job's `"Workflow: {id}"`
-/// `task_description` (set at spawn by `prepare_workflow_run`), or `None` when
-/// the job has no such description (not a workflow node).
 async fn node_workflow_id(db: &LocalDb, node_job_id: &str) -> Result<Option<String>, String> {
     let node_job_id = node_job_id.to_string();
     db.read(|conn| {
@@ -273,10 +189,6 @@ async fn node_workflow_id(db: &LocalDb, node_job_id: &str) -> Result<Option<Stri
     .map_err(|error| error.to_string())
 }
 
-/// The raw invocation `args_json` for a workflow node, read from the private,
-/// runner-transient `workflow_run` record. `None` when no record exists (the
-/// record is dropped on a clean completion), so a finished workflow shows its id
-/// but no args.
 async fn workflow_args(private_db: &LocalDb, node_job_id: &str) -> Result<Option<String>, String> {
     let node_job_id = node_job_id.to_string();
     private_db
@@ -299,8 +211,6 @@ async fn workflow_args(private_db: &LocalDb, node_job_id: &str) -> Result<Option
         .map_err(|error| error.to_string())
 }
 
-/// The workflow node's own latest run status + exit_reason (by `created_at`), or
-/// an all-`None` status when the node has no run yet.
 async fn node_run_status(db: &LocalDb, node_job_id: &str) -> Result<WorkflowNodeStatus, String> {
     let node_job_id = node_job_id.to_string();
     db.read(|conn| {
@@ -308,9 +218,6 @@ async fn node_run_status(db: &LocalDb, node_job_id: &str) -> Result<WorkflowNode
         Box::pin(async move {
             let mut rows = conn
                 .query(
-                    // `rowid DESC` tiebreaks the second-resolution `created_at`
-                    // so a same-second restart's replacement run is the one the
-                    // header status reflects, matching the wait path.
                     "SELECT status, exit_reason FROM runs \
                      WHERE job_id = ?1 ORDER BY created_at DESC, rowid DESC LIMIT 1",
                     params![node_job_id.as_str()],
@@ -332,9 +239,6 @@ async fn node_run_status(db: &LocalDb, node_job_id: &str) -> Result<WorkflowNode
     .map_err(|error| error.to_string())
 }
 
-/// The set of call run ids that still hold a `workflow_call` link — the
-/// in-flight/undelivered calls. Read from the private db (the link table never
-/// replicates); the caller intersects it with the node's own calls.
 async fn undelivered_call_run_ids(
     private_db: &LocalDb,
 ) -> Result<std::collections::HashSet<String>, String> {
@@ -353,21 +257,11 @@ async fn undelivered_call_run_ids(
         .map_err(|error| error.to_string())
 }
 
-/// The workflow node's child calls — ONE row per call job, reflecting its LATEST
-/// run. A call restart spawns a fresh run under the same job (CAIRN-2516), so
-/// selecting the latest run collapses the predecessor and replacement into a
-/// single row that updates in place, rather than showing two rows that both
-/// drill into the same job. It also keeps a restarted call from double-counting
-/// toward its phase total. Each row is joined to its job for the model and
-/// sub-queries the token/tool rollups keyed by run.
 async fn list_calls(db: &LocalDb, node_job_id: &str) -> Result<Vec<WorkflowCall>, String> {
     let node_job_id = node_job_id.to_string();
     db.read(|conn| {
         let node_job_id = node_job_id.clone();
         Box::pin(async move {
-            // `tok` LEFT JOIN folds the run's `token_rollup` rows once instead of
-            // several correlated subselects; the component sums back the display
-            // tooltip's composition breakdown.
             let mut rows = conn
                 .query(
                     "SELECT r.id, r.label, r.phase, j.model, r.status, r.started_at, r.exited_at, \
@@ -417,7 +311,6 @@ async fn list_calls(db: &LocalDb, node_job_id: &str) -> Result<Vec<WorkflowCall>
                     tools: row.i64(12)?,
                     job_id: row.text(13)?,
                     exit_reason: row.opt_text(14)?,
-                    // Filled by `get_workflow_monitor` from the private-db link set.
                     undelivered: false,
                 });
             }
@@ -479,7 +372,6 @@ mod tests {
 
     #[test]
     fn call_only_phase_appears_after_declared_ones() {
-        // deep-research's "fetch" carries a phase TAG but has no phase() boundary.
         let calls = vec![
             call("search", "exited", 200),
             call("fetch", "exited", 220),
@@ -492,7 +384,6 @@ mod tests {
             vec!["search", "fetch"]
         );
         let fetch = spine.iter().find(|p| p.name == "fetch").unwrap();
-        // A call-only phase derives its start from its earliest call.
         assert_eq!(fetch.started_at, Some(220));
     }
 
@@ -525,9 +416,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A restarted call has two runs under one job; the monitor shows ONE row
-    /// (the latest run), so a restart updates in place instead of spawning a
-    /// duplicate row that drills into the same job (CAIRN-2516).
     #[tokio::test]
     async fn collapses_multiple_runs_per_call_to_latest_run() {
         let db = test_db().await;
@@ -539,17 +427,14 @@ mod tests {
         exec(&db, "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('proj','ws','P','p','/tmp',0,0)").await;
         exec(&db, "INSERT INTO jobs (id, project_id, status, created_at, updated_at) VALUES ('wf-node','proj','live',0,0)").await;
         exec(&db, "INSERT INTO jobs (id, project_id, parent_job_id, model, status, created_at, updated_at) VALUES ('call','proj','wf-node','haiku','running',1,1)").await;
-        // Predecessor (killed by restart) then the replacement, newer.
         exec(&db, "INSERT INTO runs (id, job_id, project_id, status, exit_reason, started_at, exited_at, created_at, updated_at, label, phase) VALUES ('r-old','call','proj','exited','user_stop',100,105,1,1,'synth','synthesize')").await;
         exec(&db, "INSERT INTO runs (id, job_id, project_id, status, started_at, created_at, updated_at, label, phase) VALUES ('r-new','call','proj','live',110,2,2,'synth','synthesize')").await;
 
         let mon = get_workflow_monitor(&db, &db, "wf-node").await.unwrap();
-        // One row for the call, and it is the latest (live) run — not the killed one.
         assert_eq!(mon.calls.len(), 1);
         assert_eq!(mon.calls[0].run_id, "r-new");
         assert_eq!(mon.calls[0].status.as_deref(), Some("live"));
         assert_eq!(mon.calls[0].exit_reason, None);
-        // The phase counts the call once, not once per run.
         let synth = mon.phases.iter().find(|p| p.name == "synthesize").unwrap();
         assert_eq!((synth.total, synth.done), (1, 0));
     }
@@ -563,34 +448,23 @@ mod tests {
         )
         .await;
         exec(&db, "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('proj', 'ws', 'P', 'p', '/tmp', 0, 0)").await;
-        // The workflow node job plus two child call jobs.
         exec(&db, "INSERT INTO jobs (id, project_id, status, created_at, updated_at) VALUES ('wf-node', 'proj', 'live', 0, 0)").await;
         exec(&db, "INSERT INTO jobs (id, project_id, parent_job_id, model, status, created_at, updated_at) VALUES ('call-a', 'proj', 'wf-node', 'haiku', 'exited', 1, 1)").await;
         exec(&db, "INSERT INTO jobs (id, project_id, parent_job_id, model, status, created_at, updated_at) VALUES ('call-b', 'proj', 'wf-node', 'sonnet', 'live', 2, 2)").await;
-        // A run per call: run-a terminated, run-b still live.
         exec(&db, "INSERT INTO runs (id, job_id, project_id, status, started_at, exited_at, created_at, updated_at, label, phase) VALUES ('run-a', 'call-a', 'proj', 'exited', 100, 160, 1, 1, 'search:x', 'search')").await;
         exec(&db, "INSERT INTO runs (id, job_id, project_id, status, started_at, exited_at, created_at, updated_at, label, phase) VALUES ('run-b', 'call-b', 'proj', 'live', 200, NULL, 2, 2, 'search:y', 'search')").await;
-        // Two rollup rows for run-a to prove the token total and its component
-        // SUMs fold across rows; none for run-b. billable_tokens equals
-        // input + cache_read + cache_create + output per row, mirroring the
-        // backend-shaped Claude billable rule the fold writes.
         exec(&db, "INSERT INTO token_rollup (id, bucket_start, run_id, backend, input_tokens, cache_read_tokens, cache_create_tokens, output_tokens, billable_tokens) VALUES ('tr1', 0, 'run-a', 'claude', 100, 800, 0, 100, 1000)").await;
         exec(&db, "INSERT INTO token_rollup (id, bucket_start, run_id, backend, input_tokens, cache_read_tokens, cache_create_tokens, output_tokens, billable_tokens) VALUES ('tr2', 0, 'run-a', 'claude', 50, 400, 0, 50, 500)").await;
-        // Two tool invocations for run-a; none for run-b.
         exec(&db, "INSERT INTO tool_invocations (id, event_id, run_id, ts, verb, tool_name, target_scheme, target_kind) VALUES ('ti1', 'e1', 'run-a', 0, 'read', 'read', 'file', 'ext')").await;
         exec(&db, "INSERT INTO tool_invocations (id, event_id, run_id, ts, verb, tool_name, target_scheme, target_kind) VALUES ('ti2', 'e2', 'run-a', 0, 'run', 'run', 'shell', 'cmd')").await;
 
-        // Mark run-b's call in-flight via a workflow_call link (private table).
         exec(&db, "INSERT INTO workflow_call (run_id, workflow_run_id, ordinal, prompt_hash, created_at) VALUES ('run-b', 'wf-node-run', 1, 'h', 0)").await;
-        // The workflow node's own run: live (drives the header status).
         exec(&db, "INSERT INTO runs (id, job_id, project_id, status, created_at, updated_at) VALUES ('wf-node-run', 'wf-node', 'proj', 'live', 0, 0)").await;
 
         let mon = get_workflow_monitor(&db, &db, "wf-node").await.unwrap();
         assert_eq!(mon.calls.len(), 2);
-        // The node's own run status surfaces on the header.
         assert_eq!(mon.workflow.status.as_deref(), Some("live"));
         assert_eq!(mon.workflow.exit_reason, None);
-        // run-b holds a live link -> undelivered; run-a's link is absent.
         assert!(
             mon.calls
                 .iter()
@@ -609,7 +483,6 @@ mod tests {
         let a = mon.calls.iter().find(|c| c.run_id == "run-a").unwrap();
         assert_eq!(a.job_id, "call-a");
         assert_eq!(a.tokens, 1500, "SUM of both rollup rows");
-        // Component sums fold across both rows.
         assert_eq!(a.input_tokens, 150);
         assert_eq!(a.cache_read_tokens, 1200);
         assert_eq!(a.cache_create_tokens, 0);
@@ -625,7 +498,6 @@ mod tests {
         assert_eq!((b.tokens, b.tools), (0, 0), "no rollups for the live run");
         assert_eq!(b.exited_at, None);
 
-        // No phase() entries yet -> the spine is derived purely from call tags.
         let search = mon.phases.iter().find(|p| p.name == "search").unwrap();
         assert_eq!(
             (search.total, search.done),
@@ -633,7 +505,6 @@ mod tests {
             "two search calls, one terminated"
         );
 
-        // Adding phase()/log() entries surfaces the boundary timestamp + logs.
         append_entry(&db, "wf-node", "phase", "search")
             .await
             .unwrap();
@@ -647,10 +518,6 @@ mod tests {
         assert_eq!(mon.logs[0].text, "2 angles");
     }
 
-    /// The panel's identity line: the workflow id is parsed from the node job's
-    /// `"Workflow: {id}"` description (durable), and the invocation args come from
-    /// the private `workflow_run` record while it lives — dropping to `None` once
-    /// the record is deleted on clean completion, while the id survives.
     #[tokio::test]
     async fn monitor_surfaces_workflow_identity() {
         let db = test_db().await;
@@ -670,16 +537,12 @@ mod tests {
             Some("{\"query\":\"rust async\"}")
         );
 
-        // Clean completion drops the transient record: the id (durable, from the
-        // job description) survives; the args go `None`.
         exec(&db, "DELETE FROM workflow_run WHERE job_id = 'wf-node'").await;
         let mon = get_workflow_monitor(&db, &db, "wf-node").await.unwrap();
         assert_eq!(mon.identity.workflow_id.as_deref(), Some("deep-research"));
         assert_eq!(mon.identity.args, None);
     }
 
-    /// A non-workflow job (no `"Workflow: "` description, no record) yields an
-    /// all-`None` identity rather than mislabeling itself.
     #[tokio::test]
     async fn monitor_identity_is_empty_for_non_workflow_job() {
         let db = test_db().await;

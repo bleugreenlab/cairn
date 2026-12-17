@@ -1,31 +1,3 @@
-//! Durable storage for execution `after:` gates.
-//!
-//! A gate is one predicate an execution waits on. While an execution has gates
-//! and `executions.released_at` is NULL it is **held**: it mints no jobs, no
-//! admission request, and consumes no slot. That pair of facts is the whole
-//! definition, which is why the status projection derives `held` rather than
-//! anyone writing it (see [`crate::transitions`]).
-//!
-//! Two properties this layer exists to guarantee:
-//!
-//! - **Satisfaction latches.** Predicates are level-resolvable, so a check that
-//!   goes green and later red would otherwise flip a gate back to unmet. Once
-//!   `satisfied_at` is set it is never cleared, so release stays a one-way door.
-//! - **Release happens exactly once.** [`release_execution_conn`] is guarded on
-//!   `released_at IS NULL` and returns rows-affected, so a caller that gets 0
-//!   knows another sweep already released this execution and must not mint a
-//!   second set of jobs for it.
-//!
-//! Everything here is connection-level so a caller can compose it into one write
-//! transaction. Release in particular must land in the same transaction as the
-//! job creation that follows it: the window between the two halves is exactly
-//! when the execution has `released_at` set and no jobs, which the projection
-//! reads as `complete`.
-//!
-//! `last_outcome` is a plain string at this layer. The typed outcome vocabulary
-//! and the resolvers that produce it live in `cairn-core`'s
-//! `execution::gates::vocabulary`.
-
 use cairn_db::sql::{placeholders, IN_LIST_CHUNK};
 use cairn_db::storage::TrackedConnection;
 use cairn_db::turso::{params, Value};
@@ -36,14 +8,6 @@ use crate::storage::{DbResult, RowExt};
 const GATE_COLUMNS: &str = "id, execution_id, seq, predicate_json, satisfied_at, \
                             last_outcome, foreclosed_at, foreclosed_reason, created_at";
 
-/// The facts whose clause names an issue the gated execution waits on: every
-/// fact whose evidence that issue's own work produces (its resolution, its pull
-/// request, an artifact its jobs confirm, a check verdict on its branch). Each
-/// is a wait edge: it can close a cycle, and it is demand on that issue's run
-/// queue entry.
-///
-/// `tenet_verdict` is deliberately absent: only the operator answers a tenet,
-/// so no execution can produce that fact and its clause waits on no issue.
 pub const ISSUE_EDGE_FACTS: &[&str] = &[
     "issue_resolution",
     "pr_state",
@@ -51,10 +15,6 @@ pub const ISSUE_EDGE_FACTS: &[&str] = &[
     "check_verdict",
 ];
 
-/// The fact and canonical issue URI of a stored predicate's wait edge, when
-/// its fact is one that names an issue. The one definition of a wait edge:
-/// [`insert_gates_conn`] stores its issue as `waits_on_issue`, and cycle
-/// refusal walks it.
 pub fn waited_edge(predicate_json: &str) -> Option<(String, String)> {
     let clause: serde_json::Map<String, serde_json::Value> =
         serde_json::from_str(predicate_json).ok()?;
@@ -80,14 +40,6 @@ fn gate_from_row(row: &cairn_db::turso::Row) -> DbResult<ExecutionGate> {
     })
 }
 
-/// File `predicates` as this execution's gates, in the order given, and return
-/// the minted gate ids.
-///
-/// `seq` is the index in `predicates`, so authored order survives into every
-/// later listing regardless of how rows come back off disk.
-///
-/// The only writer of gate rows, so `waits_on_issue` (the issue a gate's wait
-/// edge names, read by the run queue's demand step) is set on every row.
 pub async fn insert_gates_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -117,7 +69,6 @@ pub async fn insert_gates_conn(
     Ok(ids)
 }
 
-/// This execution's gates in authored order.
 pub async fn list_gates_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -133,7 +84,8 @@ pub async fn list_gates_conn(
     Ok(gates)
 }
 
-/// The gates of `n` executions, by execution then authored order.
+// WHY: bound through json_each the planner cannot seek execution_gates; the
+// placeholder list reaches idx_execution_gates_execution.
 fn gates_for_executions_sql(n: usize) -> String {
     format!(
         "SELECT {GATE_COLUMNS} FROM execution_gates
@@ -143,16 +95,11 @@ fn gates_for_executions_sql(n: usize) -> String {
     )
 }
 
-/// The gates of every execution in `execution_ids`, grouped by execution and
-/// in authored order within each. One query per [`IN_LIST_CHUNK`] executions;
-/// an execution with no gates is simply absent from the map.
 pub async fn list_gates_for_executions_conn(
     conn: &TrackedConnection,
     execution_ids: &[String],
 ) -> DbResult<std::collections::HashMap<String, Vec<ExecutionGate>>> {
     let mut grouped = std::collections::HashMap::<String, Vec<ExecutionGate>>::new();
-    // A chunk boundary never splits one execution's gates: each id lands in
-    // exactly one chunk, so the per-execution order survives the split.
     for chunk in execution_ids.chunks(IN_LIST_CHUNK) {
         let bound: Vec<Value> = chunk.iter().map(|id| Value::Text(id.clone())).collect();
         let mut rows = conn
@@ -169,14 +116,6 @@ pub async fn list_gates_for_executions_conn(
     Ok(grouped)
 }
 
-/// Record what this gate's predicate most recently resolved to, latching
-/// satisfaction when it is satisfied.
-///
-/// `satisfied_at` is `Some(now)` only for a satisfying resolution. The
-/// `COALESCE` is the latch: a second satisfying observation leaves the original
-/// timestamp alone, and a later refutation passes `None`, which cannot clear an
-/// already-latched gate. `last_outcome` always reflects the newest resolution,
-/// because that is what a census renders.
 pub async fn record_outcome_conn(
     conn: &TrackedConnection,
     gate_id: &str,
@@ -194,12 +133,6 @@ pub async fn record_outcome_conn(
     Ok(())
 }
 
-/// Latch this gate as permanently unsatisfiable, returning whether this call was
-/// the one that latched it.
-///
-/// Guarded on `foreclosed_at IS NULL`, so a repeating sweep gets `true` exactly
-/// once — which is what lets the foreclosure wake be sent from the same place
-/// without a second dedupe mechanism.
 pub async fn latch_foreclosure_conn(
     conn: &TrackedConnection,
     gate_id: &str,
@@ -217,10 +150,6 @@ pub async fn latch_foreclosure_conn(
     Ok(affected > 0)
 }
 
-/// Eligibility read inside the release transaction, before any gate or queue
-/// mutations. Legacy duplicates cannot let an older candidate defeat a newer
-/// pending filing. Canonical siblings may be independent automatic launches;
-/// they do not replace a held next attempt. Ordering matches the migration.
 pub async fn release_eligible_conn(conn: &TrackedConnection, execution_id: &str) -> DbResult<bool> {
     let mut rows = conn
         .query(
@@ -240,22 +169,6 @@ pub async fn release_eligible_conn(conn: &TrackedConnection, execution_id: &str)
     Ok(rows.next().await?.is_some())
 }
 
-/// Release a held execution, returning the number of rows affected.
-///
-/// This is the exactly-once release primitive. The `released_at IS NULL` guard
-/// means a caller that gets 0 lost the race and must return without minting
-/// jobs; a caller that gets 1 owns the transition and is the one that starts the
-/// execution. Same shape as the wake cursor guard in `wakes::conditions`.
-///
-/// `override_json` is `Some` only for a manual early release, recording the
-/// acting principal. Its presence is what distinguishes "the predicates came
-/// true" from "someone decided not to wait". A `None` preserves any existing
-/// early-release audit record.
-///
-/// A SUPERSEDED execution is never released: a later launch on its issue took
-/// the attempt while it was still waiting, so starting it now would put two
-/// attempts on one issue. Nor is one whose issue has already been merged or
-/// closed: that work was resolved without it.
 pub async fn release_execution_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -265,9 +178,8 @@ pub async fn release_execution_conn(
     if !release_eligible_conn(conn, execution_id).await? {
         return Ok(0);
     }
-    // Not `awaiting_release_sql!`: removing the last gate releases in the same
-    // transaction, after the gate rows are gone, so the gate count is the
-    // caller's to authorize. Liveness is the shared half.
+    // WHY: not awaiting_release_sql!: removing the last gate releases in this
+    // transaction after its rows are gone, so only the liveness half applies here.
     Ok(conn
         .execute(
             concat!(
@@ -284,11 +196,6 @@ pub async fn release_execution_conn(
         .await?)
 }
 
-/// `(authored gates, unsatisfied authored gates)` for one execution as stored
-/// right now, read in the caller's transaction. This is what authorizes an
-/// automatic release: the sweep's own view of the gates is a snapshot from
-/// before it resolved them, and a gate patch may have landed since.
-///
 pub async fn gate_counts_conn(
     conn: &TrackedConnection,
     execution_id: &str,
@@ -305,9 +212,6 @@ pub async fn gate_counts_conn(
     }
 }
 
-/// Remove one gate. Only meaningful while its execution is held; the caller
-/// enforces that, in the same transaction, because removing a gate from a
-/// released execution would rewrite why it started.
 pub async fn delete_gate_conn(conn: &TrackedConnection, gate_id: &str) -> DbResult<()> {
     conn.execute(
         "DELETE FROM execution_gates WHERE id = ?1",
@@ -317,8 +221,6 @@ pub async fn delete_gate_conn(conn: &TrackedConnection, gate_id: &str) -> DbResu
     Ok(())
 }
 
-/// Rewrite a surviving gate's authored position after a gate patch, so `seq`
-/// stays the order the author's latest list gave.
 pub async fn set_gate_seq_conn(conn: &TrackedConnection, gate_id: &str, seq: i64) -> DbResult<()> {
     conn.execute(
         "UPDATE execution_gates SET seq = ?2 WHERE id = ?1",
@@ -328,7 +230,6 @@ pub async fn set_gate_seq_conn(conn: &TrackedConnection, gate_id: &str, seq: i64
     Ok(())
 }
 
-/// The oldest authored gate dates a held execution.
 #[macro_export]
 macro_rules! held_since_sql {
     () => {
@@ -336,23 +237,17 @@ macro_rules! held_since_sql {
     };
 }
 
-/// One execution that is held right now: it has gates and has not been
-/// released.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HeldExecution {
     pub execution_id: String,
     pub issue_id: Option<String>,
     pub issue_number: Option<i64>,
     pub seq: Option<i64>,
-    /// When its oldest authored gate was filed.
     pub held_since: i64,
 }
 
-/// [`list_held_executions_conn`]'s statement. Its row source is EVERY gated
-/// execution ([`cairn_db::gated_execution_source_sql!`]), not only those with
-/// an unsatisfied gate: one whose gates are all satisfied but which is still
-/// unreleased (a crash between satisfying and releasing) is still held, and
-/// the sweep must see it.
+// WHY: every gated execution is a row source, not only one with an unsatisfied gate:
+// a crash between satisfying and releasing leaves one held with nothing unsatisfied.
 pub const HELD_EXECUTIONS_SQL: &str = concat!(
     "SELECT e.id, e.issue_id, i.number, e.seq, ",
     held_since_sql!(),
@@ -366,7 +261,6 @@ pub const HELD_EXECUTIONS_SQL: &str = concat!(
     " ORDER BY 5, i.number IS NULL, i.number, e.seq, e.id"
 );
 
-/// Every releasable authored-gate wait, oldest first.
 pub async fn list_held_executions_conn(
     conn: &cairn_db::storage::TrackedConnection,
 ) -> DbResult<Vec<HeldExecution>> {
@@ -384,9 +278,8 @@ pub async fn list_held_executions_conn(
     Ok(held)
 }
 
-/// [`list_waiting_gate_predicates_conn`]'s statement. It starts from the
-/// unsatisfied gates already, so it needs no row source; each execution is
-/// reached by an equality the forced `idx_executions_hold_facts` serves.
+// WHY: the forced index is safe only because `e` is reached by equality; the pinned
+// Turso turns a forced index under an IN list into a scan of the whole index.
 pub const WAITING_GATE_PREDICATES_SQL: &str = concat!(
     "SELECT e.issue_id, g.predicate_json
        FROM execution_gates g
@@ -398,11 +291,6 @@ pub const WAITING_GATE_PREDICATES_SQL: &str = concat!(
     cairn_db::awaiting_release_sql!()
 );
 
-/// The unsatisfied gates of every held execution except `excluding`, each with
-/// the id of the issue its execution belongs to. This is the whole edge set
-/// "issue X waits on ..." that cycle refusal walks; a satisfied gate can no
-/// longer hold anything, so it contributes no edge, and neither does an
-/// execution that will never start.
 pub async fn list_waiting_gate_predicates_conn(
     conn: &TrackedConnection,
     excluding: Option<&str>,
@@ -425,7 +313,6 @@ mod tests {
     #[tokio::test]
     async fn legacy_pending_release_respects_sequence_and_rowid_order() {
         let db = seeded_db().await;
-        // Model pre-migration duplicates, including a sequence tie and NULL.
         db.execute_script(
             "DROP INDEX idx_executions_one_pending_per_issue;
              DROP INDEX idx_executions_issue_seq;
@@ -480,10 +367,6 @@ mod tests {
         db
     }
 
-    /// Every surface that lists executions renders their gates through this
-    /// statement. Bound through `json_each` it could not seek; it must reach
-    /// `execution_gates` by execution id, never by scanning the table
-    /// (cairn/5206).
     #[tokio::test]
     async fn gates_for_executions_seek_by_execution() {
         let db = seeded_db().await;
@@ -518,8 +401,6 @@ mod tests {
     async fn gates_for_many_executions_group_across_chunks() {
         let db = seeded_db().await;
         insert(&db, vec!["{\"a\":1}".into(), "{\"b\":2}".into()]).await;
-        // More ids than one bound list carries, with the gated one in the
-        // second chunk, so the read must span chunks and still group.
         let mut ids: Vec<String> = (0..IN_LIST_CHUNK).map(|n| format!("absent-{n}")).collect();
         ids.push("e".into());
         let grouped = db
@@ -549,9 +430,6 @@ mod tests {
         .unwrap()
     }
 
-    /// The one-way door. A gate observed satisfied and then refuted keeps its
-    /// original `satisfied_at`, so a check that goes green and later red cannot
-    /// un-start an execution.
     #[tokio::test]
     async fn satisfaction_latches_and_a_later_refutation_cannot_clear_it() {
         let db = seeded_db().await;
@@ -585,8 +463,6 @@ mod tests {
         );
     }
 
-    /// Foreclosure latches once, so a sweep that runs every tick wakes the
-    /// filing thread exactly once.
     #[tokio::test]
     async fn foreclosure_latches_exactly_once() {
         let db = seeded_db().await;
@@ -621,7 +497,6 @@ mod tests {
         );
     }
 
-    /// Every issue-naming gate carries its edge on the row, and only those.
     #[tokio::test]
     async fn inserted_gates_carry_the_issue_their_edge_names() {
         let db = seeded_db().await;
@@ -654,10 +529,6 @@ mod tests {
         );
     }
 
-    /// [`insert_gates_conn`] is the one production writer of gate rows, so
-    /// `waits_on_issue` cannot be left unset by a second insert path. Test
-    /// fixtures (files named for tests or benches, or code after a
-    /// `#[cfg(test)]`) may seed rows by hand.
     #[test]
     fn no_production_gate_insert_bypasses_the_helper() {
         let os = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -681,8 +552,6 @@ mod tests {
                     continue;
                 }
                 let source = std::fs::read_to_string(&path).unwrap();
-                // An occurrence is test code when the nearest `#[cfg(test)]`
-                // above it opens an inline module.
                 let count = source
                     .match_indices(needle.as_str())
                     .filter(|(at, _)| {
