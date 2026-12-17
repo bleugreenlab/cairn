@@ -1,25 +1,3 @@
-//! Writes to services.
-//!
-//! A project service (`cairn://p/<project>/services/<id>`) is declared in the
-//! repository, so its resource takes `patch {action}` to start, stop, or
-//! restart it and `append {method, params?, timeoutSeconds?}` to call it.
-//! An agent run in the service's own project, or the verified desktop
-//! operator, may act.
-//!
-//! A thread's service (`cairn://p/<project>/<thread>/services/<name>`) is
-//! written like a page: `create` replaces its package and `patch` revises it
-//! (files merge per path), each appending a version that is deployed as it
-//! lands. `patch {action}` alone acts on it, `append` calls it, and `delete`
-//! stops it and removes it with its versions, schedule, and log. Only the
-//! owning thread (its sessions and their tasks) writes, acts on, or deletes
-//! it, or the operator acts or deletes; only callers acting for that thread
-//! call it.
-//!
-//! A call needs a calling agent, because the call executes as the service
-//! intersected with that caller. Pages call through the bridge's `service`
-//! verb, not this arm. A service's own runs never reach here: the dispatch
-//! gate refuses every write to a service from one.
-
 use std::time::Duration;
 
 use super::super::{build_failure, mode_name, payload_str};
@@ -34,14 +12,10 @@ use cairn_core::internal::project_services::thread_store;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-/// The longest call value a change report carries.
 const MAX_REPORTED_VALUE_BYTES: usize = 64 * 1024;
 
-/// The keys a revision carries, as against `{action}`.
 const REVISION_KEYS: &[&str] = &["title", "description", "files", "entry", "manifest"];
 
-/// Who is acting: the verified desktop operator or an agent, with the caller frame a
-/// call from that agent carries and the agent's job.
 struct Actor {
     who: String,
     caller: Option<CallerFrame>,
@@ -92,7 +66,6 @@ async fn actor(
     })
 }
 
-/// A thread's service is acted on by its thread or the operator.
 async fn require_owner(
     orch: &Orchestrator,
     target: &ServiceRef,
@@ -117,7 +90,6 @@ async fn require_owner(
 }
 
 fn report_value(value: &serde_json::Value, orch: &Orchestrator) -> String {
-    // A service's answer is untrusted output that becomes model-visible here.
     let policy = cairn_core_base::security::sanitize::redaction_policy(&orch.config_dir);
     let mut value = value.clone();
     cairn_core::security::Sanitizer::structural(&policy).json(&mut value);
@@ -133,7 +105,6 @@ fn report_value(value: &serde_json::Value, orch: &Orchestrator) -> String {
     text
 }
 
-/// The service a resource names, resolved to its project and owner.
 async fn resolve(
     orch: &Orchestrator,
     resource: &CairnResource,
@@ -166,8 +137,6 @@ async fn resolve(
     })
 }
 
-/// What a deploy left, said for the author: is the new version serving, and
-/// if not, why and what serves instead.
 fn deploy_report(
     uri: &str,
     written: &thread_store::WrittenVersion,
@@ -213,8 +182,6 @@ fn deploy_report(
     format!("{state} Boot errors, protocol violations, and stderr are at {uri}/log; status at {uri}/status.")
 }
 
-/// What a delete did, in one sentence: what was stopped and removed, that its
-/// log went with it, and which of the thread's pages still declare it.
 fn delete_report(uri: &str, deleted: &supervisor::Deleted, pages: &[String]) -> String {
     let counted = |count: i64, one: &str, many: &str| {
         format!("{count} {}", if count == 1 { one } else { many })
@@ -352,9 +319,6 @@ pub(super) async fn dispatch(
                     format!("mode={} requires a service payload", mode_name(mode)),
                 )
             })?;
-            // Written by its owning thread, so the writer is always a run Cairn
-            // can resolve; a run-less write cannot be told apart from an agent
-            // that dropped its own.
             if request.run_id.as_deref().is_none_or(str::is_empty) {
                 return Err(build_failure(
                     index,

@@ -1,5 +1,3 @@
-//! Browser resource mutation dispatch, relocated from dispatch.rs.
-
 use super::super::browsers::{
     apply_browser_action, apply_browser_delete, apply_browser_ensure, BrowserInteractionArgs,
 };
@@ -46,9 +44,6 @@ pub(super) async fn dispatch(
             | CairnResource::ProjectBrowser { slug, .. },
             ChangeMode::Replace,
         ) => {
-            // `replace` is the agent-intuitive "go to a URL / set the page":
-            // an idempotent ensure + navigate, identical to `patch` with a url
-            // but with the url required. Missing url is a hard error with guidance.
             let url = item
                 .payload
                 .as_ref()
@@ -115,8 +110,6 @@ pub(super) async fn dispatch(
                     .get("delayMs")
                     .or_else(|| payload.get("delay_ms"))
                     .and_then(serde_json::Value::as_u64),
-                // value may legitimately be empty (clearing a field), so it is
-                // not trimmed-non-empty filtered.
                 value: payload_str(payload, "value", &[]).map(ToOwned::to_owned),
                 to: payload_trimmed_non_empty_str(payload, "to", &[]).map(ToOwned::to_owned),
                 by: payload.get("by").and_then(serde_json::Value::as_i64),
@@ -143,7 +136,6 @@ pub(super) async fn dispatch(
                 }
             } else {
                 match url {
-                    // navigate (idempotent ensure) vs drive an action.
                     Some(url) => apply_browser_ensure(orch, resource, Some(url)).await,
                     None => {
                         let action = action.expect("guarded: url or action is present");

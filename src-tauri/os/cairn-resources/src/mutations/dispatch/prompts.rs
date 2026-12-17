@@ -1,5 +1,3 @@
-//! Question / permission / task-append prompt dispatch, relocated from dispatch.rs.
-
 use super::super::{build_failure, payload_non_empty_str, payload_str};
 use cairn_common::authorization::AuthorityLifetimeKind;
 use cairn_core::internal::authorization::permission::{
@@ -11,32 +9,6 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-/// Parse a permission answer payload into the decision plus both lifetime
-/// concepts.
-///
-/// One resource addresses three kinds of pending request — a fence crossing, a
-/// legacy tool prompt, and an authority request — so the payload carries both
-/// lifetime keys and the resolver applies whichever the stored request actually
-/// is. They are separate keys, not one merged field, because they mean
-/// genuinely different things: `scope` reuses a concrete containment exception
-/// for this process, `lifetime` mints a journaled, revocable authority grant.
-///
-/// This resource is agent-reachable, so the answer it builds carries no
-/// operator capability. `lifetime` is still parsed and still validated here — a
-/// nonsense value is a payload error whoever sent it — but on an authority
-/// prompt the resolver refuses the allow outright, whichever lifetime was
-/// asked for. An agent approving its own escalation is the thing this whole
-/// path exists to prevent. The resolver separately checks authenticated
-/// ancestor lineage before accepting any non-operator answer.
-///
-/// `message` is a deny's reason or workaround, delivered to the requesting
-/// agent with its refusal. An allow has nothing to explain to the agent the
-/// way a refusal does, so a message on one is refused rather than dropped.
-///
-/// Returns the parsed answer alongside the raw decision word for the summary.
-/// An `answers[]` that answers one question more than once keeps the last
-/// answer given for it, and names each one it replaced. A question takes one
-/// answer; the later one is the asker's correction of the earlier.
 fn keep_last_answer_per_question(
     payload: &serde_json::Value,
 ) -> (serde_json::Value, Vec<cairn_common::adjustment::Adjustment>) {
@@ -154,8 +126,6 @@ fn parse_permission_answer(
     ))
 }
 
-/// What a `permissions` patch reports. An answer that arrived after another
-/// had won is told what won, not that it was refused.
 fn permission_receipt(segment: &str, outcome: ResolveOutcome, decision: &str) -> String {
     if let Some(notice) = outcome.withdrawn {
         notice
@@ -187,8 +157,6 @@ pub(super) async fn dispatch(
             if dry_run {
                 format!("Would spawn task: {subagent}")
             } else {
-                // Apply routes task appends through the blocking group before reaching
-                // dispatch; arriving here means the caller bypassed that path.
                 return Err(build_failure(
                     index,
                     item,
@@ -207,8 +175,6 @@ pub(super) async fn dispatch(
                 let head: String = prompt.chars().take(48).collect();
                 format!("Would spawn call: {head}")
             } else {
-                // Apply routes call appends through the blocking group before reaching
-                // dispatch; arriving here means the caller bypassed that path.
                 return Err(build_failure(
                     index,
                     item,
@@ -285,12 +251,6 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?
             } else {
-                // A child thread's question is asked of its parent (tenet
-                // 1510): from this agent-facing path only the parent thread
-                // (its session or a task it spawned) answers it. The operator
-                // answers in the app as for any question. The parent is the
-                // asking thread's live one, never the one its address named:
-                // a move hands the question to the new parent at once.
                 if let cairn_uri::NodeAddress::Thread { home } =
                     cairn_uri::NodeAddress::new(number, exec_seq, node_id)
                 {

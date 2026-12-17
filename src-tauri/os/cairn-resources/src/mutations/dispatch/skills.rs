@@ -1,5 +1,3 @@
-//! Skill resource mutation dispatch, relocated from dispatch.rs.
-
 use super::super::skills::{apply_skill_create, apply_skill_delete, apply_skill_patch};
 use super::super::{
     build_failure, payload_non_empty_str, payload_str, payload_trimmed_non_empty_str,
@@ -116,7 +114,6 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
-/// Reject skill mutations that target a package sub-path (only the skill root is mutable).
 fn require_skill_root(
     index: usize,
     item: &ChangeItem,

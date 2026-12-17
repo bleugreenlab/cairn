@@ -1,12 +1,3 @@
-//! `cairn://executors/<name>/lease`: acquire, renew, release and revoke a
-//! whole-machine lease (docs/executor.md, "Machine leases").
-//!
-//! Parsing, authority and holder checks only. The lease itself, its placement
-//! hold and its inference hold belong to `cairn_core::internal::fleet::leases`.
-//! The holder is always derived from the calling run's own job, never from
-//! the payload. Only the holder (its job or a descendant task) renews or
-//! releases; the verified desktop operator ends any lease.
-
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::leases;
@@ -33,8 +24,6 @@ struct Change {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct End {
     reason: Option<String>,
-    /// The lease the caller saw. When given, a different lease standing now
-    /// (the one seen ended and another holder took the machine) is refused.
     lease_id: Option<String>,
 }
 
@@ -53,10 +42,6 @@ fn required<T: serde::de::DeserializeOwned>(item: &ChangeItem) -> Result<T, Stri
     serde_json::from_value(value).map_err(|error| error.to_string())
 }
 
-/// The authority an agent's acquire crosses: the operator's approval of this
-/// lease, once, or a standing grant bound to the asking project or thread.
-/// None when the asking family already holds the machine, which acquires
-/// nothing.
 pub(crate) async fn executor_lease_authority(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -180,8 +165,6 @@ pub(super) async fn dispatch(
                     acquire.reason.trim()
                 )));
             }
-            // The gate has asked the operator, or a grant covers it; this is
-            // the decision that names which grant authorized the lease.
             let request = leases::lease_request(
                 orch,
                 &executor_id,

@@ -1,8 +1,3 @@
-//! `cairn://models/accounts` writes, end to end through dispatch: the sign-in
-//! boundary and its pre-persist check, the journal a start and its end leave,
-//! the instructive rejections, and that no result or read ever carries a
-//! secret.
-
 use super::issue_mutation_tests::{change_item, seed_running_node};
 use super::*;
 use crate::test_support::{seeded_orchestrator, seeded_orchestrator_with};
@@ -21,8 +16,6 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 
 const SCOPE: &str = "workspace/default/settings/accounts:write";
-/// A pasted code that completes a scripted Claude sign-in, and one that the
-/// scripted CLI refuses in place. Neither may ever be echoed.
 const CODE_SECRET: &str = "pasted-code-secret#scripted-state";
 const BAD_CODE_SECRET: &str = "pasted-code-secret-without-state";
 
@@ -93,7 +86,6 @@ async fn read(f: &Fixture, uri: &str) -> String {
     crate::read::read_cairn_resource(&f.orch, &as_run(&f.run_id), uri).await
 }
 
-/// Mint a grant for this run as an operator's approval would.
 async fn grant(
     f: &Fixture,
     request: &AuthorityRequest,
@@ -103,7 +95,6 @@ async fn grant(
     let actor = resolve_actor(&f.orch, &as_run(&f.run_id))
         .await
         .expect("the seeded run resolves");
-    // A Once approval is always bound to the act its card showed.
     let mut constraints = constraints;
     if lifetime == AuthorityLifetimeKind::Once {
         constraints.push(AuthorityConstraint::ExactAct {
@@ -163,8 +154,6 @@ fn pending_account(f: &Fixture) -> String {
         .expect("a pending sign-in with a row")
 }
 
-/// `(kind, sign_in_ref, initiator, authorization_event_id, failure_kind)` for
-/// every journal row, in order.
 async fn journal(
     f: &Fixture,
 ) -> Vec<(
@@ -233,7 +222,6 @@ async fn a_granted_claude_sign_in_is_journaled_and_finished_with_a_pasted_code()
         "{started}"
     );
 
-    // The start names this run as initiator and cites the decision.
     let rows = journal(&f).await;
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].0, "sign_in_started");
@@ -310,8 +298,6 @@ async fn a_once_grant_starts_exactly_one_sign_in() {
     .unwrap_err();
 }
 
-/// Authority is keyed to the place reached: an unconstrained grant minted for
-/// a `cairn://settings` `accounts` patch covers a sign-in.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_grant_minted_at_the_settings_door_authorizes_a_sign_in() {
     let f = fixture().await;
@@ -613,9 +599,6 @@ async fn a_deny_run_is_refused_with_the_scope_named() {
     assert!(f.orch.subscriptions().pending_sign_ins().is_empty());
 }
 
-/// Every action, dry and live, and every read after them: none carries a
-/// stored credential, the verifier the flow held, a pasted code, or a
-/// sign-in's reference.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_account_action_or_read_reveals_a_secret() {
     let f = fixture().await;
@@ -712,11 +695,6 @@ async fn no_account_action_or_read_reveals_a_secret() {
     }
 }
 
-/// An `accounts` settings write carrying a key, carded and approved Once. The
-/// prompt row the card is stored as, the grant row its answer mints, and the
-/// grant list and page hold neither the key nor the act's unsalted digest, so
-/// a reader of `cairn.db` cannot confirm a guessed key with one hash. The
-/// grant still spends on exactly that act.
 #[tokio::test(flavor = "multi_thread")]
 async fn no_prompt_grant_or_listing_holds_an_unsalted_act_digest() {
     use cairn_common::authorization::AuthorityReason;
@@ -734,7 +712,6 @@ async fn no_prompt_grant_or_listing_holds_an_unsalted_act_digest() {
         normalize::workspace_settings_section_write(WORKSPACE_ID, "accounts", &value).unwrap();
     let unsalted = request.facts.act.as_ref().unwrap().unsalted_hex();
 
-    // The card, exactly as `raise_authority` stores it on the prompt row.
     let prompt_row = serde_json::to_value(AuthorityPromptDetail::new(
         "write",
         &request,
@@ -745,7 +722,6 @@ async fn no_prompt_grant_or_listing_holds_an_unsalted_act_digest() {
     ))
     .unwrap()
     .to_string();
-    // The Once grant, minted from the stored row as an operator's answer is.
     let stored = parse_authority_detail(&prompt_row).expect("an authority prompt");
     let grant = issue_grant(
         &f.orch.db.local,
@@ -815,7 +791,6 @@ async fn no_prompt_grant_or_listing_holds_an_unsalted_act_digest() {
     assert!(authorize(&actor, &request).await.unwrap().is_allowed());
 }
 
-/// A ChatGPT sign-in whose id token names `plan_type`.
 fn chatgpt_auth(plan_type: &str) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -863,7 +838,6 @@ async fn set_plan_settles_an_ambiguous_plan_and_its_periods_follow() {
     .await
     .unwrap();
 
-    // The unchosen stretch closed when the choice opened a priced one.
     let periods: Vec<_> = cairn_analytics::subscriptions::plan_periods(&f.orch.db.local)
         .await
         .unwrap()
@@ -876,7 +850,6 @@ async fn set_plan_settles_an_ambiguous_plan_and_its_periods_follow() {
         [(None, true), (Some("pro_500".to_string()), false)]
     );
 
-    // Clearing is the same action with null.
     act(
         &f,
         "cairn://models/accounts",
@@ -886,7 +859,6 @@ async fn set_plan_settles_an_ambiguous_plan_and_its_periods_follow() {
     .await
     .unwrap();
 
-    // An account priced per token has no plan to set.
     let key = account_id(&f, "Anthropic key");
     act(
         &f,
@@ -897,7 +869,6 @@ async fn set_plan_settles_an_ambiguous_plan_and_its_periods_follow() {
     .await
     .unwrap_err();
 
-    // Removing the account closes its period; the history stays.
     f.orch.remove_account(&pro).unwrap();
     let open = cairn_analytics::subscriptions::plan_periods(&f.orch.db.local)
         .await
@@ -908,7 +879,6 @@ async fn set_plan_settles_an_ambiguous_plan_and_its_periods_follow() {
     assert_eq!(open, 0);
 }
 
-/// A ChatGPT seat, distinct by its ChatGPT account id.
 fn chatgpt_seat(chatgpt_account_id: &str) -> String {
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use base64::Engine;
@@ -929,7 +899,6 @@ async fn use_reset_spends_from_the_named_codex_account_only() {
     };
     let homes = TempHomes::new(tempfile::tempdir().unwrap().keep());
     let now = chrono::Utc::now().timestamp();
-    // What Codex reports once the reset is spent: limits restored, no credit left.
     homes.script_usage(
         ProviderUsageSnapshot {
             backend: "codex".into(),
@@ -987,10 +956,8 @@ async fn use_reset_spends_from_the_named_codex_account_only() {
     )
     .await
     .unwrap();
-    // The row's account, and no other, is the one spent from.
     assert_eq!(homes.resets_spent(), vec![second.clone()]);
 
-    // What Codex reported afterwards is that account's measurement alone.
     let pool = f.orch.provider_usage_pool("codex", None);
     let held = |id: &str| {
         pool.accounts
@@ -1003,7 +970,6 @@ async fn use_reset_spends_from_the_named_codex_account_only() {
     assert_eq!(held(&second).map(|resets| resets.available_count), Some(0));
     assert_eq!(held(&first), None);
 
-    // A dry run says what it would spend and spends nothing.
     act_with(
         &f,
         "cairn://models/accounts",
@@ -1015,7 +981,6 @@ async fn use_reset_spends_from_the_named_codex_account_only() {
     .unwrap();
     assert_eq!(homes.resets_spent().len(), 1);
 
-    // Claude has no reset API; the refusal says where its resets are redeemed.
     act(
         &f,
         "cairn://models/accounts",
@@ -1025,7 +990,6 @@ async fn use_reset_spends_from_the_named_codex_account_only() {
     .await
     .unwrap_err();
 
-    // An API key holds no resets.
     let key = account_id(&f, "Anthropic key");
     act(
         &f,
@@ -1038,11 +1002,6 @@ async fn use_reset_spends_from_the_named_codex_account_only() {
     assert_eq!(homes.resets_spent().len(), 1);
 }
 
-/// An agent spends a usage reset only with the operator's approval: the write
-/// names that account's own boundary and says the credit is gone for good, it
-/// spends nothing until a grant covers it, a grant for one account covers no
-/// other, and a once-grant spends exactly one. Re-measuring and naming a plan
-/// stay ungated.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_agent_spends_a_usage_reset_only_with_the_operators_approval() {
     use cairn_core::authorization::prepare::{prepare_batch, Prepared};
@@ -1083,7 +1042,6 @@ async fn an_agent_spends_a_usage_reset_only_with_the_operators_approval() {
         request.summary
     );
 
-    // Unapproved, the spend is refused naming what would need approving.
     act(
         &f,
         "cairn://models/accounts",
@@ -1094,7 +1052,6 @@ async fn an_agent_spends_a_usage_reset_only_with_the_operators_approval() {
     .unwrap_err();
     assert!(homes.resets_spent().is_empty());
 
-    // Approving one account's reset does not approve another's.
     grant(&f, &request, AuthorityLifetimeKind::Once, vec![]).await;
     act(
         &f,
@@ -1106,7 +1063,6 @@ async fn an_agent_spends_a_usage_reset_only_with_the_operators_approval() {
     .unwrap_err();
     assert!(homes.resets_spent().is_empty());
 
-    // The once-grant spends exactly one, from the account it names.
     act(
         &f,
         "cairn://models/accounts",

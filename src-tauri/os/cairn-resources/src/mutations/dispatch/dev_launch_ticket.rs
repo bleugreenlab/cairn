@@ -1,15 +1,3 @@
-//! A process Cairn started asks for a one-time ticket to the dev-instance launch
-//! route. The ticket book itself lives with the launch, in
-//! `cairn_core::internal::dev_instances::launch_ticket`.
-//!
-//! A run under a `Deny` fence gets none: launching a dev instance starts a runtime
-//! outside that fence. With no run behind the request, only a running terminal
-//! its executor's relay vouches for gets one. The machine credential's allowlist
-//! does not admit this write, and a run-less process that is not a terminal has no
-//! use for it. That terminal answers to the run that created it, so a `Deny` fence
-//! on that run refuses it too: otherwise a run could get by creating a project
-//! terminal what it was refused directly.
-
 use super::super::build_failure;
 use cairn_core::internal::authorization::fence::fence_policy_for_run;
 use cairn_core::internal::authorization::fence::{resolve_run_fence, RunFenceResolution};
@@ -66,7 +54,6 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
-/// The run-less terminal this request came from, if it may have a ticket.
 async fn asking_terminal(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -143,7 +130,6 @@ mod tests {
         }
     }
 
-    /// A project terminal's row, as its create wrote it.
     async fn terminal_row(orch: &Orchestrator, session: &str, status: &str, creator: Option<&str>) {
         orch.db
             .local
@@ -157,8 +143,6 @@ mod tests {
             .unwrap();
     }
 
-    /// A ticket request as the relay delivers it from the process at `session`,
-    /// which was started for no run.
     fn relayed_request(
         orch: &Orchestrator,
         session: &str,
@@ -219,7 +203,6 @@ mod tests {
         }
     }
 
-    /// A run named `id` whose fence is `fence`, in its own execution.
     async fn run_under_fence(orch: &Orchestrator, id: &str, number: i64, fence: Fence) {
         let snapshot = serde_json::json!({
             "recipe": {"id": "rec", "name": "Recipe", "description": null, "trigger": "manual",
@@ -264,8 +247,6 @@ mod tests {
         .unwrap();
     }
 
-    /// A terminal no run created gets a ticket naming it, spendable while it
-    /// runs and dead the moment it stops, however much of its minute is left.
     #[tokio::test]
     async fn a_run_less_terminals_ticket_names_it_and_dies_with_it() {
         let orch = orchestrator().await;
@@ -290,8 +271,6 @@ mod tests {
         launch_ticket::admit(&orch, &ticket).unwrap_err();
     }
 
-    /// Only a running terminal the relay vouches for gets a ticket with no run
-    /// behind it.
     #[tokio::test]
     async fn a_run_less_caller_that_is_no_running_terminal_gets_no_ticket() {
         let orch = orchestrator().await;
@@ -307,8 +286,6 @@ mod tests {
         ask(&orch, &exited).await.unwrap_err();
     }
 
-    /// The terminal answers to the run that created it: its ticket names that
-    /// run, and a run refused a ticket directly gets none through a terminal.
     #[tokio::test]
     async fn a_terminal_answers_to_the_run_that_created_it() {
         let orch = orchestrator().await;
@@ -332,8 +309,6 @@ mod tests {
         ask(&orch, &request).await.unwrap_err();
     }
 
-    /// What the journal says for a launch from a run-less terminal: the terminal
-    /// in every case, and its creator when a run created it.
     #[tokio::test]
     async fn a_terminal_launch_is_journaled_against_the_terminal_and_its_creator() {
         let orch = orchestrator().await;

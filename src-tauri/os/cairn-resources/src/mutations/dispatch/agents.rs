@@ -1,5 +1,3 @@
-//! Agent resource mutation dispatch, relocated from dispatch.rs.
-
 use super::super::agents::{apply_agent_create, apply_agent_delete, apply_agent_patch};
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};

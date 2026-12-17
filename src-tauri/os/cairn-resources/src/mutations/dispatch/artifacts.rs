@@ -1,5 +1,3 @@
-//! Artifact resource mutation dispatch, relocated from dispatch.rs.
-
 use super::super::{build_failure, mode_name, payload_str};
 use super::{resolution_attribution, writer, Writer};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -9,16 +7,6 @@ use cairn_db::turso::params;
 use cairn_mcp::handlers::comments_artifacts;
 use cairn_uri::CairnResource;
 
-/// Refuse a confirm addressed to an artifact name the node's own job never
-/// wrote.
-///
-/// Approval resolves the node's gate whatever name the URI carries, and a
-/// blocked job with no artifact is approved by minting a checkpoint for it
-/// (`confirm_latest_artifact_conn`). So confirming a name the node does not
-/// hold, such as a delegated task's `return` (which lives at the task's own
-/// address), would advance the DAG past a node that produced nothing under that
-/// name. The name matches the way read addresses are built: the stored
-/// `output_name`, else the artifact type.
 async fn require_own_artifact_chain(
     orch: &Orchestrator,
     job_id: &str,
@@ -56,16 +44,6 @@ async fn require_own_artifact_chain(
     }
 }
 
-/// The reply to a confirmation refused because the artifact is not at the
-/// version its confirmer vouched for: what changed since that version as one
-/// whole unified diff of the rendered text, or the whole current text when the
-/// confirmer never read it (or named a version the chain does not have).
-///
-/// The whole text rather than an address to read: a gated artifact is a plan
-/// or a report that a read returns in one result anyway, and the point of the
-/// reply is that one more `confirmed:true` suffices. The reply shows the
-/// current version, so it is recorded as the confirmer's read of it; a second
-/// confirmation then applies unless the artifact moved again.
 async fn unread_reply(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -101,30 +79,18 @@ async fn unread_reply(
     format!("{unread}\n\n{shown}\n\nSend `confirmed:true` again to confirm v{current}.")
 }
 
-/// Payload keys that act on an artifact rather than carry its content, each
-/// with what it does.
 const ARTIFACT_ACTS: [(&str, &str); 3] = [
     ("confirmed", "confirms the gated artifact"),
     ("defer", "sets its pending gate aside"),
     ("action", "acts on the pull request the artifact presents"),
 ];
 
-/// Payload keys of a text replacement inside an artifact field.
 const TEXT_REPLACEMENT_KEYS: [&str; 4] = ["old_string", "new_string", "replace_all", "field"];
 
 pub(super) const REPLACE_NEEDS_A_BODY: &str = "`replace` on an artifact writes its whole next version, so its payload carries the artifact's body: `{content}` for a document, `{title, content}` for a plan, `{title, body}` for a pull request, or the fields its schema declares. To change one field and keep the rest, send mode `patch`. Nothing was applied.";
 
 const REPLACE_AS_NEW_VERSION: &str = "an artifact takes a whole new body as its next version";
 
-/// The `create` item an artifact `replace` means, or `None` when `item` is not
-/// one.
-///
-/// An artifact is a version chain, so a whole new body is its next version:
-/// exactly what `create` on an existing output writes. `replace` is carried out
-/// as that create, through the one writer. It is refused when it carries no
-/// body, or carries a key that acts on the artifact (confirm, defer, a
-/// pull-request action) or edits inside it (a text replacement): those are
-/// `patch` acts, not content.
 pub(super) fn replace_as_new_version(
     index: usize,
     item: &ChangeItem,
@@ -173,8 +139,6 @@ pub(super) fn replace_as_new_version(
     Ok(Some(create))
 }
 
-/// The `Adjusted:` line for a `replace` carried out as a create, naming the
-/// version it wrote, or the next one for a preview.
 fn replaced_note(index: usize, version: Option<i32>) -> cairn_common::adjustment::Adjustment {
     cairn_common::adjustment::Adjustment::new(
         format!("changes[{index}].mode"),
@@ -187,7 +151,6 @@ fn replaced_note(index: usize, version: Option<i32>) -> cairn_common::adjustment
     )
 }
 
-/// `summary` with the `replace` note on the line after it when `replaced`.
 fn note_replaced(summary: String, replaced: bool, index: usize, version: Option<i32>) -> String {
     if replaced {
         cairn_common::adjustment::with_summary(summary, &[replaced_note(index, version)])
@@ -196,14 +159,6 @@ fn note_replaced(summary: String, replaced: bool, index: usize, version: Option<
     }
 }
 
-/// `replaced` says `item` is the create an artifact `replace` was read as
-/// ([`replace_as_new_version`]); its reply then says so.
-///
-/// `held_store` is set when the calling write holds its project's store lock;
-/// a create-pr write then hands its pull-request sync back through
-/// `deferred_pr_sync` instead of running it under the lock. A resume-gate
-/// version comes back through `resume_gate`, for the write to park on once
-/// its batch has applied.
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn dispatch(
     orch: &Orchestrator,
@@ -236,10 +191,6 @@ pub(super) async fn dispatch(
                 )
             })?;
             let artifact_label = name.as_deref().unwrap_or("artifact");
-            // A `patch` carrying the reserved `defer` key sets a pending gate
-            // aside until a cause comes true, instead of editing artifact data.
-            // Unlike `confirmed`, it is not checked against the version the
-            // caller last read: deferring vouches for no content.
             if matches!(mode, ChangeMode::Patch) && payload.get("defer").is_some() {
                 let until =
                     cairn_core::internal::execution::gates::ask_conditions::defer_until(payload)
@@ -274,11 +225,6 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?
             } else if matches!(mode, ChangeMode::Patch) && payload.get("action").is_some() {
-                // A `patch` carrying the reserved `action` key operates on the
-                // PR that this artifact's job produced (merge/close/refresh),
-                // rather than editing artifact data. PR-ness is detected at
-                // runtime by a merge_requests row for the job — no new URI or
-                // ChangeMode. `action` and `confirmed` are mutually exclusive.
                 if payload.get("confirmed").is_some() {
                     return Err(build_failure(
                         index,
@@ -286,9 +232,6 @@ pub(super) async fn dispatch(
                         "payload.action and payload.confirmed are mutually exclusive: they are two acts, so send the confirmation (payload:{confirmed:true}) and the pull-request action (payload:{action:\"...\"}) as two writes. Nothing was applied.",
                     ));
                 }
-                // The write preflight refuses this shape in a file batch before
-                // anything applies; a caller that dispatches it directly under
-                // a held store lock is refused here, before any effect.
                 if held_store.is_some() {
                     return Err(build_failure(
                         index,
@@ -333,15 +276,7 @@ pub(super) async fn dispatch(
                     cairn_pr::resolve_artifact_pr_context(&db, &job_id, !dry_run)
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
-                // Merge/close/refresh through the PR's durable producing job id
-                // (`merge_requests.job_id`). A build recipe opens the child PR via
-                // a `pr` action_run, but the persisted owner is the builder job;
-                // PR action-run completion resolves through parent_job_id. Shadow
-                // to keep the arms below.
                 let job_id = mr_context.job_id;
-                // A refusal because GitHub could not be reached stays a
-                // refusal; it opens with the typed sentence, and the calling
-                // node is told once when GitHub next answers.
                 let forge_refusal = |error: String| {
                     let job_id = job_id.clone();
                     async move {
@@ -465,11 +400,6 @@ pub(super) async fn dispatch(
                     None => action_summary,
                 }
             } else if matches!(mode, ChangeMode::Patch) && payload.get("confirmed").is_some() {
-                // A `patch` carrying the reserved `confirmed` key resolves the
-                // user gate (confirm the latest artifact + advance the DAG)
-                // instead of editing artifact data. `confirmed` is a column,
-                // never a real artifact schema field, so treating it as
-                // reserved can't collide with a data edit.
                 let confirmed = payload.get("confirmed").and_then(|value| value.as_bool())
                     .ok_or_else(|| build_failure(index, item,
                         "payload.confirmed is the boolean true, which confirms the artifact: payload:{confirmed:true}"))?;
@@ -490,9 +420,6 @@ pub(super) async fn dispatch(
                         )
                     })?),
                 };
-                // The confirmer is the run this request authenticated as. A
-                // resource write never carries operator authority: the
-                // operator confirms through the `approve_job` invoke.
                 let confirmer = match request.run_id.as_deref().filter(|run| !run.is_empty()) {
                     Some(run_id) => {
                         cairn_core::internal::execution::checkpoints::Confirmer::AgentRun(
@@ -552,10 +479,6 @@ pub(super) async fn dispatch(
                         .await
                         .map_err(|error| build_failure(index, item, error))?;
                     }
-                    // The addressed chain rides into the confirmation itself,
-                    // which holds the gated head to it through the confirming
-                    // write: a gate that moved to another chain since the check
-                    // above is not confirmed in its place.
                     let confirmed =
                         cairn_core::internal::execution::checkpoints::confirm_gated_artifact_as(
                             orch,
@@ -623,18 +546,8 @@ pub(super) async fn dispatch(
                     None,
                 )
             } else {
-                // Saving the PR artifact is a commit barrier on the branch it
-                // presents: a commit an earlier batch sealed but could not
-                // publish lands before the PR is opened or re-synced from it.
-                // A write holding its store lock has already drained its
-                // branch's held work under that lock and pushes the branch after
-                // releasing it; the barrier's own push would need the lock.
-                //
-                // Before the barrier, the seal: a resolved pull request's record
-                // takes no new version, and one the record calls open is read
-                // live first. Under the store lock no network call may run, so
-                // `write_artifact_change` checks the recorded state there and
-                // the deferred sync reads GitHub after the lock is released.
+                // WHY: under a held store lock no network call may run and the barrier push would
+                // need the lock; the holder pushes and syncs the pull request after releasing it.
                 let gated_live = artifact_label == "create-pr" && held_store.is_none();
                 let mut gate = None;
                 let barrier = if gated_live {

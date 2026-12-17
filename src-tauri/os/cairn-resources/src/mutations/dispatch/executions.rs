@@ -1,5 +1,3 @@
-//! Execution collection/edit dispatch, relocated from dispatch.rs.
-
 use super::super::{build_failure, payload_non_empty_str};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::execution::filing as executions;
@@ -7,14 +5,8 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-/// The refusal for an execution start that still names an execution-wide
-/// provider: each node selects within its own allotment, so the way to run an
-/// agent on one provider is to name that provider's model for it.
 pub(super) const RETIRED_EXECUTION_BACKEND: &str = "payload.backend was retired: each node now selects a model within its allotment. To run an agent on one provider, name its model: overrides.agents.<agent>.models: [provider/model]; see docs/backends.md#model-selection";
 
-/// `place` on a filing is gone: every filing joins the end of the run queue,
-/// and the queue's own `move` is the one way to reorder. Refused by name so
-/// a caller using the old key learns where ordering lives now.
 pub(super) fn refuse_place(
     index: usize,
     item: &ChangeItem,
@@ -35,9 +27,6 @@ pub(super) fn refuse_place(
     }
 }
 
-/// The keys an executions-collection append reads, parsed before anything is
-/// resolved. The write gate admits only the contract's declared keys, and the
-/// dispatch test holds this parse to reading every one of them.
 struct FilingKeys<'a> {
     recipe: Option<&'a str>,
     branch_target: Option<cairn_core::models::BranchTarget>,
@@ -118,11 +107,6 @@ fn parse_filing_keys<'a>(
         "payload.after",
         adjustments,
     )?;
-    // CAIRN-4665: the default is the issue's next ATTEMPT, which
-    // supersedes whichever execution owns the issue now. A caller that
-    // wants a second opinion running beside the canonical one must
-    // declare it, and gets an execution that never claims to be the
-    // issue's implementation and is never fenced by a successor.
     let intent = match payload.and_then(|p| p.get("lifecycle")) {
         Some(value) => match value.as_str() {
             Some("parallel") => {
@@ -193,8 +177,6 @@ pub(super) async fn dispatch(
                 .await
                 .map_err(|error| build_failure(index, item, error))?
             {
-                // A continuation must not turn a stewarded PR into ordinary
-                // work on a fresh issue and restore the recipe's publish step.
                 if contribution.is_some() || original.stewards_contribution {
                     return Err(build_failure(
                         index,
@@ -291,8 +273,6 @@ pub(super) async fn dispatch(
                         },
                     ),
                     original.parent,
-                    // A successor keeps the original's parent, not an inferred
-                    // parent from whoever happened to file the continuation.
                     None,
                     authorship,
                 )
@@ -331,12 +311,6 @@ pub(super) async fn dispatch(
                     &adjustments,
                 )));
             }
-            // A same-project thread filing work on an issue that hangs from
-            // nothing adopts it, so the issue's attention (its plan gates, its
-            // reviews, its failure) reaches the thread that asked for it, and
-            // it takes its place in that thread's slice of the run queue. Only the trusted
-            // acting thread qualifies; an issue with either kind of parent,
-            // and every start that is not a thread's, is left as it is.
             let parents = super::threads::issue_parents(orch, project, *number)
                 .await
                 .map_err(|error| build_failure(index, item, error))?;
@@ -346,8 +320,6 @@ pub(super) async fn dispatch(
                 }
                 _ => None,
             };
-            // With no recipe named, Cairn chooses; either way the recipe is
-            // resolved before anything is written, so a refusal files nothing.
             let creator =
                 cairn_core::internal::execution::recipe_resolution::ResolutionCreator::of_request(
                     orch, request,
@@ -370,9 +342,6 @@ pub(super) async fn dispatch(
                 cairn_core::internal::execution::gates::cancellation::filing_actor(orch, request)
                     .await
                     .map_err(|error| build_failure(index, item, error))?;
-            // A cut and a stewarded PR are exclusive: a cut ports fork
-            // landings as new work, so it neither names a PR nor continues
-            // the one its issue stewards.
             let explicit_contribution = contribution.is_some();
             let resolved_cut = match &cut {
                 Some(named) => {
@@ -456,9 +425,6 @@ pub(super) async fn dispatch(
                     filing.resolution.line()
                 )
             } else {
-                // Adopt before the launch: the run queue reads the issue's
-                // thread for its slice, so the edge must be durable before the
-                // execution joins the queue.
                 let mut adopted = None;
                 let mut adoption_note = String::new();
                 let adopt_parent = async {
@@ -548,9 +514,6 @@ pub(super) async fn dispatch(
                 };
                 match started {
                     Ok(summary) => format!("{summary}{adoption_note}"),
-                    // The adoption records the thread's demonstrated ownership
-                    // and stays: undoing it unconditionally could erase a
-                    // parent someone set since, so the failure says it held.
                     Err(error) => {
                         let error = match adopted {
                             Some(thread_name) => format!(
@@ -658,9 +621,6 @@ pub(super) async fn dispatch(
     )))
 }
 
-/// Parse an `after` array of gate clause objects, refusing prose, malformed
-/// clauses, and unknown facts at write time. Shared by
-/// both launch doors and the gate patch, so one grammar is refused one way.
 pub(super) fn parse_after_clauses(
     index: usize,
     item: &ChangeItem,
@@ -672,9 +632,6 @@ pub(super) fn parse_after_clauses(
         .map_err(|error| build_failure(index, item, error))
 }
 
-/// The gate half of an execution patch: `{release: true}`
-/// or `{after: [...]}`, one at a time, and never mixed with a snapshot edit or
-/// a re-evaluation, so a write cannot half-apply.
 fn parse_gate_patch(
     index: usize,
     item: &ChangeItem,
@@ -721,11 +678,6 @@ fn parse_gate_patch(
     )?)))
 }
 
-/// Parse the optional `overrides` object shared by both launch doors: an append
-/// to an issue's executions collection and the `execution` block on an
-/// issue-create. Every refusal the grammar can raise lands here, at write time,
-/// before an execution row exists — an override that cannot be honoured must not
-/// become a run the caller then has to stop.
 pub(super) fn parse_launch_overrides(
     index: usize,
     item: &ChangeItem,
@@ -753,9 +705,6 @@ fn validate_cancel_payload(payload: &serde_json::Value) -> Result<(), String> {
 mod filing_keys_tests {
     use super::*;
 
-    /// Every key the append declares is read: a wrong-typed value for it is
-    /// refused naming it. The write gate refuses undeclared keys before
-    /// dispatch, so the declared list is the whole accepted set.
     #[test]
     fn filing_reads_every_declared_append_key() {
         let spec = cairn_common::contract::mutation_spec(
@@ -767,7 +716,6 @@ mod filing_keys_tests {
         assert!(!keys.is_empty());
         for key in keys {
             let mut payload = serde_json::Map::new();
-            // `contribution` reads a bare PR number, so 7 is a value it takes.
             let wrong = match key.key {
                 "contribution" => serde_json::json!(true),
                 _ => serde_json::json!(7),

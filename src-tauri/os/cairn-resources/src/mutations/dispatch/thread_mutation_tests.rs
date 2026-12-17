@@ -1,7 +1,3 @@
-//! The THREAD resource's own write path, which the crud-level tests do not
-//! reach: they exercise `threads::crud::update` directly, while an agent's
-//! `write` arrives here as a `ChangeItem` and takes a different arm.
-
 use super::*;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core::models::CreateThread;
@@ -60,7 +56,6 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     assert_eq!(transitions[1]["previousHome"]["name"], "north-star");
     assert_eq!(transitions[1]["name"], "planning-board");
 
-    // The operator's own creation; an agent's append files a request.
     cairn_core::threads::crud::create(
         &orch.db.local,
         CreateThread {
@@ -87,9 +82,6 @@ async fn agent_thread_mutations_emit_scoped_db_changes_and_dry_runs_stay_silent(
     assert_eq!(deleted[2]["name"], "planning");
 }
 
-/// A parent rename moves each child's derived address, closed children
-/// included, so each gets the pane-repair event with its old and new typed
-/// home. A same-leaf child of another parent is not announced.
 #[tokio::test]
 async fn a_parent_rename_announces_each_childs_moved_address() {
     let (orch, emitter) = seeded_orch_with_emitter().await;
@@ -166,8 +158,6 @@ async fn a_parent_rename_announces_each_childs_moved_address() {
         .iter()
         .all(|event| event["threadId"] != other_latency.id.as_str()));
 
-    // Only derived addresses moved: the children keep their ids, leaves and
-    // statuses, and the closed one stays closed.
     let archived = cairn_core_base::threads::queries::get(db, &archive.id)
         .await
         .unwrap()
@@ -175,7 +165,6 @@ async fn a_parent_rename_announces_each_childs_moved_address() {
     assert_eq!(archived.parent_name.as_deref(), Some("north-star"));
     assert_eq!(archived.status, cairn_core::models::ThreadStatus::Closed);
 
-    // A patch that renames nothing announces only the thread itself.
     let before = emitter.events_named("db-change").len();
     let jurisdiction = ChangeItem {
         target: "cairn://p/prj/north-star".into(),
@@ -210,7 +199,6 @@ async fn thread_creation_resource_refuses_a_bad_model_without_persisting() {
         let mut payload = selection.as_object().unwrap().clone();
         payload.insert("name".into(), serde_json::json!("refused"));
         payload.insert("jurisdiction".into(), serde_json::json!("A charter"));
-        // Refused while freezing the ask, before any request is filed.
         let item = ChangeItem {
             target: "cairn://p/prj/threads".into(),
             mode: ChangeMode::Append,
@@ -238,8 +226,6 @@ async fn thread_creation_resource_refuses_a_bad_model_without_persisting() {
     }
 }
 
-/// The operator's direct creation of top-level `name` on `model`, a bare name
-/// or a `{backend, model}` pair as the app sends it.
 async fn admit(orch: &Orchestrator, name: &str, model: serde_json::Value) -> Result<(), String> {
     let selection = match &model {
         serde_json::Value::String(bare) => {
@@ -267,11 +253,6 @@ async fn admit(orch: &Orchestrator, name: &str, model: serde_json::Value) -> Res
     .map_err(|error| error.to_string())
 }
 
-/// Tenet 1472 at thread creation: an Antigravity model is reached by naming
-/// its provider, and the provider outlives the name-only `jobs.model` because
-/// it is seated in the thread's host snapshot, which every turn resolves from,
-/// installed in the birth transaction itself. A bare Gemini name is refused
-/// rather than placed by its spelling.
 #[tokio::test(flavor = "multi_thread")]
 async fn thread_creation_resource_seats_an_antigravity_selection() {
     let (orch, _emitter) = seeded_orch_with_emitter().await;
@@ -333,8 +314,6 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
     assert_eq!(job_model.as_deref(), Some("gemini-4-neon"));
     assert_eq!(backend, "agy");
 
-    // Exercise an edit on an already established host, including a bare id
-    // refusal before seating the explicit pair again.
     let edit = |model| ChangeItem {
         target: "cairn://p/prj/neon".into(),
         mode: ChangeMode::Patch,
@@ -370,8 +349,6 @@ async fn thread_creation_resource_seats_an_antigravity_selection() {
         .await
         .unwrap();
     assert_eq!(job_model.as_deref(), Some("gemini-4-neon"));
-    // What every turn asks: the host snapshot's selection beside jobs.model,
-    // before and after the per-turn tracking refresh.
     for refresh in [false, true] {
         if refresh {
             cairn_core::internal::execution::jobs::ensure_job_agent_snapshot(&orch, &job_id)
@@ -490,7 +467,6 @@ async fn apply(orch: &Orchestrator, item: &ChangeItem) -> ResourceMutationResult
         .map(|change| change.summary)
 }
 
-/// `item` as the verified desktop operator writes it.
 #[cfg(test)]
 async fn apply_as_operator(
     orch: &Orchestrator,
@@ -502,7 +478,6 @@ async fn apply_as_operator(
         .map(|change| change.summary)
 }
 
-/// A request as the verified desktop operator makes it.
 #[cfg(test)]
 fn operator_request() -> McpCallbackRequest {
     McpCallbackRequest {
@@ -607,7 +582,6 @@ async fn cross_provider_thread_model_edits_rotate_at_edit_time() {
         )
         .await
         .unwrap();
-    // A task carrying this thread id is not the thread's session job.
     orch.db
         .local
         .execute(
@@ -980,10 +954,6 @@ async fn an_empty_model_is_refused_rather_than_silently_clearing_one() {
     assert!(refused.is_err(), "a non-string model names nothing");
 }
 
-/// Closing and reopening through the resource patch reaches the same persisted
-/// state the desktop command reaches, because both build the same
-/// `crud::update` operation. Two entry points, one implementation — which is
-/// the whole reason the direct-SQL status path was removed.
 #[tokio::test]
 async fn closing_and_reopening_through_the_resource_matches_the_desktop_update() {
     let orch = seeded_orch().await;
@@ -998,7 +968,6 @@ async fn closing_and_reopening_through_the_resource_matches_the_desktop_update()
         .expect("the thread");
     assert_eq!(via_resource.status, cairn_db::models::ThreadStatus::Closed);
 
-    // Reopen and re-close, this time through the command's own path.
     let update = |status| cairn_core::models::UpdateThread {
         id: thread_id.clone(),
         name: None,
@@ -1035,8 +1004,6 @@ async fn closing_and_reopening_through_the_resource_matches_the_desktop_update()
     );
 }
 
-/// Name-based resolution must keep finding a closed thread, or a thread could be
-/// closed and then never reopened, renamed, or deleted from the resource side.
 #[tokio::test]
 async fn a_closed_thread_is_still_addressable_by_name() {
     let orch = seeded_orch().await;
@@ -1098,8 +1065,6 @@ async fn thread_overview(orch: &Orchestrator) -> String {
     .unwrap()
 }
 
-/// A thread's placement default (cairn/5920): the patch echoes the line, the
-/// overview shows it, and `executor:null` takes it away again.
 #[tokio::test]
 async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
     let orch = seeded_orch().await;
@@ -1118,7 +1083,6 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
     );
     assert!(overview.contains(" by operator"), "{overview}");
 
-    // A rename leaves the default where it was: it is the thread's, by id.
     apply_as_operator(
         &orch,
         &patch(serde_json::json!({ "name": "north-star", "executor": { "os": "macos" } })),
@@ -1141,10 +1105,6 @@ async fn a_thread_placement_default_round_trips_through_patch_and_overview() {
     assert!(!thread_overview(&orch).await.contains("Placement default"));
 }
 
-/// A string naming one platform or machine sets the default its object would,
-/// in a preview and an apply alike, and the reply names the conversion. A
-/// string naming nothing the fleet knows is refused and leaves the default as
-/// it was; `null` still clears it.
 #[tokio::test]
 async fn a_thread_placement_default_takes_a_string_naming_one_platform_or_machine() {
     let orch = seeded_orch().await;
@@ -1197,9 +1157,6 @@ async fn a_thread_placement_default_takes_a_string_naming_one_platform_or_machin
     assert!(!thread_overview(&orch).await.contains("Placement default"));
 }
 
-/// Every write that takes a selector object reads a string there, and only
-/// those: a fenced command's `executor` is a plain machine name and is left
-/// alone.
 #[test]
 fn every_selector_bearing_write_reads_a_string_executor() {
     use cairn_uri::ResourceKind as K;
@@ -1223,8 +1180,6 @@ fn every_selector_bearing_write_reads_a_string_executor() {
     assert!(!super::declares_selector(K::Thread, ChangeMode::Delete));
 }
 
-/// A terminal create reads a named string as its object: both preview the
-/// same machine, and only the string's reply carries one shorthand note.
 #[tokio::test]
 async fn a_terminal_create_reads_a_named_string_as_its_object() {
     let orch = seeded_orch().await;
@@ -1259,8 +1214,6 @@ async fn a_terminal_create_reads_a_named_string_as_its_object() {
     assert_eq!(string.lines().next(), object.lines().next());
 }
 
-/// The patch takes the selector rules a per-call `executor` does, and a name
-/// is refused at set time when no machine answers to it.
 #[tokio::test]
 async fn a_placement_default_naming_nothing_is_refused_with_the_machines_that_exist() {
     let orch = seeded_orch().await;
@@ -1270,9 +1223,6 @@ async fn a_placement_default_naming_nothing_is_refused_with_the_machines_that_ex
         .unwrap_err();
 }
 
-/// A missing or unknown run is not the operator: a request that is neither the
-/// verified desktop operator nor an authenticated run cannot set a default, and
-/// the rename riding with it never happens.
 #[tokio::test]
 async fn only_the_desktop_operator_sets_a_placement_default_without_a_run() {
     use cairn_core::internal::fleet::placement_default::{load, DefaultOwner};
@@ -1318,8 +1268,6 @@ async fn only_the_desktop_operator_sets_a_placement_default_without_a_run() {
     }
 }
 
-/// A thread's task has a default of its own, on its own job, and never shares
-/// the thread's.
 #[tokio::test]
 async fn a_thread_tasks_placement_default_is_its_own() {
     let orch = seeded_orch().await;
@@ -1358,7 +1306,6 @@ async fn a_thread_tasks_placement_default_is_its_own() {
         .unwrap()
         .unwrap();
     assert_eq!(thread_default.selector.os.as_deref(), Some("linux"));
-    // The session job resolves to its thread's row, not a row of its own.
     assert_eq!(
         DefaultOwner::for_job(&orch.db.local, &session)
             .await
@@ -1367,8 +1314,6 @@ async fn a_thread_tasks_placement_default_is_its_own() {
     );
 }
 
-/// An `executor` beside other keys is validated with them: a default naming
-/// nothing refuses the whole patch, so the rename it rode with never happens.
 #[tokio::test]
 async fn a_refused_placement_default_applies_none_of_the_patch() {
     let orch = seeded_orch().await;

@@ -1,6 +1,3 @@
-//! `cairn:@/all` as an agent's `write` reaches it: an authenticated thread run
-//! sends a passive notice to every other open top-level thread of its project.
-
 use super::*;
 use cairn_core::internal::orchestrator::OrchestratorBuilder;
 use cairn_core::models::CreateThread;
@@ -33,7 +30,6 @@ async fn orch_with_project() -> Orchestrator {
     .build()
 }
 
-/// A thread with its session and a live run on it, as an agent holds one.
 async fn thread_run(orch: &Orchestrator, name: &str, parent: Option<&str>) -> (String, String) {
     let thread_id = cairn_core::threads::crud::create(
         &orch.db.local,
@@ -97,9 +93,6 @@ async fn send_as(
         .map_err(|failure| failure.error)
 }
 
-/// A notice from `alpha` reaches `beta` and `gamma` passively, never its
-/// sender or a child thread; the reply counts who it is queued for, and the
-/// notice writes no post.
 #[tokio::test]
 async fn a_notice_reaches_the_other_top_level_threads_passively() {
     let orch = orch_with_project().await;
@@ -160,9 +153,6 @@ async fn a_notice_reaches_the_other_top_level_threads_passively() {
     );
 }
 
-/// The verified desktop operator sends a notice with no run: it reaches every
-/// open top-level thread, names `operator` as its author and records no actor
-/// job.
 #[cfg(test)]
 #[tokio::test]
 async fn the_operator_sends_a_notice_to_every_top_level_thread() {
@@ -197,7 +187,6 @@ async fn the_operator_sends_a_notice_to_every_top_level_thread() {
     assert_eq!(actor, None);
 }
 
-/// A thread sends a project-wide notice to its own project only.
 #[tokio::test]
 async fn a_notice_to_another_project_is_refused() {
     let orch = orch_with_project().await;

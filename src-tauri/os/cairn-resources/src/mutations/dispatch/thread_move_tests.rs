@@ -1,7 +1,3 @@
-//! Thread moves (tenet 1510, cairn/8965), driven through the thread-root
-//! patch from the same tree `child_thread_reporting_tests` builds: a parent
-//! `execution` with its child `latency`, each with a live session run.
-
 use super::child_thread_reporting_tests::{
     append_headline, ask, asked_uri, forwarded_question, int, open_parent_turn, operator,
     pin_parent_questions, prompt_of, question, seen, text, told_of, told_parent, tree, Tree, CHILD,
@@ -48,7 +44,6 @@ async fn operator_change(
         .map(|change| change.summary)
 }
 
-/// How many messages to thread `thread_id` contain `needle`.
 async fn told(orch: &Orchestrator, thread_id: &str, needle: &str) -> usize {
     orch.db
         .local
@@ -86,9 +81,6 @@ async fn harness(tree: &Tree) -> (String, String) {
     (id, run)
 }
 
-/// PR 2 test 1: a move changes the parent edge and nothing keyed by the
-/// thread's id, and bumps the hierarchy revision of the thread, the parent it
-/// left and the parent it joined; moving it back restores its home.
 #[tokio::test]
 async fn a_move_keeps_the_threads_identity_and_bumps_all_three_rows() {
     let tree = tree().await;
@@ -171,8 +163,6 @@ async fn a_move_keeps_the_threads_identity_and_bumps_all_three_rows() {
     );
 }
 
-/// PR 2 test 2: a name already held where the thread would land is refused,
-/// naming that address; the same patch with `name` lands atomically.
 #[tokio::test]
 async fn a_name_collision_is_refused_naming_the_holder_and_name_resolves_it() {
     let tree = tree().await;
@@ -217,7 +207,6 @@ async fn a_name_collision_is_refused_naming_the_holder_and_name_resolves_it() {
     assert_eq!(parent_of(orch, &tree.child_id).await, None);
 }
 
-/// PR 2 test 3: one level deep, and every move that cannot be carried out.
 #[tokio::test]
 async fn moves_that_cannot_be_carried_out_are_refused_and_change_nothing() {
     let tree = tree().await;
@@ -314,11 +303,6 @@ async fn moves_that_cannot_be_carried_out_are_refused_and_change_nothing() {
     );
 }
 
-/// PR 2 test 4: the operator moves any thread; a parent moves only its own
-/// child; the child itself, a sibling, an unrelated thread and a write for no
-/// thread are refused, and adopting a top-level thread is the operator's. Once
-/// moved, the old parent cannot answer the child's question and the new one
-/// can.
 #[tokio::test]
 async fn only_the_operator_or_the_childs_own_parent_moves_it() {
     let tree = tree().await;
@@ -422,9 +406,6 @@ async fn only_the_operator_or_the_childs_own_parent_moves_it() {
     .unwrap();
 }
 
-/// PR 2 test 5: a moved thread's former address, and the address of
-/// something beneath it, resolve to its new home with the moved Adjusted line,
-/// including `oldparent/child` after a promotion.
 #[tokio::test]
 async fn the_former_address_after_a_move_resolves_with_the_moved_line() {
     let tree = tree().await;
@@ -444,12 +425,6 @@ async fn the_former_address_after_a_move_resolves_with_the_moved_line() {
     assert_eq!(adjustment.received, format!("`{CHILD}`"));
 }
 
-/// PR 2 test 6: reparent, promote and adopt in turn. Each time the new
-/// reader's headline cursor starts where the old one's stood and the old row
-/// retires; the open question becomes the new reader's (a wake to a parent,
-/// an entry for the operator); the old parent's forward of it closes as moot
-/// with its reason; the answered question is untouched; and each side is told
-/// once, a sweep after it telling nobody again.
 #[tokio::test]
 async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
     let tree = tree().await;
@@ -509,7 +484,6 @@ async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
         "SELECT COUNT(*) FROM operator_notifications WHERE kind = 'question' AND source_id = '{open}' AND cause_open = 1"
     );
 
-    // Reparented by the operator: execution -> harness.
     let moved = as_operator(orch, &patch(CHILD, json!({"parent": HARNESS})))
         .await
         .unwrap();
@@ -613,7 +587,6 @@ async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
         "the new parent hears of its child before the child's question: {order:#?}"
     );
 
-    // Promoted by its new parent: the operator reads it now.
     apply_as_run(
         orch,
         &patch(&format!("{HARNESS}/latency"), json!({"parent": null})),
@@ -636,7 +609,6 @@ async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
     );
     assert_eq!(told(orch, child, "## Reporting to the operator").await, 1);
 
-    // Adopted back by the operator under execution.
     as_operator(
         orch,
         &patch("cairn://p/cairn/latency", json!({"parent": PARENT})),
@@ -663,9 +635,6 @@ async fn a_move_hands_over_cursor_questions_and_forwards_in_every_direction() {
     assert_eq!(told(orch, &harness_id, "is now your child thread").await, 1);
 }
 
-/// PR 2 test 7: a failure inside the move's transaction leaves the thread at
-/// its old home with no alias, journal, cursor or question change; a move cut
-/// off after commit and before its notices is told by the sweep, once.
 #[tokio::test]
 async fn an_interrupted_move_changes_nothing_and_a_cut_off_one_is_told_once() {
     use cairn_core::threads::moves::{FAIL_BEFORE_COMMIT, SKIP_NOTICES};
@@ -726,10 +695,6 @@ async fn an_interrupted_move_changes_nothing_and_a_cut_off_one_is_told_once() {
     );
 }
 
-/// PR 2 test 8 (tenet 1484): a headline counts toward the reader it had when
-/// it was published, across moves: before the first move its first move's
-/// old reader, between moves the reader the last one moved it to, and with no
-/// moves its current parent.
 #[tokio::test]
 async fn headlines_are_attributed_to_their_reader_at_publication_across_moves() {
     let tree = tree().await;
@@ -761,7 +726,6 @@ async fn headlines_are_attributed_to_their_reader_at_publication_across_moves() 
     )
     .await
     .unwrap();
-    // 2026-02-01 and 2026-03-01, in the order they were made.
     exec_sql(
         orch,
         format!(
@@ -788,9 +752,6 @@ async fn headlines_are_attributed_to_their_reader_at_publication_across_moves() 
     );
 }
 
-/// A moved thread can be deleted, and so can a top-level thread a child was
-/// moved into, which takes that child with it: each deletion takes the
-/// thread's move journal with it.
 #[tokio::test]
 async fn a_moved_thread_and_the_parent_it_joined_can_be_deleted() {
     let tree = tree().await;
@@ -842,9 +803,6 @@ async fn a_moved_thread_and_the_parent_it_joined_can_be_deleted() {
     );
 }
 
-/// A move moots the old parent's forward. The new parent may forward the
-/// handed question again; closing the moved thread moots that forward once,
-/// and deleting it afterwards tells neither parent anything more.
 #[tokio::test]
 async fn closing_and_deleting_a_moved_thread_moots_only_the_new_parents_forward() {
     let tree = tree().await;

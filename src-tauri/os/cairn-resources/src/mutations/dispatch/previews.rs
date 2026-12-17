@@ -1,7 +1,3 @@
-//! Branch preview mutation dispatch: ensure (create, replace, a patch of
-//! routes), restart, and stop, for a node's `cairn:~/preview` and an issue's
-//! `/preview`. The service is cairn-core `previews::lifecycle`.
-
 use super::super::build_failure;
 use crate::previews::{preview_error_text, render_preview, resolve_target};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -12,21 +8,15 @@ use cairn_core::previews::lifecycle::{self, EnsureRequest, PreviewSource, Route}
 use cairn_uri::CairnResource;
 use std::time::Duration;
 
-/// How long an ensure waits for ready or failed when the payload names no
-/// `wait`: a UI-only preview is ready well inside it, and a branch that must
-/// build its own runner reports building and is joined by the next ensure.
 const DEFAULT_WAIT: Duration = Duration::from_secs(300);
 const MAX_WAIT: Duration = Duration::from_secs(900);
 
 #[derive(Debug, PartialEq, Eq)]
 enum PreviewWrite {
-    /// Start the preview or join the running one; empty routes keep its own.
     Ensure {
         routes: Vec<Route>,
         wait: Duration,
     },
-    /// Start again from the branch head. Routes or a wait given beside it are
-    /// applied by an ensure that joins the new start.
     Restart {
         routes: Vec<Route>,
         wait: Option<Duration>,
@@ -153,7 +143,6 @@ pub(super) async fn dispatch(
     }
     let target = resolve_target(orch, resource).await.map_err(fail)?;
     let service = |error| fail(preview_error_text(error, &target.uri));
-    // The caller's own home: who asked, as the preview's events record it.
     let actor = resolve_home_relative_resource_uri(&orch.db, request, "cairn:~")
         .await
         .ok();

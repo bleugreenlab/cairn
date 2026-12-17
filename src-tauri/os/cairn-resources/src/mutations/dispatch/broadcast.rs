@@ -1,11 +1,3 @@
-//! `cairn://p/<project>/all`: an append sends one passive notice to every open
-//! top-level thread of the project but the writer's own.
-//!
-//! The append mints one `project_notice` fact and stores nothing else: no post,
-//! no room, no member list. Who it reaches is the fact log's to resolve at
-//! indexing (`cairn_core::project_notice`), always passively, so a broadcast
-//! never wakes a thread.
-
 use super::super::build_failure;
 use super::append_payload;
 use cairn_attention::wakes::StableRecipient;
@@ -38,8 +30,6 @@ pub(super) async fn dispatch(
                 "payload.content is required and must be a non-empty string",
             )
         })?;
-    // The verified desktop operator may tell any project; a run tells only
-    // its own.
     let writer = super::writer(orch, request)
         .await
         .map_err(|error| build_failure(index, item, error))?;

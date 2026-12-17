@@ -1,20 +1,3 @@
-//! Check requests through their resources: `append` on a node's or task's
-//! `checks` files one request per suite, and `patch {action:"cancel"}` on
-//! `check-requests/<id>` withdraws one
-//! ([`cairn_core::internal::execution::checks::requests`]).
-//!
-//! The requester is always the authenticated writer, never the payload: the
-//! operator, or the run's own node. The node the address names is whose head
-//! the request judges when it names no revision.
-//!
-//! A cancel of a live request is the requester's, a node sharing the
-//! requester's branch, the operator's, or that of the thread the requester's
-//! issue is parented to as the edge stands now (its session, or a task it
-//! spawned): that thread could close the whole issue, which cancels every
-//! request its nodes filed, so one cancel gives it no further reach. Anyone
-//! else is refused, naming who can. A cancel of a request that already
-//! finished changes nothing, so any caller is told how it ended.
-
 use super::super::{build_failure, payload_non_empty_str};
 use super::Writer;
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
@@ -27,8 +10,6 @@ use cairn_core_base::storage::LocalDb;
 use cairn_uri::CairnResource;
 use serde::Deserialize;
 
-/// How long a filing waits for a request the ledger already answers, so a
-/// cached verdict is in the reply rather than one read away.
 const SETTLE_IN_REPLY: std::time::Duration = std::time::Duration::from_millis(1500);
 
 #[derive(Debug, Deserialize)]
@@ -42,14 +23,10 @@ struct FilePayload {
     revision: Option<String>,
     #[serde(default)]
     retry: bool,
-    /// Narrow where the lane runs: a machine name or a platform, nothing else.
     #[serde(default)]
     executor: Option<ExecutorSelector>,
-    /// Who chose `executor`. Explicit when omitted.
     #[serde(default)]
     selector_source: Option<CheckSelectorSource>,
-    /// `full` runs the whole suite on a branch revision too; the default runs
-    /// the change's related selection there (tenet 1498).
     #[serde(default)]
     selection: requests::RequestedSelection,
 }
@@ -73,8 +50,6 @@ impl FilePayload {
         Ok(suites)
     }
 
-    /// The validated override this request carries, refused before anything
-    /// is filed when it asks for more than a name or a platform.
     fn placement(&self) -> Result<Option<CheckPlacementOverride>, String> {
         match (&self.executor, self.selector_source) {
             (None, None) => Ok(None),
@@ -188,8 +163,6 @@ async fn file(
         Writer::Operator => ("operator".to_string(), None),
         Writer::Run { job_id, home } => (home.clone(), Some(job_id.clone())),
     };
-    // A thread owns no branch, so a request from one that names no revision
-    // is about the project's base branch, the one head every thread shares.
     let mut adjustments = Vec::new();
     let revision = match payload.revision.clone() {
         Some(revision) => Some(revision),
@@ -227,8 +200,6 @@ async fn file(
             &adjustments,
         )));
     }
-    // Decided once, while the filer's run is in hand; a read that fails files
-    // the request deferred rather than ahead of shipping work.
     let paced_origin = match request.run_id.as_deref() {
         Some(run_id) => cairn_core::internal::execution::pacing::run_paced_origin(orch, run_id)
             .await
@@ -418,8 +389,6 @@ async fn cancel(
         })
         .into_iter()
         .collect();
-    // A finished request is a fact anyone may learn: reporting how it ended
-    // changes nothing, so it needs no authority.
     if !row.is_open() {
         let ended = requests::CheckRequestAnswer::of_settled(&row)
             .map(|answer| requests::verdict_words(&answer))
@@ -441,8 +410,6 @@ async fn cancel(
         .map_err(fail)?;
     let by = match &canceller {
         Canceller::Direct => writer.principal().to_string(),
-        // The thread is whose standing the cancel rests on; a task acting for
-        // it is still named as the one that made the call.
         Canceller::ParentThread(thread) if thread == writer.principal() => thread.clone(),
         Canceller::ParentThread(thread) => {
             format!("{thread} (acting through {})", writer.principal())
@@ -473,18 +440,11 @@ async fn cancel(
         .map_err(fail)
 }
 
-/// Who may cancel an open request, and so how its requester hears of it.
 enum Canceller {
-    /// The operator, the requester, or a live node on the requester's branch,
-    /// cancelling in its own name.
     Direct,
-    /// The thread the requester's issue is parented to, by its canonical URI.
     ParentThread(String),
 }
 
-/// The operator, the requester, a live node on the requester's branch, or the
-/// thread the requester's issue is parented to (its session or a task it
-/// spawned), the edge read as it stands now.
 async fn authorize(
     orch: &Orchestrator,
     request: &McpCallbackRequest,

@@ -42,13 +42,6 @@ fn title<'a>(
     }
 }
 
-/// Fold the fact log mint into the mutation's summary.
-///
-/// The post or comment row is the durable content boundary and is already
-/// committed by the time its fact is minted, so a mint failure is reported,
-/// never rolled back into the content. Who the fact reaches is decided later by
-/// the log worker, so the summary claims no wake; it names the event row, whose
-/// `?explain=<home>` says why a given home was or was not woken.
 fn minted(created: String, event: Result<Option<String>, String>) -> String {
     match event {
         Ok(Some(event)) => format!("{created} (event {event})"),
@@ -57,8 +50,6 @@ fn minted(created: String, event: Result<Option<String>, String>) -> String {
     }
 }
 
-/// The authenticated author, their appearance, their project key, and the job
-/// writing on their behalf.
 async fn identity(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -81,7 +72,6 @@ async fn identity(
     Ok((author, appearance, project, job_id))
 }
 
-/// The caller's own project's row id, in the private database posts live in.
 async fn own_project_id(
     orch: &Orchestrator,
     project: &str,
@@ -93,7 +83,6 @@ async fn own_project_id(
         .map_err(|error| build_failure(index, item, error))
 }
 
-/// Where an append to `cairn://posts` files its post, from `scope`.
 async fn corpus_target(
     orch: &Orchestrator,
     payload: &serde_json::Value,
@@ -130,16 +119,6 @@ fn refused(
     build_failure(index, item, error.to_string())
 }
 
-/// Posts and their comments carry no caller-supplied provenance: the author
-/// principal and appearance below are captured from the live authenticated run
-/// by [`identity`], never read from the payload.
-///
-/// A payload that tries to name one is refused before this arm runs. The
-/// contract gate in the parent module enumerates exactly what each post
-/// mutation accepts and rejects every other top-level key, so an `author` or
-/// `appearance` key is a gate rejection rather than a field this arm has to
-/// re-check. Every arm here is a thin caller of [`cairn_core::posts`], the one
-/// publish path.
 pub(super) async fn dispatch(
     orch: &Orchestrator,
     request: &McpCallbackRequest,

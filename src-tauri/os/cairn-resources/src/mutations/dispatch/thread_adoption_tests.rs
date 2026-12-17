@@ -1,10 +1,3 @@
-//! A same-project thread filing an execution on an issue that hangs from
-//! nothing adopts the issue before admission; every other filer, and every
-//! issue that already has a parent, is left exactly as it was.
-//!
-//! Each filing goes through the real `IssueExecutions` append dispatcher with
-//! a run whose thread is derived from its own job, never from the payload.
-
 use serde_json::{json, Value};
 
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode};
@@ -12,8 +5,6 @@ use cairn_core::internal::execution::gates::sweep::testing::{count, env, Env};
 
 const ALPHA: &str = "run-alpha";
 
-/// Fleet room to spare, thread alpha (`ta`) and beta (`tb`), and alpha's
-/// session live.
 async fn adoption_env(name: &str) -> Env {
     let env = env(name).await;
     add_thread(&env, "ta", "alpha").await;
@@ -50,7 +41,6 @@ async fn preview_as(env: &Env, run: Option<&str>, number: i32, payload: Value) -
         .unwrap_or_else(|failure| panic!("preview refused: {}", failure.error))
 }
 
-/// `(parent_issue_id, parent_thread_id, parent_job_id)` of issue `number`.
 async fn parents(env: &Env, number: i32) -> (Option<String>, Option<String>, Option<String>) {
     env.db
         .query_one(
@@ -80,10 +70,6 @@ fn build() -> Value {
     json!({"recipe": "chore"})
 }
 
-/// Nothing but a same-project thread's filing on an unparented issue adopts:
-/// the operator and an issue's own worker infer no parent, an existing parent
-/// of either kind stands, and a thread of another project that happens to
-/// share the name never qualifies.
 #[tokio::test]
 async fn only_a_same_project_thread_adopts_and_only_what_hangs_from_nothing() {
     let env = adoption_env("adopt-controls.db").await;
@@ -91,8 +77,6 @@ async fn only_a_same_project_thread_adopts_and_only_what_hangs_from_nothing() {
         add_issue(&env, number, None).await;
     }
     add_issue(&env, 212, Some("tb")).await;
-    // An ordinary issue worker: the coordinator's run on issue 9.
-    // A same-named thread in another project, with its own live session.
     env.db
         .execute_script(
             "INSERT INTO projects(id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -128,7 +112,6 @@ async fn only_a_same_project_thread_adopts_and_only_what_hangs_from_nothing() {
     file_as(&env, Some(ALPHA), 212, build()).await.unwrap();
     assert_eq!(parents(&env, 212).await.1.as_deref(), Some("tb"));
 
-    // Issue 2 hangs from issue 9, filed by its coordinator.
     file_as(&env, Some(ALPHA), 2, build()).await.unwrap();
     assert_eq!(
         parents(&env, 2).await,
@@ -136,8 +119,6 @@ async fn only_a_same_project_thread_adopts_and_only_what_hangs_from_nothing() {
     );
 }
 
-/// Adoption sets the semantic edge and nothing else: a recorded creator
-/// (`parent_job_id`) is provenance and survives it.
 #[tokio::test]
 async fn adoption_keeps_the_creator_provenance() {
     let env = adoption_env("adopt-provenance.db").await;
@@ -156,9 +137,6 @@ async fn adoption_keeps_the_creator_provenance() {
     );
 }
 
-/// A preview says it would adopt and writes nothing; a refusal before the
-/// launch (an unknown recipe, a malformed argument, a branch target the
-/// recipe does not declare) adopts nothing either.
 #[tokio::test]
 async fn a_preview_or_a_refused_filing_adopts_nothing() {
     let env = adoption_env("adopt-preview.db").await;
@@ -183,7 +161,6 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
     .await
     .unwrap_err();
     assert!(malformed.contains("payload.lifecycle"), "{malformed}");
-    // build declares no branch targets.
     let undeclared = file_as(
         &env,
         Some(ALPHA),
@@ -198,16 +175,10 @@ async fn a_preview_or_a_refused_filing_adopts_nothing() {
     assert_eq!(executions_of(&env, 210).await, 0);
 }
 
-/// A start refused after the adoption committed keeps the adoption (undoing
-/// it unconditionally could erase a parent set since) and says so; the retry
-/// adopts nothing twice.
 #[tokio::test]
 async fn a_start_refused_after_adoption_keeps_the_parent_and_says_so() {
     let env = adoption_env("adopt-then-refused.db").await;
     add_issue(&env, 210, None).await;
-    // A held filing adopts like any other. Waiting on its own merge is a wait
-    // cycle, refused only inside the launch's insert transaction, after the
-    // adoption committed.
     file_as(
         &env,
         Some(ALPHA),

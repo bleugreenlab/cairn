@@ -1,5 +1,3 @@
-//! Project, project-settings, and project-reference mutation dispatch.
-
 use super::super::build_failure;
 use super::super::projects::{
     apply_project_patch, apply_project_reference_create, apply_project_reference_delete,
@@ -29,8 +27,6 @@ pub(super) async fn dispatch(
         | (CairnResource::ProjectSettings { project }, ChangeMode::Patch) => Some(project),
         _ => None,
     };
-    // InTree and previews retain identity-free validation. A persistent Workspace
-    // edit requires the authenticated actor, never author text in its payload.
     let principal = if let Some(project) = project.filter(|_| !dry_run) {
         let (db, id, _, _) = resolve_project(orch, project)
             .await
@@ -84,8 +80,6 @@ pub(super) async fn dispatch(
         }
         (CairnResource::Projects, ChangeMode::Create) => {
             let payload = payload()?;
-            // Only the operator adds a project, and a resource write proves
-            // the operator only when the verified desktop makes it.
             if !dry_run && !request.is_desktop_operator() {
                 return Err(build_failure(
                     index,
@@ -170,10 +164,6 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
-/// Following upstream decides what Cairn may later merge into the fork's
-/// default branch, and syncing with it writes that branch, so both switches
-/// are the operator's call, on every patch path that could carry them. A
-/// request that carries a run is an agent's.
 fn operator_only_upstream_switch(payload: &serde_json::Value, agent: bool) -> Option<&'static str> {
     if !agent {
         return None;

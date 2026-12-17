@@ -1,8 +1,3 @@
-//! Filing an execution on a merged or closed issue files it on a successor
-//! issue instead, decided by the same resolved-issue clause the gate sweep's
-//! release predicate excludes by (`cairn_db::resolved_issue_sql!`). The
-//! original is not reopened, and an execution held BEFORE it resolved is
-//! untouched: the census still reads it as `won't start`.
 use std::collections::BTreeSet;
 
 use serde_json::json;
@@ -51,7 +46,6 @@ async fn resolve(env: &Env, number: i32, column: &str, status: &str) {
         .unwrap();
 }
 
-/// `(executions, gate rows)` of issue `number`, and every gate row anywhere.
 async fn written(env: &Env, number: i32) -> (i64, i64, i64) {
     (
         count(
@@ -71,14 +65,10 @@ async fn written(env: &Env, number: i32) -> (i64, i64, i64) {
     )
 }
 
-/// Each filing on a resolved issue, preview and filing alike, names a successor
-/// that starts from the original's newest head (closed) or the base (merged),
-/// and writes nothing on the original. An unknown issue is not redirected.
 #[tokio::test]
 async fn filing_on_a_merged_or_closed_issue_files_a_successor() {
     for (column, resolution) in [("closed_at", "closed"), ("merged_at", "merged")] {
         let env = env(&format!("file-on-{resolution}.db")).await;
-        // An issue whose first execution minted a branch.
         add_issue(&env, 310, None).await;
         env.db.execute_script("INSERT INTO executions(id,recipe_id,issue_id,project_id,status,started_at,seq) VALUES('se310','recipe','si310','p','complete',1,1); INSERT INTO jobs(id,execution_id,issue_id,project_id,node_name,status,created_at,updated_at) VALUES('sj310','se310','si310','p','builder','complete',1,1);").await.unwrap();
         env.db
@@ -99,8 +89,6 @@ async fn filing_on_a_merged_or_closed_issue_files_a_successor() {
             for dry_run in [true, false] {
                 let reply = self::filed(&env, number, dry_run).await;
                 assert_eq!(reply.is_ok(), filed, "{number}: {reply:?}");
-                // A filed successor reports itself as an issue filing does,
-                // receipt included; a preview files nothing and reports nothing.
                 let data = reply.as_ref().ok().and_then(|(_, data)| data.clone());
                 if filed && !dry_run {
                     let data = data.expect("a filed successor reports its data");
@@ -120,7 +108,6 @@ async fn filing_on_a_merged_or_closed_issue_files_a_successor() {
                 assert!(!filed || reply.starts_with(successor), "{reply}");
                 assert!(reply.contains(start), "names where it starts: {reply}");
                 assert!(!filed || reply.contains("not reopened"), "{reply}");
-                // Nothing lands on the original; the successor's gate only when filed.
                 let gate = i64::from(filed && !dry_run);
                 let expected = (before.0, before.1, before.2 + gate);
                 assert_eq!(written(&env, number).await, expected, "{number} {dry_run}");
@@ -129,9 +116,6 @@ async fn filing_on_a_merged_or_closed_issue_files_a_successor() {
     }
 }
 
-/// Unchanged: an execution filed while its issue was open and held there
-/// reads `won't start` once the issue closes, and the next filing goes to a
-/// successor rather than queueing beside it.
 #[tokio::test]
 async fn an_execution_held_before_its_issue_closed_still_reads_wont_start() {
     let env = env("held-then-closed.db").await;
@@ -171,10 +155,6 @@ async fn an_execution_held_before_its_issue_closed_still_reads_wont_start() {
     assert_eq!(written(&env, 320).await, (before.0, before.1, before.2 + 1));
 }
 
-/// Filing and release read one clause, so they agree row for row: a gated,
-/// unreleased execution is held exactly when filing stays on its issue.
-/// The status-only row shows both read the resolution timestamps, not
-/// `status`.
 #[tokio::test]
 async fn filing_and_release_agree_on_which_issues_are_resolved() {
     let env = env("filing-release-agree.db").await;

@@ -1,15 +1,3 @@
-//! `patch {action:"cancel"}` on a node's or task's `batches/<n>`: cancel that
-//! one run batch ([`cairn_core::internal::runs::batches::cancel`]).
-//!
-//! The address is the batch's own handle, by the number it took within its
-//! job; a legacy address naming its request id still reaches it. A cancel
-//! addressed under the wrong node is refused naming the right one, so a
-//! principal never cancels a batch it did not mean.
-//!
-//! The operator and any thread (its sessions and their tasks) may cancel any
-//! batch on the install. Other runs may cancel their own job's batch, or one
-//! of a live job on the same branch. Anyone else is refused, naming who can.
-
 use super::super::{build_failure, payload_non_empty_str};
 use super::Writer;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -88,8 +76,6 @@ pub(super) async fn dispatch(
     let resolved = resolve(&db, Numbered::RunBatch, Some(&addressed), segment)
         .await
         .map_err(fail)?;
-    // A batch received before the ledger numbered batches is still addressed
-    // by its request id, which then names it directly.
     let (request_id, legacy) = match &resolved {
         Some(resolved) => (resolved.id.clone(), resolved.legacy),
         None => (segment.clone(), false),
@@ -182,8 +168,6 @@ pub(super) async fn dispatch(
     )))
 }
 
-/// The job a batch runs for: its live control's, its detached row's, or its
-/// open run-batch wait's. `None` when no record of it is in flight.
 pub(super) async fn batch_owner(db: &LocalDb, request_id: &str) -> Result<Option<String>, String> {
     if let Some(owner) = detached::live_owner(request_id) {
         return Ok(Some(owner.job_id));
@@ -196,8 +180,6 @@ pub(super) async fn batch_owner(db: &LocalDb, request_id: &str) -> Result<Option
             return Ok(Some(batch.job_id));
         }
     }
-    // A settled row may still have a pending wait: a lost batch whose call
-    // was never resumed, which a repeated cancel finishes.
     db.query_opt_text(
         "SELECT job_id FROM agent_waits
           WHERE state IN ('pending', 'resolving')
@@ -210,7 +192,6 @@ pub(super) async fn batch_owner(db: &LocalDb, request_id: &str) -> Result<Option
     .map_err(|error| format!("read run batch `{request_id}`: {error}"))
 }
 
-/// Why a batch with no in-flight record cannot be cancelled.
 async fn not_in_flight(db: &LocalDb, request_id: &str, shown: &str) -> String {
     match detached::load(db, request_id).await {
         Ok(Some(batch)) => format!(
@@ -227,7 +208,6 @@ async fn not_in_flight(db: &LocalDb, request_id: &str, shown: &str) -> String {
     }
 }
 
-/// Any thread on the install, the operator, the owner, or a live branch sharer.
 async fn authorize(
     db: &LocalDb,
     writer: &Writer,

@@ -1,12 +1,3 @@
-//! Mutation dispatch for the publish action (`cairn://p/<project>/publish`).
-//!
-//! `append {action:"start", kind?, commit?, force?, tool?}` asks for a
-//! publication. The verified desktop operator or an agent run in the
-//! same project may start one; a page or a service may not, because a
-//! publication places release builds on the fleet. A desktop release is never
-//! started here: it publishes to every installed copy, so it starts only from
-//! the operator's accepted `bump` (its `then`) or declared `release` act.
-
 use super::super::{build_failure, payload_str};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -71,7 +62,6 @@ fn start_request(payload: &serde_json::Value) -> Result<StartRequest, String> {
     Ok(request)
 }
 
-/// Who is starting it: the operator, or the agent run's home.
 async fn requester(
     orch: &Orchestrator,
     request: &McpCallbackRequest,

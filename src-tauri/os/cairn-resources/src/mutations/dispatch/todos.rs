@@ -1,5 +1,3 @@
-//! Todo list resource mutation dispatch, relocated from dispatch.rs.
-
 use super::super::{build_failure, mode_name};
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::orchestrator::Orchestrator;
@@ -58,8 +56,6 @@ pub(super) async fn dispatch(
                     }
                 }
             } else {
-                // Route todos writes to the owning project's database (CAIRN-2132);
-                // resolution and all three mutations share the routed handle.
                 let db = orch.db.for_project(project).await;
                 let job_id = cairn_core::internal::resource_support::node_owner::resolve_node_or_task_job_id(
                     &db,
@@ -200,11 +196,6 @@ pub(super) fn parse_todo_write_items(
     )
 }
 
-/// Parse a required payload field, enumerating the item's accepted keys when
-/// deserialization fails. A mis-keyed array item (e.g. a todo keyed `title`
-/// instead of `content`) yields a serde error that names at most the first
-/// missing field; appending the accepted-key list turns the rejection into a
-/// complete, self-correcting message (CAIRN #164).
 fn parse_required_payload_field_describing<T>(
     index: usize,
     item: &ChangeItem,

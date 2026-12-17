@@ -1,11 +1,3 @@
-//! Fleet management mutation dispatch: enroll, configure, remove.
-//!
-//! Parsing and name resolution only. Every side effect — SSH provisioning, the
-//! enrollment claim, settings, supervision, the live fenced controls — belongs to
-//! `cairn_core::internal::fleet::management`, which is the same code the authenticated invoke
-//! surface calls. This module exists so an agent writing `cairn://executors` and
-//! an operator clicking in Settings reach one implementation, not two that drift.
-
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
 use cairn_core::internal::fleet::management;
@@ -13,10 +5,8 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_uri::CairnResource;
 
-/// The controls a patch may carry. Deliberately narrow: a machine's host,
-/// identity, paths, tunnel, and project membership have no safe reconnect
-/// lifecycle behind them, so they are not writable here at all rather than
-/// writable and quietly ineffective.
+// WHY: host, identity, paths, tunnel and project membership have no safe reconnect
+// lifecycle, so they are deliberately not writable here.
 #[derive(serde::Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct ConfigureRequest {
@@ -27,48 +17,23 @@ struct ConfigureRequest {
     draining: Option<bool>,
     reason: Option<String>,
     refs: Option<Vec<String>>,
-    /// What the machine is for, one of [`MachineRole::ALL`]. Runner state like
-    /// draining, so it is durable and unfenced.
-    ///
-    /// [`MachineRole::ALL`]: cairn_common::executor_protocol::MachineRole::ALL
     role: Option<cairn_common::executor_protocol::MachineRole>,
-    /// Pack-declared machine services to select (`{}`, or
-    /// `{override:{command}}`) or unselect (`null`) on this machine, keyed
-    /// `<pack>/<service>`. An authorization gate: selecting runs a standing
-    /// process outside the caller's fence that outlives the run, so a change
-    /// that widens what runs is the operator's to approve, one exact act at a
-    /// time ([`machine_services_authority`]); unselecting and clearing an
-    /// override are not.
     #[serde(alias = "machine_services")]
     machine_services: Option<management::MachineServiceChanges>,
-    /// Declare this machine repaired, re-arming checks suppressed on its old
-    /// environment or a fleet capability scope that includes this machine. For a repair the executor's own attach
-    /// probes can see, restarting it does the same thing; this is for the ones
-    /// they cannot — a cleared cache, a replaced helper, a fixed permission.
     repaired: Option<bool>,
     #[serde(alias = "expected_generation")]
     expected_generation: Option<u64>,
-    /// Where the runner's own executor keeps its cells: a directory on another
-    /// volume, or `null` for the home. Absent leaves it as it is.
     #[serde(alias = "build_root", default, deserialize_with = "present_or_null")]
     build_root: Option<Option<String>>,
     #[serde(default, deserialize_with = "present_diagnostic")]
     memory_diagnostic: Option<Option<management::MemoryDiagnosticSelection>>,
-    /// Extra read-only directories this machine's inference starts look in
-    /// for pinned model files to reuse, replacing the earlier list; `[]`
-    /// removes them.
     #[serde(alias = "weight_roots")]
     weight_roots: Option<Vec<String>>,
-    /// Make this remotely enrolled machine an object-plane mirror with these
-    /// caps, or withdraw it (`null`). Absent leaves it as it is.
     #[serde(alias = "object_mirror", default, deserialize_with = "present_or_null")]
     object_mirror: Option<Option<cairn_config::fleet::ObjectMirrorSettings>>,
 }
 
 impl ConfigureRequest {
-    /// Whether the patch changes anything besides its machine services. A
-    /// widening selection must come alone, so the card that approves it shows
-    /// one act and nothing else rides on its approval.
     fn changes_more_than_machine_services(&self) -> bool {
         self.new_name.is_some()
             || self.runtime_policy.is_some()
@@ -103,7 +68,6 @@ impl ConfigureRequest {
     }
 }
 
-/// Tell an absent key (`None`) from an explicit `null` (`Some(None)`).
 fn present_or_null<'de, D, T>(deserializer: D) -> Result<Option<Option<T>>, D::Error>
 where
     D: serde::Deserializer<'de>,
@@ -133,19 +97,8 @@ struct ListenerRotationRequest {
     confirm: bool,
 }
 
-/// Refused alongside other fields: see
-/// [`ConfigureRequest::changes_more_than_machine_services`].
 const SELECT_ALONE: &str = "Refused: a machineServices change that selects a service needs the operator's approval of exactly that act, so send machineServices on its own patch and the other fields in another. Nothing changed.";
 
-/// The authority a `machineServices` patch crosses, for
-/// `authorization::prepare`: `None` unless the patch selects something that
-/// was not running. The dispatcher derives the same request from the same plan
-/// and admits it immediately before the write.
-///
-/// A patch that cannot be planned names no authority here; the dispatcher
-/// refuses it with the planner's reason, so no card is raised for a change
-/// that could not be made. An override inside a place agents can write is
-/// refused here for the same reason: no approval can make it land.
 pub(crate) async fn machine_services_authority(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -179,9 +132,6 @@ pub(crate) async fn machine_services_authority(
     )))
 }
 
-/// Who is making a `machineServices` change through the resource door, as its
-/// plan requires: the approved agent for a widening plan, admitted here
-/// against the request the card was raised for; anyone for reductions.
 async fn machine_service_authority(
     orch: &Orchestrator,
     callback: &McpCallbackRequest,
@@ -222,8 +172,6 @@ async fn machine_service_authority(
                 approval: grant_id,
             })
         }
-        // Policy classifies every machine-service selection as a boundary,
-        // so direct here would be a classification nobody made.
         AuthorityDecision::Direct => Err(
             "Refused: a machine-service selection was classified as direct work, which it never is; nothing changed"
                 .to_string(),
@@ -248,12 +196,6 @@ pub(super) async fn dispatch(
     ) {
         return Ok(None);
     }
-    // Holding the runner's MCP callback secret is not authority. A run's
-    // `run` is fenced, and so is everything it starts, so an act that starts
-    // something outside the fence is gated here: selecting a machine service
-    // (`machine_service_authority`) is admitted only on the operator's
-    // approval of exactly that act. The person-carrying check for the other
-    // controls lives on `/api/invoke`.
 
     let summary = match (resource, item.mode) {
         (CairnResource::Executors, ChangeMode::Create) => {
@@ -434,7 +376,6 @@ pub(super) async fn dispatch(
                 cairn_config::drain::validate_drain_refs(refs)
                     .map_err(|error| build_failure(index, item, error))?;
             }
-            // Authenticate before any other field of a combined patch can act.
             if request.draining.is_some() {
                 management::thread_drain_actor(orch, callback)
                     .await
@@ -476,16 +417,9 @@ pub(super) async fn dispatch(
                     "a patch changes newName, runtimePolicy, draining, role, machineServices, repaired, buildRoot, or weightRoots; none was supplied",
                 ));
             }
-            // Resolve first, so an unknown machine is refused identically whether
-            // or not the write would have had an effect.
             let executor_id = management::resolve_executor_reference(orch, name)
                 .map_err(|error| build_failure(index, item, error))?;
-            // Only the runtime policy is fenced. It is configuration applied to
-            // a running process, so it must not land on a replacement of the
-            // one the caller read. Draining is the runner's own refusal to
-            // place work and is deliberately not fenced: requiring a live
-            // generation for it made the control unusable at the only moment it
-            // matters, when the machine has stopped answering (CAIRN-4360).
+            // WHY: draining is deliberately unfenced: it must work once the machine stops answering.
             if request.runtime_policy.is_some() && request.expected_generation.is_none() {
                 return Err(build_failure(
                     index,
@@ -636,8 +570,6 @@ pub(super) async fn dispatch(
                         "declared repaired (repair {epoch}) — every check infrastructure-suppressed on this machine's environment or a fleet scope that includes it runs again, it is eligible again for projects it had failed to prepare, and the out-of-memory kills it held against {suites} suite(s) and their commands are forgotten; a MISSING build-prerequisite verdict still stands until the machine re-attaches"
                     ));
                 }
-                // Renaming last: it moves the address the other controls were
-                // just addressed by, so doing it first would strand them.
                 let mut warnings = Vec::new();
                 if let Some(new_name) = &request.new_name {
                     let (canonical_name, check_warnings) =
@@ -711,9 +643,6 @@ pub(super) async fn dispatch(
                         "Removed {name}: cleared the failed enrollment record. Its rollback had already completed, so there was no configuration, supervision, credential, or remote process left to remove."
                     )
                 } else {
-                    // Removal is a registry change that never reaches the host,
-                    // so the summary says what the host still holds rather than
-                    // claiming a teardown.
                     match result.result.left_on_host {
                         None => {
                             format!("Removed {name}: enrollment revoked, configuration removed")
@@ -732,8 +661,8 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
-// Preview must not persist a legacy import or publish a live projection. The
-// actual removal rechecks the records under the serialized mutation lock.
+// WHY: a preview must not persist a legacy import or publish a live projection; the real
+// removal rechecks the records under the serialized mutation lock.
 fn preview_removal_drains(config_dir: &std::path::Path, executor_id: &str) -> Result<(), String> {
     let config = cairn_core::config::settings::read_fleet_strict(config_dir)?;
     if !config.drains.records(executor_id).is_empty() {
@@ -1149,10 +1078,6 @@ mod machine_service_door_tests {
         .id
     }
 
-    /// An agent's override raises a card naming the machine, the key, the
-    /// action and the command, and writes nothing until it is approved; the
-    /// approval admits exactly that act, and the row then names the agent and
-    /// the grant. Another command is not covered. Clearing needs no card.
     #[tokio::test]
     async fn an_agents_override_is_carded_written_only_on_approval_and_attributed() {
         let (orch, run_id, _resources, _link) = fixture().await;
@@ -1185,7 +1110,6 @@ mod machine_service_door_tests {
         assert_eq!(set_by.approval.as_deref(), Some(grant.as_str()));
         assert!(set_by.node_uri.is_some());
 
-        // Clearing it is a reduction: no card, no grant.
         assert!(
             machine_services_authority(&orch, &as_run(&run_id), &patch(None))
                 .await
@@ -1195,8 +1119,6 @@ mod machine_service_door_tests {
         assert!(held(&orch).is_none());
     }
 
-    /// An override inside a place agents can write is refused whoever asks,
-    /// so it is refused while the batch is prepared, before any card.
     #[tokio::test]
     async fn an_agent_writable_override_is_refused_before_any_card() {
         let (orch, run_id, _resources, _link) = fixture().await;
@@ -1208,7 +1130,6 @@ mod machine_service_door_tests {
         assert!(held(&orch).is_none());
     }
 
-    /// A widening selection must come alone, so the card shows one act.
     #[tokio::test]
     async fn a_widening_selection_beside_other_fields_is_refused() {
         let (orch, run_id, _resources, _link) = fixture().await;

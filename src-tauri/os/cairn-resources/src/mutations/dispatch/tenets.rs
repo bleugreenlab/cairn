@@ -1,13 +1,3 @@
-//! Tenet mutations: a thread proposes, amends its tenet in place, withdraws a
-//! pending proposal or rewording, and dismisses evidence that misreads the
-//! work; nothing here answers.
-//!
-//! A resource write carries no verified operator credential, and a request
-//! with no run identity is indistinguishable from an agent shell that dropped
-//! its own, so the verdict form is refused to every caller of this surface.
-//! The operator answers through the desktop's authenticated invoke path, which
-//! calls [`cairn_core::tenets::answer`] with the principal it verified.
-
 use super::super::build_failure;
 use super::append_payload;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -16,8 +6,6 @@ use cairn_core::internal::resource_support::values::ResourceMutationResult;
 use cairn_core::tenets::{Amendment, Proposal, Proposer, TenetOrigin, TenetStatus};
 use cairn_uri::{build_project_tenets_uri, CairnResource};
 
-/// Payload keys a tenet patch may carry. Anything else is refused naming the
-/// keys an amendment takes, rather than as a bare unknown key.
 const PATCH_KEYS: &[&str] = &[
     "withdraw",
     "dismiss",
@@ -29,11 +17,8 @@ const PATCH_KEYS: &[&str] = &[
     "comment",
 ];
 
-/// The keys of an amendment.
 const AMEND_KEYS: &[&str] = &["statement", "rationale", "addition", "reason"];
 
-/// The proposing run: its authenticated principal and its thread lineage, in
-/// the database that owns `project`.
 async fn proposer(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -127,8 +112,6 @@ fn proposal(
     })
 }
 
-/// `payload.dismiss` as a dismissal. Whether its reason says anything is the
-/// domain's refusal, so every caller hears the same one.
 fn dismissal(
     index: usize,
     item: &ChangeItem,
@@ -166,7 +149,6 @@ async fn tenet_number(
         .ok_or_else(|| build_failure(index, item, format!("no tenet `{key}` in this project")))
 }
 
-/// The proposing thread's `dismiss` of one evidence row.
 #[allow(clippy::too_many_arguments)]
 async fn dismiss(
     orch: &Orchestrator,
@@ -215,7 +197,6 @@ async fn dismiss(
     ))
 }
 
-/// `payload`'s amendment keys, each a string.
 fn amendment(
     index: usize,
     item: &ChangeItem,
@@ -247,7 +228,6 @@ fn amendment(
     })
 }
 
-/// The reply to an amendment, naming what happened.
 fn amended_summary(uri: &str, amended: &cairn_core::tenets::Amended) -> String {
     let mut parts = Vec::new();
     if let Some(revision) = amended.applied {
@@ -280,9 +260,6 @@ fn amended_summary(uri: &str, amended: &cairn_core::tenets::Amended) -> String {
     )
 }
 
-/// The proposing thread's amendment of its tenet. A run that acts for no
-/// thread is refused naming the thread that can, as one acting for another
-/// thread is.
 #[allow(clippy::too_many_arguments)]
 async fn amend(
     orch: &Orchestrator,
@@ -348,9 +325,6 @@ fn verdict_refusal(project: &str, key: &str) -> String {
     )
 }
 
-/// The refusal for a proposal in the retired `{question, options}` shape.
-/// Runs before the contract gate so the caller hears that a tenet is now a
-/// statement, not only that `question` and `options` are unknown keys.
 pub(super) fn retired_shape_refusal(resource: &CairnResource, item: &ChangeItem) -> Option<String> {
     if !matches!(resource, CairnResource::ProjectTenets { .. }) || item.mode != ChangeMode::Append {
         return None;
@@ -360,10 +334,6 @@ pub(super) fn retired_shape_refusal(resource: &CairnResource, item: &ChangeItem)
         .then(|| cairn_core::tenets::retired_proposal_shape_refusal("payload."))
 }
 
-/// Why a write to a tenet is neither an act nor an amendment, and what to do
-/// instead. Runs before the contract gate so the caller hears how a tenet is
-/// changed, not only that it used an unknown key or mode: a replace or delete
-/// of the whole tenet, the retired `erratum`, or any other key.
 pub(super) fn edit_refusal(resource: &CairnResource, item: &ChangeItem) -> Option<String> {
     if !matches!(resource, CairnResource::ProjectTenet { .. }) {
         return None;
@@ -386,12 +356,6 @@ pub(super) fn edit_refusal(resource: &CairnResource, item: &ChangeItem) -> Optio
     }
 }
 
-/// A child thread's tenet proposal (tenet 1510), validated as any proposal is
-/// and then carried to its parent as a message with its statement, rationale
-/// and supersedes, from the child's own run. No tenet is proposed: the parent
-/// proposes it under its own authority if it agrees, and verdicts stay the
-/// operator's. Under tenet 1463 this is the nearest correct act, where a
-/// refusal would only make the child send the same message itself.
 #[allow(clippy::too_many_arguments)]
 async fn proposal_to_parent(
     orch: &Orchestrator,

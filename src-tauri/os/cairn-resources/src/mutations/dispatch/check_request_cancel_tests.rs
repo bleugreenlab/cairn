@@ -1,8 +1,3 @@
-//! Who may cancel a check request beyond its own node and branch: the thread
-//! the filing node's issue is parented to, through the real `write`
-//! dispatcher. A thread that is not that parent is still refused, and a
-//! request that has already settled answers anyone the same way.
-
 use super::issue_mutation_tests::{
     apply_as_run, change_item, exec_sql, seed_running_node, seed_thread_session_run, seeded_orch,
 };
@@ -55,7 +50,6 @@ async fn the_childs_parent_thread_cancels_its_request_and_the_filer_is_told_pass
         ),
     )
     .await;
-    // A raw insert is not a writer: give the filer the open count it carries.
     cairn_db::stored_status::jobs::seed_from_sources_for_test(&orch.db.local)
         .await
         .unwrap();

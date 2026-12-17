@@ -1,32 +1,3 @@
-//! The write side of thread headlines on the resource surface.
-//!
-//! The `seen` patch on `cairn://p/{project}/headlines` is refused here to every
-//! caller. Moving the operator's read cursor says what he has been shown, so it
-//! is his alone. A resource write carries no verified operator credential, and
-//! a request with no run identity is indistinguishable from an agent shell that
-//! dropped its own, so, as with tenet verdicts, the desktop's authenticated
-//! invoke path is the one writer: it calls
-//! [`cairn_core::threads::headlines::mark_seen`] with the principal it verified.
-//!
-//! A child thread's headlines are read by its parent, not the operator (tenet
-//! 1510), and `{seen:{through:N}}` patched on the child's own `db/headlines`
-//! is that parent's acknowledgement ([`parent_seen`]). Only the parent moves
-//! it, and it moves only the parent's cursor: the operator opening the child
-//! moves his own, and neither ever moves the other.
-//!
-//! A thread's own row writes to its `headlines` table get three things the
-//! generic row grammar does not give other tables:
-//!
-//! - An insert past the live cap retires the oldest line its reader (the
-//!   operator, or a child's parent) has already read ([`make_room`]), in the
-//!   same transaction as the insert, and says so. The cap itself is the
-//!   store's insert trigger (thread migrations 0006 and 0008), which cannot
-//!   see the reader's cursor in the main database; this is the path that can.
-//! - `{retire:true}` on a row patch sets `until` to now ([`take_retire`]), so
-//!   retiring needs no clock reading from the agent.
-//! - A patch leaving `until` in the future says the row is live and for how
-//!   long ([`still_live`]), so a mistimed retirement shows in its own reply.
-
 use super::super::build_failure;
 use cairn_common::adjustment::Adjustment;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -51,16 +22,14 @@ pub(super) fn dispatch(
     }
 }
 
-/// The most live headlines a thread holds; the store's insert trigger holds
-/// the same number.
+// WHY: the thread store's insert trigger holds this cap but cannot see the reader's cursor,
+// so read lines are retired here, in the insert's transaction.
 const LIVE_CAP: usize = 10;
 
 const TABLE: &str = "headlines";
 
-/// The store's clock to the second, in the shape `until` is compared in.
 const NOW_SQL: &str = "strftime('%Y-%m-%dT%H:%M:%SZ','now')";
 
-/// Why a line gave way, one fixed phrase per reader.
 fn retired_to_make_room(reader: &headlines::HeadlineReader) -> &'static str {
     match reader {
         headlines::HeadlineReader::Operator => "at most 10 headlines are live, so the oldest line the operator has already read gave way; patch its until to a later time to bring it back once another is retired",
@@ -68,7 +37,6 @@ fn retired_to_make_room(reader: &headlines::HeadlineReader) -> &'static str {
     }
 }
 
-/// How much of a line a reply quotes to name it.
 const FIRST_WORDS: usize = 60;
 
 pub(super) fn is_headlines(table: &str) -> bool {
@@ -92,7 +60,6 @@ struct LiveLine {
     line: String,
 }
 
-/// The thread's live lines, oldest first.
 async fn live_lines(thread_id: &str) -> Result<Vec<LiveLine>, String> {
     cairn_core_base::threads::store::open(thread_id)
         .await?
@@ -115,23 +82,12 @@ async fn live_lines(thread_id: &str) -> Result<Vec<LiveLine>, String> {
         })
 }
 
-/// What adding lines past the cap takes: the retirements to run before the
-/// insert, in its transaction, and the `Adjusted:` line naming each.
 #[derive(Default)]
 pub(super) struct Room {
     pub statements: Vec<WriteStatement>,
     pub adjustments: Vec<Adjustment>,
 }
 
-/// Make room for `adding` new headlines in `scope`'s thread.
-///
-/// Under the cap this is nothing. Past it, the oldest live lines the thread's
-/// reader has read (id at or below its cursor) are retired, one per line over.
-/// The reader is the operator for a top-level thread and the parent for a
-/// child: never the operator's cursor for a child, whose lines he is not the
-/// audience of. When too few have been read the append is refused naming the
-/// oldest line it would otherwise have had to retire: whether to drop a line
-/// the reader has not seen is the thread's call.
 pub(super) async fn make_room(
     main: &LocalDb,
     scope: &WriteScope,
@@ -200,7 +156,6 @@ pub(super) async fn make_room(
     Ok(room)
 }
 
-/// `payload.seen`'s headline id: `{seen:{through:N}}` and nothing beside it.
 fn seen_through(payload: &serde_json::Map<String, serde_json::Value>) -> Result<i64, String> {
     const SHAPE: &str = "payload is {seen:{through:N}}, N the newest headline id you have read";
     if let Some(other) = payload.keys().find(|key| key.as_str() != "seen") {
@@ -221,16 +176,6 @@ fn seen_through(payload: &serde_json::Map<String, serde_json::Value>) -> Result<
         .ok_or_else(|| SHAPE.to_string())
 }
 
-/// A parent marks its child's headlines read: `{seen:{through:N}}` on the
-/// child's `db/headlines` (tenet 1510). The child's seed then says "Parent has
-/// read through #N", and the live cap retires only lines the parent has read.
-///
-/// Authorized to the child's current parent alone, by the thread its run acts
-/// in (its session, a task it spawned, a service call it delegated), never by
-/// anything the request says. A top-level thread's headlines are the
-/// operator's to mark, which his app does; the operator's reading of a child
-/// moves only his own cursor, so he is refused here too rather than move the
-/// parent's.
 pub(super) async fn parent_seen(
     orch: &Orchestrator,
     request: &McpCallbackRequest,
@@ -246,8 +191,6 @@ pub(super) async fn parent_seen(
         .await
         .map_err(|error| error.to_string())?
         .ok_or_else(|| format!("{child_uri} not found"))?;
-    // The parent is the child's row's, not the address's: an address the
-    // child was once reached by can name a thread it no longer reports to.
     let parent_id = match headlines::reporting_cursor(&db, &child_id).await?.reader {
         headlines::HeadlineReader::Parent { parent_thread_id } => parent_thread_id,
         headlines::HeadlineReader::Operator => {
@@ -296,8 +239,6 @@ pub(super) async fn parent_seen(
     })
 }
 
-/// The address of `thread_id`, a child's parent. A parent is always top-level
-/// (a child thread has no children of its own), so its name is its address.
 async fn top_level_thread_uri(
     db: &LocalDb,
     project: &str,
@@ -314,11 +255,6 @@ async fn top_level_thread_uri(
     Ok(format!("cairn://p/{project}/{name}"))
 }
 
-/// Turn `{retire:true}` in a headline row patch into `until` set to now,
-/// returning the stamp written. `None` when the patch does not retire.
-///
-/// Only this key on this table means now: a text column may legitimately hold
-/// the word, so no value is read as a clock anywhere else.
 pub(super) fn take_retire(
     payload: &mut serde_json::Map<String, serde_json::Value>,
 ) -> Result<Option<String>, String> {
@@ -344,14 +280,10 @@ pub(super) fn take_retire(
     Ok(Some(stamp))
 }
 
-/// The reply line for a retirement by `{retire:true}`.
 pub(super) fn retired_line(stamp: &str) -> String {
     format!("Retired: until set to {stamp}, now, so the line no longer counts as live.")
 }
 
-/// When a patch of headline `pk` writes an `until` still in the future, the
-/// line saying the row is live and for how long. Read before the write, so it
-/// can say whether the row was live already.
 pub(super) async fn still_live(
     thread_id: &str,
     row_uri: &str,

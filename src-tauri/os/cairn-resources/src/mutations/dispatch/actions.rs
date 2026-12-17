@@ -1,5 +1,3 @@
-//! Action resource mutation dispatch, relocated from dispatch.rs.
-
 use super::super::actions::{apply_action_create, apply_action_delete, apply_action_patch};
 use super::super::build_failure;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};

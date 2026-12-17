@@ -16,9 +16,6 @@ fn gate(item: &ChangeItem) -> ResourceMutationResult<&'static MutationSpec> {
     gate_resource_change(0, item, &resource)
 }
 
-/// The replay action is the only sanctioned way a branch's ancestry moves, so it
-/// has to actually reach dispatch. A contract entry nothing routes to is a
-/// documented action that silently does nothing.
 #[test]
 fn gate_accepts_the_rebase_replay_action() {
     let it = item(
@@ -33,8 +30,6 @@ fn gate_accepts_the_rebase_replay_action() {
     assert!(std::ptr::eq(spec, rebase_patch_spec()));
 }
 
-/// The batch cancel and the one-step replay that uses it are documented
-/// actions, so the gate admits them at every address a batch has.
 #[test]
 fn gate_accepts_the_batch_cancel_and_the_replay_that_cancels_the_holding_batch() {
     for target in [
@@ -56,7 +51,6 @@ fn gate_accepts_the_batch_cancel_and_the_replay_that_cancels_the_holding_batch()
     assert!(gate(&it).is_ok());
 }
 
-/// The canonical rebase patch spec the gate must hand to dispatch.
 fn rebase_patch_spec() -> &'static MutationSpec {
     cairn_common::contract::mutation_spec(ResourceKind::NodeRebase, ChangeMode::Patch)
         .expect("the node rebase contract declares patch")
@@ -64,16 +58,10 @@ fn rebase_patch_spec() -> &'static MutationSpec {
 
 #[test]
 fn gate_rejects_unsupported_mode_and_lists_valid_ones() {
-    // Issue supports patch/append/delete, not replace.
     let it = item("cairn://p/cairn/1", ChangeMode::Replace, None);
     gate(&it).unwrap_err();
 }
 
-/// The incident this gate exists for (CAIRN #4136): a thread following a broken
-/// reply instruction wrote `{content, to:"external"}` to its own messages
-/// resource. `to` was dropped, the append landed on the thread's own stream, and
-/// the result read "Sent direct message" — a caller error turned into phantom
-/// success, invisible until an unrelated wake echoed the misdelivery back.
 #[test]
 fn gate_rejects_the_unknown_key_that_caused_the_misdelivery() {
     let it = item(
@@ -84,9 +72,6 @@ fn gate_rejects_the_unknown_key_that_caused_the_misdelivery() {
     gate(&it).unwrap_err();
 }
 
-/// A read shows key names and types only, so a refused write carries the
-/// rest: every accepted key typed and with its note, the example, and where
-/// the full contract reads.
 #[test]
 fn a_payload_refusal_teaches_the_full_contract() {
     let target = "cairn://p/cairn/1/1/builder/messages";
@@ -129,8 +114,6 @@ fn a_payload_refusal_teaches_the_full_contract() {
     assert!(unknown.contains("`to`"), "{unknown}");
 }
 
-/// The same append without the stray key still delivers, and the widened
-/// `escalate` key rides along — closing the gate must not cost a real feature.
 #[test]
 fn gate_accepts_node_message_content_and_escalate() {
     for payload in [
@@ -146,9 +129,6 @@ fn gate_accepts_node_message_content_and_escalate() {
     }
 }
 
-/// Artifact payloads are the addressed artifact's schema, resolved at write
-/// time, so the contract cannot enumerate them. They must clear this gate and be
-/// closed by the artifact handler against the real schema instead.
 #[test]
 fn gate_leaves_schema_resolved_artifact_payloads_open() {
     let it = item(
@@ -161,7 +141,6 @@ fn gate_leaves_schema_resolved_artifact_payloads_open() {
 
 #[test]
 fn gate_accepts_alias_for_required_key() {
-    // tasks append requires subagentType; the snake_case alias must satisfy it.
     let it = item(
         "cairn://p/cairn/1/1/builder/tasks",
         ChangeMode::Append,
@@ -172,7 +151,6 @@ fn gate_accepts_alias_for_required_key() {
 
 #[test]
 fn gate_requires_task_description() {
-    // tasks append requires both subagentType and description.
     let it = item(
         "cairn://p/cairn/1/1/builder/tasks",
         ChangeMode::Append,
@@ -181,8 +159,6 @@ fn gate_requires_task_description() {
     gate(&it).unwrap_err();
 }
 
-/// A feed patch has two declared shapes, an acknowledgement and a skip to now,
-/// and the gate admits each while refusing a key that could name a position.
 #[test]
 fn the_gate_admits_both_feed_moves_and_refuses_a_position() {
     let feed = "cairn://p/cairn/1/1/builder/feed";
@@ -214,7 +190,6 @@ fn return_content_flag_parses_off_the_target_query() {
     assert!(wants_return_content(
         "cairn:~/browser?format=markdown&return_content=true"
     ));
-    // Absent, false, or a different key does not enable it.
     assert!(!wants_return_content("cairn:~/browser"));
     assert!(!wants_return_content(
         "cairn:~/browser?return_content=false"
@@ -299,9 +274,6 @@ fn wake_filter_error(value: serde_json::Value, field: &str) -> String {
         .error
 }
 
-/// A process watch with a phrase can only mean the terminal output watch, so
-/// subscribe reads it as one (and says so) instead of storing an all-facts
-/// process row that drops the phrase.
 #[test]
 fn a_process_filter_with_a_phrase_is_read_as_a_terminal_output_watch() {
     let it = item(
@@ -329,8 +301,6 @@ fn a_process_filter_with_a_phrase_is_read_as_a_terminal_output_watch() {
     );
 }
 
-/// Every key a kind or verb does not use is refused by name rather than
-/// dropped, so a request either does what it says or does nothing.
 #[test]
 fn a_wake_filter_refuses_every_key_its_kind_or_verb_would_ignore() {
     use serde_json::json;
@@ -450,7 +420,6 @@ fn a_wake_filter_refuses_every_key_its_kind_or_verb_would_ignore() {
     .unwrap_err()
     .error
     .contains("phrase"));
-    // The keys each kind does use still parse.
     let filter = parse_wake_filter(
         0,
         &item(
@@ -506,10 +475,6 @@ fn a_wake_filter_refuses_every_key_its_kind_or_verb_would_ignore() {
     }
 }
 
-/// `kind:"posts"` is what an agent writes; a `{fact: post_created}` clause is
-/// what the wake schema stores. Normalizing at the mutation boundary is what
-/// keeps the two from becoming two vocabularies: the alias, the legacy
-/// singular, and every verb land on the same row.
 #[test]
 fn posts_wake_filter_normalizes_the_agent_facing_alias() {
     let it = item(
@@ -536,10 +501,6 @@ fn posts_wake_filter_normalizes_the_agent_facing_alias() {
     );
 }
 
-/// A Posts watch governs the whole corpus and decides its reach from the post's
-/// scope at delivery. A caller-supplied `ref` would either silently do nothing
-/// or look like a way to name a destination the subscription does not govern, so
-/// it is refused rather than ignored.
 #[test]
 fn a_posts_wake_filter_refuses_a_caller_supplied_ref() {
     let it = item(
@@ -554,8 +515,6 @@ fn a_posts_wake_filter_refuses_a_caller_supplied_ref() {
 
 #[test]
 fn gate_allows_payloadless_mutations() {
-    // Issue patch has no required keys, but the arm still wants a payload;
-    // the gate itself must not reject the missing payload.
     let it = item("cairn://p/cairn/1", ChangeMode::Patch, None);
     assert!(gate(&it).is_ok());
 }
@@ -579,7 +538,6 @@ async fn writer_requires_verified_operator_or_authenticated_run() {
         writer(&env.orch, &call).await.unwrap().principal(),
         "cairn://p/prj/actor"
     );
-    // The CLI stamp on an authenticated run's call leaves it the agent's.
     call.payload = serde_json::json!({"_cairn_origin": "cli"});
     let attribution = resolution_attribution(&env.orch, &call).await.unwrap();
     assert_eq!(

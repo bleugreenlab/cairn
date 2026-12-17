@@ -1,12 +1,3 @@
-//! REPL resource mutation dispatch.
-//!
-//! `create` opens a generation: it spawns an eval-server into the in-memory
-//! `repl_state` and, on a slug whose durable row already exists, *resumes* that
-//! REPL rather than duplicating it. `delete` is two-stage — stop, then discard —
-//! because the transcript now outlives the process. Input (code sends) arrives
-//! through the run tool's `repl` key, not a resource append, so this advertises
-//! no Append (see `NODE_REPL_CONTRACT`).
-
 use super::super::{build_failure, payload_trimmed_non_empty_str};
 use cairn_core::internal::callback::repl_lang::ReplLang;
 use cairn_core::internal::callback::types::{ChangeItem, ChangeMode, McpCallbackRequest};
@@ -36,9 +27,6 @@ pub(super) async fn dispatch(
 
     let summary = match item.mode {
         ChangeMode::Create => {
-            // Both keys are optional on a slug that already has a row: a resume
-            // inherits the recorded interpreter and deps, which is what makes
-            // reopening an exited REPL a one-liner.
             let interpreter = match item
                 .payload
                 .as_ref()
@@ -103,8 +91,6 @@ pub(super) async fn dispatch(
     Ok(Some(summary))
 }
 
-/// `None` means "the payload said nothing about deps", which on a resume inherits
-/// the recorded set; `Some(vec![])` is an explicit empty set.
 fn parse_deps(index: usize, item: &ChangeItem) -> ResourceMutationResult<Option<Vec<String>>> {
     let Some(payload) = item.payload.as_ref() else {
         return Ok(None);
@@ -153,9 +139,6 @@ async fn create_repl(
                 format!("No node found for cairn://p/{project}/{number}/{exec_seq}/{node_id}")
             })?;
 
-    // A REPL is created by (and keyed to) the node's own agent. Its controller
-    // uses the job scratch residence while the interpreter runs in an executor
-    // held cell at the resolved logical coordinate.
     let ctx = cairn_core_base::run_context::lookup_run(&orch.db.local, request)
         .await
         .map_err(|_| {
@@ -170,9 +153,6 @@ async fn create_repl(
         .to_string_lossy()
         .into_owned();
 
-    // A REPL created without a machine of its own goes where the node's
-    // placement default names. REPLs are never recovered (a host restart marks
-    // them exited), so a resume is a create and reads the default afresh.
     let job_default = match selector {
         Some(_) => None,
         None => {
