@@ -1,7 +1,5 @@
 use super::*;
 
-// One store fixture covers the resource/transaction seam: serializers alone
-// cannot prove that publication leaves main and the primary checkout untouched.
 #[tokio::test]
 #[serial_test::serial(jj)]
 async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publish() {
@@ -68,8 +66,6 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
     );
     assert_main_untouched();
 
-    // The new recipe exists only in the logical branch tree, not in either
-    // checkout. A patch must therefore read the branch version to succeed.
     let patched = repo
         .change_report(json!({
             "changes":[
@@ -166,7 +162,6 @@ async fn project_recipe_writes_are_branch_transactions_and_threads_cannot_publis
     assert!(refused.contains("child issue"), "{refused}");
     assert!(refused.contains("workspace"), "{refused}");
     assert!(refused.contains("preview"), "{refused}");
-    // Early policy refusals may be prose instead of a structured change report.
     if let Ok(report) = serde_json::from_str::<serde_json::Value>(&refused) {
         assert_eq!(failure_count(&report), 1, "{report}");
         assert!(report["applied"].as_array().unwrap().is_empty(), "{report}");
@@ -349,8 +344,6 @@ async fn record_branch_write_call(db: &LocalDb, tool_use_id: &str, payload: &ser
     ).await.unwrap();
 }
 
-// Reuse the branch fixture and its authenticated branchless thread to exercise
-// the production write handler without adding another jj store setup.
 async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
     use cairn_common::identity::PrincipalRef;
     use cairn_core_base::project_config_store::ProjectConfigStore;
@@ -466,8 +459,6 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         .join(".cairn/skills/binary-skill")
         .exists());
 
-    // A planted checkout name must not redirect a bare workspace-layer patch
-    // into the project's branch refusal or become the mutation's input.
     let planted = repo.project.path().join(".cairn/recipes/global-only.yaml");
     std::fs::create_dir_all(planted.parent().unwrap()).unwrap();
     std::fs::write(&planted, "planted checkout bytes").unwrap();
@@ -514,8 +505,6 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
     );
     assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
 
-    // A preview that reaches a refused item is a failed preview: it reports the
-    // refusal and registers nothing to apply, so no apply carries that item.
     let refused = json!({"preview":true,"changes":[
         {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Workspace report","new_string":"name: Mixed"}},
         {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Mixed","new_string":"name: Refused","zzqx":1}}
@@ -532,8 +521,6 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
     );
     assert_eq!(store.snapshot().unwrap().sha(), snapshot.sha());
 
-    // Applying a preview plans the normalized items its write will: the
-    // string `"true"` becomes the boolean the library planner requires.
     let mixed = json!({"preview":true,"changes":[
         {"target":"cairn://p/chg/recipes/workspace-only","mode":"patch","payload":{"old_string":"name: Workspace report","new_string":"name: Mixed","replace_all":"true"}}
     ]});
@@ -571,7 +558,6 @@ async fn exercise_workspace_library_writes(repo: &ChangeTestRepo) {
         .any(|path| path.starts_with("skills/binary-skill/")));
     assert_eq!(repo.branch_head(), code_before);
 
-    // Exercise the Settings editor's separate staging path in the same fixture.
     let created = repo
         .orch
         .create_skill_config(

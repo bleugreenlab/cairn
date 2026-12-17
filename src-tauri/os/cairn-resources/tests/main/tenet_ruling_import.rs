@@ -1,6 +1,3 @@
-//! The tenet_ruling_import tests that reach the resource surface; the rest stay in
-//! cairn-core's `tests/main/tenet_ruling_import.rs`.
-
 use crate::common;
 use crate::common::orchestrator;
 use crate::tenet_ruling_import_fixtures::*;
@@ -115,16 +112,12 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
     assert_eq!(report.projects.len(), 1);
     assert_eq!(report.projects[0].threads, 5);
     assert_eq!(report.projects[0].slug_collisions, 1);
-    // One frame for the project that gained rows, scoped so only its thread
-    // rollup rebuilds.
     assert_eq!(
         *emitter.0.lock().unwrap(),
         [json!({"table": "tenets", "projectId": "p-imp", "action": "insert"})]
     );
 
     let rows = imported(&fx.db).await;
-    // Contiguous numbers in the order the rulings were made; arc rows take
-    // their artifact's time and sort by array index within it.
     let order: Vec<(i64, &str, &str)> = rows
         .iter()
         .map(|row| (row.number, row.thread.as_str(), row.slug.as_str()))
@@ -180,7 +173,6 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
         Some(AnswerSource::Migrated.as_str())
     );
 
-    // The renamed slug keeps its thread-local key; arc defaults fill in.
     assert_eq!(rows[1].legacy["legacy_key"], "imp-b:shared-slug");
     assert_eq!(rows[1].legacy["original_slug"], "shared-slug");
     assert_eq!(rows[3].legacy["provenance"], json!(["cairn://p/imp/9"]));
@@ -191,7 +183,6 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
     );
     assert_eq!((rows[4].created_at, rows[4].updated_at), (25, 25));
 
-    // The import clock moves the project forward; it never moves it back.
     assert_eq!(
         count(&fx.db, "SELECT updated_at FROM projects WHERE id = 'p-imp'").await,
         NOW
@@ -213,15 +204,12 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
         5
     );
 
-    // A second boot finds every ruling already present.
     let again = cairn_core::tenets::import_thread_rulings(&fx.state, &emitter, NOW + 1).await;
     assert!(again.errors.is_empty(), "{:?}", again.errors);
     assert_eq!(again.inserted(), 0);
     assert_eq!(imported(&fx.db).await.len(), 7);
     assert_eq!(emitter.0.lock().unwrap().len(), 1);
 
-    // A's store is now imported, so its first open applies 0002 and drops the
-    // rulings table while keeping its open questions.
     let a = cairn_core_base::threads::store::open(&thread("a"))
         .await
         .unwrap();
@@ -247,12 +235,9 @@ async fn rulings_from_both_sources_become_numbered_migrated_tenets_exactly_once(
         "the store's open question is a journal row once the starter record lands"
     );
 
-    // A third boot, with A's table gone and its ledger row present, takes the
-    // fast path and still inserts nothing.
     let third = cairn_core::tenets::import_thread_rulings(&fx.state, &emitter, NOW + 2).await;
     assert_eq!(third.inserted(), 0);
 
-    // The old slug still addresses the renamed tenet.
     let orch = orchestrator(&fx.temp, fx.db.clone());
     let entity =
         crate::callback_fixtures::read_resource(&orch, "cairn://p/imp/tenets/shared-slug-2").await;

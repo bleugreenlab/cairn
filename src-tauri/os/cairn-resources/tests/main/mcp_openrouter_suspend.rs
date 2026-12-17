@@ -1,11 +1,3 @@
-//! OpenRouter owns its turn/tool loop in-process and has no warm process, so a
-//! foreground question append suspends the turn immediately rather than entering
-//! the inline 45s wait + AwaitingHost dance used by Claude/Codex. This test pins
-//! that owned-loop branch: the handler returns the suspend marker without
-//! blocking, records a structured suspend on the run, stores the prompt keyed to
-//! the live turn (so a successor can form on answer), and does NOT enter
-//! AwaitingHost (keeping `should_resume` true at answer time).
-
 use crate::common;
 
 use std::sync::{Arc, Mutex};
@@ -81,7 +73,6 @@ async fn prompt_turn_id(db: &LocalDb) -> Option<String> {
     .flatten()
 }
 
-/// Register an OpenRouter-style run handle: owned-loop, mid-turn on `turn-1`.
 fn register_owned_loop_run(orch: &cairn_core::internal::orchestrator::Orchestrator) {
     let mut handle = RunHandle::new(
         Arc::new(Mutex::new(None)),
@@ -131,7 +122,6 @@ async fn owned_loop_question_suspends_without_inline_wait() {
         callback_id: None,
     };
 
-    // Returns promptly with the suspend marker (no 45s inline wait).
     let result = handle_write(&orch, &request).await;
     assert!(
         serde_json::from_str::<serde_json::Value>(&result).unwrap()["blocking"]["text"]
@@ -141,14 +131,10 @@ async fn owned_loop_question_suspends_without_inline_wait() {
         "expected suspend marker, got: {result}"
     );
 
-    // The prompt is stored keyed to the live turn so a successor can form on
-    // answer; without a turn id no successor forms and resume never fires.
     assert_eq!(prompt_turn_id(&db).await.as_deref(), Some("turn-1"));
 
-    // The owned loop did NOT enter AwaitingHost, keeping `should_resume` true.
     assert!(!orch.process_state.is_awaiting_host("run-1", Some("turn-1")));
 
-    // A structured suspend was requested for the owned loop to consume.
     assert_eq!(
         orch.process_state.take_suspend("run-1"),
         Some(SuspendKind::Prompt)

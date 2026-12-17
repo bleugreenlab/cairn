@@ -1,7 +1,3 @@
-//! PR action routing and failed-publication retry regressions. Preview requests
-//! cover publication operations; lifecycle fixtures inspect reducer effects
-//! against a local branch without executing GitHub publication.
-
 use crate::common;
 
 use std::collections::HashMap;
@@ -43,8 +39,6 @@ fn pr_recipe_nodes() -> Vec<RecipeNode> {
     .unwrap()
 }
 
-/// `builder_port` is the builder's control wire to the PR: `control-out` opens
-/// it on the builder's completion, `publish` from its `create-pr` mid-session.
 fn pr_snapshot(project_id: &str, issue_id: &str, builder_port: &str) -> String {
     ExecutionSnapshot::new(
         RecipeSnapshot {
@@ -153,8 +147,6 @@ fn write_request(target: &str, payload: serde_json::Value, preview: bool) -> Mcp
     }
 }
 
-/// Seed a first-class `pr` action node: an action_run with `uri_segment = 'pr'`
-/// whose `parent_job_id` is the builder job that owns the `merge_requests` row.
 async fn insert_pr_action_run(db: &LocalDb, project_id: &str, issue_id: &str) {
     let project_id = project_id.to_string();
     let issue_id = issue_id.to_string();
@@ -186,9 +178,6 @@ async fn pr_action_node_fixture_wired(
 
 const MERGE_SURFACES: [&str; 2] = ["cairn://p/pra/1/1/builder/pr", "cairn://p/pra/1/1/pr"];
 
-/// Every merge surface hands `precondition:"pinBump"` to the merge, and the
-/// merge evaluates it: this fixture has no jj store, so the gate refuses with
-/// its own condition instead of attempting the GitHub merge.
 #[tokio::test]
 async fn pin_bump_precondition_passes_through_every_merge_surface() {
     let (temp, db, project_id, issue_id) = pr_action_node_fixture().await;
@@ -234,8 +223,6 @@ async fn pin_bump_precondition_passes_through_every_merge_surface() {
     );
 }
 
-/// A misspelled or mistyped precondition is refused, never ignored: ignoring it
-/// would land the merge without the gate its caller asked for.
 #[tokio::test]
 async fn unknown_or_non_string_precondition_is_refused_on_every_merge_surface() {
     let (temp, db, project_id, issue_id) = pr_action_node_fixture().await;
@@ -245,7 +232,6 @@ async fn unknown_or_non_string_precondition_is_refused_on_every_merge_surface() 
 
     for target in MERGE_SURFACES {
         for (precondition, expected) in [
-            // The reply is JSON, so the quotes inside the refusal are escaped.
             (json!("pinbump"), "unknown merge precondition"),
             (json!(1), "payload.precondition must be the string"),
         ] {
@@ -284,8 +270,6 @@ async fn change(orch: &Orchestrator, payload: serde_json::Value, preview: bool) 
     change_target(orch, "cairn://p/pra/1/1/builder/pr", payload, preview).await
 }
 
-/// A local merge request for the fixture's `feature` branch: no GitHub number,
-/// so a close runs end to end without touching GitHub.
 async fn insert_local_merge_request(db: &LocalDb, project_id: &str, issue_id: &str) {
     db.execute(
         "INSERT INTO merge_requests (
@@ -319,10 +303,6 @@ async fn close_state(db: &LocalDb) -> (String, String) {
     (mr, issue)
 }
 
-/// Calling `close` is the decision: a close of a branch holding commits not on
-/// the target, on an issue with live work, proceeds on the first call. Its
-/// reply names the issue it resolved, the branch and head it retires, and the
-/// work it stopped, and each claim holds afterwards.
 #[tokio::test(flavor = "multi_thread")]
 async fn close_of_unmerged_live_work_proceeds_and_reports_what_it_retired() {
     let fixture = RetryFixture::new().await;
@@ -421,8 +401,6 @@ async fn await_feature_retired(fixture: &RetryFixture) {
     }
 }
 
-/// A branch whose commits are all on the target is retired too, and the reply
-/// says no unmerged work went with it.
 #[tokio::test(flavor = "multi_thread")]
 async fn close_of_a_fully_merged_branch_reports_no_unmerged_work_retired() {
     let fixture = RetryFixture::new().await;
@@ -454,8 +432,6 @@ async fn close_of_a_fully_merged_branch_reports_no_unmerged_work_retired() {
     await_feature_retired(&fixture).await;
 }
 
-/// What a close retires is narration: when it cannot be assessed, the close
-/// still runs in full and its reply says the listing was unavailable and why.
 #[tokio::test(flavor = "multi_thread")]
 async fn close_whose_assessment_fails_still_closes_and_says_so() {
     let fixture = RetryFixture::new().await;
@@ -482,8 +458,6 @@ async fn close_whose_assessment_fails_still_closes_and_says_so() {
     await_feature_retired(&fixture).await;
 }
 
-/// The reducer's effects are inspected, never executed: these fixtures prove
-/// redispatch without publishing to GitHub or needing a remote repository.
 async fn reduce_pr(orch: &Orchestrator) -> Vec<String> {
     let (jobs, effects) = reduce_dag(&cairn_core::internal::workflow_runtime(orch), "exec-1")
         .await
@@ -555,8 +529,6 @@ struct RetryFixture {
     action_run_id: String,
 }
 
-/// A real repository whose `feature` branch the builder works on, and the
-/// builder's session. Returns the builder's workspace.
 async fn provision_builder_branch(
     temp: &tempfile::TempDir,
     db: &LocalDb,
@@ -610,8 +582,6 @@ impl RetryFixture {
             1,
             "reduction journals one attempt"
         );
-        // Effects are inspected, not executed, so cross the executor's claim
-        // boundary here: it is where the initial input revision is captured.
         assert!(cairn_workflow::pr_publish_attempts::claim_dispatch(
             &cairn_core::internal::workflow_runtime(&orch),
             &action_run_id,
@@ -700,7 +670,6 @@ impl RetryFixture {
     }
 
     async fn assert_retried_once(&self) {
-        // This assertion must fail if reduce_dag's PR rearm step is removed.
         assert_eq!(
             reduce_pr(&self.orch).await,
             vec![self.action_run_id.clone()],
@@ -740,12 +709,6 @@ impl RetryFixture {
     }
 }
 
-/// The reduction that re-arms a failed PR node runs under the execution's
-/// snapshot lock, so drive it concurrently with packet writers taking that same
-/// lock. Each writer performs `persist_task_packet`'s critical section: lock,
-/// read the snapshot, append a packet, write. The packets are terminal, so
-/// expansion ignores them. It must finish within a bound — a self-deadlock
-/// fails here instead of hanging — re-arm exactly once, and lose no packet.
 #[tokio::test(flavor = "multi_thread")]
 async fn pr_rearm_reduction_and_concurrent_packet_writers_neither_deadlock_nor_lose_packets() {
     let fixture = RetryFixture::new().await;
@@ -832,8 +795,6 @@ async fn pr_rearm_reduction_and_concurrent_packet_writers_neither_deadlock_nor_l
     );
 }
 
-/// The push-lease specimen: the branch already has the right tip; only the
-/// fresh artifact version changes after a failed publication.
 #[tokio::test]
 async fn failed_pr_action_retries_on_artifact_only_revision() {
     let fixture = RetryFixture::new().await;
@@ -906,8 +867,6 @@ async fn published_pr_action_is_not_retried_by_a_later_handoff() {
     let fixture = RetryFixture::new().await;
     publish_fixture(&fixture).await;
     fixture.repair_head();
-    // Seed the later authoritative version directly: a write against a bound
-    // remote PR also edits GitHub metadata, outside this redispatch fixture.
     fixture.db.execute(
         "INSERT INTO artifacts(id,job_id,artifact_type,schema_version,data,version,parent_version_id,output_name,confirmed,created_at,updated_at)
          SELECT 'later-handoff',job_id,artifact_type,schema_version,'{\"title\":\"Revised\",\"body\":\"Later handoff\"}',2,id,output_name,1,3,3
@@ -948,8 +907,6 @@ async fn terminal_artifact_write_enqueues_advance_dag_when_builder_already_compl
     let fixture = RetryFixture::new().await;
     fixture.fail().await;
     for (mode, version) in [("create", 2), ("patch", 3)] {
-        // Mark earlier notifications consumed, so this write must independently
-        // enqueue rather than borrowing an outbox entry from initial completion.
         fixture
             .db
             .execute(
@@ -967,9 +924,6 @@ async fn terminal_artifact_write_enqueues_advance_dag_when_builder_already_compl
     }
 }
 
-/// A delivery builder, wired to its PR by `publish`, opens it from its
-/// `create-pr` while its turn is still running. It never announces Complete,
-/// so the write itself must enqueue the advance that dispatches the PR.
 #[tokio::test]
 async fn a_delivery_builders_create_pr_write_enqueues_its_pr_mid_turn() {
     let (temp, db, project_id, _issue_id) =
@@ -1028,7 +982,6 @@ async fn failed_pr_action_renders_attempt_cause_and_revision_eligibility() {
     }
     write_handoff(&fixture.orch, "patch", 2).await;
     crate::callback_fixtures::read_resource(&fixture.orch, "cairn://p/pra/1/1/pr").await;
-    // Reading the explanation is not a retry and must not mutate the journal.
     fixture.assert_identity_and_status("failed").await;
     assert_eq!(attempt_count(&fixture.db).await, 1);
 }
@@ -1115,7 +1068,6 @@ async fn retry_action_is_refused_on_a_non_pr_action_node() {
 async fn legacy_failed_pr_action_requires_one_explicit_retry_to_establish_baseline() {
     let fixture = RetryFixture::new().await;
     fixture.fail().await;
-    // Represent a failed action persisted before the attempt journal existed.
     fixture
         .db
         .execute("DELETE FROM pr_publish_attempts", ())
@@ -1146,9 +1098,6 @@ async fn legacy_failed_pr_action_requires_one_explicit_retry_to_establish_baseli
     fixture.assert_retried_once().await;
 }
 
-/// Keep driving the actual write while publication crosses its two durable
-/// boundaries. The row can be visible before the action is blocked; once a
-/// caller has begun waiting, that intermediate row is not completion.
 async fn artifact_action_during_opening(
     fixture: &RetryFixture,
     action: &str,

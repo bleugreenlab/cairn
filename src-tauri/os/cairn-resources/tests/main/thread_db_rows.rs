@@ -1,7 +1,3 @@
-//! Thread database rows as resources: the row grammar end to end through the
-//! read and write resources, on a thread's own store and on the application
-//! database, with the `db-change` events every thread write emits.
-
 use crate::common;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core_base::db::DbState;
@@ -15,17 +11,14 @@ const PROJECT: &str = "thread-rows";
 const THREAD: &str = "row-owner";
 const INTRUDER: &str = "row-intruder";
 
-/// A run id no other test in this binary uses. A thread store's test path is
-/// process-global and keyed by thread id, so fixtures that ran concurrently
-/// under one id would read and write each other's stores.
+// WHY: a thread store's test path is process-global and keyed by thread id, so concurrent fixtures
+// sharing an id would share a store.
 fn unique_run(role: &str) -> String {
     static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     format!("thread-rows-{role}-{n}")
 }
 
-/// Hands the orchestrator an emitter while the test keeps a handle on what it
-/// captured.
 struct Shared(Arc<CapturingEmitter>);
 
 impl EventEmitter for Shared {
@@ -111,7 +104,6 @@ async fn sql(fixture: &Fixture, sql: &str) -> String {
     write(fixture, &root(), "patch", Some(json!({ "sql": sql }))).await
 }
 
-/// The change report a write returns, parsed.
 fn report(rendered: &str) -> Value {
     serde_json::from_str(rendered).unwrap_or_else(|error| panic!("{error}: {rendered}"))
 }
@@ -130,7 +122,6 @@ async fn total(fixture: &Fixture, uri: &str) -> Value {
         .clone()
 }
 
-/// The one-line JSON document a `format=json` row read renders.
 fn json_document(rendered: &str) -> Value {
     let line = rendered
         .lines()
@@ -187,8 +178,6 @@ async fn a_thread_creates_appends_reads_filters_patches_and_deletes_rows_without
         json!({ "id": 1, "problem": "two-sum", "created_at": 10 })
     );
 
-    // A row patch carrying old_string/new_string edits that text in place
-    // through the shared replacement, leaving the other columns as stored.
     write(
         &fixture,
         &first,
@@ -205,9 +194,6 @@ async fn a_thread_creates_appends_reads_filters_patches_and_deletes_rows_without
     );
 }
 
-/// With no `field` on a table of several text columns, the row's text decides
-/// which column an edit means: the one column containing old_string is edited
-/// and named, and a match in several columns or in none is refused by name.
 #[tokio::test]
 async fn a_text_edit_without_field_lands_in_the_one_column_containing_old_string() {
     let fixture = fixture().await;
@@ -287,7 +273,6 @@ async fn a_text_edit_without_field_lands_in_the_one_column_containing_old_string
         "{absent}"
     );
 
-    // A near miss names the column holding the nearest text and where it differs.
     let near = write(
         &fixture,
         &row,
@@ -315,17 +300,11 @@ async fn a_text_edit_without_field_lands_in_the_one_column_containing_old_string
         "{spaced}"
     );
 
-    // Neither refusal changed the row.
     let after =
         crate::callback_fixtures::read_resource(&fixture.orch, format!("{row}?format=json")).await;
     assert_eq!(json_document(&after)["row"], json_document(&read)["row"]);
 }
 
-/// replace_all with no `field` asks for every match in the row changed, so
-/// text found in several columns is replaced in each, in one write, and the
-/// reply counts it per column. Without replace_all the same edit stays
-/// refused, a named `field` edits only that column, a single-column match
-/// reports nothing extra, and a result a JSON column rejects writes nothing.
 #[tokio::test]
 async fn replace_all_without_field_edits_every_column_containing_old_string() {
     let fixture = fixture().await;
@@ -347,7 +326,6 @@ async fn replace_all_without_field_edits_every_column_containing_old_string() {
         .as_str()
         .unwrap_or_else(|| panic!("{appended}"))
         .to_string();
-    // `note` and `refs` as stored, `refs` parsed whichever way the row renders it.
     let stored = || async {
         let read =
             crate::callback_fixtures::read_resource(&fixture.orch, format!("{row}?format=json"))
@@ -409,7 +387,6 @@ async fn replace_all_without_field_edits_every_column_containing_old_string() {
         )
     );
 
-    // Back to the text in both columns, then the correction a thread makes.
     write(
         &fixture,
         &row,
@@ -462,10 +439,6 @@ async fn replace_all_without_field_edits_every_column_containing_old_string() {
     );
 }
 
-/// A column with no declared type has no affinity: a stored `7` never equals
-/// the text `'7'`. The URI an append returns must still read, patch, and
-/// delete its row, and a filter on such a column must still match, while a
-/// text key that merely looks numeric keeps matching as text.
 #[tokio::test]
 async fn rows_of_untyped_columns_are_addressable_by_the_uri_append_returns() {
     let fixture = fixture().await;
@@ -575,7 +548,6 @@ async fn every_thread_write_emits_db_change_and_structured_writes_name_the_row()
         })
     );
 
-    // A refused write changed nothing and announces nothing.
     let before = fixture.db_changes().len();
     write(&fixture, &format!("{}/attempts/99", root()), "delete", None).await;
     assert_eq!(fixture.db_changes().len(), before);
@@ -627,14 +599,12 @@ async fn a_bulk_append_inserts_every_row_in_one_transaction_and_names_each() {
     );
     assert_eq!(total(&fixture, &format!("{commits}?format=json")).await, 3);
 
-    // One table-level announcement, not one per row.
     let announced: Vec<Value> = fixture.db_changes().split_off(before);
     assert_eq!(announced.len(), 1, "{announced:?}");
     assert_eq!(announced[0]["dbTable"], "commits");
     assert_eq!(announced[0]["action"], "insert");
     assert!(announced[0]["rowUri"].is_null(), "{announced:?}");
 
-    // A bad row anywhere rolls the whole append back and is named by index.
     let before = fixture.db_changes().len();
     write(
         &fixture,
@@ -672,7 +642,6 @@ async fn a_bulk_append_inserts_every_row_in_one_transaction_and_names_each() {
 async fn a_refused_journal_write_names_the_column_and_the_shape_that_would_work() {
     let fixture = fixture().await;
     let journal = format!("{}/journal", root());
-    // The refusal text, unescaped from the change report.
     let refusal = |rendered: String| -> String {
         report(&rendered)["failures"][0]["error"]
             .as_str()
@@ -736,8 +705,6 @@ async fn a_refused_journal_write_names_the_column_and_the_shape_that_would_work(
     );
     assert!(!unknown.contains("row conversion failed"), "{unknown}");
 
-    // Malformed JSON in `refs` fails the column's own CHECK before anything
-    // parses it, so the reply names the column and the shape that would work.
     let malformed = refusal(
         sql(
             &fixture,
@@ -757,7 +724,6 @@ async fn a_refused_journal_write_names_the_column_and_the_shape_that_would_work(
         "{missing}"
     );
 
-    // Any thread table's JSON CHECK is read the same way.
     sql(
         &fixture,
         "CREATE TABLE notes(id INTEGER PRIMARY KEY, meta TEXT CHECK (json_valid(meta) AND json_type(meta) = 'object'))",
@@ -865,7 +831,6 @@ async fn collection_patch_and_delete_change_exactly_the_rows_where_matches() {
     )
     .await;
 
-    // Reads: null and negation, a negated value passing the null rows.
     assert_eq!(
         total(
             &fixture,
@@ -946,7 +911,6 @@ async fn collection_patch_and_delete_change_exactly_the_rows_where_matches() {
     assert_eq!(announced[0]["action"], "delete");
     assert_eq!(announced[0]["dbTable"], "commits");
 
-    // Matching nothing is a count of zero, not a refusal.
     let none = report(
         &write(
             &fixture,
@@ -958,16 +922,12 @@ async fn collection_patch_and_delete_change_exactly_the_rows_where_matches() {
     );
     assert_eq!(none["applied"][0]["data"], json!({ "count": 0 }), "{none}");
 
-    // Without where= a collection write never reaches the whole table.
     for (mode, payload) in [("patch", Some(json!({ "landed_at": 1 }))), ("delete", None)] {
         write(&fixture, &commits, mode, payload).await;
     }
     assert_eq!(total(&fixture, &format!("{commits}?format=json")).await, 2);
 }
 
-/// One table schema renders one affordance block in every thread: two
-/// threads' rows of the same table, read in one batch, print it once, and only
-/// the structured spec names each row's own address.
 #[tokio::test]
 async fn same_table_rows_from_two_threads_print_one_affordance_block() {
     use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
@@ -1075,9 +1035,6 @@ async fn same_table_rows_from_two_threads_print_one_affordance_block() {
     assert!(!row_uris(first).is_empty() && !row_uris(second).is_empty());
 }
 
-/// A row read prints the short form, typed per column, naming its own address
-/// as the full contract; rereading that address with `affordance=full`
-/// returns exactly the full block the producer built.
 #[tokio::test]
 async fn a_rows_short_block_names_the_address_that_returns_its_full_block() {
     use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
@@ -1183,7 +1140,6 @@ async fn the_application_database_reads_rows_and_refuses_every_write() {
         }
     }
 
-    // The thread store's structured write forms are refused the same way.
     let filtered = format!("cairn://db/projects?where=key={PROJECT}");
     for (target, mode, payload) in [
         (
@@ -1215,7 +1171,6 @@ fn thread_id(fixture: &Fixture) -> String {
     format!("thread-{}", fixture.run)
 }
 
-/// Ten live headlines, ids 1 to 10, the store's cap.
 async fn ten_headlines(fixture: &Fixture) {
     let rows: Vec<Value> = (1..=10)
         .map(|n| json!({ "line": format!("Line {n} of ten"), "ref": "cairn://p/thread-rows/1" }))
@@ -1232,7 +1187,6 @@ async fn ten_headlines(fixture: &Fixture) {
     assert_eq!(written["applied"][0]["data"]["count"], 10, "{written}");
 }
 
-/// The operator's cursor, as his app would leave it.
 async fn read_through(fixture: &Fixture, id: i64) {
     fixture
         ._db
@@ -1282,9 +1236,6 @@ fn seconds_from_now(stamp: &str) -> i64 {
         - chrono::Utc::now().timestamp()
 }
 
-/// The cap's retirement lives in the insert path, which reads the operator's
-/// cursor, so a store written before it gets it with no schema change; its
-/// migration 0008 only rewords the trigger SQL inserts meet.
 #[tokio::test]
 async fn an_append_past_the_cap_retires_the_oldest_read_headline_on_an_existing_store() {
     let fixture = fixture().await;
@@ -1356,7 +1307,6 @@ async fn an_append_past_the_cap_with_every_headline_unread_is_refused_naming_the
     );
     assert_eq!(live_ids(&fixture).await, (1..=10).collect::<Vec<_>>());
 
-    // SQL meets the store's own cap, which names the same retirement.
     let sql_refusal = sql(
         &fixture,
         "INSERT INTO headlines(line, ref) VALUES ('x', 'cairn://p/thread-rows/1')",

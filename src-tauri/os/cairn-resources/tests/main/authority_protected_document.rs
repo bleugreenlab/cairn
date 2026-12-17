@@ -1,12 +1,3 @@
-//! Every structured carrier that would reach the workspace configuration
-//! document converges on the same answer.
-//!
-//! The residual CAIRN-3803 shipped was that the authority gate matched resource
-//! *syntax*: `cairn://settings` and `cairn://mcp` were adjudicated, and a
-//! `file:` write to the same bytes was not. Which URI an agent happened to use
-//! decided whether workspace capability could change without approval. These
-//! tests pin that the carrier no longer decides.
-
 use std::sync::Arc;
 
 use crate::common::orchestrator;
@@ -28,7 +19,6 @@ fn write_request(changes: serde_json::Value) -> McpCallbackRequest {
     }
 }
 
-/// Every file mode, aimed at the configuration document by absolute path.
 #[tokio::test]
 async fn no_file_mode_can_write_the_configuration_document() {
     let (temp, db) = crate::common::migrated_db().await;
@@ -69,9 +59,6 @@ async fn no_file_mode_can_write_the_configuration_document() {
     }
 }
 
-/// A unified-patch envelope carries its own paths and is addressed at the bare
-/// worktree root, so a check that only looked at the item's target would miss
-/// it entirely.
 #[tokio::test]
 async fn a_unified_patch_envelope_cannot_smuggle_the_document_in() {
     let (temp, db) = crate::common::migrated_db().await;
@@ -100,9 +87,6 @@ async fn a_unified_patch_envelope_cannot_smuggle_the_document_in() {
     );
 }
 
-/// A batch is refused whole. Preparation runs over every item before any of
-/// them applies, so a protected write cannot ride in behind an innocuous one
-/// that has already landed.
 #[tokio::test]
 async fn a_mixed_batch_is_refused_before_anything_applies() {
     let (temp, db) = crate::common::migrated_db().await;

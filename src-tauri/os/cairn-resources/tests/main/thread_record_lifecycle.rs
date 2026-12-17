@@ -1,23 +1,3 @@
-//! End-to-end proof that a thread keeps its record in its own database, driven
-//! through the real `write` and read dispatchers.
-//!
-//! A thread's authored record is the `intent` row and the `journal` of its
-//! store (thread migration 0005), written through the row grammar a thread
-//! already uses for its own tables. This exercises that end to end:
-//!
-//! - the starter tables are listed first and labelled cairn-owned, the intent
-//!   row patches and stamps itself, it cannot be deleted, and DDL against
-//!   either table is refused;
-//! - a journal append takes `refs` as a plain array, a kind the CHECK does not
-//!   know is refused, and patching a `resolution` retires an open row;
-//! - a thread session keeps no artifacts: a write to `cairn:~/arc` or any other
-//!   artifact name is refused with where the record lives, and the arc's old
-//!   address reads as that refusal followed by its last version as history;
-//! - the boot import moves an arc's intent into the intent row;
-//! - SQL naming the retired `_cairn_rulings` table is refused with the tenets
-//!   message on both surfaces, and a migrated ruling's rationale renders
-//!   byte-exact on its tenet.
-
 use crate::common;
 
 use cairn_core::tenets::{AnswerSource, NewTenet, TenetOrigin, TenetStatus};
@@ -27,9 +7,8 @@ use serde_json::json;
 const PROJECT: &str = "rec";
 const THREAD: &str = "library";
 
-/// A project and a thread whose session job has a live run, so writes act in
-/// the thread. Each test names its own run, and with it its own thread id and
-/// store: the store redirect is a process-wide map keyed by thread id.
+// WHY: the thread store redirect is a process-wide map keyed by thread id, so each test names its
+// own run and thread.
 async fn fixture(
     run: &str,
 ) -> (
@@ -139,8 +118,6 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
 
     for (target, lead) in [
         ("cairn:~/arc", "`cairn:~/arc` is retired."),
-        // A bare segment under a thread names a child thread (tenet 1510), so
-        // the artifact address a session reaches for is its generic one.
         ("cairn:~/artifact", "A thread keeps no artifacts"),
     ] {
         let refused = crate::callback_fixtures::change_resource_as_run(
@@ -165,7 +142,6 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
             .await;
     assert!(read.contains("The old direction"), "{read}");
 
-    // The boot import moves that arc into the intent row nobody has written.
     let report = cairn_core::threads::intent_import::import_arc_intents(&orch.db).await;
     assert!(report.errors.is_empty(), "{:?}", report.errors);
     assert_eq!(report.intents, 1);
@@ -173,10 +149,6 @@ async fn a_thread_session_keeps_no_artifacts_and_its_arc_reads_as_history() {
     assert!(intent.contains("The old direction"), "{intent}");
 }
 
-/// A migrated ruling's rationale is the expensive half — the argument in the
-/// terms it was actually argued — and a real one runs to several paragraphs. It
-/// must survive the move into a tenet byte-exact, and the ruling's old slug must
-/// still address it.
 #[tokio::test]
 async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
     let run = "r-fidelity";
@@ -192,8 +164,6 @@ async fn a_migrated_rulings_multi_paragraph_rationale_renders_byte_exact() {
         slug: Some("retry-needs-a-representable-failure".into()),
         statement: "A retry wrapper is a no-op unless the failure it retries is representable"
             .into(),
-        // The shape migration 0363 leaves: the rationale in its column, with the
-        // copy an earlier import left in `legacy` still there.
         rationale: Some(rationale.to_string()),
         status: TenetStatus::Approved,
         verdict: Some(cairn_core::tenets::Verdict::Yes),

@@ -26,22 +26,17 @@ async fn reads_skill_collection_root_and_subpaths() {
     let cfg = config_dir(&temp);
 
     write_workspace_skill(&cfg, "testing", "Test patterns", "Run the tests.");
-    // Add a references file to exercise directory listing + file content.
     let refs = cfg.join("skills/testing/references");
     std::fs::create_dir_all(&refs).unwrap();
     std::fs::write(refs.join("a.md"), "reference body").unwrap();
 
-    // Collection lists the skill with a workspace link.
     let collection = read(&orch, "cairn://skills").await;
     assert!(collection.contains("cairn://skills/testing"));
 
-    // Skill root serves the SKILL.md body inline and links the references dir,
-    // but not a SKILL.md sub-resource (it lives here) nor absent scripts/assets.
     let root = read(&orch, "cairn://skills/testing").await;
     assert!(root.contains("Run the tests."));
     assert!(root.contains("cairn://skills/testing/references"));
 
-    // references/ lists entries; nested file returns content.
     let refs_listing = read(&orch, "cairn://skills/testing/references").await;
     assert!(refs_listing.contains("a.md"));
     let refs_file = read(&orch, "cairn://skills/testing/references/a.md").await;
@@ -56,7 +51,6 @@ async fn create_patch_delete_workspace_skill_via_change() {
     let (temp, _db, orch) = resource_orchestrator_fixture().await;
     let cfg = config_dir(&temp);
 
-    // Create a workspace skill on the contextual collection.
     let created = change(
         &orch,
         json!([{
@@ -73,11 +67,9 @@ async fn create_patch_delete_workspace_skill_via_change() {
     assert!(created.contains("\"applied\""), "create: {created}");
     assert!(cfg.join("skills/deploy-helper/SKILL.md").exists());
 
-    // Read it back through the resource graph.
     let root = read(&orch, "cairn://skills/deploy-helper").await;
     assert!(root.contains("Helps with deploys"));
 
-    // Patch a section of the prompt.
     let patched = change(
         &orch,
         json!([{
@@ -94,7 +86,6 @@ async fn create_patch_delete_workspace_skill_via_change() {
     assert!(body.contains("Do it carefully."));
     assert!(!body.contains("Do the thing."));
 
-    // Delete removes the directory.
     let deleted = change(
         &orch,
         json!([{
@@ -113,10 +104,8 @@ async fn explicit_project_mutation_does_not_bleed_into_workspace() {
     let (temp, _db, orch, _repo) = project_resource_fixture("proj").await;
     let cfg = config_dir(&temp);
 
-    // A skill that exists ONLY at workspace scope.
     write_workspace_skill(&cfg, "shared", "Workspace shared skill", "Body.");
 
-    // Patching via the explicit project URI must be rejected, not silently rewrite workspace.
     change(
         &orch,
         json!([{
@@ -132,7 +121,6 @@ async fn explicit_project_mutation_does_not_bleed_into_workspace() {
         "workspace untouched: {body}"
     );
 
-    // Deleting via the explicit project URI must be rejected and leave workspace intact.
     change(
         &orch,
         json!([{
@@ -154,7 +142,6 @@ async fn project_scoped_skill_create_read_patch_delete_roundtrip() {
 
     let skill_md = repo.join(".cairn/skills/builder-helper/SKILL.md");
 
-    // Create a project-scoped skill.
     let created = change(
         &orch,
         json!([{
@@ -171,13 +158,10 @@ async fn project_scoped_skill_create_read_patch_delete_roundtrip() {
     assert!(created.contains("\"applied\""), "create: {created}");
     assert!(skill_md.exists(), "project skill file should exist");
 
-    // Read it back via the explicit project URI; the body is served inline and
-    // package links must be project-scoped (no SKILL.md sub-resource).
     let root = read(&orch, "cairn://p/proj/skills/builder-helper").await;
     assert!(root.contains("Project helper"), "root: {root}");
     assert!(root.contains("Original."), "root body: {root}");
 
-    // Patch a section.
     let patched = change(
         &orch,
         json!([{
@@ -194,7 +178,6 @@ async fn project_scoped_skill_create_read_patch_delete_roundtrip() {
         "body: {body}"
     );
 
-    // Delete it.
     let deleted = change(
         &orch,
         json!([{

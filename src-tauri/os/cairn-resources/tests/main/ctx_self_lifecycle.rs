@@ -1,18 +1,3 @@
-//! End-to-end proof of the `context-self` living-doc lifecycle, driven through
-//! the real `write` verb dispatcher (`handle_write`). The recipe is loaded from
-//! the authored fixture `fixtures/ctx-self-proof.yaml`, so the test proves an
-//! actual recipe-file (with a `context-self` edge that round-trips through the
-//! recipe format) drives the lifecycle. Its single agent owns BOTH a terminal
-//! `context-out` artifact (`summary`, user-gated) AND a `context-self` living
-//! doc (`scratch`, auto). The test proves:
-//!
-//! - a ctx-self doc can be created and patched repeatedly mid-run;
-//! - each ctx-self write keeps its own per-`(job, name)` version chain and never
-//!   advances the job (it stays Blocked while the terminal output is missing);
-//! - a ctx-self doc is addressable as a named resource;
-//! - the terminal `context-out` artifact independently gates (user-confirm) and
-//!   advances the job on approve, leaving the ctx-self chain untouched.
-
 use crate::common;
 
 use std::collections::HashMap;
@@ -26,13 +11,7 @@ use cairn_core_base::storage::{DbError, LocalDb, RowExt};
 use cairn_db::turso::params;
 use serde_json::json;
 
-/// Load the authored proof recipe, validate it, and build the execution snapshot
-/// the run advances against. Returns the snapshot JSON plus the worker agent's
-/// node id (import remaps node ids to fresh UUIDs, so the seeded job's
-/// `recipe_node_id` must be the imported id, not the YAML's `worker-1`).
 fn proof_snapshot(summary_policy: &str) -> (String, String) {
-    // Only the terminal `summary` node is user-gated in the fixture; the
-    // living `scratch` doc is auto either way.
     let yaml = include_str!("../fixtures/ctx-self-proof.yaml").replace(
         "confirmPolicy: user",
         &format!("confirmPolicy: {summary_policy}"),
@@ -51,8 +30,6 @@ fn proof_snapshot(summary_policy: &str) -> (String, String) {
         .find(|n| n.node_type == RecipeNodeType::Agent)
         .map(|n| n.id.clone())
         .expect("worker agent node");
-    // The `context-self` edge must survive import to the snapshot the runtime
-    // reads, or the write handler could never route a ctx-self write.
     assert!(
         recipe
             .edges
@@ -82,11 +59,6 @@ fn proof_snapshot(summary_policy: &str) -> (String, String) {
     (snapshot.to_json().unwrap(), worker_id)
 }
 
-/// Seed project/issue/execution/job + a completed worker turn so job status
-/// derives off the gate (not an in-flight turn). Project id is fixed to `p-1` to
-/// match the snapshot's trigger context; key `CSL` is the URI namespace. The
-/// job's `recipe_node_id` is the imported worker node id; its `uri_segment`
-/// stays `worker` (the URI path the agent addresses).
 async fn seed(db: &LocalDb) {
     seed_with(db, "user").await;
 }
@@ -99,15 +71,12 @@ async fn seed_with(db: &LocalDb, summary_policy: &str) {
         Box::pin(async move {
             conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-1','W',1,1)", ()).await?;
             conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-1','w-1','P','csl','/tmp/p',1,1)", ()).await?;
-            // Thread `lead` filed the issue, so it is the gate owner that may
-            // confirm the worker's terminal output.
             conn.execute("INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at) VALUES ('thread-lead','p-1','lead','active','none',1,1)", ()).await?;
             conn.execute("INSERT INTO jobs (id, project_id, thread_id, node_name, status, uri_segment, created_at, updated_at) VALUES ('job-lead','p-1','thread-lead','Thread','running','thread',1,1)", ()).await?;
             conn.execute("INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at) VALUES ('run-lead','p-1','job-lead','live',1,1)", ()).await?;
             conn.execute("INSERT INTO issues (id, project_id, number, title, status, attention, parent_thread_id, parent_job_id, created_at, updated_at) VALUES ('i-1','p-1',1,'T','active','none','thread-lead','job-lead',1,1)", ()).await?;
             conn.execute("INSERT INTO executions (id, recipe_id, issue_id, project_id, status, started_at, seq, snapshot) VALUES ('exec-1','recipe-1','i-1','p-1','running',1,1,?1)", (snapshot.as_str(),)).await?;
             conn.execute("INSERT INTO jobs (id, execution_id, recipe_node_id, issue_id, project_id, status, uri_segment, node_name, created_at, updated_at) VALUES ('job-worker','exec-1',?1,'i-1','p-1','running','worker','worker',1,1)", (worker_id.as_str(),)).await?;
-            // An execution derives `complete` only once a job of it has run.
             conn.execute("INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at) VALUES ('run-worker','p-1','job-worker','live',1,1)", ()).await?;
             conn.execute("INSERT INTO sessions (id, job_id, backend, status, sequence, created_at, updated_at) VALUES ('s-1','job-worker','codex','open',1,1,1)", ()).await?;
             conn.execute("INSERT INTO turns (id, session_id, job_id, sequence, state, start_reason, created_at, ended_at, updated_at) VALUES ('t-1','s-1','job-worker',1,'complete','initial',1,2,2)", ()).await?;
@@ -160,13 +129,11 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     let scratch_uri = "cairn://p/csl/1/1/worker/scratch";
     let summary_uri = "cairn://p/csl/1/1/worker/summary";
 
-    // --- ctx-self living doc: create then patch repeatedly -----------------
     crate::callback_fixtures::change_resource(
         &orch,
         write_to(scratch_uri, "create", json!({"note": "v1"})),
     )
     .await;
-    // A ctx-self write never advances the job: terminal output still missing.
     assert_eq!(job_status(&db).await, "blocked");
 
     crate::callback_fixtures::change_resource(
@@ -183,13 +150,9 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     .await;
     assert_eq!(job_status(&db).await, "blocked");
 
-    // Per-name version chain: scratch owns [1,2,3]; the terminal name has none.
     assert_eq!(versions(&db, "scratch").await, vec![1, 2, 3]);
     assert!(versions(&db, "summary").await.is_empty());
 
-    // Addressable as a named resource; patch is a shallow per-key merge, so the
-    // first-create `note` plus the later `extra` both survive, with `note`
-    // overwritten by v3.
     let rendered = crate::callback_fixtures::read_resource(&orch, scratch_uri).await;
     assert!(
         rendered.contains("v3"),
@@ -197,18 +160,13 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
     );
     assert!(rendered.contains("more"), "merged key survives: {rendered}");
 
-    // --- terminal output: gates on user-confirm, then advances -------------
     crate::callback_fixtures::change_resource(
         &orch,
         write_to(summary_uri, "create", json!({"result": "done"})),
     )
     .await;
-    // Terminal present but unconfirmed -> still Blocked.
     assert_eq!(job_status(&db).await, "blocked");
 
-    // The filing thread confirms the gate (the reserved `confirmed` key on a
-    // patch).
-    // The lead reads the report it confirms.
     crate::callback_fixtures::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
     crate::callback_fixtures::change_resource_as_run(
         &orch,
@@ -216,24 +174,17 @@ async fn ctx_self_living_doc_lifecycle_alongside_terminal_gate() {
         Some("run-lead"),
     )
     .await;
-    // The terminal output advances the job.
     assert_eq!(job_status(&db).await, "complete");
 
-    // The ctx-self chain is untouched by the terminal lifecycle.
     assert_eq!(versions(&db, "scratch").await, vec![1, 2, 3]);
     assert_eq!(versions(&db, "summary").await, vec![1]);
 
-    // The recipe has no `pr` node and `summary` ends it, so it is a report:
-    // the gate owner's confirmation resolves the issue done, recording it.
     let (status, via, uri) = resolution_after_drain(&db).await;
     assert_eq!(status, "done");
     assert_eq!(via.as_deref(), Some("confirmation"));
     assert_eq!(uri.as_deref(), Some(summary_uri));
 }
 
-/// The issue's status and done record once the report drain has settled. The
-/// drain runs detached after the execution's projection publishes, so this
-/// polls briefly rather than assuming it already ran.
 async fn resolution_after_drain(db: &LocalDb) -> (String, Option<String>, Option<String>) {
     let read = || async {
         db.read(|conn| {
@@ -261,9 +212,6 @@ async fn resolution_after_drain(db: &LocalDb) -> (String, Option<String>, Option
     read().await
 }
 
-/// `status:"done"` on an issue whose report waits on its gate is that gate's
-/// confirmation: the producing node may not give it, and is refused naming who
-/// may; the gate owner's patch confirms the report and resolves the issue done.
 #[tokio::test]
 async fn status_done_confirms_a_pending_report_only_for_its_gate_owner() {
     let (temp, db) = common::migrated_db().await;
@@ -290,7 +238,6 @@ async fn status_done_confirms_a_pending_report_only_for_its_gate_owner() {
         common::scalar_text_by_id(&db, "SELECT status FROM issues WHERE id = ?1", "i-1").await;
     assert_ne!(status.as_deref(), Some("done"));
 
-    // Resolving done confirms the report, so the gate owner must have read it.
     let unread = crate::callback_fixtures::change_resource_as_run(
         &orch,
         write_to(issue_uri, "patch", json!({"status": "done"})),
@@ -320,11 +267,6 @@ async fn status_done_confirms_a_pending_report_only_for_its_gate_owner() {
     assert_eq!(uri.as_deref(), Some(summary_uri));
 }
 
-/// An artifact read tells the node's declared output, a declared context
-/// document, and a name the node does not declare apart, in both the body and
-/// the affordance. The undeclared name keeps its create offer (a second name
-/// beside the output is a designed capability), attributed to the schema it
-/// borrows, and a write there neither gates nor hands off.
 #[tokio::test]
 async fn artifact_reads_tell_declared_names_from_unknown_ones() {
     let (temp, db) = common::migrated_db().await;
@@ -348,9 +290,6 @@ async fn artifact_reads_tell_declared_names_from_unknown_ones() {
     assert!(reread.contains("borrowed-shape-proof"), "{reread}");
 }
 
-/// Whether execution `exec-1` still holds a run-queue seat: the queue keeps
-/// only executions `live_execution_sql!` admits, which a resolved issue's are
-/// not.
 async fn execution_is_live(db: &LocalDb) -> bool {
     common::query_i64(
         db,
@@ -370,8 +309,6 @@ async fn issue_status(db: &LocalDb) -> String {
         .unwrap()
 }
 
-/// Under `auto` the handoff is the confirmation: writing the report resolves
-/// the issue done with no review, records it, and frees the queue seat.
 #[tokio::test]
 async fn an_auto_report_resolves_its_issue_done_at_handoff_and_leaves_the_queue() {
     let (temp, db) = common::migrated_db().await;
@@ -397,9 +334,6 @@ async fn an_auto_report_resolves_its_issue_done_at_handoff_and_leaves_the_queue(
     );
 }
 
-/// A report confirmed while another branch of its execution is still running
-/// keeps its intent, and resolves when that branch finishes last, even though
-/// no job's status moves in the sweep that completes the execution.
 #[tokio::test]
 async fn a_report_confirmed_first_resolves_when_a_non_job_branch_finishes_last() {
     let (temp, db) = common::migrated_db().await;
@@ -419,7 +353,6 @@ async fn a_report_confirmed_first_resolves_when_a_non_job_branch_finishes_last()
         write_to(summary_uri, "create", json!({"result": "findings"})),
     )
     .await;
-    // The lead reads the report it confirms.
     crate::callback_fixtures::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
     crate::callback_fixtures::change_resource_as_run(
         &orch,
@@ -450,10 +383,6 @@ async fn a_report_confirmed_first_resolves_when_a_non_job_branch_finishes_last()
     assert_eq!(uri.as_deref(), Some(summary_uri));
 }
 
-/// The gate sweep's drain resolves an intent no sweep hook saw (a host that
-/// stopped between the confirmation and the drain), and resolves nothing that
-/// carries no intent: an issue already finished with a confirmed report before
-/// `done` existed stays as it is.
 #[tokio::test]
 async fn the_drain_resolves_recorded_intent_and_never_backfills() {
     let (temp, db) = common::migrated_db().await;
@@ -469,8 +398,6 @@ async fn the_drain_resolves_recorded_intent_and_never_backfills() {
         ),
     )
     .await;
-    // The shape an issue finished before this change has: its report
-    // confirmed, its work complete, and no recorded intent.
     db.execute_script(
         "UPDATE artifacts SET confirmed = 1 WHERE job_id = 'job-worker' AND output_name = 'summary';
          UPDATE jobs SET status = 'complete' WHERE id = 'job-worker';
@@ -497,8 +424,6 @@ async fn the_drain_resolves_recorded_intent_and_never_backfills() {
     assert_eq!(via.as_deref(), Some("confirmation"));
 }
 
-/// A deferred report is not confirmed, so its issue holds: nothing resolves
-/// and the execution keeps its seat.
 #[tokio::test]
 async fn a_deferred_report_holds_its_issue() {
     let (temp, db) = common::migrated_db().await;
@@ -528,10 +453,6 @@ async fn a_deferred_report_holds_its_issue() {
     assert!(execution_is_live(&db).await);
 }
 
-/// The queue tells the truth about a report: with one seat, the report's
-/// execution holds it while its report waits on review, and the entry below it
-/// is queued. Confirming the report resolves the issue done, the entry leaves,
-/// and the next one takes the seat.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_report_waits_on_review_in_its_seat_and_done_hands_the_seat_on() {
     use cairn_core::internal::execution::queue::settle;
@@ -579,8 +500,6 @@ async fn a_report_waits_on_review_in_its_seat_and_done_hands_the_seat_on() {
         "a report awaiting confirmation reads as waiting in its seat, never running: {}",
         report.state
     );
-
-    // The lead reads the report it confirms.
 
     crate::callback_fixtures::read_resource_as_run(&orch, summary_uri, Some("run-lead")).await;
 

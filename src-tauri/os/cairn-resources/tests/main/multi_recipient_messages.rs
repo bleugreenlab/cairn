@@ -1,9 +1,3 @@
-//! One direct message to several addresses (cairn/5537): stored once, one
-//! recipient row and one `direct:` push per recipient, each recipient's own
-//! mute deciding its wake, every envelope naming the others, and a reply that
-//! reaches only the address it names. Every recipient's head turn is running,
-//! so a send takes the queue path and spawns no process.
-
 use crate::common;
 
 use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -32,8 +26,6 @@ fn request(tool: &str, run_id: Option<&str>, payload: serde_json::Value) -> McpC
     }
 }
 
-/// A model-facing call under `run`, the kind that drains the run's pushes at
-/// its tool boundary.
 fn boundary(run: &str) -> McpCallbackRequest {
     let mut request = request("bogus_tool", Some(run), serde_json::json!({}));
     cairn_common::protocol::stamp_callback_origin(
@@ -43,9 +35,6 @@ fn boundary(run: &str) -> McpCallbackRequest {
     request
 }
 
-/// `alpha`, `beta`, `gamma` and `sender` on issue proj-42, execution 1, each
-/// with a running head turn; a `waiting` node that has not started; and node
-/// `done` on issue 43, which is closed.
 async fn seed(db: &LocalDb) {
     let mut script = String::from(
         "INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at)
@@ -87,9 +76,6 @@ async fn setup() -> (tempfile::TempDir, Orchestrator) {
     (temp, orch)
 }
 
-/// Append to `target` through the write path, from `sender_run` (`None` is
-/// the operator), and return what the sender is told: the applied summary, or
-/// the refusal.
 async fn send(
     orch: &Orchestrator,
     sender_run: Option<&str>,
@@ -115,7 +101,6 @@ async fn send(
             .collect::<Vec<_>>()
             .join("\n")
     };
-    // The report itself follows, for whatever the two fields do not carry.
     [told("applied", "summary"), told("failures", "error"), raw].join("\n")
 }
 
@@ -135,7 +120,6 @@ async fn counts(db: &LocalDb) -> (i64, i64, i64) {
     )
 }
 
-/// The address of the one direct message stored: its number.
 async fn only_message_uri(db: &LocalDb) -> String {
     let number = db
         .query_one(
@@ -148,7 +132,6 @@ async fn only_message_uri(db: &LocalDb) -> String {
     format!("cairn://p/proj/messages/{number}")
 }
 
-/// `(recipient job, wake)` of each `direct:` push.
 async fn direct_pushes(db: &LocalDb) -> Vec<(String, String)> {
     db.query_all(
         "SELECT recipient, wake FROM attention_pushes WHERE key LIKE 'direct:%' ORDER BY recipient"
@@ -201,9 +184,6 @@ async fn drained(orch: &Orchestrator, run: &str) -> String {
         .join("\n")
 }
 
-/// One append to alpha with beta and gamma in `cc` stores one message, three
-/// recipient rows in the order named and three pushes, and each recipient's
-/// envelope names exactly the other two and cites the message.
 #[tokio::test(flavor = "current_thread")]
 async fn one_append_to_three_addresses_stores_one_message_and_wakes_each_once() {
     let (_temp, orch) = setup().await;
@@ -267,8 +247,6 @@ async fn one_append_to_three_addresses_stores_one_message_and_wakes_each_once() 
     }
 }
 
-/// A recipient that muted the sender is not woken and records why, while the
-/// others are; `escalate:true` is `interrupt`, which wakes through a mute.
 #[tokio::test(flavor = "current_thread")]
 async fn each_recipient_s_own_mute_decides_its_wake() {
     let (_temp, orch) = setup().await;
@@ -322,11 +300,6 @@ async fn each_recipient_s_own_mute_decides_its_wake() {
     );
 }
 
-/// The message is stored before anyone is woken, so a slow wake cannot hold
-/// the sender's reply. Here the cc'd `gamma` is idle and its resume blocks on
-/// its launch lock, as a resume stuck for minutes in its launch funnel did. The
-/// escalated send replies at once, saying `gamma` is being woken, and the wake
-/// carries on detached: once the lock frees, `gamma` takes a turn.
 #[tokio::test(flavor = "current_thread")]
 #[expect(
     clippy::await_holding_lock,
@@ -381,8 +354,6 @@ async fn a_slow_wake_does_not_hold_the_reply_and_still_delivers() {
     }
 }
 
-/// A sender who asks for `passive` wakes no one and is told so, not that every
-/// recipient muted it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_passive_send_is_reported_as_passive_not_as_a_mute() {
     let (_temp, orch) = setup().await;
@@ -413,7 +384,6 @@ async fn a_passive_send_is_reported_as_passive_not_as_a_mute() {
     );
 }
 
-/// A recipient's reply names one address, the sender's, and wakes only it.
 #[tokio::test(flavor = "current_thread")]
 async fn a_reply_wakes_only_the_sender() {
     let (_temp, orch) = setup().await;
@@ -445,8 +415,6 @@ async fn a_reply_wakes_only_the_sender() {
     assert_eq!(woken, ["job-sender"]);
 }
 
-/// Every bad address refuses the whole append, naming each one, and nothing
-/// is stored.
 #[tokio::test(flavor = "current_thread")]
 async fn an_unresolvable_cc_refuses_the_append_with_nothing_stored() {
     let (_temp, orch) = setup().await;
@@ -472,8 +440,6 @@ async fn an_unresolvable_cc_refuses_the_append_with_nothing_stored() {
     )
     .await;
 
-    // `done` is on a resolved issue, which is no failure: it would have been
-    // recorded on that issue's log, but the refused send records nothing.
     assert!(
         reply.contains("4 of the 8 addresses cannot receive this message"),
         "{reply}"
@@ -504,9 +470,6 @@ async fn an_unresolvable_cc_refuses_the_append_with_nothing_stored() {
     assert_eq!(counts(&db).await, before, "nothing was stored");
 }
 
-/// A cc naming an agent on a resolved issue is no reason to refuse the send:
-/// the live recipients get the message, the resolved issue's log records it
-/// once, and the reply names the address that went to the log.
 #[tokio::test(flavor = "current_thread")]
 async fn a_cc_on_a_resolved_issue_is_recorded_on_its_log_and_the_rest_are_delivered() {
     let (_temp, orch) = setup().await;
@@ -557,9 +520,6 @@ async fn a_cc_on_a_resolved_issue_is_recorded_on_its_log_and_the_rest_are_delive
     );
 }
 
-/// Each recipient's `/messages` shows the message once with all three
-/// recipients and its citable address, and so does the sender's; the address
-/// reads as the message with its recipient list.
 #[tokio::test(flavor = "current_thread")]
 async fn every_recipient_s_history_and_the_message_uri_show_the_recipient_list() {
     let (_temp, orch) = setup().await;

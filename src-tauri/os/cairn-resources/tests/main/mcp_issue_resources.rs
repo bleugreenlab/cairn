@@ -233,11 +233,6 @@ async fn node_and_task_resources_resolve_by_stored_uri_segment() {
     .starts_with("task artifact"));
 }
 
-/// A model-facing read cut inside one overlong line of a markdown artifact
-/// offers a `char_offset` continuation, and following each one resumes exactly
-/// where the shown text stopped until the line is delivered: the view applies
-/// `char_offset` itself, so the artifact producer's strict parameter check
-/// never sees it.
 #[tokio::test]
 async fn a_char_offset_continuation_advances_through_a_markdown_artifact_line() {
     use cairn_common::protocol::{stamp_callback_origin, MODEL_FACING_ORIGIN};
@@ -249,8 +244,6 @@ async fn a_char_offset_continuation_advances_through_a_markdown_artifact_line() 
     let issue_id = fixture
         .insert_issue_with_status_and_time(1, "Overlong artifact line", "active", 1)
         .await;
-    // Numbered 10-byte words, so any 64 characters of the line say where they
-    // sit; half again a run-less read's budget, so the line is cut inside.
     let words = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES * 3 / 20;
     let huge: String = (0..words).map(|i| format!("{i:09} ")).collect();
     let data = format!("# Draft\n\n{huge}\nlast line");
@@ -323,11 +316,9 @@ async fn a_char_offset_continuation_advances_through_a_markdown_artifact_line() 
         };
         if !segment.char_continuation {
             if resumed_at == 0 {
-                // Whole lines ahead of the overlong one page by line.
                 target = next;
                 continue;
             }
-            // The cut moved past the overlong line onto whole lines.
             assert!(body.contains(&huge[huge.len() - 64..]), "{body}");
             break;
         }
@@ -353,11 +344,6 @@ async fn a_char_offset_continuation_advances_through_a_markdown_artifact_line() 
     );
 }
 
-/// A delegated task's `return` is the task's output, at the task's address. A
-/// node that never wrote an artifact of its own lists none, neither its named
-/// nor its generic artifact address resolves to the child's, and a confirm at
-/// the parent's address naming the child's artifact is refused instead of
-/// minting a checkpoint that resolves the parent's gate.
 #[tokio::test]
 async fn a_delegated_tasks_return_never_surfaces_as_its_parents_artifact() {
     let fixture = issue_project_fixture("mcp").await;
@@ -496,8 +482,6 @@ async fn node_summary_surfaces_activity_and_latest_assistant_line() {
                     (),
                 )
                 .await?;
-                // Two assistant turns (earlier + later) and a tool result in
-                // between; the later assistant line is the expected "Latest".
                 conn.execute(
                     "INSERT INTO events(id, run_id, sequence, timestamp, event_type, data, created_at, turn_id)
                      VALUES ('ev-1', 'run-act', 1, 10, 'assistant', '{\"content\":\"Mapping the parser flow.\"}', 10, 'turn-a')",
@@ -524,7 +508,6 @@ async fn node_summary_surfaces_activity_and_latest_assistant_line() {
 
     let summary = read_resource(&fixture.orch, "cairn://p/mcp/1/1/planner".to_string()).await;
     assert_contains_all(&summary, &["Latest: Drafting the plan now."]);
-    // The earlier assistant line is superseded, not surfaced.
     assert_not_contains_any(&summary, &["Mapping the parser flow."]);
 }
 
@@ -650,10 +633,6 @@ async fn project_issues_applies_limit_status_and_sort_filters() {
     assert_not_contains_any(&updated_output, &["Old backlog"]);
 }
 
-// --- Gated artifact resolution via `write` (CAIRN-1174) ---
-
-/// Seed an execution with a blocked `planner` job (unconfirmed `plan` artifact)
-/// and a completed `builder` job (confirmed `pr` artifact).
 async fn seed_gated_execution(db: &LocalDb, project_id: &str, issue_id: &str) {
     let project_id = project_id.to_string();
     let issue_id = issue_id.to_string();
@@ -906,8 +885,6 @@ async fn artifact_field_merge_patch_preserves_unedited_fields() {
     assert_eq!(data["summary"], "keep me");
 }
 
-/// The change report a write returned: its JSON object, ahead of any text a
-/// blocking result appends.
 fn change_report(raw: &str) -> serde_json::Value {
     serde_json::Deserializer::from_str(raw)
         .into_iter::<serde_json::Value>()
@@ -916,9 +893,6 @@ fn change_report(raw: &str) -> serde_json::Value {
         .unwrap_or_else(|| panic!("not a change report: {raw}"))
 }
 
-/// `replace` with a whole body on an existing artifact is the create that
-/// writes its next version: the same reply a create gives, plus one line
-/// saying how the mode was read.
 #[tokio::test]
 async fn artifact_replace_writes_the_next_version_and_says_so() {
     let fixture = gated_plan_artifact_fixture(
@@ -972,8 +946,6 @@ async fn artifact_replace_writes_the_next_version_and_says_so() {
     );
 }
 
-/// A `replace` with no body, or one carrying a key that acts on the artifact,
-/// is refused with what to send instead, and writes nothing.
 #[tokio::test]
 async fn artifact_replace_without_a_body_or_with_an_act_is_refused() {
     let fixture = gated_plan_artifact_fixture(
@@ -1023,7 +995,6 @@ async fn confirm_change_with_confirmed_false_is_rejected() {
         json!({ "confirmed": false }),
     )
     .await;
-    // The gate stays closed.
     assert_eq!(job_status(&fixture.db, "job-planner").await, "blocked");
 }
 
@@ -1031,9 +1002,6 @@ async fn confirm_change_with_confirmed_false_is_rejected() {
 async fn confirm_change_on_an_ungated_artifact_changes_nothing() {
     let fixture = gated_artifact_fixture("Gated plan").await;
 
-    // The builder's artifact carries the confirmed flag but its node declares
-    // no gate (the fixture has no recipe snapshot), so the confirmation is a
-    // no-op that says so and names no confirmation time it does not have.
     let result = apply_change(
         &fixture.orch,
         "cairn://p/mcp/1/1/builder/pr",
@@ -1049,8 +1017,6 @@ async fn confirm_change_on_an_ungated_artifact_changes_nothing() {
     assert_eq!(job_status(&fixture.db, "job-builder").await, "complete");
 }
 
-// --- Schema-named artifact URIs (CAIRN-1219) ---
-
 #[tokio::test]
 async fn artifact_uri_prefers_output_name_over_artifact_type() {
     let fixture = issue_project_fixture("mcp").await;
@@ -1058,9 +1024,6 @@ async fn artifact_uri_prefers_output_name_over_artifact_type() {
         .insert_issue_with_status_and_time(1, "Inherited schema", "active", 1)
         .await;
 
-    // A blocked builder whose stored artifact carries a distinct output_name
-    // (`create-pr`) and artifact_type (`pr`). The output_name is the resolved
-    // schema name and must win over the type when addressing the artifact.
     let project_id_seed = fixture.project_id.clone();
     let issue_id_seed = issue_id.clone();
     fixture.db.write(|conn| {
@@ -1098,15 +1061,9 @@ async fn artifact_uri_prefers_output_name_over_artifact_type() {
     .await;
     assert!(aliased.contains("cairn://p/mcp/1/1/builder/create-pr"));
     assert!(!aliased.contains("builder/artifact"));
-    // The generic alias and the bare artifact_type are both absent as a target.
     assert!(!aliased.contains("builder/pr\""));
 }
 
-// --- Per-name artifact chains: named reads + full listing (CAIRN-1942) ---
-
-/// Seed one complete `builder` job carrying two independent named artifact
-/// chains: `plan` (v1 -> v2) and `notes` (v1). Each addressed name is its own
-/// `output_name` identity, exactly as the write path now stores them.
 async fn seed_two_named_artifacts(fixture: &IssueProjectFixture, issue_id: &str) {
     let project_id = fixture.project_id.clone();
     let issue_id = issue_id.to_string();
@@ -1162,23 +1119,18 @@ async fn every_named_artifact_is_listed_and_reads_its_own_chain_latest() {
     seed_two_named_artifacts(&fixture, &issue_id).await;
 
     let summary = read_resource(&fixture.orch, "cairn://p/mcp/1/1/builder".to_string()).await;
-    // Both named chains surface at their canonical, schema-named URIs.
     assert!(summary.contains("cairn://p/mcp/1/1/builder/plan"));
     assert!(summary.contains("cairn://p/mcp/1/1/builder/notes"));
 
-    // The `plan` read returns the plan chain's latest version (v2), never notes.
     let plan = read_resource(&fixture.orch, "cairn://p/mcp/1/1/builder/plan".to_string()).await;
     assert!(plan.contains("plan two"), "unexpected: {plan}");
     assert!(!plan.contains("plan one"));
     assert!(!plan.contains("notes one"));
 
-    // The `notes` read returns its own chain, independent of plan.
     let notes = read_resource(&fixture.orch, "cairn://p/mcp/1/1/builder/notes".to_string()).await;
     assert!(notes.contains("notes one"), "unexpected: {notes}");
     assert!(!notes.contains("plan two"));
 }
-
-// --- Issue create + optional execution start (CAIRN-1192) ---
 
 #[tokio::test]
 async fn issue_create_result_carries_structured_issue_ref() {
@@ -1205,9 +1157,6 @@ async fn issue_create_result_carries_structured_issue_ref() {
         0
     );
 
-    // The write result's applied[].data carries the created issue's identifiers
-    // so transcript renderers can build a drag target without parsing the
-    // human-readable summary.
     let report: serde_json::Value =
         serde_json::from_str(&result).expect("change result should be JSON");
     let applied = report
@@ -1229,9 +1178,6 @@ async fn issue_create_result_carries_structured_issue_ref() {
 async fn issue_create_with_execution_creates_issue_then_surfaces_start_failure() {
     let fixture = issue_project_fixture("mcp").await;
 
-    // No recipe config exists in the temp config dir, so the start fails — but
-    // the issue must already be durable, and the failure must name the
-    // executions collection so the caller can retry the start.
     apply_change(
         &fixture.orch,
         &fixture.project_issues_uri(),
@@ -1258,9 +1204,6 @@ async fn issue_create_with_execution_creates_issue_then_surfaces_start_failure()
 async fn issue_create_rejects_malformed_execution_before_creating() {
     let fixture = issue_project_fixture("mcp").await;
 
-    // Anything but `true` or an object is rejected at parse time, before the
-    // issue row is written — a malformed spec must not leave a half-created
-    // issue behind.
     apply_change(
         &fixture.orch,
         &fixture.project_issues_uri(),
@@ -1269,8 +1212,6 @@ async fn issue_create_rejects_malformed_execution_before_creating() {
     )
     .await;
 
-    // `execution: true` with no defaultRecipe is refused naming the setting,
-    // also before the issue exists.
     apply_change(
         &fixture.orch,
         &fixture.project_issues_uri(),
@@ -1279,7 +1220,6 @@ async fn issue_create_rejects_malformed_execution_before_creating() {
     )
     .await;
 
-    // A non-string field inside execution is likewise rejected.
     apply_change(
         &fixture.orch,
         &fixture.project_issues_uri(),

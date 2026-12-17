@@ -1,8 +1,3 @@
-//! The pr_actions tests that need more than the PR host: those that reach the
-//! resource surface, and those whose resolution cascade stops a live terminal
-//! through the callback surface. The rest stay in cairn-pr's
-//! `tests/main/pr_actions.rs`.
-
 use crate::common;
 use crate::pr_actions_fixtures::*;
 use cairn_core_base::jj;
@@ -12,19 +7,6 @@ use cairn_db::turso::params;
 use cairn_pr::actions;
 use std::process::Command;
 
-/// The composed public merge: the PR artifact's `action:merge` patch, through
-/// the same write handler an agent or the operator calls. Origin accepts the
-/// landing, and the store then refuses to record it, so the store's `main` is
-/// left stale. That fault comes from an origin `post-receive` hook, which runs
-/// only after receive-pack accepted the update: it writes an unreadable
-/// unrecorded-recovery marker, and the post-push writer admission refuses on
-/// it. The caller must still be told the merge LANDED, and the issue must
-/// settle. That settlement covers the full live-work mix and an open check
-/// request the producer filed. The request is cancelled and reported by its
-/// canonical URI, and the caller and the issue's `Resolved` attention fact
-/// receive the one same report. The control is an open request filed from
-/// another issue's node: the settlement census never enumerates it, so it
-/// stays queued and uncancelled, and neither copy of the report names it.
 #[cfg(unix)]
 #[tokio::test]
 async fn public_merge_artifact_settles_an_open_check_request_when_origin_lands_but_local_recording_fails(
@@ -32,13 +14,6 @@ async fn public_merge_artifact_settles_an_open_check_request_when_origin_lands_b
     composed_public_merge(false).await;
 }
 
-/// The control for the composed merge: the same fixture, merge and fault with
-/// the producer's request made uncancellable by a test-only trigger that
-/// ignores every update to its row. Each detector the composed test relies on
-/// must see the missing cancellation independently: the row stays queued with
-/// no cancel recorded, and neither the caller's report nor the resolution
-/// fact's carries the `cancelled` entry. Both name the request as cleanup
-/// pending instead.
 #[cfg(unix)]
 #[tokio::test]
 async fn public_merge_artifact_control_detects_a_disabled_check_request_cancellation() {
@@ -66,8 +41,6 @@ async fn composed_public_merge(disable_cancel: bool) {
     let job = create_job_with_execution(&db, &project, &issue, Some("exec-gh")).await;
     let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
     let (task, queued) = attach_merge_live_work(&db, &project, &issue, &job).await;
-    // The completed producer is the requester: it is never stopped, so only
-    // the resolution's own request settlement can cancel its request.
     let other_issue = create_issue(&db, &project, 2).await;
     let other_job = create_job(&db, &project, &other_issue).await;
     for (id, requester) in [
@@ -83,7 +56,6 @@ async fn composed_public_merge(disable_cancel: bool) {
         .await
         .unwrap();
     }
-    // A raw insert is not a writer: give each requester the count it carries.
     cairn_db::stored_status::jobs::seed_from_sources_for_test(&db)
         .await
         .unwrap();
@@ -95,8 +67,6 @@ async fn composed_public_merge(disable_cancel: bool) {
         .await
         .unwrap();
     }
-    // Each request is addressed by the number it took within the project, in
-    // the order inserted above.
     let request_uri = "cairn://p/gh/check-requests/1";
     let control_uri = "cairn://p/gh/check-requests/2";
 
@@ -106,7 +76,6 @@ async fn composed_public_merge(disable_cancel: bool) {
         .respond_to("/pulls/5/reviews", empty_array_response())
         .respond_to("/check-runs", check_runs_response())
         .respond_to("/pulls/5", pr_response("closed", true));
-    // Recovery releases the landing pin once it records the landing.
     let mut git = MockGitClient::new();
     git.expect_run()
         .withf(|_, args| {
@@ -177,7 +146,6 @@ async fn composed_public_merge(disable_cancel: bool) {
         .as_str()
         .unwrap_or_else(|| panic!("the merge answers its caller: {raw}"));
 
-    // Origin took the landing; the store's own `main` was never moved to it.
     assert!(marker.exists(), "the fault fired after origin's acceptance");
     let landed = git_rev_parse(&origin, "main");
     assert_ne!(landed, base_before, "origin's `main` holds the landing");
@@ -214,7 +182,6 @@ async fn composed_public_merge(disable_cancel: bool) {
     );
     assert_merge_live_work_settled(&orch.db.local, &job, &task, &queued).await;
 
-    // The producer's request settled; the other issue's did not.
     let settled = if disable_cancel {
         "queued:0"
     } else {
@@ -255,7 +222,6 @@ async fn composed_public_merge(disable_cancel: bool) {
     );
     assert!(!reply.contains(control_uri), "{reply}");
 
-    // The issue's resolution attention fact carries the very same report.
     let mut settlement = None;
     loop {
         match attention.try_recv() {
@@ -289,8 +255,6 @@ async fn composed_public_merge(disable_cancel: bool) {
         "the caller and the resolution fact receive one report:\ncaller: {reply}\nfact: {settlement}"
     );
 
-    // Recording is left to publication-intent recovery: the intent origin
-    // accepted stays executing until the store records the landing.
     let intent = orch
         .db
         .local
@@ -467,8 +431,6 @@ async fn assert_landing_history(
     assert_eq!(restored.event.data, ARCHIVE_EVENT);
 }
 
-/// Block the background checkout repair, which runs before archive and branch
-/// retirement. The merge itself only needs the clean-checkout gate to pass.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn landed_archive_survives_public_landing_teardown() {
     let Some(bin) = common::jj_bin() else { return };
@@ -532,8 +494,6 @@ async fn landed_archive_survives_public_landing_teardown() {
     assert_landing_patch(&orch, &expected).await;
     resume_repair.send(()).unwrap();
 
-    // The source bookmark's retirement, not elapsed time, proves that the
-    // production reconciliation passed the archive step.
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         while !bookmark("feature").is_empty() {
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
@@ -607,8 +567,7 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
             ),
         );
     let mut git = MockGitClient::new();
-    // The fixture installs and imports each remote update itself. Do not let
-    // refresh's detached fetch race the deliberate second target advance.
+    // WHY: refresh's detached fetch would race the fixture's deliberate second target advance.
     git.expect_fetch_origin_branch()
         .returning(|_, _| Err("external target already installed by the fixture".to_string()));
     git.expect_remote_get_url()
@@ -654,8 +613,6 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     assert_eq!(bookmark("feature"), original_source);
     let expected = expected_landing_patch(repo.path(), &base, &landed);
     assert_landing_patch(&orch, &expected).await;
-    // A missed teardown can be retried after the sweep has already archived
-    // all full events without having a branch range.
     let db = &orch.db.local;
     db.execute(
         "UPDATE issues SET completed_at=1 WHERE id=?1",
@@ -686,8 +643,6 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
         .await,
         None,
     );
-    // Another issue still needs the old source as its PR target. Retirement
-    // must leave that bookmark in place without letting it mask this archive.
     let dependent_issue = create_issue(db, &project, 2).await;
     let dependent_job = create_job(db, &project, &dependent_issue).await;
     let dependent_mr =
@@ -701,9 +656,6 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     let ctx = actions::resolve_merge_mr_context_for_job(db, &job)
         .await
         .unwrap();
-    // Refresh records the resolution. Reconciliation is the production entry
-    // point that tears down a resolved PR's issue; the landing range is not
-    // passed in here because no Cairn publication produced one.
     let generation = db
         .query_opt_i64(
             "SELECT resolution_generation FROM issues WHERE id = ?1",
@@ -734,7 +686,6 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     );
     assert_landing_patch(&orch, &expected).await;
 
-    // With genuinely new work on that same bookmark, the node is live again.
     let workspace = config.join("feature-ws");
     std::fs::write(workspace.join("new-work.txt"), "new feature work\n").unwrap();
     jj::seal(
@@ -751,7 +702,6 @@ async fn landed_archive_survives_external_refresh_and_later_target_advance() {
     assert_landing_patch(&orch, &live_patch).await;
 }
 
-/// A merged pull request as GitHub reports it, carrying the merge commit.
 fn merged_pr_response(merge_commit: &str) -> cairn_core_base::services::HttpResponse {
     cairn_core_base::services::HttpResponse::new(
         200,
@@ -772,12 +722,6 @@ fn merged_pr_response(merge_commit: &str) -> cairn_core_base::services::HttpResp
     )
 }
 
-/// A merge made in GitHub's web UI resolves the merge request the first time a
-/// refresh sees it, exactly as a Cairn merge would: the row with GitHub's merge
-/// commit, the issue, and the `pr` node's blocked action run. The first reader
-/// here is the `pr` node itself, addressed by its action run, which owns no
-/// row and used to fail with "No merge request found". A second refresh changes
-/// nothing.
 #[tokio::test]
 async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
     let (_temp, db) = common::migrated_db().await;
@@ -815,8 +759,6 @@ async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
         section.contains("Merged by someone outside Cairn (observed on GitHub)"),
         "{section}"
     );
-    // The provenance is a short summary that links to the execution, never the
-    // execution's snapshot pasted in as JSON.
     let provenance = section
         .split("<details><summary>Resolution provenance</summary>")
         .nth(1)
@@ -902,17 +844,6 @@ async fn a_merge_made_on_github_resolves_on_refresh_exactly_once() {
     );
 }
 
-/// A real remote PR landing on the default branch lands by the store fold,
-/// published to origin by a leased fast-forward of `main`; GitHub's merge API is
-/// not a landing route, so it is not mocked here and a call to it would fail
-/// the merge. Origin and the store's `main` both name the landing, and Cairn
-/// marks the merge request merged and resolves the issue.
-///
-/// It runs within the shared stack budget (`stack_headroom`): from the public
-/// merge through the landing, the resolution and the issue's settlement
-/// cascade, the PR-action merge path is held to half of a tokio worker's
-/// stack, so growth along it fails here by name instead of aborting whichever
-/// test runs it deepest.
 #[test]
 fn merge_pr_for_job_remote_default_branch_lands_by_a_leased_push_to_origin() {
     cairn_core::internal::stack_headroom::within_budget(
@@ -935,8 +866,6 @@ async fn remote_default_branch_merge() {
     insert_github_app(&db).await;
     let project = create_project(&db, "gh", repo.path().to_str().unwrap()).await;
     let issue = create_issue(&db, &project, 1).await;
-    // A recipe-backed producing job: standalone (execution-less) jobs were
-    // retired, so resolving the PR recomputes through the job's execution sweep.
     insert_execution(&db, "exec-gh", &project, &issue).await;
     let job = create_job_with_execution(&db, &project, &issue, Some("exec-gh")).await;
     let mr = create_merge_request(&db, &job, &project, &issue, 5).await;
@@ -944,7 +873,6 @@ async fn remote_default_branch_merge() {
 
     let http = MockHttpClient::new()
         .respond_to("access_tokens", token_response())
-        // Best-effort source-branch delete + background reconcile endpoints.
         .respond_to("/git/refs/heads/feature", merge_response(200))
         .respond_to("/pulls/5/reviews", empty_array_response())
         .respond_to("/check-runs", check_runs_response())
@@ -979,9 +907,6 @@ async fn remote_default_branch_merge() {
     );
 }
 
-/// Durable admitted work must not turn a public merge into a live-work refusal.
-/// The missing executor deliberately supplies no exit proof: landing succeeds,
-/// cancellation is requested, and the response must still report cleanup pending.
 #[tokio::test]
 async fn public_local_merge_lands_before_settling_an_admitted_mutating_batch() {
     let Some(bin) = common::jj_bin() else {
@@ -1017,8 +942,6 @@ async fn public_local_merge_lands_before_settling_an_admitted_mutating_batch() {
     )
     .await
     .unwrap();
-    // The runner may have restarted while its admitted executor still works.
-    // This durable row, not a fabricated held-publication row, owns the branch.
     db.execute(
         "INSERT INTO run_batch_detached
          (request_id,job_id,run_id,commits,holds_branch,state,reason,created_ms)

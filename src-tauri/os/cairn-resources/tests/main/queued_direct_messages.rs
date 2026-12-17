@@ -1,6 +1,3 @@
-//! The queued_direct_messages tests that reach the resource surface; the rest stay in
-//! cairn-core's `tests/main/queued_direct_messages.rs`.
-
 use crate::common;
 use crate::queued_direct_messages_fixtures::*;
 use cairn_core::internal::callback::types::McpCallbackRequest;
@@ -10,7 +7,6 @@ use cairn_core_base::messages as msg_db;
 use cairn_mcp::dispatch::dispatch_tool;
 use cairn_mcp::handlers::issue_resources::handle_read_issue_resource;
 use cairn_mcp::handlers::write::handle_write;
-/// A direct from the planner to the job whose latest run is `recipient`.
 async fn insert_pending_direct(orch: &Orchestrator, recipient: &str, content: &str) -> String {
     let job = orch
         .db
@@ -45,8 +41,6 @@ async fn insert_pending_direct(orch: &Orchestrator, recipient: &str, content: &s
     msg.id
 }
 
-/// A request as a model-facing edge sends it: the only kind that claims the
-/// run's queued deliveries at its tool boundary.
 fn model_request(tool: &str, run_id: Option<&str>) -> McpCallbackRequest {
     let mut request = callback_request(tool, run_id);
     cairn_common::protocol::stamp_callback_origin(
@@ -56,10 +50,6 @@ fn model_request(tool: &str, run_id: Option<&str>) -> McpCallbackRequest {
     request
 }
 
-/// A message through the machine credential, taken the whole way from the
-/// credential's own gate through dispatch: it is stored and shown as coming from
-/// an unverified local process, never the operator or a named agent, and the
-/// recipient is told what that means.
 #[tokio::test(flavor = "current_thread")]
 async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
     let (_temp, orch) = common::test_orchestrator().await;
@@ -100,11 +90,6 @@ async fn a_machine_credential_message_reaches_its_recipient_as_unverified() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn dispatch_tool_augments_result_with_queued_direct_messages() {
-    // A direct message to a busy recipient becomes an undelivered `direct:` push;
-    // the recipient's next tool boundary drains it as a reminder, exactly once
-    // (CAIRN-1900 replaced the raw-message pull with the push queue). It rides a
-    // read that fills its client's budget: the read yields, the reminder is
-    // delivered whole, and the final text stays at or under the limit.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_dm_recipient(&orch.db.local, "proj", "running").await;
 
@@ -148,7 +133,6 @@ async fn dispatch_tool_augments_result_with_queued_direct_messages() {
         !reminder.contains("delivered by reference"),
         "a reminder that fits is delivered whole: {reminder}"
     );
-    // run-1 has no live session, so it is held to the smallest declared limit.
     let limit = cairn_common::delivery::SMALLEST_DECLARED_DELIVERY_BYTES;
     let final_bytes = cairn_common::delivery::final_text_bytes(
         &envelope.text,
@@ -161,8 +145,6 @@ async fn dispatch_tool_augments_result_with_queued_direct_messages() {
         "the read water-fills what the reminder leaves: {final_bytes}"
     );
 
-    // The push is stamped delivered by its carrying event — a second dispatch
-    // does not re-deliver it.
     let again = dispatch_tool(&orch, &request).await;
     assert!(
         !again.reminders.iter().any(|r| r.contains("hello mid-turn")),
@@ -173,9 +155,6 @@ async fn dispatch_tool_augments_result_with_queued_direct_messages() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn node_messages_append_routes_like_bare_node() {
-    // CAIRN-1329: appending to the canonical `.../NODE/messages` resource must
-    // deliver identically to the bare-node append path. Recipient turn is running,
-    // so the message queues just like the bare-node path.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_dm_recipient(&orch.db.local, "proj", "running").await;
 
@@ -205,7 +184,6 @@ async fn node_messages_append_routes_like_bare_node() {
         "append to /messages should route to direct delivery, got: {result}"
     );
 
-    // The direct message was persisted against the builder run, pending.
     latest_direct_to(&orch.db.local, "run-1")
         .await
         .expect("append to /messages should insert a direct message");
@@ -213,8 +191,6 @@ async fn node_messages_append_routes_like_bare_node() {
 
 #[tokio::test(flavor = "current_thread")]
 async fn node_messages_read_returns_directs() {
-    // CAIRN-1329: read/append symmetry — reading `.../NODE/messages` returns the
-    // node's direct-message stream.
     let (_temp, orch) = common::test_orchestrator().await;
     insert_dm_recipient(&orch.db.local, "proj", "running").await;
     let _ = insert_pending_direct(&orch, "run-1", "hello builder").await;
@@ -242,21 +218,11 @@ async fn node_messages_read_returns_directs() {
     );
 }
 
-/// Tests that ran in cairn-core's integration binary until the callback
-/// handlers they reach moved to cairn-mcp.
 mod callback_surface {
     use crate::common;
     use crate::queued_direct_messages_fixtures::*;
     use cairn_mcp::dispatch::dispatch_tool;
 
-    /// A program's call under an agent's run (`@cairn/sdk` from a procedure, a
-    /// `run` item's inline code, a service, the CLI) carries the same run id but
-    /// hands its result to a program, not the model. Claiming at its boundary
-    /// stamped the steer delivered and the SDK dropped it, so it was lost. Only a
-    /// model-facing call claims; the others leave the steer pending for it.
-    ///
-    /// The gate reads only the origin stamp, never the tool, so the calls name a
-    /// tool no handler answers and the test measures delivery alone.
     #[tokio::test(flavor = "current_thread")]
     async fn only_a_model_facing_call_claims_the_runs_queued_steer() {
         let (_temp, orch) = common::test_orchestrator().await;

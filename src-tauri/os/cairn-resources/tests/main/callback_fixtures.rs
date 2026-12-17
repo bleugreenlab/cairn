@@ -1,8 +1,3 @@
-//! Fixtures that answer a resource read or change the way an agent's `read` and
-//! `write` calls are answered, through the callback handlers in cairn-mcp. They
-//! sit beside `common` rather than in it because `common` is shared with
-//! cairn-core's own test binary, which cannot reach the callback surface.
-
 use cairn_core::internal::callback::types::McpCallbackRequest;
 use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_mcp::handlers::issue_resources::handle_read_issue_resource;

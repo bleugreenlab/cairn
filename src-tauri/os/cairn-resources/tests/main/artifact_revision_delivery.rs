@@ -1,13 +1,3 @@
-//! A plan revised after its builder launched reaches that builder.
-//!
-//! Driven through the real `write` dispatcher against the bundled build
-//! recipe: the planner writes and confirms its plan, the builder's launch
-//! inputs are composed exactly as `prepare_job` composes them (recording the
-//! version they embed), and a later patch to the plan must arrive at the
-//! builder as one queued message carrying the diff. The review node, wired to
-//! the plan through its `context-ref` port, launches with the plan's identity
-//! rather than its text.
-
 use crate::common;
 
 use std::collections::HashMap;
@@ -31,9 +21,6 @@ use tempfile::TempDir;
 
 const PLAN_URI: &str = "cairn://p/arv/1/1/planner/plan";
 
-/// The bundled build recipe as an execution snapshot, plus the imported
-/// node id of each agent keyed by its agent config (`planner`, `build`,
-/// `pr-review`). Import remaps node ids, so seeded jobs must use these.
 fn build_snapshot() -> (ExecutionSnapshot, HashMap<String, String>) {
     let file = RecipeFile::from_yaml(include_str!("../../../../packs/core/recipes/build.yaml"))
         .expect("build parses");
@@ -75,9 +62,6 @@ async fn seed(db: &LocalDb) {
     seed_with_snapshot(db, build_snapshot()).await;
 }
 
-/// Project, issue, execution, and the three agent jobs. The planner has a
-/// finished turn so its status derives from the plan gate; the builder and
-/// reviewer each have a session and a run to receive messages on.
 async fn seed_with_snapshot(
     db: &LocalDb,
     (snapshot, agents): (ExecutionSnapshot, HashMap<String, String>),
@@ -92,8 +76,6 @@ async fn seed_with_snapshot(
         Box::pin(async move {
             conn.execute("INSERT INTO workspaces (id, name, created_at, updated_at) VALUES ('w-1','W',1,1)", ()).await?;
             conn.execute("INSERT INTO projects (id, workspace_id, name, key, repo_path, created_at, updated_at) VALUES ('p-1','w-1','P','arv','/tmp/p',1,1)", ()).await?;
-            // Thread `lead` filed the issue, so it is the gate owner that
-            // confirms the plan, as a thread does before the builder launches.
             conn.execute("INSERT INTO threads (id, project_id, name, status, attention, created_at, updated_at) VALUES ('thread-lead','p-1','lead','active','none',1,1)", ()).await?;
             conn.execute("INSERT INTO jobs (id, project_id, thread_id, node_name, status, uri_segment, created_at, updated_at) VALUES ('job-lead','p-1','thread-lead','Thread','running','thread',1,1)", ()).await?;
             conn.execute("INSERT INTO runs (id, project_id, job_id, status, created_at, updated_at) VALUES ('run-lead','p-1','job-lead','live',1,1)", ()).await?;
@@ -131,8 +113,6 @@ async fn seed_with_snapshot(
     .unwrap();
 }
 
-/// A fixture orchestrator whose revision quiet period is `quiet`, so the real
-/// write path delivers within the test.
 fn orchestrator(temp: &TempDir, db: Arc<LocalDb>, quiet: Duration) -> Orchestrator {
     let search_index = Arc::new(SearchIndex::open_or_create(temp.path().join("search")).unwrap());
     let db_state = Arc::new(DbState::new(db, search_index));
@@ -152,8 +132,6 @@ async fn write(orch: &Orchestrator, changes: serde_json::Value) -> String {
     crate::callback_fixtures::change_resource(orch, changes).await
 }
 
-/// A write made by thread `lead`, the issue's filing parent: the one agent
-/// that may confirm the plan.
 async fn write_as_lead(orch: &Orchestrator, changes: serde_json::Value) -> String {
     crate::callback_fixtures::change_resource_as_run(orch, changes, Some("run-lead")).await
 }
@@ -162,15 +140,12 @@ fn plan(content: &str) -> serde_json::Value {
     json!({"title": "Match colon forms", "summary": "Crossing matcher", "content": content})
 }
 
-/// A plan-length body with one rule line, so a one-line revision diffs small.
 fn plan_body(rule: &str) -> String {
     let mut lines: Vec<String> = (1..=30).map(|n| format!("{n}. plan step {n}")).collect();
     lines[14] = rule.to_string();
     lines.join("\n")
 }
 
-/// Write plan v1 and confirm it, as a planner and its thread do before the
-/// builder launches.
 async fn planner_writes_and_confirms(orch: &Orchestrator, content: &str) {
     write(
         orch,
@@ -235,8 +210,6 @@ async fn held_version(db: &LocalDb, job_id: &str) -> Option<i64> {
     .unwrap()
 }
 
-/// Wait until `run_id` has received `count` messages, or give up after a bound
-/// generous enough for the quiet period plus delivery on a loaded test lane.
 async fn await_messages(db: &LocalDb, run_id: &str, count: usize) -> Vec<String> {
     for _ in 0..300 {
         let messages = messages_to(db, run_id).await;
@@ -248,14 +221,11 @@ async fn await_messages(db: &LocalDb, run_id: &str, count: usize) -> Vec<String>
     messages_to(db, run_id).await
 }
 
-/// A consumer that has already finished is not told about a later revision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_terminal_consumer_receives_nothing() {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     let (mut snapshot, agents) = build_snapshot();
-    // This consumer completes on handoff instead of parking for PR feedback.
-    // The PR input contract is unchanged; only the control wire is different.
     let publish = snapshot
         .recipe
         .edges
@@ -271,8 +241,6 @@ async fn a_terminal_consumer_receives_nothing() {
 
     planner_writes_and_confirms(&orch, &plan_body("rule A")).await;
     launch(&db, "job-builder").await;
-    // A finished builder, by the facts its status derives from: its terminal
-    // handoff is written and its turn has ended.
     db.execute_script(
         "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
            VALUES ('a-pr','job-builder','create-pr',1,'{\"title\":\"t\",\"body\":\"b\"}',1,'create-pr',2,2);
@@ -304,9 +272,6 @@ async fn a_terminal_consumer_receives_nothing() {
     assert_eq!(held_version(&db, "job-builder").await, Some(1));
 }
 
-/// The bundled recipe's delivery builder, wired to its PR by `publish`, rests
-/// Idle after publishing rather than finishing, so it is still a consumer: a
-/// later plan revision reaches it, exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_resting_delivery_builder_receives_a_plan_revision_once() {
     let (temp, db) = common::migrated_db().await;
@@ -316,8 +281,6 @@ async fn a_resting_delivery_builder_receives_a_plan_revision_once() {
 
     planner_writes_and_confirms(&orch, &plan_body("rule A")).await;
     launch(&db, "job-builder").await;
-    // A published builder between turns: its create-pr is written, its PR is
-    // open, and its turn has ended.
     db.execute_script(
         "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
            VALUES ('a-pr','job-builder','create-pr',1,'{\"title\":\"t\",\"body\":\"b\"}',1,'create-pr',2,2);
@@ -366,10 +329,6 @@ async fn a_resting_delivery_builder_receives_a_plan_revision_once() {
     );
 }
 
-/// The shape threads use most: patch the plan and confirm it in one write
-/// batch, then patch again. The launch must embed the same-batch patch (the
-/// confirm resolves the gate; inputs resolve at launch, after the batch), and
-/// the later patch must arrive as exactly one revision.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn patch_and_confirm_in_one_batch_launches_the_patched_plan() {
     let (temp, db) = common::migrated_db().await;
@@ -413,22 +372,17 @@ async fn patch_and_confirm_in_one_batch_launches_the_patched_plan() {
     assert!(messages[0].contains("-patched rule") && messages[0].contains("+amended rule"));
 }
 
-/// A restart inside the quiet period loses the in-memory timer but not the
-/// record. The startup pass finds the consumer behind the latest version and
-/// delivers exactly once; a second pass, like a second restart, sends nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_startup_pass_delivers_a_revision_a_restart_left_pending() {
     let (temp, db) = common::migrated_db().await;
     let db = Arc::new(db);
     seed(&db).await;
-    // A quiet period no test outlasts: any delivery here comes from the pass.
     let orch = orchestrator(&temp, db.clone(), Duration::from_secs(3600));
 
     planner_writes_and_confirms(&orch, &plan_body("rule A")).await;
     launch(&db, "job-builder").await;
     assert_eq!(held_version(&db, "job-builder").await, Some(1));
 
-    // What a restart leaves behind: v2 stored, no timer to deliver it.
     let v2 = serde_json::to_string(&plan(&plan_body("rule B"))).unwrap();
     db.execute(
         "INSERT INTO artifacts (id, job_id, artifact_type, confirmed, data, version, output_name, created_at, updated_at)
@@ -448,8 +402,6 @@ async fn the_startup_pass_delivers_a_revision_a_restart_left_pending() {
     assert_eq!(messages_to(&db, "run-builder").await.len(), 1);
 }
 
-/// The review node launches with the plan's URI and current version, never its
-/// text, and hears about a later revision like any other consumer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_review_node_launches_with_the_plan_by_reference() {
     let (temp, db) = common::migrated_db().await;
@@ -473,10 +425,6 @@ async fn the_review_node_launches_with_the_plan_by_reference() {
     assert_eq!(held_version(&db, "job-review").await, Some(2));
 }
 
-/// The Lead recipe (`fixtures/lead-recipe.yaml`) seeded through
-/// [`seed_with_snapshot`]: `job-planner` runs the Lead, whose `context-self`
-/// plan is a resume gate, and `job-review` reads it through `context-ref`.
-/// `job-builder` stands on the PR node and plays no part.
 fn lead_snapshot() -> (ExecutionSnapshot, HashMap<String, String>) {
     let file = RecipeFile::from_yaml(include_str!("../fixtures/lead-recipe.yaml"))
         .expect("lead recipe parses");
@@ -519,10 +467,6 @@ fn lead_snapshot() -> (ExecutionSnapshot, HashMap<String, String>) {
     (snapshot, agents)
 }
 
-/// A Lead's reviewer holds only confirmed plan versions. It launches on the
-/// confirmed v1; while v2 waits on its gate owner a relaunch still resolves v1
-/// and no revision is delivered; once v2 is confirmed it is delivered and the
-/// reviewer's record advances.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_leads_reviewer_holds_only_confirmed_plan_versions() {
     let (temp, db) = common::migrated_db().await;

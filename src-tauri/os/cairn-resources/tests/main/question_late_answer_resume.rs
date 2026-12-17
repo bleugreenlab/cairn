@@ -1,13 +1,8 @@
-//! The question_late_answer_resume tests that reach the resource surface; the rest stay in
-//! cairn-core's `tests/main/question_late_answer_resume.rs`.
-
 use crate::common;
 use crate::question_late_answer_resume_fixtures::*;
 use cairn_mcp::dispatch::dispatch_tool;
 use std::sync::Arc;
 
-/// The asking job's own `?wait` read hands it the answer, so its boundary does
-/// not repeat it. Another job's reader takes nothing: the asker is still untold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_wait_read_by_the_asking_job_takes_the_boundary_delivery() {
     const WAIT: &str = "cairn://p/lateq/1/1/builder/questions/q-1?wait";
@@ -70,8 +65,6 @@ async fn a_wait_read_by_the_asking_job_takes_the_boundary_delivery() {
     assert_eq!(answers_at_boundary(&orch).await, 0, "nor does a later one");
 }
 
-/// Tests that ran in cairn-core's integration binary until the callback
-/// handlers they reach moved to cairn-mcp.
 mod callback_surface {
     use crate::common;
     use crate::question_late_answer_resume_fixtures::*;
@@ -91,9 +84,6 @@ mod callback_surface {
     use cairn_mcp::dispatch::dispatch_tool;
     use std::sync::Arc;
 
-    /// An operator answers while the asker is running: the answer is recorded, no
-    /// turn is minted, and the asker's next tool boundary carries it exactly once,
-    /// however often the answer is replayed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_to_an_open_turn_reaches_its_next_tool_boundary_once() {
         let (temp, db) = common::migrated_db().await;
@@ -176,9 +166,6 @@ mod callback_surface {
         );
     }
 
-    /// A background question asked before non-blocking asks stopped storing their
-    /// call id, as the live specimen on cairn/6070 was: the stored id must not make
-    /// its answer read as a blocking call's result while its turn is still open.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_open_turn_carries_the_answer_of_a_question_that_stored_its_call() {
         let (temp, db) = common::migrated_db().await;
@@ -215,8 +202,6 @@ mod callback_surface {
         );
     }
 
-    /// A turn that ends before any tool boundary leaves the answer pending, and the
-    /// job's next resume claims it: it is never stranded on a turn that ended.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_answer_outlives_a_turn_that_ends_before_its_next_tool_boundary() {
         let (temp, db) = common::migrated_db().await;
@@ -258,7 +243,6 @@ mod callback_surface {
         assert_eq!(pending_answer_rows(&db).await, 0, "the row is claimed");
     }
 
-    /// A pending permission raised by the turn that asked, which that turn yielded to.
     async fn raise_permission_on_asking_turn(db: &LocalDb) {
         db.execute(
         "INSERT INTO permission_requests(id, run_id, job_id, tool_use_id, tool_name, tool_input,
@@ -287,10 +271,6 @@ mod callback_surface {
         .await
     }
 
-    /// The operator answers a background question while the same turn waits inline
-    /// on a permission. The answer takes nothing from the permission: no turn is
-    /// minted, the permission still mints its own successor, and the answer reaches
-    /// the asker once that successor is running.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_background_answer_leaves_the_turn_to_the_permission_holding_it() {
         let (temp, db) = common::migrated_db().await;
@@ -315,7 +295,6 @@ mod callback_surface {
         );
         assert_eq!(passive_answer_rows(&db).await, 1);
 
-        // Nothing that nudges this job later may resume it around the permission.
         nudge_job_for_urgency(&orch, "job-1", Delivery::Steer).expect("the nudge is safe");
         assert_eq!(count(&db, "SELECT COUNT(*) FROM turns").await, 1);
         assert!(
@@ -360,8 +339,6 @@ mod callback_surface {
         assert_eq!(answers_at_boundary(&orch).await, 0, "and only once");
     }
 
-    /// The same with no inline waiter: the turn is durably parked. Deliberately no
-    /// resume around the wait, which keeps its turn; the answer rides its resume.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_background_answer_never_resumes_around_a_durable_park() {
         let (temp, db) = common::migrated_db().await;

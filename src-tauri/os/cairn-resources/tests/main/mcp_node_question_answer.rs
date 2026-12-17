@@ -1,6 +1,3 @@
-//! The mcp_node_question_answer tests that reach the resource surface; the rest stay in
-//! cairn-core's `tests/main/mcp_node_question_answer.rs`.
-
 use crate::common;
 use crate::common::orchestrator;
 use crate::mcp_node_question_answer_fixtures::*;
@@ -13,16 +10,8 @@ use std::sync::Arc;
 
 const THREAD_QUESTIONS: &str = r#"[{"question":"Proceed?","header":"Confirm","options":[{"label":"Yes","description":"Proceed"}],"multiSelect":false}]"#;
 
-/// The PRODUCTION shape of a thread that has actually run, holding a pending
-/// question on its session job.
-///
-/// Hand-written because the shared `test_support::seed_thread_session` helper is
-/// `pub(crate)` and an integration test cannot reach it. These columns mirror it
-/// and must keep doing so: session job with `issue_id` NULL and `thread_id` set,
-/// a synthetic host execution carrying `issue_id` NULL and `seq` NULL, and the
-/// reserved `thread` uri_segment with no parent job that `SESSION_JOB_SHAPE`
-/// keys on. A fixture that gave the thread an issue would prove nothing about
-/// the path under test.
+// WHY: mirrors cairn-core's pub(crate) test_support::seed_thread_session, which an integration test
+// cannot reach; keep the columns in step.
 async fn insert_thread_question_fixture(db: &LocalDb) {
     let project_id = common::create_project(db, "tqt").await;
     db.write(|conn| {
@@ -71,15 +60,6 @@ async fn insert_thread_question_fixture(db: &LocalDb) {
     .unwrap();
 }
 
-/// A thread answering its own question must record the thread's CANONICAL home
-/// as the resolution actor.
-///
-/// The repair that made this URI resolvable routes through the reserved
-/// `(0, 0, thread-name)` coordinate. Provenance built by reassembling those
-/// arguments would persist `cairn://p/tqt/0/0/design` — a sentinel that resolves
-/// to nothing — into the receipt, and every later audit of who answered would
-/// read it that way forever. Asserting the DISPLAYED target cannot catch this;
-/// the stored actor is the thing that has to be right.
 #[tokio::test]
 async fn a_thread_answering_its_question_records_the_canonical_thread_actor() {
     let (temp, db) = common::migrated_db().await;
@@ -123,9 +103,6 @@ async fn a_thread_answering_its_question_records_the_canonical_thread_actor() {
     );
 }
 
-/// Answering a thread's only open question clears the thread's persisted
-/// attention in the same write: nothing else will recompute it, and a thread
-/// left reading `needs_input` asks the operator for an answer already given.
 #[tokio::test]
 async fn answering_a_threads_question_clears_its_attention() {
     let (temp, db) = common::migrated_db().await;
@@ -210,8 +187,6 @@ async fn node_question_patch_answers_prompt_once() {
     assert_eq!(prompt_response(&db).await.as_deref(), Some(yes));
 }
 
-/// Tests that ran in cairn-core's integration binary until the callback
-/// handlers they reach moved to cairn-mcp.
 mod callback_surface {
     use crate::common;
     use crate::common::orchestrator;
@@ -230,8 +205,6 @@ mod callback_surface {
             .collect::<Vec<_>>()
             .join("\n");
         std::fs::write(temp.path().join("large.txt"), content).unwrap();
-        // A read is bounded by its run's delivery limit; a Claude run's carries the
-        // whole ~30 KB file, so only an implicit line cap could cut it.
         let mut handle = cairn_core::internal::agent_process::process::RunHandle::new(
             Arc::new(std::sync::Mutex::new(None)),
             Arc::new(std::sync::Mutex::new(None)),
@@ -266,8 +239,6 @@ mod callback_surface {
             },
         )
         .await;
-        // Reads render to structured text: a header reporting the true total plus
-        // gutter-numbered lines. The full file is present (past the old 2000 cap).
         assert!(output.contains("line 2105"), "{output}");
     }
 
@@ -297,8 +268,6 @@ mod callback_surface {
             },
         )
         .await;
-        // The preview is bounded but the header still reports the true total, and
-        // the last line is outside the bounded window.
         assert!(
             output.len() < 110_000,
             "preview was too large: {}",
@@ -329,7 +298,6 @@ mod callback_surface {
             },
         )
         .await;
-        // A negative offset resolves to the tail window: the last two of five lines.
         assert!(
             output.trim_end().ends_with("     4\td\n     5\te"),
             "{output}"
