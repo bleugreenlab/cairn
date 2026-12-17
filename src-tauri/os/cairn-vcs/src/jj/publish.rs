@@ -1,28 +1,3 @@
-//! Runner-only publication of validated executor trees into jj history.
-//!
-//! ## The publication ladder
-//!
-//! Advancing a managed branch is three rungs, not one, and they live in
-//! different places:
-//!
-//! 1. **The jj bookmark.** [`crate::publish_logical_head`] /
-//!    [`crate::publish_logical_mutations`] write a commit and move the
-//!    bookmark inside one store transaction. That transaction is deliberately
-//!    CLI-free and touches nothing but the jj operation log.
-//! 2. **The git ref.** `refs/heads/<branch>` in the backing checkout is a
-//!    separate ref that only `jj git export` writes. Everything outside jj —
-//!    `git rev-parse`, a push, a child branch cut from the ref, GitHub's view of
-//!    a PR head — reads that ref and nothing else.
-//! 3. **`origin`.** A push, required while a remote PR is open on the branch.
-//!
-//! [`publish_logical_head_exported`] joins rungs 1 and 2 into one operation, and
-//! is the ONLY sanctioned caller of `crate::publish_logical_*`. Rung 3 is the
-//! leased push (`super::leased_push`), which the host drives through its managed
-//! publication funnel. A publication that climbs only the
-//! first rung looks entirely successful — it reports a real commit on a real
-//! branch — while the git ref stays frozen at whatever it last held, so the
-//! failure is invisible until something downstream reads the stale tip.
-
 use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
@@ -32,26 +7,17 @@ use super::export::{export_bookmark_advance, export_landed_head};
 use super::packed_refs::{with_packed_refs_patience, PackedRefs};
 use super::JjEnv;
 
-/// The description carried by an integration commit. The object is
-/// intermediate — [`crate::publish_logical_head`] writes a fresh jj commit
-/// from its tree with the publication identity and the batch's own message — so
-/// this text never reaches history. `git commit-tree` still requires one.
+// WHY: never reaches history (publication writes a fresh jj commit from the
+// tree), but `git commit-tree` requires a message.
 const INTEGRATION_DESCRIPTION: &str = "cairn: integrate straddled delta onto the moved branch head";
 
-/// The tree a batch proposes for its branch's logical head.
 #[derive(Clone)]
 pub enum ProposedPublication {
-    /// A validated delta commit whose tree becomes the published tree.
     DeltaCommit(ProposedDelta),
-    /// Ordered path mutations applied to the current head's tree without
-    /// materializing it in any workspace.
     Mutations(Vec<crate::LogicalTreeMutation>),
-    /// A reachable commit whose inverse is applied to the current head.
     Revert(String),
 }
 
-/// A delta commit proposed for a branch's logical head, and the key its landing
-/// is recorded under, if any (see [`crate::find_keyed_publication`]).
 #[derive(Clone, Debug)]
 pub struct ProposedDelta {
     pub commit: String,
@@ -64,27 +30,12 @@ impl From<String> for ProposedDelta {
     }
 }
 
-/// A logical-head publication together with the export leg that makes it
-/// visible outside jj.
 pub struct PublishedLogicalHead {
-    /// The commit the transaction landed. Real and durable whatever `export`
-    /// says: the store transaction committed before the export ran.
     pub landed: crate::LogicalHeadPublication,
-    /// The jj→git export. `Err` means the bookmark advanced but
-    /// `refs/heads/<branch>` in the backing checkout did not, so the commit is
-    /// sealed locally and unpublished. Callers MUST NOT report such a
-    /// publication as committed; the whole point of carrying the result here
-    /// rather than logging it is that a discarded export result is what made
-    /// this class of failure invisible.
     pub export: Result<(), String>,
-    /// How long each leg took, for the caller's store-lock trace.
     pub timings: PublicationTimings,
 }
 
-/// The duration of each leg of [`publish_logical_head_exported`], and the part
-/// of each spent waiting out `packed-refs.lock`. The legs run on a blocking
-/// worker the caller's phase timers cannot see into, so they are measured here
-/// and handed back.
 #[derive(Debug, Clone, Copy)]
 pub struct PublicationTimings {
     pub land_started: std::time::Instant,
@@ -95,28 +46,9 @@ pub struct PublicationTimings {
     pub export_packed_refs: std::time::Duration,
 }
 
-/// Publish a batch at a branch's logical head and export the advanced bookmark
-/// into the backing checkout's `refs/heads/<branch>`.
-///
-/// The single sanctioned entry point for `crate::publish_logical_*`. See the
-/// module docs for why the two legs are one operation.
-///
-/// The two legs are two jj operations on purpose: the landing's operation
-/// (bookmark plus publication key) is durable before the export moves the git
-/// ref, which is the order crash recovery relies on. What they share is the
-/// landing's repository: [`super::export::export_landed_head`] exports from it
-/// directly while the landing is still the store's only operation head, instead
-/// of reloading the store and re-reading the bookmark it just wrote. It then
-/// verifies that the git ref moved, repairs a frozen export, and reattaches a
-/// checkout HEAD the export detached using the host's checkout repair policy.
-///
-/// Both legs run under the caller's already-held store lock: the export must
-/// observe exactly the bookmark this transaction wrote, with no other writer in
-/// between. They run through [`super::in_place_blocking`], with no `.await`
-/// anywhere in the body, so the future completes in the poll that starts it. A caller
-/// that is cancelled therefore cannot release its guard while either leg is
-/// still writing, which a detached `spawn_blocking` task would allow. Keep the
-/// body free of `.await`; the first-poll tests pin it.
+// WHY: no `.await` in this body, so the future completes in its first poll and a
+// cancelled caller cannot release its store guard while a leg is still writing;
+// the first-poll tests pin it.
 pub async fn publish_logical_head_exported(
     jj: &JjEnv,
     store: &Path,
@@ -127,16 +59,6 @@ pub async fn publish_logical_head_exported(
     mode: crate::PublicationMode,
 ) -> Result<PublishedLogicalHead, String> {
     super::in_place_blocking(|| {
-        // jj-lib protects every commit it writes with a `refs/jj/keep/<id>`
-        // ref whose update gix checks against `packed-refs`, so this in-process
-        // transaction contends for `packed-refs.lock` exactly like the export
-        // leg does, and gix gives up after about a second.
-        //
-        // Repeating it is safe: each attempt reloads the operation head and
-        // re-checks the bookmark against `expected_head`, and an attempt that
-        // fails on the keep ref has committed no operation, so the bookmark
-        // moves at most once. The only residue of a failed attempt is an
-        // unreferenced commit object, which git gc reclaims.
         let _ = super::packed_refs::take_packed_refs_waited();
         let land_started = std::time::Instant::now();
         let landed =
@@ -178,11 +100,6 @@ pub async fn publish_logical_head_exported(
     })
 }
 
-/// Export `branch` as the store holds it now into the backing checkout's
-/// `refs/heads/<branch>`: the second rung alone, for a publication whose first
-/// rung a process that has since ended already climbed. Runs under the
-/// caller's store lock, like the export leg of
-/// [`publish_logical_head_exported`].
 pub async fn export_branch_head(jj: &JjEnv, store: &Path, branch: &str) -> Result<(), String> {
     let jj = jj.clone();
     let store = store.to_path_buf();
@@ -200,8 +117,6 @@ pub async fn export_branch_head(jj: &JjEnv, store: &Path, branch: &str) -> Resul
     .map_err(|error| format!("branch export worker failed: {error}"))?
 }
 
-/// The first rung: one store transaction that writes the commit and moves the
-/// bookmark.
 fn land_logical_head(
     store: &Path,
     branch: &str,
@@ -226,47 +141,17 @@ fn land_logical_head(
     crate::land_logical_head(store, branch, expected_head, proposed, identity, mode)
 }
 
-/// What reconciling a sealed delta with the branch head it must land on found.
-///
-/// A delta declares the commit it was built on as its parent, and the logical
-/// head transaction refuses a parent the bookmark no longer holds. When the
-/// bookmark moved between routing and publication — a sibling landed, or the
-/// base-advance reconciler rebased the branch — that refusal strands the
-/// batch's work with no route back into the branch. Integration answers the
-/// question the refusal asks: what would this batch's changes look like sitting
-/// on the head the branch actually holds?
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Integration {
-    /// The bookmark still holds the commit the batch built on. The sealed delta
-    /// publishes exactly as it is.
     Unmoved,
-    /// The branch already carries the batch's content: merging changes nothing
-    /// about the head's tree. Publishing would add an empty commit.
     AlreadyLanded,
-    /// A commit parented at the current head whose tree carries both the
-    /// advance and the batch's work.
     Commit(String),
-    /// The advance and the batch changed the same region. Nothing was written
-    /// to any ref; the batch's edits stay where they are.
     Conflicted { paths: Vec<String> },
 }
 
-/// Reconcile a sealed delta with the branch head it must land on.
-///
-/// A real three-way merge with `delta_base` as the *explicit* merge base. The
-/// explicit base is load-bearing: after a rebase advance, `head` and
-/// `delta_commit` share only the pre-rebase base, so git's own merge-base
-/// computation answers a different question than the one being asked.
-/// `delta_base` is what the batch actually built on, which is the definition of
-/// the base for this merge.
-///
-/// A merge rather than a replay of the delta's own diff, because a replay
-/// silently takes the batch's side wherever the advance also changed a path —
-/// a lost update. The merge takes both sides where they are disjoint and
-/// conflicts only where they genuinely diverge.
-///
-/// Fails closed: a merge that cannot be computed, or one that conflicts, writes
-/// nothing to any ref and returns without proposing a commit.
+// WHY: `delta_base` is the explicit merge base because after a rebase advance
+// `head` and `delta_commit` share only the pre-rebase base; a merge, because a
+// replay of the delta's diff would silently take the batch's side.
 pub fn integrate_delta_onto_head(
     repository: &Path,
     delta_base: &str,
@@ -294,9 +179,8 @@ pub fn integrate_delta_onto_head(
     let tree = sections.next().unwrap_or_default().trim().to_string();
     match output.status.code() {
         Some(0) => {}
-        // Conflicted file info follows the tree, one NUL-terminated
-        // `<mode> <object> <stage>\t<path>` record per conflicted stage, so one
-        // path appears up to three times.
+        // WHY: one NUL-terminated record per conflicted stage, so a path can repeat
+        // up to three times.
         Some(1) => {
             let mut paths = sections
                 .filter_map(|entry| entry.split_once('\t'))
@@ -342,11 +226,6 @@ pub fn integrate_delta_onto_head(
     Ok(Integration::Commit(commit))
 }
 
-/// Re-root a delta's tree onto `head` as a new commit.
-///
-/// For a delta whose own parent is a commit the branch never held (one its
-/// batch's execution home carried forward unpublished) when that commit is to
-/// be published together with the delta. The tree is the delta's whole claim.
 pub fn reparent_delta_onto_head(
     repository: &Path,
     delta_commit: &str,
@@ -371,26 +250,13 @@ pub fn reparent_delta_onto_head(
     )
 }
 
-/// What withholding some paths from a delta left of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum WithheldDelta {
-    /// The delta changes none of the withheld paths; it publishes as it is.
     Untouched,
-    /// Every path the delta changes is withheld: nothing is left to publish.
     Everything { paths: Vec<String> },
-    /// `commit` is the delta with `paths` put back as its base had them, on
-    /// the same parent and with the delta's own author, committer, dates and
-    /// message, so withholding the same paths again names the same commit.
     Narrowed { commit: String, paths: Vec<String> },
 }
 
-/// The delta `base..delta_commit` without its changes to `withheld`: each
-/// withheld path it changes is restored to `base`'s content, or removed when
-/// `base` did not have it.
-///
-/// A check's fix is computed from the tree it ran on. Some paths of that tree
-/// are not the fixer's to rewrite at the moment, so its change to them is left
-/// out while the rest of the fix still lands.
 pub fn withhold_delta_paths(
     repository: &Path,
     base: &str,
@@ -443,8 +309,8 @@ pub fn withhold_delta_paths(
             &["ls-tree", "-z", base, "--", path],
             "read the withheld path at the delta's base",
         )?;
-        // `<mode> <type> <object>\t<path>`; nothing when the base lacks it, and
-        // mode 0 with the null object removes the entry.
+        // WHY: `ls-tree` prints nothing when the base lacks the path, and an
+        // `--index-info` entry of mode 0 with the null object removes it.
         match listed
             .split('\0')
             .next()
@@ -528,14 +394,6 @@ pub fn withhold_delta_paths(
     Ok(WithheldDelta::Narrowed { commit, paths })
 }
 
-/// The commits that merges in `from..to` brought in through a second or later
-/// parent and that `from` does not already contain, reduced to the newest of
-/// each line of history.
-///
-/// Publication lands a batch as one commit on the branch head, so a carried
-/// commit that is (or descends from) a hand-made merge reaches the branch with
-/// one parent. These are the commits that flattening would otherwise forget,
-/// and that the published commit records with `Integrates:` trailers.
 pub fn flattened_merge_parents(
     repository: &Path,
     from: &str,
@@ -553,7 +411,6 @@ pub fn flattened_merge_parents(
     )?;
     let mut merged: Vec<String> = Vec::new();
     for line in listing.lines() {
-        // `<merge> <first parent> <other parents...>`
         for parent in line.split_whitespace().skip(2) {
             if !merged.iter().any(|seen| seen == parent)
                 && !git_is_ancestor(repository, parent, from)?
@@ -602,10 +459,8 @@ fn git_capture(repository: &Path, args: &[&str], context: &str) -> Result<String
     )
 }
 
-/// `git commit-tree` refuses to run without a configured identity, and the
-/// repository's own config is the user's rather than Cairn's. The managed
-/// identity is supplied explicitly, the same one every other Cairn-authored
-/// object falls back to.
+// WHY: `git commit-tree` refuses to run without an identity, and the
+// repository's config is the user's, so the managed identity is explicit.
 fn git_capture_with_identity(
     repository: &Path,
     args: &[&str],
@@ -636,7 +491,6 @@ fn capture(command: &mut std::process::Command, context: &str) -> Result<String,
     Ok(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
-/// A Git pack protected from pruning while a ref-less delta is being folded.
 #[derive(Debug)]
 pub struct DeltaObjectPin {
     keep_path: PathBuf,
@@ -659,14 +513,6 @@ impl Drop for DeltaObjectPin {
     }
 }
 
-/// Refuse a commit whose tree root carries jj conflict scaffolding.
-///
-/// The publish boundary is the last place a poisoned tree can be stopped before
-/// it becomes history. A tree that needs sidecars is not a resolved merge: its
-/// top-level content silently holds one side of every conflicted file, and
-/// committing it onward is how half a design lands on the default branch. Fails
-/// closed — an unreadable tree here is "could not check", which on a publication
-/// path is not "checked and fine".
 fn refuse_conflict_scaffolding(repository: &Path, commit: &str) -> Result<(), String> {
     let entries = super::export::root_conflict_scaffolding(None, repository, commit)
         .map_err(|error| format!("delta {error}"))?;
@@ -686,12 +532,6 @@ fn refuse_conflict_scaffolding(repository: &Path, commit: &str) -> Result<(), St
     )
 }
 
-/// Protect a validated delta from even immediate Git pruning until its tree is
-/// committed into jj. Managed packs pass their installed path directly;
-/// colocated loose objects are copied into a dedicated non-thin pack first.
-///
-/// Guarded first by [`refuse_conflict_scaffolding`]: a delta whose tree carries
-/// jj conflict sidecars never gets pinned, so it never gets folded into history.
 pub fn pin_validated_delta(
     repository: &Path,
     base_commit: &str,
@@ -780,8 +620,6 @@ mod tests {
     use super::*;
     use futures::FutureExt as _;
 
-    /// Run a publication the store refuses before writing anything, polling
-    /// it exactly once. `None` means the first poll left it pending.
     fn refused_amend_in_one_poll() -> Option<Result<PublishedLogicalHead, String>> {
         let temp = tempfile::tempdir().unwrap();
         let jj = JjEnv::resolve("jj", temp.path());
@@ -797,9 +635,6 @@ mod tests {
         .now_or_never()
     }
 
-    /// A batch built on a hand-made merge of main names main's commit, and only
-    /// the newest one when the merge brought in a line of history; a merge the
-    /// base already holds names nothing.
     #[test]
     fn a_carried_merge_names_the_commit_it_brought_in() {
         let temp = tempfile::tempdir().unwrap();
@@ -849,9 +684,6 @@ mod tests {
         );
     }
 
-    /// A fix that rewrites a withheld path loses exactly that change: an edited
-    /// path returns to the base, a created one disappears, and every other
-    /// change keeps its content, on the same parent, reproducibly.
     #[test]
     fn withholding_restores_only_the_named_paths_to_the_base() {
         let temp = tempfile::tempdir().unwrap();
@@ -944,10 +776,6 @@ mod tests {
             .expect("amend must be refused");
     }
 
-    /// Both legs run inside the poll that starts the publication, so no await
-    /// point exists where a cancelled caller could drop its store guard while
-    /// the writer runs on. On a current-thread runtime the work runs on a
-    /// thread the poll joins.
     #[test]
     fn a_publication_finishes_in_its_first_poll_on_a_current_thread_runtime() {
         let runtime = tokio::runtime::Builder::new_current_thread()

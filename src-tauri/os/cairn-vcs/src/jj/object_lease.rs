@@ -1,45 +1,15 @@
-//! Object leases: what store maintenance must not delete from under a writer.
-//!
-//! A writer that builds on store state no operation head names (a detached
-//! advance's snapshot, a landing's unpublished prospect operation, commits set
-//! aside between a fold and its undo) holds an [`ObjectLease`] from before its
-//! first read of the store until its last use. Taking one never waits and never
-//! fails on maintenance's account: maintenance is the party that yields.
-//!
-//! A [`Reclamation`] (the operation-store collection, the Git object reclaim)
-//! begins by waiting for every lease taken before it began to end, and ignores
-//! every lease taken after. That is enough because of what reclamation deletes:
-//! operations and views unreachable from the heads it reads after that wait and
-//! older than its grace, keep refs older than theirs, and Git objects
-//! unreferenced for the retention window. A lease taken after the reclamation
-//! began read the operation heads after any truncation's head swap, so what it
-//! read is an ancestor of the heads the collection reads or was written after
-//! the collection's cutoff, and what it writes itself is younger still. Only a
-//! lease older than the reclamation can hold an operation a truncation orphaned,
-//! or an unpublished operation older than the grace, and the reclamation reads
-//! nothing until each of those has ended. A lease still held past
-//! [`RECLAMATION_PATIENCE`] defers the reclamation, never the writer.
-//!
-//! The exclusion is in-process. The runner is the sole store owner, and manual
-//! external jj/Git garbage collection is not part of its publication protocol.
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::{Duration, Instant};
 
-/// Every deferred reclamation's error starts with this.
 pub const RECLAMATION_DEFERRED: &str = "store reclamation deferred";
 
-/// How long a reclamation waits for the leases taken before it to end. Every
-/// lease taker is bounded by its own operation deadline well inside this; one
-/// still held past it is a stall or a leak, which the deferral names.
 pub(super) const RECLAMATION_PATIENCE: Duration = Duration::from_secs(15 * 60);
 
 #[derive(Default)]
 struct State {
     next_ticket: u64,
-    /// Tickets of the leases held now. A reclamation waits only for those below
-    /// the ticket that was next when it began.
     live: BTreeSet<u64>,
     reclaiming: bool,
 }
@@ -51,9 +21,8 @@ struct Shared {
 }
 
 impl Shared {
-    // Every critical section here is a few set operations that cannot panic,
-    // so a poisoned lock still holds consistent state; refusing a writer over
-    // it would be the refusal this module exists to remove.
+    // WHY: no critical section here can panic, so a poisoned lock still holds
+    // consistent state, and refusing a writer over it would defeat the lease.
     fn lock(&self) -> MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(|error| error.into_inner())
     }
@@ -78,26 +47,17 @@ fn shared(git_dir: &Path) -> Result<Arc<Shared>, String> {
     Ok(shared)
 }
 
-/// Protect unpublished objects and their jj metadata from Cairn maintenance.
-///
-/// Acquire before the first read of the store and retain through the last use
-/// of anything read or built, including any temporary operation rollback and
-/// publication/recovery window. This is not a writer lock or a durable pin:
-/// callers separately retain a named Git root for restart recovery.
 pub struct StoreObjectLease {
     _lease: ObjectLease,
 }
 
 impl StoreObjectLease {
-    /// Fails only when `store` names no Git repository.
     pub fn for_store(store: &Path) -> Result<Self, String> {
         let git_dir = super::store_git_dir(store)
             .ok_or_else(|| format!("resolve object lease store {}", store.display()))?;
         Self::for_git_dir(&git_dir)
     }
 
-    /// Acquire from the Git common directory when the caller already has the
-    /// project repository rather than its jj store.
     pub fn for_git_dir(git_dir: &Path) -> Result<Self, String> {
         Ok(Self {
             _lease: ObjectLease::acquire(git_dir)?,
@@ -119,7 +79,6 @@ pub(super) struct ObjectLease {
 }
 
 impl ObjectLease {
-    /// Fails only when `git_dir` cannot be resolved; never for maintenance.
     pub(super) fn acquire(git_dir: &Path) -> Result<Self, String> {
         let shared = shared(git_dir)?;
         let ticket = {
@@ -140,14 +99,9 @@ impl Drop for ObjectLease {
     }
 }
 
-/// One destructive maintenance step's claim on a store. Holding it excludes
-/// only another reclamation of the same store.
 pub(super) struct Reclamation(Arc<Shared>);
 
 impl Reclamation {
-    /// Begin reclaiming once every lease taken before now has ended, waiting
-    /// at most `patience`. Leases taken meanwhile are neither waited for nor
-    /// held off.
     pub(super) fn begin(git_dir: &Path, patience: Duration) -> Result<Self, String> {
         let shared = shared(git_dir)?;
         let deadline = Instant::now() + patience;
@@ -229,12 +183,10 @@ mod tests {
         let waiting = std::thread::spawn(move || {
             let reclamation = Reclamation::begin(&path, Duration::from_secs(30)).unwrap();
             let granted = Instant::now();
-            // Leases taken while it waited, and while it runs, do not hold it.
             let _newer = ObjectLease::acquire(&path).unwrap();
             (granted, reclamation)
         });
         std::thread::sleep(Duration::from_millis(100));
-        // Taken after the reclamation began waiting: granted, and not waited for.
         let newer = ObjectLease::acquire(directory.path()).unwrap();
         assert!(!waiting.is_finished(), "the older lease still holds it");
         let released = Instant::now();
