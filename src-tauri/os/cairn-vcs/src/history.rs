@@ -1,16 +1,3 @@
-//! Commit-graph questions answered in-process from the jj index: ancestry
-//! between two commits, history over a range, and line attribution.
-//!
-//! Every function here takes already-resolved hexadecimal commit ids (callers
-//! resolve branch names, node URIs and aliases through their own resolver
-//! first) and loads the store through the crate's one read loader. Nothing here
-//! spawns `git` or `jj`, and nothing takes Cairn's store lock: the questions are
-//! about immutable commits, so the answer at one operation head is the answer
-//! at every later one.
-//!
-//! jj-lib futures are not `Send`, so each query runs to completion on a
-//! dedicated thread, the same pattern [`crate::merge_base`] uses.
-
 use crate::ancestry::CheckedAncestry as _;
 use std::collections::{BTreeSet, HashMap};
 use std::fmt;
@@ -32,33 +19,21 @@ use cairn_common::path_suffix::ends_in_path;
 
 use crate::{best_common_ancestor, load_repo_for_history, CoordinateResolutionError};
 
-/// Why a history query produced no answer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HistoryError {
-    /// The id is not a commit id, or the store's index does not hold it.
     UnknownCommit(String),
-    /// The path is not a valid repository-relative path.
     InvalidPath(String),
-    /// The path names nothing at the commit.
     PathAbsent {
         commit: String,
         path: String,
     },
-    /// The path names nothing at the commit, and several tracked files end in
-    /// it, so it means none of them in particular.
     PathAmbiguous {
         commit: String,
         path: String,
-        /// The first [`AMBIGUOUS_CANDIDATES_SHOWN`] matches, in path order.
         candidates: Vec<String>,
-        /// Every match, including those not listed.
         total: usize,
     },
-    /// The question has an answer this surface declines to compute (a binary
-    /// or oversized file, a directory, a conflicted path).
     Refused(String),
-    /// The query outran its deadline. Callers report the limit rather than a
-    /// partial answer.
     TimedOut {
         limit: Duration,
     },
@@ -128,15 +103,11 @@ fn repository_error(error: impl std::error::Error + 'static) -> HistoryError {
     HistoryError::Repository(crate::error_chain(&error))
 }
 
-/// How many of an ambiguous path's matches [`HistoryError::PathAmbiguous`]
-/// names.
 pub const AMBIGUOUS_CANDIDATES_SHOWN: usize = 10;
 
-/// A count that stops at a cap instead of walking an arbitrarily long range.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CappedCount {
     pub count: usize,
-    /// The walk stopped at `count`; the true value is at least that.
     pub capped: bool,
 }
 
@@ -150,34 +121,24 @@ impl fmt::Display for CappedCount {
     }
 }
 
-/// How two commits relate in the commit graph.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ancestry {
     pub from: String,
     pub to: String,
-    /// The fork point, by the same rule [`crate::merge_base`] uses. `None` when
-    /// the histories share no real commit.
     pub merge_base: Option<String>,
-    /// `from` is `to` or one of its ancestors: `to` already contains `from`.
     pub from_in_to: bool,
-    /// `to` is `from` or one of its ancestors.
     pub to_in_from: bool,
-    /// Commits reachable from `to` and not from `from` (`from..to`).
     pub ahead: CappedCount,
-    /// Commits reachable from `from` and not from `to` (`to..from`).
     pub behind: CappedCount,
 }
 
-/// One commit's metadata, as history surfaces render it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitInfo {
     pub commit_id: String,
     pub parents: Vec<String>,
     pub author_name: String,
     pub author_email: String,
-    /// Author timestamp, in seconds since the Unix epoch.
     pub author_time: i64,
-    /// Committer timestamp, in seconds since the Unix epoch.
     pub committer_time: i64,
     pub description: String,
 }
@@ -195,60 +156,40 @@ impl CommitInfo {
         }
     }
 
-    /// The first line of the description.
     pub fn subject(&self) -> &str {
         self.description.lines().next().unwrap_or("").trim_end()
     }
 }
 
-/// What a history walk should cover.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogQuery {
-    /// Newest commit of the range; it and its ancestors are candidates.
     pub to: String,
-    /// When set, this commit and its ancestors are excluded (`from..to`).
     pub from: Option<String>,
-    /// Only commits that change a path at or under this repository-relative
-    /// path. Empty or `.` means no filter.
     pub path: Option<String>,
     pub limit: usize,
     pub offset: usize,
 }
 
-/// One page of a history walk, newest first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogPage {
     pub entries: Vec<CommitInfo>,
-    /// More commits match beyond this page.
     pub more: bool,
 }
 
-/// One line of an attributed file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AnnotatedLine {
-    /// The commit that introduced the line.
     pub commit_id: String,
-    /// 1-based line number of the line in that commit's version of the file.
     pub original_line: usize,
-    /// The line, without its trailing newline.
     pub text: String,
 }
 
-/// A file's line-by-line attribution at one commit.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Annotation {
-    /// The file annotated: the requested path, or the one tracked file whose
-    /// path ends in it when the requested path names nothing.
     pub path: String,
     pub lines: Vec<AnnotatedLine>,
-    /// Metadata for every commit some line is attributed to.
     pub commits: HashMap<String, CommitInfo>,
 }
 
-/// Run one query against the store at its operation head on a dedicated
-/// thread, so the returned future stays `Send` while jj-lib's do not. The
-/// query is cloned for each attempt, since a read that fails across a change
-/// to the store is run once more (`repo_cache::read_with_retry`).
 async fn with_repo<T, F, Fut>(repository_path: &Path, query: F) -> Result<T, HistoryError>
 where
     T: Send + 'static,
@@ -282,9 +223,6 @@ where
     .map_err(repository_error)?
 }
 
-/// Parse `hex` and confirm the index holds it, so an unknown coordinate is
-/// reported as [`HistoryError::UnknownCommit`] rather than as a repository
-/// error from the ancestry query.
 fn indexed_commit(repo: &dyn Repo, hex: &str) -> Result<CommitId, HistoryError> {
     let hex = hex.trim();
     let id =
@@ -313,9 +251,6 @@ fn check_deadline(started: Instant, limit: Duration) -> Result<(), HistoryError>
     }
 }
 
-/// How `from` and `to` relate: their fork point, whether either contains the
-/// other, and how many commits each has that the other lacks, counted up to
-/// `count_cap`.
 pub async fn ancestry(
     repository_path: &Path,
     from: &str,
@@ -355,15 +290,6 @@ pub async fn ancestry(
     .await
 }
 
-/// Whether `descendant` contains `ancestor`: it is that commit or one of its
-/// descendants. The same answer [`ancestry`] reports as `from_in_to`, without
-/// the fork-point and ahead/behind walks a yes/no question has no use for.
-/// Unknown coordinates are errors, never "false", and the repository view is
-/// not merged or published.
-///
-/// This is the one public indexed ancestry query (it absorbed
-/// `is_ancestor`). It passes `repo.as_ref()` because [`with_repo`] hands the closure a
-/// `Box<dyn Repo>`, and `&Box<dyn Repo>` does not coerce to `&dyn Repo`.
 pub async fn contains(
     repository_path: &Path,
     ancestor: &str,
@@ -381,10 +307,6 @@ pub async fn contains(
     .await
 }
 
-/// The visible commits whose ids begin with `prefix`, so a caller whose
-/// resolver found the prefix ambiguous can name what it could mean: up to
-/// `shown` of them in walk order (newest first), with how many match in all.
-/// Hidden commits are not walked; the resolver's ambiguity can include them.
 pub async fn commits_with_prefix(
     repository_path: &Path,
     prefix: &str,
@@ -427,7 +349,6 @@ pub async fn commits_with_prefix(
     .await
 }
 
-/// Count `::include ~ ::exclude`, stopping at `cap`.
 async fn count_exclusive(
     repo: &dyn Repo,
     include: &CommitId,
@@ -461,8 +382,6 @@ async fn count_exclusive(
     })
 }
 
-/// The commits in `query`'s range, newest first, following every parent (not
-/// first-parent only), optionally restricted to commits that change a path.
 pub async fn log(
     repository_path: &Path,
     query: LogQuery,
@@ -489,16 +408,9 @@ async fn log_in_repo(
         let from = indexed_commit(repo, from)?;
         expression = expression.minus(&ResolvedRevsetExpression::commit(from).ancestors());
     }
-    // jj's virtual root is an ancestor of everything and is not a commit
-    // anyone made.
     expression = expression.minus(&ResolvedRevsetExpression::root());
-    // The path filter is tested one commit at a time against the walk,
-    // not folded into the revset. A filtered revset (and its
-    // `containing_fn`) evaluates lazily inside one step, so a path that
-    // rarely or never matches would diff trees across the whole history
-    // with no point at which the deadline could be consulted. The test is
-    // the one jj's `files()` applies: the commit's tree against its
-    // parents' merged tree, restricted to the path.
+    // WHY: a path-filtered revset evaluates lazily inside one step, so a rarely matching path
+    // would diff trees across the whole history with no point to consult the deadline.
     let matcher = query
         .path
         .as_deref()
@@ -541,15 +453,11 @@ async fn log_in_repo(
     Ok((LogPage { entries, more }, total))
 }
 
-/// Immutable evidence about the files named by a plan, not a prose notice.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedPathChanges {
     pub written_commit: CommitInfo,
     pub prepared_start_commit: String,
-    /// Commits in written..prepared, including when no path resolves.
     pub range_commit_count: usize,
-    /// Deduplicated files from paths resolved at the written commit, including
-    /// changed files added beneath those resolved directories.
     pub named_files: Vec<String>,
     pub changed_files: Vec<PlannedFileChanges>,
 }
@@ -557,7 +465,6 @@ pub struct PlannedPathChanges {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PlannedFileChanges {
     pub path: String,
-    /// Newest first, at most ten per file and forty across the report.
     pub commits: Vec<CommitInfo>,
     pub omitted_commits: usize,
 }
@@ -592,7 +499,6 @@ fn normalize_planned_path(token: &str) -> Option<String> {
         .unwrap_or(token.trim())
         .trim_end_matches([',', ';', '.'])
         .trim_end_matches('/');
-    // Coordinates are suffixes, not part of the immutable object-tree path.
     for _ in 0..2 {
         if let Some((base, number)) = path.rsplit_once(':') {
             if !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit()) {
@@ -616,7 +522,6 @@ fn normalize_planned_path(token: &str) -> Option<String> {
     Some(path.to_string())
 }
 
-/// Resolve exact paths before suffixes; ambiguous suffixes name nothing.
 fn resolve_planned_paths(tokens: &BTreeSet<String>, files: &BTreeSet<String>) -> BTreeSet<String> {
     let mut paths = files.clone();
     for file in files {
@@ -641,7 +546,6 @@ fn resolve_planned_paths(tokens: &BTreeSet<String>, files: &BTreeSet<String>) ->
             }
         };
         if let Some(path) = resolved {
-            // Preserve directory identity for additions after the written commit.
             named.insert(if files.contains(path) {
                 path.to_string()
             } else {
@@ -669,9 +573,6 @@ fn resolve_planned_files(tokens: &BTreeSet<String>, files: &BTreeSet<String>) ->
     expand_planned_paths(&resolve_planned_paths(tokens, files), files)
 }
 
-/// Compare the plan's immutable tree with the prepared start tree. No checkout,
-/// branch lookup, working-copy read, or subprocess participates in the answer.
-/// The deadline covers tree enumeration, differences and all history walks.
 pub async fn planned_path_changes(
     repository_path: &Path,
     written_at_commit: &str,
@@ -714,7 +615,6 @@ pub async fn planned_path_changes(
             entry.values.map_err(repository_error)?;
             changed.insert(entry.path.as_internal_file_string().to_string());
         }
-        // Resolve at the written tree, then include additions under named directories.
         files.extend(changed.iter().cloned());
         let named_files = expand_planned_paths(&named_paths, &files);
         let range_commit_count =
@@ -757,13 +657,8 @@ pub async fn planned_path_changes(
     .await
 }
 
-/// How many generations one annotation pass walks before the deadline is
-/// consulted again. jj's annotator resumes from its pending commits, so the
-/// walk is cut into bounded passes rather than run as one unbounded one.
 const ANNOTATE_PASS_GENERATIONS: u64 = 512;
 
-/// The files tracked at `commit` whose paths end in `path` on a component
-/// boundary ([`ends_in_path`]), in path order.
 async fn files_ending_in(
     repo: &dyn Repo,
     commit: &Commit,
@@ -791,15 +686,6 @@ async fn files_ending_in(
     Ok(found.into_iter().collect())
 }
 
-/// Attribute each line of `path` at `commit` to the commit that introduced it.
-///
-/// A `path` that names nothing at `commit` is read as the one tracked file
-/// whose path ends in it, when exactly one does ([`Annotation::path`] names
-/// it); when several do, the read is [`HistoryError::PathAmbiguous`].
-///
-/// Refuses directories, conflicted paths, files over `max_bytes`, and files
-/// that look binary. A walk that outruns `limit` fails with
-/// [`HistoryError::TimedOut`] rather than returning a partial attribution.
 pub async fn annotate(
     repository_path: &Path,
     commit: &str,
@@ -912,8 +798,6 @@ pub async fn annotate(
         let mut lines = Vec::new();
         let mut commits = HashMap::new();
         for (origin, line) in annotation.line_origins() {
-            // A fully walked history attributes every line; an `Err` origin
-            // would name where an incomplete walk stopped.
             let origin = origin.unwrap_or_else(|stopped| stopped);
             let commit_id = origin.commit_id.hex();
             if !commits.contains_key(&commit_id) {

@@ -1,5 +1,3 @@
-//! Git checkout probes.
-
 use std::path::Path;
 use std::process::Output;
 
@@ -49,7 +47,6 @@ pub fn current_branch(repository_path: &Path) -> Result<String, String> {
     )
 }
 
-/// Return true when the worktree has a configured, non-empty `origin` remote.
 pub fn has_remote(repository_path: &Path) -> bool {
     cairn_platform::env::git()
         .args(["remote", "get-url", "origin"])

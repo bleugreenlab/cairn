@@ -58,7 +58,7 @@ not published; `cairn-models` defines the `Subscriptions` seam a host implements
 | `cairn-symbols` | Structural code intelligence over ast-grep |
 | `ast-grep-outline` | Code outline model for ast-grep (a vendored subset) |
 | `cairn-tokenize` | Offline Claude token-count estimator derived from ctok |
-| `cairn-vcs` | Repository operations and publication transactions |
+| `cairn-vcs` | Repository operations and publication transactions; its public boundary uses paths and hexadecimal object ids, so no jj-lib or gix type reaches `cairn-core`, and it never imports core or its database |
 | `cairn-cell` | Shared build-cell policy and filesystem primitives |
 | `cairn-sandbox` | OS-level filesystem sandbox applied where commands are spawned |
 | `cairn-platform` | Filesystem and process support shared by Cairn hosts |

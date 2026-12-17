@@ -1,10 +1,3 @@
-//! Repository operations and publication transactions.
-//!
-//! The public boundary uses filesystem paths and hexadecimal object IDs only.
-//! No jj-lib or gix type crosses into `cairn-core`, and this crate never imports
-//! `cairn-core` or its database. The `jj` driver shares publication and export
-//! contracts with the embedded transactions; hosts supply checkout repair policy.
-
 mod ancestry;
 pub mod checkout;
 pub mod foreign_push;
@@ -39,28 +32,9 @@ use jj_lib::revset::{SymbolResolver, SymbolResolverExtension};
 use jj_lib::settings::UserSettings;
 use jj_lib::workspace::{WorkingCopyFactories, Workspace};
 
-/// Fallback identity for a transaction that carries no resolved project
-/// identity.
-///
-/// This is the same identity the CLI-driven seal path writes into the managed jj
-/// config, so a commit's provenance never depends on which jj driver produced
-/// it. The CLI `JjEnv` reads these constants rather than defining a
-/// second copy.
 pub const MANAGED_IDENTITY_NAME: &str = "Cairn Agent";
 pub const MANAGED_IDENTITY_EMAIL: &str = "agent@cairn.local";
 
-/// The identity stamped on every commit published through this crate, as BOTH
-/// author and committer.
-///
-/// jj takes a new commit's author and committer, and a rewritten commit's
-/// committer, straight from its `user.name`/`user.email` settings — which
-/// `StackedConfig::with_defaults()` leaves as the EMPTY STRING, because jj's
-/// built-in defaults expect a user config file layered on top. An empty
-/// committer is not a valid Git signature: it is exported as the literal
-/// `JJ_EMPTY_STRING` and `jj git push` refuses the commit outright ("Won't push
-/// commit … since it has no author and/or committer set"), which makes the whole
-/// branch unpushable. Every jj transaction here therefore layers a real identity
-/// over those defaults instead of accepting them.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicationIdentity {
     pub name: String,
@@ -76,22 +50,12 @@ impl PublicationIdentity {
     }
 }
 
-/// A local seal, independent of pull-request state.
 #[derive(Debug, Clone)]
 pub struct SealResult {
     pub sha: String,
-    /// How an amend landed, including any conversion to a child commit.
     pub amend_note: Option<String>,
 }
 
-/// jj settings for one repository interaction: the built-in defaults with a real
-/// identity layered over them.
-///
-/// Every `UserSettings` in this crate is built here, so the empty-identity
-/// default can never be reintroduced by a new call path. A blank name or email
-/// is coerced to the managed fallback rather than rejected — an unusable
-/// identity must never cost an agent its sealed work, and the fallback is itself
-/// a valid, pushable signature.
 fn jj_settings(identity: Option<&PublicationIdentity>) -> Result<UserSettings, String> {
     let name = identity
         .map(|identity| identity.name.trim())
@@ -105,10 +69,6 @@ fn jj_settings(identity: Option<&PublicationIdentity>) -> Result<UserSettings, S
     for (key, value) in [
         ("user.name", name),
         ("user.email", email),
-        // jj defaults the operation's user to the empty string too, which leaves
-        // an embedded transaction anonymous in `jj op log` while every CLI
-        // operation beside it names one — the difference that makes a
-        // misattributed commit hard to trace back to the path that wrote it.
         ("operation.username", name),
     ] {
         layer
@@ -129,47 +89,23 @@ pub enum CoordinateResolutionError {
         diagnostic: String,
     },
     Ambiguous(String),
-    /// The coordinate names a local bookmark that jj holds in its conflicted
-    /// state: one name, several competing targets, because the local side and
-    /// the backing git ref both moved off a common base.
-    ///
-    /// Distinguished from [`Self::Absent`] because it is REPAIRABLE and
-    /// [`Self::Absent`] is not. jj reports it as an ordinary resolution failure
-    /// (`Name \`main\` is conflicted`), which is how a repairable condition used
-    /// to reach agents as "this branch does not exist" and strand them: every
-    /// verb that resolved the name died, including the ones needed to diagnose
-    /// it. Callers that can reach the store repair this and retry.
     Conflicted {
         coordinate: String,
-        /// The competing commits, so a caller can choose among them (or a
-        /// diagnostic can name them) without re-querying.
         targets: Vec<String>,
-        /// Why the store's repair left the name conflicted, with a
-        /// maintainer's commands. `None` until a repair has been attempted.
         refusal: Option<Box<jj::RepairRefusal>>,
     },
-    /// The store's operation log holds several heads that are not ancestors of
-    /// one another, even after waiting out any publication in flight (see
-    /// [`settled_head_of`]). Each head holds a different bookmark view, so a
-    /// symbolic read has no single answer until a writer settles the store; a
-    /// read by immutable commit ID is unaffected.
     Unsettled {
-        /// The concurrent heads, by full hexadecimal ID, sorted.
         heads: Vec<String>,
     },
     Repository(String),
 }
 
-/// One complete path override applied to the authoritative logical head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogicalTreeMutation {
     pub path: String,
     pub content: Option<Vec<u8>>,
 }
 
-/// Build and publish a tree without materializing it in a workspace. The path
-/// mutations are ordered, so repeated paths have the same last-write-wins
-/// semantics as an ordered MCP write batch.
 pub fn publish_logical_mutations(
     repository_path: &Path,
     bookmark: &str,
@@ -189,13 +125,6 @@ pub fn publish_logical_mutations(
     .map(|landed| landed.publication)
 }
 
-/// Revert one reachable, single-parent commit onto the current logical head.
-///
-/// The inverse is computed and published under the caller's canonical store
-/// lock. Later edits on disjoint paths are preserved; a path changed to a third
-/// value refuses the entire operation. Tree values are restored directly, so
-/// file modes, symlinks, deletions, and binary contents retain their exact store
-/// representation.
 pub fn publish_logical_revert(
     repository_path: &Path,
     bookmark: &str,
@@ -221,13 +150,8 @@ pub(crate) enum ProposedTree {
     Revert(String),
 }
 
-/// The jj operation attribute a keyed publication records its key under.
 pub const PUBLICATION_KEY_ATTRIBUTE: &str = "cairn-publication-key";
 
-/// Atomically publish a complete proposed tree at one runner-owned logical
-/// bookmark. The caller serializes repository writers with Cairn's canonical
-/// store lock; this boundary reloads the jj operation head and compares the
-/// durable bookmark before writing any visible history.
 pub fn publish_logical_head(
     repository_path: &Path,
     bookmark: &str,
@@ -247,13 +171,6 @@ pub fn publish_logical_head(
     )
 }
 
-/// [`publish_logical_head`], recording `key` on the landing's own jj
-/// operation when one is given.
-///
-/// The attribute is written by the same transaction that moves the bookmark,
-/// so it exists exactly when the landing does: a process that died between
-/// the ref moving and recording that it had leaves the answer in the operation
-/// log, where [`find_keyed_publication`] reads it.
 pub fn publish_logical_head_recorded(
     repository_path: &Path,
     bookmark: &str,
@@ -277,17 +194,11 @@ pub fn publish_logical_head_recorded(
     .map(|landed| landed.publication)
 }
 
-/// A landed publication and the repository at the operation that landed it.
-///
-/// The repository is what lets the export leg skip reloading the store: while
-/// that operation is still the store's only head, a reload would produce this
-/// same view.
 pub(crate) struct LandedPublication {
     pub(crate) publication: LogicalHeadPublication,
     pub(crate) repo: Arc<ReadonlyRepo>,
 }
 
-/// The one entry every logical-head publication lands through.
 pub(crate) fn land_logical_head(
     repository_path: &Path,
     bookmark: &str,
@@ -310,12 +221,6 @@ pub(crate) fn land_logical_head(
         ))
 }
 
-/// The commit a publication recorded under `key` landed on `bookmark`, if one
-/// did, read from the store's operation log back to `since_unix_ms`.
-///
-/// The walk stops at the first operation that ended before `since_unix_ms`,
-/// which bounds it by how long the work being asked about has existed rather
-/// than by the store's whole history.
 pub fn find_keyed_publication(
     repository_path: &Path,
     bookmark: &str,
@@ -516,10 +421,6 @@ async fn publish_logical_head_inner(
                                         mutation.path
                                     ));
                                 }
-                                // A complete file replacement is also an explicit
-                                // conflict resolution. There is no single prior
-                                // mode/copy identity to preserve, so use regular
-                                // file defaults just as a newly created path does.
                                 None => (false, CopyId::placeholder()),
                             };
                             let mut reader = Cursor::new(content);
@@ -631,9 +532,6 @@ async fn publish_logical_head_inner(
     let mut amend_note = None;
     let mut tx = repo.start_transaction();
     let published = match mode {
-        // Both signatures come from `settings` (jj's commit builder stamps the
-        // author and committer of a new commit from the same identity), so no
-        // per-field override is needed here.
         PublicationMode::Child { description } => tx
             .repo_mut()
             .new_commit(vec![expected_id.clone()], tree.clone())
@@ -693,12 +591,7 @@ async fn publish_logical_head_inner(
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicationMode {
-    Child {
-        description: String,
-    },
-    /// Apply amend content as a child commit carrying the previous description.
-    /// Managed branch history is never rewritten in place because the repository
-    /// view used to detect sharing may be stale.
+    Child { description: String },
     Amend,
 }
 
@@ -707,30 +600,9 @@ pub struct LogicalHeadPublication {
     pub head: String,
     pub change_id: String,
     pub amend_note: Option<String>,
-    /// Paths whose exact prior tree values were restored by a revert.
-    /// Empty for ordinary delta and mutation publication.
     pub affected_paths: Vec<String>,
 }
 
-/// Re-point a local bookmark at `target`, but only while it still holds exactly
-/// the targets the caller observed.
-///
-/// A CLI `jj bookmark set` resolves the bookmark against whatever operation head
-/// it loads, so a decision made from an earlier read is stale by the time it
-/// writes, and `--allow-backwards` then moves the bookmark back over any commit
-/// published in between. Here the comparison and the write share one repository
-/// load. A transaction that commits concurrently with this one and also moves
-/// the bookmark is merged by jj into a conflicted bookmark: a loud state that
-/// every publication refuses, never a silently dropped commit.
-///
-/// `observed` is every target the caller read: one commit for an ordinary
-/// bookmark, several for a conflicted name.
-///
-/// Synchronous, like the jj CLI calls beside it. The repository load and the
-/// transaction are jj-lib futures that need no tokio reactor (jj-lib drives
-/// them with a plain executor itself), so they run on the calling thread: no
-/// runtime is built, so none can nest inside the caller's, and no thread is
-/// spawned for a worker to park on while it joins.
 pub fn repoint_bookmark_if_unchanged(
     repository_path: &Path,
     bookmark: &str,
@@ -747,10 +619,6 @@ pub fn repoint_bookmark_if_unchanged(
     ))
 }
 
-/// The commits the local bookmark `bookmark` names at the store's current
-/// operation head, sorted: one for a settled bookmark, several for a conflicted
-/// name, none when it is absent. A pure jj-lib read: no jj command runs, so no
-/// working-copy snapshot or operation settle can happen as a side effect.
 pub fn local_bookmark_targets(
     repository_path: &Path,
     bookmark: &str,
@@ -771,9 +639,6 @@ pub fn local_bookmark_targets(
     })
 }
 
-/// `branch@origin` as the store records it: its commit (`None` when absent)
-/// and whether it is tracked. A pure jj-lib read at the operation head; a
-/// conflicted record is an error, never one of its sides.
 pub fn recorded_origin_bookmark(
     repository_path: &Path,
     branch: &str,
@@ -806,34 +671,14 @@ fn normal_target(target: &RefTarget, branch: &str) -> Result<Option<String>, Str
     })
 }
 
-/// One record of origin's copy of a branch: the store's `branch@origin` moves
-/// from exactly `expected` to `target` (`None` = absent), tracked when present.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OriginRecord {
     pub branch: String,
     pub expected: Option<String>,
     pub target: Option<String>,
-    /// Also take the record into the LOCAL bookmark: it moves from exactly
-    /// these commits to `target` in the same transaction, and only that branch
-    /// is exported to git. One commit is a settled bookmark at it; several are
-    /// every version of a conflicted name, which the move settles. `None`
-    /// leaves the local bookmark untouched.
     pub advance_local_from: Option<Vec<String>>,
 }
 
-/// Write origin records in ONE jj transaction that touches only those refs.
-///
-/// Each `branch@origin` is set to its target (tracked) or removed, and jj's
-/// record of the git ref `refs/remotes/origin/<branch>` is set to match, so a
-/// later import sees no change there to fold in. No local bookmark is merged,
-/// and none moves unless its record names `advance_local_from` (then it moves
-/// by compare-and-swap and only that branch is exported); no other ref is
-/// imported or exported: this is the narrow alternative to a whole-store
-/// `jj git import` / `jj git export`. Every record is compare-and-swapped against
-/// `expected` first; any mismatch refuses the whole transaction. A target
-/// commit jj has not seen yet (one just fetched) is imported into the backend
-/// and made visible, as an import would. The caller has already written the
-/// git refs themselves and holds the store lock.
 pub fn record_origin_bookmarks(
     repository_path: &Path,
     records: &[OriginRecord],
@@ -868,8 +713,6 @@ pub fn record_origin_bookmarks(
                     let mut expected = expected_local.clone();
                     expected.sort();
                     expected.dedup();
-                    // One expected commit must be the settled target, never a
-                    // side of a conflict that happens to list only it.
                     let unchanged = match expected.as_slice() {
                         [] => false,
                         [one] => local.as_normal().map(|id| id.hex()).as_ref() == Some(one),
@@ -972,17 +815,6 @@ pub fn record_origin_bookmarks(
     })
 }
 
-/// Bring ONE new local bookmark into the store from the `refs/heads/<branch>`
-/// git ref the caller wrote at `target`, in one jj transaction that imports
-/// only that ref.
-///
-/// This is the narrow form of `jj git import` for a branch the store is about
-/// to own whose commit jj has never seen (one fetched under `refs/cairn/`,
-/// which no import reads). jj imports the commit, records the git ref, and
-/// creates the bookmark at it; no other ref is imported, no remote is touched,
-/// and nothing is exported. A bookmark of that name already in the store
-/// refuses the whole transaction, as does an import that lands anywhere but
-/// `target`. The caller holds the store lock.
 pub fn import_local_bookmark_ref(
     repository_path: &Path,
     branch: &str,
@@ -1041,13 +873,6 @@ pub fn import_local_bookmark_ref(
     })
 }
 
-/// Move ONE settled local bookmark from exactly `expected` to `target`, a
-/// commit the backing repository holds that jj may never have seen (a merge
-/// written by `git commit-tree`), in one jj transaction that imports that
-/// commit, moves only that bookmark and exports only that branch. No remote
-/// record is read or written. A bookmark that is absent, conflicted or
-/// anywhere but `expected` refuses the whole transaction. The caller holds
-/// the store lock.
 pub fn move_local_bookmark(
     repository_path: &Path,
     branch: &str,
@@ -1111,16 +936,9 @@ pub fn move_local_bookmark(
     })
 }
 
-/// Why [`record_origin_bookmarks`] did not report success.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OriginRecordError {
-    /// Refused or failed before the commit: nothing in the store changed
-    /// (an export the transaction ran may have moved its git ref; the caller
-    /// restores it).
     BeforeCommit(String),
-    /// The commit itself reported an error. jj writes the operation before it
-    /// publishes the operation head, so the record may or may not be visible:
-    /// the caller must re-read the store before deciding.
     AtCommit(String),
 }
 
@@ -1155,8 +973,6 @@ async fn commit_origin_record(
         .map_err(|error| OriginRecordError::AtCommit(format!("commit the origin record: {error}")))
 }
 
-/// Fail after the origin record has staged its bookmark and exported git refs,
-/// but before its transaction commits, so callers must restore both git refs.
 #[cfg(test)]
 pub(crate) fn inject_origin_record_export_failure(error: &str) {
     *INJECTED_ORIGIN_EXPORT_FAILURE.lock().unwrap() = Some(error.to_string());
@@ -1170,8 +986,6 @@ static INJECTED_ORIGIN_EXPORT_FAILURE: std::sync::Mutex<Option<String>> =
 static INJECTED_ORIGIN_COMMIT_FAILURE: std::sync::Mutex<Option<(bool, String)>> =
     std::sync::Mutex::new(None);
 
-/// Make the next origin record's commit report `error`, after committing when
-/// `visible` (the operation landed) or instead of it.
 #[cfg(test)]
 pub(crate) fn inject_origin_record_commit_failure(visible: bool, error: &str) {
     *INJECTED_ORIGIN_COMMIT_FAILURE.lock().unwrap() = Some((visible, error.to_string()));
@@ -1238,9 +1052,6 @@ async fn repoint_bookmark_if_unchanged_inner(
     Ok(())
 }
 
-/// One local bookmark's target in a view, as hexadecimal commit ids: what it
-/// adds and, for a conflicted name, what it removes. A normal bookmark adds
-/// exactly one commit and removes none; an absent one does neither.
 #[derive(
     Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
 )]
@@ -1269,7 +1080,6 @@ impl BookmarkState {
         self.added.is_empty() && self.removed.is_empty()
     }
 
-    /// The commit an ordinary bookmark names; `None` when absent or conflicted.
     pub fn commit(&self) -> Option<&str> {
         match (self.added.as_slice(), self.removed.is_empty()) {
             ([commit], true) => Some(commit),
@@ -1299,7 +1109,6 @@ impl std::fmt::Display for BookmarkState {
     }
 }
 
-/// Every local bookmark of a store at one operation, read in process.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LocalBookmarkView {
     pub operation_id: String,
@@ -1312,13 +1121,6 @@ impl LocalBookmarkView {
     }
 }
 
-/// Read a store's operation id and every local bookmark target in one
-/// repository load, with no subprocess.
-///
-/// Used where a rollback needs the local view and cannot spend a subprocess on
-/// it: before a budgeted mutation (the snapshot a failed undo is compared
-/// against) and after one fails (what the failure left). A failed read is an
-/// error, never an empty view.
 pub fn read_local_bookmark_view(repository_path: &Path) -> Result<LocalBookmarkView, String> {
     futures::executor::block_on(async {
         let settled = repo_cache::settled_view(repository_path)
@@ -1335,49 +1137,20 @@ pub fn read_local_bookmark_view(repository_path: &Path) -> Result<LocalBookmarkV
     })
 }
 
-/// Put one recorded bookmark back where a failed attempt found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedBookmarkRestore {
     pub bookmark: String,
-    /// Where the bookmark stood before the attempt: absent, or one commit.
     pub target: BookmarkState,
-    /// The only states the repair may replace. Anything else is a movement
-    /// nobody recorded, and belongs to whoever made it.
     pub replaceable: Vec<BookmarkState>,
-    /// The host has established that this branch was merged, is no longer held,
-    /// and its recorded Git head is now absent. Observe that deletion before
-    /// restoring the saved head with an expected-absent Git update.
     pub recreate_missing_git_head: bool,
 }
 
-/// What [`restore_recorded_bookmarks`] committed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ScopedRestoreOutcome {
     pub operation_id: String,
-    /// Recorded bookmarks whose `refs/heads/*` the scoped export could not
-    /// move, with jj's reason. Empty when every ref followed.
     pub export_failures: Vec<String>,
 }
 
-/// Compare-and-swap each recorded bookmark back to its saved target, and export
-/// exactly those bookmarks to Git, in one transaction on the CURRENT view.
-///
-/// Nothing else in the view is touched: no historical operation is restored,
-/// no commit is rebased or abandoned, and remote-tracking bookmarks are left
-/// alone. The whole repair is refused before writing anything when any recorded
-/// bookmark holds a state outside its `replaceable` set, so work committed
-/// after the failure is never overwritten. For host-attested merged branches
-/// whose Git heads were retired, observe only their @git deletions before
-/// restoring the original targets. This needs no ancestry claim about squash
-/// merges, and a Git head that reappears cannot be overwritten.
-///
-/// The export is jj's own, filtered to the recorded names: each Git ref moves
-/// only from the value jj last exported for it (an expected-old-value update),
-/// and jj's record of the Git ref is updated with it, so a later ordinary export
-/// sees no difference to re-export. A ref Git moved by itself is reported in
-/// [`ScopedRestoreOutcome::export_failures`] rather than overwritten. The
-/// transaction is committed even then, so the bookmarks that did export are
-/// recorded truthfully and a retry starts from the real state.
 pub fn restore_recorded_bookmarks(
     repository_path: &Path,
     restores: &[RecordedBookmarkRestore],
@@ -1446,8 +1219,6 @@ pub fn restore_recorded_bookmarks(
         }
         let mut tx = repo.start_transaction();
         if !retired.is_empty() {
-            // Observe only the attested missing heads, including their @git state.
-            // Never import another recovery's refs or abandon historical work.
             let options = jj_lib::git::GitImportOptions {
                 abandon_unreachable_commits: false,
                 record_synthetic_predecessors: false,
@@ -1553,10 +1324,6 @@ impl repo_cache::ReadError for CoordinateResolutionError {
     }
 }
 
-/// `error` and each of its sources, joined by `": "`. jj's errors keep the
-/// cause out of their own message (a failed object read says only which
-/// object), so a diagnostic rendered with `Display` alone hides why. A source
-/// whose text the message already carries is skipped rather than repeated.
 pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     let mut rendered = error.to_string();
     let mut source = error.source();
@@ -1571,11 +1338,6 @@ pub(crate) fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
     rendered
 }
 
-/// Resolve one user coordinate against the repository's current operation head.
-///
-/// SymbolResolver implements jj's native exact local/remote bookmark and
-/// unambiguous commit/change-ID prefix semantics. This path performs no command
-/// execution and returns no jj-lib type.
 pub async fn resolve_coordinate(
     repository_path: &Path,
     coordinate: &str,
@@ -1584,9 +1346,6 @@ pub async fn resolve_coordinate(
     if coordinate.is_empty() {
         return Err(CoordinateResolutionError::Invalid(coordinate.to_string()));
     }
-    // jj-lib futures are not Send, so the resolution runs to completion on a
-    // dedicated thread; the future this function returns stays Send. jj-lib's
-    // reads need no Tokio reactor, so a plain executor drives them.
     let repository_path = repository_path.to_path_buf();
     let coordinate = coordinate.to_string();
     tokio::task::spawn_blocking(move || {
@@ -1607,7 +1366,6 @@ async fn resolve_coordinate_inner(
     if let Some(id) = CommitId::try_from_hex(coordinate) {
         let store = cached.loader().store();
         if coordinate.len() == store.commit_id_length() * 2 {
-            // An exact object does not depend on a bookmark or operation head.
             return store
                 .get_commit(&id)
                 .map(|commit| commit.id().hex())
@@ -1622,8 +1380,6 @@ async fn resolve_coordinate_inner(
                 });
         }
     }
-    // A name the view answers needs no index, which is what keeps bookmark
-    // resolution cheap on a store whose operation head moves often.
     let settled = cached.settled_view(repository_path).await?;
     if let Some(answer) = resolve_from_view(&settled.view, coordinate) {
         return answer.map(|id| id.hex());
@@ -1632,24 +1388,12 @@ async fn resolve_coordinate_inner(
     resolve_symbol_at(&repo, coordinate).map(|id| id.hex())
 }
 
-/// What a read surface needs to say about the commit it served: when that
-/// commit was made, and whether it already contains another commit (typically
-/// origin's last observed tip).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommitStamp {
-    /// Committer timestamp, in seconds since the Unix epoch.
     pub committed_at: i64,
-    /// Whether the stamped commit is, or descends from, the commit `contains`
-    /// named. `Some(false)` when that commit is not in the store at all, since
-    /// a commit the store has never seen cannot be in what it served. `None`
-    /// when nothing was asked, the id was not a commit id, or the stamped
-    /// commit is readable but not yet imported into the store's index.
     pub contains: Option<bool>,
 }
 
-/// Stamp `commit_id` with its committer time and, optionally, whether it
-/// contains `contains`, from one repository load. Read-only and fetch-free: it
-/// reports what the store already holds and never asks a remote.
 pub async fn commit_stamp(
     repository_path: &Path,
     commit_id: &str,
@@ -1677,11 +1421,6 @@ pub async fn commit_stamp(
             let contains = match contains.as_deref().map(CommitId::try_from_hex) {
                 None | Some(None) => None,
                 Some(Some(ancestor)) if ancestor == id => Some(true),
-                // The stamped commit itself can be readable from Git yet
-                // absent from the index (see `ancestry`): nothing is known
-                // about what it contains until an import adds it. Once it is
-                // indexed, so is every ancestor, so an `ancestor` the index
-                // lacks is genuinely not contained.
                 Some(Some(ancestor)) => match repo.index().checked_is_ancestor(&ancestor, &id) {
                     Ok(contains) => Some(contains),
                     Err(ancestry::AncestryError::NotIndexed(missing)) if missing == id => None,
@@ -1698,36 +1437,20 @@ pub async fn commit_stamp(
     .map_err(|error| CoordinateResolutionError::Repository(error.to_string()))?
 }
 
-/// The coordinates and divergence state needed before preparing a bookmark,
-/// answered by one read of the store at its operation head.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookmarkPrecheck {
-    /// What the rebase destination resolves to. `None` when this read could not
-    /// resolve it as a symbol, which the caller treats as "ask the CLI".
     pub destination: Option<String>,
-    /// The bookmark's single local target. `None` when it is absent or its name
-    /// is conflicted.
     pub tip: Option<String>,
-    /// The local name holds several competing targets.
     pub name_conflicted: bool,
-    /// The tip's change has more than one visible commit.
     pub divergent: bool,
 }
 
 impl BookmarkPrecheck {
-    /// Neither repair applies: the tip read here is the tip the rebase sees.
     pub fn is_settled(&self) -> bool {
         !self.name_conflicted && !self.divergent
     }
 }
 
-/// Read [`BookmarkPrecheck`] for `branch`, and resolve `destination`, from one
-/// repository load and no subprocess.
-///
-/// Reading these coordinates together avoids subprocess probes for the
-/// destination, conflicted name, tip, change id, and visible twins.
-/// Read-only; a conflicted or divergent answer sends the caller to the existing
-/// repair commands, which do the writing.
 pub async fn bookmark_precheck(
     repository_path: &Path,
     destination: &str,
@@ -1766,8 +1489,6 @@ fn precheck_at(repo: &ReadonlyRepo, destination: &str, branch: &str) -> Bookmark
             divergent: false,
         };
     };
-    // An unreadable commit or index answer is reported as divergent so the
-    // caller runs the CLI probe instead of trusting a guess.
     let divergent = jj::branch_tip_divergent(repo, branch, &tip).unwrap_or(true);
     BookmarkPrecheck {
         destination,
@@ -1777,8 +1498,6 @@ fn precheck_at(repo: &ReadonlyRepo, destination: &str, branch: &str) -> Bookmark
     }
 }
 
-/// Load a store's workspace through the crate's one settings seam, for the
-/// maintenance pass that rewrites its operation log.
 pub(crate) fn load_workspace(repository_path: &Path) -> Result<Workspace, String> {
     let settings = jj_settings(None)?;
     let stores = StoreFactories::default();
@@ -1795,26 +1514,12 @@ pub(crate) fn load_workspace(repository_path: &Path) -> Result<Workspace, String
     })
 }
 
-/// The store's operation log as one read-only observation.
-///
-/// jj records concurrent writers as several operation heads and merges them,
-/// writing the merge as a new operation, the next time any command loads the
-/// repository at its head. That includes `jj log`, `jj bookmark list` and
-/// `jj op log`, with or without `--ignore-working-copy` (verified against jj
-/// 0.42), so no CLI query can observe a split log without ending it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SettledOperation {
-    /// Exactly one operation head, by full hexadecimal ID. Every read pinned to
-    /// it sees one immutable view.
     Single(String),
-    /// Concurrent operation heads a reader may not merge, sorted. Each holds a
-    /// different bookmark view, so a symbolic read has no single answer.
     Split(Vec<String>),
 }
 
-/// Read the store's operation heads in process, without running jj and so
-/// without settling a split log. The one rule for "settled" is
-/// [`settled_head_of`], which [`load_repo_at_head`] shares.
 pub fn settled_operation(repository_path: &Path) -> Result<SettledOperation, String> {
     let store = repo_cache::store(repository_path)?;
     let heads = futures::executor::block_on(settled_head_of(
@@ -1837,9 +1542,6 @@ pub fn settled_operation(repository_path: &Path) -> Result<SettledOperation, Str
     })
 }
 
-/// Cairn's own publications are serialized by its store writer lock, so they
-/// cannot leave concurrent heads; one that survives the wait means some writer
-/// ran outside that lock (a `jj` command in a shell, say) and is worth finding.
 fn log_split(repository_path: &Path, heads: &[String]) {
     log::error!(
         "the jj store at {} has {} concurrent operation heads ({}) that no writer has merged; \
@@ -1850,14 +1552,6 @@ fn log_split(repository_path: &Path, heads: &[String]) {
     );
 }
 
-/// One operation head whose index holds every commit in `commits`, for a read
-/// addressed only by immutable commit IDs.
-///
-/// Such a read needs no bookmark view, so a split log does not refuse it: any
-/// operation that indexes the commits answers identically. A commit a later
-/// operation hid (a candidate built and undone, say) stays in the index of
-/// every descendant operation, so it remains readable here. Heads are tried in
-/// sorted order and nothing is written.
 pub fn operation_indexing(repository_path: &Path, commits: &[&str]) -> Result<String, String> {
     let ids = commits
         .iter()
@@ -1903,57 +1597,23 @@ pub fn operation_indexing(repository_path: &Path, commits: &[&str]) -> Result<St
     })
 }
 
-/// What a literal reader finds at the store's operation heads.
 pub(crate) enum OperationHeads {
-    /// The one operation every symbolic read in this pass answers from.
     Settled(jj_lib::operation::Operation),
-    /// Concurrent heads no writer has merged yet, by full hexadecimal ID,
-    /// sorted. Only a writer may combine them.
     Split(Vec<String>),
 }
 
-/// Whether a head that is an ancestor of another head counts as settled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AncestorHeads {
-    /// Answer from the descendant, as jj itself would. Right for every reader.
     Prune,
-    /// Refuse. For a pass that rewrites the operation log, which must not
-    /// leave a stale head file naming an operation it removed.
     Keep,
 }
 
-/// The store's one settled operation head: the single place this crate decides
-/// whether the operation log is settled, without writing anything.
-///
-/// jj publishes an operation by writing the new head file and then removing
-/// its parent's, both under the op-heads lock, so an unlocked listing can see
-/// the parent and the child together, or neither. jj's own `resolve_op_heads`
-/// answers that by taking the lock, re-reading, and dropping heads that are
-/// ancestors of other heads (a writer that died between the two steps leaves
-/// one), and only then merging. A reader must never merge, which would write
-/// an operation and publish a view nobody judged; the first two steps write
-/// nothing, so this does exactly those.
-///
-/// The fallback listing and the ancestry walk run under the same lock a
-/// publication holds, so the listing is a stable snapshot: no publication is
-/// half done inside it, and a second publication cannot start between the
-/// wait and the read. The lock is jj's own `FileLock` on the file
-/// `SimpleOpHeadsStore::lock` uses (`op_heads/heads/lock` under `repo_path`),
-/// taken directly because the guard `OpHeadsStore::lock` returns is not
-/// `Send`, and holding it across an await would make every async resolver
-/// non-`Send`; `FileLock` is. Writers hold it for two filesystem calls, so a
-/// reader waits microseconds. A stale ancestor head is left in place for the
-/// next writer, whose own resolution removes it. Taking the lock creates and
-/// removes jj's lock file, which is lock bookkeeping, not an operation or a
-/// view.
 pub(crate) async fn settled_head_of(
     repo_path: &Path,
     loader: &jj_lib::repo::RepoLoader,
     ancestors: AncestorHeads,
 ) -> Result<OperationHeads, String> {
     let store = loader.op_heads_store();
-    // An unlocked listing can be empty mid-publication ("no head operation");
-    // that is "not exactly one", not a fault, so it falls through to the lock.
     if let Ok(heads) = store.get_op_heads().await {
         if let [head] = heads.as_slice() {
             return load_operation(loader, head)
@@ -1970,6 +1630,8 @@ pub(crate) async fn settled_head_of(
             store.name()
         ));
     }
+    // WHY: the file jj's `SimpleOpHeadsStore::lock` locks, taken as a `FileLock` because the
+    // guard `OpHeadsStore::lock` returns is not `Send` and cannot be held across an await.
     let lock_path = repo_path.join("op_heads").join("heads").join("lock");
     let _lock = jj_lib::lock::FileLock::lock(lock_path)
         .map_err(|error| format!("take the operation-heads lock: {error}"))?;
@@ -2024,9 +1686,6 @@ async fn load_operation(
         .map_err(|error| format!("load operation {}: {error}", head.hex()))
 }
 
-/// Build an immutable, unpublished import candidate at an exact source operation.
-/// This worker must never load/merge operation heads or publish a view: its
-/// caller may stop waiting at the deadline while immutable object work finishes.
 pub(crate) fn prepare_git_import_preserving_bookmarks(
     repository_path: &Path,
     preserved: &std::collections::BTreeSet<String>,
@@ -2046,9 +1705,6 @@ pub(crate) fn prepare_git_import_preserving_bookmarks(
             .remote_settings()
             .map_err(|error| error.to_string())?;
         let mut remote_auto_track_bookmarks = HashMap::new();
-        // A fork's upstream is never auto-tracked: tracking its `main` would
-        // merge upstream's tip into the store's own `main`. (Its refs are
-        // filtered out below as well; this keeps the rule in both places.)
         for (name, remote) in remotes
             .into_iter()
             .filter(|(name, _)| name.as_str() != jj::READ_ONLY_REMOTE)
@@ -2155,23 +1811,12 @@ pub(crate) fn prepare_git_import_preserving_bookmarks(
     })
 }
 
-/// The repository at its one settled operation, for inspection and for a
-/// transaction to start from.
-///
-/// jj's `load_at_head` resolves concurrent operations by publishing a merged
-/// view; this instead captures one operation or refuses an unsettled store.
-/// The store, its operation and its index come from the process-wide cache
-/// ([`repo_cache`]), opened through the same settings seam as every mutating
-/// path here so no call site in this crate loads jj's bare defaults.
 async fn load_repo_at_head(
     repository_path: &Path,
 ) -> Result<Arc<ReadonlyRepo>, CoordinateResolutionError> {
     repo_cache::settled_repo(repository_path).await
 }
 
-/// An index-only union for queries addressed entirely by immutable commit IDs.
-/// No bookmark view is merged, no descendants are replayed, and no operation is
-/// written. Symbolic resolution must still use one settled operation instead.
 pub(crate) async fn load_repo_for_history(
     store: &repo_cache::CachedStore,
 ) -> Result<Box<dyn jj_lib::repo::Repo>, CoordinateResolutionError> {
@@ -2213,15 +1858,6 @@ pub(crate) async fn load_repo_for_history(
     Ok(Box::new(union))
 }
 
-/// Resolve one user coordinate against an already-loaded repository.
-///
-/// `name@remote` addresses a remote bookmark directly; everything else goes
-/// through jj's own [`SymbolResolver`], which implements exact local bookmark
-/// and unambiguous commit/change-ID prefix semantics.
-///
-/// A conflicted local bookmark name is probed structurally BEFORE the symbol
-/// resolver runs, because the resolver reports it as a plain failure and the
-/// difference matters: absence is final, a conflicted name is repairable.
 fn resolve_symbol_at(
     repo: &ReadonlyRepo,
     coordinate: &str,
@@ -2230,15 +1866,6 @@ fn resolve_symbol_at(
         .unwrap_or_else(|| resolve_with_symbol_resolver(repo, coordinate))
 }
 
-/// The part of [`resolve_symbol_at`] a bookmark view answers alone, or `None`
-/// when the answer needs the commit index or jj's own error.
-///
-/// After the conflicted-name probe and `name@remote`, a bare name goes through
-/// jj's view-only resolvers in jj's order: tag, local bookmark, then Git ref as
-/// spelled and under `refs/`. The first target present decides. A single
-/// commit is the answer jj would give; a conflicted tag or Git ref, or no
-/// target at all, is left to [`SymbolResolver`], so its errors and its commit
-/// and change-ID prefix resolution stay exactly jj's.
 fn resolve_from_view(
     view: &jj_lib::view::View,
     coordinate: &str,
@@ -2279,7 +1906,6 @@ fn resolve_from_view(
     None
 }
 
-/// jj's own [`SymbolResolver`], for what the view alone does not answer.
 fn resolve_with_symbol_resolver(
     repo: &ReadonlyRepo,
     coordinate: &str,
@@ -2299,12 +1925,6 @@ fn resolve_with_symbol_resolver(
     })
 }
 
-/// The conflicted-name error for `coordinate`, when it names a local bookmark
-/// jj holds in that state.
-///
-/// The probe is a view lookup rather than an error-string match, so it stays
-/// true across jj releases and cannot be confused with an unrelated failure that
-/// happens to mention the word.
 fn conflicted_local_bookmark(
     view: &jj_lib::view::View,
     coordinate: &str,
@@ -2322,30 +1942,13 @@ fn conflicted_local_bookmark(
     })
 }
 
-/// Both endpoints of a merge-base query plus their fork point.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MergeBase {
-    /// Resolved commit id of the left coordinate.
     pub left: String,
-    /// Resolved commit id of the right coordinate.
     pub right: String,
-    /// Best common ancestor of `left` and `right`.
     pub base: String,
 }
 
-/// Resolve two coordinates and their merge base in one repository load.
-///
-/// This is the canonical fork-point primitive. A branch's OWN work is the range
-/// `base..left` — what `git diff right...left` renders — so any surface that
-/// reports what a branch changed relative to its integration target computes
-/// both endpoints here at read time rather than trusting a coordinate recorded
-/// when the branch was cut. A recorded fork point goes stale the moment the
-/// target advances beneath a live branch; the merge base does not.
-///
-/// Resolution walks jj's commit index, so it costs an operation-head load and no
-/// subprocess. Criss-cross histories can have several best common ancestors; the
-/// lowest hex id wins so a rendered diff is stable across reads instead of
-/// varying with index iteration order.
 pub async fn merge_base(
     repository_path: &Path,
     left: &str,
@@ -2359,8 +1962,6 @@ pub async fn merge_base(
     if right.is_empty() {
         return Err(CoordinateResolutionError::Invalid(right));
     }
-    // jj-lib futures are not Send, so the query runs to completion on a
-    // dedicated thread; the future this function returns stays Send.
     let repository_path = repository_path.to_path_buf();
     tokio::task::spawn_blocking(move || {
         let (path, left, right) = (&repository_path, &left, &right);
@@ -2394,9 +1995,6 @@ async fn merge_base_inner(
     })
 }
 
-/// The one fork-point rule every merge-base answer in this crate shares: the
-/// best common ancestor with the lowest hex id, or `None` when the two commits
-/// share only jj's virtual root. An id the index does not hold is an error.
 pub(crate) fn best_common_ancestor(
     repo: &dyn jj_lib::repo::Repo,
     left: &CommitId,
@@ -2406,10 +2004,6 @@ pub(crate) fn best_common_ancestor(
         .index()
         .checked_common_ancestors(std::slice::from_ref(left), std::slice::from_ref(right))
         .map_err(|error| error.to_string())?;
-    // jj's virtual root commit is the ancestor of every commit in the index, so
-    // genuinely unrelated histories "share" it. It is not a real Git object and
-    // cannot be diffed against; treat it as no fork point at all rather than
-    // handing a caller a coordinate that resolves nowhere.
     let root = repo.store().root_commit_id().clone();
     bases.retain(|id| *id != root);
     bases.sort_by_key(|id| id.hex());
@@ -2445,7 +2039,6 @@ mod tests {
             error_chain(&error),
             format!("Error when reading object {hash} of type commit: pack slots exhausted")
         );
-        // A wrapper that already renders its cause does not repeat it.
         let echoed = std::io::Error::other(error_chain(&error));
         assert_eq!(error_chain(&echoed), error_chain(&error));
     }
@@ -2519,15 +2112,6 @@ mod tests {
         assert_ne!(result.head, expected);
         assert_ne!(result.change_id, old_change);
         assert_eq!(bookmark_commit(dir.path()), result.head);
-        // The COMMITTER is asserted alongside the author: jj-lib's built-in
-        // defaults leave `user.name`/`user.email` empty, and a commit with an
-        // empty committer is rendered as `JJ_EMPTY_STRING` on git export and
-        // refused outright by `jj git push` ("no author and/or committer set"),
-        // making the whole branch unpushable.
-        // `child-seed` is a separate ref created only to prove publication does
-        // not rewrite unrelated descendants. Production callers publish one
-        // complete proposed tree against the bookmark's exact expected head and
-        // do not stack commits that depend on descendant rebasing.
         assert_eq!(
             command(
                 "git",
@@ -2551,8 +2135,6 @@ mod tests {
             const { std::cell::RefCell::new(None) };
     }
 
-    /// Run `hook` on this thread the next time [`settled_head_of`] holds the
-    /// op-heads lock, before it lists the heads.
     fn set_after_op_heads_lock(hook: Box<dyn FnOnce()>) {
         AFTER_OP_HEADS_LOCK.with(|slot| *slot.borrow_mut() = Some(hook));
     }
@@ -2672,20 +2254,11 @@ mod tests {
             .unwrap()
     }
 
-    /// A batch that straddles a base advance seals its delta against the base
-    /// the runner declared, and by publication time the bookmark has moved past
-    /// it. Neither the publication nor the obvious retry may launder that delta
-    /// onto the new head: the first is refused because the bookmark is not what
-    /// the delta was built against, and the retry that merely updates its
-    /// expectation is refused because the delta is not a child of what it would
-    /// be published onto. Either refusal leaves the bookmark exactly where the
-    /// advance put it.
     #[test]
     fn a_delta_sealed_against_a_moved_base_is_refused_and_leaves_the_bookmark_alone() {
         let (dir, base, _, _) = fixture();
         let straddler = delta_commit(dir.path(), &base, "the straddling batch\n");
 
-        // The advance lands on the branch while that batch is still running.
         let advance = delta_commit(dir.path(), &base, "a teammate's landed commit\n");
         let advanced = publish_logical_head(
             dir.path(),
@@ -2837,8 +2410,6 @@ mod tests {
             },
         )
         .unwrap();
-        // No resolved project identity: the commit still carries the managed
-        // fallback on BOTH signatures rather than jj's empty default.
         assert_eq!(
             command(
                 "git",
@@ -3093,8 +2664,6 @@ mod tests {
             ),
             "Amend Committer|amend@cairn.local|Amend Committer|amend@cairn.local"
         );
-        // Child commits still require the supplied identity for both signatures;
-        // without it the committer is empty and the branch cannot be pushed.
         let child_after = runtime()
             .block_on(resolve_coordinate(dir.path(), "child-seed"))
             .unwrap();
@@ -3204,10 +2773,6 @@ mod tests {
         ));
     }
 
-    /// The base-branch poll compares origin's new tip with the store's copy
-    /// before the sync imports it. Origin's tip is often already in the backing
-    /// Git repository, so jj reads it ("unimported Git commit found") while its
-    /// index does not hold it, and jj-lib's index unwraps the missing position.
     #[test]
     fn commit_stamp_of_a_git_commit_jj_has_not_imported_is_unknown_not_a_panic() {
         let (dir, _, _, _) = fixture();
@@ -3272,9 +2837,6 @@ mod tests {
         });
     }
 
-    /// A branch cut from `main` at a fork point, after which `main` advances
-    /// underneath it with unrelated work — the shape that inflates any diff
-    /// rendered from a fork point recorded when the branch was cut.
     fn advanced_base_fixture() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().to_str().unwrap();
@@ -3346,8 +2908,6 @@ mod tests {
             .block_on(merge_base(dir.path(), "feature", "main"))
             .unwrap();
 
-        // After the rebase the fork point IS the advanced target, and the branch
-        // head has been rewritten onto it.
         assert_eq!(resolved.base, advanced);
         assert_eq!(resolved.right, advanced);
         assert_ne!(resolved.left, advanced);
@@ -3380,16 +2940,6 @@ mod tests {
         ));
     }
 
-    /// A store whose local bookmark `agent/x` sits in jj's conflicted-name state,
-    /// built the way the real one arises: the local side and the backing git ref
-    /// both move off a common base between exports, and the next import records
-    /// both as competing targets.
-    ///
-    /// The topology matches production — a non-colocated store whose git backend
-    /// is the project's own `.git` — because a colocated repository auto-exports
-    /// on every jj command and so never reaches this state.
-    ///
-    /// Returns the temp root, the store path, and the two competing commits.
     pub(crate) fn conflicted_bookmark_fixture(
     ) -> (tempfile::TempDir, std::path::PathBuf, String, String) {
         let dir = tempfile::tempdir().unwrap();
@@ -3410,8 +2960,6 @@ mod tests {
         command("git", &["-C", path, "branch", "agent/x", &base]);
         init_jj_store(&store, &project);
 
-        // Two independent children of `base`, both made reachable so the store
-        // imports them, neither yet claimed by `agent/x`.
         let local = sibling_commit(&project, &base, "l.txt", "local work");
         let git_side = sibling_commit(&project, &base, "o.txt", "moved outside jj");
         command(
@@ -3424,8 +2972,7 @@ mod tests {
         );
         import_git_refs(&store);
 
-        // The local side advances inside jj and is deliberately not exported;
-        // the git ref then advances outside jj. The next import sees both.
+        // WHY: left unexported so the next import sees the local side and the git ref both moved.
         set_bookmark(&store, "agent/x", &local);
         command(
             "git",
@@ -3435,8 +2982,6 @@ mod tests {
         (dir, store, local, git_side)
     }
 
-    /// A commit on top of `parent` that adds one file, left unreachable from the
-    /// working tree so the caller decides which ref claims it.
     fn sibling_commit(project: &Path, parent: &str, file: &str, body: &str) -> String {
         let path = project.to_str().unwrap();
         std::fs::write(project.join(file), format!("{body}\n")).unwrap();
@@ -3450,9 +2995,6 @@ mod tests {
         commit
     }
 
-    /// A conflicted name is a repairable condition, and the resolver has to say
-    /// so. Reported as ordinary absence, it reached agents as "this branch does
-    /// not exist" and took every verb that resolved the name down with it.
     #[test]
     fn a_conflicted_bookmark_name_resolves_as_conflicted_not_absent() {
         let (_dir, store, local, git_side) = conflicted_bookmark_fixture();
@@ -3479,9 +3021,6 @@ mod tests {
         assert_eq!(targets, &expected);
     }
 
-    /// The competing commits stay individually addressable. This is what lets a
-    /// read serve content while the name itself is unusable, and what lets a
-    /// repair choose among the targets the error just named.
     #[test]
     fn a_conflicted_name_never_costs_its_commits_their_own_resolvability() {
         let (_dir, store, local, git_side) = conflicted_bookmark_fixture();
@@ -3498,12 +3037,9 @@ mod tests {
                 *commit
             );
         }
-        // An unrelated name is untouched by the neighbouring conflict.
         assert!(runtime.block_on(resolve_coordinate(&store, "main")).is_ok());
     }
 
-    /// The operation heads as jj's own op-heads directory lists them, read
-    /// independently of every function under test.
     pub(crate) fn op_heads(store: &Path) -> Vec<String> {
         let mut heads = std::fs::read_dir(store.join(".jj/repo/op_heads/heads"))
             .unwrap()
@@ -3513,7 +3049,6 @@ mod tests {
         heads
     }
 
-    /// One new commit on `parent` under bookmark `name`, in its own operation.
     fn commit_with_bookmark(store: &Path, parent: &str, name: &str) -> String {
         runtime().block_on(async {
             let repo = load_repo_at_head(store).await.unwrap();
@@ -3536,9 +3071,6 @@ mod tests {
         })
     }
 
-    /// Two concurrent operations loaded from the same settled head, each adding
-    /// a commit on `parent` under its own bookmark (`left`, `right`), leaving
-    /// two operation heads. Returns the two commits.
     pub(crate) fn split_operations(store: &Path, parent: &str) -> (String, String) {
         runtime().block_on(async {
             let repo = load_repo_at_head(store).await.unwrap();
@@ -3569,10 +3101,6 @@ mod tests {
         })
     }
 
-    /// jj publishes by writing the child's head file and then removing the
-    /// parent's, under the op-heads lock. A reader that lists the heads in
-    /// between waits for the publisher instead of calling the store split, and
-    /// answers from the published child without writing anything.
     #[test]
     fn a_publication_in_flight_is_waited_out_not_refused() {
         let (_dir, store, local, _) = conflicted_bookmark_fixture();
@@ -3599,9 +3127,6 @@ mod tests {
         });
         let heads_dir = store.join(".jj/repo/op_heads/heads");
 
-        // The publisher's first step, under jj's own op-heads lock (the one
-        // `UnpublishedOperation::publish` takes): the child is a head and the
-        // parent still is.
         let workspace = load_workspace(&store).unwrap();
         let lock =
             futures::executor::block_on(workspace.repo_loader().op_heads_store().lock()).unwrap();
@@ -3619,7 +3144,6 @@ mod tests {
             "the reader waits on the publisher's lock rather than refusing"
         );
 
-        // The publisher's second step, then its release.
         std::fs::remove_file(heads_dir.join(&parent)).unwrap();
         drop(lock);
         let answer = receiver
@@ -3630,9 +3154,6 @@ mod tests {
         assert_eq!(op_heads(&store), vec![child], "the reader wrote nothing");
     }
 
-    /// The incident's shape: a run resolving its branch while publications
-    /// land one after another. Every publication passes through the instant
-    /// where parent and child are both heads; no read may call that a split.
     #[test]
     fn a_reader_beside_a_publishing_writer_never_sees_a_split() {
         let (_dir, store, local, _) = conflicted_bookmark_fixture();
@@ -3653,8 +3174,6 @@ mod tests {
         });
         let runtime = runtime();
         let mut reads = 0;
-        // Polling the thread, not a flag it sets, so a writer that panics
-        // ends the loop and its panic surfaces at the join.
         while !writer.is_finished() {
             match runtime.block_on(resolve_coordinate(&store, "keep-l")) {
                 Ok(commit) => assert_eq!(commit, local),
@@ -3667,12 +3186,6 @@ mod tests {
         assert_eq!(op_heads(&store).len(), 1);
     }
 
-    /// The fallback listing is taken under the lock, not after waiting for it.
-    /// Waiting and then listing would let a second publication start in
-    /// between, and its half-done pair is a split to the strict policy log
-    /// truncation uses. Here a second publisher starts the instant the reader
-    /// holds the lock and stops between its two steps; the reader still sees
-    /// one head.
     #[test]
     fn the_fallback_listing_is_a_locked_snapshot() {
         let (_dir, store, local, _) = conflicted_bookmark_fixture();
@@ -3693,7 +3206,6 @@ mod tests {
             child
         });
         let heads_dir = store.join(".jj/repo/op_heads/heads");
-        // Never loaded: the strict policy only lists it.
         let second = "ab".repeat(64);
 
         let workspace = load_workspace(&store).unwrap();
@@ -3729,8 +3241,6 @@ mod tests {
                         std::fs::remove_file(heads_dir.join(&second)).unwrap();
                     });
                     *publisher.lock().unwrap() = Some(handle);
-                    // Room for the second publisher to write its head, were
-                    // the reader's listing not under the lock.
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }));
                 let workspace = load_workspace(&store).unwrap();
@@ -3776,10 +3286,6 @@ mod tests {
         assert_eq!(op_heads(&store), vec![child]);
     }
 
-    /// A writer that died between adding its head and removing its parent's
-    /// leaves a head that is an ancestor of another. A reader answers from the
-    /// descendant, as jj would, and leaves the stale file for the next writer;
-    /// a pass that rewrites the log still refuses it.
     #[test]
     fn a_stale_ancestor_head_is_read_past_without_being_removed() {
         let (_dir, store, local, _) = conflicted_bookmark_fixture();
@@ -3816,10 +3322,6 @@ mod tests {
         assert_eq!(op_heads(&store), both, "reading past it removes nothing");
     }
 
-    /// The pure operation query and the pinned read environments built on it,
-    /// against the real jj CLI: a split log is reported, never merged, by the
-    /// query and by every read probe run through a pinned environment, while
-    /// the same probe unpinned merges it.
     #[test]
     fn pinned_reads_observe_a_split_operation_log_without_settling_it() {
         let Some(bin) = jj::testing::jj_bin() else {
@@ -3828,7 +3330,6 @@ mod tests {
         let (dir, store, local, _) = conflicted_bookmark_fixture();
         let jj = jj::JjEnv::with_binary(bin, &dir.path().join("home"));
 
-        // Settled: the query names the one head, and a pinned read answers.
         let settled = op_heads(&store);
         assert_eq!(settled.len(), 1);
         assert_eq!(
@@ -3843,8 +3344,6 @@ mod tests {
         );
         assert_eq!(op_heads(&store), settled);
 
-        // A candidate built and then undone is hidden, yet stays readable by its
-        // full ID from the current operation: the landing validator's shape.
         let candidate = commit_with_bookmark(&store, &local, "candidate");
         jj.run(
             &store,
@@ -3868,7 +3367,6 @@ mod tests {
         );
         assert_eq!(op_heads(&store), restored);
 
-        // Split: the query reports both heads and writes nothing.
         let (left, right) = split_operations(&store, &local);
         let split = op_heads(&store);
         assert_eq!(split.len(), 2, "fixture must have concurrent operations");
@@ -3883,8 +3381,6 @@ mod tests {
             .expect("a split log refuses a symbolic pin");
         assert_eq!(op_heads(&store), split);
 
-        // An immutable read pins to a head that indexes what it reads: each side
-        // holds only its own commit, both hold the shared history.
         let left_reader = jj.pin_immutable_read(&store, &[&left]).unwrap();
         let right_reader = jj.pin_immutable_read(&store, &[&right]).unwrap();
         assert_ne!(
@@ -3898,7 +3394,6 @@ mod tests {
         assert_eq!(shared.pinned_operation(), Some(split[0].as_str()));
         assert_eq!(op_heads(&store), split);
 
-        // Every read probe, pinned, leaves both heads.
         assert_eq!(
             jj::bookmark_commit_checked(&left_reader, &store, "left").unwrap(),
             Some(left.clone())
@@ -3932,7 +3427,6 @@ mod tests {
         );
         assert_eq!(op_heads(&store), split, "file_show");
 
-        // The same read unpinned is not a read: it merges the split log.
         assert_eq!(
             jj::bookmark_commit(&jj, &store, "keep-l"),
             Some(local.clone())
@@ -3944,10 +3438,6 @@ mod tests {
         );
     }
 
-    /// The Git-object reads (tree hash, tree entries, own patch) find the
-    /// store's backend from disk: on a split operation log they answer for exact
-    /// commits and leave both heads, from the store itself, from a secondary
-    /// workspace's pointer file, and from a plain Git checkout.
     #[test]
     fn git_object_reads_resolve_the_backend_without_loading_jj() {
         let Some(bin) = jj::testing::jj_bin() else {
@@ -3960,7 +3450,6 @@ mod tests {
         let split = op_heads(&store);
         assert_eq!(split.len(), 2, "fixture must have concurrent operations");
 
-        // A secondary workspace names the store through a pointer file.
         let secondary = dir.path().join("secondary");
         std::fs::create_dir_all(secondary.join(".jj")).unwrap();
         std::fs::write(
@@ -3996,7 +3485,6 @@ mod tests {
             "a workspace and its store share one backend"
         );
 
-        // A `.jj` that names no readable store is an error, never a guess.
         let broken = dir.path().join("broken");
         std::fs::create_dir_all(broken.join(".jj")).unwrap();
         assert!(jj::sealed_tree_hash_via_git(&jj, &broken, &left).is_err());
@@ -4086,8 +3574,6 @@ mod tests {
         });
     }
 
-    /// Resolution as it was before names were answered from the view: the
-    /// conflicted-name probe, `name@remote`, then jj's whole resolver.
     fn resolve_symbol_as_jj(
         repo: &ReadonlyRepo,
         coordinate: &str,
@@ -4114,9 +3600,6 @@ mod tests {
         resolve_with_symbol_resolver(repo, coordinate)
     }
 
-    /// The view-only stage answers exactly what jj's resolver would, error
-    /// variant and diagnostic included, across every kind of name it reads
-    /// and every kind it hands back.
     #[test]
     fn view_resolution_agrees_with_jj_symbol_resolution() {
         let (dir, commit, _, ambiguous) = fixture();
@@ -4131,7 +3614,6 @@ mod tests {
             let view = tx.repo_mut();
             view.set_local_tag_target(RefName::new("v1"), RefTarget::normal(id(&parent)));
             view.set_local_tag_target(RefName::new("ctag"), conflicted());
-            // A tag shadows a bookmark of the same name, conflicted or not.
             view.set_local_tag_target(RefName::new("shadow"), RefTarget::normal(id(&parent)));
             view.set_local_bookmark_target(RefName::new("shadow"), RefTarget::normal(id(&head)));
             view.set_local_tag_target(RefName::new("cshadow"), conflicted());
@@ -4209,10 +3691,6 @@ mod tests {
         );
     }
 
-    /// The in-process precheck agrees with the CLI reads it stands in for: a
-    /// settled bookmark reads its tip and resolves the destination, an absent
-    /// one reads no tip, and a conflicted name is flagged so the reconcile runs
-    /// its repair.
     #[test]
     fn the_bookmark_precheck_reads_settled_absent_and_conflicted_bookmarks() {
         let (dir, store, local, _git_side) = conflicted_bookmark_fixture();

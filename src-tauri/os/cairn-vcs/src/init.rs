@@ -1,9 +1,3 @@
-//! Making a plain folder a Git repository with a first commit, in process.
-//!
-//! Project creation must not need the Git CLI: a fresh machine may have none,
-//! and on macOS `/usr/bin/git` is a shim that only offers to install the
-//! developer tools. Everything here runs through gix and spawns nothing.
-
 use std::fs;
 use std::path::Path;
 
@@ -11,20 +5,15 @@ use gix::bstr::BString;
 use gix::objs::tree::{Entry, EntryKind};
 use gix::ObjectId;
 
-/// The identity on a project's first commit, as author and committer.
 pub const INITIAL_COMMIT_NAME: &str = "Cairn";
 pub const INITIAL_COMMIT_EMAIL: &str = "cairn@local.invalid";
 const INITIAL_COMMIT_MESSAGE: &str = "Initial commit";
 
-/// Make `path` a Git repository with `HEAD` on an unborn `main`, unless
-/// `path/.git` already exists. Only `path` itself is inspected, never its
-/// parents: a folder inside another repository is still its own repository.
 pub fn ensure_repository(path: &Path) -> Result<(), String> {
     if path.join(".git").exists() {
         return Ok(());
     }
-    // gix's template points HEAD at `refs/heads/main` regardless of any
-    // `init.defaultBranch` setting, which is the branch a project starts on.
+    // WHY: gix's template points HEAD at `refs/heads/main` whatever `init.defaultBranch` says.
     gix::ThreadSafeRepository::init(
         path,
         gix::create::Kind::WithWorktree,
@@ -34,17 +23,6 @@ pub fn ensure_repository(path: &Path) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
-/// Give the repository at `path` its first commit when `HEAD` is unborn, as
-/// `git add -A && git commit --allow-empty` would: every file not excluded by
-/// `.gitignore`, `.git/info/exclude` or the global excludes file, with nested
-/// repositories left out. What an existing index already tracks stays in, even
-/// when ignored (a force-staged file), and a nested repository staged as a
-/// submodule keeps its recorded commit. An empty folder still gets a commit.
-///
-/// The index is written before `HEAD` moves, so a failure at either step
-/// leaves `HEAD` unborn and a retry redoes the whole of it; `HEAD` never
-/// resolves to a commit the index disagrees with. A `HEAD` that already
-/// resolves is left alone.
 pub fn ensure_initial_commit(path: &Path) -> Result<(), String> {
     let repo = gix::open(path).map_err(|error| error.to_string())?;
     let head = repo.head().map_err(|error| error.to_string())?;
@@ -71,8 +49,6 @@ pub fn ensure_initial_commit(path: &Path) -> Result<(), String> {
             gix::worktree::stack::state::ignore::Source::WorktreeThenIdMappingIfNotSkipped,
         )
         .map_err(|error| format!("read ignore rules: {error}"))?;
-    // `.gitattributes` and `core.autocrlf` decide how a file is stored, so a
-    // CRLF file Git would normalize is committed as Git would stage it.
     let (mut filters, _) = repo
         .filter_pipeline(None)
         .map_err(|error| format!("read attributes: {error}"))?;
@@ -118,14 +94,9 @@ pub fn ensure_initial_commit(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// What an existing index already stages, which `git add -A` keeps whatever
-/// the ignore rules say.
 struct Tracked {
     paths: std::collections::HashSet<BString>,
-    /// Every directory above a staged path, so an ignored directory holding
-    /// one is still walked.
     directories: std::collections::HashSet<BString>,
-    /// Nested repositories staged as submodules, with their recorded commits.
     submodules: std::collections::HashMap<BString, ObjectId>,
 }
 
@@ -162,7 +133,6 @@ struct Walk<'a, 'repo> {
 }
 
 impl Walk<'_, '_> {
-    /// Whether `child` stays out: ignored and not already staged.
     fn excluded(
         &mut self,
         child: &Path,
@@ -183,8 +153,6 @@ impl Walk<'_, '_> {
             .map_err(|error| format!("match ignore rules for {}: {error}", child.display()))
     }
 
-    /// Write the tree for `relative`, returning `None` when nothing in it is
-    /// tracked, since Git records no empty directories.
     fn directory(&mut self, relative: &Path) -> Result<Option<ObjectId>, String> {
         let (repo, root) = (self.repo, self.root);
         write_directory(self, repo, root, relative)
@@ -220,8 +188,6 @@ fn write_directory(
                 .into_owned();
 
         if file_type.is_dir() {
-            // A nested repository is its own project's history, not this one's,
-            // unless the index already records it as a submodule.
             if absolute.join(".git").exists() {
                 if let Some(commit) = walk.tracked.submodules.get(&key) {
                     entries.push(Entry {
@@ -280,7 +246,6 @@ fn write_directory(
                 oid: write_blob(repo, &content, &absolute)?,
             });
         }
-        // Sockets, FIFOs and devices are not content Git tracks.
     }
     if entries.is_empty() {
         return Ok(None);
@@ -422,7 +387,6 @@ mod tests {
         fs::write(dir.path().join("logs/pinned.log"), "pinned").unwrap();
         fs::write(dir.path().join("logs/noise.log"), "noise").unwrap();
         ensure_repository(dir.path()).unwrap();
-        // Stage the ignored files the way `git add -f` would, then edit one.
         let repo = gix::open(dir.path()).unwrap();
         let blob = repo.write_blob(b"old").unwrap().detach();
         let logs = repo
@@ -521,8 +485,6 @@ mod tests {
         assert_eq!(blob("raw.bin"), b"one\r\n", "no attribute, no conversion");
     }
 
-    /// What a person does next with the repository must agree with it: Git
-    /// sees a clean tree on `main` with one commit. Runs only where Git is.
     #[test]
     fn git_reads_the_repository_as_clean() {
         let Ok(git) = cairn_platform::env::find_binary("git") else {
@@ -549,7 +511,6 @@ mod tests {
             String::from_utf8(output.stdout).unwrap()
         };
         assert_eq!(git(&["status", "--porcelain"]), "");
-        // Re-staging everything, as Git would, changes nothing.
         git(&["add", "-A"]);
         assert_eq!(git(&["diff", "--cached", "--name-only"]), "");
         assert_eq!(git(&["rev-list", "--count", "HEAD"]).trim(), "1");

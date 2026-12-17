@@ -1,16 +1,8 @@
-//! Repair mechanics for a checkout an export left behind its branch.
-//!
-//! The shared jj store's git backend is the project checkout's `.git`, so a
-//! `jj git export` that moves the branch HEAD is a symref to detaches HEAD at
-//! the pre-move commit. [`repair_checkout`] is the one repair for that and for
-//! the residue a half-finished repair can leave behind.
 use cairn_platform::services::{GitClient, GitOutput};
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::time::Duration;
 
-/// The Git operations checkout repair needs. Keeping this boundary narrow
-/// lets callers supply a deadline-bound driver without reimplementing repair.
 pub trait CheckoutGit {
     fn checkout_status(&self, repo: &Path) -> Result<String, String>;
     fn checkout_run(&self, repo: &Path, args: Vec<String>) -> Result<GitOutput, String>;
@@ -26,22 +18,14 @@ impl<T: GitClient + ?Sized> CheckoutGit for T {
     }
 }
 
-/// Tracked generated paths the host permits checkout repair to discard.
-/// The default preserves every tracked edit.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct CheckoutRepairPolicy {
     pub regenerable_paths: &'static [&'static str],
 }
 
-/// The reflog message jj writes for every ref an export moves. An entry with it
-/// on `refs/heads/<branch>` records a commit a Cairn export moved the branch
-/// away from.
 pub const JJ_EXPORT_REFLOG_MESSAGE: &str = "export from jj";
 
-/// How long a repair step waits out another process's `.lock` file before
-/// giving up: about five seconds in total. An editor's git integration takes
-/// `index.lock` for a moment whenever it sees `.git` change, which is exactly
-/// when an export has just moved a ref.
+// WHY: editors' git integrations take `index.lock` briefly whenever `.git` changes, as an export does.
 pub const LOCK_PATIENCE: &[Duration] = &[
     Duration::from_millis(50),
     Duration::from_millis(100),
@@ -52,8 +36,6 @@ pub const LOCK_PATIENCE: &[Duration] = &[
     Duration::from_millis(1600),
 ];
 
-/// How many of the branch's most recent export origins are compared against the
-/// index. A residue older than this many landings is named, never reset.
 const EXPORT_ORIGINS_CONSIDERED: usize = 8;
 
 pub fn dirty_tracked_paths_from_porcelain(status: &str) -> Vec<String> {
@@ -63,9 +45,7 @@ pub fn dirty_tracked_paths_from_porcelain(status: &str) -> Vec<String> {
 }
 
 struct PorcelainEntry<'a> {
-    /// The index column: `' '` when the index matches HEAD for this path.
     staged: char,
-    /// The working-tree column: `' '` when the file matches the index.
     worktree: char,
     untracked: bool,
     path: &'a str,
@@ -93,34 +73,21 @@ pub(crate) fn is_object_id(text: &str) -> bool {
     matches!(text.len(), 40 | 64) && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
-/// What a checkout's tracked changes are, judged against the repair policy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CheckoutChanges {
-    /// No tracked change beyond the policy's regenerable paths.
     Clean,
-    /// The residue of an interrupted repair: the index is exactly the tree of
-    /// `from`, a commit a jj export moved the branch away from, and the working
-    /// tree matches the index. The "changes" are the reverse of what Cairn
-    /// landed, and resetting to the branch tip loses nothing.
-    StaleAfterLanding { from: String, paths: Vec<String> },
-    /// The same stale index, but the user has also edited `edits` (or has an
-    /// untracked file where the reset would write). Never reset.
+    StaleAfterLanding {
+        from: String,
+        paths: Vec<String>,
+    },
     StaleWithEdits {
         from: String,
         paths: Vec<String>,
         edits: Vec<String>,
     },
-    /// Ordinary uncommitted changes to `paths`. Never reset.
     Edits(Vec<String>),
 }
 
-/// Classify the checkout's tracked changes, recognising the stale index an
-/// interrupted export repair leaves.
-///
-/// The stale case is proven, not guessed: every blocking change must be staged
-/// only, and the index must equal the tree of a commit that an
-/// [`JJ_EXPORT_REFLOG_MESSAGE`] entry in `refs/heads/<branch>`'s reflog moved the
-/// branch away from. Anything less is [`CheckoutChanges::Edits`].
 pub fn classify_checkout_changes<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,
@@ -143,8 +110,6 @@ pub fn classify_checkout_changes<G: CheckoutGit + ?Sized>(
         .iter()
         .map(|entry| entry.path.to_string())
         .collect();
-    // A stale index is a difference between the index and HEAD. Without one
-    // staged change the index is HEAD's tree and there is nothing to recognise.
     if blocking.iter().all(|entry| entry.staged == ' ') {
         return Ok(CheckoutChanges::Edits(paths));
     }
@@ -163,8 +128,6 @@ pub fn classify_checkout_changes<G: CheckoutGit + ?Sized>(
     })
 }
 
-/// The export origin whose tree the index holds, if any, comparing the
-/// branch's most recent export origins newest first.
 fn index_matches_export_origin<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,
@@ -182,8 +145,6 @@ fn index_matches_export_origin<G: CheckoutGit + ?Sized>(
                 .iter()
                 .map(|path| format!(":(exclude){path}")),
         );
-        // Exit 0 means no difference; 1 means a difference, and anything else
-        // (an unreadable commit) is no match either.
         if git.checkout_run(repo, args)?.success {
             return Ok(Some(origin));
         }
@@ -191,8 +152,6 @@ fn index_matches_export_origin<G: CheckoutGit + ?Sized>(
     Ok(None)
 }
 
-/// The commits jj exports most recently moved `refs/heads/<branch>` away from,
-/// newest first, read from the branch's reflog. A missing reflog is no origins.
 fn export_origins<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,
@@ -239,55 +198,16 @@ fn export_origins<G: CheckoutGit + ?Sized>(
     Ok(origins)
 }
 
-/// Outcome of a [`repair_checkout`] attempt, made explicit so callers can tell
-/// a repaired or already-current checkout from one the repair declined. A
-/// declined repair must NOT be followed by a `git pull`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RepairOutcome {
-    /// HEAD was attached to the branch with no stale index: nothing to repair.
     Current,
-    /// HEAD is now attached to the branch and the tree is at its tip.
     Repaired,
-    /// The checkout carries the user's own uncommitted edits, so it was left
-    /// exactly as it was (a warning named the state and the manual repair).
     DeclinedDirty,
-    /// HEAD is attached to a different branch, which no export detaches.
     OnOtherBranch,
-    /// The operator's files, which git does not hold (untracked or ignored),
-    /// that stand in the way of paths the branch adds; the checkout is left
-    /// exactly as it was so the reset cannot destroy them. The caller tells
-    /// the person.
     DeclinedUntracked(Vec<String>),
-    /// Whether the reset would destroy a file git does not hold could not be
-    /// established (why); the checkout is left exactly as it was.
     DeclinedUnknown(String),
 }
 
-/// Bring a checkout an export left behind `branch` up to the branch tip, with
-/// HEAD attached: the ONE canonical repair. Used by the export wrapper
-/// (`crate::jj::export_git_preserving_checkout`, synchronously at the export
-/// choke point) and by the host's checkout reconciliation and merge gate, which
-/// finish any repair a lost race left undone.
-///
-/// It repairs two states:
-/// - HEAD detached (by the export) with a clean tree.
-/// - The stale index an interrupted repair leaves, detached or attached: see
-///   [`CheckoutChanges::StaleAfterLanding`].
-///
-/// The tree moves FIRST. While HEAD is detached, `reset --hard` moves HEAD and
-/// the tree together, so if it fails (another process holds `index.lock`) HEAD
-/// stays detached at a commit whose tree matches the checkout: behind, never
-/// showing the landing's reverse as staged changes. Only then does
-/// `symbolic-ref` attach HEAD, which needs `HEAD.lock`, not `index.lock`. Each
-/// step waits out lock contention for [`LOCK_PATIENCE`] and never removes a
-/// lock file.
-///
-/// Clean-tree guard: any other tracked change beyond the policy's regenerable
-/// paths is the user's work, so the checkout is left untouched and a warning
-/// names the manual repair. A file git does not hold at a path the branch adds
-/// ([`untracked_collisions`]) declines it too, and the outcome names those
-/// files for the caller to report. A failing step surfaces as an error (the
-/// export wrapper downgrades it to a warning; the next reconcile pass retries).
 pub fn repair_checkout<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,
@@ -297,8 +217,6 @@ pub fn repair_checkout<G: CheckoutGit + ?Sized>(
     repair_checkout_patiently(git, repo, branch, policy, LOCK_PATIENCE)
 }
 
-/// [`repair_checkout`] with an explicit lock-contention schedule: one retry per
-/// delay. Tests pass a short or empty schedule.
 pub fn repair_checkout_patiently<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,
@@ -311,11 +229,9 @@ pub fn repair_checkout_patiently<G: CheckoutGit + ?Sized>(
         Some(current) if current == branch => false,
         Some(_) => return Ok(RepairOutcome::OnOtherBranch),
     };
-    // The commit whose tree the checkout holds, which the reset moves it from.
     let holds = match classify_checkout_changes(git, repo, branch, policy)? {
         CheckoutChanges::Clean if !detached => return Ok(RepairOutcome::Current),
         CheckoutChanges::Clean => "HEAD".to_string(),
-        // HEAD may already be attached at the tip here; the files are `from`'s.
         CheckoutChanges::StaleAfterLanding { from, .. } => {
             log::info!(
                 "Checkout {} holds the tree of {from}, which a Cairn landing moved '{branch}' \
@@ -350,8 +266,6 @@ pub fn repair_checkout_patiently<G: CheckoutGit + ?Sized>(
 
     match untracked_collisions(git, repo, &holds, branch) {
         Ok(paths) if paths.is_empty() => {}
-        // Who reports it, and how, is the caller's: a Settings save moves the
-        // checkout itself afterwards, and a landing raises a notice.
         Ok(paths) => {
             log::info!(
                 "Left checkout {} behind '{branch}': the branch adds {}, which it holds \
@@ -392,8 +306,6 @@ pub fn repair_checkout_patiently<G: CheckoutGit + ?Sized>(
     Ok(RepairOutcome::Repaired)
 }
 
-/// The manual recovery for [`CheckoutChanges::StaleWithEdits`]: keep the edits
-/// as a patch against the stale index, move to the tip, and re-apply them.
 pub fn stale_with_edits_recovery(repo: &Path, branch: &str) -> String {
     let repo = repo.display();
     format!(
@@ -403,13 +315,9 @@ pub fn stale_with_edits_recovery(repo: &Path, branch: &str) -> String {
     )
 }
 
-/// The most argument bytes one git invocation is handed: under Windows'
-/// 32,767-character command line with room for the command itself.
+// WHY: under Windows' 32,767-character command line, with room for the command itself.
 const ARGUMENT_BYTES: usize = 24_000;
 
-/// `items` in runs whose arguments, each `overhead` bytes longer than the item
-/// (a pathspec prefix, a revision, a separator), stay within
-/// [`ARGUMENT_BYTES`]. An item longer than that alone is a run of its own.
 fn batches<T: AsRef<str>>(items: &[T], overhead: usize) -> Vec<&[T]> {
     let mut runs = Vec::new();
     let (mut start, mut bytes) = (0, 0);
@@ -427,22 +335,6 @@ fn batches<T: AsRef<str>>(items: &[T], overhead: usize) -> Vec<&[T]> {
     runs
 }
 
-/// The operator's files that `reset --hard` onto `branch` would destroy: files
-/// git does not hold (untracked or ignored) that stand at a path `branch` adds
-/// over `holds` (the commit whose tree the checkout holds, usually `HEAD`)
-/// with other bytes, beneath such a path, or where such a path needs a folder.
-/// git keeps no copy of a file it never tracked.
-/// Anything git tracks is never reported, whatever the type change or case
-/// alias on disk, because git holds it; and a file at exactly an added path
-/// whose bytes are what `branch` gives it is no loss.
-///
-/// The git calls are batched by argument length (see [`ARGUMENT_BYTES`]), so a
-/// landing adding N paths costs a handful of calls per ~24 KB of path names
-/// rather than calls per file: this runs under the store lock.
-///
-/// Known limit: on a case-insensitive filesystem, an untracked file whose name
-/// differs only in case from an added path is not listed by the literal
-/// pathspec, so the reset can still overwrite it.
 pub fn untracked_collisions<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,
@@ -490,8 +382,6 @@ pub fn untracked_collisions<G: CheckoutGit + ?Sized>(
             .map(|ancestor| ancestor.to_string_lossy().replace('\\', "/"))
             .collect()
     };
-    // A folder an added path needs that stands on disk as something else; git
-    // says below whether it holds it.
     let standing: BTreeSet<String> = added
         .iter()
         .flat_map(|path| folders(path))
@@ -499,7 +389,6 @@ pub fn untracked_collisions<G: CheckoutGit + ?Sized>(
             std::fs::symlink_metadata(repo.join(folder)).is_ok_and(|meta| !meta.is_dir())
         })
         .collect();
-    // `--others` with no exclusions lists untracked and ignored files alike.
     let mut others = BTreeSet::new();
     let asked: Vec<&String> = added.iter().chain(standing.iter()).collect();
     for batch in batches(&asked, ":(literal)".len() + 1) {
@@ -550,7 +439,6 @@ pub fn untracked_collisions<G: CheckoutGit + ?Sized>(
     Ok(blocking.into_iter().collect())
 }
 
-/// The branch HEAD is attached to, or `None` when it is detached.
 fn checkout_head_branch<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,
@@ -561,8 +449,6 @@ fn checkout_head_branch<G: CheckoutGit + ?Sized>(
     )?;
     if out.success {
         let reference = out.stdout.trim();
-        // A symref outside refs/heads is not a branch an export moves; report it
-        // by its full name so it never equals a branch.
         return Ok(Some(
             reference
                 .strip_prefix("refs/heads/")
@@ -570,8 +456,6 @@ fn checkout_head_branch<G: CheckoutGit + ?Sized>(
                 .to_string(),
         ));
     }
-    // `--quiet` makes a detached HEAD a silent non-zero exit; anything said on
-    // stderr is a real failure.
     if out.stderr.trim().is_empty() {
         Ok(None)
     } else {
@@ -579,14 +463,11 @@ fn checkout_head_branch<G: CheckoutGit + ?Sized>(
     }
 }
 
-/// Whether git refused because another process holds one of its `.lock` files.
 fn is_lock_contention(stderr: &str) -> bool {
     stderr.contains(".lock")
         && (stderr.contains("File exists") || stderr.contains("Another git process"))
 }
 
-/// Run a git subcommand, retrying through lock contention once per `patience`
-/// delay, and fail (with stderr) on any other non-zero exit.
 fn run_git_patiently<G: CheckoutGit + ?Sized>(
     git: &G,
     repo: &Path,

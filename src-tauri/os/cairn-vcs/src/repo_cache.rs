@@ -1,33 +1,3 @@
-//! One cached, operation-validated jj repository per store, shared by every
-//! in-process read through any of the store's workspaces.
-//!
-//! Opening a store (its Git backend and object database, operation store and
-//! index store) and loading an operation's commit index are the expensive parts
-//! of a jj read, and both are independent of which bookmark a caller asks
-//! about. Each store is therefore opened once per process and its settled
-//! operation, view and (on demand) index are kept until the operation head
-//! moves.
-//!
-//! The cache never decides what "settled" means. Every call lists the store's
-//! operation heads; when the one head is the cached operation the cached state
-//! answers, and otherwise [`crate::settled_head_of`] chooses the operation
-//! exactly as an uncached read would, a split log is refused without touching
-//! the cache, and a new settled operation replaces the cached one. jj-lib
-//! offers no reuse of index segments between operations, so each new operation
-//! costs one full index load, and only for a caller that needs the index:
-//! symbol resolution by name reads the view alone.
-//!
-//! A long-lived loader is the model jj-lib supports for most of what changes
-//! behind it. Its Git backend re-reads the commit metadata table when a commit
-//! another process wrote is missing from its copy, and gix finds a loose
-//! object on its first read. Packs are the exception: gix sizes its table of
-//! pack indexes once, when the store opens, and a store that has seen more new
-//! packs than that table holds fails every read that needs one of them. The
-//! store's identity therefore includes its Git pack directory, so a fetch or
-//! repack that adds or replaces a pack reopens the store. A read that fails
-//! across such a change is run once more against the reopened store
-//! ([`read_with_retry`]).
-
 use std::collections::HashMap;
 use std::future::Future;
 use std::path::{Path, PathBuf};
@@ -42,44 +12,19 @@ use jj_lib::view::View;
 
 use crate::{AncestorHeads, CoordinateResolutionError, OperationHeads};
 
-/// Stores kept at once. A workspace has a few dozen projects, so the cap is a
-/// backstop rather than a working limit.
 const CAPACITY: usize = 64;
-/// An idle store releases its commit index, the only large part of an entry.
 const RELEASE_INDEX_AFTER: Duration = Duration::from_secs(10 * 60);
-/// An idle store is closed entirely.
 const EVICT_AFTER: Duration = Duration::from_secs(30 * 60);
-/// The idle sweep runs at most this often, on the call path.
 const SWEEP_EVERY: Duration = Duration::from_secs(60);
 
-static CACHE: LazyLock<RepoCache> = LazyLock::new(|| {
-    // A test binary opens hundreds of short-lived stores in parallel. At the
-    // production cap one test's store could be evicted by another's between
-    // two assertions; the bounds are tested on their own instance.
-    RepoCache::new(if cfg!(test) { 4096 } else { CAPACITY })
-});
+// WHY: parallel tests share this cache, and the production cap would let one evict another's store.
+static CACHE: LazyLock<RepoCache> =
+    LazyLock::new(|| RepoCache::new(if cfg!(test) { 4096 } else { CAPACITY }));
 
-/// The store at `path`, opened once and reused while it is the same store on
-/// disk. Fails as [`crate::load_workspace`] does when no store is there.
 pub(crate) fn store(path: &Path) -> Result<Arc<CachedStore>, String> {
     CACHE.store(path)
 }
 
-/// Run `attempt` against the store at `path`; if it fails and that store is no
-/// longer the store on disk (a pack landed or was repacked between the
-/// identity check and the read), run it once more against the store there now.
-///
-/// A failed object read retries too, even when the store's identity is
-/// unchanged: a directory's modification time advances in coarse ticks on some
-/// filesystems, so two pack changes in one tick can leave the identity equal
-/// while the open store can no longer read them. That store is closed first
-/// (unless a racing reader has already replaced it), so the second attempt
-/// reads a fresh one. An object that is genuinely absent is not a failed read
-/// and never retries.
-///
-/// The attempt is handed the store it reads, so the decision is always about
-/// that store, never about whatever the cache holds by the time it fails.
-/// Only for reads: a mutation is never replayed.
 pub(crate) async fn read_with_retry<T, E, F, Fut>(path: &Path, attempt: F) -> Result<T, E>
 where
     E: ReadError,
@@ -89,27 +34,17 @@ where
     CACHE.read_with_retry(path, attempt).await
 }
 
-/// An error a retried read can report.
 pub(crate) trait ReadError {
-    /// The store could not be opened.
     fn unavailable(diagnostic: String) -> Self;
-    /// The repository's own diagnostic, when the error is a repository
-    /// failure. Never text a caller supplied (a coordinate or a path), so a
-    /// request cannot pass itself off as a failed read.
     fn repository_diagnostic(&self) -> Option<&str>;
 }
 
-/// Whether `error` is jj's failure to read an object it expected to find
-/// (`BackendError::ReadObject`), as opposed to an object that is not there.
 fn is_failed_object_read(error: &impl ReadError) -> bool {
     error
         .repository_diagnostic()
         .is_some_and(names_failed_object_read)
 }
 
-/// Whether `diagnostic` carries jj's rendering of a failed object read,
-/// `Error when reading object <hex> of type <kind>`. The read paths here carry
-/// their errors as text, so this is matched on the rendering.
 fn names_failed_object_read(diagnostic: &str) -> bool {
     const PREFIX: &str = "Error when reading object ";
     diagnostic.match_indices(PREFIX).any(|(at, _)| {
@@ -119,29 +54,20 @@ fn names_failed_object_read(diagnostic: &str) -> bool {
     })
 }
 
-/// The store's settled operation and its view, without loading the index.
 pub(crate) async fn settled_view(path: &Path) -> Result<SettledView, CoordinateResolutionError> {
     CACHE.settled_view(path).await
 }
 
-/// The store at its settled operation, with its index.
 pub(crate) async fn settled_repo(
     path: &Path,
 ) -> Result<Arc<ReadonlyRepo>, CoordinateResolutionError> {
     CACHE.settled_repo(path).await
 }
 
-/// Drop this process's cached repository for the store at `repository_path`.
-///
-/// Reads validate the cache against the operation heads and the store's
-/// identity on disk, so this is never needed for correctness. It is for a pass
-/// that rewrites or removes a store's operation log, which should not leave
-/// the superseded operation and its index held in memory until the idle sweep.
 pub fn forget_cached_store(repository_path: &Path) {
     CACHE.forget(repository_path);
 }
 
-/// A store's settled operation and its bookmark view.
 pub(crate) struct SettledView {
     pub(crate) operation: Operation,
     pub(crate) view: Arc<View>,
@@ -156,8 +82,6 @@ struct RepoCache {
     skew: AtomicU64,
 }
 
-/// What a sweep or an eviction took out of the map, dropped only after the map
-/// lock is released: closing a store or freeing an index is the slow part.
 #[derive(Default)]
 struct Released {
     stores: Vec<Arc<CachedStore>>,
@@ -176,7 +100,6 @@ impl RepoCache {
         }
     }
 
-    /// Milliseconds since this cache was created.
     fn now(&self) -> u64 {
         let now = u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX);
         #[cfg(test)]
@@ -185,8 +108,6 @@ impl RepoCache {
     }
 
     fn store(&self, path: &Path) -> Result<Arc<CachedStore>, String> {
-        // Resolved on every call, so a workspace whose `.jj/repo` pointer is
-        // retargeted or removed is read from where it points now.
         let resolved = repository_of(path);
         let now = self.now();
         let mut released = Released::default();
@@ -202,8 +123,6 @@ impl RepoCache {
                 store.last_used.store(now, Ordering::Relaxed);
                 return Ok(store);
             }
-            // Deleted, or replaced by a different store at the same path: the
-            // old backend's handles must never answer for the new one.
             let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
             if stores
                 .get(key)
@@ -213,10 +132,6 @@ impl RepoCache {
             }
         }
 
-        // Opened outside the map lock, so a slow open never stalls another
-        // store's reads. Two racing openers keep whichever entry landed first.
-        // A path this module could not resolve fails here exactly as an
-        // uncached read does, or names its repository through jj's own loader.
         let opened = Arc::new(CachedStore::open(path, now)?);
         let key = opened.repo_path.clone();
         let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
@@ -240,9 +155,6 @@ impl RepoCache {
         Ok(store)
     }
 
-    /// Release the index of stores idle past [`RELEASE_INDEX_AFTER`] and close
-    /// those idle past [`EVICT_AFTER`]. A store whose state is in use right now
-    /// is not idle and keeps its index.
     fn sweep(
         &self,
         stores: &mut HashMap<PathBuf, Arc<CachedStore>>,
@@ -275,8 +187,6 @@ impl RepoCache {
     }
 
     fn forget(&self, path: &Path) {
-        // A workspace that no longer names a repository has nothing to find;
-        // its entry, if any, is closed by the identity check or the sweep.
         let Some(key) = repository_of(path) else {
             return;
         };
@@ -288,8 +198,6 @@ impl RepoCache {
         drop(removed);
     }
 
-    /// Close `store` if it is still the entry for its repository, leaving any
-    /// store a racing reader has opened in its place.
     fn forget_if_same(&self, store: &Arc<CachedStore>) {
         let mut stores = self.stores.lock().unwrap_or_else(PoisonError::into_inner);
         let removed = if stores
@@ -322,7 +230,6 @@ impl RepoCache {
             self.forget_if_same(&read);
         }
         drop(read);
-        // A store a racing reader opened in the meantime is reused here.
         attempt(self.store(path).map_err(E::unavailable)?).await
     }
 
@@ -358,41 +265,25 @@ impl RepoCache {
     }
 }
 
-/// One open store and the state of its settled operation.
 pub(crate) struct CachedStore {
     #[cfg(test)]
     key: PathBuf,
     repo_path: PathBuf,
     loader: RepoLoader,
-    /// The `pack` directory of the Git object store the backend opened, as gix
-    /// resolved it (an external `.git`, its common directory, or the store's
-    /// own `store/git`). `None` for a backend that is not Git.
-    ///
-    /// The commit metadata table under `store/extra` is deliberately not part
-    /// of the identity: the backend re-reads it on a miss, and an empty save
-    /// of it (`MutableTable::save_in` with no entries) keeps the parent table
-    /// and rewrites only its existing head file, so it adds no table to watch.
     pack_dir: Option<PathBuf>,
     identity: StoreIdentity,
-    /// Held across a reload, so concurrent readers of one store wait for one
-    /// index load rather than each doing their own. An async lock, because a
-    /// single-threaded executor may run two reads of one store at once.
     settled: futures::lock::Mutex<Option<Settled>>,
-    /// Milliseconds on the owning cache's clock.
     last_used: AtomicU64,
 }
 
 struct Settled {
     operation: Operation,
     view: Arc<View>,
-    /// Filled on the first read that needs the index.
     repo: Option<Arc<ReadonlyRepo>>,
 }
 
 impl CachedStore {
     fn open(path: &Path, now: u64) -> Result<Self, String> {
-        // The working copy is not kept: every cached read is of the store, so
-        // every workspace of one store shares this entry.
         let workspace = crate::load_workspace(path)?;
         let repo_path = std::fs::canonicalize(workspace.repo_path())
             .unwrap_or_else(|_| workspace.repo_path().to_path_buf());
@@ -401,11 +292,6 @@ impl CachedStore {
             .store()
             .backend_impl::<GitBackend>()
             .map(|git| git.git_repo().objects.store_ref().path().join("pack"));
-        // Read after the store is loaded, since only the backend knows where
-        // its packs are. A pack that lands in between is past the identity
-        // yet maybe not in gix's table; the table's headroom (a tenth of the
-        // packs, at least 32 slots) absorbs it, and `read_with_retry` covers
-        // a read that does not fit.
         let identity = StoreIdentity::read(&repo_path, pack_dir.as_deref()).map_err(|error| {
             format!(
                 "load the jj store at {}: read its identity: {error}",
@@ -426,7 +312,6 @@ impl CachedStore {
         })
     }
 
-    /// The store's `.jj/repo` directory.
     pub(crate) fn repo_path(&self) -> &Path {
         &self.repo_path
     }
@@ -435,8 +320,6 @@ impl CachedStore {
         &self.loader
     }
 
-    /// The store's settled operation and its view, without loading the index.
-    /// `path` is the workspace the caller named, for diagnostics.
     pub(crate) async fn settled_view(
         &self,
         path: &Path,
@@ -455,7 +338,6 @@ impl CachedStore {
         Ok(answer)
     }
 
-    /// The store at its settled operation, with its index.
     pub(crate) async fn settled_repo(
         &self,
         path: &Path,
@@ -474,24 +356,17 @@ impl CachedStore {
         Ok(repo)
     }
 
-    /// Whether this is still the store on disk at its repository path.
     fn is_current(&self) -> bool {
         StoreIdentity::read(&self.repo_path, self.pack_dir.as_deref())
             .is_ok_and(|identity| identity == self.identity)
     }
 
-    /// Bring `slot` to the store's settled operation, returning the state it
-    /// displaced so the caller drops it after releasing the lock. A split log
-    /// is refused and leaves the slot as it was: the last settled answer is
-    /// never served for a store that is no longer settled.
     async fn settle(
         &self,
         path: &Path,
         slot: &mut Option<Settled>,
     ) -> Result<Option<Settled>, CoordinateResolutionError> {
         if let Some(settled) = slot.as_ref() {
-            // One directory listing. An unlocked listing of exactly one head is
-            // the same snapshot `settled_head_of` accepts without its lock.
             if let Ok(heads) = self.loader.op_heads_store().get_op_heads().await {
                 if let [head] = heads.as_slice() {
                     if head == settled.operation.id() {
@@ -535,7 +410,6 @@ impl CachedStore {
         Ok(view)
     }
 
-    /// The repository at `settled`'s operation, loading its index once.
     async fn repo_of(&self, settled: &mut Settled) -> Result<Arc<ReadonlyRepo>, String> {
         if let Some(repo) = &settled.repo {
             return Ok(repo.clone());
@@ -555,11 +429,6 @@ impl CachedStore {
         Ok(repo)
     }
 
-    /// The repository at `operation`, which a caller found among the store's
-    /// heads. The cached repository answers when it is that operation. With
-    /// `adopt`, the caller saw `operation` as the only head and it becomes the
-    /// cached state (the next read revalidates it as always); without, an
-    /// uncached operation (one side of a split log) is loaded and not kept.
     pub(crate) async fn repo_at(
         &self,
         operation: &Operation,
@@ -600,13 +469,6 @@ impl CachedStore {
     }
 }
 
-/// Which store is on disk at a repository path: the repository directory, the
-/// file naming the store's Git repository, and that repository's pack
-/// directory. A store deleted and recreated at the same path differs in at
-/// least one, even where the filesystem reuses an inode, since a recreated
-/// `git_target` is written anew. Git writes a pack under a temporary name and
-/// renames it into place, and a repack unlinks the packs it replaces, so both
-/// change the pack directory's modification time; loose objects do not.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct StoreIdentity {
     repo_dir: FileIdentity,
@@ -621,7 +483,6 @@ struct FileIdentity {
     #[cfg(unix)]
     inode: u64,
     created: Option<SystemTime>,
-    /// Only for a file written once; a directory's changes with its entries.
     modified: Option<SystemTime>,
 }
 
@@ -653,8 +514,6 @@ impl FileIdentity {
         }
     }
 
-    /// The identity, with its modification time, of what is at `path`, or
-    /// `None` when nothing is.
     fn if_present(path: &Path) -> std::io::Result<Option<Self>> {
         match std::fs::metadata(path) {
             Ok(metadata) => Ok(Some(Self::of(&metadata, true))),
@@ -664,11 +523,6 @@ impl FileIdentity {
     }
 }
 
-/// The canonical repository directory the workspace at `path` uses, resolved
-/// the way jj's workspace loader does: `.jj/repo` itself, or the path a
-/// `.jj/repo` pointer file names relative to `.jj`. `None` when that does not
-/// name an existing directory, or names it in a form this does not decode;
-/// the caller then defers to jj's own loader, which fails or answers.
 fn repository_of(path: &Path) -> Option<PathBuf> {
     let jj_dir = path.join(".jj");
     let repo = jj_dir.join("repo");
@@ -687,8 +541,6 @@ fn duration_millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-/// Per-store load counts for tests, keyed by canonical repository path so
-/// parallel tests on different stores never see each other's loads.
 #[cfg(test)]
 pub(crate) mod counters {
     use std::collections::HashMap;
