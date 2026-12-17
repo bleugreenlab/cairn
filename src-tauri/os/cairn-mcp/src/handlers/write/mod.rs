@@ -31,7 +31,7 @@ use cairn_core::internal::orchestrator::Orchestrator;
 use cairn_core::internal::resource_support::blocking::blocking_append_kind;
 use cairn_core::internal::resource_support::blocking::validate_blocking_group;
 use cairn_core_base::storage::RowExt;
-use cairn_platform::stack::off_frame;
+use cairn_platform::stack::{off_frame, off_frame_typed};
 
 use cairn_core::internal::callback::types::is_change_tool_name;
 
@@ -522,8 +522,12 @@ fn handle_write_with_expected_hashes<'a>(
             cairn_core::internal::callback::delivery::current_delivery().unwrap_or_default();
         cairn_core::internal::callback::delivery::serve_delivery(
             delivery,
-            replay::scope_write(
-                replay::DELIVERY_INPUT.scope(request.payload.clone(), async {
+            // WHY: boxed before the scopes take it; each wrapper holds the
+            // serving future by value, so an inline one is copied into every
+            // wrapper's frame (see `cairn_platform::stack`).
+            replay::scope_write(replay::DELIVERY_INPUT.scope(
+                request.payload.clone(),
+                off_frame(|| async {
                     // Resolve before normalization, barrier draining, or planning.
                     // Keep teardown registration through all post-write settlement.
                     // An identity that could not be established is refused here,
@@ -537,7 +541,7 @@ fn handle_write_with_expected_hashes<'a>(
                     let _registration = call.as_ref().map(|call| call.register_found(orch));
                     serve_write(orch, request, expected_hashes).await
                 }),
-            ),
+            )),
         )
         .await
     })
@@ -1912,13 +1916,15 @@ async fn handle_write_attempt(
                                 continue;
                             }
                             any_escape = true;
-                            match fence::raise_fence(
-                                orch,
-                                &run_id,
-                                fence_mode,
-                                request,
-                                fence::Crossing::write_outside(&full),
-                            )
+                            match off_frame(|| {
+                                fence::raise_fence(
+                                    orch,
+                                    &run_id,
+                                    fence_mode,
+                                    request,
+                                    fence::Crossing::write_outside(&full),
+                                )
+                            })
                             .await
                             {
                                 fence::FenceDecision::Allow => {}
@@ -2035,14 +2041,16 @@ async fn handle_write_attempt(
             }
         };
             for (index, authority_request) in authority_requests {
-                match raise_authority(
-                    orch,
-                    &actor,
-                    fence_mode,
-                    request,
-                    "write",
-                    &authority_request,
-                )
+                match off_frame(|| {
+                    raise_authority(
+                        orch,
+                        &actor,
+                        fence_mode,
+                        request,
+                        "write",
+                        &authority_request,
+                    )
+                })
                 .await
                 {
                     AuthorityGate::Allow => {}
@@ -2083,13 +2091,13 @@ async fn handle_write_attempt(
             match fence::resolve_run_fence(orch, request).await {
             fence::RunFenceResolution::Resolved(_, Fence::Allow) => {}
             fence::RunFenceResolution::Resolved(run_id, fence_mode @ (Fence::Ask | Fence::Deny)) => {
-                match fence::raise_fence(
+                match off_frame(|| fence::raise_fence(
                     orch,
                     &run_id,
                     fence_mode,
                     request,
                     fence::Crossing::write_outside(&repo_path),
-                )
+                ))
                 .await
                 {
                     fence::FenceDecision::Allow => {}
@@ -2187,7 +2195,7 @@ async fn handle_write_attempt(
         ));
         }
         let prepared_write = if has_file_targets {
-            match prepare_current_write(orch, request, write_call.as_ref()).await {
+            match off_frame(|| prepare_current_write(orch, request, write_call.as_ref())).await {
                 Ok(prepared) => prepared,
                 Err(error) => return preparation_failure(&payload, error),
             }
@@ -2298,7 +2306,7 @@ async fn handle_write_attempt(
                     error,
                     cairn_core::internal::orchestrator::base_advance::preparation::PreparationRefusal::Moved { .. }
                 ) {
-                    return Box::pin(handle_write_attempt(
+                    return off_frame_typed(move || handle_write_attempt(
                         orch,
                         request,
                         drained,
@@ -2378,16 +2386,18 @@ async fn handle_write_attempt(
                 .await;
                 if !held.is_ok_and(|rows| rows.is_empty()) {
                     *epoch = ReplayEpoch::Checked;
-                    return Box::pin(handle_write_attempt(
-                        orch,
-                        request,
-                        drained,
-                        WriteLocking::Locked,
-                        epoch,
-                        preparation_attempt,
-                        expected_hashes,
-                        refused,
-                    ))
+                    return off_frame_typed(move || {
+                        handle_write_attempt(
+                            orch,
+                            request,
+                            drained,
+                            WriteLocking::Locked,
+                            epoch,
+                            preparation_attempt,
+                            expected_hashes,
+                            refused,
+                        )
+                    })
                     .await;
                 }
             }
@@ -2405,15 +2415,17 @@ async fn handle_write_attempt(
                         .to_string(),
                 );
                 };
-                match cairn_core::internal::runs::batches::held::drain_held_publications(
-                    orch,
-                    &prepared.coordinate,
-                    &prepared.db,
-                    reservation,
-                    guard,
-                    &resolution.commit_id,
-                    cairn_core::internal::orchestrator::BatchAdmission::FileWrite,
-                )
+                match off_frame(|| {
+                    cairn_core::internal::runs::batches::held::drain_held_publications(
+                        orch,
+                        &prepared.coordinate,
+                        &prepared.db,
+                        reservation,
+                        guard,
+                        &resolution.commit_id,
+                        cairn_core::internal::orchestrator::BatchAdmission::FileWrite,
+                    )
+                })
                 .await
                 {
                     Ok(drain) => {
@@ -2428,7 +2440,7 @@ async fn handle_write_attempt(
                         error,
                         cairn_core::internal::orchestrator::base_advance::preparation::PreparationRefusal::Moved { .. }
                     ) {
-                        return Box::pin(handle_write_attempt(
+                        return off_frame_typed(move || handle_write_attempt(
                             orch,
                             request,
                             drained,
@@ -2501,16 +2513,18 @@ async fn handle_write_attempt(
                 drop(write_store_guard);
                 drop(write_reservation);
                 *epoch = ReplayEpoch::Checked;
-                return Box::pin(handle_write_attempt(
-                    orch,
-                    request,
-                    drained,
-                    WriteLocking::Locked,
-                    epoch,
-                    preparation_attempt + 1,
-                    expected_hashes,
-                    refused,
-                ))
+                return off_frame_typed(move || {
+                    handle_write_attempt(
+                        orch,
+                        request,
+                        drained,
+                        WriteLocking::Locked,
+                        epoch,
+                        preparation_attempt + 1,
+                        expected_hashes,
+                        refused,
+                    )
+                })
                 .await;
             }
         }
@@ -2531,16 +2545,18 @@ async fn handle_write_attempt(
             drop(write_store_guard);
             drop(write_reservation);
             *epoch = ReplayEpoch::Checked;
-            return Box::pin(handle_write_attempt(
-                orch,
-                request,
-                drained,
-                WriteLocking::Locked,
-                epoch,
-                preparation_attempt + 1,
-                expected_hashes,
-                refused,
-            ))
+            return off_frame_typed(move || {
+                handle_write_attempt(
+                    orch,
+                    request,
+                    drained,
+                    WriteLocking::Locked,
+                    epoch,
+                    preparation_attempt + 1,
+                    expected_hashes,
+                    refused,
+                )
+            })
             .await;
         }
         // The same holds for the configuration store: a plan made on a store
@@ -2552,16 +2568,18 @@ async fn handle_write_attempt(
                     drop(write_store_guard);
                     drop(write_reservation);
                     *epoch = ReplayEpoch::Checked;
-                    return Box::pin(handle_write_attempt(
-                        orch,
-                        request,
-                        drained,
-                        WriteLocking::Locked,
-                        epoch,
-                        preparation_attempt + 1,
-                        expected_hashes,
-                        refused,
-                    ))
+                    return off_frame_typed(move || {
+                        handle_write_attempt(
+                            orch,
+                            request,
+                            drained,
+                            WriteLocking::Locked,
+                            epoch,
+                            preparation_attempt + 1,
+                            expected_hashes,
+                            refused,
+                        )
+                    })
                     .await;
                 }
                 Ok(_) => {
@@ -3456,16 +3474,18 @@ async fn handle_write_attempt(
                 drop(guard);
                 drop(write_reservation);
                 *epoch = ReplayEpoch::Checked;
-                return Box::pin(handle_write_attempt(
-                    orch,
-                    request,
-                    drained,
-                    WriteLocking::Locked,
-                    epoch,
-                    preparation_attempt + 1,
-                    expected_hashes,
-                    refused,
-                ))
+                return off_frame_typed(move || {
+                    handle_write_attempt(
+                        orch,
+                        request,
+                        drained,
+                        WriteLocking::Locked,
+                        epoch,
+                        preparation_attempt + 1,
+                        expected_hashes,
+                        refused,
+                    )
+                })
                 .await;
             }
             *epoch = ReplayEpoch::Checked;
@@ -3506,36 +3526,38 @@ async fn handle_write_attempt(
             let _seal_phase = write_store_guard
                 .as_ref()
                 .map(|guard| guard.phase("logical tree publication"));
-            match finalize_file_commit(
-                orch,
-                request,
-                payload.commit_msg.as_deref(),
-                &affected_paths,
-                &recorded_changes,
-                &first_file_change,
-                logical_resolution
-                    .as_ref()
-                    .expect("file writes require a resolved logical head"),
-                publication_base
-                    .as_ref()
-                    .expect("file writes require a resolved base"),
-                prepared_write.as_ref(),
-                write_reservation.as_ref(),
-                write_store_guard.as_ref(),
-                match revert_commit.as_ref() {
-                    Some(commit) => {
-                        cairn_core_base::jj::ProposedPublication::Revert(commit.clone())
-                    }
-                    None => cairn_core_base::jj::ProposedPublication::Mutations(
-                        logical_mutations.clone(),
-                    ),
-                },
-                payload
-                    .conflict_markers_reason
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|reason| !reason.is_empty()),
-            )
+            match off_frame(|| {
+                finalize_file_commit(
+                    orch,
+                    request,
+                    payload.commit_msg.as_deref(),
+                    &affected_paths,
+                    &recorded_changes,
+                    &first_file_change,
+                    logical_resolution
+                        .as_ref()
+                        .expect("file writes require a resolved logical head"),
+                    publication_base
+                        .as_ref()
+                        .expect("file writes require a resolved base"),
+                    prepared_write.as_ref(),
+                    write_reservation.as_ref(),
+                    write_store_guard.as_ref(),
+                    match revert_commit.as_ref() {
+                        Some(commit) => {
+                            cairn_core_base::jj::ProposedPublication::Revert(commit.clone())
+                        }
+                        None => cairn_core_base::jj::ProposedPublication::Mutations(
+                            logical_mutations.clone(),
+                        ),
+                    },
+                    payload
+                        .conflict_markers_reason
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|reason| !reason.is_empty()),
+                )
+            })
             .await
             {
                 Ok(CommitOutcome::Done(mut completed)) => {

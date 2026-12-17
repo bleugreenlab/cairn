@@ -322,7 +322,7 @@ pub(super) async fn capture_manual_check_coordinate(
     let captured = match revision {
         ManualCheckRevision::Captured(captured) => *captured,
         ManualCheckRevision::Managed(revision) => {
-            capture_managed_for_check(orch, *revision, request_named).await?
+            off_frame(|| capture_managed_for_check(orch, *revision, request_named)).await?
         }
         // A job with no branch of its own works directly on its base, which it
         // does not manage: its head is taken as it stands.
@@ -335,7 +335,7 @@ pub(super) async fn capture_manual_check_coordinate(
                     &row.job_id,
                 )
                 .await?;
-                capture_managed_for_check(orch, revision, request_named).await?
+                off_frame(|| capture_managed_for_check(orch, revision, request_named)).await?
             }
             None => {
                 return own_logical_head(orch, row, check_name)
@@ -474,8 +474,10 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
     // Capture the coordinate FIRST: the captured commit supplies the content to
     // check AND the definition to check it with, and nothing after this point
     // resolves the requested name again.
-    let coordinate =
-        capture_manual_check_coordinate(orch, &row, revision, check_name, request_number).await?;
+    let coordinate = off_frame(|| {
+        capture_manual_check_coordinate(orch, &row, revision, check_name, request_number)
+    })
+    .await?;
     let ManualRunRow {
         job_id,
         project_id,
@@ -506,23 +508,25 @@ pub(super) async fn resolve_manual_check_contract_snapshot(
             .clone()
             .unwrap_or_else(|| ConfigRevision::InTreeCommit(coordinate.commit.clone()))
     });
-    let mut snapshot = resolve_check_contract_at_revision(
-        orch,
-        db,
-        CheckRunTarget {
-            job_id,
-            project_id,
-            project_key,
-            repository_path,
-            attribution_target: coordinate.attribution_label,
-            attribution_commit: coordinate.attribution_commit,
-        },
-        coordinate.commit,
-        recorded_revision.as_ref(),
-        check_name,
-        placement_override,
-        selection,
-    )
+    let mut snapshot = off_frame(|| {
+        resolve_check_contract_at_revision(
+            orch,
+            db,
+            CheckRunTarget {
+                job_id,
+                project_id,
+                project_key,
+                repository_path,
+                attribution_target: coordinate.attribution_label,
+                attribution_commit: coordinate.attribution_commit,
+            },
+            coordinate.commit,
+            recorded_revision.as_ref(),
+            check_name,
+            placement_override,
+            selection,
+        )
+    })
     .await?;
     // Re-driving captures the immutable commit by id, not the original branch
     // name. Keep the capture that was sealed with the request, rather than
@@ -1661,15 +1665,17 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         check_request,
         seat,
     } = request;
-    let contract = resolve_manual_check_contract_snapshot(
-        orch,
-        job_id,
-        check_name,
-        revision,
-        placement.as_ref(),
-        check_request.map(|request| request.number),
-        selection,
-    )
+    let contract = off_frame(|| {
+        resolve_manual_check_contract_snapshot(
+            orch,
+            job_id,
+            check_name,
+            revision,
+            placement.as_ref(),
+            check_request.map(|request| request.number),
+            selection,
+        )
+    })
     .await?;
     let (seat, judged_seat) = seat.resolve(orch, &contract.context.commit_sha).await;
     let answer_from_record = check_request.is_some_and(|request| request.answer_from_record);
@@ -1690,12 +1696,14 @@ pub(crate) async fn run_manual_configured_check_with_progress(
         )
         .is_some();
         if answer_from_record && !retry && !unknown_pin {
-            if let Some(result) = recorded_red_at_commit(orch, db.clone(), &contract).await {
+            if let Some(result) =
+                off_frame(|| recorded_red_at_commit(orch, db.clone(), &contract)).await
+            {
                 note_recorded_disposition(&db, handle, &contract.context.project_id).await;
                 return Ok(result);
             }
             if let Some(result) =
-                recorded_whole_suite_green_at_tree(orch, db.clone(), &contract).await
+                off_frame(|| recorded_whole_suite_green_at_tree(orch, db.clone(), &contract)).await
             {
                 note_recorded_disposition(&db, handle, &contract.context.project_id).await;
                 return Ok(result);
@@ -1707,28 +1715,30 @@ pub(crate) async fn run_manual_configured_check_with_progress(
     } else if let Some(refusal) = request_pin_refusal {
         return Ok(request_pin_refused_result(check_name, contract, refusal));
     }
-    execute_check_contract(
-        orch,
-        db,
-        contract,
-        CheckRunProducer {
-            identity: CheckProducer {
-                consumer: CheckConsumer::Requested,
-                consumer_ref: check_request.unwrap_or(&job_id).to_string(),
-                request_id: check_request.map(str::to_string),
+    off_frame(|| {
+        execute_check_contract(
+            orch,
+            db,
+            contract,
+            CheckRunProducer {
+                identity: CheckProducer {
+                    consumer: CheckConsumer::Requested,
+                    consumer_ref: check_request.unwrap_or(&job_id).to_string(),
+                    request_id: check_request.map(str::to_string),
+                },
+                adopt: None,
+                tool_use_id: match check_request {
+                    Some(handle) => format!("manual-check:{job_id}:handle={handle}:{check_name}"),
+                    None => format!("manual-check:{job_id}:{check_name}"),
+                },
+                node_kind: "manual-check".to_string(),
+                owner_job_id: Some(job_id),
+                seat,
             },
-            adopt: None,
-            tool_use_id: match check_request {
-                Some(handle) => format!("manual-check:{job_id}:handle={handle}:{check_name}"),
-                None => format!("manual-check:{job_id}:{check_name}"),
-            },
-            node_kind: "manual-check".to_string(),
-            owner_job_id: Some(job_id),
-            seat,
-        },
-        retry,
-        progress,
-    )
+            retry,
+            progress,
+        )
+    })
     .await
     .map_err(Into::into)
 }

@@ -1744,3 +1744,93 @@ async fn a_base_that_moves_during_a_decline_is_prepared_again() {
     }
     assert_eq!(h.tip(BRANCH), head);
 }
+
+#[tokio::test]
+async fn preparation_futures_stay_small() {
+    use crate::execution::checks::write_check_stack_headroom::assert_state;
+    use crate::runs::branch::{CapturePurpose, RevisionAuthority, TypedRevision};
+
+    // WHY: Linux debug state, measured: 504 capture, 2,240 shared, 2,192 prepare,
+    // 2,776 unobserved (2,824 on macOS), 1,152 prepare_in, 5,472 attempt.
+    const CAPTURE_STATE: usize = 528;
+    const PREPARE_FOR_CHECK_REQUEST_STATE: usize = 2368;
+    const PREPARE_STATE: usize = 2304;
+    const UNOBSERVED_STATE: usize = 2944;
+    const PREPARE_IN_STATE: usize = 1216;
+    const ATTEMPT_STATE: usize = 5760;
+    let (_root, orch) = crate::execution::checks::requests::testing::row_fixture().await;
+    let branch = "agent/proj-7-builder-0";
+    let request = PreparationRequest::for_check_request(
+        &orch,
+        "p",
+        branch,
+        Some("j".to_string()),
+        "size-only".to_string(),
+        None,
+    );
+    let revision = TypedRevision {
+        project_id: "p".into(),
+        project_path: PathBuf::from("/unused"),
+        default_branch: "main".into(),
+        requested: branch.into(),
+        authority: RevisionAuthority::Managed {
+            branch: branch.into(),
+            owner_job_id: Some("j".into()),
+        },
+    };
+    assert_state(
+        "capture_revision",
+        CAPTURE_STATE,
+        &crate::runs::branch::capture_revision(
+            &orch,
+            revision,
+            PathBuf::from("/unused"),
+            CapturePurpose::CheckRequest {
+                named: "size-only".into(),
+                requester_job_id: None,
+            },
+        ),
+    );
+    assert_state(
+        "prepare_for_check_request",
+        PREPARE_FOR_CHECK_REQUEST_STATE,
+        &prepare_for_check_request(&orch, request.clone()),
+    );
+    assert_state(
+        "prepare_branch",
+        PREPARE_STATE,
+        &prepare_branch(&orch, request.clone()),
+    );
+    assert_state(
+        "prepare_branch_unobserved",
+        UNOBSERVED_STATE,
+        &prepare_branch_unobserved(&orch, request.clone()),
+    );
+    let db = orch.db.local.clone();
+    let context = Context {
+        orch: &orch,
+        db: &db,
+        shared_db: db.clone(),
+        observation_ticket: std::sync::atomic::AtomicI64::new(0),
+        jj: cairn_core_base::jj::environment(&orch.jj_binary_path, &orch.config_dir),
+        store: PathBuf::from("/unused"),
+        repo_path: "/unused".into(),
+        request: &request,
+        compute_budget: orch.automatic_compute_budget,
+        detached_budget: orch.automatic_compute_budget,
+        owned: std::sync::Mutex::new(None),
+        pinned: std::sync::Mutex::new(None),
+        recorded: std::sync::atomic::AtomicBool::new(false),
+        fenced_here: std::sync::Mutex::new(None),
+        held_by_batch: std::sync::Mutex::new(None),
+        compared: std::sync::Mutex::new(None),
+        started: std::time::Instant::now(),
+        cost: std::sync::Mutex::new(AttemptCost::default()),
+    };
+    assert_state("prepare_in", PREPARE_IN_STATE, &prepare_in(&context));
+    assert_state(
+        "Context::attempt",
+        ATTEMPT_STATE,
+        &context.attempt(1, Settlement::default()),
+    );
+}

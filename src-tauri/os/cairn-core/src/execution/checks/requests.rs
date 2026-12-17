@@ -30,6 +30,7 @@ use crate::execution::check_placement::CheckPlacementOverride;
 use crate::orchestrator::Orchestrator;
 use cairn_common::executor_protocol::{CheckSelectorSource, ExecutorSelector};
 use cairn_core_base::storage::{LocalDb, RowExt};
+use cairn_platform::stack::off_frame;
 
 use super::{ManualCheckError, ManualCheckProgressUpdate, ManualCheckRevision};
 pub use crate::execution::selection::RequestedSelection;
@@ -736,8 +737,7 @@ pub async fn file_check_request(
             request,
             phase,
         } => {
-            return cairn_platform::stack::off_frame(|| planned::file(orch, key, *request, phase))
-                .await;
+            return off_frame(|| planned::file(orch, key, *request, phase)).await;
         }
     };
     let suite = spec.suite.trim().to_string();
@@ -748,13 +748,13 @@ pub async fn file_check_request(
         // Keep acceptance, fleet arbitration and driver startup together even
         // if the filing transport drops its caller.
         let orch = orch.clone();
-        return cairn_common::task::to_completion(async move {
+        return cairn_common::task::to_completion(off_frame(move || async move {
             let _guard = supersession::filing_guard(&spec).await;
-            file_requested(&orch, spec, suite).await
-        })
+            off_frame(|| file_requested(&orch, spec, suite)).await
+        }))
         .await;
     }
-    file_requested(orch, spec, suite).await
+    off_frame(|| file_requested(orch, spec, suite)).await
 }
 
 async fn file_requested(
@@ -763,12 +763,14 @@ async fn file_requested(
     suite: String,
 ) -> Result<FiledRequest, String> {
     let (revision, coordinate) =
-        accepted_revision(orch, &spec.subject_job_id, spec.revision.as_deref()).await?;
+        off_frame(|| accepted_revision(orch, &spec.subject_job_id, spec.revision.as_deref()))
+            .await?;
     let db = request_db(orch, &spec.project_id).await?;
-    validate_filing_placement(orch, &db, &spec, &suite, &revision).await?;
-    let carry = pending_carry(orch, &spec.subject_job_id, &revision).await;
+    off_frame(|| validate_filing_placement(orch, &db, &spec, &suite, &revision)).await?;
+    let carry = off_frame(|| pending_carry(orch, &spec.subject_job_id, &revision)).await;
     if supersession::eligible(&spec) && matches!(&coordinate, Coordinate::FiledAt(_)) {
-        let (_, current) = accepted_revision(orch, &spec.subject_job_id, None).await?;
+        let (_, current) =
+            off_frame(|| accepted_revision(orch, &spec.subject_job_id, None)).await?;
         if current != coordinate {
             return Err(
                 "Nothing was filed: the branch head moved during validation; file the check again."
@@ -790,24 +792,27 @@ async fn file_requested(
         }
         _ => false,
     };
-    let accepted = accept_row(
-        &db,
-        &spec,
-        &suite,
-        &coordinate,
-        None,
-        None,
-        filed_at_own_head,
-        None,
-    )
+    let accepted = off_frame(|| {
+        accept_row(
+            &db,
+            &spec,
+            &suite,
+            &coordinate,
+            None,
+            None,
+            filed_at_own_head,
+            None,
+        )
+    })
     .await?;
     let uri = request_uri(&spec.project_key, accepted.number);
-    let replacements =
-        if supersession::eligible(&spec) && matches!(&coordinate, Coordinate::FiledAt(_)) {
-            supersession::reconcile(orch, &db, &spec.project_key, &accepted, &uri).await
-        } else {
-            Vec::new()
-        };
+    let replacements = if supersession::eligible(&spec)
+        && matches!(&coordinate, Coordinate::FiledAt(_))
+    {
+        off_frame(|| supersession::reconcile(orch, &db, &spec.project_key, &accepted, &uri)).await
+    } else {
+        Vec::new()
+    };
     delivery::arm_requester_wake(orch, spec.cadence, spec.requester_job_id.as_deref(), &uri).await;
     if !accepted.joined {
         spawn_driver(orch, db, accepted.id.clone(), Some(revision));
@@ -1437,12 +1442,16 @@ fn spawn(orch: &Orchestrator, db: Arc<LocalDb>, id: String, drive: Drive) {
     let task = cairn_common::task::spawn(async move {
         let _ = started.await;
         match drive {
-            Drive::Planned(live) => Box::pin(planned::drive(&task_orch, db, &task_id, live)).await,
-            Drive::Fresh(revision) => {
-                Box::pin(drive_fresh(&task_orch, db, &task_id, revision)).await
+            Drive::Planned(live) => {
+                off_frame(|| planned::drive(&task_orch, db, &task_id, live)).await
             }
-            Drive::Adopt(claim) => Box::pin(drive_adopted(&task_orch, db, &task_id, *claim)).await,
-            Drive::MergeQueue => Box::pin(merge_queue::drive(&task_orch, db, &task_id)).await,
+            Drive::Fresh(revision) => {
+                off_frame(|| drive_fresh(&task_orch, db, &task_id, revision)).await
+            }
+            Drive::Adopt(claim) => {
+                off_frame(|| drive_adopted(&task_orch, db, &task_id, *claim)).await
+            }
+            Drive::MergeQueue => off_frame(|| merge_queue::drive(&task_orch, db, &task_id)).await,
         }
         DRIVERS.lock().unwrap().remove(&task_id);
     });
@@ -1616,30 +1625,34 @@ async fn drive_fresh(
         return;
     }
     if let Some(reason) = &row.queued_replacement_reason {
-        settle(
-            orch,
-            &db,
-            &row,
-            CheckRequestAnswer::Cancelled {
-                reason: reason.clone(),
-            },
-        )
+        off_frame(|| {
+            settle(
+                orch,
+                &db,
+                &row,
+                CheckRequestAnswer::Cancelled {
+                    reason: reason.clone(),
+                },
+            )
+        })
         .await;
         return;
     }
     if let Some(by) = &row.cancel_requested_by {
-        settle(orch, &db, &row, cancelled_answer(&row, by)).await;
+        off_frame(|| settle(orch, &db, &row, cancelled_answer(&row, by))).await;
         return;
     }
     let Some(job_id) = row.subject_job_id.clone() else {
-        settle(
-            orch,
-            &db,
-            &row,
-            CheckRequestAnswer::Failed {
-                error: "this request names no job to resolve its revision against".into(),
-            },
-        )
+        off_frame(|| {
+            settle(
+                orch,
+                &db,
+                &row,
+                CheckRequestAnswer::Failed {
+                    error: "this request names no job to resolve its revision against".into(),
+                },
+            )
+        })
         .await;
         return;
     };
@@ -1649,7 +1662,7 @@ async fn drive_fresh(
         None => match revision_for_redrive(orch, &row, &job_id).await {
             Ok(revision) => revision,
             Err(error) => {
-                settle(orch, &db, &row, CheckRequestAnswer::Failed { error }).await;
+                off_frame(|| settle(orch, &db, &row, CheckRequestAnswer::Failed { error })).await;
                 return;
             }
         },
@@ -1657,7 +1670,7 @@ async fn drive_fresh(
     // The seat is judged on the commit the capture fixes and recorded with it
     // (tenet 1530); only what the revision itself settles is read here.
     let judge = if row.cadence.as_deref() == Some(REQUESTED_CADENCE) {
-        Some(seat::judge_for(orch, &row, &revision, redrive).await)
+        Some(off_frame(|| seat::judge_for(orch, &row, &revision, redrive)).await)
     } else {
         None
     };
@@ -1666,26 +1679,28 @@ async fn drive_fresh(
         None => super::ManualSeat::Chosen(crate::fleet::seat::CheckSeat::Ordinary),
     };
     let (progress, writer) = progress_writer(orch, db.clone(), id.to_string());
-    let result = super::run_manual_configured_check_with_progress(
-        orch,
-        &job_id,
-        super::ManualCheckRequest {
-            check_name: &row.suite,
-            revision,
-            placement: row.placement(),
-            retry: row.retry,
-            selection: row.selection,
-            check_request: Some(super::ManualCheckRequestRow {
-                id,
-                number: row.number,
-                // Only a check someone explicitly asked for: a handoff lane
-                // compares its own lane key's failures, so it always runs.
-                answer_from_record: !row.retry && row.cadence.as_deref() == Some("requested"),
-            }),
-            seat,
-        },
-        progress,
-    )
+    let result = off_frame(|| {
+        super::run_manual_configured_check_with_progress(
+            orch,
+            &job_id,
+            super::ManualCheckRequest {
+                check_name: &row.suite,
+                revision,
+                placement: row.placement(),
+                retry: row.retry,
+                selection: row.selection,
+                check_request: Some(super::ManualCheckRequestRow {
+                    id,
+                    number: row.number,
+                    // Only a check someone explicitly asked for: a handoff lane
+                    // compares its own lane key's failures, so it always runs.
+                    answer_from_record: !row.retry && row.cadence.as_deref() == Some("requested"),
+                }),
+                seat,
+            },
+            progress,
+        )
+    })
     .await;
     // Every progress write lands before the settlement, so a late `running`
     // never overwrites a terminal state (the guard refuses it anyway).
@@ -1698,7 +1713,7 @@ async fn drive_fresh(
         Err(ManualCheckError::RequestClosed) => return,
         Err(error) => answer_from_error(error),
     };
-    conclude(orch, &db, id, row, answer).await;
+    off_frame(|| conclude(orch, &db, id, row, answer)).await;
 }
 
 /// Re-bind a request to the lane an earlier runner granted it, and settle with

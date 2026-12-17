@@ -3736,3 +3736,51 @@ async fn ordinary_demand_joining_a_paced_request_makes_it_ordinary() {
         "paced never demotes ordinary"
     );
 }
+
+#[tokio::test]
+async fn check_request_drive_futures_stay_small() {
+    use crate::execution::checks::write_check_stack_headroom::assert_state;
+
+    // WHY: Linux debug state, measured: 3,920 drive_fresh, 736 filing,
+    // 1,760 file_requested, 7,784 manual run (24,288 / 9,952 / 9,240 / 21,592 uncut).
+    const DRIVE_FRESH_STATE: usize = 4096;
+    const FILE_STATE: usize = 768;
+    const FILE_REQUESTED_STATE: usize = 1856;
+    const MANUAL_STATE: usize = 8192;
+    let (_root, orch) = row_fixture().await;
+    let db = orch.db.local.clone();
+    assert_state(
+        "drive_fresh",
+        DRIVE_FRESH_STATE,
+        &drive_fresh(&orch, db, "size-only", None),
+    );
+    assert_state(
+        "file_check_request",
+        FILE_STATE,
+        &file_check_request(&orch, spec("unit", None)),
+    );
+    assert_state(
+        "file_requested",
+        FILE_REQUESTED_STATE,
+        &file_requested(&orch, spec("unit", None), "unit".to_string()),
+    );
+    let progress: super::super::manual::ManualCheckProgress = Arc::new(|_| {});
+    assert_state(
+        "run_manual_configured_check_with_progress",
+        MANUAL_STATE,
+        &super::super::run_manual_configured_check_with_progress(
+            &orch,
+            SUBJECT_JOB,
+            super::super::ManualCheckRequest {
+                check_name: "unit",
+                revision: ManualCheckRevision::OwnHead,
+                placement: None,
+                retry: false,
+                selection: RequestedSelection::Related,
+                check_request: None,
+                seat: super::super::ManualSeat::Chosen(crate::fleet::seat::CheckSeat::Ordinary),
+            },
+            progress,
+        ),
+    );
+}

@@ -3596,7 +3596,7 @@ mod base_relative_key_tests;
 /// shared stack budget.
 #[cfg(test)]
 #[path = "checks/write_check_stack_headroom_tests.rs"]
-mod write_check_stack_headroom;
+pub(crate) mod write_check_stack_headroom;
 
 #[cfg(test)]
 pub(crate) fn notify_adoption_retry(id: &str, error: &str) {

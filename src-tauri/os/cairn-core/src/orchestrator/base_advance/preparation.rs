@@ -1171,7 +1171,7 @@ pub async fn prepare_branch(
             branch: branch.clone(),
         })
     } else {
-        prepare_branch_unobserved(orch, request).await
+        off_frame(|| prepare_branch_unobserved(orch, request)).await
     };
     let note = match &result {
         Ok(prepared) => PreparationNote::Prepared {
@@ -1205,14 +1205,16 @@ pub async fn prepare_branch(
             }
         }
         if let (true, false, Some(owner)) = (prepared.advanced, caller_reserved, carried_owner) {
-            match super::publish_carried_branch(
-                orch,
-                &prepared.project_id,
-                &owner,
-                &prepared.store,
-                &prepared.branch,
-                crate::orchestrator::BatchAdmission::of(sealed.as_ref()),
-            )
+            match off_frame(|| {
+                super::publish_carried_branch(
+                    orch,
+                    &prepared.project_id,
+                    &owner,
+                    &prepared.store,
+                    &prepared.branch,
+                    crate::orchestrator::BatchAdmission::of(sealed.as_ref()),
+                )
+            })
             .await
             {
                 Ok(published) => {
@@ -1221,15 +1223,17 @@ pub async fn prepare_branch(
                     if let Ok(db) =
                         cairn_core_base::routing::owning_db_for_job(&orch.db, &owner).await
                     {
-                        crate::merge_requests::submission::carry(
-                            orch,
-                            &db,
-                            &owner,
-                            &prepared.head_before,
-                            &prepared.head_after,
-                            &prepared.base_commit,
-                            published,
-                        )
+                        off_frame(|| {
+                            crate::merge_requests::submission::carry(
+                                orch,
+                                &db,
+                                &owner,
+                                &prepared.head_before,
+                                &prepared.head_after,
+                                &prepared.base_commit,
+                                published,
+                            )
+                        })
                         .await;
                     }
                 }
@@ -1355,11 +1359,11 @@ pub(crate) async fn prepare_for_check_request(
         request.owner_job_id.clone(),
     );
     let result = shared_preparation(&orch.check_request_preparations, key, || {
-        Box::pin(prepare_branch(orch, request.clone()))
+        off_frame(|| prepare_branch(orch, request.clone()))
     })
     .await;
     match result {
-        Err(refusal) => Err(tell_owner_of_held_check(orch, &request, refusal).await),
+        Err(refusal) => Err(off_frame(|| tell_owner_of_held_check(orch, &request, refusal)).await),
         prepared => prepared,
     }
 }
@@ -1486,12 +1490,13 @@ async fn prepare_branch_unobserved(
         started: std::time::Instant::now(),
         cost: std::sync::Mutex::new(AttemptCost::default()),
     };
-    let result = prepare_in(&context).await;
+    let result = off_frame(|| prepare_in(&context)).await;
     // Durable before the result is served to anyone.
-    context.record_cost_sample(&result).await;
+    off_frame(|| context.record_cost_sample(&result)).await;
     // Every guard is released by now; each fence was durable before its was.
     if context.recorded.load(std::sync::atomic::Ordering::SeqCst) {
-        crate::orchestrator::branch_recovery::deliver_pending_notices(orch, &db).await;
+        off_frame(|| crate::orchestrator::branch_recovery::deliver_pending_notices(orch, &db))
+            .await;
     }
     result
 }
@@ -1516,7 +1521,7 @@ async fn prepare_in(context: &Context<'_>) -> Result<PreparedBranch, Preparation
     while races < PREPARATION_ATTEMPTS {
         // A round that stopped only to reserve is not an attempt: the next
         // round reuses its number.
-        let outcome = match context.attempt(attempt + 1, settlement.clone()).await {
+        let outcome = match off_frame(|| context.attempt(attempt + 1, settlement.clone())).await {
             // The attempt stopped before mutating, its guards released, so
             // reserving now never happens under the store lock.
             Err(PreparationRefusal::Busy(BusyReason::ReservationRequired))
@@ -3058,8 +3063,8 @@ impl Context<'_> {
                 let timed_out = self
                     .timed_out(&relationship, &coordinate, TimeoutPhase::Probe)
                     .await;
-                return self
-                    .with_advance_pending(
+                return off_frame(|| {
+                    self.with_advance_pending(
                         merge_mode,
                         &relationship,
                         &coordinate,
@@ -3067,7 +3072,8 @@ impl Context<'_> {
                         recovered_export,
                         timed_out,
                     )
-                    .await;
+                })
+                .await;
             }
             Err(cairn_core_base::jj::AdvanceComputeError::Repository(error)) => {
                 return Err(PreparationRefusal::Repository(error));
@@ -3224,8 +3230,8 @@ impl Context<'_> {
         // head and the advance waits for the batch, computing nothing here.
         if let Some(clause) = self.held_by_batch() {
             drop(guard);
-            return self
-                .with_advance_pending(
+            return off_frame(|| {
+                self.with_advance_pending(
                     merge_mode,
                     &relationship,
                     &coordinate,
@@ -3233,7 +3239,8 @@ impl Context<'_> {
                     recovered_export,
                     Err(PreparationRefusal::Busy(BusyReason::RunBatch(clause))),
                 )
-                .await;
+            })
+            .await;
         }
         // A session recorded at exactly this head and base already holds what
         // a replay here would compute: the same conflict. It is answered from
@@ -3289,8 +3296,8 @@ impl Context<'_> {
                     retry_at: quarantine.retry_at(),
                 };
                 drop(guard);
-                return self
-                    .with_advance_pending(
+                return off_frame(|| {
+                    self.with_advance_pending(
                         merge_mode,
                         &relationship,
                         &coordinate,
@@ -3298,7 +3305,8 @@ impl Context<'_> {
                         recovered_export,
                         Err(cooldown),
                     )
-                    .await;
+                })
+                .await;
             }
         }
         let continued = off_frame(|| {
@@ -3313,14 +3321,16 @@ impl Context<'_> {
             )
         })
         .await;
-        self.with_advance_pending(
-            merge_mode,
-            &relationship,
-            &coordinate,
-            attempt,
-            recovered_export,
-            continued,
-        )
+        off_frame(|| {
+            self.with_advance_pending(
+                merge_mode,
+                &relationship,
+                &coordinate,
+                attempt,
+                recovered_export,
+                continued,
+            )
+        })
         .await
     }
 
