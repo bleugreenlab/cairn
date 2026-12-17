@@ -1,37 +1,7 @@
-//! Why a confined macOS process could not run a tool that refuses every
-//! sandbox, said where it fails, and recognised as a typed value.
-//!
-//! Some tools will not run inside any Seatbelt profile, whatever it allows.
-//! macOS never lets a sandboxed process execute a setuid binary: the exec
-//! fails with `EPERM`, and the launching shell reports `Operation not
-//! permitted` with exit status 126 (127 from zsh). Apple's `log` asks
-//! `sandbox_check` and exits 64 with `Cannot run while sandboxed`; `brctl`,
-//! `fileproviderctl` and `tccutil` print their own refusals; and a tool that
-//! starts its own profile is refused `sandbox_apply`. Every macOS agent spawn,
-//! and every branch-code check on a machine holding an operator credential,
-//! runs inside a profile (see [`crate::operator_credential`]), so no fence
-//! answer reaches these. What does is an operator act the operator accepted to
-//! run with no profile (`ProcessSandboxMode::OperatorUnsandboxed`), and the
-//! typed [`ProfileRefusal`] is what offers one or decides Cairn's one rerun.
-//!
-//! Recognition is deliberately narrow, because `Operation not permitted` is also
-//! what every ordinary refused write or read says. The four tool-printed
-//! refusals are matched by their own exact wording. For a setuid binary only a
-//! launcher's own exec-failure line naming one counts, and a bare tool name
-//! (which is also how a shell reports a refused redirect into a file called
-//! `ps`) counts only when the command ended with an exec-failure status. An
-//! absolute tool path counts regardless of the final status: a later command
-//! can succeed after the refused exec. Python's exact EPERM `PermissionError`
-//! naming a quoted setuid tool also counts independently of the final status.
-
 use cairn_common::wire_vocabulary::{ProfileRefusal, ProfileRefusalSignature};
 
 use crate::{Confinement, MacosProfile};
 
-/// Every setuid binary on a stock macOS install (`find / -perm -4000`): the
-/// bare name a launcher may report, and the absolute path `sh` and `bash`
-/// report after resolving `PATH`. This is how the refusal is recognised, not a
-/// list of tools that get no sandbox.
 const SETUID_TOOLS: [(&str, &str); 14] = [
     ("ps", "/bin/ps"),
     ("top", "/usr/bin/top"),
@@ -49,10 +19,6 @@ const SETUID_TOOLS: [(&str, &str); 14] = [
     ("traceroute6", "/usr/sbin/traceroute6"),
 ];
 
-/// Programs whose exec-failure line takes the shape `LABEL: [LINE: ]TOOL: Operation
-/// not permitted`, or zsh's `zsh:LINE: operation not permitted: TOOL`.
-/// `cairn-procedure` is the `$0` a run item's shell carries when the item passes
-/// procedure arguments.
 const LAUNCHERS: [&str; 10] = [
     "sh",
     "bash",
@@ -63,21 +29,14 @@ const LAUNCHERS: [&str; 10] = [
     "nohup",
     "nice",
     "timeout",
+    // WHY: the $0 a run item's shell carries when it passes procedure arguments.
     "cairn-procedure",
 ];
 
 const EPERM_MESSAGE: &str = "Operation not permitted";
 
-/// How much of the matched line a [`ProfileRefusal`] carries.
 const LINE_CAP_BYTES: usize = 300;
 
-/// The refusal a command's output shows the macOS Seatbelt profile this spawn
-/// ran under made, or `None` when the spawn attached no profile or the output
-/// shows none.
-///
-/// It does not look at whether the command succeeded: a refused part of a
-/// compound command can be followed by one that exits zero, and each caller
-/// decides what a refusal under a zero exit means for it.
 pub fn profile_refusal(
     confinement: &Confinement,
     exit_code: Option<i32>,
@@ -87,8 +46,6 @@ pub fn profile_refusal(
     recognize(exit_code, output)
 }
 
-/// [`profile_refusal`] together with the note that explains it, for a caller
-/// that appends the note to the command's untouched output.
 pub fn explained_profile_refusal(
     confinement: &Confinement,
     exit_code: Option<i32>,
@@ -100,10 +57,6 @@ pub fn explained_profile_refusal(
     Some((refusal, note))
 }
 
-/// The diagnostic to append to a command's output for `refusal`: the cause
-/// first, as the platform states it, then why that profile is there (claiming
-/// the credential floor only when the profile actually carries it), then the
-/// one way around it, an operator request run with no sandbox.
 pub fn profile_refusal_note(refusal: &ProfileRefusal, profile: MacosProfile) -> String {
     let cause = match refusal.signature {
         ProfileRefusalSignature::SetuidExec => {
@@ -155,8 +108,6 @@ pub fn profile_refusal_note(refusal: &ProfileRefusal, profile: MacosProfile) -> 
     format!("{cause} {why_the_profile} {way_around}{instead}")
 }
 
-/// The first refusal any line of `output` shows, whatever the spawn's
-/// confinement.
 fn recognize(exit_code: Option<i32>, output: &str) -> Option<ProfileRefusal> {
     let ended_on_exec_failure = matches!(exit_code, Some(126 | 127));
     output.lines().find_map(|line| {
@@ -187,8 +138,6 @@ fn refusal(signature: ProfileRefusalSignature, line: &str, tool: Option<String>)
     }
 }
 
-/// A refusal the tool itself printed, by its exact wording, and the tool when
-/// the wording names it.
 fn printed_refusal(line: &str) -> Option<(ProfileRefusalSignature, Option<String>)> {
     if line.contains("Cannot run while sandboxed") {
         return Some((ProfileRefusalSignature::CannotRunWhileSandboxed, None));
@@ -209,8 +158,6 @@ fn printed_refusal(line: &str) -> Option<(ProfileRefusalSignature, Option<String
     None
 }
 
-/// The canonical path of the setuid tool a command's output shows a launcher
-/// was refused, if it shows one.
 #[cfg(test)]
 fn refused_setuid_tool(exit_code: Option<i32>, output: &str) -> Option<&'static str> {
     let ended_on_exec_failure = matches!(exit_code, Some(126 | 127));
@@ -220,8 +167,6 @@ fn refused_setuid_tool(exit_code: Option<i32>, output: &str) -> Option<&'static 
     })
 }
 
-/// The tool one exec-failure line names, and whether its evidence is independent
-/// of the final status (an absolute launcher path or Python's EPERM exception).
 fn exec_refused_tool(line: &str) -> Option<(&'static str, bool)> {
     if let Some(operand) = line.strip_prefix("PermissionError: [Errno 1] Operation not permitted: ")
     {
@@ -252,7 +197,6 @@ fn exec_refused_tool(line: &str) -> Option<(&'static str, bool)> {
     })
 }
 
-/// `sh`, `/bin/bash`, `zsh:1`: a launcher's name, by path or with zsh's line.
 fn is_launcher(label: &str) -> bool {
     let label = match label.rsplit_once(':') {
         Some((name, line)) if !line.is_empty() && line.bytes().all(|b| b.is_ascii_digit()) => name,
@@ -262,7 +206,6 @@ fn is_launcher(label: &str) -> bool {
     LAUNCHERS.contains(&name)
 }
 
-/// dash's `1` and bash's `line 1` between the launcher and the tool.
 fn is_line_marker(segment: &str) -> bool {
     let number = segment.strip_prefix("line ").unwrap_or(segment);
     !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit())
@@ -276,8 +219,6 @@ mod tests {
         Confinement::Fenced(crate::SandboxPolicy::for_run(worktree, &[], Vec::new()))
     }
 
-    /// Every shape measured on macOS 26 under the floor, each with the exit
-    /// status its launcher produced.
     const REFUSALS: [(&str, i32, &str); 8] = [
         ("/bin/sh: /bin/ps: Operation not permitted", 126, "/bin/ps"),
         (
@@ -323,8 +264,6 @@ mod tests {
         }
     }
 
-    /// The lines each tool printed when it refused inside an agent's profile
-    /// (macOS 27.2), with the exit status it chose.
     #[test]
     fn every_measured_printed_refusal_is_recognized() {
         let printed: [(&str, i32, ProfileRefusalSignature, Option<&str>); 5] = [
@@ -443,21 +382,16 @@ mod tests {
     #[test]
     fn ordinary_permission_failures_keep_their_own_meaning() {
         let unrelated: [(&str, Option<i32>); 11] = [
-            // A refused write or read named by the tool that attempted it.
             ("touch: /System/x: Operation not permitted", Some(1)),
             ("cat: /bin/ps: Operation not permitted", Some(1)),
             (
                 "cat: /Users/u/.cairn/operator_auth_secret: Operation not permitted",
                 Some(1),
             ),
-            // `ps` itself ran and reports something it could not do.
             ("ps: sysctl: Operation not permitted", Some(1)),
-            // A refused redirect into a file named `ps` (bash's shape, exit 1).
             ("bash: line 1: ps: Operation not permitted", Some(1)),
             ("zsh:1: operation not permitted: ps", Some(1)),
-            // A non-executable file is EACCES, not the setuid refusal.
             ("/bin/bash: /bin/ps: Permission denied", Some(126)),
-            // Another program refused for another reason.
             (
                 "/bin/sh: /bin/launchctl: Operation not permitted",
                 Some(126),
@@ -466,7 +400,6 @@ mod tests {
                 "sandbox-exec: sandbox_apply: Operation not permitted",
                 Some(71),
             ),
-            // Bare names still need an exec-failure status, even after recovery.
             ("env: ps: Operation not permitted", Some(0)),
             ("zsh:1: operation not permitted: top", None),
         ];
@@ -475,8 +408,6 @@ mod tests {
         }
     }
 
-    /// The setuid table above is about one signature; these are refusals no
-    /// signature claims at all, so they get no note and no offer.
     #[test]
     fn ordinary_failures_are_no_profile_refusal() {
         for (line, code) in [
@@ -542,17 +473,11 @@ mod tests {
         }
     }
 
-    /// The shapes above are pinned against the real kernel: under the agent
-    /// floor or a check lane's inherited profile the shell is already refused
-    /// `ps`; in an unconfined developer shell the smallest profile is applied.
-    /// Either way `pgrep` runs where `ps` cannot. `pgrep` leaves out its own
-    /// ancestors, so the shell is never a match for itself; the script plants
-    /// a background process, finds it by pid (its name may still be the
-    /// shell's until it execs), then kills and reaps it. Nothing else running
-    /// on the machine can change the answer.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_profiled_shell_is_refused_ps_but_not_pgrep_live() {
+        // WHY: match the planted process by pid, not name: until sleep execs its name is still the
+        // shell's; pgrep never lists its own ancestors.
         let script = "/bin/sleep 30 & planted=$!; pgrep -U \"$(id -u)\" | grep -qx \"$planted\"; echo pgrep=$?; kill $planted; wait $planted 2>/dev/null; /bin/ps -p $$ -o pid=";
         let args = vec!["-c".to_string(), script.to_string()];
         let (program, args) = if crate::current_process_is_confined() {

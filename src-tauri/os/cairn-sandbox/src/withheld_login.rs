@@ -1,20 +1,3 @@
-//! The operator's signed-in logins a fenced run is withheld, recognized in a
-//! denied command and explained to the agent that ran it.
-//!
-//! What is withheld is [`SandboxPolicy::withheld_logins`], which every fenced
-//! policy starts from `cairn_common::signed_in_tool::WITHHELD_FROM_FENCED_RUNS`.
-//! macOS refuses its paths last in the profile; Linux landlock cannot withhold
-//! one path under a home it leaves readable, so there the spawn loses only the
-//! tool's environment, and the containment edge `OperatorLoginReachable`
-//! reports whether a login file is still on the machine.
-//!
-//! A denial is the withheld login's when the kernel log's path, or a path the
-//! output names on a denial line, lies under one of its paths, or, on any
-//! platform, when a failing command printed the tool's own report that it
-//! found no login. That last signal is the only one Linux has. The refusal is
-//! never a crossing: no approval reopens the login, so asking would offer an
-//! answer that changes nothing.
-
 use std::path::{Path, PathBuf};
 
 use cairn_common::signed_in_tool::SignedInTool;
@@ -23,13 +6,10 @@ use crate::operator_credential::path_tokens;
 use crate::write_refusal::resolve_through_existing_ancestor;
 use crate::{SandboxDenial, SandboxPolicy};
 
-/// Stable language for identifying the refusal in recorded replies.
+// WHY: recorded replies are matched by this text, so rewording it orphans every earlier refusal.
 pub const WITHHELD_LOGIN_MARK: &str =
     "is not available to fenced runs, and no fence answer opens it.";
 
-/// What an agent is told when a fenced run reached for `tool`'s login. It names
-/// what the run lacks and the way forward, which is a run request the caller
-/// appends after it.
 pub fn withheld_login_refusal(tool: &SignedInTool) -> String {
     let paths = tool
         .home_paths
@@ -44,11 +24,6 @@ pub fn withheld_login_refusal(tool: &SignedInTool) -> String {
     )
 }
 
-/// The withheld login a fenced command was refused, if it was refused one.
-///
-/// `logged` is the denial the platform recovered, if any; `exit_code` is the
-/// command's. The tool's own not-signed-in report counts only from a command
-/// that failed, so a command that merely prints those words is not refused.
 pub fn withheld_login_denial(
     confinement: &crate::Confinement,
     exit_code: Option<i32>,
@@ -99,15 +74,10 @@ fn classify(
 }
 
 impl SandboxPolicy {
-    /// The withheld login a grant of `path` would reach, in either direction:
-    /// every grant is a subpath rule, so one that contains a login's path opens
-    /// it as surely as one inside it.
     pub fn withheld_login_reached_by(&self, path: &Path) -> Option<&'static SignedInTool> {
         reached_by(self, &os_home()?, path)
     }
 
-    /// The withheld login `path` lies inside (or is), as opposed to one a
-    /// broader path merely contains.
     pub(crate) fn withheld_login_holding(&self, path: &Path) -> Option<&'static SignedInTool> {
         inside(self, &os_home()?, path)
     }
@@ -126,9 +96,6 @@ fn reached_by(policy: &SandboxPolicy, home: &Path, path: &Path) -> Option<&'stat
         .map(|(tool, _)| tool)
 }
 
-/// The withheld login `path` lies inside, judged by every spelling of both: a
-/// denied path containing a login (`~`, `~/.config`) is not that login's
-/// refusal, since a tool reading anything there is refused the same way.
 fn inside(policy: &SandboxPolicy, home: &Path, path: &Path) -> Option<&'static SignedInTool> {
     let spellings = spellings(path);
     policy
@@ -151,18 +118,6 @@ fn spellings_of(path: &Path) -> [PathBuf; 2] {
     [path.to_path_buf(), resolve_through_existing_ancestor(path)]
 }
 
-/// The `OperatorLogins` invalidation input: when each place a login can live
-/// last changed. That is every withheld login path under the OS user's home
-/// and each entry of a directory among them, the user's keychain files
-/// (`~/Library/Keychains`, where a keychain-only re-login lands), and the git
-/// configuration that names a credential helper. Names and times only; nothing
-/// is read. Signing a tool in again by any of these moves it, which re-probes
-/// `OperatorLoginReachable`.
-///
-/// A helper's own store (a `store --file` elsewhere, or state that is not a
-/// file at all) cannot be enumerated, so the input also carries the current
-/// hour: a refusal never stands longer than [`LOGIN_EVIDENCE_LIFETIME_SECS`]
-/// before the edge is probed again, whatever moved.
 pub fn login_files_input() -> Option<String> {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -171,8 +126,6 @@ pub fn login_files_input() -> Option<String> {
     Some(login_files_input_at(&os_home()?, now))
 }
 
-/// How long a measurement of the operator's logins stands before the edge is
-/// probed again with nothing else having moved.
 pub const LOGIN_EVIDENCE_LIFETIME_SECS: u64 = 3600;
 
 fn login_files_input_at(home: &Path, now_secs: u64) -> String {
@@ -214,7 +167,6 @@ fn stamp(path: &Path) -> String {
     }
 }
 
-/// The home a login lives under: the OS user's, as the profile resolves it.
 pub(crate) fn os_home() -> Option<PathBuf> {
     cairn_common::paths::os_home_dir().or_else(crate::home_dir)
 }
@@ -377,9 +329,6 @@ mod tests {
         assert_eq!(reached_by(&policy(), home, &home.join(".ssh")), None);
     }
 
-    /// A re-login by any route moves the input: a login file appearing, the
-    /// keychain file changing with no login file touched, and git's own
-    /// configuration naming a helper.
     #[test]
     fn a_re_login_by_any_route_moves_the_login_input() {
         let home = tempfile::tempdir().unwrap();
@@ -414,9 +363,6 @@ mod tests {
         );
     }
 
-    /// A helper's backing store gaining a credential moves nothing the input
-    /// stamps, so the refusal is bounded instead: the input stays put within
-    /// one window and moves at the next, which re-probes the edge.
     #[test]
     fn a_refusal_expires_even_when_only_a_helpers_own_store_changed() {
         let root = tempfile::tempdir().unwrap();

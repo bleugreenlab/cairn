@@ -1,47 +1,13 @@
-//! Why a fenced spawn may not write under Cairn's scratch root, said in one
-//! sentence wherever the fence refuses it.
-//!
-//! The root (`<cairn_home>/scratch`, [`cairn_common::scratch::scratch_root`])
-//! holds the directory Cairn keeps for each agent process: its system prompt
-//! file, terminal logs and dependency link. That is Cairn's bookkeeping,
-//! reclaimed when the node ends, not a workspace. The fence grants no part of
-//! the root by default; a spawn whose `$TMPDIR` is its own directory there is
-//! granted exactly that directory through [`crate::SandboxPolicy::grant_tmpdir`].
-//! Before that, the root was granted whole, and agents made sibling workspaces
-//! beside their own directory that nothing owned or reclaimed.
-//!
-//! The sentence is shared by the fence's route refusal (the `run` and `write`
-//! surfaces) and by the out-of-bounds write note a failed command carries, so
-//! an agent reads the same answer however the write reached the boundary.
-
 use std::path::{Component, Path, PathBuf};
 
 use crate::write_refusal::{absolute_paths_in, resolve_through_existing_ancestor};
 
-/// Whether `path` is Cairn's scratch root or anything beneath it.
-///
-/// Compared lexically and again through the deepest existing ancestor
-/// canonicalized, so a path spelled through `/var`, `/tmp` or a firmlink matches
-/// a root that resolves to `/private/...`, and a `..` cannot walk a path that
-/// leaves the root back into it, or one that enters it back out.
 pub fn is_scratch_root_write(path: &Path) -> bool {
     is_under_root(path, &cairn_common::scratch::scratch_root())
 }
 
-/// The Cairn scratch root `path` is under: this process's own, or, matched by
-/// structure, any `scratch` directory directly inside a Cairn home (`.cairn` or
-/// `.cairn-*` sitting directly in a user's home directory), or `None`.
-///
-/// The home must sit in a user's home directory because a project keeps its
-/// own `.cairn/` folder in its repository, and an executor's cell checkouts
-/// carry it too (`~/.cairn-exec/build-slots/<project>/slot-N/.cairn/`); a
-/// `scratch` directory there is project content, not Cairn's bookkeeping.
-///
-/// The fence adjudicates on the runner, but a denied write may have been made
-/// on a remote executor whose Cairn home the runner does not know. An approved
-/// crossing opens the path it names on the rerun, so a root refused by name
-/// here and merely prompted for there would be one place with two rules. The
-/// structural match closes that without a protocol field.
+// WHY: matched by structure because the denied write may have run on an executor whose Cairn home
+// this process does not know.
 pub fn scratch_root_containing(path: &Path) -> Option<PathBuf> {
     let local = cairn_common::scratch::scratch_root();
     if is_under_root(path, &local) {
@@ -65,8 +31,6 @@ pub fn scratch_root_containing(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-/// Whether `dir` is a user's home directory by shape (`/Users/<name>`,
-/// `/home/<name>`, `/root`, `/var/root`), or this process's own home.
 pub(crate) fn is_user_home(dir: &Path) -> bool {
     if crate::home_dir().is_some_and(|home| home == dir) {
         return true;
@@ -82,7 +46,6 @@ pub(crate) fn is_user_home(dir: &Path) -> bool {
 
 const SCRATCH_DIR: &str = "scratch";
 
-/// `.cairn`, or a `.cairn-` home: a dev instance's, an executor's.
 pub(crate) fn is_cairn_home_name(name: &str) -> bool {
     name == ".cairn" || name.starts_with(".cairn-")
 }
@@ -98,8 +61,6 @@ fn is_under_root(path: &Path, root: &Path) -> bool {
             .starts_with(resolve_through_existing_ancestor(&root))
 }
 
-/// `path` with `.` dropped and each `..` folded into its parent, without
-/// touching the file system.
 pub(crate) fn lexically_normal(path: &Path) -> PathBuf {
     let mut normal = PathBuf::new();
     for component in path.components() {
@@ -114,18 +75,10 @@ pub(crate) fn lexically_normal(path: &Path) -> PathBuf {
     normal
 }
 
-/// The first absolute path named in `line` that is under the scratch root.
-///
-/// `line` is a denial line out of a command's own output, which the agent's
-/// code wrote. A caller may use the answer only to choose this refusal over a
-/// prompt, never as a scope: a refusal gives the agent less than the prompt it
-/// replaces, so a forged line costs its author an answer and widens nothing.
 pub fn reported_scratch_root_write(line: &str) -> Option<PathBuf> {
     absolute_paths_in(line).find(|path| scratch_root_containing(path).is_some())
 }
 
-/// The refusal for a write to `path` under a scratch root, naming the root it
-/// is under ([`scratch_root_containing`]; this process's own otherwise).
 pub fn scratch_root_refusal(path: &Path) -> String {
     format!(
         "Cairn refused this write: `{path}` is inside Cairn's scratch root (`{root}`), which \
@@ -171,8 +124,6 @@ mod tests {
         }
     }
 
-    /// On macOS `/var` is a link to `/private/var`, so a root and a path spelled
-    /// either way must agree.
     #[test]
     fn a_root_reached_through_a_link_matches_either_spelling() {
         let base = tempfile::tempdir().unwrap();
@@ -190,8 +141,6 @@ mod tests {
         assert!(!is_under_root(&alias.join("elsewhere"), &root));
     }
 
-    /// A remote executor's scratch root, whose home the runner does not know,
-    /// is matched by structure, and the refusal names that root.
     #[test]
     fn another_cairn_homes_scratch_root_is_matched_by_structure() {
         for (path, root) in [
@@ -216,7 +165,6 @@ mod tests {
             "/home/dev/project/scratch/x",
             "/home/dev/.cairn/tmp/n1/tree/x",
             "/home/dev/.cairn/scratch-old/x",
-            // A project's own `.cairn/` folder, in a checkout or a cell.
             "/Users/u/projects/app/.cairn/scratch/x",
         ] {
             assert_eq!(scratch_root_containing(Path::new(path)), None, "{path}");

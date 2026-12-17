@@ -1,19 +1,3 @@
-//! Whether a check lane on this machine can apply a Seatbelt profile of its own.
-//!
-//! macOS will not apply a profile inside a process that already has one (see
-//! `macos::current_process_is_confined`). The executor wraps a check lane's
-//! command before it starts ([`Confinement::for_branch_code`]), so the only
-//! honest measurement is the lane's own path: wrap a command exactly as a lane
-//! command is wrapped, have it apply a nested profile the way a sandbox test
-//! does, and see whether the in-bounds write lands. Probing from the executor
-//! process instead measures a context no lane runs in, which is how a machine
-//! whose every lane exited 71 advertised itself capable (cairn/5316).
-//!
-//! A measurement is reused only while its fingerprint holds: the executor's
-//! launcher class, the credential floor the lane carries, and the outer
-//! profile's bytes. Any of them moving re-probes, and an input that could not
-//! be read means no reuse at all.
-
 use crate::operator_credential::HeldCredentials;
 use crate::{
     Confinement, LaneNestedSandboxRecord, NestedSandboxWriteProbe, OperatorCredentialFloor,
@@ -24,23 +8,16 @@ use cairn_common::executor_protocol::{
 use sha2::{Digest, Sha256};
 use std::sync::Mutex;
 
-/// The reason a refusal is given when anything confines the lane's command
-/// before it can apply its own profile.
 const KERNEL_RULE: &str =
     "outer profile inherited: a confined process cannot apply a second profile";
 
-/// The live inputs that decide a check lane's answer.
 #[derive(Debug, Clone)]
 struct LaneContext {
     launcher: SandboxLauncherClass,
     confinement: Confinement,
-    /// The credential floor's rules when the lane's outer profile carries them.
     credential_floor_rules: Option<String>,
     outer_profile: Option<String>,
-    /// The credential files that put this machine under the floor, so a
-    /// refusal names the file an operator would remove.
     held_credentials: HeldCredentials,
-    /// Whether every input above was read rather than assumed.
     fully_read: bool,
 }
 
@@ -64,9 +41,6 @@ impl LaneContext {
         }
     }
 
-    /// The held credentials are part of it because the refusal names them: a
-    /// secret removed or added leaves the rules' bytes unchanged, and reusing
-    /// the old measurement would keep naming a file that is gone.
     fn fingerprint(&self) -> Option<String> {
         self.fully_read.then(|| {
             sha256(&format!(
@@ -82,7 +56,6 @@ impl LaneContext {
         })
     }
 
-    /// A refusal, said in terms of what confined the lane's command.
     fn explain(&self, probe: &NestedSandboxWriteProbe) -> String {
         if !probe.apply_refused {
             return probe.detail.clone();
@@ -111,8 +84,6 @@ impl LaneContext {
     }
 }
 
-/// The floor's Seatbelt rules. Only macOS expresses the floor as a profile, so
-/// elsewhere there are none to fingerprint.
 #[cfg(target_os = "macos")]
 fn credential_floor_rules(floor: &OperatorCredentialFloor) -> Option<String> {
     Some(floor.sbpl_rules())
@@ -158,27 +129,12 @@ pub(crate) fn unix_now_ms() -> u64 {
         .unwrap_or_default()
 }
 
-/// Whether a check lane on this machine can apply a nested Seatbelt profile,
-/// with the context the answer was measured in.
-///
-/// The inputs are re-read on every call and the probe re-runs whenever their
-/// fingerprint differs from the last measurement's, so the executor's liveness
-/// pass carries a changed outer profile to the runner on the next heartbeat.
-/// [`crate::sandbox_capability_evidence`] is the one assembly point that reads
-/// it.
 pub(crate) fn check_lane_nested_sandbox_evidence() -> SandboxCapabilityEvidence {
     evidence_for(&LaneContext::current(), &LAST, probe_under, unix_now_ms)
 }
 
-/// The last lane measurement this process made.
 static LAST: Mutex<Option<SandboxCapabilityEvidence>> = Mutex::new(None);
 
-/// The executor's lane record as handed to one spawn's environment
-/// ([`crate::LANE_NESTED_SANDBOX_ENV`]): the measurement it last published,
-/// with the outer profile `spawn` wraps the command in, so the test process can
-/// tell whether the record describes it. Measures once when nothing has been
-/// measured yet and otherwise never, so handing it down costs no probe per
-/// spawn; the liveness pass is what re-measures.
 pub fn lane_nested_sandbox_handoff(spawn: &Confinement) -> String {
     let held = LAST
         .lock()
@@ -195,8 +151,8 @@ fn evidence_for(
     now_ms: impl FnOnce() -> u64,
 ) -> SandboxCapabilityEvidence {
     let fingerprint = context.fingerprint();
-    // Held across the probe so two callers that both see a moved fingerprint
-    // measure once rather than racing two probes.
+    // WHY: the lock spans the probe, so concurrent callers that see a moved fingerprint measure
+    // once rather than racing two probes.
     let mut last = last.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let (Some(fingerprint), Some(previous)) = (&fingerprint, last.as_ref()) {
         let held = previous
@@ -265,7 +221,6 @@ mod tests {
         }
     }
 
-    /// Measure `context` against `last`, counting how many probes it took.
     fn measure(
         context: &LaneContext,
         last: &Mutex<Option<SandboxCapabilityEvidence>>,
@@ -294,8 +249,6 @@ mod tests {
         measure(&unconfined, &last, &probes, refused());
         assert_eq!(probes.get(), 1, "an unchanged context must not re-probe");
 
-        // The outer profile moving under the lane is exactly the change that
-        // left an attach-time positive standing while every lane exited 71.
         let floored = context(
             SandboxLauncherClass::Unconfined,
             Some("(version 1) floor v1"),
@@ -354,8 +307,6 @@ mod tests {
         );
     }
 
-    /// A refusal names the credential file that tripped the floor and its
-    /// home, and a change in which files are held is a new context.
     #[test]
     fn a_floor_refusal_names_the_credential_file_and_its_home() {
         let os_home = tempfile::tempdir().unwrap();
@@ -390,9 +341,6 @@ mod tests {
         );
     }
 
-    /// The real kernel, through the real wrapping: a command spawned under the
-    /// credential floor cannot apply a profile of its own. Whether this test
-    /// process is itself confined does not change that answer.
     #[cfg(target_os = "macos")]
     #[test]
     fn a_nested_apply_under_the_credential_floor_is_refused_live() {
@@ -419,8 +367,6 @@ mod tests {
         );
     }
 
-    /// What a spawn is handed parses back to the evidence it was built from,
-    /// naming the outer profile that spawn was wrapped in.
     #[test]
     fn the_handoff_parses_back_to_the_evidence_it_was_built_from() {
         let floored = context(SandboxLauncherClass::Unconfined, Some("(version 1) floor"));
@@ -440,8 +386,6 @@ mod tests {
         }
     }
 
-    /// The live context is the one a lane is spawned in: the same
-    /// confinement `for_branch_code` picks and the same profile it wraps.
     #[test]
     fn the_live_context_is_the_check_lane_confinement() {
         let lane = LaneContext::current();

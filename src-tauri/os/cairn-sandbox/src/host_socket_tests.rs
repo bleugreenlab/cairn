@@ -1,17 +1,3 @@
-//! The Linux fence against host-service sockets and other processes, measured
-//! against the running kernel.
-//!
-//! Every test asserts the outcome this kernel should give rather than skipping
-//! on an old one: below Landlock ABI 9 a pathname socket served from outside
-//! the fence must be *reachable*, because that is the truth the containment
-//! probe has to report, and a test that only ran where the boundary held would
-//! never notice the probe claiming more than the kernel enforces.
-//!
-//! The specimens are the ones cairn/5083 was filed on: the session bus that
-//! `systemd-run --user` rides (any pathname socket served from outside), a
-//! tmux server under a fixed `-L` label, the abstract namespace, and
-//! cairn://posts/461's read of another process's environment.
-
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::process::CommandExt;
@@ -36,8 +22,6 @@ fn abstract_refused() -> bool {
     kernel_abi().is_some_and(|abi| abi >= ABSTRACT_SCOPE_ABI)
 }
 
-/// A fenced job: its worktree, its cell scratch, and the policy a confined
-/// batch in it runs under.
 struct Job {
     worktree: tempfile::TempDir,
     scratch: tempfile::TempDir,
@@ -59,10 +43,6 @@ impl Job {
     }
 }
 
-/// `connect(2)` to `address`, as an errno: 0 for success.
-///
-/// # Safety
-/// Async-signal-safe; callable in a forked child.
 unsafe fn connect_errno((address, length): &Address, kind: libc::c_int) -> u8 {
     let socket = libc::socket(libc::AF_UNIX, kind | libc::SOCK_CLOEXEC, 0);
     if socket < 0 {
@@ -82,7 +62,6 @@ unsafe fn connect_errno((address, length): &Address, kind: libc::c_int) -> u8 {
     errno
 }
 
-/// `sendto(2)` one byte to a datagram socket at `address`, as an errno.
 unsafe fn sendto_errno((address, length): &Address) -> u8 {
     let socket = libc::socket(libc::AF_UNIX, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
     if socket < 0 {
@@ -106,8 +85,6 @@ unsafe fn sendto_errno((address, length): &Address) -> u8 {
     errno
 }
 
-/// Run `attempt` inside a spawn confined by `policy`, after the seam's own
-/// hooks, and return what it reported. `pty` spawns through the terminal seam.
 fn fenced<const N: usize>(
     policy: Option<&SandboxPolicy>,
     pty: bool,
@@ -147,8 +124,6 @@ fn fenced<const N: usize>(
     result
 }
 
-/// A server a fenced spawn starts for itself: it binds `at` inside its own
-/// domain, then execs `sleep` with the listener still open.
 fn fenced_server(policy: &SandboxPolicy, at: &Path) -> Child {
     let address = pathname(at);
     let mut command = Command::new("sleep");
@@ -194,8 +169,6 @@ fn expect_refused_or_reachable(errno: u8, what: &str) {
     }
 }
 
-/// The bus-shaped specimen: a pathname socket served from outside, reached by
-/// `connect` and by `sendmsg` with an explicit address.
 #[test]
 fn a_pathname_socket_served_from_outside_is_refused() {
     let job = Job::new();
@@ -215,7 +188,6 @@ fn a_pathname_socket_served_from_outside_is_refused() {
     expect_refused_or_reachable(connected, "connect to an outside stream socket");
     expect_refused_or_reachable(sent, "sendto an outside datagram socket");
 
-    // Unfenced, the same attempt succeeds: the refusal is the fence's.
     let [unfenced] = fenced(None, false, move || unsafe {
         [connect_errno(&stream, libc::SOCK_STREAM)]
     });
@@ -243,9 +215,6 @@ fn an_abstract_socket_served_from_outside_is_refused() {
     }
 }
 
-/// cairn://posts/461: another same-uid process's environment and cwd are
-/// refused on every ABI by landlock's ptrace rule, while the job's own
-/// descendant within one spawn stays readable.
 #[test]
 fn another_process_environment_is_refused_but_a_descendant_is_readable() {
     let job = Job::new();
@@ -275,14 +244,8 @@ fn another_process_environment_is_refused_but_a_descendant_is_readable() {
     );
 }
 
-/// A later batch of the same job is a sibling landlock domain. It reaches a
-/// server an earlier batch started in the cell scratch, and not one that
-/// batch started in `/tmp`, which is writable but never resolvable.
 #[test]
 fn a_later_batch_reconnects_to_its_job_scratch_server_only() {
-    // The stray server is another job's, in that job's own scratch: a fenced
-    // batch cannot bind in a host temp root at all, so no batch of this job
-    // can have left one there.
     let job = Job::new();
     let other = Job::new();
     let in_scratch = job.scratch.path().join("t.sock");
@@ -305,18 +268,14 @@ fn a_later_batch_reconnects_to_its_job_scratch_server_only() {
     expect_refused_or_reachable(foreign, "another job's scratch server");
 }
 
-/// cairn/5497: the `$TMPDIR` shapes an executor exports, built by the layout's
-/// own constructors under a home exactly as long as fedora's
-/// `/home/dev/.cairn-exec`, leave room for a socket at
-/// `$TMPDIR/<24-char dir>/<16-char name>`, and a server one fenced batch binds
-/// there is reached from the job's next. Nested under the cell's authority, the
-/// same socket did not fit `sun_path` at all.
 #[test]
 fn a_socket_deep_in_an_executor_scratch_fits_and_is_reached_from_the_next_batch() {
     use cairn_common::executor_paths::{
         cell_scratch_dir, scratch_tree_name, ScratchTreeKind, NODE_SCRATCH_TREE_DIR,
         SCRATCH_TREES_DIR,
     };
+    // WHY: the base is padded to fedora's executor home length, the longest measured, so a socket
+    // under $TMPDIR still fits sun_path.
     const FEDORA_HOME: &str = "/home/dev/.cairn-exec";
     let base = short_tempdir().unwrap();
     let pad = FEDORA_HOME
@@ -360,9 +319,6 @@ fn a_socket_deep_in_an_executor_scratch_fits_and_is_reached_from_the_next_batch(
     }
 }
 
-/// A symlink resolves to the socket's real location, and a hard link that
-/// would carry an outside socket into a resolvable directory is refused by
-/// landlock's rule that a link may not gain rights.
 #[test]
 fn links_do_not_launder_an_outside_socket() {
     let job = Job::new();
@@ -398,8 +354,6 @@ fn links_do_not_launder_an_outside_socket() {
     }
 }
 
-/// A PTY resident spawns through the terminal seam and is fenced like a
-/// batch: no write into `$HOME`, no outside socket.
 #[test]
 fn a_pty_resident_is_fenced() {
     let job = Job::new();
@@ -428,7 +382,6 @@ fn a_pty_resident_is_fenced() {
     expect_refused_or_reachable(connected, "a PTY resident's connect to an outside socket");
 }
 
-/// `capget(2)`: 1 if any effective or permitted capability is held.
 unsafe fn holds_a_capability() -> u8 {
     #[repr(C)]
     struct Header {
@@ -461,8 +414,6 @@ unsafe fn holds_a_capability() -> u8 {
     )
 }
 
-/// A socket this test serves in the user runtime directory, when this process
-/// may create one there: a process already inside a write fence may not.
 fn serve_in_runtime_dir(
     dir: &Path,
 ) -> Option<(tempfile::TempDir, std::os::unix::net::UnixListener)> {
@@ -474,14 +425,6 @@ fn serve_in_runtime_dir(
     Some((served, listener))
 }
 
-/// cairn/7873: the user manager's bus and private socket live in the user
-/// runtime directory, and below ABI 9 nothing in Landlock refuses them. Each
-/// is reached by explicit address -- the live bus and private socket where the
-/// host serves them (connect only; nothing is sent), and a socket this test
-/// serves beside them -- through the batch and PTY seams after trying to lift
-/// the mask. Each is refused exactly where this host says: by Landlock from
-/// ABI 9, hidden where the mask was built, and reachable where it could not
-/// be, which is what the inventory then reports.
 #[test]
 fn a_socket_in_the_user_runtime_directory_is_hidden_exactly_where_the_host_says() {
     use crate::linux::user_runtime::{host, runtime_dir, RuntimeMask};
@@ -574,8 +517,6 @@ fn a_socket_in_the_user_runtime_directory_is_hidden_exactly_where_the_host_says(
     }
 }
 
-/// The probe the inventory carries reports what this kernel enforces, for each
-/// seam it covers.
 #[test]
 fn the_host_socket_probe_reports_what_this_kernel_enforces() {
     use crate::linux::user_runtime::{host, runtime_dir, RuntimeMask};

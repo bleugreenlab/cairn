@@ -1,17 +1,3 @@
-//! Run one command under this build's fence, the way a confined executor spawn
-//! would: the batch policy for the current directory, the given scratch as
-//! `$TMPDIR`/`TMUX_TMPDIR` and as the socket-resolvable job scratch, and with
-//! `--pty` the terminal seam (`attach_pty_session`).
-//!
-//! It exists to measure a sandbox change on a host before that host's executor
-//! runs the build that carries it: run it inside an ordinary batch there, and
-//! landlock's layering makes the effective rules the intersection of the
-//! executor's fence and this one.
-//!
-//! ```sh
-//! cargo run -q -p cairn-sandbox --example fence_run -- [--pty] <scratch> -- <command> [args...]
-//! ```
-
 use std::path::PathBuf;
 use std::process::{Command, ExitCode};
 
@@ -59,7 +45,6 @@ fn main() -> ExitCode {
     ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)
 }
 
-/// Put the child on a fresh PTY and copy what it writes to our stdout.
 #[cfg(unix)]
 fn attach_pty(child: &mut Command) -> std::fs::File {
     use std::os::fd::FromRawFd;
